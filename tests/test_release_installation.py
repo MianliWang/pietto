@@ -46,7 +46,7 @@ from pietto._project.project_job_workspace import JobStoreError
 # The selections chosen by the S18 dispatch, stated independently of pyproject.
 EXTRAS = {
     "arrow": ["pyarrow==26.0.1"],
-    "execute-postgres": ["pyarrow==26.0.1", "psycopg[binary]==3.3.8"],
+    "execute-postgres": ["pyarrow==26.0.1", "psycopg[binary]==3.3.9"],
     "execute-mysql": ["pyarrow==26.0.1", "mysql-connector-python==26.10.0"],
     "execute-postgres-adbc": [
         "pyarrow==26.0.1",
@@ -57,7 +57,7 @@ EXTRAS = {
     "execute-duckdb": ["pyarrow==26.0.1", "duckdb==2.0.1"],
     "interop-pandas": ["pandas==3.1.1"],
     "interop-polars": ["polars==2.1.0"],
-    "interop-numpy": ["numpy==2.5.4"],
+    "interop-numpy": ["numpy==2.5.5"],
     "interop-scipy": ["scipy==1.18.1"],
     "interop-matplotlib": ["matplotlib==3.11.2"],
 }
@@ -65,8 +65,8 @@ ROUTES = ("execute-postgres", "execute-mysql", "execute-postgres-adbc")
 CORE = {"antlr4-python3-runtime==4.13.2"}
 ARROW = CORE | {"pyarrow==26.0.1"}
 POSTGRES = ARROW | {
-    "psycopg==3.3.8",
-    "psycopg-binary==3.3.8 ; implementation_name != 'pypy'",
+    "psycopg==3.3.9",
+    "psycopg-binary==3.3.9 ; implementation_name != 'pypy'",
     "typing-extensions==4.16.0 ; python_full_version < '3.13'",
     "tzdata==2026.6 ; sys_platform == 'win32'",
 }
@@ -155,12 +155,12 @@ def test_selections_are_exactly_the_dispatch_extras_and_core_is_unchanged():
         "duckdb": "2.0.1",
         "matplotlib": "3.11.2",
         "mysql-connector-python": "26.10.0",
-        "numpy": "2.5.4",
+        "numpy": "2.5.5",
         "pandas": "3.1.1",
         "polars": "2.1.0",
         "polars-runtime-32": "2.1.0",
-        "psycopg": "3.3.8",
-        "psycopg-binary": "3.3.8",
+        "psycopg": "3.3.9",
+        "psycopg-binary": "3.3.9",
         "pyarrow": "26.0.1",
         "ruff": "0.17.6",
         "scipy": "1.18.1",
@@ -280,7 +280,7 @@ def _cell_closure(tmp_path, monkeypatch, cell, closure):
     "cell,closure",
     (
         ("execute-duckdb", "duckdb==2.0.1\npyarrow==26.0.1\n"),
-        ("interop-numpy", "numpy==2.5.4\npyarrow==26.0.1\n"),
+        ("interop-numpy", "numpy==2.5.5\npyarrow==26.0.1\n"),
     ),
 )
 def test_each_cell_is_pre_seeded_with_only_its_locked_closure(
@@ -350,9 +350,9 @@ def test_each_cell_locked_closure_agrees_with_the_allowlists(
 @pytest.mark.parametrize(
     "text",
     (
-        "psycopg[binary]==3.3.8; extra == 'execute-postgres'",
-        'psycopg [ binary ] == 3.3.8 ; (extra=="execute-postgres")',
-        "Psycopg[Binary]==3.3.8;extra=='execute-postgres'",
+        "psycopg[binary]==3.3.9; extra == 'execute-postgres'",
+        'psycopg [ binary ] == 3.3.9 ; (extra=="execute-postgres")',
+        "Psycopg[Binary]==3.3.9;extra=='execute-postgres'",
     ),
 )
 def test_artifact_requirement_extras_are_parsed_and_kept(text):
@@ -360,19 +360,19 @@ def test_artifact_requirement_extras_are_parsed_and_kept(text):
         "psycopg",
         ("binary",),
         "==",
-        "3.3.8",
+        "3.3.9",
         "execute-postgres",
     )
 
 
 def test_dropped_or_malformed_requirement_extras_never_match():
-    assert smoke._dependency("psycopg==3.3.8; extra == 'execute-postgres'")[1] == ()
+    assert smoke._dependency("psycopg==3.3.9; extra == 'execute-postgres'")[1] == ()
     for bad in (
-        "psycopg[,binary]==3.3.8",
-        "psycopg[binary,]==3.3.8",
-        "psycopg[bin ary]==3.3.8",
-        "psycopg[binary]]==3.3.8",
-        "psycopg[binary==3.3.8",
+        "psycopg[,binary]==3.3.9",
+        "psycopg[binary,]==3.3.9",
+        "psycopg[bin ary]==3.3.9",
+        "psycopg[binary]]==3.3.9",
+        "psycopg[binary==3.3.9",
     ):
         with pytest.raises(smoke.SmokeFailure, match="unsupported artifact"):
             smoke._dependency(bad)
@@ -383,8 +383,8 @@ def test_dropped_or_malformed_requirement_extras_never_match():
 ROUTE_DAMAGE = {
     # A route dependency loses its own requirement extra.
     (
-        b"Requires-Dist: psycopg[binary]==3.3.8;",
-        b"Requires-Dist: psycopg==3.3.8;",
+        b"Requires-Dist: psycopg[binary]==3.3.9;",
+        b"Requires-Dist: psycopg==3.3.9;",
     ): REQUIREMENTS_DIFFER,
     # A required route dependency is removed.
     (
@@ -567,10 +567,10 @@ def test_each_route_checks_exactly_its_declared_selection():
     checked = {extra: {d: v for d, v, _m in pin} for extra, pin in pins.items()}
     # psycopg[binary] is psycopg plus psycopg-binary of the same release.
     assert checked["execute-postgres"] == {
-        "psycopg": "3.3.8",
-        "psycopg-binary": "3.3.8",
+        "psycopg": "3.3.9",
+        "psycopg-binary": "3.3.9",
     }
-    assert declared["execute-postgres"] == {"pyarrow": "26.0.1", "psycopg": "3.3.8"}
+    assert declared["execute-postgres"] == {"pyarrow": "26.0.1", "psycopg": "3.3.9"}
     assert arrow.PYARROW == (
         "pyarrow",
         declared["execute-postgres"]["pyarrow"],

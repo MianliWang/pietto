@@ -27,6 +27,16 @@ lifetime of an exported Arrow batch on `postgres_adbc`. They do not rerun
 nested results or the other column types with the new pins; the published
 `0.1.10` evidence is unchanged.
 
+The dependency maintenance after `0.2.2` pins `psycopg[binary]==3.3.9`;
+the published `0.1.11` to `0.2.2` distributions select `3.3.8`. Fresh native
+runs on the integration host (Linux x86-64, CPython 3.13.13, the lock's exact
+artifacts) passed the same PostgreSQL 18.6 cases with `3.3.9`: the 18
+CA-verification cells of `postgres_rows` and `postgres_adbc`, bounded
+delivery, early close, cancellation and a typed `Timestamp` on
+`postgres_rows`, and the lifetime of an exported Arrow batch on
+`postgres_adbc`. PyArrow and `mysql-connector-python` did not change, so the
+MySQL cases were not rerun.
+
 `pietto.execution` compiles one query of your project, runs it explicitly on
 PostgreSQL 18.6 through the PostgreSQL rows route, and hands you typed Arrow
 batches and the attempt's real terminal state. A compiled query can also be
@@ -88,7 +98,7 @@ Linux-only (see [Known limitations](#known-limitations)).
 
 | Route | Selected target and dependencies | Explicit prerequisites | Qualified native evidence | Not claimed |
 | --- | --- | --- | --- | --- |
-| `postgres_rows` | PostgreSQL 18.6; `psycopg[binary]==3.3.8`; `pyarrow==26.0.1` (the published `0.1.10` selects `3.3.5` and `26.0.0`) | One TCP host, `PostgresAccess`, `PostgresDeploymentPremise`, and SCRAM-SHA-256; TLS `require`, or `verify-full` against a caller-supplied `ca_file`. | Linux x86-64, CPython 3.13.13 with 3.3.5/26.0.0; the new pins passed the maintenance runs listed above. | Windows native execution; another PostgreSQL release, libpq closure or TLS profile (client certificates, revocation lists, `verify-ca`, a system CA store). |
+| `postgres_rows` | PostgreSQL 18.6; `psycopg[binary]==3.3.9`; `pyarrow==26.0.1` (the published `0.1.10` selects `3.3.5` and `26.0.0`, and `0.1.11` to `0.2.2` select `3.3.8`) | One TCP host, `PostgresAccess`, `PostgresDeploymentPremise`, and SCRAM-SHA-256; TLS `require`, or `verify-full` against a caller-supplied `ca_file`. | Linux x86-64, CPython 3.13.13 with 3.3.5/26.0.0; the new pins passed the maintenance runs listed above. | Windows native execution; another PostgreSQL release, libpq closure or TLS profile (client certificates, revocation lists, `verify-ca`, a system CA store). |
 | `mysql_rows` | MySQL 8.4.12; `mysql-connector-python==26.10.0`; `pyarrow==26.0.1` (the published `0.1.10` selects `26.0.0`) | One TCP host, `MySQLAccess`, `MySQLDeploymentPremise`, and caller-supplied CA with certificate and server-identity verification. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another MySQL release, connector version or provider profile. |
 | `postgres_adbc` | PostgreSQL 18.6; `adbc-driver-postgresql==1.13.0`; `adbc-driver-manager==1.13.0`; `pyarrow==26.0.1` (the published `0.1.10` selects `26.0.0`) | PostgreSQL TCP access, deployment premise, SCRAM profile with the same two TLS profiles as `postgres_rows`, and the selected driver closure. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another ADBC/libpq closure, PostgreSQL release, TLS profile or platform. |
 | `duckdb_arrow` | DuckDB `2.0.1` in process; `duckdb==2.0.1`; `pyarrow==26.0.1` (the published `0.2.2` selects `duckdb==2.0.0`) | A query compiled with `--dialect duckdb` from one or more `duckdb.arrow` sources, a `DuckDBArrowInput(name, table)` or a tuple of them, one for each key, and `premise=None`. | Linux x86-64, CPython 3.13.13 and 3.12.13 with the locked closure: the in-process native matrices of Phase79 S06 for B1, T06 for B2's first tier and U06 for its second tier, every unit accepted on its first attempt on 2026-11-14 (D79.07), 2026-11-16 (PL.47) and 2026-11-18, on `duckdb` `2.0.0`; preregistration v8's run of that matrix on `2.0.1` (every unit accepted on its first attempt on 2026-11-27); and the `arrow-ready` cell of natural CI on CPython 3.12 and 3.13. | Any form beyond the [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md); another DuckDB release, Windows, macOS and platforms other than Linux x86-64 with glibc 2.28 or later. |
@@ -113,7 +123,7 @@ pip install "pietto[execute-postgres]"
 
 | Extra | Route | Adds |
 | --- | --- | --- |
-| `execute-postgres` | `postgres_rows` | `psycopg[binary]==3.3.8` (the published `0.1.10` selects `3.3.5`) |
+| `execute-postgres` | `postgres_rows` | `psycopg[binary]==3.3.9` (the published `0.1.10` selects `3.3.5`, and `0.1.11` to `0.2.2` select `3.3.8`) |
 | `execute-postgres-adbc` | `postgres_adbc` | `adbc-driver-postgresql==1.13.0`, `adbc-driver-manager==1.13.0` |
 | `execute-mysql` | `mysql_rows` | `mysql-connector-python==26.10.0` |
 | `execute-duckdb` | `duckdb_arrow` | `duckdb==2.0.1` (the published `0.2.2` selects `2.0.0`) |
@@ -136,9 +146,9 @@ An environment that keeps the pins of an earlier release, such as `pyarrow
 upgrading `pietto` alone does not upgrade an extra's packages, so reinstall
 with the extra, for example `pip install -U "pietto[execute-postgres]"`.
 The published 3.3.5/26.0.0 extras were verified on CPython 3.13.13, Linux
-x86-64, with the lock's exact artifacts; the 3.3.8/26.0.1 that `0.1.11`,
-`0.1.12` and `0.2.0` select passed the maintenance runs listed at the top of
-this guide.
+x86-64, with the lock's exact artifacts; the 3.3.8/26.0.1 that `0.1.11` to
+`0.2.2` select passed the maintenance runs listed at the top of this guide,
+and so did the `3.3.9` of the later maintenance.
 Other platforms, interpreters and driver versions are not covered.
 
 Pietto source examples below use the modern syntax of this checkout. Installed
@@ -1712,7 +1722,7 @@ file or certificate supplies a connection setting.
   `PSYCOPG_WAIT_FUNC`, which only selects psycopg's I/O wait function, is
   accepted.
 - **Pinned driver and Arrow files.** The imported `psycopg` and `psycopg_binary` must be
-  files recorded by the installed `psycopg 3.3.8` and `psycopg-binary 3.3.8`
+  files recorded by the installed `psycopg 3.3.9` and `psycopg-binary 3.3.9`
   distributions, and the implementation psycopg selected must be
   psycopg-binary's own module, whatever it calls itself; a shadowing copy on
   `PYTHONPATH` or in the working directory is refused with `PIE-R2002` before it
@@ -1814,7 +1824,7 @@ the no-state statement below.
 | `load_bundle(...)` | none | the installed Pietto and ANTLR runtime `.py` files and the `METADATA` and `RECORD` of each ANTLR runtime distribution on `sys.path`, for the code identity; no project file, nothing looked up next to the bytes and no environment variable | none | none |
 | `execute(...)`, with or without `values` | none | the installed code and ANTLR metadata again, to bind afresh | none | none |
 | `pa.schema(result)` | none | the `METADATA` and `RECORD` of pyarrow | none | PyArrow 26.0.1 if it was not already imported |
-| entering, or the first `next()` | one TCP connection: TLS with channel binding unless `disable`, verified against `ca_file` when you give one, SCRAM-SHA-256; `BEGIN ... READ ONLY`; a settings read; catalog reads that qualify the sources, between two reads of the session context | environment variable names and the value of `PSYCOPG_IMPL`; with it unset, whether a `psycopg_c` module is loaded or can be found on the import path (it is not imported); the `METADATA` and `RECORD` of psycopg, psycopg-binary and pyarrow; the type of `/dev/null`; with `ca_file`, that file (libpq reads it) | one non-daemon `pietto-deadline-<attempt>` timer | psycopg 3.3.8 and PyArrow 26.0.1 |
+| entering, or the first `next()` | one TCP connection: TLS with channel binding unless `disable`, verified against `ca_file` when you give one, SCRAM-SHA-256; `BEGIN ... READ ONLY`; a settings read; catalog reads that qualify the sources, between two reads of the session context | environment variable names and the value of `PSYCOPG_IMPL`; with it unset, whether a `psycopg_c` module is loaded or can be found on the import path (it is not imported); the `METADATA` and `RECORD` of psycopg, psycopg-binary and pyarrow; the type of `/dev/null`; with `ca_file`, that file (libpq reads it) | one non-daemon `pietto-deadline-<attempt>` timer | psycopg 3.3.9 and PyArrow 26.0.1 |
 | the first `next()` | a read of the session context, the statement timeout (`set_config`), then one prepared statement of at most 10 s; the whole result is read into client memory | none | as above | none |
 | each later `next()` | a read of the session context before the batch is returned | none | as above | none |
 | the end of the result, or `close()` | a read of the session context, then `COMMIT` at the end, `ROLLBACK` before it; the connection closes | none | the timer is joined (at most 3 s) | none |

@@ -35,15 +35,15 @@ sdist unless the row says otherwise.
 | --- | --- | --- | --- |
 | `antlr4-python3-runtime` | 4.13.2 | every installation (required) | `License: BSD`. Its source headers refer to the ANTLR BSD 3-clause license. |
 | `pyarrow` | 26.0.1 | `arrow` and every `execute-*` extra | `License-Expression: Apache-2.0` |
-| `psycopg` | 3.3.8 | `execute-postgres` | `License-Expression: LGPL-3.0-only` |
-| `psycopg-binary` | 3.3.8 | `execute-postgres`, except on PyPy | `License-Expression: LGPL-3.0-only`. It has wheels only, no sdist. |
+| `psycopg` | 3.3.9 | `execute-postgres` | `License-Expression: LGPL-3.0-only` |
+| `psycopg-binary` | 3.3.9 | `execute-postgres`, except on PyPy | `License-Expression: LGPL-3.0-only`. It has wheels only, no sdist. |
 | `mysql-connector-python` | 26.10.0 | `execute-mysql` | `License: GNU GPLv2 (with FOSS License Exception)` and the classifier `License :: OSI Approved :: GNU General Public License (GPL)`. Its license file grants GPLv2 with additional permissions, including the Universal FOSS Exception 1.0. |
 | `adbc-driver-postgresql` and `adbc-driver-manager` | 1.13.0 | `execute-postgres-adbc` | `License-Expression: Apache-2.0` |
 | `duckdb` | 2.0.1 | `execute-duckdb` | No `License` or `License-Expression` field; the classifier `License :: OSI Approved :: MIT License`. |
 | `pandas` | 3.1.1 | `interop-pandas` | `License-Expression: BSD-3-Clause`. Its 18 further license files cover code it vendors. |
 | `polars` | 2.1.0 | `interop-polars` | `License:` the MIT license text, with copyright lines for Ritchie Vink and, for some portions, NVIDIA CORPORATION & AFFILIATES; and the classifier `License :: OSI Approved :: MIT License`. |
 | `polars-runtime-32` | 2.1.0 | `interop-polars`, through `polars` | No `License` or `License-Expression` field; the classifier `License :: OSI Approved :: MIT License`. Its license file has the same text as that of `polars`. |
-| `numpy` | 2.5.4 | `interop-numpy`; through other packages, `interop-pandas`, `interop-scipy` and `interop-matplotlib` | `License-Expression: BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0` |
+| `numpy` | 2.5.5 | `interop-numpy`; through other packages, `interop-pandas`, `interop-scipy` and `interop-matplotlib` | `License-Expression: BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0` |
 | `scipy` | 1.18.1 | `interop-scipy` | `License:` a full license text, and the classifier `License :: OSI Approved :: BSD License`. In the sdist the text is SciPy's own BSD 3-clause license. In the wheels the licenses of OpenBLAS, LAPACK and the GCC runtime library follow it, and in the wheels other than the Windows ones also that of libquadmath. |
 | `matplotlib` | 3.11.2 | `interop-matplotlib` | `License:` a full license text, and the classifier `License :: OSI Approved :: Python Software Foundation License`. In the sdist the text is Matplotlib's own PSF-based license agreements, for versions 1.3.0 and later and for earlier versions. In the wheels the licenses of the fonts, color schemes and code that they bundle follow them. |
 | `typing-extensions` | 4.16.0 | `execute-postgres-adbc`, through `adbc-driver-manager`; `execute-postgres` on Python 3.12, through `psycopg` | `License-Expression: PSF-2.0` |
@@ -53,7 +53,7 @@ sdist unless the row says otherwise.
 | `cycler` | 0.12.1 | `interop-matplotlib` | `License:` a BSD 3-clause license text ("Copyright (c) 2015, matplotlib project"), and the classifier `License :: OSI Approved :: BSD License`. |
 | `fonttools` | 4.68.0 | `interop-matplotlib` | `License: MIT`. Its second license file covers material that the project includes: fonts for testing, under the SIL Open Font License 1.1; Adobe AGL and AGLFN, under a BSD 3-clause license; cu2qu (Copyright 2016 Google Inc.), under the Apache License 2.0; and code in `fontTools.misc.filesystem` derived from PyFilesystem2, under the MIT License. |
 | `kiwisolver` | 1.5.1 | `interop-matplotlib` | `License:` the Kiwi licensing terms (the Modified BSD License, Nucleic Development Team), and the classifier `License :: OSI Approved :: BSD License`. |
-| `packaging` | 26.2 | `interop-matplotlib` | `License-Expression: Apache-2.0 OR BSD-2-Clause` |
+| `packaging` | 26.4 | `interop-matplotlib` | `License-Expression: Apache-2.0 OR BSD-2-Clause` |
 | `pillow` | 13.0.0 | `interop-matplotlib` | `License-Expression: MIT-CMU` |
 | `pyparsing` | 3.3.3 | `interop-matplotlib` | `License-Expression: MIT` |
 

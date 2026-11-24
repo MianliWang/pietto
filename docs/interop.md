@@ -33,7 +33,7 @@ Each library has its own extra beside `arrow`; there is no combined extra.
 | --- | --- | --- |
 | `pietto[arrow,interop-pandas]` | `pandas==3.1.1` | `to_pandas` |
 | `pietto[arrow,interop-polars]` | `polars==2.1.0` (which pins `polars-runtime-32==2.1.0`) | `to_polars` |
-| `pietto[arrow,interop-numpy]` | `numpy==2.5.4` | `to_numpy` |
+| `pietto[arrow,interop-numpy]` | `numpy==2.5.5` (the published `0.2.0` to `0.2.2` select `2.5.4`) | `to_numpy` |
 | `pietto[arrow,interop-scipy]` | `scipy==1.18.1` | `to_scipy_csr` |
 | `pietto[arrow,interop-matplotlib]` | `matplotlib==3.11.2` | `plot_line`, `plot_scatter` |
 

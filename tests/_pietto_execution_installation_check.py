@@ -33,7 +33,7 @@ CORE = {
     "antlr4-python3-runtime": "4.13.2",
 }
 ARROW = {**CORE, "pyarrow": "26.0.1"}
-POSTGRES = {**ARROW, "psycopg": "3.3.8", "psycopg-binary": "3.3.8"}
+POSTGRES = {**ARROW, "psycopg": "3.3.9", "psycopg-binary": "3.3.9"}
 MYSQL = {**ARROW, "mysql-connector-python": "26.10.0"}
 ADBC = {
     **ARROW,
@@ -64,7 +64,7 @@ REQUIRES = frozenset(
         ("antlr4-python3-runtime", (), "==4.13.2", None),
         ("pyarrow", (), "==26.0.1", "arrow"),
         ("pyarrow", (), "==26.0.1", "execute-postgres"),
-        ("psycopg", ("binary",), "==3.3.8", "execute-postgres"),
+        ("psycopg", ("binary",), "==3.3.9", "execute-postgres"),
         ("pyarrow", (), "==26.0.1", "execute-mysql"),
         ("mysql-connector-python", (), "==26.10.0", "execute-mysql"),
         ("pyarrow", (), "==26.0.1", "execute-postgres-adbc"),
@@ -74,7 +74,7 @@ REQUIRES = frozenset(
         ("duckdb", (), "==2.0.1", "execute-duckdb"),
         ("pandas", (), "==3.1.1", "interop-pandas"),
         ("polars", (), "==2.1.0", "interop-polars"),
-        ("numpy", (), "==2.5.4", "interop-numpy"),
+        ("numpy", (), "==2.5.5", "interop-numpy"),
         ("scipy", (), "==1.18.1", "interop-scipy"),
         ("matplotlib", (), "==3.11.2", "interop-matplotlib"),
     }

@@ -59,8 +59,8 @@ ROUTE_RECIPE = {
 WHEELHOUSE = {
     "antlr4-python3-runtime": "antlr4_python3_runtime-4.13.2-py3-none-any.whl",
     "pyarrow": "pyarrow-26.0.1-cp313-cp313-manylinux_2_28_x86_64.whl",
-    "psycopg": "psycopg-3.3.8-py3-none-any.whl",
-    "psycopg-binary": "psycopg_binary-3.3.8-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    "psycopg": "psycopg-3.3.9-py3-none-any.whl",
+    "psycopg-binary": "psycopg_binary-3.3.9-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
     "mysql-connector-python": "mysql_connector_python-26.10.0-cp313-cp313-manylinux_2_28_x86_64.whl",
     "adbc-driver-manager": "adbc_driver_manager-1.13.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
     "adbc-driver-postgresql": "adbc_driver_postgresql-1.13.0-py3-none-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl",

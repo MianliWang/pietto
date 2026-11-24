@@ -45,7 +45,7 @@ PYARROW = ARROW_PIN[1]
 PINS = {
     "pandas": "3.1.1",
     "polars": "2.1.0",
-    "numpy": "2.5.4",
+    "numpy": "2.5.5",
     "scipy": "1.18.1",
     "matplotlib": "3.11.2",
 }

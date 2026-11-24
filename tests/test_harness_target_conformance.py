@@ -1765,7 +1765,7 @@ def test_test_dependency_group_preserves_runtime_metadata() -> None:
     project = tomllib.loads((facility.ROOT / "pyproject.toml").read_text())
     assert project["project"]["dependencies"] == ["antlr4-python3-runtime==4.13.2"]
     assert project["dependency-groups"]["target-conformance"] == [
-        "psycopg[binary]==3.3.8",
+        "psycopg[binary]==3.3.9",
         "mysql-connector-python==26.10.0",
     ]
     assert (

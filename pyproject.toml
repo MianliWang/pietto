@@ -41,7 +41,7 @@ arrow = [
 ]
 execute-postgres = [
     "pyarrow==26.0.1",
-    "psycopg[binary]==3.3.8",
+    "psycopg[binary]==3.3.9",
 ]
 execute-mysql = [
     "pyarrow==26.0.1",
@@ -63,7 +63,7 @@ interop-polars = [
     "polars==2.1.0",
 ]
 interop-numpy = [
-    "numpy==2.5.4",
+    "numpy==2.5.5",
 ]
 interop-scipy = [
     "scipy==1.18.1",
@@ -88,7 +88,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 target-conformance = [
-    "psycopg[binary]==3.3.8",
+    "psycopg[binary]==3.3.9",
     "mysql-connector-python==26.10.0",
 ]
 dev = [
