@@ -2950,6 +2950,79 @@ def test_an_aggregate_argument_part_that_does_not_fit_its_def_is_unknown(
     ]
 
 
+def test_an_aggregate_argument_that_reads_no_joined_field_is_pie_s2315(
+    tmp_path: Path,
+) -> None:
+    """`string_agg` takes every `Text` argument form, so one that reads no
+    JOIN field, written in place or through a `let:` name, over any JOIN,
+    grouped or not, is PIE-S2315 at the call, as `count(lower(None))` is
+    (before: `check --project` raised `ValueError`, as its occurrence links
+    no JOIN side). One that reads a field, and the diagnostic of an order
+    key that names no field or of a def that the result does not fit, are
+    unchanged."""
+    header = PROJECT_SOURCE.split("query absent_stage:")[0]
+    header += "def f(x: Int) -> Int: return x\n"
+    joined = (
+        "    from accounts\n"
+        "    let event = events\n"
+        "    {} join event on event.account_id == accounts.id\n"
+    )
+    grouped = "    group by accounts.id\n    select:\n        key = accounts.id\n"
+    flat = "    select:\n"
+    order = ', ",", order by event.id)'
+    calls = (
+        ("inner", "", flat, 's = string_agg("x"' + order),
+        ("inner", "", grouped, "s = string_agg(lower(None)" + order),
+        ("left", '    let j = upper("x")\n', grouped, "s = string_agg(j" + order),
+        ("inner", "", grouped, "s = string_agg(lower(event.label)" + order),
+        ("inner", "", flat, "n = count(lower(None))"),
+        ("inner", "", flat, 's = string_agg("x", ",", order by nosuch)'),
+        ("inner", "", flat, 's = f(string_agg("x"' + order + ")"),
+    )
+    source = header + "".join(
+        f"query q{index}:\n{joined.format(kind)}{let}{tail}        {call}\n"
+        for index, (kind, let, tail, call) in enumerate(calls)
+    )
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    (tmp_path / "main.pietto").write_text(source, encoding="utf-8")
+    completed = build_project_completed_semantic_result(
+        build_empty_project_semantic_result(check_project_parse_only(tmp_path))
+    )
+    lines = source.splitlines()
+
+    def line(position: int) -> int:
+        return lines.index(f"        {calls[position][3]}") + 1
+
+    def refused(position: int, name: str) -> tuple[str, str, int, int]:
+        return (
+            "PIE-S2315",
+            f"Aggregate function {name} requires a direct field argument; "
+            "expression arguments are not supported yet",
+            line(position),
+            13,
+        )
+
+    assert [
+        (d.code, d.message, d.location.line, d.location.column)
+        for d in completed.diagnostics
+    ] == [
+        refused(0, "string_agg"),
+        refused(1, "string_agg"),
+        refused(2, "string_agg"),
+        refused(4, "count"),
+        ("PIE-S2102", "Unknown field: nosuch", line(5), 43),
+        (
+            "PIE-S2395",
+            "Invalid argument for def f at position 1 (x): expected Int, "
+            "got Text | None",
+            line(6),
+            13,
+        ),
+    ]
+
+
 _JOINED_STAGE_SOURCE = """shape Point:
     code: Text
 shape T:

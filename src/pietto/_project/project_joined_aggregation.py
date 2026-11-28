@@ -1199,6 +1199,27 @@ def _aggregate_attempt(
             argument_analysis=argument_analysis,
             diagnostics=tuple(unfit),
         )
+    if (
+        expression.arguments
+        and not dependencies
+        and not _is_let_extremum(
+            function_name, expression.arguments[0], _let_expansions(input_filter)
+        )
+    ):
+        # An argument that reads no JOIN field, such as `string_agg("x",
+        # ...)`, links the aggregate to no JOIN side; only MIN and MAX of a
+        # `let:` name need none (A12), as the occurrence requires. It is the
+        # last check, so the checks above keep their diagnostics.
+        return ProjectJoinedAggregateIssue(
+            input_filter=input_filter,
+            selected_output_ordinal=selected_output_ordinal,
+            item=item,
+            kind=ProjectJoinedAggregateIssueKind.ARGUMENT_EXPRESSION_UNSUPPORTED,
+            argument_analysis=argument_analysis,
+            diagnostics=(
+                semantic_aggregates.deferred_argument_expression_diagnostic(expression),
+            ),
+        )
     return ProjectJoinedAggregateOccurrence(
         input_filter=input_filter,
         selected_output_ordinal=selected_output_ordinal,

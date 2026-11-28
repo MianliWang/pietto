@@ -4672,6 +4672,9 @@ a truncating session-dependent aggregate. Over a source without a shape it is
 still an aggregate projection: beside another projection, a window included,
 without GROUP BY it is PIE-S2312, as `max` is, and `emit-sql` refuses it with
 PIE-B1000 there, as it refuses every aggregate over such a source (see below).
+Over JOIN rows a project refuses a value that reads no field of the JOIN's
+inputs, as in `string_agg("x", ",", order by orders.id)`, with PIE-S2315, as
+it refuses the one of `count(lower(None))` there.
 
 An aggregate reads a `let` name inside its argument as the name's value,
 as it reads a `let` name that is its whole argument (PL.48 (1)). After
