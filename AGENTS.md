@@ -61,8 +61,8 @@ commands, diagnostics, and commit messages in English.
   Run generated, golden, and package checks when their actual input closure
   changes; current CI may own independent auxiliary checks as specified by the
   active dispatch. Publication/Git infrastructure needs a depth-one validation.
-  Natural CI owns final Python 3.12 and 3.13 coverage; no runner report stands
-  in for it.
+  Natural CI owns final Python 3.12, 3.13 and 3.14 coverage; no runner report
+  stands in for it.
 
 ## Decisions and authority
 
