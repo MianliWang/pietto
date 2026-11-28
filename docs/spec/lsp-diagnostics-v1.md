@@ -181,13 +181,16 @@ noted otherwise. They do not reserve a `PIE-*` code.
 
 | Condition | Message |
 | --- | --- |
-| Two or more roots select one file | `This file belongs to two project roots: <root 1> and <root 2>. Keep one of them in projectRoots.` |
-| One file that a root selects or publishes diagnostics for is open under two or more URIs | `This file is open under two URIs: <uri 1> and <uri 2>. Keep one of them open.` |
-| A case-insensitive path represents two selected names that differ only by letter case | `This file is selected under two names that differ only in letter case: <name 1> and <name 2>. Rename one of them.` |
+| Two or more roots select one file | `This file belongs to <n> project roots: <roots>. Keep one of them in projectRoots.` |
+| One file that a root selects or publishes diagnostics for is open under two or more URIs | `This file is open under <n> URIs: <uris>. Keep one of them open.` |
+| A case-insensitive path represents two or more selected names that differ only by letter case | `This file is selected under <n> names that differ only in letter case: <names>. Rename one of them.` |
 | Unsupported partial `didChange` | `Pietto needs whole-document changes; reopen this file.` |
 | Project loading/configuration failure | `project error: <kind>: <message>` |
 
-The first three lists are in code-point order. They replace every ordinary
+In the first three, `<n>` is `two` for two items and the number in digits
+for more, and the list names every item, the last after ` and ` and the others
+separated by `, `: the roots in their `projectRoots` order, and the URIs and
+the names in code-point order. They replace every ordinary
 diagnostic for the affected file; they do not select a root, URI, filename, or
 buffer winner.
 

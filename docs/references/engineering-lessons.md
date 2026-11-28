@@ -611,3 +611,36 @@ evidence behind these lessons.
 - **80-5 — Record the midpoint where the closure can read it.** Parallel
   lanes can meet the midpoint inputs without any record holding them, and
   the closing audit then reconstructs them.
+
+## Phase81
+
+The [completion audit](../phases/phase-81/completion-audit.md) keeps the
+evidence behind these lessons.
+
+- **81-1 — Time a cross-process hand-off by its own timeline.** A test of
+  two writers slept 0.5 s after the second printed that it was submitting,
+  taking it to be waiting on the write lock, and then released the first;
+  the second writer still spent about 0.5 s importing the compiler before
+  it asked for the lock (about 1.3 s with no bytecode written), and its
+  five-second busy wait ran out once, in a loaded run, when the hand-off
+  took longer. Before a test races a product timeout across processes,
+  record each process's monotonic marks once, put the barrier after the
+  slow work, and give the wait a margin that no host stall reaches.
+- **81-2 — Write a record's sentence from the public output it states.**
+  81-A's review rounds kept finding new text that the CLI did not bear
+  out, such as a stage and code that a JOIN ORDER BY sentence named and a
+  count cell's field written as a plain `Float`; every repair began by
+  probing the CLI. Run the public entry first and write each new claim
+  from its output, with the probe kept beside the record.
+- **81-3 — Say which release carries a new claim.** Phase81's platform
+  claims were first written into pages that describe `0.2.2`, which
+  carries none of them, and a review found them; the capability page now
+  marks such cells "not in `0.2.2`". A claim that lands between releases
+  names the release that carries it, or says that none does yet.
+- **81-4 — Document a refusal where the form is documented.** Project
+  PostgreSQL has refused a keyless `count()` window since `0.1.10`, and a
+  decision row named it, but the window paragraph and the capability cell
+  that describe `count()` over a window did not, so an external audit read
+  the single-file SQL as a project promise. A refusal of a form that the
+  pages describe goes into those pages, with a test that names its detail,
+  in the commit that decides it.

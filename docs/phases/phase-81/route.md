@@ -771,8 +771,9 @@ commit. This record is also the midpoint's platform sample.
   failure, `test_two_processes_submitting_one_key_insert_it_once[duplicate]`
   in `tests/test_jobs_delivery_histories.py`, was the second writer's
   `STORE_BUSY` when its 5-second busy wait ran out; that owner's 11 cases
-  then passed in one rerun on 3.14.5 from 03:06:58Z to 03:08:16Z, and the
-  cause is not established. On CPython 3.13.13, with CPython 3.12.13 and
+  then passed in one rerun on 3.14.5 from 03:06:58Z to 03:08:16Z; P04 did
+  not establish the cause, which the [P16 record](#p16-record) gives. On
+  CPython 3.13.13, with CPython 3.12.13 and
   3.14.5 on `PATH`, the whole repository ran once from 02:43:27Z to
   03:05:39Z: 31,285 passed and 140 skipped. Both runs skipped the same 140
   cells, 139 that need PyArrow and one refused under its own policy. In the
@@ -2014,6 +2015,25 @@ benefit is the paired measure's below.
   Phase81 or, as for an undone P15, moves it to `0.3.0`. P16 also aligns
   the post-Phase68 interlude record, which still counts seven memoized
   checks.
+
+## P16 record
+
+P16 is the last Phase81 commit of batch 81-B, after 81-A, and its results
+are the [completion audit](completion-audit.md): the integrated acceptance
+of 81-A1 to 81-A10, the final qualification, the phase-end acquisition
+review, the ten-node profile's NOT_RUN, the Gate 2 durations, the lessons
+and the handoff to Phase82. Its P02 row records the state of the
+[P02 record](#p02-record)'s row 19 part, which closes with JF's J3; by the
+lead's ruling of 2026-11-28, P16 closes first if J3 has not closed when
+81-B seals; J3 had not, so that part moves to J3. Of the external audit of
+`0.2.2`, it documents a keyless `count()` window's project refusal with an
+asserting test in `tests/test_sql_windows.py`, and moves rows 1h and 6b to
+Phase82. It gives the cause of the [P04 record](#p04-record)'s CPython
+3.14.5 `STORE_BUSY`, the test's hand-off, and changes no product file for
+it. It aligns the LSP diagnostics contract's overlap messages that the
+[P03 record](#p03-record) left to P12 or P13 and moves the
+[P15 record](#p15-record)'s residual row to `0.3.0`, and the post-Phase68
+interlude record now counts P15's eighth memoized check.
 
 ## P17 record
 

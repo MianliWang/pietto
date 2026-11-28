@@ -1279,6 +1279,59 @@ def test_mysql_keeps_aggregate_windows_refused_before_its_database_evidence(
     ]
 
 
+@pytest.mark.parametrize(
+    ("frame", "code", "detail"),
+    (
+        ("", "PIE-B1004", "window_result_anchor_missing"),
+        (
+            "rows between unbounded preceding and unbounded following",
+            "PIE-B1004",
+            "window_result_anchor_missing",
+        ),
+        (
+            "range between unbounded preceding and current row",
+            "PIE-B1004",
+            "window_result_anchor_missing",
+        ),
+        (
+            "range between 1 preceding and current row",
+            "PIE-B1003",
+            "offset_range_requires_exactly_one_order_key",
+        ),
+    ),
+    ids=("unframed", "rows", "range", "range_offset"),
+)
+def test_a_count_window_without_keys_has_no_result_anchor_in_projects(
+    frame, code, detail
+):
+    """`count()` with no partition or order key, and with no frame, a ROWS
+    frame or a RANGE frame without an offset, gives its column no read to
+    stand on: project PostgreSQL refuses it, and `count(id)` stands on its
+    argument and emits. A RANGE offset is refused first for its missing
+    order key, `count(id)` too, and project MySQL refuses every such
+    aggregate window."""
+    body = (
+        "table result:\n    from rows\n    select:\n        id\n"
+        f"        n = count() window({frame})\n"
+    )
+    outcome = emit("postgres", body)
+    assert outcome.status == "BLOCKED"
+    assert [
+        (b["code"], b["subject"]["detail"], b["location"]["line"])
+        for b in public(outcome)["blockers"]
+    ] == [(code, detail, 12)]
+    mysql = emit("mysql", body)
+    assert [(b.code, b.detail) for b in mysql.blockers] == [
+        ("PIE-B1003", "window_aggregate_approved_non_support_on_mysql")
+    ]
+    anchored = emit("postgres", body.replace("count()", "count(id)"))
+    if code == "PIE-B1003":
+        assert [(b.code, b.detail) for b in anchored.blockers] == [(code, detail)]
+    else:
+        assert anchored.status == "VERIFIED", blockers(anchored)
+        assert re.search(rf"COUNT\({_COLUMN}\) OVER \(", sql_of(anchored))
+
+
 @pytest.mark.parametrize("legacy_cast", (False, True))
 def test_independent_readers_reject_decimal_sum_window_artifacts(
     tmp_path, monkeypatch, legacy_cast

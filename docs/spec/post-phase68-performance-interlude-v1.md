@@ -265,7 +265,9 @@ calls or threads (`src/pietto/_project/project_verification_scope.py`). An
 execution owner's `open` and each `__next__` always start a fresh scope. Seven
 pure structural verifiers consult the marks: the compiled root, query-block IR,
 SQL plan, compiled emission and requirement-report checks and the guard scope
-and preparation checks. Live, qualification, acceptance, storage, Arrow and
+and preparation checks; since [Phase81
+P15](../phases/phase-81/route.md#p15-record) an eighth, the project SQL plan
+check, does too. Live, qualification, acceptance, storage, Arrow and
 driver checks run on every call. Whenever a verification runs it runs
 completely, so diagnostic codes and their order are unchanged. A mutation of an
 already verified object inside one call is outside the fault model; a mutation
@@ -303,10 +305,10 @@ change between calls reports exactly `COMPILED_VALUE` and a swapped equal record
 `COMPILED_INPUT_CHANGED`; marks are success-only, identity-keyed and per thread
 (a context copied inside an open scope carries none), keep their subjects alive
 until the scope ends so no identity is reused inside it, and are gone after a
-return or raise; the memo inventory is exactly the seven checks, the scope names
+return or raise; the memo inventory is exactly the eight checks, the scope names
 are only ever imported plainly, and scopes open only at the declared entries and
 owner attempts, where each attempt starts fresh and its marks never reach the
-caller; marks hold only the verified carriers of the seven checks (compiled ones
+caller; marks hold only the verified carriers of the eight checks (compiled ones
 on these routes; the source guard path also marks its source scope and
 preparation), never a job-layer object the runtime tracks by weak reference; on
 every route, re-running each check that a hit skipped finds no failure; the two

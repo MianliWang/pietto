@@ -6449,6 +6449,16 @@ is `AVG(CAST(x AS pg_catalog.float8)) OVER (...)`, `count()` is
 `COUNT(*) OVER (...)`, and `min`, `max` and `count(x)` are the plain aggregate
 with `OVER`; a `Decimal` or `Float` `sum` or `avg` is PIE-B1004 and another
 argument outside the reviewed domain PIE-B1003, as for the grouped aggregate.
+A `count()` window with no partition or order key, and with no frame, a ROWS
+frame or a RANGE frame without an offset, gives its result column no read to
+stand on, so project PostgreSQL SQL refuses it with PIE-B1004
+(`window_result_anchor_missing`), while `count(x)` or `sum(x)` there stands
+on its argument and emits, and a single file emits it, unframed as
+`COUNT(*) OVER ()`. With no order key project PostgreSQL SQL refuses a RANGE
+offset first, for `count(x)` and `sum(x)` too, with PIE-B1003
+(`offset_range_requires_exactly_one_order_key`), and a GROUPS frame is
+PIE-S2104 at `check`. A SQLite project writes a keyless `count()` window in
+the default frame only ([SQLite projects](#sqlite-projects)).
 Project MySQL SQL refuses each aggregate window with PIE-B1003
 (`window_aggregate_approved_non_support_on_mysql`) until its real-database
 differential, except `count`, `min` and `max` in a statement that is one of
