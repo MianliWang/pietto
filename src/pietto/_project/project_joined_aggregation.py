@@ -24,6 +24,9 @@ from pietto._project.model import (
 from pietto._project.project_current_joins import (
     ProjectCurrentJoinRegion,
     compiled_forward_at_most_one,
+    compiled_grouped_input,
+    compiled_grouped_key_match,
+    compiled_historical_input,
     current_forward_at_most_one,
     current_grouped_key_match,
 )
@@ -5230,8 +5233,16 @@ def compiled_orphan_free_dependencies(ir, region, stage, arguments):
     def values(address, nulls, maybe):
         return answer(address, nulls, maybe)[0]
 
+    # Only an outer JOIN, or an INNER or LEFT JOIN onto a grouped input
+    # (`grouped_one`), gives an aggregate a dependency back.
     if not arguments or not any(
-        join.record.get("kind") in ("left", "right", "full") for join in region.joins
+        join.record.get("kind") in ("left", "right", "full")
+        or (
+            join.record.get("kind") == "inner"
+            and compiled_grouped_input(records, join.record.get("inputs")[1])
+            is not None
+        )
+        for join in region.joins
     ):
         return ()
     entries = []
@@ -5272,6 +5283,11 @@ def compiled_orphan_free_dependencies(ir, region, stage, arguments):
                         equated.setdefault(other[0], set()).add(other[1])
         pins = set()
         for use, ordinals in equated.items():
+            # A live binding pins only through a historical output: the
+            # fields of a materialized one are current fields of no class
+            # of that output.
+            if not compiled_historical_input(records, use):
+                continue
             properties = region.uses[use].producer.properties.relational
             if _holds_key(
                 properties,
@@ -5335,6 +5351,8 @@ def compiled_orphan_free_dependencies(ir, region, stage, arguments):
                 lambda held, use=right_address, properties=right_properties: _held_key(
                     properties, use, held
                 ),
+                kind in ("inner", "left")
+                and compiled_grouped_key_match(records, join.record, right_properties),
             )
         )
     predicates = []

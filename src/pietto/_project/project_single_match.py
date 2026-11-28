@@ -487,6 +487,7 @@ def _compiled_right_bounds(ir, address):
 
 
 def compiled_boundary_proofs(ir, address):
+    from pietto._project.project_current_joins import compiled_matched_keys
     from pietto._project.project_join_conditions import resolved_matching_keys
 
     records = ir.completed.root.records
@@ -494,6 +495,8 @@ def compiled_boundary_proofs(ir, address):
     join = records[address]
     right_use = records[join.get("inputs")[1]]
     right = by_address[right_use.get("producer")].properties.relational
+    # Only the keys that `key_matches` reaches prove a match (PL.61 (1)).
+    right_keys = compiled_matched_keys(records, right_use.address, right)
     proofs = []
     if join.get("equalities"):
         positions = tuple(
@@ -505,7 +508,7 @@ def compiled_boundary_proofs(ir, address):
             for c in right.value_classes
             if any(m.field_position in positions for m in c.members)
         )
-        keys = resolved_matching_keys(right.keys, matched)
+        keys = resolved_matching_keys(right_keys, matched)
         if keys:
             proofs.append(
                 CompiledSingleMatchProof(
@@ -534,7 +537,7 @@ def compiled_boundary_proofs(ir, address):
         call for call in predicate_calls(records, join) if call.get("role") == "on"
     )
     equalities = predicate_equalities(records, join)
-    for key in resolved_matching_keys(right.keys, predicate_matches):
+    for key in resolved_matching_keys(right_keys, predicate_matches):
         proofs.append(
             CompiledSingleMatchProof(
                 ProjectSingleMatchProofKind.MATCHED_KEY,

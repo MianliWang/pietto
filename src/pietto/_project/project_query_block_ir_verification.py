@@ -5725,11 +5725,18 @@ def verify_compiled_property_laws(root):
 
 
 def _compiled_join_inputs(root, operator, built):
+    from pietto._project.project_current_joins import (
+        compiled_historical_input,
+        compiled_join_input_properties,
+    )
+
     records = root.completed.root.records
     record = operator.record
     uses = tuple(records[a] for a in record.get("inputs"))
     parents = tuple(built[u.get("producer")] for u in uses)
-    left, right = (p.properties.relational for p in parents)
+    left, right = (
+        compiled_join_input_properties(records, u.address, built) for u in uses
+    )
     matched = []
     for side, incoming in enumerate((left, right)):
         positions = {
@@ -5745,7 +5752,13 @@ def _compiled_join_inputs(root, operator, built):
                 if any(m.field_position in positions for m in c.members)
             )
         )
-    left_keys, right_keys = _actual_key_signatures(left), _actual_key_signatures(right)
+    left_keys = _actual_key_signatures(left)
+    # Only the keys that `key_matches` reaches bound the right side (PL.61 (1)).
+    right_keys = (
+        _actual_key_signatures(right)
+        if compiled_historical_input(records, uses[1].address)
+        else ()
+    )
     forward = bool(matched[1]) and any(set(k[0]) <= set(matched[1]) for k in right_keys)
     reverse = bool(matched[0]) and any(set(k[0]) <= set(matched[0]) for k in left_keys)
     if record.get("law") == "current":

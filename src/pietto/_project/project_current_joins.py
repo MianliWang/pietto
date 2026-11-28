@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from pietto._project.model import ProjectRowFieldNullability
 from pietto._project.project_current_join_inputs import (
@@ -968,6 +968,99 @@ class CompiledPropertyInputUse:
     ref: object
 
 
+def compiled_historical_input(records, use) -> bool:
+    """Whether the live binding of one compiled JOIN input holds its relation
+    output as the base IR builds it (PL.61 (1)): only then does an `on` that
+    matches one of its keys prove a `key_matches` and pin it in an aggregate
+    region. Its relation is read from a source through module declarations'
+    rows that only filter or name input fields, with no `any(...)` value or
+    relationship call, and results without DISTINCT. A relation let, a
+    computed or `let` value, a window, a DISTINCT, an aggregate, a JOIN, a
+    set, VALUES or a table function on that way makes live completion
+    materialize the input after the `on`, so none of its keys reaches
+    `key_matches`, and a grouped input's own GROUP BY keys reach only
+    `grouped_one`."""
+    # Live completion materializes every owner with an `any(...)` value or a
+    # relationship call.
+    tested = {
+        records[r.get("read")].get("consumer")
+        if r.address.kind == "any_value"
+        else r.get("owner")
+        for r in records.values()
+        if r.address.kind in ("any_value", "predicate_call")
+    }
+    address = records[use].get("producer")
+    while address.kind != "source":
+        if address.kind not in ("row", "result"):
+            return False
+        record = records[address]
+        # A relation let's rows, captured ones included, are its block's.
+        if records[record.get("owner")].get("let") is not None:
+            return False
+        if address.kind == "row":
+            if (
+                record.get("stage") not in ("projection", "where")
+                or address in tested
+                or any(value.kind != "read" for value in record.get("values"))
+            ):
+                return False
+        elif record.get("distinct"):
+            return False
+        address = record.get("input")
+    return True
+
+
+def compiled_matched_keys(records, use, properties):
+    """The keys of one compiled JOIN input that an `on` can match as
+    `key_matches` do: only a historical input's (`compiled_historical_input`)."""
+    return properties.keys if compiled_historical_input(records, use) else ()
+
+
+def compiled_grouped_input(records, use):
+    """The GROUP BY aggregate of a compiled JOIN input whose own relation
+    groups its rows, or None. Live completion materializes such an input as
+    its groups (`ProjectCurrentInputGroupedContext`): their keys are those
+    `current_grouped_key_match` reads, and their grain leaves out the
+    dependency of each group on its source rows that the aggregate's own
+    grain keeps when the GROUP BY covers a key (PL.62 (3))."""
+    address = records[use].get("producer")
+    if address.kind == "source":
+        return None
+    owner = records[address].get("owner")
+    while (
+        address.kind in ("row", "window", "result")
+        and records[address].get("owner") == owner
+    ):
+        address = records[address].get("input")
+    if address.kind != "aggregate":
+        return None
+    record = records[address]
+    if record.get("owner") != owner or record.get("mode") != "grouped":
+        return None
+    return record
+
+
+def compiled_join_input_properties(records, use, built):
+    """One compiled JOIN input's properties as its live binding's JOIN reads
+    them: a grouped input (`compiled_grouped_input`) without the dependency
+    of its groups on their source rows."""
+    properties = built[records[use].get("producer")].properties.relational
+    aggregate = compiled_grouped_input(records, use)
+    if aggregate is None:
+        return properties
+    group = built[aggregate.address].properties.relational.grain.active
+    rows = built[aggregate.get("input")].properties.relational.grain.active
+    grain = properties.grain
+    kept = tuple(
+        item
+        for item in grain.dependencies
+        if (item.determinants, item.dependents) != (group, rows)
+    )
+    if len(kept) == len(grain.dependencies):
+        return properties
+    return replace(properties, grain=replace(grain, dependencies=kept))
+
+
 def _compiled_matched_classes(records, record, incoming, side):
     """The value classes of one input that a compiled JOIN's equalities match."""
     positions = tuple(
@@ -1006,12 +1099,25 @@ def _compiled_predicate_matched_classes(records, record, incoming, side):
 
 def compiled_forward_at_most_one(records, record, right) -> bool:
     """`current_forward_at_most_one` for a compiled JOIN: a key of its right
-    input is matched by the JOIN's equalities."""
+    input that `key_matches` can reach is matched by the JOIN's equalities."""
+    keys = compiled_matched_keys(records, record.get("inputs")[1], right)
     matched = _compiled_matched_classes(records, record, right, 1)
     predicate_matched = _compiled_predicate_matched_classes(records, record, right, 1)
-    return bool(resolved_matching_keys(right.keys, matched)) or bool(
-        resolved_matching_keys(right.keys, predicate_matched)
+    return bool(resolved_matching_keys(keys, matched)) or bool(
+        resolved_matching_keys(keys, predicate_matched)
     )
+
+
+def compiled_grouped_key_match(records, record, right) -> bool:
+    """`current_grouped_key_match` for a compiled JOIN: its `on` equalities
+    match every GROUP BY key of a grouped right input."""
+    if compiled_grouped_input(records, record.get("inputs")[1]) is None:
+        return False
+    matched = (
+        *_compiled_matched_classes(records, record, right, 1),
+        *_compiled_predicate_matched_classes(records, record, right, 1),
+    )
+    return bool(resolved_matching_keys(right.keys, matched))
 
 
 def _local_reverse_factor_groups(grain, introductions):
@@ -1058,7 +1164,9 @@ def compiled_local_reverse_sources(records, record, left, built, references):
             for group in properties.value_classes
             if any(member.field_position in positions for member in group.members)
         )
-        if resolved_matching_keys(properties.keys, matched):
+        if resolved_matching_keys(
+            compiled_matched_keys(records, use, properties), matched
+        ):
             introductions.add(references[use])
     return _local_reverse_factor_groups(left.grain, introductions)
 
@@ -1067,7 +1175,9 @@ def compiled_join_properties(completed, record, output, built, origin, reference
     """Bind compiled inputs to the existing current JOIN kernel."""
     records = completed.root.records
     uses = tuple(records[a] for a in record.get("inputs"))
-    left, right = (built[u.get("producer")].properties.relational for u in uses)
+    left, right = (
+        compiled_join_input_properties(records, u.address, built) for u in uses
+    )
     input_uses = tuple(CompiledPropertyInputUse(references[u.address]) for u in uses)
     kind = AuthoredJoinKind(record.get("kind"))
     named_left = uses[0].get("producer").kind != "join"
@@ -1085,8 +1195,9 @@ def compiled_join_properties(completed, record, output, built, origin, reference
 
     matched_left = _compiled_matched_classes(records, record, left, 0)
     matched_right = _compiled_matched_classes(records, record, right, 1)
+    right_keys = compiled_matched_keys(records, uses[1].address, right)
     forward_keys = (
-        resolved_matching_keys(right.keys, matched_right) if matched_right else ()
+        resolved_matching_keys(right_keys, matched_right) if matched_right else ()
     )
     reverse_keys = (
         resolved_matching_keys(left.keys, matched_left) if matched_left else ()
@@ -1095,7 +1206,7 @@ def compiled_join_properties(completed, record, output, built, origin, reference
         set(k.determinants) == set(matched_left) for k in left.keys
     )
     predicate_forward_keys = resolved_matching_keys(
-        right.keys, _compiled_predicate_matched_classes(records, record, right, 1)
+        right_keys, _compiled_predicate_matched_classes(records, record, right, 1)
     )
     predicate_reverse_keys = resolved_matching_keys(
         left.keys, _compiled_predicate_matched_classes(records, record, left, 0)

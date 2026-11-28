@@ -3478,8 +3478,8 @@ def test_sound_joined_aggregates_replay_and_bind_their_live_template(
     """D-11 and B14: MIN, MAX and COUNT DISTINCT over JOINs that repeat rows,
     a count of a LEFT JOIN's many side, an anti-join through a never-None
     field and a JOIN on every GROUP BY key of a grouped query build, load and
-    replay from compiled input, and their live template renders the emitted
-    SQL."""
+    replay from compiled input with the live facts, and their live template
+    renders the emitted SQL."""
     joins, aggregates = JOINED_AGGREGATES[name]
     item = emission.join_witness(
         target,
@@ -3498,24 +3498,491 @@ def test_sound_joined_aggregates_replay_and_bind_their_live_template(
     assert original.artifact is not None
     sql = original.artifact.rendered.sql
     assert b" LEFT JOIN " in sql and b" GROUP BY " in sql
-    if name == "grouped_key":
-        # A compiled JOIN also reads a grouped input's GROUP BY key as a key
-        # its `on` matches, which the live `on` proof does not reach (0.1.8
-        # already replays more keys, FDs and grain for a plain JOIN on such a
-        # key). Here the replayed grain gains the dependency lhs -> g, and the
-        # aggregate evidence's common grain gains the candidate lhs and turns
-        # ambiguous instead of unique, so only the SQL is compared.
-        built = build_compiled(original.artifact)
-        loaded = load_compiled(
-            built.payload,
-            expected_pin=built.pin,
-            accepted_producer=built.producer,
-            accepted_compatibility=built.compatibility,
-        )
-        assert emit_compiled(loaded, ()).rendered.sql == sql
-    else:
-        _compare(original.artifact)
+    _compare(original.artifact)
     _live(original.artifact)
+
+
+DERIVED_INPUT_HEADER = (
+    JOINED_AGGREGATE_HEADER
+    + """query per_id:
+    from rhs
+    group by:
+        id
+    select:
+        id
+        n = count()
+query per_pair:
+    from rhs
+    group by:
+        key
+        id
+    select:
+        key
+        id
+        n = count()
+query over_id:
+    from per_id
+    select:
+        id
+        n
+query joined:
+    from rhs
+    let l = lhs
+    inner join l on l.id == rhs.key
+    select:
+        id = rhs.id
+        key = rhs.key
+query computed:
+    from rhs
+    select:
+        id
+        c = id >= 2
+query filtered:
+    from rhs
+    where id > 2
+    select:
+        id
+        key
+    order by:
+        id
+    limit 5
+query let_rows:
+    from rhs
+    let d = id
+    select:
+        id
+        key
+query windowed:
+    from rhs
+    select:
+        id
+        rn = row_number() window(order by id)
+query distinct_rows:
+    from rhs
+    select distinct:
+        id
+        key
+query any_rows:
+    from rhs
+    where any(p.id == rhs.key for p in lhs)
+    select:
+        id
+        key
+query over_any:
+    from any_rows
+    select:
+        id
+        key
+"""
+)
+# A relationship call over the shape of rhs, which the guarded witness below
+# changes.
+_RELATED_INPUT = """relationship key_to_id(a: Row, b: Row):
+    a.key == b.id
+query related:
+    from rhs
+    where key_to_id(rhs, rhs)
+    select:
+        id
+        key
+"""
+_DERIVED_SELECT = "    select:\n        a = lhs.id\n        b = {}\n"
+_DERIVED_COUNTS = (
+    "    group by lhs.{}\n    select:\n        k = lhs.{}\n"
+    "        n = count(lhs.id)\n        m = count(g.n)\n"
+)
+# JOINs onto inputs that live completion materializes, so that a live `on`
+# matches none of their keys (PL.61 (1)), and onto a filtered query, whose
+# keys it does match. A grouped input's GROUP BY keys reach only an
+# aggregate's fan-out proof.
+DERIVED_JOINS = {
+    **{
+        f"grouped_{kind}": (
+            f"    let g = per_key\n    {kind} join g on g.key == lhs.key\n"
+            + _DERIVED_SELECT.format("g.n")
+        )
+        for kind in ("inner", "left", "right", "full")
+    },
+    # GROUP BY a key: the groups determine their source rows.
+    "grouped_unique": "    let g = per_id\n    inner join g on g.id == lhs.key\n"
+    + _DERIVED_SELECT.format("g.n"),
+    "grouped_pair": (
+        "    let g = per_pair\n    inner join g on lhs.id == g.id and lhs.key == g.key\n"
+        + _DERIVED_SELECT.format("g.n")
+    ),
+    "over_grouped": "    let r = over_id\n    left join r on r.id == lhs.key\n"
+    + _DERIVED_SELECT.format("r.n"),
+    "joined_query": "    let r = joined\n    inner join r on r.id == lhs.key\n"
+    + _DERIVED_SELECT.format("r.id"),
+    # A `let`, a computed value, a WHERE `any(...)` or relationship call, a
+    # window or a DISTINCT also materializes the input after the `on`; a
+    # filter, an order and a limit do not.
+    "computed_query": "    let r = computed\n    inner join r on r.id == lhs.key\n"
+    + _DERIVED_SELECT.format("r.c"),
+    "filtered_query": "    let r = filtered\n    left join r on r.id == lhs.key\n"
+    + _DERIVED_SELECT.format("r.key"),
+    "let_query": "    let r = let_rows\n    inner join r on r.id == lhs.key\n"
+    + _DERIVED_SELECT.format("r.key"),
+    "windowed_query": "    let r = windowed\n    inner join r on r.id == lhs.key\n"
+    + _DERIVED_SELECT.format("r.rn"),
+    "distinct_query": "    let r = distinct_rows\n    left join r on r.id == lhs.key\n"
+    + _DERIVED_SELECT.format("r.key"),
+    "any_query": "    let r = any_rows\n    inner join r on r.id == lhs.key\n"
+    + _DERIVED_SELECT.format("r.key"),
+    "over_any_query": "    let r = over_any\n    left join r on r.id == lhs.key\n"
+    + _DERIVED_SELECT.format("r.key"),
+    "related_query": "    let r = related\n    inner join r on r.id == lhs.key\n"
+    + _DERIVED_SELECT.format("r.key"),
+    # A relation let's block is materialized too; `result` declares it before
+    # it reads lhs.
+    "let_block": (
+        "    let kids:\n        from rhs\n"
+        "        select:\n            id\n            key\n"
+        "    from lhs\n    inner join kids on kids.id == lhs.key\n"
+        + _DERIVED_SELECT.format("kids.key")
+    ),
+    # A later JOIN's local reverse source is no grouped input's key.
+    "chain_local": (
+        "    let g = per_key\n    inner join g on g.key == lhs.key\n"
+        "    let r = rhs\n    inner join r on r.key == g.key\n"
+        + _DERIVED_SELECT.format("r.id")
+    ),
+    # `grouped_one` for an INNER JOIN, and the replay that 0.2.2 refused.
+    "grouped_counts": "    let g = per_key\n    inner join g on g.key == lhs.id\n"
+    + _DERIVED_COUNTS.format("key", "key"),
+    "unique_inner_counts": "    let g = per_id\n    inner join g on g.id == lhs.key\n"
+    + _DERIVED_COUNTS.format("id", "id"),
+    "unique_left_counts": "    let g = per_id\n    left join g on g.id == lhs.key\n"
+    + _DERIVED_COUNTS.format("id", "id"),
+    "pair_counts": (
+        "    let g = per_pair\n    inner join g on g.key == lhs.key and g.id == lhs.id\n"
+        + _DERIVED_COUNTS.format("key", "key")
+    ),
+    "right_unique_counts": (
+        "    let g = per_id\n    right join g on g.id == lhs.key\n"
+        "    group by g.id\n    select:\n        k = g.id\n        n = count(lhs.id)\n"
+    ),
+    # No `grouped_one` where the `on` matches a value of a grouped input, or
+    # only some of its GROUP BY keys.
+    "grouped_value_max": (
+        "    let g = per_key\n    inner join g on g.n == lhs.key\n"
+        "    group by lhs.id\n    select:\n        k = lhs.id\n"
+        "        n = max(lhs.id)\n        m = max(g.n)\n"
+    ),
+    "grouped_value_by_right": (
+        "    let g = per_key\n    left join g on g.n == lhs.key\n"
+        "    group by g.key\n    select:\n        k = g.key\n        n = count(lhs.id)\n"
+    ),
+    "grouped_part_max": (
+        "    let g = per_pair\n    inner join g on g.id == lhs.key\n"
+        "    group by lhs.id\n    select:\n        k = lhs.id\n"
+        "        n = max(lhs.id)\n        m = max(g.n)\n"
+    ),
+    # The left input's image too: a FROM input grouped by a key keeps no
+    # dependency of its groups on their source rows.
+    "from_grouped_unique": (
+        "    from per_id\n    let s = lhs\n    inner join s on s.id == per_id.id\n"
+        "    select:\n        a = per_id.id\n        b = s.key\n"
+    ),
+    "from_grouped_counts": (
+        "    from per_id\n    let s = lhs\n    left join s on s.id == per_id.id\n"
+        "    group by per_id.id\n    select:\n        k = per_id.id\n"
+        "        n = count(s.id)\n"
+    ),
+    # An outer JOIN's left side determines a joined query's rows only where
+    # `check` proves it, WHERE holding its key included.
+    "right_joined_counts": (
+        "    let r = joined\n    right join r on r.id == lhs.key\n"
+        "    group by r.id\n    select:\n        k = r.id\n        n = count(lhs.id)\n"
+    ),
+    # Only a historical input that an `on` matches pins a later JOIN's rows:
+    # a joined or grouped one does not.
+    **{
+        f"pinned_{name}": (
+            f"    let r = {query}\n    inner join r on r.{key} == lhs.key\n"
+            f"    let p = rhs\n    left join p on p.key == r.{key}\n"
+            "    group by lhs.id\n    select:\n        k = lhs.id\n"
+            "        n = count(p.id)\n"
+        )
+        for name, query, key in (
+            ("filtered", "filtered", "id"),
+            ("grouped", "per_key", "key"),
+            ("unique", "per_id", "id"),
+        )
+    },
+    "pinned_joined": (
+        "    let r = joined\n    inner join r on r.id == lhs.key\n"
+        "    let p = rhs\n    left join p on p.key == r.id\n"
+        "    group by lhs.id\n    select:\n        k = lhs.id\n"
+        "        n = max(p.id)\n        m = min(r.id)\n"
+    ),
+    "full_joined_held": (
+        "    let r = joined\n    full join r on r.id == lhs.key\n    where r.id == 1\n"
+        "    group by r.id\n    select:\n        k = r.id\n        n = count(lhs.id)\n"
+    ),
+}
+
+
+def _join_signatures(plan_joins, operators):
+    """Each JOIN's classes, keys, FDs and grain, live or compiled, in order."""
+    from pietto._project.project_query_block_ir_verification import (
+        _actual_fd_signatures,
+        _actual_key_signatures,
+        _class_signatures,
+    )
+
+    def grain(value):
+        positions = {factor.identity: i for i, factor in enumerate(value.factors)}
+        return (
+            value.state.value,
+            tuple(positions[f] for f in value.active),
+            tuple(
+                (
+                    tuple(positions[f] for f in d.determinants),
+                    tuple(positions[f] for f in d.dependents),
+                )
+                for d in value.dependencies
+            ),
+        )
+
+    return tuple(
+        (
+            _class_signatures(p),
+            _actual_key_signatures(p),
+            _actual_fd_signatures(p),
+            grain(p.grain),
+        )
+        for p in (*(j.properties for j in plan_joins), *operators)
+    )
+
+
+def _derived_result(name):
+    """`query result:` with the JOIN of `DERIVED_JOINS[name]`, which reads lhs
+    unless it names its own FROM input, after the relation lets it declares
+    first, if any."""
+    body = DERIVED_JOINS[name]
+    own_from = re.search(r"^    from ", body, re.MULTILINE)
+    return "query result:\n" + ("" if own_from else "    from lhs\n") + body
+
+
+def _derived_artifact(directory, target, name):
+    item = emission.join_witness(
+        target,
+        {
+            "main.pietto": DERIVED_INPUT_HEADER.format(target=target)
+            + _RELATED_INPUT
+            + _derived_result(name)
+        },
+    )
+    _, original = emission.build_case(
+        directory, item["source"], item["contract"], item["policy"]
+    )
+    assert original.status == "VERIFIED", original.blockers
+    assert original.artifact is not None
+    return original.artifact
+
+
+@pytest.mark.parametrize(
+    "target,name",
+    [
+        (target, name)
+        for target in ("postgres", "mysql")
+        for name in DERIVED_JOINS
+        if target == "postgres" or "full" not in name
+    ],
+)
+def test_joins_onto_derived_inputs_replay_their_live_facts(tmp_path, target, name):
+    """PL.61 (1): the replay rebuilds each JOIN's keys, FDs and grain, each
+    aggregate's orphan-free dependencies, the aggregate evidence and the
+    selected output by the live law for the JOINs of `DERIVED_JOINS`, and an
+    aggregate over a JOIN onto a query grouped by a key replays (PL.62
+    (3))."""
+    from pietto._project.project_joined_aggregation import (
+        ProjectConcreteJoinedAggregation,
+        compiled_orphan_free_dependencies,
+        orphan_free_dependencies,
+    )
+
+    artifact = _derived_artifact(tmp_path, target, name)
+    candidate = _compare(artifact)
+    live = artifact.request.plan.joins
+    compiled = tuple(o for o in candidate.request.plan.ir.operators if o.kind == "join")
+    assert len(live) == len(compiled)
+    signatures = _join_signatures(
+        live, tuple(o.properties.relational for o in compiled)
+    )
+    assert signatures[: len(live)] == signatures[len(live) :]
+
+    def dependencies(items, grain):
+        positions = {factor.identity: i for i, factor in enumerate(grain.factors)}
+        return tuple(
+            (
+                tuple(positions[f] for f in d.determinants),
+                tuple(positions[f] for f in d.dependents),
+            )
+            for d in items
+        )
+
+    records = candidate.request.plan.ir.completed.root.records
+    sources = tuple(
+        source
+        for source in (a.authority.source for a in artifact.request.plan.aggregations)
+        if type(source) is ProjectConcreteJoinedAggregation
+    )
+    assert tuple(
+        dependencies(
+            orphan_free_dependencies(occurrence),
+            source.input_filter.joined_semantics.multifact_region.final_properties.relational.grain,
+        )
+        for source in sources
+        for occurrence in source.aggregates
+    ) == tuple(
+        dependencies(
+            compiled_orphan_free_dependencies(
+                candidate.request.plan.ir,
+                evidence.region,
+                evidence.stage,
+                records[value].get("arguments"),
+            ),
+            evidence.region.final_properties.grain,
+        )
+        for evidence in candidate.request.plan.aggregate_evidence
+        for value in evidence.stage.record.get("values")
+    )
+    _live(artifact)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    "name",
+    ("grouped_inner", "grouped_unique", "over_grouped", "chain_local", "any_query"),
+)
+def test_a_join_onto_a_materialized_input_replays_its_single_match_as_live(
+    tmp_path, target, name
+):
+    """A requested single match onto a grouped query's GROUP BY key, onto a
+    query read from one or onto a key of a query that WHERE filters with
+    `any(...)` is unproved live (PIE-S2337), so its replay keeps the
+    obligation and the downstream guard requirement."""
+    from _pietto_execution_guard_cases import planned
+    from pietto._project.project_guard_preparation import prepare_guarded
+
+    # The witness header declares lhs and rhs without a key; `any_query`
+    # reads rhs with its key `id`, which its `on` matches.
+    queries = DERIVED_INPUT_HEADER.format(target=target).split(
+        f'source rhs: Row = {target}.table("rhs")\n', 1
+    )[1]
+    verified, contract = planned(
+        tmp_path / name,
+        target,
+        queries + _derived_result(name),
+        right_unique=name == "any_query",
+    )
+    guarded = prepare_guarded(verified, contract)
+    built = build_compiled(guarded.artifact, guarded=guarded)
+    loaded = load_compiled(
+        built.payload,
+        expected_pin=built.pin,
+        accepted_producer=built.producer,
+        accepted_compatibility=built.compatibility,
+    )
+    candidate = emit_compiled(loaded, ())
+    assert candidate.rendered.sql == guarded.artifact.rendered.sql
+
+    def states(plan):
+        return tuple(
+            (
+                item.assessment.state.value,
+                len(item.assessment.proofs),
+                item.downstream_enforcement_required,
+            )
+            for item in plan.single_matches
+        )
+
+    expected = states(guarded.artifact.request.plan)
+    assert expected and all(state[2] for state in expected)
+    assert states(candidate.request.plan) == expected
+    _compare_requirements(guarded.artifact, candidate)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_replayed_join_onto_a_grouped_input_refuses_the_wider_facts(tmp_path, target):
+    """The facts a compiled JOIN onto a query grouped by a key derived
+    before PL.61 (1) is replayed by its law are refused: the right input's
+    GROUP BY key as a key the `on` matches, and the dependency of the groups
+    on their source rows (PL.62 (3))."""
+    from dataclasses import replace
+    from pietto._project.project_compiled_schema import CompiledError
+    from pietto._project.project_grain import ProjectGrainDependencyFact
+    from pietto._project.project_ir_relational_properties import (
+        ProjectIROutputCandidateKey,
+        _frontier,
+    )
+    from pietto._project.project_query_block_ir_verification import (
+        verify_compiled_join_grain,
+        verify_compiled_property_laws,
+    )
+
+    artifact = _derived_artifact(tmp_path, target, "grouped_unique")
+    built = build_compiled(artifact)
+    loaded = load_compiled(
+        built.payload,
+        expected_pin=built.pin,
+        accepted_producer=built.producer,
+        accepted_compatibility=built.compatibility,
+    )
+    ir = emit_compiled(loaded, ()).request.plan.ir
+    verify_compiled_property_laws(ir)
+    (operator,) = tuple(o for o in ir.operators if o.kind == "join")
+    parents = {item.record.address: item for item in ir.operators}
+    verify_compiled_join_grain(ir, operator, parents)
+    properties = operator.properties.relational
+    grain = properties.grain
+    # lhs, rhs and the groups of per_id: lhs -> groups, groups -> rhs.
+    lhs, rows, groups = (factor.identity for factor in grain.factors)
+    assert grain.active == (lhs, groups)
+    for extra in (
+        ProjectGrainDependencyFact(determinants=(lhs,), dependents=(groups,)),
+        ProjectGrainDependencyFact(determinants=(groups,), dependents=(rows,)),
+    ):
+        assert extra not in grain.dependencies
+        forged = replace(
+            operator,
+            properties=replace(
+                operator.properties,
+                relational=replace(
+                    properties,
+                    grain=replace(grain, dependencies=(*grain.dependencies, extra)),
+                ),
+            ),
+        )
+        with pytest.raises(
+            CompiledError, match="^COMPILED_PROPERTY_JOIN_DEPENDENCIES$"
+        ):
+            verify_compiled_join_grain(ir, forged, parents)
+    (left_key,) = tuple(key for key in properties.keys if len(key.determinants) == 2)
+    narrow = ProjectIROutputCandidateKey(
+        output=left_key.output,
+        determinants=left_key.determinants[:1],
+        strength=left_key.strength,
+        supports=left_key.supports,
+    )
+    forged = replace(
+        operator,
+        properties=replace(
+            operator.properties,
+            relational=replace(properties, keys=_frontier((narrow,))),
+        ),
+    )
+    with pytest.raises(CompiledError, match="^COMPILED_PROPERTY_KEY_FD_DERIVATION$"):
+        verify_compiled_property_laws(
+            replace(
+                ir,
+                operators=tuple(
+                    forged if item is operator else item for item in ir.operators
+                ),
+            )
+        )
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))

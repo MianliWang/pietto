@@ -469,7 +469,12 @@ _COMPILED_JOIN_DERIVATIONS = {
     "project_current_joins": {
         "compiled_join_properties",
         "compiled_forward_at_most_one",
+        "compiled_grouped_key_match",
         "compiled_local_reverse_sources",
+        "compiled_historical_input",
+        "compiled_matched_keys",
+        "compiled_grouped_input",
+        "compiled_join_input_properties",
         "_compiled_matched_classes",
         "_compiled_predicate_matched_classes",
     },
@@ -494,6 +499,7 @@ _COMPILED_JOIN_DERIVATIONS = {
         "verify_compiled_region",
         "verify_compiled_grain_comparison",
     },
+    "project_sql_plan_verification": {"_verify_compiled_match_inventory"},
     "project_single_match": {
         "compiled_boundary_proofs",
         "assess_compiled_requests",
