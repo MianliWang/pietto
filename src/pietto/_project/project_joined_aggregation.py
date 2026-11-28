@@ -3170,16 +3170,28 @@ def unmatched_only_joins(aggregate: ProjectJoinedAggregateOccurrence) -> frozens
     )
 
 
-def aggregate_grain_index(
+def aggregate_closure(
     index: ProjectGrainDependencyIndex,
     dependencies: tuple[ProjectGrainDependencyFact, ...],
-) -> ProjectGrainDependencyIndex:
-    """The region's dependency index with one aggregate's own dependencies."""
+    seed: ProjectGrainFactorSet,
+    active: tuple[ProjectGrainFactorIdentity, ...],
+) -> ProjectGrainFactorSet:
+    """The active factors of the final grain that ``seed`` determines through
+    the region's dependency index and one aggregate's own dependencies. A
+    dependency may lead through a factor the final grain keeps inactive, as a
+    group of a query grouped by a unique key determines its source row, read
+    through a query over that one; the aggregate's contextual grain keeps the
+    active ones."""
 
-    if not dependencies:
-        return index
-    return _compile_grain_dependency_index(
-        index.universe, (*index.facts, *dependencies)
+    if dependencies:
+        index = _compile_grain_dependency_index(
+            index.universe, (*index.facts, *dependencies)
+        )
+    closure = grain_dependency_closure(index, seed)
+    kept = frozenset(active)
+    return ProjectGrainFactorSet(
+        universe=closure.universe,
+        factors=tuple(factor for factor in closure.factors if factor in kept),
     )
 
 
@@ -3300,12 +3312,11 @@ class ProjectJoinedAggregateGrainLinkage:
             self.final_grain.active,
             (*self.argument_factors, *self.group_protection_factors),
         )
-        expected_closure = grain_dependency_closure(
-            aggregate_grain_index(
-                self.multifact_region.grain_index,
-                orphan_free_dependencies(self.aggregate),
-            ),
+        expected_closure = aggregate_closure(
+            self.multifact_region.grain_index,
+            orphan_free_dependencies(self.aggregate),
             self.combined_seed,
+            self.final_grain.active,
         )
         if (
             self.multifact_region
@@ -3432,8 +3443,8 @@ def _build_grain_linkages(
             (*argument_factors, *protection_factors),
         )
         seed = multifact._factor_set(index, combined)
-        closure = grain_dependency_closure(
-            aggregate_grain_index(index, orphan_free_dependencies(aggregate)), seed
+        closure = aggregate_closure(
+            index, orphan_free_dependencies(aggregate), seed, final_grain.active
         )
         contextual = multifact.ProjectFactContextualGrain(
             authority=final_grain,
@@ -5600,12 +5611,11 @@ def build_compiled_aggregate_evidence(ir):
             )
             combined = _ordered_factors(grain.active, (*argument_factors, *protected))
             seed = multifact._factor_set(index, combined)
-            closure = grain_dependency_closure(
-                aggregate_grain_index(
-                    index,
-                    compiled_orphan_free_dependencies(ir, region, stage, arguments),
-                ),
+            closure = aggregate_closure(
+                index,
+                compiled_orphan_free_dependencies(ir, region, stage, arguments),
                 seed,
+                grain.active,
             )
             contextual = multifact.ProjectFactContextualGrain(
                 authority=grain,
@@ -5830,14 +5840,13 @@ def verify_compiled_aggregate_evidence(
                 and linkage.final_grain is grain,
                 "AGGREGATE_LINKAGE_ROOT",
             )
-            closure = grain_dependency_closure(
-                aggregate_grain_index(
-                    index,
-                    compiled_orphan_free_dependencies(
-                        ir, region, stage, record.get("arguments")
-                    ),
+            closure = aggregate_closure(
+                index,
+                compiled_orphan_free_dependencies(
+                    ir, region, stage, record.get("arguments")
                 ),
                 linkage.combined_seed,
+                grain.active,
             )
             need(
                 linkage.closure.universe is index.universe

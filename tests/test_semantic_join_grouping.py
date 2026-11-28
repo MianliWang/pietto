@@ -3023,6 +3023,95 @@ def test_an_aggregate_argument_that_reads_no_joined_field_is_pie_s2315(
     ]
 
 
+_OVER_GROUPED_SOURCE = """shape Row:
+    id: Int
+    key: Int | None
+    row_key = unique(id)
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+query per_id:
+    from rhs
+    group by:
+        id
+    select:
+        id
+        n = count()
+query over_id:
+    from per_id
+    select:
+        id
+        n
+"""
+
+
+@pytest.mark.parametrize("kind", ("inner", "left", "right", "full"))
+def test_an_aggregate_over_a_query_over_a_grouped_one_keeps_active_factors(
+    tmp_path: Path, kind: str
+) -> None:
+    """`over_id` reads `per_id`, grouped by a unique key, and keeps the
+    dependency of its groups on their source rows, which the JOIN's grain
+    keeps inactive: an aggregate's grain passes through them and keeps the
+    active factors. So over a JOIN of any kind onto it, grouped by the left
+    key, `count(r.n)`, `count()` and `max(r.n)` read the JOIN's full grain
+    and need no fan-out proof, as over the same JOIN onto `per_id` (before:
+    `check --project` raised `ValueError`). No `on` matches a key of
+    `over_id`, so `count(lhs.id)` stays PIE-S2333."""
+    aggregates = "        m = count(r.n)\n        c = count()\n        x = max(r.n)\n"
+    for name, extra, expected in (
+        ("over_id", "", []),
+        ("per_id", "", []),
+        (
+            "over_id",
+            "        n = count(lhs.id)\n",
+            [
+                "Project relation semantic completion is unavailable: result "
+                "(an aggregate may read rows repeated by JOIN r; use `any(...)` "
+                "for an input that only filters rows, or aggregate in a "
+                "separate query first)"
+            ],
+        ),
+    ):
+        root = tmp_path / f"{name}{len(extra)}"
+        root.mkdir()
+        (root / "pietto.toml").write_text(
+            'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n',
+            encoding="utf-8",
+        )
+        body = (
+            f"query result:\n    from lhs\n    let r = {name}\n"
+            f"    {kind} join r on r.id == lhs.key\n"
+            "    group by lhs.id\n    select:\n        k = lhs.id\n"
+        )
+        (root / "main.pietto").write_text(
+            _OVER_GROUPED_SOURCE + body + aggregates + extra, encoding="utf-8"
+        )
+        completed = build_project_completed_semantic_result(
+            build_empty_project_semantic_result(check_project_parse_only(root))
+        )
+        assert [d.message for d in completed.diagnostics] == expected, name
+        if expected:
+            continue
+        assert type(completed) is ProjectConcreteCompletedSemanticResult
+        (result,) = (
+            result
+            for tail in completed.effective_outputs.current_tails
+            for result in tail.window_set.aggregation_set.results
+            if result.input_filter.entry.owner.identity.declared_name == "result"
+        )
+        assert type(result) is aggregation.ProjectConcreteJoinedAggregation
+        assert len(result.grain_linkages) == 3
+        for linkage in result.grain_linkages:
+            assert linkage.contextual_grain.factors == linkage.final_grain.active
+            assert linkage.multiplicity_exposures == ()
+        # Only over `over_id` do the active groups determine an inactive factor.
+        grain = result.grain_linkages[0].final_grain
+        active = set(grain.active)
+        assert any(
+            set(fact.determinants) <= active and not set(fact.dependents) <= active
+            for fact in grain.dependencies
+        ) is (name == "over_id")
+
+
 _JOINED_STAGE_SOURCE = """shape Point:
     code: Text
 shape T:

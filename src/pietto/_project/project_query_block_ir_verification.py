@@ -3724,11 +3724,11 @@ def _check_current_aggregate_result(result, readiness) -> None:
             raise ValueError(
                 "Current aggregate grain link lost its exact roots or seed."
             )
-        closure = grain.grain_dependency_closure(
-            joined_aggregation.aggregate_grain_index(
-                index, _current_orphan_dependencies(aggregate, keys, region)
-            ),
+        closure = joined_aggregation.aggregate_closure(
+            index,
+            _current_orphan_dependencies(aggregate, keys, region),
             link.combined_seed,
+            basis.active,
         )
         context, full = link.contextual_grain, link.final_comparison.right
         if not (

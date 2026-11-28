@@ -3612,6 +3612,17 @@ DERIVED_JOINS = {
     ),
     "over_grouped": "    let r = over_id\n    left join r on r.id == lhs.key\n"
     + _DERIVED_SELECT.format("r.n"),
+    # Its groups determine their source rows, outside the JOIN's active
+    # factors; an aggregate's grain keeps the active ones (before: `check`
+    # raised `ValueError`).
+    **{
+        f"over_grouped_{kind}_counts": (
+            f"    let r = over_id\n    {kind} join r on r.id == lhs.key\n"
+            "    group by lhs.id\n    select:\n        k = lhs.id\n"
+            "        m = count(r.n)\n        c = count()\n        x = max(r.n)\n"
+        )
+        for kind in ("inner", "left", "right", "full")
+    },
     "joined_query": "    let r = joined\n    inner join r on r.id == lhs.key\n"
     + _DERIVED_SELECT.format("r.id"),
     # A `let`, a computed value, a WHERE `any(...)` or relationship call, a
@@ -3850,6 +3861,55 @@ def test_joins_onto_derived_inputs_replay_their_live_facts(tmp_path, target, nam
         for value in evidence.stage.record.get("values")
     )
     _live(artifact)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_an_aggregate_over_a_query_over_a_grouped_one_replays_beside_it(
+    tmp_path, target
+):
+    """Beside a query that joins `per_id` itself, `compile_query` compiles an
+    aggregate over a JOIN onto `over_id`, and its bundle loads with the
+    emitted SQL (before: PIE-R1999, as its replay raised `ValueError`)."""
+    from pietto.execution import compile_query, export_bundle, load_bundle
+
+    item = emission.join_witness(
+        target,
+        {
+            "main.pietto": DERIVED_INPUT_HEADER.format(target=target)
+            + "query direct:\n    from lhs\n    let g = per_id\n"
+            "    inner join g on g.id == lhs.key\n"
+            + _DERIVED_SELECT.format("g.n")
+            + _derived_result("over_grouped_inner_counts")
+        },
+    )
+    _, original = emission.build_case(
+        tmp_path / "build", item["source"], item["contract"], item["policy"]
+    )
+    assert original.status == "VERIFIED", original.blockers
+    assert original.artifact is not None
+    directory = tmp_path / "project"
+    directory.mkdir()
+    (directory / "pietto.toml").write_text(emission.CONFIG, encoding="utf-8")
+    for name, text in item["source"].items():
+        (directory / name).write_text(text, encoding="utf-8")
+    (directory / "contract.json").write_text(item["contract"], encoding="utf-8")
+    bundle = export_bundle(
+        compile_query(
+            directory,
+            module="main.pietto",
+            kind="query",
+            name="result",
+            dialect=target,
+            emission_contract="contract.json",
+        )
+    )
+    loaded = load_bundle(
+        bundle.payload,
+        expected_pin=bundle.pin,
+        accepted_producer=bundle.producer,
+        accepted_compatibility=bundle.compatibility,
+    )
+    assert loaded._template.artifact.rendered.sql == original.artifact.rendered.sql
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
