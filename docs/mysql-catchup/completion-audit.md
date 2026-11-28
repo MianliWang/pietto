@@ -356,6 +356,25 @@ with the repair of the language reference, its D77.50 promotions and its
 review, and the P49 cross-check, were not booked when this audit was
 written; the post-release documentation commit records E4B's final use.
 
+The records commit that follows the catch-up of both ledgers (PL.97)
+records E4B's final use. The catch-up of 2026-11-27 booked the draft of
+E4B's part of these records and the final restack with the repair of the
+language reference, its D77.50 check and its review, counted as above.
+F is pytest launches, the ledger's unit, counted for every E4B lane
+whose records survive as MC's use is below; the lanes of 2026-11-17 and
+2026-11-18, whose records went with the old disk, keep their booked F15.
+So counted, F's first two raises fell due earlier than the date above,
+F passed 80% of its figure three more times, and PL.15 raised it to 945,
+1,417 and 2,125; the ledger books each raise when it fell due, and the
+lead reports them to the owner afterwards. E4B's final use is at most
+C38, with about F1,419, about D19,898 and S2, or 43%, 67%, 70% and 29%
+of `C89/F2,125/D28,350/S7`; its F, like MC's below, is a lower bound of
+the launches. No ceiling was reached, and no figure reached 80% of its
+raised value. The later restacks of E4B, each with its D77.50
+check, in the release's assembly and in its repairs, and the P49
+cross-check in the release's dry runs, ran in the release's and MC's
+lanes and are not in E4B's ledger.
+
 ### E4B's handoff
 
 - **Opened.** 31 (operator, position) pairs in 93 (operator, position,
@@ -519,6 +538,82 @@ the repair of E4's cell.
   batch head after the push; the post-release documentation commit
   records it.
 
+The ten-node profile, which the records commit after the ledgers'
+catch-up adds (PL.97), reads the natural exact-head CI `45985686662` of
+`83e5dcd7`, which ran from 10:52:02Z to 11:32:24Z on 2026-11-27
+(2,422 s); its 21 jobs took 14,232 s in all (jobs API, start to completion,
+without queueing), and the longest was Windows 3.12 at 2,420 s. Its
+health was read on 2026-11-27 from 18:44Z to 18:45Z through the owner's
+GitHub CLI login, with read-only requests: the 15 `ci-health` artifacts
+match the digests and sizes that the API lists, the workflow summary
+passes `verify_workflow_health` of that head's `scripts/ci_workloads.py`
+with the run's own context, each runtime and partition artifact equals
+its part of the workflow summary, and the `[ci-health]` lines of the
+aggregate job's log agree. The status is INSUFFICIENT_EVIDENCE with a
+WATCH screen. History read 4 candidates and accepted 3 (`44808726926` of
+the batch's base `65c22852`, `44803635243` and `44225459194`) with none
+rejected, but none is comparable: each differs in its test set and in
+its runner images. Each Python collected 36,397 nodes, 4,577 more than
+at `65c22852`; 36,234 passed and 163 were skipped. The only alert that
+needs no history is the structural `FEWER_UNITS_THAN_WORKERS` (plan- and
+emission-portability, 3 nodes on 4 workers, on both Pythons). The
+provisional ones are `SHARD_IMBALANCE_REVIEW` on both Pythons (longest
+over median 2.01 on 3.12, general-runtime-3 the longest, and 1.57 on
+3.13, general-runtime-1 the longest) and `LONG_INDIVISIBLE_NODE` 18
+times, the same nine child-process nodes on each Python. The shards ran
+on runner images `20261116.88.1`, `20261116.202.1` and `20261122.9.1`.
+
+Ranked by setup, call and teardown time, 12 nodes above the tenth
+in-process one on Python 3.13 were left out because their time is spent
+in child processes, of the kinds that the profile of `44225459194` in
+[DuckDB tier 2's audit](../phases/phase-79/t2-completion-audit.md) names:
+the differential process cells of `test_harness_ir_differential.py`,
+`test_harness_plan_conformance.py` (its setup is that acquisition) and
+`test_harness_plan_portability.py`; the six checkout, relocated and
+installed standalone batches of the two portability files; the two fresh
+source-free processes of `test_execution_compiled_source_free.py`; and
+`test_harness_execution_api.py::test_checkout_consumer_cases_satisfy_the_checker`,
+whose module fixture starts a fresh `-I` worker for each consumer case.
+As there, the DuckDB native checker's self-test is counted in process.
+
+| Node | Job | 3.13 s | 3.12 s | Where the time is |
+| --- | --- | ---: | ---: | --- |
+| `test_harness_sql_emission_portability.py::test_every_admitted_artifact_exports_corresponds_and_decodes[postgres]` | Runtime 3.13 / shared-acquisition | 163.6 | 150.9 | call |
+| `test_harness_sql_emission_portability.py::test_every_admitted_artifact_exports_corresponds_and_decodes[mysql]` | Runtime 3.13 / shared-acquisition | 142.3 | 124.8 | call |
+| `test_harness_target_conformance.py::test_data_only_receipt_controls_have_nonempty_positive_denominators[postgres]` | Runtime 3.13 / general-runtime-1 | 129.3 | 110.6 | setup, 125.5 s: the module fixture `valid_receipts` |
+| `test_harness_execution_api.py::test_the_duckdb_native_checker_accepts_honest_units_and_refuses_each_fabricated_shape` | Runtime 3.13 / general-runtime-2 | 105.3 | 121.0 | call, the frozen checker's self-test |
+| `test_repo_reader_acquisition.py::test_shared_facts_match_legacy_text_ast_import_and_identifier_acquisition` | Runtime 3.13 / general-runtime-1 | 39.5 | 28.4 | call |
+| `test_harness_target_conformance.py::test_empty_text_anchor_requires_the_observed_var_string_type` | Runtime 3.13 / general-runtime-1 | 32.8 | 30.3 | call; the fixture was already built on its worker |
+| `test_execution_compiled_bundle.py::test_mysql_lpad_and_now_cells_are_derived_in_linear_work[words-_chained_lets]` | Runtime 3.13 / general-runtime-3 | 22.0 | 37.0 | call |
+| `test_sql_values.py::test_the_static_values_bound_is_no_emission_guarantee[postgres-1000-64-blockers2]` | Runtime 3.13 / general-runtime-2 | 20.8 | 21.6 | call |
+| `test_sql_values.py::test_the_static_values_bound_is_no_emission_guarantee[mysql-1000-64-blockers3]` | Runtime 3.13 / general-runtime-2 | 19.4 | 21.0 | call |
+| `test_execution_compiled_bundle.py::test_mysql_lpad_and_now_cells_are_derived_in_linear_work[pair-_beside_a_capture]` | Runtime 3.13 / general-runtime-2 | 18.7 | 20.9 | call |
+
+Nine of the ten ids are in the profile of `44225459194`; new is the
+`[pair-_beside_a_capture]` cell, which that profile named on Python 3.12,
+and `test_repo_test_layout.py`'s node left the list (15.9 s on 3.13). So
+none of the ten is a node that MC's slices, the unread typed header
+repair, the repair of E4's cell or E4B add. On Python 3.12 seven of the
+ten are also among its ten, in another order;
+`test_harness_sql_emission_portability.py::test_acquired_phase66_cells_same_child_origins_and_identical_bytes`
+(29.7 s), `test_repo_test_layout.py`'s node (29.4 s) and
+`test_semantic_capability_facts.py::test_private_module_has_only_authorized_window_strategy_compiler_consumer`
+(25.4 s) take the places of the two `test_sql_values.py` nodes (21.6 s
+and 21.0 s) and the `[pair-_beside_a_capture]` cell (20.9 s). The two
+`test_every_admitted_artifact_exports_corresponds_and_decodes` nodes took
+163.6 s and 142.3 s on 3.13, where they took 93.4 s and 82.6 s at
+`44225459194`, and 150.9 s and 124.8 s on 3.12, where they took 155.8 s
+and 135.1 s; with no comparable history, no cause is claimed. The
+cProfile half of step 4 is NOT_OBSERVED: none of the ten ran alone under
+cProfile, because other lanes held the integration host during this
+read, so no verifier-runs, call-count or self-time finding is recorded,
+and no performance claim rests on the table. The Windows jobs are outside
+partition health by design, so their nodes are not ranked; each passed
+28,014 tests with 646 skips. GitHub's rendered Job Summary has no REST
+endpoint and was not read; the summary was regenerated from the artifact
+with `summary_markdown`. Health is advisory, and nothing here changes
+scheduling, topology or test selection.
+
 ## Budget and Gate 2
 
 MC's ledger is `C245/F735/D23,000/S13` with PL.15's automatic raise
@@ -530,6 +625,38 @@ counted lanes. That catch-up had not been booked when this audit was
 written: the ledger's later rows add about D345 without a new total, and
 the lanes since 2026-11-22 have no rows, so the post-release documentation
 commit records MC's use against each ceiling.
+
+The records commit that follows the catch-up of both ledgers (PL.97)
+records MC's use against each ceiling. The catch-up of 2026-11-27 booked
+MC's lanes from the records that survive: the agent records of
+2026-11-20 to 2026-11-22 and of 2026-11-24 to 2026-11-28, and the Codex
+records of 2026-11-22 to 2026-11-24: the Codex subagents, whose D is as
+E4B's ledger counted it, and the Codex lead's own MC commands, chosen by
+their content. Above the ledger's total of 2026-11-18 at 14:15Z, whose
+rows also counted file reads and edits, D is the shell and monitor calls
+of those agents, with the calls an agent made after a background task
+woke it again, and of those commands; the lead's other commands are
+recorded apart from the ledger. F is pytest launches, the ledger's
+unit, failed and interrupted ones included: for each agent the larger
+of the launches that its commands show, loops, shell functions and the
+scripts it ran included and commands that stopped before pytest started
+left out, and the distinct pytest summary lines that its own runs
+printed, and for one agent whose commands do not show the matrix of runs
+that it started, the sessions that its saved logs record; the 14:15Z
+total keeps its booked F. C is the medium or higher findings that the
+lanes' reviews confirmed. On the merged record PL.15 also raised F to
+1,102, 1,653, 2,479, 3,718, 5,577 and 8,365, and D to 51,750, 77,625 and
+116,437; the ledger books these raises, which PL.15 has the lead report
+to the owner afterwards. As of 02:29Z on 2026-11-28 the ledger books at
+most C154 for the booked lanes, with about F4,771, about D68,346 and S3,
+against `C245/F8,365/D116,437/S13`. C154 bounds only the booked lanes'
+C, from above. F, D and S are lower bounds of MC's use: the MC lanes of
+2026-11-18 that the 14:15Z total leaves out were lost with the old disk,
+the counts miss launches and calls that no record shows, and lanes not
+yet booked at that time are left out. No booked figure reached its
+ceiling or 80% of its current value. The lanes of the unread typed MySQL
+header repair, a defect of `main` that the owner put into `0.2.2`, and
+the release's own lanes are not in MC's ledger.
 
 MC's slices had no Gate 2 of their own: none was pushed before the
 release batch. The batch's one Python 3.13 Gate 2 runs on the release tree
