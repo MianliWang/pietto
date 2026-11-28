@@ -25,6 +25,9 @@ READINESS_FORMAT = "pietto.arrow-readiness.v1"
 MAX_HEALTH_BYTES = 1024 * 1024
 # The CPython runtimes of natural CI, each with its own completion context.
 PYTHONS = ("3.12", "3.13", "3.14")
+# Natural CI's job on uv's CPython 3.13.13 under the qualified classes
+# (PL.108); it needs no job and no job needs it.
+QUALIFIED_JOB = "Qualified 3.13"
 KINDS = ("shared-acquisition", "process-portability", "general-runtime")
 FIELDS = ("kind", "family", "acquisition_group", "dependency_profile")
 CASES = (
@@ -1456,6 +1459,7 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
         *(f"Runtime {p} / {s['id']}" for p in PYTHONS for s in policy["shards"]),
         *(f"Python {p}" for p in PYTHONS),
         *(f"Windows {p}" for p in PYTHONS),
+        QUALIFIED_JOB,
         "Target postgres",
         "Target mysql",
         "Target conformance aggregate",
@@ -1475,11 +1479,13 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
             + durations["Python " + p]
             for p in PYTHONS
         ]
-        # The Windows jobs need nothing and nothing needs them: paths of their own.
+        # The Windows and qualified jobs need nothing and nothing needs them:
+        # paths of their own.
         critical = max(
             max(*branches, durations["Target postgres"], durations["Target mysql"])
             + durations["Target conformance aggregate"],
             *(durations["Windows " + p] for p in PYTHONS),
+            durations[QUALIFIED_JOB],
         )
     return {
         "complete": complete,

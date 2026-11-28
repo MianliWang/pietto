@@ -184,9 +184,11 @@ refused alike for every target.
   and the 46 compile options that `QUALIFIED_SQLITE_BUILD` in
   `src/pietto/sql/sqlite.py` records, observed under CPython 3.13.13 and
   3.12.13 on Linux. A version number alone is not that identity, and every
-  other build, the SQLite of hosted CI, Windows and macOS included, is not
-  qualified
+  other build, the SQLite of setup-python's interpreters in hosted CI,
+  Windows and macOS included, is not qualified
   ([SQLite target validation](development.md#sqlite-target-validation)).
+  Natural CI's `Qualified 3.13` job also runs the native cells on uv's
+  CPython 3.13.13, which links the measured build.
 
 ## DuckDB local path
 
@@ -317,7 +319,7 @@ and the cells and bullets that state them say "not in `0.2.2`"
 | Python compile API: `compile_sql`, `compile_all_sql` (alpha) | supported; not in `0.2.2` | supported; not in `0.2.2` | not claimed | [Python compile API](spec/python-compile-api-v1.md), [Install](../README.md#install), the [CI workflow](../.github/workflows/ci.yml) |
 | `pietto lsp` (alpha) | supported; not in `0.2.2` | supported, not in `0.2.2`; the extension's `windows-latest` job runs its integration tests against PyPI's `0.2.2` wheel | not claimed | [Editor support](editor-lsp.md), [Install](../README.md#install), [Phase81 scope](roadmap.md#phase81-scope), the [CI workflow](../.github/workflows/ci.yml) |
 | SQLite SQL text and goldens (`emit-sql FILE --dialect sqlite`) | CI-tested | CI-tested | not claimed | [SQLite single files](#sqlite-single-files) |
-| SQLite SQL text, as qualified by running it in process in the tests | qualified only on release `3.53.1` with the source id and the 46 compile options that `QUALIFIED_SQLITE_BUILD` in `src/pietto/sql/sqlite.py` records, under CPython 3.13.13 and 3.12.13; every other build, the SQLite of hosted CI included, is not qualified | not claimed: not qualified | not claimed: not qualified | [SQLite single files](#sqlite-single-files), [SQLite target validation](development.md#sqlite-target-validation) |
+| SQLite SQL text, as qualified by running it in process in the tests | qualified only on release `3.53.1` with the source id and the 46 compile options that `QUALIFIED_SQLITE_BUILD` in `src/pietto/sql/sqlite.py` records, under CPython 3.13.13 and 3.12.13; every other build, the SQLite of setup-python's interpreters in hosted CI included, is not qualified; natural CI's `Qualified 3.13` job also runs the native cells on uv's CPython 3.13.13 | not claimed: not qualified | not claimed: not qualified | [SQLite single files](#sqlite-single-files), [SQLite target validation](development.md#sqlite-target-validation) |
 | PostgreSQL and MySQL execution: `postgres_rows`, `postgres_adbc` and `mysql_rows`, with the workspace and saved-result calls (alpha) | qualified: CPython 3.13.13 with the lock's exact artifacts on the qualified integration host, PostgreSQL 18.6 and MySQL 8.4.12; the workspace and saved-result calls also need the job store's exact SQLite build and ext4 mounted read-write | not claimed: not qualified, and not refused; the workspace and saved-result names raise `ModuleNotFoundError` for `fcntl` when read | not claimed: the workspace and saved-result calls are Linux-only | [Support matrix](execution.md#support-matrix), [Known limitations](execution.md#known-limitations), row 3 of [Validation runner acceptance](spec/validation-runner-acceptance-v1.md) |
 | `sqlite_file` route with the `arrow` extra (alpha) | runs only on release `3.53.1` with the measured source id and compile options, on x86-64; qualified in process under CPython 3.13.13 and 3.12.13 | not claimed: refused | not claimed: refused | [SQLite file route](execution.md#sqlite-file-route), [SQLite target validation](development.md#sqlite-target-validation) |
 | DuckDB emission (`--dialect duckdb`) | CI-tested | CI-tested | not claimed | [DuckDB local path](#duckdb-local-path) |

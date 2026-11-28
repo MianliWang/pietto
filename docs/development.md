@@ -215,7 +215,12 @@ non-authoritative run on another runner, such as a
 development loop, never counts toward or stands in for any part of a Gate 2
 validation, and the specification's credential and trust rules still apply to
 it. Under these premises hosted CI currently runs no part of a Gate 2
-validation and keeps its Gate 3 role as natural exact-head CI. Where this
+validation and keeps its Gate 3 role as natural exact-head CI. Natural CI's
+`Qualified 3.13` job (PL.108) runs on uv's CPython 3.13.13, the integration
+host's patch, and observes the premises of rows 3 and 9 on its runner, but it
+is not a runner of the table: row 0 keeps hosted CI out of every Gate 2
+part, so the domain rows 3 and 9 do not apply to it, and its results are
+Gate 3 evidence only. Where this
 document calls validation work or its reports local, it means the integration
 host.
 
@@ -406,8 +411,9 @@ it is not Linux x86-64). Its native cells run the route over files that
 each test builds under pytest's base temporary directory, malformed and
 hostile ones included, and need the `arrow` extra, which is an installation
 premise and not the build's: the authoritative validator's pytest
-environment, like every CI job's, installs no extra, and
-`tests/test_ci_results_governance.py` requires it to be Arrow-free. Without
+environment, like every CI job's but the `Qualified 3.13` job's, installs no
+extra, and `tests/test_ci_results_governance.py` requires it to be
+Arrow-free. Without
 PyArrow, `qualified` and `report` skip these cells with the counted line
 `PIETTO_NOT_RUN sqlite-native ARROW`, while another build or platform still
 fails `qualified`. Under
@@ -429,6 +435,9 @@ route's cells in an arrow-ready run: on the integration host it runs
 `tests/test_execution_api_sqlite_file.py` once more with
 `--pietto-sqlite-class=qualified` in an environment with the `arrow` extra
 on the measured build, and accepts that run only with no skipped test.
+Natural CI's `Qualified 3.13` job runs the file in its environment with the
+`arrow` extra under the qualified class, requires a case of it that ran and
+admits no skip in it; every other CI job that runs it asserts the refusal.
 
 `tests/fixtures/sqlite/postgres_replay_v1.json` keeps the PostgreSQL byte
 replay (D78.08): the rows that one campaign on the pinned PostgreSQL 18.6
@@ -535,7 +544,8 @@ runs: a change to one of them, to the specification or to a pin needs a new
 preregistration and a new run. The route's pytest owner
 `tests/test_execution_api_duckdb_arrow.py` skips its cells that need
 PyArrow or the pinned `duckdb` without the extra, as on every CI job,
-whose pytest environments install no extra, so B2's acceptance counts
+whose pytest environments install no extra but the `Qualified 3.13` job's
+`arrow` extra, which has no `duckdb`, so B2's acceptance counts
 those skips beside the passes on the integration host;
 natural CI's arrow-ready cell runs seven real `duckdb_arrow` queries
 instead: B1's filter; B2's grouped aggregate with `having`, `order by`
@@ -546,7 +556,8 @@ engine owner `tests/test_harness_generated_forms_engines.py` skips its
 DuckDB cells the same way, so its acceptance also counts those skips beside
 the passes; the integration host runs it in the `execute-duckdb`
 environment with `--pietto-sqlite-class=qualified` and admits no skip
-there.
+there. The `Qualified 3.13` job admits only those DuckDB skips in that
+file, each cell of the owner's three DuckDB test functions with its reason.
 [Validation runner acceptance](spec/validation-runner-acceptance-v1.md)
 row 10 states where the premise holds.
 
@@ -914,6 +925,8 @@ producer/consumer/target 站点一起改（`tests/test_ci_workflow.py` 守护）
 不回到 minor 浮动选择；`--python` 逻辑标签与 artifact 名称不变。
 Windows job 不产生 report，不属于这些 family；3.12 安全补丁没有 Windows 构建，Windows 3.12
 固定为最后一个有 Windows 构建的 3.12.10，Windows 3.13、3.14 与 Linux 同为 3.13.15、3.14.10。
+`Qualified 3.13` job 不用 setup-python：uv 0.11.19 安装集成主机的 CPython 3.13.13（PL.108），
+它也不产生 coverage report，不属于这些 family。
 
 CI runtime 使用 `--durations=30 --durations-min=1`，另从实际 pytest reports 输出有界的慢节点、
 文件累计耗时和 worker 摘要；setup/call/teardown 与 child start/finish 分开，时序不取自 parent
@@ -1233,7 +1246,12 @@ retain their declared independent CI responsibility.
 
 [S11](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-11.md) keeps one cumulative dispatch ledger. Ordinary
 tests cover the qualified-profile positive branch on the measured local build and
-the explicit refusal on any other runtime (CI's system SQLite included). An
+the explicit refusal on any other runtime (the SQLite of setup-python's
+interpreters in CI included). Natural CI's `Qualified 3.13` job declares
+`qualified` on uv's CPython 3.13.13 and runs the positives in an environment
+with the `arrow` extra
+([CI workload governance](architecture/ci-workload-governance-v1.md)); 39
+of them need PyArrow, and Gate 2's Arrow-free core run skips them (PL.108). An
 explicit storage environment class decides what an observed refusal does; it
 never grants qualification, because the observed profile still decides:
 
@@ -1564,7 +1582,8 @@ from a project copy that it then deletes, loads it once in an empty working
 directory and runs it step by step (values 1 and 3, a refused role, the
 reader's `SELECT` revoked and granted again, a refused value), and runs the
 documented `bundle_query.py`. Natural CI runs the offline
-tests only. Both families run on the exact candidate wheel before the Slice's
+tests of these two families only; its `Qualified 3.13` job runs one shape of
+the joint acceptance below on PostgreSQL 18.6. Both families run on the exact candidate wheel before the Slice's
 Gate 2 seal, and again whenever any of their inputs changes:
 `src/pietto/execution`, `project_public_execution`, the PostgreSQL rows owner,
 the shared request and environment checks in `project_execution` (including
@@ -1578,9 +1597,9 @@ installed witnesses use the final code.
 
 The Phase70 joint acceptance (S17) runs explicitly through
 `tests/_pietto_execution_joint_acceptance.py run --directory NEW --wheel WHEEL
---interpreter CPYTHON --house DIR [--target postgres|mysql|all]` (row 4: Docker
-with both pinned images, nothing pulled) and `... check --report REPORT
-[--report REPORT]`. One prefix of the candidate wheel with the three route extras serves both targets;
+--interpreter CPYTHON --house DIR [--target postgres|mysql|all]
+[--shape NAME]...` (row 4: Docker with both pinned images, nothing pulled)
+and `... check --report REPORT [--report REPORT]`. One prefix of the candidate wheel with the three route extras serves both targets;
 each target then gets one owned container with the public R2 witnesses'
 retained-source fixture, and a fresh `-I -B` worker in the prefix runs every
 shape of the module's table on each route: compile, bundle export and load, a
@@ -1595,7 +1614,12 @@ literal oracles (codes, words, row bags with NULL, and for a `scalar` read of
 several rows the server's failure, SQLSTATE 21000, with each route's terminal
 facts); it answers ACCEPTED only for the native facts of both targets, from
 one campaign or from two single-target campaigns of the same probe, checker,
-docs and wheel judged together, and MATCHED otherwise. The table holds one shape per admitted family: relation lets
+docs and wheel judged together, and MATCHED otherwise. `--shape` limits a
+campaign to the named shapes, and the checker then answers MATCHED with each
+other shape pending. Natural CI's `Qualified 3.13` job runs `--target
+postgres --shape param_r2` on every pull request and push to `main`, on uv's CPython
+3.13.13, with the PostgreSQL image pulled by its pinned platform digest into
+the runner's empty image store, as `Target postgres` pulls it. The table holds one shape per admitted family: relation lets
 (chain, hidden source, reuse and forward reads), named parameters with their
 S04r and S04w positions, computed group keys without and with JOIN, typed VALUES
 beside a source and alone (MySQL BLOCKED), closed `exists`, `scalar` (no row,

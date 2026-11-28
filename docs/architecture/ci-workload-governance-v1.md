@@ -41,8 +41,8 @@ placement以`shards`列出目标；列出多个shard时，可选的`whole_files`
 不在列表中的文件仍可分在多个job，每个job内仍按loadfile；有acquisition group的需求只能有一个shard，
 旧单值`shard`字段拒绝。改`whole_files`即改policy身份，health把前后样本作为policy差异呈现。
 
-托管CI每job资源选择≤4workers，无嵌套池。checks/runtime/targets/windows独立启动；共30realized jobs（CPython 3.12、3.13、3.14各一个checks job、
-六个runtime分片、一个completion job与一个Windows job，加两个target job与target aggregate；PL.50 Q2 A）；保留三个Python
+托管CI每job资源选择≤4workers，无嵌套池。checks/runtime/targets/windows/qualified独立启动；共31realized jobs（CPython 3.12、3.13、3.14各一个checks job、
+六个runtime分片、一个completion job与一个Windows job，加两个target job与target aggregate，PL.50 Q2 A；再加`Qualified 3.13`，PL.108）；保留三个Python
 completion contexts与strict target aggregate。共享lock/Ruff、双Pyright/generated/golden/installed和pins不变；
 两个Pyright gate各以`--threads 4`运行，仍是两个独立权威。
 小Arrow实验是三compiler/package jobs中的required隔离step，core全量测试不靠缺依赖skip。
@@ -50,12 +50,14 @@ completion contexts与strict target aggregate。共享lock/Ruff、双Pyright/gen
 | job | runner | 范围 | coverage/health |
 | --- | --- | --- | --- |
 | Windows 3.12 / 3.13 / 3.14 | windows-latest；确切setup-python补丁pin：3.13、3.14与Linux同为3.13.15、3.14.10，3.12安全补丁无Windows构建，固定为最后一个有Windows构建的3.12.10 | parser、semantic、ir、plan、sql、project、cli、results八个area的`tests/test_<area>_*.py`，加SQLite文件路由的`tests/test_execution_api_sqlite_file.py`（原生格在此断言路由自身的拒绝后跳过，PL.59），`-n 4 --dist=loadfile` | 不进exact v2 coverage与partition health；health成本把它们记为必需job与各自独立的路径 |
+| Qualified 3.13 | ubuntu-latest；不用setup-python，uv 0.11.19安装的CPython 3.13.13（集成主机的补丁）；不needs任何job，也不被needs | 一个带`arrow` extra的locked环境：应用存储类或SQLite类的全部测试文件，`--pietto-storage-class=qualified --pietto-sqlite-class=qualified`，`-n 4 --dist=loadfile`；测试前`scripts/ci_validation.py check-qualified`核对补丁、临时根上的存储profile与`sqlite_file`路由的构建，测试后只容许`QUALIFIED_SKIPS`列出的跳过（所列测试函数的每个cell，各带其原因），且清单中每个文件都要有运行过的case；然后Phase70联合验收的`param_r2`形状在PostgreSQL 18.6上跑`postgres_rows`与`postgres_adbc`（镜像按pins文件的digest拉取），checker只答MATCHED | 不进exact v2 coverage与partition health；health成本把它记为必需job与独立路径；结果只是Gate 3证据 |
 
 Windows job不needs其他job，也不被needs；失败即整个run失败。POSIX专属测试以自身的skipif/importorskip跳过，
 不另设选择清单；job、execution（上述SQLite文件路由测试除外）、harness、ci、release、repo与其余文件只在Linux运行。`.gitattributes`
 的`* text=auto eol=lf`让Windows checkout保持与Linux相同的LF字节。此前的run没有这两个job，成本不完整，
 history在有三次含Windows job的run之前保持INSUFFICIENT_EVIDENCE。
 加入3.14同理：没有3.14九个job的run不再通过health校验，history在有三次含3.14的run之前保持
+INSUFFICIENT_EVIDENCE。加入`Qualified 3.13`也一样：之前的run缺这个job，成本不完整，history在有三次含它的run之前保持
 INSUFFICIENT_EVIDENCE。
 集成主机的权威validator至多20workers（`PYTEST_MAX_RESOURCE_WORKERS`；显式worker数绕过该上限与内存估算，须经批准，
 现行常设为显式20（owner 2026-11-10要求试用20、至多24，lead实测后采用，D77.17），见[开发文档](../development.md#validation-tiers)）。改动上述任一上限都需单独授权。
@@ -101,6 +103,10 @@ job elapsed、test elapsed、依赖关键路径、queue与job sum分开；当前
 
 新测试清单：ordinary或special；family/profile/group；估算成本/资源影响；扩展的既有assurance；可执行正反例。
 依赖runner能力（如合格存储）的测试要声明该能力并让分支可观察；提前返回或skip不能充当正例见证。
+应用存储类或SQLite类的测试文件都进入`Qualified 3.13`的清单：`tests/test_ci_workflow.py`从测试源推导这一集合
+（经`_pietto_jobs_public_cases`间接应用的文件在内）并要求job清单与之相等。该job在其runner上观察
+[validation runner acceptance](../spec/validation-runner-acceptance-v1.md)第3、9行的前提，但不是该表的runner：
+第0行不满足，托管CI不执行Gate 2的任何部分，其结果只是Gate 3证据。
 不要求精确时间目标。phase start消费eligible health与适用lesson，midpoint/closeout评价alerts。
 常规[phase-end acquisition整合](../development.md#phase-end-acquisition-consolidation)不要求health alert；
 按实际Phase baseline分类new/changed acquisition与必要旧消费者，在audit-only closeout前安排实质工作。

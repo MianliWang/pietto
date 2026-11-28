@@ -3,7 +3,8 @@
 The compiler and CLI are now verified with CPython 3.14 on Linux x86-64,
 beside 3.12 and 3.13. On 3.14, as on each of them, CI runs a compiler and
 package job, six runtime partitions, a completion job and a Windows job:
-30 jobs in all with the three target jobs, which stay on 3.13. The package
+31 jobs in all with the three target jobs and the `Qualified 3.13` job,
+which stay on 3.13. The package
 declares the `Programming Language :: Python :: 3.14` classifier, and
 `requires-python` stays `>=3.12`.
 

@@ -1052,6 +1052,7 @@ def observe_bootstrap(repo: Path, run_id: int, token: str) -> dict[str, Any]:
             for job in ("Compiler / Package", "Python", "Windows")
             for python in pythons
         ),
+        ci_validation.workloads.QUALIFIED_JOB,
         "Target postgres",
         "Target mysql",
         "Target conformance aggregate",

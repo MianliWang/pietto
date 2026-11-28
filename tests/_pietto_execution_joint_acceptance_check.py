@@ -5,9 +5,10 @@ outcome below is a literal, stated from its authority (the cell's slice and
 docs/execution.md, docs/language.md and D70.02/D70.05), and every row bag is
 stated by hand from the four published emission rows (id, flag, text:
 9007199254740993, true, "trail 😀  " twice, then 0, false, "A" and 1, NULL,
-"a "), which `p0` repeats. Only the native facts of both targets, in one
-report or in two single-target reports `combined`, are ACCEPTED; offline facts
-or one target alone are at most MATCHED.
+"a "), which `p0` repeats. Only the native facts of every shape on both
+targets, in one report or in two single-target reports `combined`, are
+ACCEPTED; offline facts, one target alone or a report's `selected` subset of
+the shapes are at most MATCHED.
 """
 
 from __future__ import annotations
@@ -838,6 +839,8 @@ def combined(reports: Any) -> dict[str, Any]:
         _check_native_envelope(report)
     first = reports[0]
     need(all(r["context"] == first["context"] for r in reports), "CONTEXT")
+    selected = first.get("selected", list(ORACLES))
+    need(all(r.get("selected", list(ORACLES)) == selected for r in reports), "SELECTED")
     targets = [target for report in reports for target in report["targets"]]
     need(len(set(targets)) == len(targets), "TARGETS")
     shapes: dict[str, Any] = {}
@@ -855,6 +858,7 @@ def combined(reports: Any) -> dict[str, Any]:
         "context": first["context"],
         "install": first["install"],
         "targets": targets,
+        "selected": selected,
         "workers": {k: v for r in reports for k, v in r["workers"].items()},
         "cleanup": {k: v for r in reports for k, v in r["cleanup"].items()},
         "shapes": shapes,
@@ -872,9 +876,14 @@ def check(report: Any) -> dict[str, Any]:
     else:
         targets, pending = ["postgres", "mysql"], ["offline"]
     routes = [route for route, target in ROUTES.items() if target in targets]
+    # A campaign of some shapes names them in the table's order; the others
+    # stay pending.
+    selected = _items(report.get("selected", list(ORACLES)), "SELECTED")
+    need(selected and selected == [n for n in ORACLES if n in selected], "SELECTED")
+    pending += ["shape:" + name for name in ORACLES if name not in selected]
     shapes = _record(report.get("shapes"), "SHAPES")
-    need(set(shapes) == set(ORACLES), "SHAPES")
-    for name in ORACLES:
+    need(set(shapes) == set(selected), "SHAPES")
+    for name in selected:
         check_shape(name, shapes[name], str(mode), routes)
     return {
         "family": "joint-acceptance",

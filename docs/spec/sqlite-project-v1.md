@@ -773,9 +773,10 @@ where a file can, with control cells that show the harm behind several;
 S12 ran them under CPython 3.13.13 and 3.12.13. They need the `arrow`
 extra: without PyArrow they skip with the counted line
 `PIETTO_NOT_RUN sqlite-native ARROW`, and Gate 2 qualifies them in a run of
-their file with the extra and no skip. Hosted CI asserts the
-refusal of the native classes and runs the byte and golden tests
-everywhere.
+their file with the extra and no skip. Natural CI's `Qualified 3.13`
+job runs the native cells, the route's with the `arrow` extra and no skip,
+on uv's CPython 3.13.13. Every other hosted job that runs them asserts the
+refusal of the native classes, and the byte and golden tests run everywhere.
 
 The second tier adds two campaigns under the first one's conditions and
 method (D78.14): R2 covers the new bytes of S14 and S15 that PostgreSQL

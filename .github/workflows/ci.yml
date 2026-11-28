@@ -1274,6 +1274,106 @@ jobs:
       - name: Smoke test installed package
         run: uv run python scripts/package_smoke.py
 
+  qualified_thirteen:
+    name: Qualified 3.13
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.19"
+          enable-cache: false
+          prune-cache: true
+      - name: Install uv-managed CPython 3.13.13
+        run: |
+          export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/uv-python"
+          uv python install --no-bin 3.13.13
+          interpreter="$(uv python find --system --managed-python 3.13.13)"
+          mkdir -m 700 "$RUNNER_TEMP/tmp" "$RUNNER_TEMP/joint-house"
+          echo "UV_PYTHON_INSTALL_DIR=$UV_PYTHON_INSTALL_DIR" >> "$GITHUB_ENV"
+          echo "UV_PYTHON=$interpreter" >> "$GITHUB_ENV"
+          echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"
+          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+      - name: Install locked environment with the arrow extra
+        run: uv sync --locked --extra arrow
+      - name: Require CPython 3.13.13, qualified storage and the measured SQLite build
+        run: uv run python scripts/ci_validation.py check-qualified --python 3.13
+      - name: Run storage positives and SQLite native files
+        run: |
+          uv run pytest -n 4 --dist=loadfile -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" \
+            --pietto-storage-class=qualified --pietto-sqlite-class=qualified \
+            --junitxml "$RUNNER_TEMP/qualified.xml" \
+            tests/test_execution_api_job_inspection.py \
+            tests/test_execution_api_live_relay.py \
+            tests/test_execution_api_postgres_rows.py \
+            tests/test_execution_api_publication.py \
+            tests/test_execution_api_retirement.py \
+            tests/test_execution_api_save.py \
+            tests/test_execution_api_saved_read.py \
+            tests/test_execution_api_sqlite_file.py \
+            tests/test_execution_api_verified_export.py \
+            tests/test_execution_compatibility.py \
+            tests/test_execution_public_journey.py \
+            tests/test_execution_recovery.py \
+            tests/test_harness_generated_forms_engines.py \
+            tests/test_jobs_capture.py \
+            tests/test_jobs_capture_histories.py \
+            tests/test_jobs_chunks.py \
+            tests/test_jobs_collection.py \
+            tests/test_jobs_delivery.py \
+            tests/test_jobs_delivery_histories.py \
+            tests/test_jobs_publication.py \
+            tests/test_jobs_publication_histories.py \
+            tests/test_jobs_recovery.py \
+            tests/test_jobs_recovery_histories.py \
+            tests/test_jobs_runtime.py \
+            tests/test_jobs_runtime_histories.py \
+            tests/test_jobs_saved_replay.py \
+            tests/test_jobs_saved_replay_histories.py \
+            tests/test_jobs_store.py \
+            tests/test_jobs_store_histories.py \
+            tests/test_jobs_workspace.py \
+            tests/test_project_r2_proposal.py \
+            tests/test_release_installation.py \
+            tests/test_sql_sqlite_native.py
+      - name: Admit only the listed skips
+        run: |
+          uv run python scripts/ci_validation.py check-qualified --python 3.13 \
+            --junit "$RUNNER_TEMP/qualified.xml"
+      - name: Build and smoke the candidate wheel
+        run: uv run python scripts/package_smoke.py --dist-dir "$RUNNER_TEMP/dist"
+      - name: Run one R2 shape on PostgreSQL 18.6
+        id: joint
+        run: |
+          set -- "$RUNNER_TEMP"/dist/pietto-*-py3-none-any.whl
+          test "$#" -eq 1 && test -f "$1" || exit 1
+          uv run python tests/_pietto_execution_joint_acceptance.py run \
+            --directory "$RUNNER_TEMP/joint" --wheel "$1" --interpreter "$UV_PYTHON" \
+            --house "$RUNNER_TEMP/joint-house" --target postgres --shape param_r2
+      - name: Name the joint report of a failed run
+        if: failure() && steps.joint.outcome == 'failure'
+        run: |
+          if [ -f "$RUNNER_TEMP/joint/report.json" ]; then
+            cp "$RUNNER_TEMP/joint/report.json" "$RUNNER_TEMP/joint-report-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+          fi
+      - name: Upload the joint report of a failed run
+        if: failure() && steps.joint.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: joint-report-${{ github.run_id }}-${{ github.run_attempt }}.json
+          path: ${{ runner.temp }}/joint-report-${{ github.run_id }}-${{ github.run_attempt }}.json
+          archive: false
+          if-no-files-found: warn
+          overwrite: false
+          include-hidden-files: false
+          retention-days: 7
+
   target_conformance:
     name: Target ${{ matrix.target }}
     runs-on: ubuntu-latest

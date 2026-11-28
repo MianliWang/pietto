@@ -863,6 +863,7 @@ def test_history_adapter_checks_raw_provenance_and_is_bounded(monkeypatch):
                 ),
                 *(f"Python {py}" for py in w.PYTHONS),
                 *(f"Windows {py}" for py in w.PYTHONS),
+                w.QUALIFIED_JOB,
                 "Target postgres",
                 "Target mysql",
                 "Target conformance aggregate",
@@ -1060,3 +1061,33 @@ def test_cost_intervals_and_named_group_owners_fail_closed():
     ]
     with pytest.raises(ValueError, match="no approved owner"):
         w.validate_policy(policy)
+
+
+def test_cost_needs_the_qualified_job_as_a_path_of_its_own():
+    names = [
+        *(f"Compiler / Package {py}" for py in w.PYTHONS),
+        *(f"Runtime {py} / {part}" for py in w.PYTHONS for part in ci.PARTITIONS),
+        *(f"Python {py}" for py in w.PYTHONS),
+        *(f"Windows {py}" for py in w.PYTHONS),
+        "Target postgres",
+        "Target mysql",
+        "Target conformance aggregate",
+    ]
+    start = "2026-11-28T00:00:00+00:00"
+
+    def job(name, minutes):
+        end = f"2026-11-28T00:{minutes:02d}:00+00:00"
+        return {"name": name, "status": "completed", "started_at": start} | {
+            "created_at": start,
+            "completed_at": end,
+        }
+
+    run = {"status": "completed", "created_at": start, "updated_at": start}
+    jobs = [job(name, 1) for name in names]
+    cost = w.run_cost(run, jobs, ci.POLICY)
+    assert not cost["complete"] and cost["missing_jobs"] == [w.QUALIFIED_JOB]
+    # It needs nothing and nothing needs it: its time is a path alone.
+    cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 9)], ci.POLICY)
+    assert cost["complete"] and cost["longest_dependency_path_job_seconds"] == 540
+    cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0)], ci.POLICY)
+    assert cost["longest_dependency_path_job_seconds"] == 180

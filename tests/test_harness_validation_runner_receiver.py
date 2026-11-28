@@ -562,6 +562,7 @@ def _natural_ci_job_names() -> tuple[str, ...]:
                 "Windows 3.12",
                 "Windows 3.13",
                 "Windows 3.14",
+                "Qualified 3.13",
                 "Target postgres",
                 "Target mysql",
                 "Target conformance aggregate",
@@ -1105,10 +1106,12 @@ def test_bootstrap_observer_requires_exact_workflow_consumers_and_adopted_bytes(
     }
 
     jobs_path = "repos/example/pietto/actions/runs/42/attempts/1/jobs?per_page=100"
-    responses[jobs_path]["jobs"] = jobs[:-1]
-    responses[jobs_path]["total_count"] = len(jobs) - 1
-    with pytest.raises(ValueError, match="job inventory"):
-        runner.observe_bootstrap(source, 42, "read-only-token")
+    # Any missing consumer, the job of the qualified classes among them.
+    for missing in (jobs[-1]["name"], runner.workloads.QUALIFIED_JOB):
+        responses[jobs_path]["jobs"] = [j for j in jobs if j["name"] != missing]
+        responses[jobs_path]["total_count"] = len(jobs) - 1
+        with pytest.raises(ValueError, match="job inventory"):
+            runner.observe_bootstrap(source, 42, "read-only-token")
 
     responses[jobs_path]["jobs"] = jobs
     responses[jobs_path]["total_count"] = len(jobs)

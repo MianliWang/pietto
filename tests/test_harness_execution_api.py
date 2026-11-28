@@ -3078,6 +3078,104 @@ def test_the_joint_checker_refuses_a_damaged_native_envelope(
         joint_check.check(report)
 
 
+def test_a_joint_campaign_of_some_shapes_is_at_most_matched(joint_shape, monkeypatch):
+    """`--shape` (natural CI's `Qualified 3.13` job runs `param_r2`): the
+    selected shapes are judged as in a full campaign, and every other shape
+    stays pending, so a subset is never accepted."""
+    oracles = {name: joint_check.ORACLES[name] for name in ("let_chain", "param_r2")}
+    monkeypatch.setattr(joint_check, "ORACLES", oracles)
+    report = _joint_native_report(joint_shape, ("let_chain",))
+    report["selected"] = ["let_chain"]
+    verdict = joint_check.check(report)
+    assert (verdict["verdict"], verdict["pending"]) == ("MATCHED", ["shape:param_r2"])
+    postgres, mysql = copy.deepcopy(report), copy.deepcopy(report)
+    for part, target, other in (
+        (postgres, "postgres", "mysql"),
+        (mysql, "mysql", "postgres"),
+    ):
+        part.update(targets=[target])
+        for key in ("workers", "cleanup"):
+            part[key].pop(other)
+        part["shapes"]["let_chain"]["dialects"].pop(other)
+        for route, owner in joint_check.ROUTES.items():
+            if owner == other:
+                part["shapes"]["let_chain"]["routes"].pop(route)
+    assert joint_check.check(postgres)["pending"] == [
+        "route:mysql_rows",
+        "shape:param_r2",
+    ]
+    assert joint_check.check(joint_check.combined([postgres, mysql])) == verdict
+    mysql.pop("selected")
+    with pytest.raises(joint_check.Rejected, match="^SELECTED$"):
+        joint_check.combined([postgres, mysql])
+    for selected in (
+        [],
+        "let_chain",
+        ["let_chain", "let_chain"],
+        ["param_r2", "let_chain"],
+        ["let_chain", "nested"],
+    ):
+        damaged = dict(report, selected=selected)
+        with pytest.raises(joint_check.Rejected, match="^SELECTED$"):
+            joint_check.check(damaged)
+    # The facts must be exactly those of the selection.
+    for selected in (["param_r2"], ["let_chain", "param_r2"]):
+        with pytest.raises(joint_check.Rejected, match="^SHAPES$"):
+            joint_check.check(dict(report, selected=selected))
+
+
+def test_a_joint_campaign_runs_only_its_selected_shapes(tmp_path, monkeypatch):
+    """`run(shapes=...)` hands the selection to each target's worker and
+    records it; an unknown name is refused before anything is created."""
+    import _pietto_execution_api_probe as api_probe
+    import _pietto_execution_jobs_probe as workspace_probe
+    import _pietto_execution_recovery_cases as recovery
+    import _pietto_target_conformance_resources as resources_module
+
+    configs, reports = [], []
+
+    class Resources:
+        def __init__(self, target, pin, root):
+            self.target, self.port, self.ca_path = target, 1, root / "ca.pem"
+            self._passwords = ("manager", "query")
+
+        def acquire(self):
+            return None
+
+        def cleanup(self):
+            return {"status": "success"}
+
+    def worker(python, command, *, cwd, stdin, seconds):
+        config = json.loads(stdin)
+        configs.append(config)
+        shapes = {name: {"dialects": {}, "routes": {}} for name in config["shapes"]}
+        facts = {"origin": "installed", "shapes": shapes}
+        Path(config["output"]).write_text(json.dumps(facts))
+        return {"returncode": 0, "seconds": 1.0, "stderr": ""}
+
+    monkeypatch.setattr(workspace_probe, "qualified", lambda path: True)
+    monkeypatch.setattr(
+        api_probe, "prefixes", lambda *args, **kwargs: ({"routes": "py"}, {})
+    )
+    monkeypatch.setattr(api_probe, "run", worker)
+    monkeypatch.setattr(resources_module, "Resources", Resources)
+    monkeypatch.setattr(recovery, "setup_target", lambda resource: [])
+    monkeypatch.setattr(joint, "finish", lambda *args: reports.append(args[1]))
+    wheel = tmp_path / "pietto-0.2.2-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    options = {"wheel": wheel, "interpreter": Path("python"), "targets": ("postgres",)}
+    joint.run(tmp_path / "campaign", shapes=["param_r2"], **options)
+    assert [config["shapes"] for config in configs] == [["param_r2"]]
+    (report,) = reports
+    assert report["selected"] == ["param_r2"] and list(report["shapes"]) == ["param_r2"]
+    joint.run(tmp_path / "every", **options)
+    assert configs[-1]["shapes"] == reports[-1]["selected"] == list(joint_check.ORACLES)
+    for shapes in (["nested"], [], ["param_r2", "nested"]):
+        with pytest.raises(ValueError, match="^UNKNOWN_SHAPE$"):
+            joint.run(tmp_path / "refused", shapes=shapes, **options)
+        assert not (tmp_path / "refused").exists()
+
+
 def test_s05_campaign_can_select_only_postgres(tmp_path, monkeypatch):
     """The D71 PG-only entry still drives every PostgreSQL S05 worker."""
 

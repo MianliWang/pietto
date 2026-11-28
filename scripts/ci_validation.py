@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import hashlib
 import importlib
 import json
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import time
 from typing import Any
+from xml.etree import ElementTree
 
 import pytest
 
@@ -45,6 +47,30 @@ STANDALONE_NODES = tuple(
 MANIFEST_PROPERTIES = frozenset(
     {"request_manifest", "cell_manifest", "phase66_request_manifest"}
 )
+# The `Qualified 3.13` job's patch, the integration host's (PL.108); its
+# managed build links the measured SQLite. `--python 3.13` checks the minor.
+QUALIFIED_PYTHON = "3.13.13"
+# The only skips that job admits, each with its reason: its `arrow` extra
+# installs neither the pinned duckdb of the engine oracle nor the ADBC driver.
+QUALIFIED_SKIPS = {
+    **{
+        ("tests.test_harness_generated_forms_engines", function): (
+            "the oracle needs the pinned duckdb"
+        )
+        for function in (
+            "test_generated_case_on_duckdb",
+            "test_null_order_case_on_duckdb",
+            "test_left_join_case_on_duckdb",
+        )
+    },
+    (
+        "tests.test_execution_api_save",
+        "test_adbc_save_cleanup_is_retained_until_explicit_retry",
+    ): (
+        "could not import 'adbc_driver_postgresql': "
+        "No module named 'adbc_driver_postgresql'"
+    ),
+}
 
 
 def canonical(value: object) -> bytes:
@@ -683,6 +709,96 @@ def check_product(path, context):
     return probe.verify_report(read_report(path), context, probe.input_closure(ROOT))
 
 
+def check_qualified(junit: Path | None) -> None:
+    """The `Qualified 3.13` job's checks. Before its tests: the interpreter
+    patch, the job store's storage profile on the temporary root (Gate 2's
+    own pre-check) and the `sqlite_file` route's build. After them, on its
+    JUnit report: no failure, the skips of QUALIFIED_SKIPS only, every cell
+    of each listed test function skipped with its reason, and a case that
+    ran in each test file of the job's pytest step."""
+    if junit is not None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        counts = qualified_skips(junit, qualified_files(workflow))
+        print("[ci-validation] qualified skips " + json.dumps(counts, sort_keys=True))
+        return
+    if platform.python_version() != QUALIFIED_PYTHON:
+        raise ValueError("the qualified job runs CPython " + QUALIFIED_PYTHON)
+    precheck = subprocess.run(
+        (sys.executable, "-c", validate.STORAGE_PRECHECK),
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if precheck.returncode:
+        refusal = (precheck.stdout.strip() or precheck.stderr.strip())[-200:]
+        raise ValueError("qualified storage refused: " + refusal)
+    import sqlite3
+
+    from pietto.execution import _sqlite
+
+    if not _sqlite.qualified_build():
+        raise ValueError("qualified SQLite build refused")
+    with closing(sqlite3.connect(":memory:")) as probe:
+        release, source = probe.execute(
+            "SELECT sqlite_version(), sqlite_source_id()"
+        ).fetchone()
+        options = probe.execute("PRAGMA compile_options").fetchall()
+    identity = {
+        "python": platform.python_version(),
+        "executable": sys.executable,
+        "sqlite": release,
+        "source_id": source,
+        "compile_options": len(options),
+    }
+    print("[ci-validation] qualified runtime " + json.dumps(identity, sort_keys=True))
+
+
+def qualified_files(workflow: str) -> list[str]:
+    """The test files that the `Qualified 3.13` job's pytest step lists."""
+    parts = workflow.split("\n  qualified_thirteen:\n")
+    job = re.split(r"\n  [a-z_]+:\n", parts[-1], maxsplit=1)[0]
+    if len(parts) != 2 or job.count("--junitxml") != 1:
+        raise ValueError("the workflow has no single qualified pytest step")
+    step = job.split("--junitxml", 1)[1].split("\n      - ", 1)[0]
+    return re.findall(r"(?m)^            (tests/test_\w+\.py)(?: \\)?$", step)
+
+
+def qualified_skips(path: Path, files: list[str]) -> dict[str, int]:
+    """The skipped cells of each QUALIFIED_SKIPS function in a JUnit report;
+    a failure or error, any other skip, a listed cell that ran or skipped
+    for another reason, a listed function without cells, or a file of
+    `files` without a case that ran is refused."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("JUnit report is not a regular data file")
+    if path.stat().st_size > MAX_REPORT_BYTES:
+        raise ValueError("JUnit report exceeds 8 MiB")
+    try:
+        root = ElementTree.parse(path).getroot()
+    except ElementTree.ParseError as error:
+        raise ValueError("malformed JUnit report") from error
+    counts = dict.fromkeys(("::".join(key) for key in QUALIFIED_SKIPS), 0)
+    unrun = {file.removesuffix(".py").replace("/", ".") for file in files}
+    for case in root.iter("testcase"):
+        module, name = case.get("classname", ""), case.get("name", "")
+        function = name.split("[", 1)[0]
+        if case.find("failure") is not None or case.find("error") is not None:
+            raise ValueError(f"{module}::{name} did not pass")
+        skipped = case.find("skipped")
+        outcome = None if skipped is None else skipped.get("message", "")
+        if outcome != QUALIFIED_SKIPS.get((module, function)):
+            raise ValueError(f"{module}::{name}: unexpected skip outcome {outcome!r}")
+        if outcome is not None:
+            counts[f"{module}::{function}"] += 1
+        else:
+            unrun.discard(module)
+    if not all(counts.values()):
+        raise ValueError("a listed qualified skip has no cell")
+    if unrun:
+        raise ValueError(f"no case of {min(unrun)} ran")
+    return counts
+
+
 def complete_runtime(args, context, collection, reports, result):
     check_product(args.product, context)
     if args.health_dir is None or args.readiness is None or args.summary is None:
@@ -837,6 +953,7 @@ def main(argv: list[str] | None = None) -> int:
             "artifact",
             "check-arrow",
             "check-product",
+            "check-qualified",
             "health",
         ),
     )
@@ -863,6 +980,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--artifact-digest")
     parser.add_argument("--oom-guard", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--max-workers", type=int, choices=(1, 2, 3, 4))
+    parser.add_argument("--junit", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.python != f"{sys.version_info.major}.{sys.version_info.minor}":
@@ -878,6 +996,9 @@ def main(argv: list[str] | None = None) -> int:
                 result = run_gate(name, command, args.oom_guard)
                 if result:
                     return result
+            return 0
+        if args.action == "check-qualified":
+            check_qualified(args.junit)
             return 0
         context = runtime_context(
             args.python, args.checkout, args.run_id, args.run_attempt

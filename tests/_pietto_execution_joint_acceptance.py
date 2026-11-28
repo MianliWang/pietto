@@ -8,9 +8,14 @@ pulled):
 
     python tests/_pietto_execution_joint_acceptance.py run --directory NEW \\
         --wheel WHEEL --interpreter CPYTHON --house DIR [--cache DIR] \\
-        [--target postgres|mysql|all]
+        [--target postgres|mysql|all] [--shape NAME]...
     python tests/_pietto_execution_joint_acceptance.py check --report REPORT \\
         [--report REPORT]
+
+`--shape` limits a campaign to the named shapes of SHAPES, and the checker
+leaves each other shape pending. Natural CI's `Qualified 3.13` job runs
+`--target postgres --shape param_r2`, with the image pulled by its pinned
+digest.
 
 `run` materializes one prefix of the exact wheel with the three route extras
 from the S18 wheelhouse. Then, one target at a time, it acquires one owned
@@ -1429,6 +1434,7 @@ def worker() -> int:
             config["access"],
             config["schemas"],
             lambda case, probes: _native(case, probes, inputs),
+            tuple(shape for shape in SHAPES if shape.name in config["shapes"]),
         ),
     }
     descriptor = os.open(config["output"], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1472,13 +1478,19 @@ def run(
     house_root=None,
     cache=None,
     targets=("postgres", "mysql"),
+    shapes=None,
 ):
-    """One explicit campaign: one prefix, then one owned container per target."""
+    """One explicit campaign: one prefix, then one owned container per target,
+    over every shape or the named `shapes`, in the table's order."""
     import _pietto_execution_api_probe as api_probe
     import _pietto_execution_jobs_probe as workspace_probe
     import _pietto_target_conformance_resources as resources_module
     from _pietto_execution_recovery_cases import setup_target, target_inputs
 
+    names = [shape.name for shape in SHAPES]
+    selected = names if shapes is None else [n for n in names if n in shapes]
+    if not selected or shapes is not None and len(selected) != len(set(shapes)):
+        raise ValueError("UNKNOWN_SHAPE")
     directory.mkdir(mode=0o700)
     # The saved-result workspaces live below `directory`: refuse an
     # unqualified storage profile before any installation or container.
@@ -1499,6 +1511,7 @@ def run(
         "context": context(wheel),
         "install": install,
         "targets": list(targets),
+        "selected": selected,
         "workers": {},
         "shapes": {},
         "cleanup": {},
@@ -1528,6 +1541,7 @@ def run(
                     "output": str(output),
                     "target": target,
                     "routes": [r for r, owner in ROUTES.items() if owner == target],
+                    "shapes": selected,
                     "access": _fields(access),
                     "schemas": list(premise.schemas),
                     "providers": providers,
@@ -1567,6 +1581,7 @@ def main() -> None:
     parser.add_argument("--cache", type=Path)
     parser.add_argument("--report", type=Path, action="append")
     parser.add_argument("--target", choices=("postgres", "mysql", "all"), default="all")
+    parser.add_argument("--shape", action="append", choices=[s.name for s in SHAPES])
     args = parser.parse_args()
     if args.family == "worker":
         raise SystemExit(worker())
@@ -1589,6 +1604,7 @@ def main() -> None:
             house_root=args.house,
             cache=args.cache,
             targets=("postgres", "mysql") if args.target == "all" else (args.target,),
+            shapes=args.shape,
         )
     print(json.dumps(verdict, sort_keys=True))
 

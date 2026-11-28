@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import ast
 from copy import deepcopy
 import importlib.util
+import json
 import re
 import sys
 from typing import Any, cast
+from xml.etree import ElementTree
 
 import pytest
 from pathlib import Path
@@ -31,16 +34,17 @@ EXPECTED_JOBS = (
     "windows_twelve",
     "windows_thirteen",
     "windows_fourteen",
+    "qualified_thirteen",
     "target_conformance",
     "target_conformance_aggregate",
 )
 # 3.12 security releases ship no Windows build (actions/python-versions stops
 # at 3.12.10); the Windows jobs produce no reports, so no family mixes patches.
-# The target jobs run on 3.13.
+# The target jobs run on 3.13; the qualified job's CPython comes from uv.
 EXPECTED_PINS = {
     job: [SETUP_PATCH[next((p for p, w in PRIMARY if job.endswith("_" + w)), "3.13")]]
     for job in EXPECTED_JOBS
-} | {"windows_twelve": ["3.12.10"]}
+} | {"windows_twelve": ["3.12.10"], "qualified_thirteen": []}
 ACTIONS = {
     "actions/checkout": ("3d3c42e5aac5ba805825da76410c181273ba90b1", "v7.0.1"),
     "actions/setup-python": ("6d4fd22b20465ccc0f7354476588e8df7c9ca0e0", "v7.1.0"),
@@ -99,7 +103,7 @@ def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
         )
         assert "include:" not in runtime and "exclude:" not in runtime
     # Three six-way runtime matrices and the two-target matrix add sixteen jobs.
-    assert len(EXPECTED_JOBS) + 16 == 30
+    assert len(EXPECTED_JOBS) + 16 == 31
 
 
 @pytest.mark.parametrize(
@@ -817,6 +821,324 @@ def test_hosted_verify_refuses_not_run_capability_positives(
     assert len(completed) == int(not not_run)
     if not_run:
         assert "carries PIETTO_NOT_RUN skips" in capsys.readouterr().err
+
+
+# The `Qualified 3.13` job (PL.108) runs every test file that applies the
+# storage gate (the jobs probe's `qualified`, or the saved-result cases of
+# `_pietto_jobs_public_cases`, which call it) or the SQLite class.
+STORAGE_GATE = ("_pietto_execution_jobs_probe", "qualified")
+SQLITE_GATE = ("_pietto_sql_sqlite", "sqlite_class")
+PUBLIC_CASES = "_pietto_jobs_public_cases"
+# The helpers that apply a gate: the saved-result cases, which run through the
+# test files that import them, and two explicit campaign entries that pytest
+# never collects. No helper applies the SQLite class.
+GATE_HELPERS = {
+    PUBLIC_CASES,
+    "_pietto_execution_public_journey_runner",
+    "_pietto_execution_joint_acceptance",
+}
+
+
+def _gates(path: Path) -> set[tuple[str, str]]:
+    """The gates a module applies, with import aliases resolved."""
+    text = path.read_text(encoding="utf-8")
+    if not any(
+        name in text for name in (STORAGE_GATE[0], SQLITE_GATE[0], PUBLIC_CASES)
+    ):
+        return set()
+    tree = ast.parse(text)
+    modules: dict[str, str] = {}
+    names: dict[str, tuple[str, str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update((a.asname or a.name, a.name) for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                if alias.name == "*":
+                    # A star import binds a gate of its module by its name;
+                    # one from the saved-result cases selects nothing.
+                    names.update(
+                        (gate[1], gate)
+                        for gate in (STORAGE_GATE, SQLITE_GATE)
+                        if gate[0] == node.module
+                    )
+                else:
+                    names[alias.asname or alias.name] = (node.module, alias.name)
+    gates = set()
+    if PUBLIC_CASES in {*modules.values(), *(module for module, _ in names.values())}:
+        gates.add(STORAGE_GATE)
+    # Any reference counts, not only a call, so a gate bound to a local name
+    # first is found too.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in names:
+            reference = names[node.id]
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in modules
+        ):
+            reference = (modules[node.value.id], node.attr)
+        else:
+            continue
+        gates |= {reference} & {STORAGE_GATE, SQLITE_GATE}
+    return gates
+
+
+def _class_files(directory: Path) -> list[str]:
+    return [
+        "tests/" + path.name
+        for path in sorted(directory.glob("test_*.py"))
+        if _gates(path)
+    ]
+
+
+def test_qualified_job_runs_on_uv_cpython_under_both_qualified_classes() -> None:
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    job = _job(workflow, "qualified_thirteen")
+    patch = ci.QUALIFIED_PYTHON
+    assert f"    name: {ci.workloads.QUALIFIED_JOB}\n" in job
+    assert "timeout-minutes: 45" in job
+    for fragment in (
+        'version: "0.11.19"',
+        "enable-cache: false",
+        f"uv python install --no-bin {patch}\n",
+        f'interpreter="$(uv python find --system --managed-python {patch})"',
+        'echo "UV_PYTHON=$interpreter" >> "$GITHUB_ENV"',
+        'echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"',
+        'echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"',
+        'echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"',
+        "run: uv sync --locked --extra arrow\n",
+        "run: uv run python scripts/ci_validation.py check-qualified --python 3.13\n",
+        "uv run pytest -n 4 --dist=loadfile ",
+        "--pietto-storage-class=qualified --pietto-sqlite-class=qualified",
+        '--junitxml "$RUNNER_TEMP/qualified.xml"',
+        'check-qualified --python 3.13 \\\n            --junit "$RUNNER_TEMP/qualified.xml"\n',
+        'run: uv run python scripts/package_smoke.py --dist-dir "$RUNNER_TEMP/dist"\n',
+        '--interpreter "$UV_PYTHON"',
+        "--target postgres --shape param_r2\n",
+    ):
+        assert job.count(fragment) == 1, fragment
+    order = (
+        "uv python install",
+        "uv sync --locked",
+        "check-qualified --python 3.13\n",
+        "uv run pytest",
+        "--junit ",
+        "scripts/package_smoke.py",
+        "_pietto_execution_joint_acceptance.py run",
+    )
+    assert sorted(order, key=job.index) == list(order)
+    # Its interpreter comes from uv; it needs no job and no job needs it.
+    for absent in ("setup-python", "pythonLocation", "needs:", "--extra-env"):
+        assert absent not in job
+    assert "qualified_" not in "".join(re.findall(r"(?m)^    needs: .*$", workflow))
+    # The arrow extra is this job's alone; the coverage environments stay core.
+    assert workflow.count("--extra ") == 1
+    # The PostgreSQL image is pulled by the pin file's digest at run time.
+    for absent in ("sha256:", "postgres@"):
+        assert absent not in workflow
+    # Only a failed joint step uploads its raw report, for seven days.
+    condition = "if: failure() && steps.joint.outcome == 'failure'"
+    assert job.count("if:") == job.count(condition) == 2
+    upload = job.split("- name: Upload the joint report of a failed run\n", 1)[1]
+    name = "joint-report-${{ github.run_id }}-${{ github.run_attempt }}.json"
+    for fragment in (
+        condition,
+        f"name: {name}",
+        f"path: ${{{{ runner.temp }}}}/{name}",
+        "archive: false",
+        "if-no-files-found: warn",
+        "overwrite: false",
+        "include-hidden-files: false",
+        "retention-days: 7",
+    ):
+        assert fragment in upload
+
+
+def test_qualified_job_runs_every_test_file_that_applies_a_class() -> None:
+    listed = ci.qualified_files(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    assert listed == sorted(set(listed)) == _class_files(REPO_ROOT / "tests")
+    helpers = {
+        path.stem: _gates(path) for path in (REPO_ROOT / "tests").glob("_pietto_*.py")
+    }
+    assert {stem for stem, gates in helpers.items() if gates} == GATE_HELPERS
+    assert all(gates == {STORAGE_GATE} for gates in helpers.values() if gates)
+    # Each admitted skip names a test function of a listed file.
+    for module, function in ci.QUALIFIED_SKIPS:
+        path = module.replace(".", "/") + ".py"
+        assert path in listed
+        assert f"\ndef {function}(" in (REPO_ROOT / path).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("damage", ("missing", "extra"))
+def test_qualified_job_listing_must_equal_the_class_files(damage):
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    line = f"            {ci.qualified_files(workflow)[0]} \\\n"
+    other = "            tests/test_ci_workflow.py \\\n"
+    damaged = workflow.replace(line, "" if damage == "missing" else line + other, 1)
+    assert damaged != workflow
+    assert ci.qualified_files(damaged) != _class_files(REPO_ROOT / "tests")
+    renamed = workflow.replace("\n  qualified_thirteen:\n", "\n  qualified_other:\n")
+    with pytest.raises(ValueError, match="no single qualified pytest step"):
+        ci.qualified_files(renamed)
+
+
+def test_qualified_selection_resolves_import_aliases(tmp_path):
+    for name, text in {
+        "test_alias.py": "import _pietto_execution_jobs_probe as p\np.qualified(1)\n",
+        "test_named.py": "from _pietto_execution_jobs_probe import qualified as q\nq(1)\n",
+        "test_cases.py": "from _pietto_jobs_public_cases import completed_saved_result\n",
+        "test_sqlite.py": "from _pietto_sql_sqlite import sqlite_class as c\nc({}, None)\n",
+        "test_bound.py": "import _pietto_execution_jobs_probe as p\ngate = p.qualified\ngate(1)\n",
+        "test_star.py": "from _pietto_execution_jobs_probe import *\nqualified(1)\n",
+        "test_other.py": "import _pietto_execution_jobs_probe as p\np.compiled_template(1)\n",
+        "test_text.py": "# _pietto_execution_jobs_probe.qualified(path)\n",
+    }.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    assert _class_files(tmp_path) == [
+        "tests/test_alias.py",
+        "tests/test_bound.py",
+        "tests/test_cases.py",
+        "tests/test_named.py",
+        "tests/test_sqlite.py",
+        "tests/test_star.py",
+    ]
+    assert _gates(tmp_path / "test_sqlite.py") == {SQLITE_GATE}
+
+
+def _junit(path: Path, cases) -> Path:
+    root = ElementTree.Element("testsuites")
+    suite = ElementTree.SubElement(root, "testsuite", name="pytest")
+    for module, name, outcome in cases:
+        case = ElementTree.SubElement(suite, "testcase", classname=module, name=name)
+        if outcome in ("failure", "error"):
+            ElementTree.SubElement(case, outcome, message="raised")
+        elif outcome is not None:
+            ElementTree.SubElement(case, "skipped", message=outcome)
+    ElementTree.ElementTree(root).write(path, encoding="utf-8")
+    return path
+
+
+def _check_qualified(*options: str) -> int:
+    python = f"{sys.version_info.major}.{sys.version_info.minor}"
+    return ci.main(["check-qualified", "--python", python, *options])
+
+
+def _admitted() -> list[tuple[str, str, str | None]]:
+    """The listed skips, one cell each, then one case that ran per file."""
+    files = ci.qualified_files(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    return [
+        *(
+            (module, function + "[0]", reason)
+            for (module, function), reason in ci.QUALIFIED_SKIPS.items()
+        ),
+        *((file[:-3].replace("/", "."), "test_ran", None) for file in files),
+    ]
+
+
+def test_qualified_skip_check_admits_every_listed_cell_only(tmp_path, capsys):
+    engines = "tests.test_harness_generated_forms_engines"
+    reason = ci.QUALIFIED_SKIPS[engines, "test_generated_case_on_duckdb"]
+    cases = [*_admitted(), (engines, "test_generated_case_on_duckdb[1]", reason)]
+    assert _check_qualified("--junit", str(_junit(tmp_path / "r.xml", cases))) == 0
+    output = capsys.readouterr().out.strip()
+    assert output.startswith("[ci-validation] qualified skips ")
+    counts = json.loads(output.removeprefix("[ci-validation] qualified skips "))
+    assert counts == {
+        "::".join(key): 2 if key[1] == "test_generated_case_on_duckdb" else 1
+        for key in ci.QUALIFIED_SKIPS
+    }
+
+
+@pytest.mark.parametrize(
+    "damage",
+    (
+        "no_case",
+        "failure",
+        "error",
+        "not_run",
+        "plain_skip",
+        "listed_elsewhere",
+        "listed_reason",
+        "listed_ran",
+        "listed_absent",
+        "route_absent",
+        "listed_only",
+        "malformed",
+    ),
+)
+def test_qualified_skip_check_refuses_any_other_outcome(tmp_path, capsys, damage):
+    # Past an empty or malformed report, each damage breaks one rule only, so
+    # each rule has its own witness.
+    cases = _admitted()
+    module, name, reason = cases[0]
+    storage, other = "tests.test_jobs_store", name.replace("[0]", "[1]")
+    if damage == "no_case":
+        cases = []
+    elif damage in ("failure", "error"):
+        cases[-1] = (*cases[-1][:2], damage)
+    elif damage == "not_run":
+        cases.append(
+            (storage, "test_skipped", "PIETTO_NOT_RUN storage-positive WORKSPACE")
+        )
+    elif damage == "plain_skip":
+        # A storage cell that needs PyArrow must run in the job's environment.
+        cases.append((storage, "test_skipped", "R1 delivery consumes pinned PyArrow"))
+    elif damage == "listed_elsewhere":
+        # A listed cell's name and reason count only in its listed module.
+        cases.append((storage, name, reason))
+    elif damage == "listed_reason":
+        cases.append((module, other, "the route needs PyArrow"))
+    elif damage == "listed_ran":
+        cases.append((module, other, None))
+    elif damage == "listed_absent":
+        cases.pop(0)
+    elif damage == "route_absent":
+        # Each listed file, the route's among them, needs a case that ran.
+        route = "tests.test_execution_api_sqlite_file"
+        cases = [case for case in cases if case[0] != route]
+    elif damage == "listed_only":
+        # The engine file holds only its listed skips, which are not cases
+        # that ran.
+        cases.remove((module, "test_ran", None))
+    path = _junit(tmp_path / "report.xml", cases)
+    if damage == "malformed":
+        path.write_text("<testsuites>", encoding="utf-8")
+    assert _check_qualified("--junit", str(path)) == 1
+    assert "[ci-validation] rejected: " in capsys.readouterr().err
+
+
+def test_qualified_precheck_refuses_another_patch_storage_or_sqlite_build(
+    monkeypatch, capsys
+):
+    from pietto.execution import _sqlite as route
+
+    observer = ci.validate.STORAGE_PRECHECK
+    monkeypatch.setattr(ci.platform, "python_version", lambda: ci.QUALIFIED_PYTHON)
+    monkeypatch.setattr(ci.validate, "STORAGE_PRECHECK", "")
+    monkeypatch.setattr(route, "qualified_build", lambda: True)
+    assert _check_qualified() == 0
+    output = capsys.readouterr().out
+    identity = json.loads(output.split("[ci-validation] qualified runtime ", 1)[1])
+    assert identity["executable"] == sys.executable
+    assert set(identity) == {
+        "python",
+        "executable",
+        "sqlite",
+        "source_id",
+        "compile_options",
+    }
+    monkeypatch.setattr(route, "qualified_build", lambda: False)
+    assert _check_qualified() == 1
+    assert "qualified SQLite build refused" in capsys.readouterr().err
+    # Gate 2's own storage pre-check, on a temporary root no profile admits.
+    monkeypatch.setattr(ci.validate, "STORAGE_PRECHECK", observer)
+    monkeypatch.setenv("PYTEST_DEBUG_TEMPROOT", "/proc")
+    assert _check_qualified() == 1
+    assert "qualified storage refused: WORKSPACE_PROFILE_" in capsys.readouterr().err
+    monkeypatch.setattr(ci.platform, "python_version", lambda: "3.13.12")
+    assert _check_qualified() == 1
+    assert "runs CPython 3.13.13" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("name", ("MATRIX_FILES", "STANDALONE", "STANDALONE_NODES"))
