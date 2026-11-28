@@ -906,7 +906,6 @@ def test_qualified_job_runs_on_uv_cpython_under_both_qualified_classes() -> None
         'echo "UV_PYTHON=$interpreter" >> "$GITHUB_ENV"',
         'echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"',
         'echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"',
-        'echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"',
         "run: uv sync --locked --extra arrow\n",
         "run: uv run python scripts/ci_validation.py check-qualified --python 3.13\n",
         "uv run pytest -n 4 --dist=loadfile ",
@@ -919,7 +918,10 @@ def test_qualified_job_runs_on_uv_cpython_under_both_qualified_classes() -> None
     ):
         assert job.count(fragment) == 1, fragment
     order = (
+        "- name: Print the runner's filesystem facts\n",
         "uv python install",
+        "sudo mount",
+        "TMPDIR=",
         "uv sync --locked",
         "check-qualified --python 3.13\n",
         "uv run pytest",
@@ -953,6 +955,102 @@ def test_qualified_job_runs_on_uv_cpython_under_both_qualified_classes() -> None
         "retention-days: 7",
     ):
         assert fragment in upload
+
+
+# The hosted runner's RUNNER_TEMP is on its root ext4, which the runner image
+# mounts nobarrier and the storage profile refuses, so the job mounts an ext4
+# of its own and keeps there each temporary root of its qualified steps; the
+# pre-check still decides whether that filesystem qualifies.
+QUALIFIED_MOUNT = "$RUNNER_TEMP/ext4"
+QUALIFIED_ROOTS = (
+    ("TMPDIR", r"TMPDIR[=:] *\"?([^\s\"]+)"),
+    ("--basetemp", r"--basetemp \"([^\"]+)\""),
+    ("--directory", r"--directory \"([^\"]+)\""),
+    ("--house", r"--house \"([^\"]+)\""),
+)
+
+
+def _roots_off_the_mount(job: str) -> list[str]:
+    """Each temporary root of the job that is not set exactly once, below
+    the job's own mount."""
+    off = []
+    for option, pattern in QUALIFIED_ROOTS:
+        roots = re.findall(pattern, job)
+        if (
+            len(roots) != 1
+            or job.count(option) != 1
+            or not roots[0].startswith(QUALIFIED_MOUNT + "/")
+        ):
+            off.append(option)
+    return off
+
+
+def test_qualified_job_keeps_its_temporary_roots_on_an_ext4_of_its_own() -> None:
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    job = _job(workflow, "qualified_thirteen")
+    steps = job.split("\n      - name: ")[1:]
+    # First the runner's own facts, for the record: commands that only print.
+    assert steps[0].startswith("Print the runner's filesystem facts\n")
+    commands = steps[0].split("run: |\n", 1)[1].strip().splitlines()
+    assert {command.split()[0] for command in commands} <= {
+        "findmnt",
+        "awk",
+        "df",
+        "cat",
+    }
+    for fragment in (
+        'findmnt --target "$RUNNER_TEMP" --output TARGET,SOURCE,FSTYPE,OPTIONS\n',
+        "' /proc/self/mountinfo\n",
+        'df -T "$RUNNER_TEMP"\n',
+    ):
+        assert steps[0].count(fragment) == 1, fragment
+    (mount,) = [s for s in steps if s.startswith("Mount an ext4 filesystem ")]
+    image = f'"{QUALIFIED_MOUNT}.img"'
+    assert re.search(
+        rf"\n          truncate -s [1-9][0-9]*G {re.escape(image)}\n", mount
+    )
+    for fragment in (
+        f'mkfs.ext4 -q -E root_owner="$(id -u):$(id -g)" {image}\n',
+        f'mkdir -m 700 "{QUALIFIED_MOUNT}"\n',
+        f'sudo mount -t ext4 -o loop,rw {image} "{QUALIFIED_MOUNT}"\n',
+        f'chmod 700 "{QUALIFIED_MOUNT}"\n',
+        f'mkdir -m 700 "{QUALIFIED_MOUNT}/tmp" "{QUALIFIED_MOUNT}/joint-house"\n',
+        f'echo "TMPDIR={QUALIFIED_MOUNT}/tmp" >> "$GITHUB_ENV"',
+    ):
+        assert mount.count(fragment) == 1, fragment
+    # The mount is the workflow's only privileged command.
+    assert workflow.count("sudo") == mount.count("sudo ") == 1
+    assert _roots_off_the_mount(job) == []
+    # The pre-check would read this variable instead of TMPDIR.
+    assert "PYTEST_DEBUG_TEMPROOT" not in workflow
+
+
+@pytest.mark.parametrize(
+    ("option", "old", "new"),
+    (
+        ("TMPDIR", "TMPDIR=$RUNNER_TEMP/ext4/tmp", "TMPDIR=$RUNNER_TEMP/tmp"),
+        ("TMPDIR", "\n    steps:\n", "\n    env:\n      TMPDIR: /tmp\n    steps:\n"),
+        (
+            "--basetemp",
+            '--basetemp "$RUNNER_TEMP/ext4/pytest"',
+            '--basetemp "$RUNNER_TEMP/pytest"',
+        ),
+        (
+            "--directory",
+            '--directory "$RUNNER_TEMP/ext4/joint"',
+            '--directory "$RUNNER_TEMP/ext4"',
+        ),
+        (
+            "--house",
+            '--house "$RUNNER_TEMP/ext4/joint-house"',
+            '--house "$RUNNER_TEMP/joint-house"',
+        ),
+    ),
+)
+def test_qualified_roots_law_finds_a_root_off_the_mount(option, old, new) -> None:
+    job = _job(WORKFLOW_PATH.read_text(encoding="utf-8"), "qualified_thirteen")
+    assert job.count(old) == 1
+    assert _roots_off_the_mount(job.replace(old, new)) == [option]
 
 
 def test_qualified_job_runs_every_test_file_that_applies_a_class() -> None:

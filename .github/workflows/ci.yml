@@ -1279,6 +1279,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - name: Print the runner's filesystem facts
+        run: |
+          findmnt --target "$RUNNER_TEMP" --output TARGET,SOURCE,FSTYPE,OPTIONS
+          awk -v device="$(findmnt -rno MAJ:MIN --target "$RUNNER_TEMP")" '$3 == device' /proc/self/mountinfo
+          df -T "$RUNNER_TEMP"
+          cat /proc/cmdline
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1294,19 +1300,29 @@ jobs:
           export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/uv-python"
           uv python install --no-bin 3.13.13
           interpreter="$(uv python find --system --managed-python 3.13.13)"
-          mkdir -m 700 "$RUNNER_TEMP/tmp" "$RUNNER_TEMP/joint-house"
           echo "UV_PYTHON_INSTALL_DIR=$UV_PYTHON_INSTALL_DIR" >> "$GITHUB_ENV"
           echo "UV_PYTHON=$interpreter" >> "$GITHUB_ENV"
           echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"
           echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
-          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+      # RUNNER_TEMP is on the runner's root ext4, which its image mounts
+      # nobarrier and the storage profile refuses; the roots get their own.
+      - name: Mount an ext4 filesystem of the job's own for its temporary roots
+        run: |
+          truncate -s 4G "$RUNNER_TEMP/ext4.img"
+          mkfs.ext4 -q -E root_owner="$(id -u):$(id -g)" "$RUNNER_TEMP/ext4.img"
+          mkdir -m 700 "$RUNNER_TEMP/ext4"
+          sudo mount -t ext4 -o loop,rw "$RUNNER_TEMP/ext4.img" "$RUNNER_TEMP/ext4"
+          chmod 700 "$RUNNER_TEMP/ext4"
+          mkdir -m 700 "$RUNNER_TEMP/ext4/tmp" "$RUNNER_TEMP/ext4/joint-house"
+          findmnt --target "$RUNNER_TEMP/ext4/tmp" --output TARGET,SOURCE,FSTYPE,OPTIONS
+          echo "TMPDIR=$RUNNER_TEMP/ext4/tmp" >> "$GITHUB_ENV"
       - name: Install locked environment with the arrow extra
         run: uv sync --locked --extra arrow
       - name: Require CPython 3.13.13, qualified storage and the measured SQLite build
         run: uv run python scripts/ci_validation.py check-qualified --python 3.13
       - name: Run storage positives and SQLite native files
         run: |
-          uv run pytest -n 4 --dist=loadfile -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" \
+          uv run pytest -n 4 --dist=loadfile -rfEs --durations=20 --basetemp "$RUNNER_TEMP/ext4/pytest" \
             --pietto-storage-class=qualified --pietto-sqlite-class=qualified \
             --junitxml "$RUNNER_TEMP/qualified.xml" \
             tests/test_execution_api_job_inspection.py \
@@ -1354,13 +1370,13 @@ jobs:
           set -- "$RUNNER_TEMP"/dist/pietto-*-py3-none-any.whl
           test "$#" -eq 1 && test -f "$1" || exit 1
           uv run python tests/_pietto_execution_joint_acceptance.py run \
-            --directory "$RUNNER_TEMP/joint" --wheel "$1" --interpreter "$UV_PYTHON" \
-            --house "$RUNNER_TEMP/joint-house" --target postgres --shape param_r2
+            --directory "$RUNNER_TEMP/ext4/joint" --wheel "$1" --interpreter "$UV_PYTHON" \
+            --house "$RUNNER_TEMP/ext4/joint-house" --target postgres --shape param_r2
       - name: Name the joint report of a failed run
         if: failure() && steps.joint.outcome == 'failure'
         run: |
-          if [ -f "$RUNNER_TEMP/joint/report.json" ]; then
-            cp "$RUNNER_TEMP/joint/report.json" "$RUNNER_TEMP/joint-report-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+          if [ -f "$RUNNER_TEMP/ext4/joint/report.json" ]; then
+            cp "$RUNNER_TEMP/ext4/joint/report.json" "$RUNNER_TEMP/joint-report-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
           fi
       - name: Upload the joint report of a failed run
         if: failure() && steps.joint.outcome == 'failure'

@@ -220,7 +220,14 @@ validation and keeps its Gate 3 role as natural exact-head CI. Natural CI's
 host's patch, and observes the premises of rows 3 and 9 on its runner, but it
 is not a runner of the table: row 0 keeps hosted CI out of every Gate 2
 part, so the domain rows 3 and 9 do not apply to it, and its results are
-Gate 3 evidence only. Where this
+Gate 3 evidence only. The hosted runner image mounts its root ext4, which
+holds `$RUNNER_TEMP`, with `nobarrier`, which row 3 excludes. So the job
+first prints the runner's mount facts and then mounts an ext4 of its own, a
+sparse image under `$RUNNER_TEMP` loop-mounted read-write, which holds its
+temporary directory, pytest's base temporary directory and the joint
+step's directory and house; its storage pre-check observes that mount. The
+image file lies on the runner's root, so whether a sync reaches the device
+stays the external premise that the job store never verifies. Where this
 document calls validation work or its reports local, it means the integration
 host.
 
