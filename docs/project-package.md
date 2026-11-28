@@ -588,8 +588,8 @@ evaluation and differential compatibility. Later ownership remains separate:
 Phase 58 owns public package inspection and explain; Phase 59 owns richer local
 package graph, provenance, and lineage. The current roadmap assigns reusable
 local semantic assets to Phase 74, remote assets and trust to Phase 84,
-dependency solving and lockfiles to Phase 85, and profiling-driven Rust kernels
-to Phase 90. Phase 67 owns result interchange and Phase 68 owns explicit execution.
+and dependency solving and lockfiles to Phase 85.
+Phase 67 owns result interchange and Phase 68 owns explicit execution.
 
 ## Inspection and portable boundaries
 

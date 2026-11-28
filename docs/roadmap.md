@@ -74,7 +74,7 @@ map.
 | 87 | Catalog/constraints/statistics/runtime-data-quality/chase |
 | 88 | Compile-time logical optimizer: memo, join-order/hypergraph search and equivalence rewrites over a closed rule set; automatic flatten |
 | 89 | SQL-expressible physical strategies for the Phase88 optimizer: Yannakakis semi-join reduction and exact predicate transfer; WCOJ and Free Join need an execution engine and stay out |
-| 90 | Profiling-driven Rust kernels, PyO3/maturin, parity and wheel matrix |
+| 90 | The Rust rewrite in sub-phases 90A–90H: a Rust core behind a PyO3 shell, byte parity with the last `0.2.x` release, native wheel matrix; releases `0.3.0` |
 
 On 2026-11-26 the owner changed `AGENTS.md`: Pietto has a compile-time
 optimizer and never a runtime one, so rows 88 and 89 work inside that
@@ -407,6 +407,74 @@ landed with [P09](phases/phase-81/route.md#p09-record),
 field it renames (D81.04), and the
 [diagnostics reference](spec/diagnostics.md) states them.
 
+### Phase90 scope
+
+On 2026-11-28 the owner made Phase90 a full Rust rewrite (PL.109). The
+compiler, the CLI, `pietto lsp`, the execution drivers and `pietto.interop`
+move to Rust, and Python keeps only a PyO3 shell. After the Phase82 freeze
+the core is ported first, and Phases 84, 87, 88 and 89 are then built on
+Rust; Phase86's Gate 1 chooses between waiting for Rust and thin glue. Rust
+lands on `main` layer by layer behind a second build entry, while the
+default install stays the Python implementation and every release stays a
+`0.2.x`. One switch after full parity releases `0.3.0`, retires the Python
+implementation and ships native wheels for Linux x86-64 and aarch64, macOS
+arm64 and Windows x86-64, qualified only on the frozen matrix.
+
+The port is equal byte for byte to the last `0.2.x` release before `0.3.0`,
+anchored to the freeze release with every later repair registered, in every
+output, diagnostic texts and JSON included, with CPython 3.13.13's behaviour
+as the reference; the [Phase82 freeze ledger](#phase82-freeze-ledger) gains
+the rows, columns and clauses that check it. The compile-time optimizer of
+Phases 88 and 89 and Phase87's field that verifies declared keys are built
+on Rust after compiler-core parity, off by default and released with `0.3.0`
+at the earliest, so no `0.2.x` release carries them; the field's default
+turns on in the breaking release after its first release. `0.3.0` retires,
+as breaking items, the interfaces that only the Python implementation gives
+meaning: `parser_api`'s AST objects, `pietto.generated`,
+`pietto.indentation`, the `pietto.semantic` and `pietto.ir` exports and
+`pietto.sql.emit_postgres_sql` over IR objects. The extension's sync script
+then reads a vocabulary export, which 90G delivers.
+
+Each sub-phase is a phase with its own Gates, route, decisions, completion
+audit and ledger (PL.98 (1) for Gate 0 and Gate 1), and 90A's Gate 1 states
+the stage's route once. 90A opens at the earliest after the freeze release
+is published and the freeze window has closed.
+
+| Sub-phase | Scope | Live in the native build at its exit |
+| --- | --- | --- |
+| 90A | The base: the second build entry, the code identity of native bytes, the dispatch and its build-time route table, the parity harness, corpus and kit, and the calibration of the estimates | the pure evaluators of the calibration |
+| 90B | The front end: the parser, `fmt` and `migrate` | parsing |
+| 90C | The single-file core: semantics, IR and PostgreSQL, MySQL and SQLite SQL | the single-file commands |
+| 90D | Project core I: packages, configuration and trusted loading, modules, capabilities, project semantics and the Project IR stage | project checks (`90-C1`) |
+| 90E | Project core II: query-block IR, plans, SQL for four dialects, compiled bundles and Explain, with their verifiers | project emission (`90-CP`) |
+| 90F-D | Rust drivers and TLS behind the Python orchestration, requalified | the drivers |
+| 90F-R | Execution orchestration, results, jobs and the data path of `pietto.interop` | the runtime |
+| 90G | The CLI and its argparse-compatible front end, `pietto lsp`, the final shell, the wheels of the four platforms and the final CI | the public surfaces |
+| 90H | The switch: the parity gate, the removal of the Python implementation, the maturin back end and `0.3.0` | `90-PG`, `90-SW` |
+
+90A–90E follow one another. 90F-D opens at 90A's exit and runs beside
+90B–90E; 90F-R opens after `90-CP` and 90F-D's exit; 90G follows 90E and
+90F-R, and 90H follows 90G. The events are `90-C1`, when project checks go
+live in the native build; `90-CP`, compiler-core parity, when the native
+build equals the Python build of the same tree on every single-file and
+project compile cell of the corpus and no native lag is open; `90-PG`, the
+parity gate, when a candidate with the native default equals the last
+`0.2.x` release on every corpus cell outside the registered divergences and
+the converted test suite passes natural CI; `90-BL`, the last point at which
+a breaking item joins the next breaking release; and `90-SW`, the switch
+commit, which makes the native implementation the default, removes the
+Python one, moves the build back end to maturin and releases `0.3.0`.
+
+Until `90-PG` the native build's default output changes only for parity:
+work built on Rust sits behind new names or options that are off by default
+and equal the Python build while off, new public names wait for 90G, and no
+breaking item lands. A `0.2.x` repair lands with its Rust counterpart or
+opens a registered lag, and every Gate 2 and natural CI compares the native
+build with its reference, where an unregistered difference blocks. Where a
+record names Phase90's Gate 1 as a latest point, the lead reads it as 90H's
+Gate 1, and for `0.3.0`'s breaking items and the optimizer's default as
+`90-BL` (PL.109).
+
 ### Tests and maintenance
 
 Batch 2 (M11–M16), one maintenance batch after the `v0.2.1` tag that
@@ -502,7 +570,7 @@ the lead's plan for Phase81–90, which Phase82's Gate 1 records (PL.99
 | `RequestRejected` also carries the PIE-R2xxx refusals of the checks that `execute()` runs itself (`PIE-R2003` on `mysql_rows` and `postgres_adbc`, `PIE-R2001` and `PIE-R2002` of the loaded PyArrow on `duckdb_arrow`, `PIE-R2002` `SQLITE_BUILD` on `sqlite_file`), and the PIE-R1004 width refusal (`LIMIT`) covers only the PostgreSQL and MySQL routes | each freezes with the execution error classes, or changes before the freeze | D79.11; [Phase79 B1 audit](phases/phase-79/completion-audit.md) |
 | The MySQL project `sum(Int)` forms that the MySQL catch-up work package MC did not open, and the E4 forms that neither E4's narrow cell nor E4B opens, `Float` arithmetic in a JOIN `on` (PL.68) and a `*` beside a header parameter (PL.76) among them | the support matrix states MySQL as unsupported for each, or gives it a target after the freeze | MC.10, PL.68, PL.76; [MC completion audit](mysql-catchup/completion-audit.md#handoff) |
 | Whether PostgreSQL fails a statement over an out-of-range `Float` value that the plan may leave uncomputed, as in the shapes that E4B keeps refused because the plan fixes their computed rows (a `let` that a WHERE beside it does not read, a comparison beside another WHERE condition): the [`Float` law](language.md#float-values) does not say, while the `Int` law says that whether and when such a statement fails depends on the plan ([Aggregates and grouping](language.md#aggregates-and-grouping)) | decided (PL.101 (5)): the `Float` law's PostgreSQL side is documented as the `Int` law is written, with no change of behavior; an uncertainty of `main`, not an observed defect | PL.75 (2), PL.101; [MC completion audit](mysql-catchup/completion-audit.md#e4b) |
-| A field of the PostgreSQL and MySQL deployment premises that verifies the declared keys only, off by default | decided (PL.101 (6)): added within `0.2.x`, with today's bytes while it is off; its default turns on only in `0.3.0` | PL.101 |
+| A field of the PostgreSQL and MySQL deployment premises that verifies the declared keys only, off by default | decided (PL.101 (6), as PL.109 revises it): built on Rust after compiler-core parity and first released with `0.3.0` at the earliest, not within `0.2.x`, with today's bytes while it is off; its default turns on in the breaking release after the field's first release | PL.101, PL.109 |
 | Statements that the emitted SQL keeps an authored form or order, such as a correlated read never rewritten to a JOIN or decorrelated, `not in` never an ANTI JOIN, and the authored JOIN order | frozen for the default compile; an explicitly enabled compile-time optimizer option may emit a form proven equivalent to the authored one that `language.md` lists for that option, while results, diagnostics, types, nullability and the errors a statement can raise stay as promised | owner, 2026-11-26; PL.102, PL.105 |
 
 ## Project-mode follow-up
