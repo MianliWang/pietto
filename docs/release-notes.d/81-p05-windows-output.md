@@ -2,8 +2,9 @@
 
 On Windows x86-64 the CLI (`check`, `emit-sql`, `fmt`, `explain` and `lsp`)
 and `pietto.compiler` are now supported with CPython 3.12 and 3.13. CI runs
-their tests there on CPython 3.12.10 and 3.13.15 and smoke-tests the
-installed wheel without any extra. Execution is not claimed on Windows: no
+their tests there and smoke-tests the installed wheel without any extra on
+CPython 3.12.10 and 3.13.15, and also on 3.14.10, where they are tested but
+not claimed. Execution is not claimed on Windows: no
 route, saved result, job or extra is qualified there. The `sqlite_file`
 route refuses there (PIE-R2002), the workspace and saved-result names need
 `fcntl`, which Windows CPython lacks, and the other routes are not refused,
