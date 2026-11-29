@@ -18,6 +18,7 @@ import sqlite3
 import stat
 from typing import Any, cast
 
+from pietto._project.project_compiled_schema import MAX_DEPTH, nests_within
 from pietto._project.project_job_workspace import (
     CONTROL_RESERVE,
     JobStoreError,
@@ -90,6 +91,18 @@ def _json(value: Any) -> str:
         separators=(",", ":"),
         allow_nan=False,
     )
+
+
+def _stored(text: str) -> Any:
+    """The JSON value of a stored row. No row the store writes nests deeper
+    than a compiled bundle may (MAX_DEPTH), so a deeper one is refused before
+    json reads it, exactly as a row that is not JSON is: json's recursion
+    limit, which is the interpreter's, never decides how a row reads."""
+    if type(text) is str and not nests_within(
+        text.encode("utf-8", "surrogatepass"), MAX_DEPTH
+    ):
+        raise json.JSONDecodeError(f"Nests deeper than {MAX_DEPTH} levels", text, 0)
+    return json.loads(text)
 
 
 def new_operation() -> str:
@@ -205,7 +218,7 @@ class JobRecord:
 
 
 def _pairs(document: str) -> tuple[tuple[str, Any], ...]:
-    value = json.loads(document)
+    value = _stored(document)
     return tuple(
         (k, tuple(v) if type(v) is list else v) for k, v in sorted(value.items())
     )
@@ -1050,7 +1063,7 @@ def query_operation(
     if expected_kind is not None:
         assert expected_request is not None
         try:
-            actual = json.loads(row[3])
+            actual = _stored(row[3])
         except (TypeError, ValueError):
             actual = None
         if row[1] != expected_kind or not _same_caller_request(
@@ -1099,7 +1112,7 @@ def job_record(workspace: Workspace, job: str) -> JobRecord:
         )
 
     head, generations, attempts, operations = read(workspace, body)
-    compatibility = _read(json.loads(head[6]))
+    compatibility = _read(_stored(head[6]))
     if type(compatibility) is not tuple:
         raise JobStoreError("JOB_COMPATIBILITY")
     history = tuple(
@@ -1172,7 +1185,7 @@ def load_job(
     )
     if row is None:
         raise JobStoreError("JOB_UNKNOWN")
-    stored = _read(json.loads(row[3]))
+    stored = _read(_stored(row[3]))
     if stored != supported_compatibility():
         raise JobStoreError("JOB_COMPATIBILITY")
     if (row[1], row[2], stored) != (
@@ -1201,7 +1214,7 @@ def bind_record(workspace: Workspace, job: str, template, record: str):
         raise JobStoreError("BINDING_ROOT")
     header = template.parameters
     try:
-        stored = json.loads(vector)
+        stored = _stored(vector)
         if header:
             if (
                 type(stored) is not dict

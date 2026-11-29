@@ -24,6 +24,7 @@ from pietto._project import project_job_extraction as x
 from pietto._project import project_job_replay as r
 from pietto._project import project_job_store as s
 from pietto._project import project_job_workspace as w
+from pietto._project.project_compiled_schema import MAX_DEPTH
 from _pietto_jobs_store_verification import verify_store
 from pietto._project.project_job_workspace import JobStoreError
 
@@ -335,6 +336,26 @@ def test_the_opened_gate_returns_the_time_its_pages_bind():
     enumeration.progress = (2, 1, False, False)
     with pytest.raises(JobStoreError, match="^EXTRACTION_OWNER_STATE$"):
         x._fresh(owner)
+
+
+def test_a_specification_nested_past_the_store_bound_is_a_changed_one():
+    """Both readers of a recorded specification, its time and the shape it
+    rebuilds, read it by the store's bound: a specification nested deeper
+    than any the store writes is refused before json decodes it, as one that
+    is not JSON is, whatever the interpreter's json limit."""
+
+    def specification(depth: int) -> str:
+        # Beside a string of brackets, so it has more brackets than levels.
+        nested = "[" * (depth - 1) + "]" * (depth - 1)
+        return '{"statement_time":"' + CLOCK + '","x":"[{","y":' + nested + "}"
+
+    assert x.recorded_time(specification(MAX_DEPTH)) == CLOCK
+    for text in ("not json", specification(MAX_DEPTH + 1), specification(100_000)):
+        with pytest.raises(JobStoreError, match="^EXTRACTION_SPECIFICATION$"):
+            x.recorded_time(text)
+        # Refused as it is decoded, before the binding is read.
+        with pytest.raises(JobStoreError, match="^EXTRACTION_SPECIFICATION$"):
+            c._recorded_refinement(None, None, "postgres_rows", "stable", text)
 
 
 def test_ordinary_capture_on_v4_has_no_continuation_rights(setup):

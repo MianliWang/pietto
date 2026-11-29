@@ -17,7 +17,6 @@ files or collects garbage.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import json
 import os
 import time
 from typing import Any
@@ -50,6 +49,7 @@ from pietto._project.project_job_store import (
     _identity_request,
     _json,
     _operate,
+    _stored,
     _unpublished,
     restated,
     new_operation,
@@ -130,7 +130,7 @@ def recorded_time(text: str):
     """The statement time a stored specification records, or None; readers
     recompute the whole specification with it, so it is checked there."""
     try:
-        document = json.loads(text)
+        document = _stored(text)
     except (TypeError, ValueError):
         raise JobStoreError("EXTRACTION_SPECIFICATION") from None
     if type(document) is not dict:

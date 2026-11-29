@@ -19,6 +19,7 @@ from pietto._project.project_sql_emission_scopes import (
     reference_source_ports,
 )
 from pietto._project.model import ProjectResolvedTypeKind
+from pietto._project.project_compiled_schema import nests_within
 from pietto._project.trusted_source import require_trusted_sources
 from pietto._project.project_query_block_ir import ProjectIRReusedEffectiveOutput
 from pietto.semantic.analyzer import _decimal_precision_scale_fact
@@ -584,8 +585,13 @@ def prepare_project_sql_emission(
             " UTF-8 without BOM."
         )
     try:
+        text = data.decode("utf-8")
+        # The bound, not json's interpreter-dependent recursion limit, refuses
+        # deeper bytes, so the same bytes get the same reason on every Python.
+        if not nests_within(data, MAX_DEPTH):
+            raise ValueError("nesting limit")
         document = json.loads(
-            data.decode("utf-8"),
+            text,
             object_pairs_hook=unique_pairs,
             parse_float=_finite,
             parse_constant=_nonfinite,

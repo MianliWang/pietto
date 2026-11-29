@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+from itertools import accumulate
 import json
 import math
 import re
@@ -426,7 +427,22 @@ def _no_float(_text):
 _QUOTED = re.compile(rb'"[^"\\]*+(?:\\.[^"\\]*+)*+(?:"|\\?\Z)', re.DOTALL)
 _SQUARE = bytes.maketrans(b"{}", b"[]")
 _NOT_BRACKET = bytes(b for b in range(256) if b not in b"[]{}")
+_NESTING_STEPS = bytes.maketrans(b"[{]}", b"\x01\x01\xff\xff")
 _FAST_BYTES = 1 << 20  # bounds the accept-only path's transient memory
+
+
+def nests_within(raw: bytes, bound: int) -> bool:
+    """Whether no array or object of JSON bytes nests deeper than `bound`,
+    counting brackets outside quoted spans without recursion. That is the
+    exact depth of bytes json reads, and json nests no deeper in bytes it
+    refuses, so a reader that refuses deeper bytes before json decodes them
+    decides them by its bound and not by the interpreter's recursion limit."""
+
+    # Bytes with no more opening brackets than the bound cannot nest deeper.
+    if raw.count(b"[") + raw.count(b"{") <= bound:
+        return True
+    steps = _QUOTED.sub(b"", raw).translate(_NESTING_STEPS, _NOT_BRACKET)
+    return max(accumulate(memoryview(steps).cast("b")), default=0) <= bound
 
 
 def _shallow(raw: bytes) -> bool:

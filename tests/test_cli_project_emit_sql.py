@@ -3232,8 +3232,12 @@ def test_a_plain_decimal_field_names_the_decimal_type_to_declare(
 def test_selection_and_contract_errors_name_their_fault(tmp_path: Path) -> None:
     root = _reasons_project(tmp_path, _reasons_contract())
 
-    def message(*replacements: tuple[int, str], contract: str = "contract.json") -> str:
-        arguments = argv(root, "postgres", kind="query", emission_contract=contract)
+    def message(
+        *replacements: tuple[int, str],
+        contract: str = "contract.json",
+        dialect: str = "postgres",
+    ) -> str:
+        arguments = argv(root, dialect, kind="query", emission_contract=contract)
         arguments[8] = "plain"
         for position, value in replacements:
             arguments[position] = value
@@ -3256,9 +3260,9 @@ def test_selection_and_contract_errors_name_their_fault(tmp_path: Path) -> None:
         " its queries: aggregates, arithmetic, plain, ratio_group, renamed."
     )
 
-    def contract_message(data: bytes) -> str:
+    def contract_message(data: bytes, dialect: str = "postgres") -> str:
         (root / "variant.json").write_bytes(data)
-        return message(contract="variant.json")
+        return message(contract="variant.json", dialect=dialect)
 
     contract = _reasons_contract()
     assert contract_message(b"\xef\xbb\xbf" + json.dumps(contract).encode()) == (
@@ -3270,6 +3274,32 @@ def test_selection_and_contract_errors_name_their_fault(tmp_path: Path) -> None:
         "emission_contract_schema None: Invalid JSON emission input: Expecting"
         " ',' delimiter (line 1, column 13)."
     )
+    # Each dialect's reader refuses bytes whose arrays or objects nest deeper
+    # than 128 levels outside strings before json reads them, so json's own
+    # limit, which differs between interpreters, no longer picks the reason.
+    for dialect in ("postgres", "duckdb", "sqlite"):
+        assert contract_message(b"[" * 128 + b"x", dialect) == (
+            "emission_contract_schema None: Invalid JSON emission input: Expecting"
+            " value (line 1, column 129)."
+        )
+        assert contract_message(b"[" * 127 + b'"\\"[{"x', dialect) == (
+            "emission_contract_schema None: Invalid JSON emission input: Expecting"
+            " ',' delimiter (line 1, column 134)."
+        )
+        for deeper in (b"[" * 129 + b"x", b'{"a":' * 129 + b"x", b"[" * 100_000):
+            assert contract_message(deeper, dialect) == (
+                "emission_contract_schema None: Emission contract nests deeper"
+                " than 128 levels."
+            )
+        # The UTF-8 checks come first: deep bytes that start with a byte-order
+        # mark or are not UTF-8 keep those reasons.
+        assert contract_message(b"\xef\xbb\xbf" + b"[" * 129, dialect) == (
+            "emission_contract_schema None: Emission contract starts with a UTF-8"
+            " byte-order mark; save it as UTF-8 without BOM."
+        )
+        assert contract_message(b"\xff" + b"[" * 129, dialect) == (
+            "emission_contract_schema None: Emission contract must be valid UTF-8."
+        )
     # Valid UTF-8 JSON whose number overflows, or whose integer is longer
     # than Python reads, names that fault.
     assert contract_message(b'{"format": 1e400}') == (

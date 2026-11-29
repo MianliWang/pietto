@@ -34,6 +34,7 @@ from pietto._project.project_job_store import (
     _limit,
     _operate,
     _pairs,
+    _stored,
     _unpublished,
     new_operation,
 )
@@ -1395,7 +1396,7 @@ def _recorded_refinement(binding, output, route, isolation, text):
     from pietto._project.project_refinement import TieRefinement, _prepare_refinement
 
     try:
-        document = json.loads(text)
+        document = _stored(text)
     except (TypeError, ValueError):
         raise JobStoreError("EXTRACTION_SPECIFICATION") from None
     if (

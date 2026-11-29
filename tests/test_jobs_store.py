@@ -22,7 +22,7 @@ from _pietto_execution_jobs_probe import (
 )
 from pietto._project import project_job_store as s
 from pietto._project import project_job_workspace as w
-from pietto._project.project_compiled_schema import CompiledError
+from pietto._project.project_compiled_schema import MAX_DEPTH, CompiledError
 from pietto._project.project_execution_binding_verification import atom
 from pietto._project.project_execution_template import (
     BindingError,
@@ -848,6 +848,124 @@ def test_damaged_stored_vector_is_a_typed_refusal(tmp_path, built):
                 s.bind_record(reopened, job, template, record)
         finally:
             reopened.close()
+
+
+def test_rows_nested_past_the_store_bound_read_as_rows_that_are_not_json(
+    tmp_path, built
+):
+    """No row the store writes nests deeper than MAX_DEPTH levels. Each reader
+    refuses a deeper row before json decodes it, as it refuses a row that is
+    not JSON, so json's recursion limit, which differs between interpreters,
+    decides neither whether a row reads nor what escapes the store."""
+
+    def arrays(depth: int) -> str:
+        # Beside a string of brackets, so the row has more brackets than levels.
+        return '["[{",' + "[" * (depth - 1) + "]" * (depth - 1) + "]"
+
+    def objects(depth: int) -> str:
+        nested = '{"a":' * (depth - 2) + "{}" + "}" * (depth - 2)
+        return '{"job":"[{","x":' + nested + "}"
+
+    assert s._pairs(objects(MAX_DEPTH))[0] == ("job", "[{")
+    for row in ("not json", objects(MAX_DEPTH + 1), objects(100_000)):
+        with pytest.raises(json.JSONDecodeError):
+            s._pairs(row)
+    if not qualified(tmp_path):
+        return
+    template, build = built["1"]
+    root = str(tmp_path / "workspace")
+    workspace = w.create_workspace(root)
+    identity = workspace.identity
+    operation = op()
+    job = s.register_job(workspace, template, operation=operation).get("job")
+    publisher = s.claim_publisher(workspace, job, operation=op())
+    binding = bind_values(template, values_for(template, A, A))
+    record = s.register_binding(publisher, binding, operation=op()).get("binding")
+    publisher.close()
+    workspace.close()
+    cells = {
+        "request": ("operation", "request", operation),
+        "result": ("operation", "result", operation),
+        "compatibility": ("job", "compatibility", job),
+        "vector": ("binding", "vector", record),
+    }
+    raw = sqlite3.connect(os.path.join(root, "store.sqlite"))
+    try:
+        stored = {
+            name: raw.execute(
+                f"SELECT {column} FROM {table} WHERE identity = ?", (key,)
+            ).fetchone()[0]
+            for name, (table, column, key) in cells.items()
+        }
+    finally:
+        raw.close()
+    caller = s.register_job_request(template)
+
+    def outcomes(rows: dict[str, str], request: dict = caller) -> list[str]:
+        changed = {**stored, **rows}
+        tamper(
+            root,
+            *(
+                (
+                    f"UPDATE {table} SET {column} = ? WHERE identity = ?",
+                    (changed[name], key),
+                )
+                for name, (table, column, key) in cells.items()
+            ),
+        )
+        reopened = w.open_workspace(root, expected_identity=identity)
+        seen = []
+        try:
+            for read in (
+                lambda: s.query_operation(
+                    reopened,
+                    operation,
+                    expected_kind="register_job",
+                    expected_request=request,
+                ),
+                lambda: s.query_operation(reopened, operation),
+                lambda: s.job_record(reopened, job),
+                lambda: s.load_job(reopened, job, **trust(build)),
+                lambda: s.bind_record(reopened, job, template, record),
+            ):
+                try:
+                    read()
+                    seen.append("read")
+                except JobStoreError as error:
+                    seen.append(str(error))
+                except json.JSONDecodeError:
+                    seen.append("not JSON")
+        finally:
+            reopened.close()
+        return seen
+
+    def rounds(depth: int | None) -> list[list[str]]:
+        """The outcomes with the request, compatibility and vector rows nested
+        `depth` levels (None: not JSON), then with the result row."""
+        first: dict[str, str]
+        if depth is None:
+            first = dict.fromkeys(("request", "compatibility", "vector"), "not json")
+            return [outcomes(first), outcomes({"result": "not json"})]
+        text = '{"bytes":0,"compatibility":' + arrays(depth - 1)
+        text += ',"pin":"","producer":""}'
+        first = {"request": text, "compatibility": arrays(depth)}
+        first["vector"] = arrays(depth)
+        # The caller request that the request row records, where json can
+        # build one; the readers must refuse even that match past the bound.
+        expected = json.loads(text) if depth < 1000 else caller
+        return [outcomes(first, expected), outcomes({"result": objects(depth)})]
+
+    unreadable = rounds(None)
+    assert unreadable == [
+        ["OPERATION_CONFLICT", "read", "not JSON", "not JSON", "BINDING_VECTOR"],
+        ["not JSON", "not JSON", "not JSON", "read", "read"],
+    ]
+    assert rounds(MAX_DEPTH) == [
+        ["read", "read", "read", "JOB_COMPATIBILITY", "BINDING_VECTOR"],
+        ["read", "read", "read", "read", "read"],
+    ]
+    for depth in (MAX_DEPTH + 1, 100_000):
+        assert rounds(depth) == unreadable
 
 
 def test_protected_values_and_credentials_stay_confined(tmp_path, built):

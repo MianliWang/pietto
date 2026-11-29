@@ -16,6 +16,7 @@ from typing import Any
 
 from pietto.ast_nodes import SourceDef
 from pietto._project import project_sql_plan as plans
+from pietto._project.project_compiled_schema import nests_within
 from pietto._project.project_query_block_ir import ProjectIRReusedEffectiveOutput
 from pietto._project.project_sql_emission_contract import (
     MAX_DEPTH,
@@ -95,8 +96,13 @@ def _parsed(data: bytes) -> Any:
             " UTF-8 without BOM."
         )
     try:
+        text = data.decode("utf-8")
+        # The bound, not json's interpreter-dependent recursion limit, refuses
+        # deeper bytes, so the same bytes get the same reason on every Python.
+        if not nests_within(data, MAX_DEPTH):
+            raise ValueError("nesting limit")
         document = json.loads(
-            data.decode("utf-8"),
+            text,
             object_pairs_hook=unique_pairs,
             parse_float=_finite,
             parse_constant=_nonfinite,
