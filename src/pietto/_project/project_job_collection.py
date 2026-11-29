@@ -19,7 +19,6 @@ are never collected.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 import os
 import stat
 from typing import Any
@@ -35,6 +34,7 @@ from pietto._project.project_job_store import (
     _identity_request,
     _json,
     _operate,
+    _stored,
 )
 from pietto._project.project_job_workspace import (
     CHUNKS,
@@ -124,7 +124,7 @@ def _reason(c, retention, scope) -> str:
         return "WINDOW"
     if c.execute("SELECT 1 FROM consumer WHERE retention = ?", (retention,)).fetchone():
         return "CONSUMER"
-    if json.loads(scope).get("purpose") == "publication-preparation":
+    if _stored(scope).get("purpose") == "publication-preparation":
         return "PREPARATION"
     return "EXPLICIT"
 
@@ -460,7 +460,7 @@ def collect(
     )
     groups: dict[str, list] = {}
     for generation, chunk, objects in pending:
-        groups.setdefault(generation, []).append((chunk, json.loads(objects)))
+        groups.setdefault(generation, []).append((chunk, _stored(objects)))
     for generation, pinned in groups.items():
         try:
             lease = chunks.Lease(workspace, generation, exclusive=True)

@@ -34,5 +34,4 @@ levels deep on 3.13.13 and 3.14.5 but refused it on 3.12.13 with cause
 `RecursionError` (measured as above). On all three, `inspect_job` read a
 compatibility row 400 levels deep and refused one of 600 levels with cause
 `RecursionError`. After: such rows are refused from 33 levels on each of
-the three, and a row at most 32 levels deep reads as before. The store's
-other rows are read as before.
+the three, and a row at most 32 levels deep reads as before.

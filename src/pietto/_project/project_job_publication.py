@@ -15,7 +15,6 @@ Nothing here retries, schedules, unpublishes, expires or deletes.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import json
 import os
 import time
 from typing import Any
@@ -40,6 +39,7 @@ from pietto._project.project_job_store import (
     _identity_request,
     _json,
     _operate,
+    _stored,
     restated,
     new_operation,
 )
@@ -242,14 +242,14 @@ def _facts(c, workspace, job, generation, checkpoint, closing) -> dict:
         "closing": closing,
         "binding_reference": attempt[0],
         "terminal": None if terminal is None else terminal[0],
-        "outcome": None if terminal is None else json.loads(terminal[1]),
+        "outcome": None if terminal is None else _stored(terminal[1]),
         "observation": None
         if observed is None
         else {
             "closed": bool(observed[0]),
             "rows": observed[1],
-            "failure": None if observed[2] is None else json.loads(observed[2]),
-            "cleanup": json.loads(observed[3]),
+            "failure": None if observed[2] is None else _stored(observed[2]),
+            "cleanup": _stored(observed[3]),
         },
         "basis": basis,
         "end": None if end is None else tuple(end),

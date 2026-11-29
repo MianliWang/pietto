@@ -31,6 +31,7 @@ from pietto._project import project_job_publication as p
 from pietto._project import project_job_replay as r
 from pietto._project import project_job_store as s
 from pietto._project import project_job_workspace as w
+from pietto._project.project_compiled_schema import MAX_DEPTH
 from _pietto_jobs_store_verification import verify_store
 from pietto._project.project_job_workspace import JobStoreError
 
@@ -603,6 +604,75 @@ def test_missing_closing_observation_and_count_mismatch_refuse(setup):
     assert all(released(x, item) for item in preparations(x))
     assert p.publications(x.workspace, x.job) == ()
     verify_store(x.workspace)
+
+
+def test_closing_rows_nested_past_the_store_bound_read_as_rows_that_are_not_json(
+    setup,
+):
+    """A closing attempt's outcome and its observed failure and cleanup are
+    refused when they nest deeper than any row the store writes, before json
+    decodes them, as rows that are not JSON are: json's recursion limit, which
+    differs between interpreters, never decides what a preparation reads."""
+    if setup is None:
+        return
+    x = setup
+    captured = probe.ordinary(x.publisher, x.generation, x.binding, [2, 1])
+    # Neither the capture nor a continuation: only the facts read its outcome.
+    later = s.open_attempt(x.publisher, x.generation, x.binding, operation=op())
+    s.record_not_executed(x.publisher, later, operation=op())
+    cells = {
+        "outcome": ("attempt_terminal", later.identity),
+        "failure": ("closing_observation", captured.attempt.identity),
+        "cleanup": ("closing_observation", captured.attempt.identity),
+    }
+    stored = {
+        name: probe.rows(
+            x.workspace, f"SELECT {name} FROM {table} WHERE attempt = ?", (attempt,)
+        )[0][0]
+        for name, (table, attempt) in cells.items()
+    }
+
+    def change(name: str, text: str | None) -> None:
+        table, attempt = cells[name]
+        raw = sqlite3.connect(os.path.join(x.workspace.root, "store.sqlite"))
+        try:
+            raw.execute(
+                f"UPDATE {table} SET {name} = ? WHERE attempt = ?", (text, attempt)
+            )
+            raw.commit()
+        finally:
+            raw.close()
+
+    def prepared(name: str, text: str) -> str:
+        change(name, text)
+        try:
+            p.prepare_publication(
+                x.publisher,
+                probe.accept(x.workspace, x.job, x.generation, x.built, cells[name][1]),
+                operation=op(),
+            )
+            return "prepared"
+        except JobStoreError as error:
+            return str(error)
+        except json.JSONDecodeError:
+            return "not JSON"
+        finally:
+            change(name, stored[name])
+
+    def objects(depth: int) -> str:
+        # Beside a string of brackets, so the row has more brackets than levels.
+        return '{"[{":' * (depth - 1) + "{}" + "}" * (depth - 1)
+
+    rows = tuple(cells)
+    assert [prepared(name, "not json") for name in rows] == ["not JSON"] * 3
+    assert [prepared(name, objects(MAX_DEPTH)) for name in rows] == [
+        "PUBLICATION_CLOSING_UNOBSERVED",
+        "PUBLICATION_PRIMARY",
+        "PUBLICATION_CLEANUP",
+    ]
+    for depth in (MAX_DEPTH + 1, 100_000):
+        assert [prepared(name, objects(depth)) for name in rows] == ["not JSON"] * 3
+    assert all(released(x, item) for item in preparations(x))
 
 
 def test_late_cancel_after_completed_work_is_not_a_failure(setup):

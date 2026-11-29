@@ -33,6 +33,7 @@ from pietto._project import project_job_publication as p
 from pietto._project import project_job_replay as r
 from pietto._project import project_job_store as s
 from pietto._project import project_job_workspace as w
+from pietto._project.project_compiled_schema import MAX_DEPTH
 from _pietto_jobs_store_verification import verify_store
 from pietto._project.project_job_workspace import JobStoreError
 
@@ -809,6 +810,91 @@ def test_injected_cuts_resume_exactly_the_pinned_set(setup, monkeypatch):
     assert state[0][3] == 2 and {row[3] for row in state[1]} == {"ABSENT"}
     assert col.collection_state(x.workspace, "gcd-" + "0" * 32) is None
     verify_store(x.workspace)
+
+
+def test_scope_and_pinned_rows_nested_past_the_store_bound_read_as_not_json(
+    setup, monkeypatch
+):
+    """A retention's scope and a decided tombstone's pinned objects are refused
+    when they nest deeper than any row the store writes, before json decodes
+    them, as rows that are not JSON are: json's recursion limit, which differs
+    between interpreters, decides neither a root's reason nor what a resumed
+    collection removes."""
+    x = setup
+    if x is None:
+        return
+    captured(x, (1, 1))
+    retention = c.retain_checkpoint(
+        x.publisher, x.generation, scope={"why": "s17"}, operation=op()
+    ).retention
+    assert retention is not None
+
+    def change(sql: str, parameters: tuple) -> None:
+        raw = sqlite3.connect(os.path.join(x.workspace.root, "store.sqlite"))
+        try:
+            raw.execute(sql, parameters)
+            raw.commit()
+        finally:
+            raw.close()
+
+    def arrays(depth: int) -> str:
+        return "[" * depth + "]" * depth
+
+    ((scope,),) = probe.rows(
+        x.workspace, "SELECT scope FROM retention WHERE identity = ?", (retention,)
+    )
+
+    def reason(text: str) -> str:
+        change("UPDATE retention SET scope = ? WHERE identity = ?", (text, retention))
+        try:
+            return next(
+                root[0]
+                for item in col.protection(x.workspace, x.job)
+                for root in item.roots
+                if root[1] == retention
+            )
+        except json.JSONDecodeError:
+            return "not JSON"
+        finally:
+            change(
+                "UPDATE retention SET scope = ? WHERE identity = ?",
+                (scope, retention),
+            )
+
+    def scoped(depth: int) -> str:
+        # Beside a string of brackets, so the row has more brackets than levels.
+        return '{"why":"[{","x":' + arrays(depth - 1) + "}"
+
+    assert reason("not json") == "not JSON"
+    assert reason(scoped(MAX_DEPTH)) == "EXPLICIT"
+    for depth in (MAX_DEPTH + 1, 100_000):
+        assert reason(scoped(depth)) == "not JSON"
+    c.release_retention(x.publisher, retention, operation=op())
+    col.retire_generation(x.publisher, x.generation, operation=op())
+    real_unlink = k._unlink
+    # Decision committed, deletion cut before any unlink: both members pinned.
+    monkeypatch.setattr(
+        k, "_unlink", lambda name, fd: (_ for _ in ()).throw(OSError(5, "EIO"))
+    )
+    with pytest.raises(OSError):
+        collect(x)
+    monkeypatch.setattr(k, "_unlink", real_unlink)
+    chunk = probe.rows(x.workspace, "SELECT chunk FROM tombstone ORDER BY chunk")[0][0]
+
+    def resumed(text: str) -> list[str] | str:
+        change("UPDATE tombstone SET objects = ? WHERE chunk = ?", (text, chunk))
+        try:
+            return sorted(basis for _chunk, basis in collect(x).resumed)
+        except json.JSONDecodeError:
+            return "not JSON"
+
+    def pinned(depth: int) -> str:
+        # One alias whose name is absent, with its unused ctime nested.
+        return '[["chunks","[{",0,0,' + arrays(depth - 2) + ",0]]"
+
+    for text in ("not json", pinned(MAX_DEPTH + 1), pinned(100_000)):
+        assert resumed(text) == "not JSON"
+    assert resumed(pinned(MAX_DEPTH)) == ["ABSENT", "UNLINKED"]
 
 
 def test_decision_commit_unknown_is_queried_not_repeated(setup, monkeypatch):

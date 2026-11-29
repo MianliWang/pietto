@@ -31,6 +31,7 @@ import stat
 import time
 from urllib.parse import quote
 
+from pietto._project.project_job_store import _stored
 from pietto._project.project_job_workspace import (
     CONTROL_RESERVE,
     DEFAULT_BUDGET,
@@ -244,7 +245,7 @@ def _verify_database(connection, identity, namespace, epoch, retention) -> None:
 def _parsed(text, keys):
     """A bounded canonical JSON object with exactly `keys`, or SINK_EFFECT."""
     try:
-        value = json.loads(text, object_pairs_hook=_unique)
+        value = _stored(text)
     except (ValueError, RecursionError):
         raise JobStoreError("SINK_EFFECT") from None
     if type(value) is not dict or set(value) != keys or _json(value) != text:
@@ -290,7 +291,7 @@ def check_effect(layout: str, payload: str) -> None:
     if (scheme is None) != (coordinates is None):
         raise JobStoreError("SINK_EFFECT")
     if coordinates is not None:
-        width = len(json.loads(scheme)["coordinates"])
+        width = len(_stored(scheme)["coordinates"])
         if type(coordinates) is not list or len(coordinates) != width:
             raise JobStoreError("SINK_EFFECT")
         for wire in coordinates:
