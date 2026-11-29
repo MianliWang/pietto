@@ -435,10 +435,24 @@ meaning: `parser_api`'s AST objects, `pietto.generated`,
 `pietto.sql.emit_postgres_sql` over IR objects. The extension's sync script
 then reads a vocabulary export, which 90G delivers.
 
-Each sub-phase is a phase with its own Gates, route, decisions, completion
-audit and ledger (PL.98 (1) for Gate 0 and Gate 1), and 90A's Gate 1 states
-the stage's route once. 90A opens at the earliest after the freeze release
-is published and the freeze window has closed.
+On 2026-11-29 the owner chose that the stage builds Rust in a sandbox off
+`main` by the flow of Google's `migrate-to-rust` skill (PL.112). There no
+slice takes Gate 1, 2 or 3, a skeptic review or a ledger of its own: one
+total usage ceiling and a weekly progress report to the owner govern the
+work, which is done when it equals the frozen `0.2.x` byte for byte. The
+skill's Stage 0, which records the baseline outputs of the Python
+implementation, and Stage 1, its blueprint, start before the freeze, and
+the lead counts them within the `D30,000` that the owner gave the
+preparation before the freeze (PL.111, PL.112); Stage 2, the port, starts
+after the freeze, at the earliest once the freeze release is published and
+the freeze window has closed. The sub-phases below name the parts of that
+work by scope, and the sandbox's flow sets their order; they are not
+phases with Gates, routes, decisions, completion audits or ledgers of
+their own. Whether the stage keeps a Gate 0 and Gate 1, a route and a
+completion audit of its own outside the sandbox is still open (PL.112).
+Each landing of Rust code on `main` is a slice that takes Gate 2 and
+natural CI, as each PyPI release does, and questions of product semantics,
+compatibility and trust still go to the owner under `AGENTS.md`.
 
 | Sub-phase | Scope | Live in the native build at its exit |
 | --- | --- | --- |
@@ -452,9 +466,7 @@ is published and the freeze window has closed.
 | 90G | The CLI and its argparse-compatible front end, `pietto lsp`, the final shell, the wheels of the four platforms and the final CI | the public surfaces |
 | 90H | The switch: the parity gate, the removal of the Python implementation, the maturin back end and `0.3.0` | `90-PG`, `90-SW` |
 
-90A–90E follow one another. 90F-D opens at 90A's exit and runs beside
-90B–90E; 90F-R opens after `90-CP` and 90F-D's exit; 90G follows 90E and
-90F-R, and 90H follows 90G. The events are `90-C1`, when project checks go
+The events are `90-C1`, when project checks go
 live in the native build; `90-CP`, compiler-core parity, when the native
 build equals the Python build of the same tree on every single-file and
 project compile cell of the corpus and no native lag is open; `90-PG`, the
@@ -471,9 +483,10 @@ and equal the Python build while off, new public names wait for 90G, and no
 breaking item lands. A `0.2.x` repair lands with its Rust counterpart or
 opens a registered lag, and every Gate 2 and natural CI compares the native
 build with its reference, where an unregistered difference blocks. Where a
-record names Phase90's Gate 1 as a latest point, the lead reads it as 90H's
-Gate 1, and for `0.3.0`'s breaking items and the optimizer's default as
-`90-BL` (PL.109).
+record names Phase90's Gate 1 as a latest point, the lead reads it as the
+point before the `90-SW` landing on `main`, when the owner approves
+`0.3.0`, and for `0.3.0`'s breaking items and the optimizer's default as
+`90-BL` (PL.109, PL.112).
 
 ### Tests and maintenance
 
