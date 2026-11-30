@@ -145,9 +145,10 @@ contract states what a later `0.2.x` release may add and what stays, and an
 addition that can break a working program or reader, such as a new reserved
 name or a JSON field, counts as a compatibility change. After the freeze a
 `0.2.x` release only adds compatibly, and a breaking change waits for
-`0.3.0` (PL.51), except a correctness or fail-open repair, which its
-release lists at the top of its notes, with each change of public SQL or a
-carrier authorized item by item (PL.100 (iii)). Phase82 writes into
+`0.3.0` if the switch to Rust needs it and otherwise for the next breaking
+release after it (PL.51, PL.117), except a correctness or fail-open repair,
+which its release lists at the top of its notes, with each change of public
+SQL or a carrier authorized item by item (PL.100 (iii)). Phase82 writes into
 its compatibility policy the rules that the owner answered on 2026-11-26
 (PL.100): an input may gain optional keys, while a new output member comes
 only in a parallel schema version that a caller chooses; diagnostic codes
@@ -372,7 +373,8 @@ and the extras left out (PL.40, D5;
 P06 landed the editor acceptance, the extension's `windows-latest` job on
 PyPI's `0.2.2` wheel, and nothing of the scope remains. Nullability v2
 changes a public type contract, as Phase81's review found, so the freeze
-keeps the v1 rules and v2 waits for `0.3.0` as a breaking item (PL.69).
+keeps the v1 rules and v2 waits, as a breaking item, for the next breaking
+release after `0.3.0` (PL.69, PL.117).
 
 From the `0.2.1` lanes (PL.44), Phase81's editor work takes the rest of
 the fault tolerance of `pietto lsp` and the overlap diagnostic for a
@@ -411,9 +413,10 @@ field it renames (D81.04), and the
 
 On 2026-11-28 the owner made Phase90 a full Rust rewrite (PL.109). The
 compiler, the CLI, `pietto lsp`, the execution drivers and `pietto.interop`
-move to Rust, and Python keeps only a PyO3 shell. After the Phase82 freeze
-the core is ported first, and Phases 84, 87, 88 and 89 are then built on
-Rust; Phase86's Gate 1 chooses between waiting for Rust and thin glue. Rust
+move to Rust, and Python keeps only a PyO3 shell. From the behaviour freeze
+before the Phase82 freeze push (PL.116) the core is ported first, and
+Phases 84, 87, 88 and 89 are built on Rust after full parity (PL.117);
+Phase86's Gate 1 chooses between waiting for Rust and thin glue. Rust
 lands on `main` layer by layer behind a second build entry, while the
 default install stays the Python implementation and every release stays a
 `0.2.x`. One switch after full parity releases `0.3.0`, retires the Python
@@ -424,16 +427,19 @@ The port is equal byte for byte to the last `0.2.x` release before `0.3.0`,
 anchored to the freeze release with every later repair registered, in every
 output, diagnostic texts and JSON included, with CPython 3.13.13's behaviour
 as the reference; the [Phase82 freeze ledger](#phase82-freeze-ledger) gains
-the rows, columns and clauses that check it. The compile-time optimizer of
-Phases 88 and 89 and Phase87's field that verifies declared keys are built
-on Rust after compiler-core parity, off by default and released with `0.3.0`
-at the earliest, so no `0.2.x` release carries them; the field's default
-turns on in the breaking release after its first release. `0.3.0` retires,
-as breaking items, the interfaces that only the Python implementation gives
-meaning: `parser_api`'s AST objects, `pietto.generated`,
-`pietto.indentation`, the `pietto.semantic` and `pietto.ir` exports and
-`pietto.sql.emit_postgres_sql` over IR objects. The extension's sync script
-then reads a vocabulary export, which 90G delivers.
+the rows, columns and clauses that check it. `0.3.0` carries only the
+parity switch and what the switch needs (PL.117). The compile-time
+optimizer of Phases 88 and 89 and Phase87's field that verifies declared
+keys are built on Rust after full parity, off by default and first released
+after `0.3.0`, so neither `0.3.0` nor a `0.2.x` release carries them; the
+field's default turns on in the breaking release after its first release.
+`0.3.0` retires, as breaking items, the interfaces that only the Python
+implementation gives meaning: `parser_api`'s AST objects,
+`pietto.generated`, `pietto.indentation`, the `pietto.semantic` and
+`pietto.ir` exports and `pietto.sql.emit_postgres_sql` over IR objects;
+every other breaking item, Nullability v2 and the optimizer's default among
+them, waits for the next breaking release. The extension's sync script then
+reads a vocabulary export, which 90G delivers.
 
 On 2026-11-29 the owner chose that the stage builds Rust in a sandbox off
 `main` by the flow of Google's `migrate-to-rust` skill (PL.112). There no
@@ -443,16 +449,30 @@ work, which is done when it equals the frozen `0.2.x` byte for byte. The
 skill's Stage 0, which records the baseline outputs of the Python
 implementation, and Stage 1, its blueprint, start before the freeze, and
 the lead counts them within the `D30,000` that the owner gave the
-preparation before the freeze (PL.111, PL.112); Stage 2, the port, starts
-after the freeze, at the earliest once the freeze release is published and
-the freeze window has closed. The sub-phases below name the parts of that
-work by scope, and the sandbox's flow sets their order; they are not
-phases with Gates, routes, decisions, completion audits or ledgers of
-their own. Whether the stage keeps a Gate 0 and Gate 1, a route and a
-completion audit of its own outside the sandbox is still open (PL.112).
-Each landing of Rust code on `main` is a slice that takes Gate 2 and
-natural CI, as each PyPI release does, and questions of product semantics,
-compatibility and trust still go to the owner under `AGENTS.md`.
+preparation before the freeze (PL.111, PL.112). Stage 2, the port, starts at
+the behaviour freeze, once the close of Phase81, JF's work with the fix that
+bounds the saved-job store's other rows, Phase82's batch α1, its batch α2 or
+the fallback that freezes `fmt` as it stands, and the repairs before the
+freeze that Phase82's midpoint sets are on `main` (PL.116). Until the freeze
+push at most three lanes port; the port yields first near the weekly usage
+limit and stops entirely during a release's drain; a later change of
+behaviour gets its Rust twin and enters the baseline, which is recaptured at
+the freeze push and at `0.2.4`, and only one after `0.2.4` is registered as
+a later repair (PL.109). Stage 2 has `D140,000` for its first two weeks; the
+lead then reports its measured cost, and the owner sets its total (PL.114).
+The sub-phases below name the parts of that work by scope, and the sandbox's
+flow sets their order; they are not phases with Gates, routes, decisions,
+completion audits or ledgers of their own. On `main` the stage is one phase,
+Phase90, which runs the phase initiation gate and its Gate 0 and Gate 1
+once, before the first landing, and keeps a route, decisions and a
+completion audit (PL.115). Each landing of Rust code on `main`, about five,
+is a batch of that phase that takes Gate 2 and natural CI, as each PyPI
+release does, and an authorized push; its review is the comparison byte for
+byte over the whole corpus and one round of focused batch review of
+identity, trust boundaries, the crate dependencies and layering, `unsafe`
+and panics, and the supply chain, with no refuter or skeptic for each slice
+(PL.115). Questions of product semantics, compatibility and trust still go
+to the owner under `AGENTS.md`.
 
 | Sub-phase | Scope | Live in the native build at its exit |
 | --- | --- | --- |
@@ -473,9 +493,10 @@ project compile cell of the corpus and no native lag is open; `90-PG`, the
 parity gate, when a candidate with the native default equals the last
 `0.2.x` release on every corpus cell outside the registered divergences and
 the converted test suite passes natural CI; `90-BL`, the last point at which
-a breaking item joins the next breaking release; and `90-SW`, the switch
-commit, which makes the native implementation the default, removes the
-Python one, moves the build back end to maturin and releases `0.3.0`.
+a breaking item joins the next breaking release, a point that PL.117
+places after `0.3.0`; and `90-SW`, the switch commit, which makes the
+native implementation the default, removes the Python one, moves the build
+back end to maturin and releases `0.3.0`.
 
 Until `90-PG` the native build's default output changes only for parity:
 work built on Rust sits behind new names or options that are off by default
@@ -485,8 +506,9 @@ opens a registered lag, and every Gate 2 and natural CI compares the native
 build with its reference, where an unregistered difference blocks. Where a
 record names Phase90's Gate 1 as a latest point, the lead reads it as the
 point before the `90-SW` landing on `main`, when the owner approves
-`0.3.0`, and for `0.3.0`'s breaking items and the optimizer's default as
-`90-BL` (PL.109, PL.112).
+`0.3.0`, and for the breaking items that the switch does not need and the
+optimizer's default as `90-BL`, which lies after `0.3.0` (PL.109, PL.112,
+PL.117).
 
 ### Tests and maintenance
 
@@ -569,7 +591,7 @@ the lead's plan for Phase81–90, which Phase82's Gate 1 records (PL.99
 | The PostgreSQL TLS profile of `PostgresAccess.ca_file` | a support-matrix row | D76.07 |
 | Single files and projects | `language.md` states the rule before the freeze: single files open project-only forms one at a time, DISTINCT first, with no promise that they stay a subset of projects | owner, 2026-11-07 |
 | Bundles and saved jobs across versions; an upgrade-impact tool | decided (PL.101 (1)): the Phase82 compatibility and migration policy keeps them bound to the exact installed code, so that one from other code is refused with PIE-R1005 rather than misread; there is no migration and no upgrade-impact tool before the freeze, and no promise that a version's bundle or job loads on every supported installation of it | D76.13, Phase76 reminder 7, PL.51, PL.101 |
-| Nullability v2 | frozen at the v1 rules; v2 is a breaking item for `0.3.0` (PL.69) | D73.13, owner, 2026-11-07, PL.50, PL.51, PL.69 |
+| Nullability v2 | frozen at the v1 rules; v2 is a breaking item for the next breaking release after `0.3.0` (PL.69, PL.117) | D73.13, owner, 2026-11-07, PL.50, PL.51, PL.69, PL.117 |
 | The CPython matrix and the Windows claim | frozen as Phase81 decides them | owner, 2026-11-07 |
 | The release notes' history before the freeze, which keeps its file layout until then | archived by the Phase82 freeze | PL.40 (D10), PL.51 |
 | Compiled replay and live analysis give different JOIN key and grain facts for equal SQL bytes | decided (PL.61): live semantic analysis is the only authority, and adapters read the facts only from the verified plan; JF's J2 aligns the compiled replay with the same law before Phase82's Gate 1, and Phase82 audits the closed decision | Phase74 handoff, Phase76 reminder 8, PL.61, PL.62 |
@@ -583,7 +605,7 @@ the lead's plan for Phase81–90, which Phase82's Gate 1 records (PL.99
 | `RequestRejected` also carries the PIE-R2xxx refusals of the checks that `execute()` runs itself (`PIE-R2003` on `mysql_rows` and `postgres_adbc`, `PIE-R2001` and `PIE-R2002` of the loaded PyArrow on `duckdb_arrow`, `PIE-R2002` `SQLITE_BUILD` on `sqlite_file`), and the PIE-R1004 width refusal (`LIMIT`) covers only the PostgreSQL and MySQL routes | each freezes with the execution error classes, or changes before the freeze | D79.11; [Phase79 B1 audit](phases/phase-79/completion-audit.md) |
 | The MySQL project `sum(Int)` forms that the MySQL catch-up work package MC did not open, and the E4 forms that neither E4's narrow cell nor E4B opens, `Float` arithmetic in a JOIN `on` (PL.68) and a `*` beside a header parameter (PL.76) among them | the support matrix states MySQL as unsupported for each, or gives it a target after the freeze | MC.10, PL.68, PL.76; [MC completion audit](mysql-catchup/completion-audit.md#handoff) |
 | Whether PostgreSQL fails a statement over an out-of-range `Float` value that the plan may leave uncomputed, as in the shapes that E4B keeps refused because the plan fixes their computed rows (a `let` that a WHERE beside it does not read, a comparison beside another WHERE condition): the [`Float` law](language.md#float-values) does not say, while the `Int` law says that whether and when such a statement fails depends on the plan ([Aggregates and grouping](language.md#aggregates-and-grouping)) | decided (PL.101 (5)): the `Float` law's PostgreSQL side is documented as the `Int` law is written, with no change of behavior; an uncertainty of `main`, not an observed defect | PL.75 (2), PL.101; [MC completion audit](mysql-catchup/completion-audit.md#e4b) |
-| A field of the PostgreSQL and MySQL deployment premises that verifies the declared keys only, off by default | decided (PL.101 (6), as PL.109 revises it): built on Rust after compiler-core parity and first released with `0.3.0` at the earliest, not within `0.2.x`, with today's bytes while it is off; its default turns on in the breaking release after the field's first release | PL.101, PL.109 |
+| A field of the PostgreSQL and MySQL deployment premises that verifies the declared keys only, off by default | decided (PL.101 (6), as PL.109 and PL.117 revise it): built on Rust after full parity and first released after `0.3.0`, not within `0.2.x`, with today's bytes while it is off; its default turns on in the breaking release after the field's first release | PL.101, PL.109, PL.117 |
 | Statements that the emitted SQL keeps an authored form or order, such as a correlated read never rewritten to a JOIN or decorrelated, `not in` never an ANTI JOIN, and the authored JOIN order | frozen for the default compile; an explicitly enabled compile-time optimizer option may emit a form proven equivalent to the authored one that `language.md` lists for that option, while results, diagnostics, types, nullability and the errors a statement can raise stay as promised | owner, 2026-11-26; PL.102, PL.105 |
 
 ## Project-mode follow-up

@@ -431,7 +431,7 @@ starts; none of it is a promise or a date.
 | --- | --- |
 | `0.2.x` | Real-database, differential, metamorphic, fuzz and performance assurance; a diagnostic review; the CPython and Windows support decisions |
 | later `0.2.x` | A freeze of the public schemas, API, CLI, syntax and support matrix; after it a release only adds compatibly |
-| `0.3.0` | The Rust rewrite; a breaking change waits for it |
+| `0.3.0` | The Rust rewrite at parity; a breaking change waits for it if the switch needs it, otherwise for the next breaking release |
 
 The editor support ships on its own extension versions; capability facts are
 still ahead.
