@@ -410,7 +410,6 @@ def test_static_audit_no_temporal_runtime_or_metadata_surface_was_added() -> Non
         assert '"Date", "Timestamp"' in renderer_source
         for forbidden in (
             "DATE_TRUNC",
-            "DATETIME",
             "timezone",
             "native_database",
             "native_db",
@@ -422,8 +421,9 @@ def test_static_audit_no_temporal_runtime_or_metadata_surface_was_added() -> Non
     assert "\"(statement_timestamp() AT TIME ZONE 'UTC')\"" in postgres
     assert "AT TIME ZONE" not in mysql
     # MySQL's date_trunc builds a civil Timestamp with TIMESTAMP() and steps
-    # back to the first of the month with INTERVAL; neither reads a zone.
-    for forbidden in ("TIMESTAMP(", "INTERVAL"):
+    # back to the first of the month with INTERVAL; neither reads a zone. It
+    # casts the result to DATETIME(6), MySQL's type of a Timestamp.
+    for forbidden in ("TIMESTAMP(", "INTERVAL", "DATETIME"):
         assert forbidden not in postgres
 
     assert "emit_mysql_sql" not in sql_api

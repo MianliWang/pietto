@@ -4250,7 +4250,10 @@ value's parts. For a Date `x` it writes
 For a Timestamp `x` it writes the same year or month form over `DATE(x)`, or
 `DATE(x)` for a day, inside `TIMESTAMP(...)`, and
 `TIMESTAMP(DATE(x), MAKETIME(HOUR(x), 0, 0))` for an hour or
-`TIMESTAMP(DATE(x), MAKETIME(HOUR(x), MINUTE(x), 0))` for a minute. Every
+`TIMESTAMP(DATE(x), MAKETIME(HOUR(x), MINUTE(x), 0))` for a minute, and
+wraps every one of these Timestamp forms in `CAST(... AS DATETIME(6))`: a
+Timestamp field is a `DATETIME(6)` on MySQL, and `TIMESTAMP(...)` alone has
+no fractional seconds digits. Every
 lower part is zero, as PostgreSQL `date_trunc` on a timestamp without time
 zone gives, also in a year below 100, which MySQL's `MAKEDATE` would read as
 two digits. It assumes a Date is a valid calendar date, without

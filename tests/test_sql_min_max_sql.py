@@ -523,6 +523,33 @@ def test_postgresql_min_max_of_an_integer_let_value_is_bigint() -> None:
     )
 
 
+def test_mysql_max_of_a_timestamp_date_trunc_is_datetime6() -> None:
+    """A Timestamp is `DATETIME(6)` on MySQL, so its `date_trunc` is cast to
+    it. Before: `MAX(TIMESTAMP(...))`, a `DATETIME` without fractional
+    seconds digits."""
+
+    parsed = parse_source(
+        "shape Order:\n    seen: Timestamp\n"
+        'source orders: Order = mysql.table("orders")\n'
+        "table order_extremes:\n    from orders\n"
+        '    let start = date_trunc("month", seen)\n    select:\n'
+        "        last = max(start)\n"
+    )
+    assert parsed.ast is not None
+    semantic_result = analyze(parsed.ast)
+    assert semantic_result.diagnostics == ()
+    ir_result = build_ir(semantic_result.script or parsed.ast, semantic_result.model)
+    assert ir_result.ir is not None
+    (artifact,) = emit_mysql_sql(ir_result.ir).artifacts
+
+    assert artifact.sql == (
+        "SELECT\n"
+        "    MAX(CAST(TIMESTAMP(DATE_SUB(DATE(`seen`), INTERVAL"
+        " (DAYOFMONTH(`seen`) - 1) DAY)) AS DATETIME(6))) AS `last`\n"
+        "FROM `orders`"
+    )
+
+
 @pytest.mark.parametrize(
     ("input_path", "emitter"),
     [

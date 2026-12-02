@@ -301,25 +301,35 @@ def test_mysql_round_float_refuses_float_arithmetic_without_a_double_operand() -
         (
             "Timestamp",
             "year",
-            "TIMESTAMP(DATE_SUB(DATE(`at`), INTERVAL (DAYOFYEAR(`at`) - 1) DAY))",
+            "CAST(TIMESTAMP(DATE_SUB(DATE(`at`), INTERVAL (DAYOFYEAR(`at`) - 1) DAY))"
+            " AS DATETIME(6))",
         ),
         (
             "Timestamp",
             "month",
-            "TIMESTAMP(DATE_SUB(DATE(`at`), INTERVAL (DAYOFMONTH(`at`) - 1) DAY))",
+            "CAST(TIMESTAMP(DATE_SUB(DATE(`at`), INTERVAL (DAYOFMONTH(`at`) - 1) DAY))"
+            " AS DATETIME(6))",
         ),
-        ("Timestamp", "day", "TIMESTAMP(DATE(`at`))"),
-        ("Timestamp", "hour", "TIMESTAMP(DATE(`at`), MAKETIME(HOUR(`at`), 0, 0))"),
+        ("Timestamp", "day", "CAST(TIMESTAMP(DATE(`at`)) AS DATETIME(6))"),
+        (
+            "Timestamp",
+            "hour",
+            "CAST(TIMESTAMP(DATE(`at`), MAKETIME(HOUR(`at`), 0, 0)) AS DATETIME(6))",
+        ),
         (
             "Timestamp",
             "minute",
-            "TIMESTAMP(DATE(`at`), MAKETIME(HOUR(`at`), MINUTE(`at`), 0))",
+            "CAST(TIMESTAMP(DATE(`at`), MAKETIME(HOUR(`at`), MINUTE(`at`), 0))"
+            " AS DATETIME(6))",
         ),
     ],
 )
 def test_mysql_truncates_a_date_or_timestamp_from_its_parts(
     type_name: str, unit: str, expected: str
 ) -> None:
+    """A Timestamp is cast to DATETIME(6), its MySQL type: TIMESTAMP() alone
+    has no fractional seconds digits."""
+
     expression = _typed_call(
         "date_trunc", type_name, _text(unit), _typed_field("at", type_name)
     )
@@ -338,7 +348,8 @@ def test_mysql_date_trunc_repeats_its_value_only_without_another_date_trunc() ->
     assert render_mysql_expression(
         _typed_call("date_trunc", "Timestamp", _text("day"), minute)
     ) == (
-        "TIMESTAMP(DATE(TIMESTAMP(DATE(`at`), MAKETIME(HOUR(`at`), MINUTE(`at`), 0))))"
+        "CAST(TIMESTAMP(DATE(CAST(TIMESTAMP(DATE(`at`), "
+        "MAKETIME(HOUR(`at`), MINUTE(`at`), 0)) AS DATETIME(6)))) AS DATETIME(6))"
     )
     with pytest.raises(MySqlRenderError) as raised:
         render_mysql_expression(

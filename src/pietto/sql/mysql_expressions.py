@@ -1364,7 +1364,10 @@ def _render_date_trunc_call(expression: CallIR) -> str:
         "hour": f"{day}, MAKETIME(HOUR({x}), 0, 0)",
         "minute": f"{day}, MAKETIME(HOUR({x}), MINUTE({x}), 0)",
     }[unit.value]
-    return date_sql if value_kind == "Date" else f"TIMESTAMP({date_sql})"
+    if value_kind == "Date":
+        return date_sql
+    # TIMESTAMP() alone has no fractional digits; a Timestamp is DATETIME(6).
+    return f"CAST(TIMESTAMP({date_sql}) AS DATETIME(6))"
 
 
 def _approved_round_scale(expression: ExpressionIR) -> bool:
