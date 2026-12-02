@@ -1363,6 +1363,12 @@ query pair:
         grp
         k = id
         n = count()
+query alias:
+    from twice
+    let z = id
+    select:
+        id = z
+        n
 """
 _GROUPED_KEY_READERS = (
     "query rd_{0}:\n    from lhs\n    let g = {0}\n"
@@ -1375,10 +1381,11 @@ def test_a_grouped_key_is_read_from_its_group_items_on_every_route(
 ) -> None:
     """Every output that selects one GROUP BY key is one value class, the
     groups are keyed by their GROUP BY items, never by the select list's
-    first outputs, and an input key inside those items keys them too: the
-    same classes and keys whether a query keeps its own analysis or is
-    replayed beside a JOIN onto it (before: one class per output, and a key
-    of the first outputs or of every output)."""
+    first outputs, an input key inside those items keys them too, and a
+    reader's `let` alias of the key keeps it: the same classes and keys
+    whether a query keeps its own analysis or is replayed beside a JOIN
+    onto it (before: one class per output, and a key of the first outputs
+    or of every output; a `let` alias had none)."""
 
     def facts(properties):
         positions = {item: i for i, item in enumerate(properties.value_classes)}
@@ -1399,7 +1406,8 @@ def test_a_grouped_key_is_read_from_its_group_items_on_every_route(
         (
             "joined",
             _GROUPED_KEY_READERS.format("twice", "x")
-            + _GROUPED_KEY_READERS.format("pair", "k"),
+            + _GROUPED_KEY_READERS.format("pair", "k")
+            + _GROUPED_KEY_READERS.format("alias", "id"),
         ),
     ):
         root = tmp_path / context
@@ -1414,7 +1422,7 @@ def test_a_grouped_key_is_read_from_its_group_items_on_every_route(
         observed.append(
             {
                 name: facts(entries[name].active_properties.relational)
-                for name in ("twice", "pair")
+                for name in ("twice", "pair", "alias")
             }
         )
         if extra:
@@ -1430,5 +1438,6 @@ def test_a_grouped_key_is_read_from_its_group_items_on_every_route(
         == {
             "twice": (((0, 1), (2,)), ((0,),)),
             "pair": (((0,), (1,), (2,)), ((1,),)),
+            "alias": (((0,), (1,)), ((0,),)),
         }
     )

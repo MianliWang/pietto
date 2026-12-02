@@ -3630,6 +3630,18 @@ query over_let:
     select:
         id = k
         n
+query let_alias:
+    from rhs
+    let d = id
+    select:
+        id
+        d
+query over_alias:
+    from per_id
+    let z = id
+    select:
+        id = z
+        n
 query per_computed:
     from rhs
     let k = id + 1
@@ -3859,6 +3871,13 @@ DERIVED_JOINS = {
     + _DERIVED_COUNTS.format("id", "id"),
     "over_let_by_right": (
         "    let r = over_let\n    inner join r on r.id == lhs.key\n"
+        "    group by r.id\n    select:\n        k = r.id\n        n = count(lhs.id)\n"
+    ),
+    # A `let` alias of a field is in that field's value class.
+    "let_alias_query": "    let r = let_alias\n    inner join r on r.id == lhs.key\n"
+    + _DERIVED_SELECT.format("r.d"),
+    "over_alias_by_right": (
+        "    let r = over_alias\n    inner join r on r.id == lhs.key\n"
         "    group by r.id\n    select:\n        k = r.id\n        n = count(lhs.id)\n"
     ),
     # A selected computed GROUP BY key is a key too; MySQL emits no such key.

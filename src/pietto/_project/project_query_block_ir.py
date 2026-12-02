@@ -44,6 +44,7 @@ from pietto._project.aggregate_grouped_clause_facts import (
     ProjectAggregateGroupedClauseReadiness,
     ProjectRelationClauseDependencyFact,
     ProjectRelationClauseDependencyKind,
+    _effective_field_let_expression,
 )
 from pietto._project.model import (
     ProjectRelationRowSchemaStatus,
@@ -2883,7 +2884,23 @@ def _direct_source_position(
         if type(authority) is ProjectNoJoinScalarExpression:
             expression = authority.expression
             provenance = source.field.provenance
+            # A `let` name that renames an input field reads that field.
             if (
+                provenance is not None
+                and provenance.kind is ProjectRowFieldProvenanceKind.LET_DERIVED
+                and type(expression) is NameExpr
+            ):
+                expression = _effective_field_let_expression(
+                    expression,
+                    let_expressions=root.let_scope.binding_expressions,
+                    seen=frozenset(),
+                )
+                if expression is None or (
+                    type(expression) is NameExpr
+                    and expression.name in root.let_scope.binding_expressions
+                ):
+                    return None
+            elif (
                 provenance is None
                 or provenance.kind
                 is not ProjectRowFieldProvenanceKind.DIRECT_PROJECTION

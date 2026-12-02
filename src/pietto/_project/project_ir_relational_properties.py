@@ -12,6 +12,7 @@ from typing import Any, cast
 
 from pietto._project.aggregate_grouped_clause_facts import (
     ProjectRelationClauseDependencyKind,
+    _effective_field_let_expression,
 )
 from pietto._project.model import (
     ProjectResolvedTypeKind,
@@ -447,9 +448,10 @@ def _preserving_classes(
 
 
 def historical_select_source(fact, semantic_facts):
-    """The incoming field evidence a historical select item reads unchanged:
-    its own field when the input already carries it (a grouped output), and
-    the field a name or dotted name reads."""
+    """The incoming field evidence a historical select item reads unchanged,
+    or None: its own field when the input already carries it (a grouped
+    output), the field a name or dotted name reads, or the field a `let`
+    name renames, as the current-input image reads it."""
 
     expression = fact.item.expression
     if type(expression) not in {NameExpr, DottedNameExpr} or len(fact.references) != 1:
@@ -457,7 +459,17 @@ def historical_select_source(fact, semantic_facts):
     reference = fact.references[0]
     if reference.input_field is not None:
         return (fact.field, reference.input_field)
-    return (fact.field,)
+    scope = semantic_facts.let_scope_facts
+    if type(expression) is not NameExpr or scope is None or scope.input_schema is None:
+        return (fact.field,)
+    effective = _effective_field_let_expression(
+        expression, let_expressions=scope.binding_expressions, seen=frozenset()
+    )
+    if effective is None or effective is expression:
+        return (fact.field,)
+    name = effective.name if isinstance(effective, NameExpr) else effective.parts[-1]
+    target = scope.input_schema.fields.get(name)
+    return (fact.field,) if target is None else (fact.field, target)
 
 
 def _projection_images(

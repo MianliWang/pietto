@@ -15,6 +15,7 @@ from pietto._project.aggregate_grouped_clause_facts import (
     ProjectAggregateGroupedClauseReadinessStatus,
     ProjectRelationClauseDependencyFact,
     ProjectRelationClauseDependencyKind,
+    _effective_field_let_expression,
     build_project_aggregate_grouped_clause_readiness,
     with_single_file_grouping_diagnostics,
 )
@@ -2670,13 +2671,25 @@ def _current_input_properties(
                 and isinstance(root, ProjectConcreteNoJoinReplay)
                 and isinstance(source.expression, (NameExpr, DottedNameExpr))
             ):
-                expression = source.expression
+                # A selected `let` name that renames an input field selects
+                # that field, as P11's group-key candidate reads it.
+                expression = (
+                    _effective_field_let_expression(
+                        source.expression,
+                        let_expressions=root.let_scope.binding_expressions,
+                        seen=frozenset(),
+                    )
+                    if isinstance(source.expression, NameExpr)
+                    else source.expression
+                )
                 name = (
-                    expression.name
+                    None
+                    if expression is None
+                    else expression.name
                     if isinstance(expression, NameExpr)
                     else expression.parts[-1]
                 )
-                if (
+                if name is not None and (
                     not isinstance(expression, NameExpr)
                     or name not in root.let_scope.value_types
                 ):

@@ -6246,15 +6246,16 @@ that matches either of two outputs that select one key matches it. The
 outputs that select GROUP BY keys holding a key of the grouped query's own
 input, such as `id` of `group by id, grp` over a source keyed by `id`, are
 a key too; a nullable unique key keys the groups whose key is not NULL, as
-on a source. A query that reads a grouped query keeps these keys. A
-`select distinct` query's whole row is a key of its rows. An INTERSECT or
-EXCEPT ALL whose left input has no strict key is its own row domain, as a
-source's rows are. These keys and row domains enter every fan-out proof
-that reads an input's keys; an `on` still matches the key of a query that
-a JOIN reads only as said above. A project never leaves a GROUP BY key out
-of the key because a WHERE, HAVING or `limit` fixes it, or because it is
-computed from another GROUP BY key. Where a FULL JOIN's
-`on` already matches the key of an earlier input,
+on a source. A query that reads a grouped query keeps these keys, a `let`
+there that renames such an output included. A `select distinct` query's
+whole row is a key of its rows. An INTERSECT or EXCEPT ALL whose left input
+has no strict key is its own row domain, as a source's rows are. These keys
+and row domains enter every fan-out proof that reads an input's keys; an
+`on` still matches the key of a query that a JOIN reads only as said above.
+A project never leaves a GROUP BY key out of the key because a WHERE,
+HAVING or `limit` fixes it, or because it is computed from another GROUP BY
+key. Where a FULL JOIN's `on` already matches the
+key of an earlier input,
 which nothing proves, a refusal names only the last two remedies; where it
 matches the key of its own input, it names the rows that JOIN keeps without a
 match, as for RIGHT. An `on` equality does not match yet the key of a query
