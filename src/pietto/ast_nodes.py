@@ -35,16 +35,6 @@ class Node:
     span: Span
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Header(Node):
-    """Optional file-level language and backend settings."""
-
-    version: str | None = None
-    mode: str | None = None
-    dialect: str | None = None
-    encoding: str | None = None
-
-
 class _InlinedArgumentSlot(Node):
     """Room for the ``def`` parameters an inlined argument must fit.
 
@@ -1362,7 +1352,6 @@ class ConstantDef(Node):
 class Script(_NodesBelowSlot):
     """The root node for one parsed Pietto source file."""
 
-    header: Header | None
     definitions: tuple[Definition, ...]
     relationships: tuple[RelationshipMetadata, ...] = ()
     module_statements: tuple[ModuleStatement, ...] = ()

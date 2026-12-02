@@ -14,31 +14,6 @@ class PiettoVisitor(ParseTreeVisitor):
         return self.visitChildren(ctx)
 
 
-    # Visit a parse tree produced by PiettoParser#header.
-    def visitHeader(self, ctx:PiettoParser.HeaderContext):
-        return self.visitChildren(ctx)
-
-
-    # Visit a parse tree produced by PiettoParser#versionDecl.
-    def visitVersionDecl(self, ctx:PiettoParser.VersionDeclContext):
-        return self.visitChildren(ctx)
-
-
-    # Visit a parse tree produced by PiettoParser#modeDecl.
-    def visitModeDecl(self, ctx:PiettoParser.ModeDeclContext):
-        return self.visitChildren(ctx)
-
-
-    # Visit a parse tree produced by PiettoParser#dialectDecl.
-    def visitDialectDecl(self, ctx:PiettoParser.DialectDeclContext):
-        return self.visitChildren(ctx)
-
-
-    # Visit a parse tree produced by PiettoParser#encodingDecl.
-    def visitEncodingDecl(self, ctx:PiettoParser.EncodingDeclContext):
-        return self.visitChildren(ctx)
-
-
     # Visit a parse tree produced by PiettoParser#definition.
     def visitDefinition(self, ctx:PiettoParser.DefinitionContext):
         return self.visitChildren(ctx)

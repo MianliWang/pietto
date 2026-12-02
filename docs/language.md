@@ -129,6 +129,9 @@ call, and `def any(...)` and fields named `for` are not banned. Only the exact
 `any(predicate for row in relation)` form introduces an existence binder.
 `None`, `True`, `False`, Boolean operators and `window` are reserved in their
 expression roles. String contents and comments are never rewritten as keywords.
+The words of the retired header lines, `pietto`, `mode`, `dialect`,
+`encoding`, `loose`, `checked` and `strict`, are no keywords: each is an
+ordinary name, also where only a name may stand, as a declaration's.
 
 ### Formatting source
 

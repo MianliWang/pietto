@@ -334,6 +334,23 @@ def test_a_digit_separator_in_the_header_number_proves_modern_source() -> None:
     assert result.source == "shape User:\n    id: Int\n"
 
 
+@pytest.mark.parametrize(
+    ("keyword", "name"), [("dialect", "True"), ("encoding", "None")]
+)
+def test_a_legacy_literal_name_as_a_header_value_needs_manual_migration(
+    keyword: str, name: str
+) -> None:
+    # 0.1.4 read `True`, `False` and `None` as names, a header line's value too.
+    result = migrate_source(f"{keyword} {name}\nshape S:\n    id: Int not null\n")
+
+    assert result.source is None
+    assert [
+        (item.code, item.location.line, item.location.column)
+        for item in result.diagnostics
+    ] == [("PIE-P1011", 1, len(keyword) + 2)]
+    assert result.diagnostics[0].message.startswith(f"Legacy identifier '{name}'")
+
+
 @pytest.mark.parametrize("mode", ["loose", "strict"])
 def test_mode_header_that_sets_the_check_mode_needs_manual_migration(
     mode: str,

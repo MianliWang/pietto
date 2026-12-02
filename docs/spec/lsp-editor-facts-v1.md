@@ -274,10 +274,9 @@ code-point order. The keywords are the words of the
 generated lexer's literal names, with `True` and `False`, whose lexer rules
 each have two spellings and so no literal name. Left out are the words that
 no accepted source writes as a keyword, which `pietto check` refuses there
-(PIE-P1000): the retired header words `pietto`, `mode`, `dialect`, `encoding`,
-`loose`, `checked` and `strict`, and `satisfying`, `semi`, `anti`, `cast`,
-`null`, `nullable`, `endpoint` and `via`. A header word may still be a name,
-and `encoding` a type argument name, but neither is offered as one. A soft
+(PIE-P1000): `satisfying`, `semi`, `anti`, `cast`, `null`, `nullable`,
+`endpoint` and `via`. The words of the retired header lines are names, so
+group 5 offers each one the buffer holds. A soft
 keyword is one keyword item, although source may also write it as a name.
 The types are the builtin scalar names. The scalar functions are the closed
 scalar catalog and its special forms (`coalesce`, `concat`, `now` and the
@@ -294,7 +293,7 @@ whatever the buffer writes, such as fields, `let` bindings, declarations,
 parameters, relation and imported names, connector names such as `postgres`,
 and names that resolve to nothing; nothing tells them apart and none is
 checked. A word that the lexer reads as a keyword is no identifier even where
-source writes it as a name, such as a field named `mode`. A word that is
+source writes it as a name, such as a field named `order`. A word that is
 already a label of groups 1–4, such as `Int` or `count`, is not repeated.
 Group 5 also leaves out the spelling of the identifier that contains the
 request's position or ends at it: the word being typed, which VS Code's

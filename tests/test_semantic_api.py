@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import FrozenInstanceError, fields, is_dataclass, replace
+from dataclasses import FrozenInstanceError, fields, is_dataclass
 
 import pytest
 from antlr4 import ParserRuleContext
 from antlr4.Token import Token
 
-from pietto.ast_nodes import Header, Script
+from pietto.ast_nodes import Script
 from pietto.parser_api import parse_source
 from pietto.semantic import CheckMode, SemanticModel, SemanticResult, analyze
 
@@ -26,18 +26,6 @@ def test_analyze_accepts_mode_overrides(mode: CheckMode) -> None:
     result = analyze(_parse(""), mode_override=mode)
 
     assert result.model.mode is mode
-
-
-@pytest.mark.parametrize("header_mode", [None, "loose", "checked", "strict"])
-def test_analyze_ignores_hand_built_header_mode(header_mode: str | None) -> None:
-    # The parser refuses a header line (PIE-P1000); an AST built by hand may
-    # still carry one.
-    empty = _parse("")
-    script = replace(empty, header=Header(span=empty.span, mode=header_mode))
-
-    assert analyze(script).model.mode is CheckMode.CHECKED
-    for mode in CheckMode:
-        assert analyze(script, mode_override=mode).model.mode is mode
 
 
 def test_analyze_returns_model_and_empty_diagnostics() -> None:

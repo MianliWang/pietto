@@ -476,7 +476,6 @@ def test_script_without_module_syntax_keeps_empty_module_statements_and_equal_ex
     script = _parsed(BASE_PROGRAM, path="existing.pietto")
     rebuilt = Script(
         span=script.span,
-        header=script.header,
         definitions=script.definitions,
         relationships=script.relationships,
     )

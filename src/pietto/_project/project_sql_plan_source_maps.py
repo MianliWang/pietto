@@ -45,7 +45,6 @@ __all__: tuple[str, ...] = ()
 _KNOWN_NODES = frozenset(
     {
         ast.Node,
-        ast.Header,
         ast.Expression,
         ast.LiteralExpr,
         ast.NameExpr,

@@ -3986,7 +3986,6 @@ def _relation_limit(
     diagnostics = check_relation_limits(
         Script(
             span=definition.span,
-            header=None,
             definitions=(definition,),
         )
     )

@@ -1426,7 +1426,6 @@ def _shared_namespace(scripts: tuple[Script, ...]) -> Script:
 
     return replace(
         scripts[0],
-        header=None,
         definitions=tuple(item for script in scripts for item in script.definitions),
         relationships=tuple(
             item for script in scripts for item in script.relationships

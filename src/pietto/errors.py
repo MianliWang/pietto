@@ -274,10 +274,9 @@ _BLOCK_HEADERS = frozenset(
 
 
 def _first_sets() -> tuple[
-    frozenset[int], frozenset[int], frozenset[int], frozenset[int], frozenset[int]
+    frozenset[int], frozenset[int], frozenset[int], frozenset[int]
 ]:
-    """FIRST sets of an expression, an operand, a name, a declaration and a
-    header."""
+    """FIRST sets of an expression, an operand, a name and a declaration."""
 
     atn = PiettoParser.atn
 
@@ -297,7 +296,6 @@ def _first_sets() -> tuple[
             PiettoParser.RULE_relationshipDefinition,
             PiettoParser.RULE_moduleStatement,
         ),
-        first(PiettoParser.RULE_header),
     )
 
 
@@ -306,7 +304,6 @@ def _first_sets() -> tuple[
     _OPERAND_FIRST,
     _NAME_FIRST,
     _DECLARATION_FIRST,
-    _HEADER_FIRST,
 ) = _first_sets()
 
 
@@ -388,7 +385,7 @@ def _expected_display(expected: Iterable[int]) -> str:
         rest -= _NAME_FIRST
     if _DECLARATION_FIRST <= rest:
         parts.append("a declaration")
-        rest -= _DECLARATION_FIRST | _HEADER_FIRST
+        rest -= _DECLARATION_FIRST
     literal_names = PiettoParser.literalNames
     for token_type in sorted(
         rest,

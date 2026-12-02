@@ -9,30 +9,7 @@ tokens {
 // A run of blank lines belongs to exactly one NEWLINE loop, so no decision
 // reads ahead over the whole run again for each of its lines.
 script
-    : (NEWLINE* header)? NEWLINE* ((definition | relationshipDefinition | relationshipTemplate | moduleStatement | constantDefinition) NEWLINE*)* EOF
-    ;
-
-header
-    : versionDecl modeDecl? dialectDecl? encodingDecl?
-    | modeDecl dialectDecl? encodingDecl?
-    | dialectDecl encodingDecl?
-    | encodingDecl
-    ;
-
-versionDecl
-    : PIETTO NUMBER NEWLINE
-    ;
-
-modeDecl
-    : MODE (LOOSE | CHECKED | STRICT) NEWLINE
-    ;
-
-dialectDecl
-    : DIALECT identifier NEWLINE
-    ;
-
-encodingDecl
-    : ENCODING identifier NEWLINE
+    : NEWLINE* ((definition | relationshipDefinition | relationshipTemplate | moduleStatement | constantDefinition) NEWLINE*)* EOF
     ;
 
 definition
@@ -176,7 +153,6 @@ typeArgument
 
 typeArgumentName
     : identifier
-    | ENCODING
     ;
 
 // A list clause puts its items on the header line after ':' or in an indented
@@ -793,8 +769,7 @@ fieldName
     ;
 
 softKeyword
-    : PIETTO | MODE | DIALECT | ENCODING | LOOSE | CHECKED | STRICT
-    | TYPE | ENUM | CONSTRAINT | DERIVE | SHAPE | CHECK | UNIQUE | ON | INDEX
+    : TYPE | ENUM | CONSTRAINT | DERIVE | SHAPE | CHECK | UNIQUE | ON | INDEX
     | WHEN | SOURCE | TABLE | FROM | WHERE | SELECT | QUERY | LIMIT | ENSURE
     | IS
     ;
@@ -859,13 +834,6 @@ literal
     | NONE
     ;
 
-PIETTO: 'pietto';
-MODE: 'mode';
-DIALECT: 'dialect';
-ENCODING: 'encoding';
-LOOSE: 'loose';
-CHECKED: 'checked';
-STRICT: 'strict';
 TYPE: 'type';
 ENUM: 'enum';
 CONSTRAINT: 'constraint';

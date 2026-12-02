@@ -3636,7 +3636,6 @@ def test_scalar_def_does_not_consume_same_named_row_predicate() -> None:
     )
     script = Script(
         span=span,
-        header=None,
         definitions=(scalar, query),
         relationship_templates=(template,),
     )

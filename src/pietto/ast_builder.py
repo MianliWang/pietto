@@ -50,7 +50,6 @@ from pietto.ast_nodes import (
     FunctionDef,
     GroupByClause,
     GroupByItem,
-    Header,
     IndexDef,
     ImportItem,
     ImportStatement,
@@ -252,7 +251,6 @@ class AstBuilder(PiettoVisitor):
     def visitScript(self, ctx: _AntlrContext) -> Script:
         """Build the root script node."""
 
-        header = self.visit(ctx.header()) if ctx.header() is not None else None
         # Building in source order makes a build error the first one in the file.
         built: dict[type, list[Any]] = {
             PiettoParser.DefinitionContext: [],
@@ -267,7 +265,6 @@ class AstBuilder(PiettoVisitor):
                 built[kind].append(self.visit(child))
         return Script(
             span=self._span(ctx),
-            header=cast(Header | None, header),
             definitions=tuple(built[PiettoParser.DefinitionContext]),
             relationships=tuple(built[PiettoParser.RelationshipDefinitionContext]),
             relationship_templates=tuple(
@@ -360,31 +357,6 @@ class AstBuilder(PiettoVisitor):
             local_name=identifier.getText(),
             declaration_kind_span=self._span(ctx.moduleDeclarationKind()),
             local_name_span=self._span(identifier),
-        )
-
-    def visitHeader(self, ctx: _AntlrContext) -> Header:
-        version = (
-            ctx.versionDecl().NUMBER().getText()
-            if ctx.versionDecl() is not None
-            else None
-        )
-        mode = self._mode(ctx.modeDecl()) if ctx.modeDecl() is not None else None
-        dialect = (
-            ctx.dialectDecl().identifier().getText()
-            if ctx.dialectDecl() is not None
-            else None
-        )
-        encoding = (
-            ctx.encodingDecl().identifier().getText()
-            if ctx.encodingDecl() is not None
-            else None
-        )
-        return Header(
-            span=self._span(ctx),
-            version=version,
-            mode=mode,
-            dialect=dialect,
-            encoding=encoding,
         )
 
     def visitDefinition(
@@ -2351,16 +2323,6 @@ class AstBuilder(PiettoVisitor):
                 column=token.column + 1,
             )
         return value
-
-    @staticmethod
-    def _mode(ctx: _AntlrContext) -> str:
-        """Extract the selected mode keyword from a mode declaration."""
-
-        for token_type in ("LOOSE", "CHECKED", "STRICT"):
-            token = getattr(ctx, token_type)()
-            if token is not None:
-                return token.getText()
-        raise ValueError("mode declaration has no mode token")
 
     def visitChildren(self, node: Any) -> Any:
         return super().visitChildren(node)

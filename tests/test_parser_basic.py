@@ -25,7 +25,6 @@ def test_empty_source_parses() -> None:
 
     assert result.diagnostics == ()
     assert isinstance(result.ast, Script)
-    assert result.ast.header is None
     assert result.ast.definitions == ()
 
 
@@ -45,7 +44,6 @@ def test_only_leading_bom_parses_as_empty_source() -> None:
 
     assert result.diagnostics == ()
     assert isinstance(result.ast, Script)
-    assert result.ast.header is None
     assert result.ast.definitions == ()
 
 
@@ -101,12 +99,14 @@ def test_each_header_line_is_refused_with_its_hint() -> None:
     # dialect none.
     assert [
         item.suggestion
-        for source in ("dialect sqlite\n", "dialect oracle\n")
+        for source in ("dialect sqlite\n", "dialect oracle\n", "dialect order\n")
         for item in parse_source(source).diagnostics
     ] == [
         f"Delete the header line `dialect sqlite`{_NO_EFFECT[:-1]}; "
         "`emit-sql` takes `--dialect sqlite`.",
         f"Delete the header line `dialect oracle`{_NO_EFFECT}",
+        # A keyword that `identifier` takes is a header value too.
+        f"Delete the header line `dialect order`{_NO_EFFECT}",
     ]
 
 
@@ -151,12 +151,29 @@ def test_a_header_line_is_refused_with_every_other_retired_spelling(
     ] == expected
 
 
+def test_the_header_words_are_ordinary_names() -> None:
+    result = parse_source(
+        "encoding: Int = 1\n"
+        "type mode = Int\n"
+        "enum strict: loose, checked\n"
+        "shape dialect:\n    pietto: mode\n"
+        "def checked(x: Int) -> Int: return x\n"
+    )
+
+    assert result.diagnostics == ()
+    assert result.ast is not None
+    # A header word never was a header line's value, so it makes none now.
+    for source in ("dialect mode\n", "encoding strict\n"):
+        (item,) = parse_source(source).diagnostics
+        assert item.code == "PIE-P1000"
+        assert not item.message.startswith(_RETIRED)
+
+
 def test_example_fixture_parses() -> None:
     result = parse_file("examples/basic/types.pietto")
 
     assert result.diagnostics == ()
     assert result.ast is not None
-    assert result.ast.header is None
     assert [type(item) for item in result.ast.definitions] == [
         TypeDef,
         TypeDef,

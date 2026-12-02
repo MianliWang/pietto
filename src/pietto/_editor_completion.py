@@ -32,26 +32,18 @@ _FUNCTION = 3
 _CLASS = 7
 _KEYWORD = 14
 
-# Lexer words that no accepted source writes as a keyword: the retired header
-# lines (a header word is still a name, and `encoding` a type argument name),
-# and the retired spellings `satisfying`, `semi` and `anti` JOINs, `cast`,
-# `null`, `nullable`, and the relationship `endpoint` and `via` forms.
+# Lexer words that no accepted source writes as a keyword: the retired
+# spellings `satisfying`, `semi` and `anti` JOINs, `cast`, `null`, `nullable`,
+# and the relationship `endpoint` and `via` forms.
 _REFUSED = frozenset(
     {
         "anti",
         "cast",
-        "checked",
-        "dialect",
-        "encoding",
         "endpoint",
-        "loose",
-        "mode",
         "null",
         "nullable",
-        "pietto",
         "satisfying",
         "semi",
-        "strict",
         "via",
     }
 )

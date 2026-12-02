@@ -231,7 +231,6 @@ def _predicate_example() -> tuple[
     )
     script = ast.Script(
         span=span,
-        header=None,
         definitions=(shape, source, owner),
         relationship_templates=(template,),
     )

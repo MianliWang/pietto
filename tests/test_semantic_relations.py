@@ -354,7 +354,7 @@ def test_unknown_definition_has_one_availability_diagnostic() -> None:
 
     span = ast.Span(path=None, line=1, column=1, end_line=1, end_column=2)
     unknown = cast(Any, UnknownDefinition(span=span))
-    script = ast.Script(span=span, header=None, definitions=(unknown,))
+    script = ast.Script(span=span, definitions=(unknown,))
     resolutions, relation_diagnostics = resolve_relation_inputs(script, {})
     # The analyzer concatenates both passes; only syntax_diagnostics reports.
     assert resolutions == {}

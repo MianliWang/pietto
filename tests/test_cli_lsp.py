@@ -3754,21 +3754,8 @@ source users: User = postgres.table("users")
 """
 # Words that no accepted source writes as a keyword or calls, each with a
 # program that `pietto check` refuses where it writes it so, beside lines
-# that check accepts. The retired header words are still names, and
-# `encoding` a type argument name.
+# that check accepts.
 COMPLETION_REFUSED = {
-    **{
-        word: f"{line}\n\nshape A:\n    id: Int\n"
-        for word, line in (
-            ("pietto", "pietto 1"),
-            ("mode", "mode loose"),
-            ("loose", "mode loose"),
-            ("checked", "mode checked"),
-            ("strict", "mode strict"),
-            ("dialect", "dialect postgres"),
-            ("encoding", "encoding utf8"),
-        )
-    },
     "nullable": "shape A:\n    id: Int nullable\n",
     "null": "shape A:\n    id: Int not null\n",
     **{
@@ -4097,6 +4084,8 @@ def test_completion_adds_the_identifier_tokens_of_the_open_buffer() -> None:
         tokens = PiettoLexer(InputStream(text)).getAllTokens()
         identifiers = {t.text for t in tokens if t.type == PiettoLexer.IDENTIFIER}
         assert _editor_completion.buffer_identifiers(text) == sorted(identifiers)
+    # The retired header words are names now, so a buffer offers them too.
+    assert _editor_completion.buffer_identifiers("mode loose\n") == ["loose", "mode"]
     # Each request reads only its own document's current buffer. The word
     # that touches the position (UTF-16 units over `\r`, `\r\n` and `\n`
     # lines; past a line's end is its end, and a line past the last one

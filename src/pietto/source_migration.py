@@ -63,16 +63,21 @@ def migrate_source(source: str, *, path: str | Path | None = None) -> MigrationR
     """Rewrite admitted legacy spellings while retaining all untouched bytes."""
 
     modern = _modern_parse(source, path)
-    legacy, tree = parser_api._parse_migration_source(source, path=path)
+    lines: list[tuple[Token, Token]] = []
+    legacy, tree = parser_api._parse_migration_source(
+        source, path=path, header_lines=lines
+    )
     script, legacy_tokens = legacy.ast, True
     prefix = "\ufeff" if source.startswith("\ufeff") else ""
     body = source[len(prefix) :]
     if script is None or tree is None:
         # Modern tokens the old reader cannot read, such as `T | None`, beside
         # spellings the modern syntax retired: read it as modern to migrate.
-        read, tree = parser_api._parse_migration_source(source, path=path, modern=True)
+        read, tree = parser_api._parse_migration_source(
+            source, path=path, modern=True, header_lines=lines
+        )
         if modern.ast is not None:
-            return _without_header(prefix, body, _header(tree, body, path), modern)
+            return _without_header(prefix, body, _header(lines, body, path), modern)
         if read.ast is None or tree is None:
             return MigrationResult(None, legacy.diagnostics)
         script, legacy_tokens = read.ast, False
@@ -81,7 +86,12 @@ def migrate_source(source: str, *, path: str | Path | None = None) -> MigrationR
     # whole source parses as modern, or the tree was read with modern tokens.
     ambiguous = modern.ast is not None or script is not legacy.ast
 
-    header = _header(tree, body, path)
+    header = _header(lines, body, path)
+    if modern.ast is not None and any(
+        keyword.text == "pietto" and "_" in value.text for keyword, value in lines
+    ):
+        # A digit separator is modern spelling (see _modern_only_context).
+        return _without_header(prefix, body, header, modern)
     diagnostics: list[Diagnostic] = list(header[1])
     float_is_callable = any(
         definition.name == "Float"
@@ -160,19 +170,23 @@ type _Header = tuple[list[_Edit], list[Diagnostic]]
 _HEADER_LINE_END = re.compile(r"[ \t]*(?:(?=#)|\r\n|\n|\r|\Z)")
 
 
-def _header(tree: _Context | None, body: str, path: str | Path | None) -> _Header:
+def _header(
+    lines: list[tuple[Token, Token]], body: str, path: str | Path | None
+) -> _Header:
     """The deletion of each header line that has no effect, and PIE-P1011 at
-    a `mode loose` or `mode strict` line, which sets the check mode."""
+    a `mode loose` or `mode strict` line, which sets the check mode, and at a
+    legacy name `True`, `False` or `None` as a line's value."""
 
     edits: list[_Edit] = []
     manual: list[Diagnostic] = []
-    header = None if tree is None else tree.header()
-    for line in () if header is None else header.getChildren():
-        keyword, value = line.start.text, _last_token(line)
+    for start, value in lines:
+        keyword = start.text
+        if value.text in {"True", "False", "None"}:
+            manual.append(_legacy_literal_name(value, value, path))
         if keyword == "mode" and value.text != "checked":
             hint = parser_api._header_hint(keyword, value.text)
             refusal = _manual(
-                line.start,
+                start,
                 path,
                 f"The header line `mode {value.text}` needs manual migration, as "
                 f"it sets the check mode. {hint} No migrated source was emitted.",
@@ -182,7 +196,7 @@ def _header(tree: _Context | None, body: str, path: str | Path | None) -> _Heade
         else:
             end = _HEADER_LINE_END.match(body, value.stop + 1)
             assert end is not None
-            edits.append((line.start.start, end.end(), ""))
+            edits.append((start.start, end.end(), ""))
     return edits, manual
 
 
@@ -203,7 +217,9 @@ def _modern_parse(source: str, path: str | Path | None) -> parser_api.ParseResul
     `check` reports: `migrate` reports only what stops it. It admits the
     header lines, which `migrate` deletes."""
 
-    result = parser_api._parse_contained(source, path=path, modern=True, header=True)
+    result = parser_api._parse_contained(
+        source, path=path, modern=True, header_lines=[]
+    )
     return replace(
         result,
         diagnostics=tuple(
@@ -364,6 +380,20 @@ def _first_token(context: _Context, offset: int) -> Token:
     return context.start
 
 
+def _legacy_literal_name(
+    start: Token, stop: Token, path: str | Path | None
+) -> Diagnostic:
+    return _manual(
+        start,
+        path,
+        f"Legacy identifier '{start.text}' needs manual migration "
+        "because it is a literal keyword in modern syntax. Confirm the "
+        "intended meaning and rename any legacy identifier and its references "
+        "explicitly; no migrated source was emitted.",
+        end=stop,
+    )
+
+
 def _manual(
     token: Token,
     path: str | Path | None,
@@ -416,17 +446,7 @@ def _rewrite(
             context, source, edits, diagnostics, path, window_clashes=window_clashes
         )
     elif rule == "identifier" and context.start.text in {"True", "False", "None"}:
-        diagnostics.append(
-            _manual(
-                context.start,
-                path,
-                f"Legacy identifier '{context.start.text}' needs manual migration "
-                "because it is a literal keyword in modern syntax. Confirm the "
-                "intended meaning and rename any legacy identifier and its references "
-                "explicitly; no migrated source was emitted.",
-                end=context.stop,
-            )
-        )
+        diagnostics.append(_legacy_literal_name(context.start, context.stop, path))
     elif rule == "literal":
         if context.start.text in {"null", "true", "false"}:
             edits.append(

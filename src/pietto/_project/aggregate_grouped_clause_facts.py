@@ -681,7 +681,7 @@ def _single_file_grouping_diagnostics(
     having: list[Diagnostic] = []
     if definition.satisfying_clause is not None:
         _, having = semantic_satisfying.check_satisfying_clauses(
-            Script(span=definition.span, header=None, definitions=(definition,)),
+            Script(span=definition.span, definitions=(definition,)),
             from_resolutions={},
             source_row_schemas={},
             relation_row_schemas={definition: output_schema},
@@ -716,7 +716,7 @@ def _single_file_grouping_diagnostics(
         if not contains_semantic_aggregate(item.expression)
     )
     limits = check_relation_limits(
-        Script(span=definition.span, header=None, definitions=(definition,))
+        Script(span=definition.span, definitions=(definition,))
     )
 
     # Of an aggregate projection's own typing, a single file reports its
@@ -1421,7 +1421,6 @@ def _satisfying_facts(
     result_predicates, diagnostics = check_satisfying_clauses(
         Script(
             span=definition.span,
-            header=None,
             definitions=(definition,),
         ),
         from_resolutions={definition.from_clause: upstream_definition},

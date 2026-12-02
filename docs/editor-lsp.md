@@ -85,9 +85,9 @@ names, relations and parameters, except the word you are typing. The editor
 filters it as you type. The names
 come from the file's current text alone, read as words: the server does not
 check them, tell a field from a relation, or read other files, and a name that
-is spelled like a keyword, such as a field named `mode`, is not among them.
-The fixed part offers nothing that `pietto check` refuses, such as a retired
-header word, `satisfying`, `semi join` or the PostgreSQL extension functions,
+is spelled like a keyword, such as a field named `order`, is not among them.
+The fixed part offers nothing that `pietto check` refuses, such as
+`satisfying`, `semi join` or the PostgreSQL extension functions,
 and no window function. It never waits for a pending analysis: the server
 answers it as soon as it reads the request, which can be after an analysis
 that is already running ends. It has no trigger characters. A word that is

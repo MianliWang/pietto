@@ -95,7 +95,11 @@ def _parse_legacy_source(source: str, *, path: str | Path | None = None) -> Pars
 
 
 def _parse_migration_source(
-    source: str, *, path: str | Path | None = None, modern: bool = False
+    source: str,
+    *,
+    path: str | Path | None = None,
+    modern: bool = False,
+    header_lines: list[tuple[Token, Token]] | None = None,
 ) -> tuple[ParseResult, ParserRuleContext | None]:
     """Retain the successful legacy tree and its original token offsets.
 
@@ -105,7 +109,12 @@ def _parse_migration_source(
 
     trees: list[ParserRuleContext] = []
     result = _parse_contained(
-        source, path=path, modern=modern, trees=trees, admit=False
+        source,
+        path=path,
+        modern=modern,
+        trees=trees,
+        admit=False,
+        header_lines=header_lines,
     )
     return result, trees[0] if trees and result.ast is not None else None
 
@@ -117,7 +126,7 @@ def _parse_contained(
     modern: bool,
     trees: list[ParserRuleContext] | None = None,
     admit: bool = True,
-    header: bool = False,
+    header_lines: list[tuple[Token, Token]] | None = None,
 ) -> ParseResult:
     if _source_exceeds_utf8_budget(source):
         return _budget_failure(
@@ -158,7 +167,7 @@ def _parse_contained(
                     modern=modern,
                     trees=trees,
                     admit=admit,
-                    header=header,
+                    header_lines=header_lines,
                 )
             except RecursionError:
                 result = ParseResult(
@@ -189,7 +198,7 @@ def _parse_contained(
                     modern=modern,
                     trees=trees,
                     admit=admit,
-                    header=header,
+                    header_lines=header_lines,
                 )
             raise
         cancel.set()
@@ -214,7 +223,7 @@ def _contained_parse(
     modern: bool = True,
     trees: list[ParserRuleContext] | None = None,
     admit: bool = True,
-    header: bool = False,
+    header_lines: list[tuple[Token, Token]] | None = None,
 ) -> ParseResult:
     """Parse inside the recursion containment boundary."""
 
@@ -226,7 +235,7 @@ def _contained_parse(
             modern=modern,
             trees=trees,
             admit=admit,
-            header=header,
+            header_lines=header_lines,
         )
     except RecursionError:
         return ParseResult(
@@ -242,10 +251,11 @@ def _parse_source(
     modern: bool = True,
     trees: list[ParserRuleContext] | None = None,
     admit: bool = True,
-    header: bool = False,
+    header_lines: list[tuple[Token, Token]] | None = None,
 ) -> ParseResult:
     """Implement parsing inside the public recursion containment boundary;
-    ``header`` admits the retired header lines, which only ``migrate`` reads."""
+    ``header_lines``, when given, admits the retired header lines and receives
+    each one's keyword and value tokens, which only ``migrate`` reads."""
 
     lexer_listener = DiagnosticErrorListener(path)
     lexer = _PiettoLexer(_CancellableInputStream(source, cancel))
@@ -324,6 +334,7 @@ def _parse_source(
     diagnostics.extend(causes)
 
     tokens = list(indentation.tokens)
+    headers = _take_header_lines(tokens)
     starts = _declaration_starts(tokens)
     _mark_constant_names(tokens, starts)
     # Parsed inline rather than in a helper: every frame here is one less for
@@ -371,7 +382,7 @@ def _parse_source(
     if modern and admit:
         # The header lines come first in a file, so these stay in source order.
         spelling_diagnostics = (
-            *(() if header else _header_refusals(tree, path)),
+            *(() if header_lines is not None else _header_refusals(headers, path)),
             *modern_spelling_diagnostics(tree, path=path, cancel=cancel),
         )
         if spelling_diagnostics:
@@ -407,6 +418,8 @@ def _parse_source(
 
     if trees is not None:
         trees.append(tree)
+    if header_lines is not None:
+        header_lines.extend(headers)
     if modern and admit:
         ordered_diagnostics = _source_ordered(
             (
@@ -457,15 +470,60 @@ def _double_minus_warnings(
         previous = token
 
 
+# The retired header lines, read before the grammar exactly as its former
+# `header` rule read them: after blank lines, at most one each of `pietto
+# NUMBER`, `mode loose|checked|strict`, `dialect NAME` and `encoding NAME`,
+# in this order, where NAME is no header word.
+_HEADER_KEYWORDS = ("pietto", "mode", "dialect", "encoding")
+_HEADER_MODES = ("loose", "checked", "strict")
+_HEADER_WORDS = frozenset({*_HEADER_KEYWORDS, *_HEADER_MODES})
+
+
+def _take_header_lines(tokens: list[Token]) -> list[tuple[Token, Token]]:
+    """Remove the header lines from the start of ``tokens``; return the
+    keyword and value token of each."""
+
+    lines: list[tuple[Token, Token]] = []
+    first = next(
+        (
+            index
+            for index, token in enumerate(tokens)
+            if token.type != PiettoLexer.NEWLINE
+        ),
+        len(tokens),
+    )
+    end = first
+    for keyword in _HEADER_KEYWORDS:
+        line = tokens[end : end + 3]
+        if (
+            len(line) == 3
+            and line[0].type == PiettoLexer.IDENTIFIER
+            and line[0].text == keyword
+            and line[2].type == PiettoLexer.NEWLINE
+            and _header_value(keyword, line[1])
+        ):
+            lines.append((line[0], line[1]))
+            end += 3
+    del tokens[first:end]
+    return lines
+
+
+def _header_value(keyword: str, value: Token) -> bool:
+    if keyword == "pietto":
+        return value.type == PiettoLexer.NUMBER
+    if keyword == "mode":
+        return value.type == PiettoLexer.IDENTIFIER and value.text in _HEADER_MODES
+    return value.type in _NAME_FIRST and value.text not in _HEADER_WORDS
+
+
 def _header_refusals(
-    tree: ParserRuleContext, path: str | Path | None
+    lines: list[tuple[Token, Token]], path: str | Path | None
 ) -> Iterator[Diagnostic]:
     """PIE-P1000 at each header line, retired as source `is` was (owner
     decision 2026-10-11) after the PIE-P1012 warning of 0.1.9."""
 
-    header = cast(Any, tree).header()
-    for line in () if header is None else header.getChildren():
-        keyword, value = line.start.text, line.getChild(1).getText()
+    for keyword_token, value_token in lines:
+        keyword, value = keyword_token.text, value_token.text
         hint = _header_hint(keyword, value, f"the header line `{keyword} {value}`")
         yield Diagnostic(
             code="PIE-P1000",
@@ -473,8 +531,8 @@ def _header_refusals(
             message=f"This spelling is not accepted by the modern syntax. {hint}",
             location=SourceLocation(
                 path=source_path(path),
-                line=line.start.line,
-                column=line.start.column + 1,
+                line=keyword_token.line,
+                column=keyword_token.column + 1,
             ),
             suggestion=hint,
         )

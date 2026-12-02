@@ -154,19 +154,51 @@ def test_missing_indentation_after_colon_reports_syntax_error() -> None:
 
 
 @pytest.mark.parametrize(
-    "source",
+    ("source", "line"),
     [
-        "mode checked\nmode strict\n",
-        "encoding utf8\nmode checked\n",
+        ("mode checked\nmode strict\n", 2),
+        ("encoding utf8\nmode checked\n", 2),
+        # Only a header line is read as one: these lines start with a name.
+        ("mode fast\n", 1),
+        ("dialect mode\n", 1),
+        ("Mode loose\n", 1),
+        ("pietto 1 2\n", 1),
     ],
 )
-def test_duplicate_or_out_of_order_header_reports_syntax_error(
-    source: str,
+def test_a_line_that_only_looks_like_a_header_line_is_a_syntax_error(
+    source: str, line: int
 ) -> None:
     result = parse_source(source)
 
     assert result.ast is None
-    assert _has_code(result, "PIE-P1000")
+    word = source.splitlines()[line - 1].split()[0]
+    assert [
+        (item.code, item.location.line, item.location.column, item.message)
+        for item in result.diagnostics
+    ] == [
+        (
+            "PIE-P1000",
+            line,
+            1,
+            f"Unexpected '{word}'; expected a declaration, end of file or end of line.",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "lines"),
+    [
+        ("foo\nfoo\nfoo\n", [1, 2, 3]),
+        ("\nfoo\nshape A:\n    id: Int\nbaz\n", [2, 5]),
+        ("foo bar\nqux x\nshape A:\n    id: Int\n", [1]),
+        ("mode fast\npietto x\nshape A:\n    id: Int\n", [1]),
+        ("mode\ndialect postgres\nshape A:\n    id: Int\n", [1, 2]),
+    ],
+)
+def test_recovery_from_an_error_before_the_first_declaration(
+    source: str, lines: list[int]
+) -> None:
+    assert [item.location.line for item in parse_source(source).diagnostics] == lines
 
 
 # An indentation or brace error is the cause: its declaration gets no parser
