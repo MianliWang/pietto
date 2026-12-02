@@ -118,7 +118,10 @@ J1, and E4B, the part of C04's E4 that MC.04 left to the owner's plan,
 whose lists had all qualified when `0.2.2`'s final assembly started (PL.85
 (2)); SQLite B2's second tier publishes after `0.2.2` (PL.61, PL.64), and
 `0.2.3` is released after Phase81's slice P16 closes and before the Phase82
-freeze (PL.94, PL.98 (3)). The release ledger REL covers `0.2.3` and every
+freeze (PL.94, PL.98 (3)), once JF's proofs and the widening of
+`key_matches`, batch C2b, are merged and before Phase82's α batches,
+under the owner's authorization that names it (PL.120, PL.124). The
+release ledger REL covers `0.2.3` and every
 later `0.2.x` release before `0.3.0` but the freeze release (PL.98 (4)).
 Phase82 and Phase83 also use `0.2.x`, and no release is called `1.0`:
 every release before Phase90 is a `0.2.x`, and Phase90, the Rust rewrite,
@@ -413,13 +416,13 @@ field it renames (D81.04), and the
 
 On 2026-11-28 the owner made Phase90 a full Rust rewrite (PL.109). The
 compiler, the CLI, `pietto lsp`, the execution drivers and `pietto.interop`
-move to Rust, and Python keeps only a PyO3 shell. From the behaviour freeze
-before the Phase82 freeze push (PL.116) the core is ported first, and
-Phases 84, 87, 88 and 89 are built on Rust after full parity (PL.117);
-Phase86's Gate 1 chooses between waiting for Rust and thin glue. Rust
-lands on `main` layer by layer behind a second build entry, while the
-default install stays the Python implementation and every release stays a
-`0.2.x`. One switch after full parity releases `0.3.0`, retires the Python
+move to Rust, and Python keeps only a PyO3 shell. From 2026-12-02 every part
+is ported at once, from `main` at `191f0eed`, toward full parity within two
+weeks (PL.119), and Phases 84, 87, 88 and 89 are built on Rust after full
+parity (PL.117); Phase86's Gate 1 chooses between waiting for Rust and thin
+glue. Rust lands on `main` layer by layer behind a second build entry, while
+the default install stays the Python implementation and every release stays
+a `0.2.x`. One switch after full parity releases `0.3.0`, retires the Python
 implementation and ships native wheels for Linux x86-64 and aarch64, macOS
 arm64 and Windows x86-64, qualified only on the frozen matrix.
 
@@ -449,17 +452,18 @@ work, which is done when it equals the frozen `0.2.x` byte for byte. The
 skill's Stage 0, which records the baseline outputs of the Python
 implementation, and Stage 1, its blueprint, start before the freeze, and
 the lead counts them within the `D30,000` that the owner gave the
-preparation before the freeze (PL.111, PL.112). Stage 2, the port, starts at
-the behaviour freeze, once the close of Phase81, JF's work with the fix that
-bounds the saved-job store's other rows, Phase82's batch α1, its batch α2 or
-the fallback that freezes `fmt` as it stands, and the repairs before the
-freeze that Phase82's midpoint sets are on `main` (PL.116). Until the freeze
-push at most three lanes port; the port yields first near the weekly usage
-limit and stops entirely during a release's drain; a later change of
-behaviour gets its Rust twin and enters the baseline, which is recaptured at
-the freeze push and at `0.2.4`, and only one after `0.2.4` is registered as
-a later repair (PL.109). Stage 2 has `D140,000` for its first two weeks; the
-lead then reports its measured cost, and the owner sets its total (PL.114).
+preparation before the freeze (PL.111, PL.112). Stage 2, the port, opened
+on 2026-12-02 in the sandbox, from `main` at `191f0eed`, before the
+behaviour freeze, for full parity within two weeks, execution,
+`pietto.interop`, `pietto lsp` and the four platforms' wheels included,
+while `0.3.0` still waits for `0.2.4` (PL.119). The port yields first near
+the weekly usage limit and stops entirely during a release's drain; a later
+change of behaviour on `main` gets its Rust twin and enters the baseline,
+which is recaptured at the freeze push and at `0.2.4`, and only one after
+`0.2.4` is registered as a later repair (PL.109, PL.116, PL.119). Stage 2
+has `D300,000` for its first two weeks, with a report to the owner at
+`D240,000`; the lead then reports its measured cost, and the owner sets its
+total (PL.114, PL.119).
 The sub-phases below name the parts of that work by scope, and the sandbox's
 flow sets their order; they are not phases with Gates, routes, decisions,
 completion audits or ledgers of their own. On `main` the stage is one phase,
