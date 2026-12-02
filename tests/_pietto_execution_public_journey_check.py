@@ -548,7 +548,7 @@ def check(report: Any) -> dict[str, str]:
             and len(order) == 1
             and facts.get("source_occurrences") == 2
             and facts.get("values") == [0, 1]
-            and facts.get("expected_extent") == 12
+            and facts.get("expected_extent") == 9
             and facts.get("prefix") == "FAILED"
             and facts.get("trust_refusals")
             == [
@@ -561,10 +561,10 @@ def check(report: Any) -> dict[str, str]:
             and facts.get("closings") == 2
             and facts.get("closing_policy") == "recovery_after_failed_prefix"
             and facts.get("r1") == "SAVED_SCOPE_EXHAUSTED"
-            and facts.get("extent") == 12
-            and facts.get("exported") == 12
+            and facts.get("extent") == 9
+            and facts.get("exported") == 9
             and facts.get("publication") == "PUBLISHED"
-            and facts.get("published_extent") == 12
+            and facts.get("published_extent") == 9
             and type(facts.get("checkpoint")) is str
             and type(facts.get("extent")) is int,
             "R2_" + route,

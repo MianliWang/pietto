@@ -20,6 +20,7 @@ CASES = (
 
 R2_BOUND_RELATION = "phase66 r2 bound"
 R2_BOUND_MAX = 2147483645
+R2_BOUND_IDS = (1, R2_BOUND_MAX, R2_BOUND_MAX)
 
 MIXED = """query result:
     from rows
@@ -86,10 +87,7 @@ def r2_bound_setup(target):
         )
     else:
         raise ValueError("R2_BOUND_TARGET")
-    rows = ",".join(
-        f"({identifier},NULL,'r2',0.00,0.0)"
-        for identifier in (1, R2_BOUND_MAX, R2_BOUND_MAX)
-    )
+    rows = ",".join(f"({identifier},NULL,'r2',0.00,0.0)" for identifier in R2_BOUND_IDS)
     return (
         (f"CREATE TABLE {relation} ({columns})", ()),
         (

@@ -63,14 +63,16 @@ def _source_role(target: str) -> str:
     return "pietto_query@%" if target == "mysql" else "pietto_query"
 
 
-def _cross_extent(target: str) -> int:
-    """The fixed fixture rows under the first CROSS input's ``id > 0`` filter."""
-    from _pietto_target_conformance_cases import emission_rows
+def _cross_extent(relation: str) -> int:
+    """The read relation's rows under the first CROSS input's ``id > 0`` filter."""
+    from _pietto_execution_source_assurance_cases import (
+        R2_BOUND_IDS,
+        R2_BOUND_RELATION,
+    )
 
-    rows = emission_rows(target)
-    if len(rows) != 4 or any(item[1]["kind"] != "int" for item in rows):
+    if relation != R2_BOUND_RELATION:
         raise ValueError("R2_CROSS_FIXTURE_ROWS")
-    return sum(int(item[1]["value"]) > 0 for item in rows) * len(rows)
+    return sum(identifier > 0 for identifier in R2_BOUND_IDS) * len(R2_BOUND_IDS)
 
 
 def live_r2(directory, providers, *, target: str = "postgres") -> R2Fixture:
@@ -147,8 +149,8 @@ def live_r2(directory, providers, *, target: str = "postgres") -> R2Fixture:
     values = tuple(slot.original.site.position.literal.value for slot in template.slots)
     if values != (0, 1):
         raise ValueError("R2_CROSS_VALUES")
-    extent = _cross_extent(target)
-    if extent != 12:
+    extent = _cross_extent(source_order[0][1])
+    if extent != 9:
         raise ValueError("R2_CROSS_EXTENT")
     return R2Fixture(
         query,

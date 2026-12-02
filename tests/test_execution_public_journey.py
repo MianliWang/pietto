@@ -125,9 +125,14 @@ def _report():
         "r2": {
             route: {
                 "source": "query result:\n    from rows\n    let second = rows\n    cross join second\n",
-                "source_order": [["phase66", "rows"]],
+                "source_order": [
+                    [
+                        "phase66" if route == "mysql_rows" else "public",
+                        "phase66 r2 bound",
+                    ]
+                ],
                 "source_occurrences": 2,
-                "expected_extent": 12,
+                "expected_extent": 9,
                 "values": [0, 1],
                 "trust_refusals": [
                     "recovery_producer",
@@ -138,13 +143,13 @@ def _report():
                 "prefix": "FAILED",
                 "recovery": "COMPLETED",
                 "checkpoint": "ckp-2",
-                "extent": 12,
+                "extent": 9,
                 "closings": 2,
                 "closing_policy": "recovery_after_failed_prefix",
                 "r1": "SAVED_SCOPE_EXHAUSTED",
-                "exported": 12,
+                "exported": 9,
                 "publication": "PUBLISHED",
-                "published_extent": 12,
+                "published_extent": 9,
             }
             for route in ("postgres_rows", "postgres_adbc", "mysql_rows")
         },
@@ -207,7 +212,7 @@ def test_mysql_r2_fixture_adds_its_two_context_grants(monkeypatch):
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
-def test_r2_cross_fixture_has_four_ordered_sources_and_two_slots(tmp_path, target):
+def test_r2_cross_fixture_has_one_ordered_source_and_two_slots(tmp_path, target):
     import _pietto_execution_recovery_cases as recovery
     from _pietto_execution_source_assurance_cases import fixture as source_fixture
 
@@ -236,7 +241,7 @@ def test_r2_cross_fixture_has_four_ordered_sources_and_two_slots(tmp_path, targe
         (0, 1),
         expected,
         2,
-        12,
+        9,
     )
     assert witness.source.count("\n    from rows\n") == 1
     assert witness.source.count("    let second = rows\n    cross join second\n") == 1
