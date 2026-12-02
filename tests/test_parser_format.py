@@ -256,14 +256,64 @@ def test_corpus_formatting_is_idempotent_and_keeps_comments_ast_and_output(
             id="bom_kept_and_one_final_newline",
         ),
         pytest.param(
-            'source a   =  postgres.table( "a # b" )   # c  #  d \n',
-            'source a   =  postgres.table( "a # b" )  # c  #  d\n',
+            'source a   =  postgres . table( "a # b" )   # c  #  d \n',
+            'source a = postgres.table("a # b")  # c  #  d\n',
             id="spaces_between_tokens_strings_and_end_of_line_comment",
         ),
         pytest.param(
+            "query q:\n    from a\n"
+            "    where x+y*2>-z-1 and x%2!=0 and x==1 and y<2 and z>=3\n"
+            "    select x, n = - y, p = +  y, s = y - -x, t = y--x\n",
+            "query q:\n    from a\n    where x + y * 2 > -z - 1 and x % 2 != 0"
+            " and x == 1 and y < 2 and z >= 3\n"
+            "    select x, n = -y, p = +y, s = y - -x, t = y --x\n",
+            id="binary_and_unary_signs_and_two_minus_signs",
+        ),
+        pytest.param(
+            "query q:\n    from a\n    select x\n"
+            "    qualify - row_number() window(order by x)-1<=+3\n",
+            "query q:\n    from a\n    select x\n"
+            "    qualify -row_number() window(order by x) - 1 <= +3\n",
+            id="signs_in_qualify",
+        ),
+        pytest.param(
+            "query q:\n    from a\n    where -\t+y < y -  -x\n"
+            "    select x, a = + +y, b = - +y, c = +-y, d = - + - y, e = y +-x\n"
+            "    qualify + + row_number() window(order by x) > - +2\n",
+            "query q:\n    from a\n    where - +y < y - -x\n"
+            "    select x, a = + +y, b = - +y, c = +-y, d = - + -y, e = y + -x\n"
+            "    qualify + +row_number() window(order by x) > - +2\n",
+            id="a_sign_after_a_unary_sign_keeps_its_gap",
+        ),
+        pytest.param(
+            "def f( x:Int ,y : Int )->Int:return x/ y\n"
+            "shape A:\n    id :Int  @ key\n    b: Text|None\n"
+            "type T=Decimal( 9,scale=2 ,)\n",
+            "def f(x: Int, y: Int) -> Int: return x / y\n\n"
+            "shape A:\n    id: Int @key\n    b: Text | None\n\n"
+            "type T = Decimal(9, scale=2,)\n",
+            id="commas_colons_parentheses_annotations_and_operators",
+        ),
+        pytest.param(
+            "type U = Text(max = 255, encoding\t=  utf8)\n"
+            "type V = Decimal(9, scale = - 2)\n",
+            "type U = Text(max=255, encoding=utf8)\n\ntype V = Decimal(9, scale=-2)\n",
+            id="named_type_arguments_as_python_writes_keyword_arguments",
+        ),
+        pytest.param(
+            "query q:\n    from \t a\n    select   x\n",
+            "query q:\n    from a\n    select x\n",
+            id="other_gaps_become_one_space",
+        ),
+        pytest.param(
             "\n\n# head\n\n\n\nshape A:\n    id: Int\n\n\n\n    name: Text\n\n\n",
-            "# head\nshape A:\n    id: Int\n\n    name: Text\n",
+            "# head\n\nshape A:\n    id: Int\n\n    name: Text\n",
             id="blank_runs",
+        ),
+        pytest.param(
+            "# license\n\n# about A\n\nshape A:\n    id: Int\n",
+            "# license\n\n# about A\nshape A:\n    id: Int\n",
+            id="a_head_comment_keeps_the_blank_line_written_under_it",
         ),
         pytest.param(
             'source a = postgres.table("a")\nsource b = postgres.table("b")\n'
@@ -316,7 +366,7 @@ def test_corpus_formatting_is_idempotent_and_keeps_comments_ast_and_output(
         ),
         pytest.param(
             "shape A:\n  id:\tInt\n",
-            "shape A:\n    id:\tInt\n",
+            "shape A:\n    id: Int\n",
             id="tab_between_tokens",
         ),
         pytest.param(
@@ -545,6 +595,25 @@ _ROWS = (
             "        rows 1 preceding)\n",
             id="a_window_frame_keeps_the_column_of_the_asc",
         ),
+        pytest.param(
+            "from 'm.pietto' import ( def pos ,relationship oc , )\n",
+            'from "m.pietto" import def pos, relationship oc\n',
+            id="a_one_line_list_and_its_gaps",
+        ),
+        pytest.param(
+            _ROWS + "    select id\n    order by id  asc ,name desc\n",
+            _ROWS + "    select id\n    order by id, name desc\n",
+            id="an_asc_and_the_gaps_around_it",
+        ),
+        pytest.param(
+            _ROWS + "    group by id\n"
+            '    select id, s = string_agg(name, ",", order by name\n'
+            "        asc ,   id  ,name\n    )\n",
+            _ROWS + "    group by id\n"
+            '    select id, s = string_agg(name, ",", order by name,\n'
+            "        id, name\n    )\n",
+            id="a_moved_comma_and_the_gaps_after_it",
+        ),
     ],
 )
 def test_formatting_writes_one_spelling_of_strings_lists_and_order(
@@ -606,7 +675,7 @@ def test_both_quotes_read_each_escaped_quote_as_the_quote(
 def test_minus_signs_written_together_still_warn_after_formatting() -> None:
     source = "query q:\n  from a\n  where 1 -- 2 > 0\n  select x = 1\n"
     result = format_source(source)
-    assert result.source is not None
+    assert result.source is not None and "where 1 --2 > 0" in result.source
     assert [item.code for item in result.diagnostics] == ["PIE-P1009"]
     assert [item.code for item in parse_source(result.source).diagnostics] == [
         "PIE-P1009"

@@ -144,8 +144,7 @@ pietto fmt --write --project shop # replace each module that is not formatted
 ```
 
 `fmt` changes whitespace outside tokens and writes three spellings one way.
-It never adds or reorders a token, and keeps the spaces between two tokens of
-a line, except around a token it removes, and the text of every comment except
+It never adds or reorders a token, and keeps the text of every comment except
 its trailing spaces and tabs. The program stays the same: `check` reports the
 same diagnostics apart from their positions, and `emit-sql` writes the same
 SQL.
@@ -172,17 +171,31 @@ chains and every other trailing comma as written. Until the Phase82 freeze,
 
 - Blocks are indented by four spaces; a line inside parentheses moves with the
   line it continues.
+- Inside a line, no space goes before `,`, `)` and `:`, after `(`, around
+  `.` and the `=` of a named type argument, or after a unary `+` or `-` or
+  the `@` of an annotation; one space goes after `,` and `:` before another
+  token other than `)`, and on each side of `==`, `!=`, `<=`, `>=`, `<`,
+  `>`, any other `=`, `->`, `|`, `*`, `/`, `%` and a binary `+` or `-`:
+  `def f( x:Int )->Int` becomes `def f(x: Int) -> Int`, and
+  `Decimal(9, scale = 2)` becomes `Decimal(9, scale=2)`, as a keyword
+  argument is written in Python. Any other gap that holds spaces or tabs
+  becomes one space. The gap between two `-` signs, or between a unary sign
+  and the sign after it, becomes one space if it holds spaces or tabs and
+  stays empty if it holds none, so `a - -b` and `+ +x` stay as they are,
+  and `a--b` becomes `a --b`, which keeps its PIE-P1009 warning.
 - A comment line takes the indentation of the line that follows it in its
   block; an end-of-line comment is preceded by two spaces.
 - Exactly one blank line separates two top-level declarations, one-line or
   not, except that consecutive imports and exports have none between them, as
   in Python. The comment lines at the left margin over a declaration belong to
   it: the blank line goes above them, and no blank line stays among them or
-  under them. Comment lines at the left margin that no declaration follows
-  (after the last declaration or in a file of comments) keep the blank lines
-  written among and above them, one at most in a row. Other runs of blank
-  lines become one, and blank lines at the start and end of the file are
-  removed.
+  under them, except that a blank line written under the comment lines that
+  open the file stays, so a head comment such as a license stays apart from
+  the first declaration. Comment lines at the left margin that no declaration
+  follows (after the last declaration or in a file of comments) keep the
+  blank lines written among and above them, one at most in a row. Other runs
+  of blank lines become one, and blank lines at the start and end of the file
+  are removed.
 - Trailing spaces and tabs are removed, also at the end of a comment.
 - Every line ends with the file's first line ending, a non-empty file ends
   with one line ending, and a leading BOM is kept.

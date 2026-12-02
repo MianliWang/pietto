@@ -1941,17 +1941,18 @@ def applied(text: str, edits: list[Message]) -> str:
 def test_formatting_edits_the_buffer_into_the_bytes_fmt_prints(
     tmp_path: Path, capsysbinary: pytest.CaptureFixture[bytes]
 ) -> None:
-    """Over the fmt corpus, as written and with its layout spoiled, and two
-    sources fmt refuses, the one edit turns the open buffer into what
-    `pietto fmt` prints for the same bytes; `[]` answers a file fmt leaves
-    alone, and no result one it refuses. Each buffer closes before any
-    analysis runs."""
+    """Over the fmt corpus, as written and with its layout and the gaps
+    inside its lines spoiled, and two sources fmt refuses, the one edit turns
+    the open buffer into what `pietto fmt` prints for the same bytes; `[]`
+    answers a file fmt leaves alone, and no result one it refuses. Each
+    buffer closes before any analysis runs."""
 
     refused = ["shape A:\n\tid: Int\n", "pietto 1\nshape A:\n  id: Int\n"]
     buffers: list[tuple[Path, str]] = []
     for number, path in enumerate(FORMAT_CORPUS):
         text = path.read_bytes().decode("utf-8")
-        spoiled = re.sub(r"(?m)^( +)", r"\1\1", text).replace("\n", "  \r\n")
+        spoiled = re.sub(r"(?m)^( +)", r"\1\1", text).replace(" = ", "=  ")
+        spoiled = spoiled.replace("\n", "  \r\n")
         for name, value in (("written", text), ("spoiled", spoiled)):
             buffers.append((tmp_path / f"{number}-{name}-{path.name}", value))
     buffers += [(tmp_path / f"refused-{n}.pietto", v) for n, v in enumerate(refused)]

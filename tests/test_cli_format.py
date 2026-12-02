@@ -32,6 +32,11 @@ def _source(tmp_path: Path, data: bytes = MESSY) -> Path:
             b"\xef\xbb\xbfshape A:\n    id: Int\n",
             id="bom",
         ),
+        pytest.param(
+            b"shape A:\n    id :Int\n    b: Text|None\n",
+            b"shape A:\n    id: Int\n    b: Text | None\n",
+            id="gaps_the_last_release_kept",
+        ),
     ],
 )
 def test_fmt_writes_the_formatted_source_to_stdout_or_the_file(
@@ -47,10 +52,13 @@ def test_fmt_writes_the_formatted_source_to_stdout_or_the_file(
     captured = capsysbinary.readouterr()
     assert (captured.out, captured.err) == (formatted, b"")
     assert path.read_bytes() == messy
+    assert cli.main(["fmt", "--check", str(path)]) == 1
+    assert capsysbinary.readouterr().out == b""
 
     assert cli.main(["fmt", "--write", str(path)]) == 0
     assert capsysbinary.readouterr() == (b"", b"")
     assert path.read_bytes() == formatted
+    assert cli.main(["fmt", "--check", str(path)]) == 0
 
 
 def test_fmt_check_reports_an_unformatted_file_and_never_writes(
@@ -212,7 +220,7 @@ def test_fmt_refuses_a_source_with_parser_errors_as_check_reports_them(
 
 
 WARNED = b"query q:\n  from a\n  where 1 -- 2 > 0\n  select x\n"
-WARNED_FORMATTED = b"query q:\n    from a\n    where 1 -- 2 > 0\n    select x\n"
+WARNED_FORMATTED = b"query q:\n    from a\n    where 1 --2 > 0\n    select x\n"
 
 
 @pytest.mark.parametrize(

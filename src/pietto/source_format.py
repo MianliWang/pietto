@@ -32,7 +32,32 @@ _MODULE_LISTS = (
     PiettoParser.ImportStatementContext,
     PiettoParser.ExportStatementContext,
 )
+_ADDITIVE = (
+    PiettoParser.AdditiveExpressionContext,
+    PiettoParser.QualifyAdditiveExpressionContext,
+)
 _REQUOTED = {"\\'": "'", '"': '\\"'}  # in a string between double quotes
+_SIGNS = frozenset({PiettoLexer.PLUS, PiettoLexer.MINUS})
+_TIGHT_BEFORE = frozenset(
+    {PiettoLexer.COMMA, PiettoLexer.RPAREN, PiettoLexer.COLON, PiettoLexer.DOT}
+)
+_TIGHT_AFTER = frozenset({PiettoLexer.LPAREN, PiettoLexer.DOT, PiettoLexer.AT})
+_SPACED = frozenset(
+    {
+        PiettoLexer.EQ,
+        PiettoLexer.NE,
+        PiettoLexer.LE,
+        PiettoLexer.GE,
+        PiettoLexer.LT,
+        PiettoLexer.GT,
+        PiettoLexer.ASSIGN,
+        PiettoLexer.ARROW,
+        PiettoLexer.PIPE,
+        PiettoLexer.STAR,
+        PiettoLexer.SLASH,
+        PiettoLexer.PERCENT,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +81,7 @@ class FormatRefusedError(ValueError):
 @dataclass(frozen=True, slots=True)
 class _Line:
     width: int  # the indentation as written
-    code: str  # the tokens and the gaps between them, as written
+    code: str  # the tokens and the gaps between them, as ``_lines`` wrote them
     comment: str
     block: bool  # starts a logical line, unlike a line inside parentheses
     module: bool  # starts an import or export statement
@@ -84,12 +109,12 @@ def format_source(source: str, *, path: str | Path | None = None) -> FormatResul
     """Format a source that parses without errors; refuse any other.
 
     The result is lexed, joined and indented again and must give the input's
-    tokens, blocks and logical lines without an error, every line its code
-    and comment exactly as written, and the same text apart from spaces,
-    tabs and line endings, so only indentation, blank lines, the spaces
-    before a comment, trailing whitespace and line endings may differ, or
-    FormatRefusedError is raised. The input compared is the one
-    ``_respellings`` respells.
+    tokens, blocks and logical lines without an error, every line the code
+    and comment formatting gave it, and the same text apart from spaces, tabs
+    and line endings, so only indentation, blank lines, the spaces between
+    the tokens of a line and before a comment, trailing whitespace and line
+    endings may differ, or FormatRefusedError is raised. The input compared
+    is the one ``_respellings`` respells.
     """
 
     trees: list[ParserRuleContext] = []
@@ -100,10 +125,10 @@ def format_source(source: str, *, path: str | Path | None = None) -> FormatResul
     body = source[len(prefix) :]
     raw, joined, errors = _tokens(body)
     (tree,) = trees
-    edits = _respellings(raw, tree)
+    edits, binary, named = _respellings(raw, tree)
     expected = _effective_tokens(joined, errors, edits)
     kept = {item.start for item in joined.tokens if item.type == PiettoLexer.NEWLINE}
-    lines = _lines(body, raw, kept, edits)
+    lines = _lines(body, raw, kept, edits, binary, named)
     formatted = prefix + _render(lines, _line_ending(body))
     if parser_api._source_exceeds_utf8_budget(formatted):
         raise FormatRefusedError(
@@ -131,13 +156,19 @@ def _has_errors(diagnostics: tuple[Diagnostic, ...]) -> bool:
     return any(item.severity is Severity.ERROR for item in diagnostics)
 
 
-def _respellings(raw: list[Token], tree: ParserRuleContext) -> dict[int, str]:
+def _respellings(
+    raw: list[Token], tree: ParserRuleContext
+) -> tuple[dict[int, str], set[int], set[int]]:
     """The tokens written in another spelling, by start, each with the text
-    it takes, or "" when it goes. A string takes double quotes; an order
-    item, the one node of every `order by`, loses its `asc`; an import or
-    export list on one line loses its parentheses and trailing comma."""
+    it takes, or "" when it goes; the starts of the binary `+` and `-`; and
+    those of the `=` of a named type argument. A string takes double quotes;
+    an order item, the one node of every `order by`, loses its `asc`; an
+    import or export list on one line loses its parentheses and trailing
+    comma."""
 
     edits: dict[int, str] = {}
+    binary: set[int] = set()
+    named: set[int] = set()
     for token in raw:
         text = _double_quoted(token.text) if token.type == PiettoLexer.STRING else None
         if text is not None and text != token.text:
@@ -155,12 +186,20 @@ def _respellings(raw: list[Token], tree: ParserRuleContext) -> dict[int, str]:
                 edits[opening.start] = edits[closing.start] = ""
                 if isinstance(last, TerminalNodeImpl):
                     edits[last.symbol.start] = ""
+        elif isinstance(node, _ADDITIVE):
+            binary.update(
+                child.symbol.start
+                for child in node.getChildren()
+                if isinstance(child, TerminalNodeImpl)
+            )
+        elif isinstance(node, PiettoParser.TypeArgumentContext) and rule.ASSIGN():
+            named.add(rule.ASSIGN().symbol.start)
         pending.extend(
             child
             for child in node.getChildren()
             if isinstance(child, ParserRuleContext)
         )
-    return edits
+    return edits, binary, named
 
 
 def _double_quoted(text: str) -> str:
@@ -253,7 +292,12 @@ def _effective_tokens(
 
 
 def _lines(
-    body: str, raw: list[Token], kept: set[int], edits: Mapping[int, str] = {}
+    body: str,
+    raw: list[Token],
+    kept: set[int],
+    edits: Mapping[int, str] = {},
+    binary: set[int] | None = None,
+    named: set[int] = set(),
 ) -> list[_Line]:
     """Split the source at its NEWLINE tokens, which ``kept`` names by start
     when they survive joining; comments are in the gaps. A token of
@@ -262,12 +306,16 @@ def _lines(
     only held such tokens goes too. When the line began with one that goes,
     the rest of the line keeps that token's column, and a comma right after it
     moves to the end of the last line before that is not blank, unless that
-    line has a comment."""
+    line has a comment. Given ``binary``, the starts of the binary `+` and
+    `-`, and ``named``, those of the `=` of a named type argument, the gap
+    between two tokens of a line is written as ``_gap`` says; without them,
+    as written."""
 
     lines: list[_Line] = []
     code: list[str] = []
     width, block, cursor, module, gone, led = 0, True, 0, False, False, False
     carried: str | None = None
+    previous: Token | None = None  # the last token written
     for token in raw:
         gap = body[cursor : token.start]
         cursor = token.stop + 1
@@ -301,12 +349,51 @@ def _lines(
                 module = token.type in _MODULE
             text = edits.get(token.start, body[token.start : token.stop + 1])
             if text:
+                if code and binary is not None and previous is not None:
+                    gap = _gap(previous, token, gap, binary, named)
                 code.append(gap + text)
+                previous = token
             elif token.type == PiettoLexer.LPAREN:
                 carried = gap or " "
             led = led or (not text and not code)
             gone = gone or not text
     return lines
+
+
+def _gap(
+    before: Token, after: Token, gap: str, binary: set[int], named: set[int]
+) -> str:
+    """The one spelling of the gap between two tokens of a line, by the first
+    rule that applies: between two `-`, or a unary sign and the sign after
+    it, a blank stays one space and no blank stays none, so PIE-P1009 reads
+    two `-` as written and `+ +x` keeps its space; no blank before `,` `)`
+    `:` or after `(`, around `.` or the `=` of a named type argument, or
+    after `@` or a unary sign; one space after `,` and `:` and around a
+    comparison, `=`, `->`, `|`, `*`, `/`, `%` or a binary sign; and one space
+    for any other gap that holds a blank."""
+
+    unary = before.type in _SIGNS and before.start not in binary
+    if after.type in _SIGNS and (
+        unary or before.type == after.type == PiettoLexer.MINUS
+    ):
+        return " " if gap else ""
+    if (
+        after.type in _TIGHT_BEFORE
+        or before.type in _TIGHT_AFTER
+        or before.start in named
+        or after.start in named
+        or unary
+    ):
+        return ""
+    if (
+        before.type in {PiettoLexer.COMMA, PiettoLexer.COLON}
+        or before.type in _SPACED
+        or after.type in _SPACED
+        or before.start in binary
+        or after.start in binary
+    ):
+        return " "
+    return " " if gap else ""
 
 
 def _written(lines: list[_Line]) -> list[tuple[str, str]]:
@@ -334,8 +421,11 @@ def _render(lines: list[_Line], newline: str) -> str:
     # Exactly one blank line between top-level declarations, and none
     # between two consecutive imports or exports; the comment lines at
     # column 0 over a declaration belong to it, so the blank line goes above
-    # them and none stays among them. The comment lines that no declaration
+    # them and none stays among them, except one written under the comment
+    # lines that open the file. The comment lines that no declaration
     # follows keep their blank lines.
+    head = next((p for p, e in enumerate(entries) if e[1].code or blank[p]), 0)
+    opened = head < len(blank) and blank[head]
     module = False
     for start, (_, line, _) in enumerate(entries):
         if not top[start] or not line.code:
@@ -346,6 +436,8 @@ def _render(lines: list[_Line], newline: str) -> str:
         above = first > 0 and not (module and line.module)
         blank[first : start + 1] = [above] + [False] * (start - first)
         module = line.module
+    if opened:
+        blank[head] = True
     text = [
         (newline if blank[position] else "")
         + " " * indent
