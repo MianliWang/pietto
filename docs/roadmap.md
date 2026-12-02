@@ -117,12 +117,12 @@ The first tiers of SQLite B2 and DuckDB B2 and the interop relief are in
 J1, and E4B, the part of C04's E4 that MC.04 left to the owner's plan,
 whose lists had all qualified when `0.2.2`'s final assembly started (PL.85
 (2)); SQLite B2's second tier publishes after `0.2.2` (PL.61, PL.64), and
-`0.2.3` is released after Phase81's slice P16 closes and before the Phase82
-freeze (PL.94, PL.98 (3)), once JF's proofs and the widening of
-`key_matches`, batch C2b, are merged and before Phase82's α batches,
-under the owner's authorization that names it (PL.120, PL.124). The
-release ledger REL covers `0.2.3` and every
-later `0.2.x` release before `0.3.0` but the freeze release (PL.98 (4)).
+no release comes before the freeze release, which is `0.2.3`. Phase83
+publishes it under the owner's conditional authorization, PL.124 (3) as
+PL.127 reads it, after Phase82's freeze, which comes after JF's proofs
+and the widening of `key_matches`, batch C2b, are merged. The release
+ledger REL covers every `0.2.x` release after the freeze release and
+before `0.3.0` (PL.98 (4), PL.127).
 Phase82 and Phase83 also use `0.2.x`, and no release is called `1.0`:
 every release before Phase90 is a `0.2.x`, and Phase90, the Rust rewrite,
 releases as `0.3.0` (PL.51). The extension follows its own version line.
@@ -456,14 +456,14 @@ preparation before the freeze (PL.111, PL.112). Stage 2, the port, opened
 on 2026-12-02 in the sandbox, from `main` at `191f0eed`, before the
 behaviour freeze, for full parity within two weeks, execution,
 `pietto.interop`, `pietto lsp` and the four platforms' wheels included,
-while `0.3.0` still waits for `0.2.4` (PL.119). The port yields first near
-the weekly usage limit and stops entirely during a release's drain; a later
-change of behaviour on `main` gets its Rust twin and enters the baseline,
-which is recaptured at the freeze push and at `0.2.4`, and only one after
-`0.2.4` is registered as a later repair (PL.109, PL.116, PL.119). Stage 2
-has `D300,000` for its first two weeks, with a report to the owner at
-`D240,000`; the lead then reports its measured cost, and the owner sets its
-total (PL.114, PL.119).
+while `0.3.0` still waits for `0.2.3` (PL.119, PL.127). The port yields
+first near the weekly usage limit and stops entirely during a release's
+drain; a later change of behaviour on `main` gets its Rust twin and
+enters the baseline, which is recaptured at the freeze push and at
+`0.2.3`, and only one after `0.2.3` is registered as a later repair
+(PL.109, PL.116, PL.119, PL.127). Stage 2 has `D300,000` for its first
+two weeks, with a report to the owner at `D240,000`; the lead then
+reports its measured cost, and the owner sets its total (PL.114, PL.119).
 The sub-phases below name the parts of that work by scope, and the sandbox's
 flow sets their order; they are not phases with Gates, routes, decisions,
 completion audits or ledgers of their own. On `main` the stage is one phase,

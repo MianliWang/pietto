@@ -1,0 +1,485 @@
+# Phase82 route — the `0.2.x` public contract freeze
+
+Phase82 owns the Phase 82 row of the
+[roadmap](../../roadmap.md#future-roadmap-v6): the freeze of the public
+schemas, API, CLI, syntax and support matrix within `0.2.x`, ruling on
+each row of the [freeze ledger](../../roadmap.md#phase82-freeze-ledger).
+Its Gate 1 is the owner's answers to the questions of the lead's plan for
+Phase81–90, r18, and of its Phase82 Gate 1 sheet, all given before this
+Gate 0, the owner's answer on the release numbers and the lead's
+reading of it, which PL.127 records, and the lead's decisions that
+PL.126 records; the [Gate 1 record](#gate-1-record) cites each by its
+row and restates none. The plan, the sheet, the designs of the batches,
+the candidates' notes and the lead's records are owner-held working
+records outside Git; this route binds what they decide for Phase82.
+
+Phase82's batches α1, the header rule's removal (B9), and α2, `fmt`'s
+normalization (B8), may be fast-forward pushed under D77.06's conditions,
+and its freeze batch γ only once the owner has said "冻结" (translated:
+"freeze") (PL.99 (5), PL.120 (12)). P10-L4's repair is authorized item by
+item (PL.120 (10)). On the owner's answer of 2026-12-02 (PL.124 (2)) α1,
+α2 and P10-L4's repair were built as candidates before this Gate 1; they
+are rebased onto the head that carries this record and composed into one
+batch for Gate 2, and nothing of them lands on `main` before it. As the
+lead reads the owner's answer of PL.127, no release comes before the
+freeze release, which is `0.2.3`, and that batch lands before C2b;
+Phase83 publishes `0.2.3` under PL.124 (3)'s conditional authorization
+as PL.127 reads it. This route authorizes no tag, GitHub release, PyPI
+upload or extension Marketplace release.
+
+The Rust stage's Stage 2 opened on `191f0eed` (PL.119 (1)) and runs in its
+sandbox, which never writes `main` (PL.112). Each change of behaviour that
+Phase82 lands on `main` after `191f0eed` gets a Rust twin that the sandbox
+registers as R-REPAIR, and it enters the Rust baseline through the
+recaptures at γ's push and at `0.2.3` (PL.116 (iii), PL.119 (ii),
+PL.127). Phase82 does not wait for the sandbox.
+
+## Gate 0
+
+Gate 0 binds the newest published head, which carries JF's J2 and J3, so
+that Phase82's Gate 1 can open (PL.99 (1), PL.124 (1)): `main` at
+`5233358b7a233b124f1c8b1e64a5fab4ebb1ffa6` (tree
+`ba5b7e281b347ce03fb0dd53e683010cd56bc176`), the batch C2a of ten commits
+on `191f0eed`, the head that closed Phase81. C2a brings JF's J2
+(`ad6b2331`) with its two repairs of existing defects (`f2358f5e`,
+`29ed2062`), PL.113's root fix, which keys a grouped query by its GROUP BY
+items (`cb3eab0d`), two fixes of the live JOIN facts beside it
+(`aec4ed83`, `21dd0e49`), the bounded reader of the saved-job store's
+other rows (`aee68173`), the R2 journey's count of the relation it reads
+(`620b1210`), J3, JF's closure (`9c9c4f21`, PL.118), and the records of
+PL.119–PL.125 (`5233358b`). Its Python 3.13 Gate 2 on tree `ba5b7e28`
+passed 37,353 tests with 326 skips, and it was pushed at 23:38Z on
+2026-12-02 under PL.61 (4), PL.52 and PL.58. At the binding, at 23:44:07Z
+on 2026-12-02, `git ls-remote` gave that commit for `refs/heads/main`,
+local `main` equalled `origin/main`, the working tree was clean and no Git
+operation was in progress. Its natural exact-head CI `46996419168` on
+`5233358b` completed with success, so Gate 0 holds.
+
+The lead reads that run's CI health, and the health of `46165658483`
+that the [Phase81 audit](../phase-81/completion-audit.md#open-items-and-deferrals)
+owes this Gate 1 for 81-A's CI, P04's cell cost and the ten-slowest
+profile, under PL.07 with GET requests only when it fills the natural CI
+fact, or records them NOT_OBSERVED with the reason if it holds no PL.07
+token: NOT_OBSERVED for both `46996419168` and `46165658483`, since no
+PL.07 token was held where this record was written. Their signals are
+advisory and no proof of green. This closes the Phase81 audit's
+deferral of those readings at its latest point (field 28).
+
+Gate 0 consumes the [Phase81 completion
+audit](../phase-81/completion-audit.md). Its Gate 1 cutoffs hold: T2 is on
+`main`, E4B shipped in `0.2.2`, 81-A and 81-B are on `main`, and J2 and
+J3 reached `main` in C2a. Its freeze inputs are the CPython matrix, the
+Windows claim, P03's diagnostic catalog, row 20's refusal under PIE-R1004,
+the Nullability decision, which PL.117 now reads as v1 frozen and v2 a
+breaking item for the next breaking release after `0.3.0`, and P17's
+import-time result (fields 3, 20 and 26). Of its open items, C2a closed
+the saved-job store's other readers and the R2 journey's count, and J3
+closed P02's row 19 part; PFX repairs P10-L4 (PL.120 (10)); the bare
+PIE-S2104 of `round` of an unknown name goes to P05, the `STORE_BUSY` test's
+hand-off stays the lead's test-only repair before γ, rows 1h and 6b of
+the external audit go to P07, and the CI health readings are Gate 0's
+(above); P15's per-call scope, P02's known low and the `[[file_costs]]`
+rows keep their owners outside Phase82. JF's closure (PL.118) leaves
+C2b, the proofs of PL.122 and the widening of `key_matches`, which brings
+its class table to the owner and is merged after the α batch and before
+the behaviour freeze (PL.116 (i), PL.127); row 19's ruling is the closed
+decision that P08 audits.
+
+These [engineering lessons](../../references/engineering-lessons.md) bind
+the positions named: 79-3 (P10: run the consumer sample from the
+installed wheel with γ's real commands on β first); 80-4 (the order of
+the single writers of `docs/language.md` and `docs/spec/diagnostics.md`
+is fixed before a dispatch, [Single writers](#single-writers-and-the-other-lines));
+78-1 and 80-5 (the [midpoint](#midpoint) is a stop of the workflow
+scripts, and its report is written into this route); 81-1 (the
+`STORE_BUSY` hand-off is timed by its own timeline); 81-2 (each new claim
+of β's pages is written from the public output it states, with its probe
+kept beside the record); 81-3 (the matrix and the policy page say which
+release carries each claim: from the freeze release `0.2.3`, or no
+release yet); 81-4 (each `EXPLICITLY_UNSUPPORTED` is written where its
+form is documented and tested by the detail it names); 78-11 (the
+composed α batch lists the combinations of its three candidates, and α2
+measures again on α1's token stream); and 77-5 (the engine endpoint is
+checked and `DOCKER_HOST` set before a PFX dispatch that runs a
+database).
+
+## Gate 1 record
+
+The owner answered every question of the Gate 1 sheet before this Gate 0,
+so stop point 1 does not hold back any position.
+
+| Id | Rule in this route | Position |
+| --- | --- | --- |
+| PL.99 (1); PL.124 (1) | Gate 1 waits for J2 on `main`, J3 closed and 81-A on `main`; C2a met the first two, and 81-A is on `main` | Gate 0 |
+| PL.99 (2); PL.120 (3) | Each freeze ledger row's disposition as the plan proposed ([Ledger mapping](#ledger-mapping)); P01's classes of the module paths, the 54 names of `pietto.execution` and the schema identifiers, with the four v1 identifiers moved to internal and the identifiers found only in tests, scripts or CI given no class | P01, P02 |
+| PL.99 (3) | Alpha surfaces freeze by default; `KEPT_ALPHA` goes only to named surfaces, whose change clauses return to the owner at the midpoint (M3) | P02, P05, P06, [Midpoint](#midpoint) |
+| PL.99 (4); PL.109 (7); PL.120 (7) | A limited tool contract names only what the extension's sync script reads, `0.2.x`-only and bound to the implementation; `pietto.cli.main(argv)` a documented entry point; the other modules internal; row 6 freezes with the names along its path, `analyze`, `build_ir` and the attributes the path reads | P02, P05 |
+| PL.99 (5) | Ledger P82 `C79/F765/D17,050/S8` under PL.15; α1 and α2 pushed under D77.06; γ only on "冻结" | [Budget](#budget), [Batches](#batches-and-pushes) |
+| PL.99 (6), (7); PL.120 (6) | A compatibility policy page and a support matrix page join the public contracts; `AGENTS.md` names four dialects; the classifier stays `2 - Pre-Alpha`; the freeze record lists the contract pages, and every other page is a historical record but for the sentences the ledger names | P02, P07, P10 |
+| PL.100; PL.120 (8) | What `0.2.x` may change after the freeze; the CLI's structure, exit codes and `--version` form freeze while its help texts may change | P02, P05 |
+| PL.101 (1), (2), (5), (6); PL.120 (4), (5) | Bundles and jobs bound to the exact installed code; one set of accepted releases for each family, added after requalification; an extra's pin may move after requalification; the `Float` law documented as the `Int` law is; the declared-key field as PL.109 and PL.117 revise it | P01, P02, P06, P07 |
+| PL.101 (3) | `fmt` normalizes the gaps inside a line and the head comment paragraph before its output freezes, or freezes as it stands past stop point 14 | P04 (α2) |
+| PL.101 (4) | The header rule and its tokens leave the grammar with `migrate` and the PIE-P1000 hints equal to their bytes before the removal; one sync push of the extension, at most one repair push, no tag or Marketplace action | P03 (α1) |
+| PL.102; PL.105 | The compile-time optimizer's wording; the ledger row under which default compilation keeps the authored form | P02 |
+| PL.109 (5), (6), (8) | The Rust stage's reference, anchored to the freeze release, byte for byte on CPython 3.13.13; the thirteen freeze additions R1–R13; the optimizer and the declared-key field built on Rust | P01, P02, P05, P07, P10 |
+| PL.113; PL.118; PL.122 | JF closed: row 19's ruling, PIE-S2333's narrowing, the key taken by the GROUP BY items; C2b follows with its proofs | P08 |
+| PL.116; PL.117; PL.119 | Stage 2 opened on `191f0eed`; later changes of behaviour get Rust twins; `0.3.0` carries the parity switch only, and other breaking items wait for the next breaking release | All |
+| PL.124 (3); PL.127 (the lead's reading) | No release before the freeze release, which is `0.2.3`; the α batch before C2b | [Batches](#batches-and-pushes) |
+| PL.120 (9) | The external documentation review by Codex through a subagent once β's candidate contract is stable, each finding disposed of before γ | P09 |
+| PL.120 (10) | P10-L4's repair before the freeze, one MySQL slot, listed as incompatible; its item-by-item authorization | PFX |
+| PL.120 (12) | γ's seal notified with a one-page summary; "冻结" the same day | γ |
+| PL.124 (2) | α1, α2 and P10-L4's repair built as candidates before Gate 1, rebased and composed into one batch after it | P03, P04, PFX |
+| PL.126 (lead) | α1's token reader, byte reading, `Header` deletion, completion and start-of-file recovery; α2's rules T′ and L2, their known limit and two fixes, stop point 14 and the fallback's granularity; P10-L4's literal limit; β's drafted wording | P03, P04, PFX, β |
+| The plan (lead) | The positions and batches below; the ledger mapping; the two new pages under `docs/spec/` (A1); compatibility checked by the current owner tests and an installed-wheel consumer sample, with no inventory lock (A2); the freeze record in the completion audit, its identity a commit and tree with no digest (A3); O1's hosted job as CI evidence of the cells it runs, never alone a qualification (G7); R1's corpus in P10 | All |
+
+The items that the plan marks as the lead's stay the lead's, and the
+owner may still change them. These existing decisions also bind Phase82:
+D74.09 (two-database qualification), D75.14 (the layout items), D76.12
+(the header rule, as PL.101 (4) revises its baseline), D76.17 (how D is
+counted), D77.06 (push conditions), D77.19 (the Docker Engine), D77.70
+(review rounds), PL.07 (CI health), PL.14 (engine slot locks), PL.15,
+PL.57 (4) and PL.58 (4).
+
+Not in Phase82: new features or admissions, whose cutoff is this Gate 1
+(PL.58 (4)); new features on alpha surfaces; Nullability v2; a migrator,
+bundles across versions or an upgrade-impact tool; a memo across calls;
+the optimizer and the declared-key field, built on Rust after full parity;
+scheduling, topology or CI placement; dependency or lock changes; and any
+release, which Phase83 and the owner's authorizations own.
+
+## Acceptance
+
+Each item is checked as true (what a user observes), present (the material
+it needs) and connected (the path that must run end to end).
+
+| Id | True | Present | Connected |
+| --- | --- | --- | --- |
+| 82-A1 | A user can tell each promise, refusal and alpha boundary | Every ledger row ruled at γ's seal, the classes that G1 approved, the public-surface inventory | Inventory, source entry, test and document agree; no `PENDING_OWNER_DECISION`, `EVIDENCE_MISSING` or unclassified `PENDING` passes as closed; each `EXPLICITLY_UNSUPPORTED` has a connected refusal test |
+| 82-A2 | A change of public API, syntax, serialization or output is detected | Current owner tests of the public names and signatures, CLI options and exit codes, JSON members, diagnostic codes, SQL goldens, the documentation blocks' `fmt` check and result Arrow schemas; a consumer sample that uses public surfaces only (R10) | The consumer sample runs from the installed wheel, asserts public behaviour and pins no version; the comparison with the last public release is Phase83's |
+| 82-A3 | Support claims cover only verified cells | The support matrix, the refusal list and a qualification index whose cells each name a receipt | Each package's and batch's receipts feed the matrix; a CI skip or candidate code qualifies nothing |
+| 82-A4 | Bundle and job refusals across versions are explained correctly | The policy text of PL.101 (1) and R6, the release notes' upgrade section | An old artifact is refused with PIE-R1005, as `0.2.1` refused `0.2.0`'s bundle (PL.46) |
+| 82-A5 | Public changes and their history can be traced, and the external review's state is true | The archived release notes, valid links, the release tools on the archived layout, the review's findings and dispositions | The freeze baseline and the last public release can each be compared; each medium or worse finding has a disposition (D77.70, PL.57 (4), PL.120 (9)) |
+| 82-A6 | There is one explicit freeze baseline | The freeze record in the completion audit: contract pages, matrix, alpha clauses, refusal list, the extension's compatibility identity and the breaking queue; the owner's "冻结" | Sealed tree, batch audit, Gate 2, the owner's word, push, green natural CI, the identity recorded; `main` carries no half-done freeze |
+
+Regression covers every cell that `0.2.2` qualified, SQLite `Bool`
+literals as PL.54 fixed them, MySQL's `CAST(... AS SIGNED)` extremes and
+ranks (PL.67, PL.71, PL.73), the existing refusal codes and error types,
+the single-file and project boundary, exact numeric and null behaviour,
+result order and shape, PIE-R1005, the Windows, 3.12, 3.13 and 3.14
+coverage, the documentation blocks' `fmt` check, the JOIN behaviour that
+C2a set (PIE-S2333's narrowing and the sound forms it keeps, PL.113,
+PL.118) and the nesting bounds of r11 and r11b, each bound to commands of
+the current test owners when a position is expanded. The candidates add
+their own: α1's differential corpus over well-formed header lines,
+`migrate` and LSP, α2's sweep and fuzz of spoiled gaps with idempotence
+and unchanged diagnostic codes, and P10-L4's native run on MySQL 8.4.12
+with every other SQL byte unchanged.
+
+## Positions and order
+
+A position number is a place, not an order. Every position reads P01's
+inventory; each, when expanded, binds its exact inputs, write set,
+commands, acceptance and cost. Tests extend the owner of the deepest
+product layer they observe, with no phase- or slice-named file, count
+lock or completion-audit test, and each position with a user-visible
+change writes one release-note fragment.
+
+| Position | Delivers | Depends on |
+| --- | --- | --- |
+| P00 | Gate 0 and this Gate 1 record | C2a on `main` |
+| P01 | The inventory refreshed on Gate 0's head ([P01's items](#p01s-items)): modules, CLI, schema identifiers, codes, grammar positions that accept only `identifier`, the ledger recount with the registrations of PL.109 (6) and (7), documentation that disagrees with behaviour, known defects, and R11's depths | Gate 0 |
+| P02 | The API and schema contracts: the compile API, relation columns, `pietto.sql`, `pietto.execution` by the classes G1 approved, the module boundary, the bundle and job policy (R6), `compile_queries` outside the frozen surface; the compatibility policy page, with R12's section on the reference | P01 |
+| P03 (α1) | The header rule and its seven tokens out of the grammar, the parser regenerated, the header lines read before the grammar (PL.126 (1)); `Header` deleted; the extension's sync on a scratch copy, pushed once under PL.101 (4) (b) after α1 lands; in β, the refusal checks of ledger rows 10, 12, 14 and 24 (PL.126 (1) (g)) | P01; candidate `547b9a74`, rebased |
+| P04 (α2) | `fmt`'s rules T′ and L2 (PL.126 (2)), or its fallback; `docs/language.md`'s formatting section | P03 in the same batch, α2 rebased onto α1; candidate `45ce2188`, rebased |
+| P05 | The diagnostics and run-time error contract, locked and unlocked orders (M2, with R4), R3's standing of texts and JSON bytes in parity; the LSP protocol freeze and the editor's alpha clauses; the five editor messages' catalog; row 21's tool contract (R5); `round` of an unknown name within the existing codes | P01; after α1 on the two LSP pages |
+| P06 | Interop, nesting, exact numeric and Nullability v1 in the final matrix | P01 |
+| P07 | The support matrix page: dialects and releases (G3), TLS, platforms, interpreters, execution routes, pins (G4), the refusal list, rows 1h and 6b; G5's two deferral rows as the lead reads them | P01; the receipts on `main` |
+| P08 | The closure audit of trust and time semantics, ledger rows 16, 19, 20 and 22; no late architecture decision | P01; JF closed (PL.118) |
+| P09 | The release notes' history archived; the release tools synced to the new layout; public documents and upgrade differences aligned; the external review's export, findings and repairs (PL.120 (9)) | P01; β's candidate contract stable, after the midpoint |
+| P10 | The freeze closure: the consumer sample, the freeze record and its identity, every ledger row closed, `AGENTS.md`'s list, the R1 corpus, the acquisition review, the ten-slowest profile, Gate 2 durations, lessons, the handoff to Phase83 | P01–P09; PFX; the midpoint's answers; the owner's "冻结" |
+| PFX | Repairs of known defects before the freeze, one defect batch each: P10-L4, MySQL `date_trunc` of a `Timestamp` as `DATETIME(6)` (PL.120 (10)); others only as the midpoint's M1 rules | Its owner's answer; candidate `7332ed4d` for P10-L4, rebased |
+
+### Batches and pushes
+
+| Batch | Content | When | Push |
+| --- | --- | --- | --- |
+| α | α1 (P03), α2 (P04) and P10-L4's repair (PFX), one commit each, rebased onto the head that carries this record (PL.124 (2)) | After this record and before C2b (PL.127) | α1 and α2 under D77.06 (PL.99 (5)); P10-L4 under PL.13 (b) with PL.120 (10)'s item authorization; composing them changes no push authority; the extension's sync push after it (PL.101 (4) (b)) |
+| β | P01's record, P03's refusal checks and the pages of P02 and P05–P08 | Before the midpoint | Not pushed: candidate refs, exported for the review (PL.120 (9)) |
+| PFX | Each further item the midpoint rules `FIX_BEFORE_FREEZE` | After the midpoint, beside the review | Under PL.13 (b), or its owner's item authorization if it changes public SQL or a carrier |
+| γ | β, the review's repairs, P09 and P10 | Every dependency closed | Only once the owner has said "冻结" (PL.99 (5), PL.120 (12)) |
+
+This record lands on `main` with the α batch, before C2b; no release
+comes before the freeze release `0.2.3`, and PL.120 (2)'s interim
+`0.2.3` and its stop lapse (PL.127). Each batch gets one Gate
+2 on Python 3.13; generated, golden and package checks run when their
+input closure changes: α runs the generator's reproducibility check, the
+goldens and the package check for α1 and the goldens for P10-L4; γ runs
+the package check with the consumer sample. A failed Gate 2 is repaired
+and run once more on the new tree; a failed natural CI is kept and
+repaired in a new child, never rerun.
+
+## Ledger mapping
+
+The owner approved the plan's disposition of each row of the freeze
+ledger as proposed (PL.99 (2)), as the later answers cited below narrow
+it; rows 29–31 came after the plan, and their positions are this route's
+(lead). The position rules the row, and P10 closes every row.
+
+| # | Row | Disposition | Position |
+| ---: | --- | --- | --- |
+| 1 | `pietto.compiler` | `FREEZE_CURRENT` | P02 |
+| 2 | Relation columns v1 | `FREEZE_CURRENT`, not narrowed | P02 |
+| 3 | The `fmt` output | `FIX_BEFORE_FREEZE`, then `FREEZE_CURRENT`, or its fallback (PL.101 (3)); a line width, options and a JSON output stay outside the frozen surface | P04 (α2) |
+| 4 | `pietto lsp`, partial analysis, the five messages, `pietto.cli.main` | The protocol `FREEZE_CURRENT`; partial analysis and the messages `KEPT_ALPHA`, the messages in a catalog; `cli.main` a documented entry point (PL.99 (4)) | P05 |
+| 5 | The E-C alpha surfaces | `KEPT_ALPHA` with its change clause (M3) | P05 |
+| 6 | `pietto.sql.emit_postgres_sql` | `FREEZE_CURRENT` with the names along its path (PL.120 (7)) | P02 |
+| 7 | `pietto.interop` | `FREEZE_CURRENT`, its pins under PL.120 (5); nesting beyond one level `EXPLICITLY_UNSUPPORTED` | P06 |
+| 8 | The header rule and its tokens | `REMOVE_BEFORE_FREEZE` (PL.101 (4)) | P03 (α1) |
+| 9 | Nested public format; grouping extensions, fan-out repair, a public aggregate state | The nested Arrow format `FREEZE_CURRENT`; MySQL nesting and the rest `EXPLICITLY_UNSUPPORTED` | P06 |
+| 10 | PACKAGE_ROOT `def` and `relationship`; a built-in table function | `EXPLICITLY_UNSUPPORTED`, its refusal checked | P03 (β) |
+| 11 | PostgreSQL extension functions, the SPI, user table functions, native array and JSON columns, `postgres_adbc` nesting | `EXPLICITLY_UNSUPPORTED` and `SUPPORT_MATRIX_ROW` | P07 |
+| 12 | Project `matches(...)`; `Decimal` division and `avg`; `round` of a `Float` with digits | `EXPLICITLY_UNSUPPORTED` by target | P03 (β), P06 |
+| 13 | PostgreSQL TLS | `SUPPORT_MATRIX_ROW` on the latest TLS receipt | P07 |
+| 14 | Single files and projects | `FREEZE_CURRENT`, checked | P03 (β) |
+| 15 | Bundles and saved jobs across versions | `FREEZE_CURRENT`: refused with PIE-R1005, never misread, the identity's basis an implementation detail (PL.101 (1), R6) | P02 |
+| 16 | Nullability v2 | v1 `FREEZE_CURRENT`; v2 for the next breaking release after `0.3.0` (PL.117) | P08 |
+| 17 | The CPython matrix and the Windows claim | `SUPPORT_MATRIX_ROW` as Phase81 measured; macOS not verified | P07 |
+| 18 | The release notes' history | `ARCHIVED` | P09 |
+| 19 | JOIN key and grain facts | `FREEZE_CURRENT` after the closure audit (PL.61, PL.118) | P08 |
+| 20 | A forged compiled aggregate | `FREEZE_CURRENT` after the audit of the final replay law | P08 |
+| 21 | The sync script's imports | A limited tool contract, `0.2.x`-only and bound to the implementation (PL.99 (4), R5) | P05 |
+| 22 | `now()`'s civil `Timestamp`; R2's statement time | `FREEZE_CURRENT` with the result contract and R2's clause | P08 |
+| 23 | MySQL R2's refusals | `SUPPORT_MATRIX_ROW` with the refusals as they stand, since D19 qualified nothing (PL.106) | P07 |
+| 24 | Wave A's paired MySQL forms | `SUPPORT_MATRIX_ROW`: the paired forms listed, and those a structural law replaced named by it | P03 (β), P07 |
+| 25 | SQLite and `sqlite_file` | Emission `FREEZE_CURRENT`; the route `KEPT_ALPHA` with its clause (M3); B2's deferred forms and D78.15 (1)'s three kinds `EXPLICITLY_UNSUPPORTED` | P07 |
+| 26 | The DuckDB Arrow route | As row 25, with `2.0.1` as its target and T2's audited refusals `EXPLICITLY_UNSUPPORTED` | P07 |
+| 27 | `RequestRejected`'s PIE-R2xxx; PIE-R1004's width | `FREEZE_CURRENT` with the execution error classes | P05 |
+| 28 | MC.10's MySQL forms | `EXPLICITLY_UNSUPPORTED` on MySQL, with no target | P07 |
+| 29 | The PostgreSQL side of the `Float` law | `FREEZE_CURRENT`, documented as the `Int` law is (PL.101 (5)) | P06 |
+| 30 | The declared-key field | Not in `0.2.x`: built on Rust after full parity, first released after `0.3.0` (PL.101 (6), PL.109 (8), PL.117) | P01 |
+| 31 | The authored form and order | `FREEZE_CURRENT` for the default compile (PL.102, PL.105) | P02 |
+
+The thirteen freeze additions of PL.109 (6) each have a place:
+
+| Item | Place |
+| --- | --- |
+| R1, the conformance corpus | P10, anchored to the freeze release (field 24) |
+| R2, the conformance class column | P01, a draft until 90A |
+| R3, texts and JSON bytes in parity | P05 (PL.126 (4)) |
+| R4, the unlocked orders that the corpus pins | P05, with M2 |
+| R5, row 21's tool contract | P05 |
+| R6, row 15's refusal rather than a misreading | P02 |
+| R7, the conformance aids of the I group | P01, in G1's class table (PL.120 (3)) |
+| R8, each matrix cell's corpus and the SQL or plan digest its receipt binds | P07 |
+| R9, the LSP protocol's request and response records | P10, inside R1 |
+| R10, the consumer sample on public surfaces | P10 |
+| R11, the depth facts | P01 on Gate 0's head; final values on the frozen tree in P10's freeze record |
+| R12, the reference's anchor, interpreter and environment | P02, on the policy page |
+| R13, the routing key and family columns | P01, a draft until 90A |
+
+## P01's items
+
+P01 runs on Gate 0's head and writes its results into this route; the
+inventory itself stays a working record outside Git.
+
+1. Run the inventory's refresh again for modules, CLI, schema identifiers,
+   codes, grammar and ledger facts.
+2. Recount the ledger, 31 rows on `5233358b`, with row 19's text after
+   C2a, and register R3, R5, R6 and R12 as PL.109 (6) and (7) ask.
+3. Head the conformance class column "Conformance class (draft)", add the
+   R2 column to the inventory's sections 4–7, and move R13's routing key
+   and family columns into it, still drafts until 90A settles them.
+4. Rebind the rulings of rows 16 and 30 to the ledger as PL.117 left them.
+5. Count the schema identifiers again, and check the B group and row 15
+   after C2a and again after C2b.
+6. Check what the extension's sync script reads against α1's tree.
+7. Gather M1's inputs: Phase81 P07's `is not None` in an INNER JOIN
+   `on`, P10-L4's sibling of PL.126 (3) and the F5 and F7 residuals of
+   the roadmap's project-mode follow-up, and check whether 81-A or 81-B
+   closed the inventory's items 4, 5 and 10.
+8. Merge Phase81's freeze inputs into the matrix draft, and rebind the
+   matrix cells to the receipts after DEP and O1.
+9. Measure R11 again on Gate 0's head, which carries r11 and r11b, and
+   again on the frozen tree for its final values.
+10. Close the inventory's low findings, and replace its line numbers with
+    those of `main`.
+
+## Midpoint
+
+The midpoint comes after β's three candidate contracts, API, language
+and support matrix, are drafted, before the review's export, and no later
+than half the expected use. The lane workflows stop there; the
+acquisition consolidation is reserved again. The lead's report, written
+into this route, gives S/H/L/K, then Q; each row's state count; the
+ledger; and the owner's four questions: M1, the known defects and the
+documentation that disagrees with behaviour (Phase81 P07's `is not None`
+in an INNER JOIN `on`, the F5 and F7 residuals, P10-L4's sibling of
+PL.126 (3), and whatever P01 and the review add), each judged first by
+its owner as intended or a defect, and then by the owner as
+`FIX_BEFORE_FREEZE`, `EXPLICITLY_UNSUPPORTED` or a deferral; M2, the unlocked diagnostic
+orders, kept or not promised, with those the corpus pins marked (R4); M3,
+the `KEPT_ALPHA` clauses; and M4, the review's material under PL.120 (9).
+C2b, α and the PFX items that M1 rules are what the behaviour freeze
+waits for (PL.116 (i)).
+
+## Stop points
+
+The workflow scripts carry these stop points; none relies on a person
+stopping a lane in a dialog.
+
+1. A question of the Gate 1 sheet is unanswered: no implementation, and
+   its rows stay `PENDING`. None is unanswered at this record; a row whose
+   question or evidence is open stays `PENDING_OWNER_DECISION` or
+   `EVIDENCE_MISSING`, and the freeze does not proceed.
+2. The midpoint above.
+3. A row needs behaviour beyond its slice: the owner chooses
+   `FIX_BEFORE_FREEZE`, `EXPLICITLY_UNSUPPORTED` or a deferral to a
+   breaking release.
+4. A supported feature is found wrong, or a refusal undocumented: its
+   semantic owner judges whether it is intended, and it goes to M1; it is
+   never closed as a refusal.
+5. A matrix cell has no receipt: it narrows to "not verified". A new
+   qualification run needs its own authorization, PL.14's slot locks and
+   an observed Docker Engine (D77.19).
+6. Lapsed: no release comes before the freeze release `0.2.3`, so no
+   Phase82 batch waits for a release commit (PL.127).
+7. The owner gives a new instruction, or a current contract conflicts
+   with this route.
+8. The external review: a repair of a real bug (D77.70) is reviewed once
+   more, and medium and low findings that are not real bugs close after
+   one repair round; a late review holds γ, and the lead reports to the
+   owner (PL.57 (4), PL.120 (9)).
+9. A ledger figure reaches 80%: PL.15 raises it by 50%, recorded then and
+   reported after; at a ceiling Phase82 stops for the owner.
+10. γ's push needs the owner's "冻结" for its sealed tree.
+11. A change of `AGENTS.md` beyond PL.99 (6)'s four dialects and P10's
+    list goes to the owner.
+12. After the freeze is declared and before Phase83's publication, a late
+    review finding of medium or worse, a medium or worse finding of
+    Phase83's audit, a freeze record that disagrees with `main` or an
+    invalid receipt stops the line for the owner, who chooses a revised
+    freeze record (a new γ″, again on "冻结"), a deferral to a breaking
+    release, or an exception of the policy.
+13. α1 is late and holds γ: the owner chooses whether γ waits for α1, or
+    the removal moves after the freeze as a compatible opening (PL.126
+    (1) (f)).
+14. P04's stop: before α2's seal, if P04's D passes 2,500 or two review
+    rounds leave it unclean, `fmt` freezes as it stands under PL.101 (3)'s
+    fallback and P04 writes only its clause (PL.126 (2) (e), (f)).
+
+## Budget
+
+Phase82's ledger P82 is `C79/F765/D17,050/S8` (PL.99 (5)), with PL.15's
+raise at 80% and a stop at a ceiling. It opens at this Gate 1; the lead
+books on it, from the lanes' own records, the use of P01's preparation,
+the Gate 1 sheet's lanes and the three candidates of PL.124 (2). The
+mapping below is the plan's median, rebound at Gate 0; it is a planning
+figure for each position, not a cap, and S8 is one shared pool.
+
+| Position | C | F | D |
+| --- | ---: | ---: | ---: |
+| P00 | 0 | 3 | 400 |
+| P01 | 1 | 25 | 1,000 |
+| P02 | 5 | 70 | 1,600 |
+| P03 | 10 | 100 | 2,000 |
+| P04 | 12 | 95 | 1,900 |
+| P05 | 4 | 45 | 900 |
+| P06 | 2 | 35 | 700 |
+| P07 | 2 | 40 | 1,000 |
+| P08 | 1 | 20 | 550 |
+| P09 | 6 | 50 | 1,200 |
+| P10 | 4 | 50 | 1,200 |
+| Reserve: rebases and the review's repairs | 6 | 40 | 800 |
+| **Total** | **53** | **573** | **13,250** |
+
+PFX lies outside that ceiling, as the plan sets it: each item that its
+owner authorizes adds its own figure, about `C2–5/F20–50/D600–1,500`, and
+P10-L4's is booked from PL.120 (10). Phase82 runs no database on its
+normal path; P10-L4's native run took one MySQL slot.
+
+## Single writers and the other lines
+
+The lead sets the order and a later arrival rebases. `grammar/Pietto.g4`
+and `src/pietto/generated/` have one writer, α1, through the documented
+generator only; `src/pietto/source_format.py` has one, α2;
+`src/pietto/sql/mysql_expressions.py` is P10-L4's in the α batch.
+`docs/language.md` goes α1, α2, P10-L4, then β's positions one at a
+time and P10; `docs/editor-lsp.md` and `docs/spec/lsp-editor-facts-v1.md`
+go α1, then P05, which also writes `docs/spec/diagnostics.md`. The
+documentation's `pietto` blocks and `docs/release-notes.d/` follow α2's
+rules once α2 is on `main`. `docs/execution.md`, `docs/project-package.md` and
+`docs/interop.md` go P02, then P06. `scripts/release*.py` and
+`tests/test_repo_release_notes_fragments.py` go P09. The extension
+repository's `main` takes only α1's sync. `docs/decisions.md` has one
+writer, the lead; `docs/roadmap.md`, `docs/status.md` and `AGENTS.md`
+have one writer at a time at integration. C2b (JF) writes its own
+files and lands after α and before the behaviour freeze;
+`pyproject.toml`, `uv.lock`, `ci.yml` and `ci/workloads.toml` are not
+Phase82's. The Rust sandbox and its temporary CI branches never write
+`main` (PL.112, PL.124 (4)). Containers follow PL.14, with the engine
+endpoint checked and `DOCKER_HOST` set explicitly before each dispatch;
+one Gate 2 runs on the integration host at a time.
+
+## Initiation-gate fields
+
+| # | Field | Binding |
+| ---: | --- | --- |
+| 1 | Live authority | Gate 0 above: `5233358b` (tree `ba5b7e28`), equal to `origin/main` and `git ls-remote`, clean, with no Git operation, its natural CI and CI health as Gate 0 records them; the owner rows that the Gate 1 record cites, and PL.126; the freeze ledger's 31 rows. |
+| 2 | Outcome | Each public promise ruled row by row, with a compatibility baseline that detects a breach; from the support matrix a user tells whether a cell is qualified, compile-only, alpha, not verified or unsupported; the freeze release is the Rust stage's byte reference (PL.109 (5)). Not new features or admissions (PL.58 (4)), new features on alpha surfaces, bundles across versions, or any release or tag; `0.3.0` carries only the parity switch (PL.117). |
+| 3 | Semantic model | Live semantic analysis is the only authority, and adapters read facts only from the verified plan (PL.61); `docs/language.md` and the diagnostics reference; a grouped query keyed by its GROUP BY items (PL.113 (2), on `main` since C2a); Nullability v1 frozen (PL.69, PL.117); `fmt` normalized before it freezes (PL.101 (3)). |
+| 4 | Identity | The freeze: one commit and tree with the contract pages that G6 lists (PL.120 (6)), no digest (the plan's A3), its record placed when P10 expands (lead). Code: the bytes of every installed Pietto and ANTLR `.py` file, refused across identities with PIE-R1005, an implementation detail in the contract (R6). Diagnostics: code, severity, location and locked order (PL.100 (ii)). Schema identifiers: G1's classes (PL.120 (3)). The extension's compatibility identity. The reference's anchor: the freeze release's wheel and sdist by their published SHA-256 values (R12). Forbidden shortcut: an unclassified non-underscore surface is not internal; it stays `PENDING`. |
+| 5 | Construction states | The nine dispositions: `FREEZE_CURRENT`, `FIX_BEFORE_FREEZE` or `REMOVE_BEFORE_FREEZE`, `ADMITTED`, `EXPLICITLY_UNSUPPORTED`, `SUPPORT_MATRIX_ROW`, `KEPT_ALPHA`, `ARCHIVED`, `DEFERRED_TO_0_3_0`, and `PENDING_OWNER_DECISION` or `EVIDENCE_MISSING`; after PL.117, `DEFERRED_TO_0_3_0` holds only what the switch needs (PL.109 (7)'s retirements), and any other breaking item is deferred to the next breaking release after `0.3.0`, which the freeze record says (lead). A batch is a candidate, Gate 2 passed, pushed and naturally green; β stays a candidate; γ is legal only after "冻结". The behaviour freeze is reached when C2b, α, with α2's fallback if it is taken, and the PFX items are on `main`, C1 and C2a being there already (PL.116 (i)). |
+| 6 | Proof posture | Asserted: the decision rows. Derived: P01's draft classes and routing keys. Observed: R11's draft depths on `90333319`, the inventory on `d2298193`, α1's corpus, α2's sweep and fuzz, P10-L4's native run, C2a's Gate 2. Verified: each batch's Gate 2 and natural CI. Unknown: R11 on the frozen tree; Gate 0's CI health, NOT_OBSERVED; what C2b changes. Disproven: none. |
+| 7 | Layer ownership | P02 the public Python API and the policy page; P03 the grammar, the generated parser, `parser_api` and `source_migration`; P04 `source_format.py`; P05 the diagnostics and LSP documents; P06 interop and the result contracts; P07 the matrix page; P08 its audit record; P09 the release notes and `scripts/release*`; P10 the completion audit and `AGENTS.md`'s list; P10-L4 the MySQL expression renderer. |
+| 8 | Dependency direction | Unchanged: `pietto.execution` imports `_project`, never the reverse; emitters re-decide no semantic fact; tests import no test modules. α1 reads header lines in the parser layer only; α2 reads the tree that `fmt` already parses and walks; the freeze lets no downstream layer re-decide semantics. |
+| 9 | Versioning and migration | After the freeze, `0.2.x` makes compatible additions only (PL.100); a breaking item waits for `0.3.0` if the switch needs it, else for the next breaking release (PL.117); correctness and fail-open repairs excepted, public SQL item by item (PL.100 (iii), PL.120 (10)); no migration of bundles or jobs (PL.101 (1)); no release before the freeze release `0.2.3`, which Phase83 publishes (PL.124 (3), PL.127); no `0.2.x` window after `0.3.0` (PL.100 (ix)). The next breaking release's number is the owner's before `0.3.0` is approved (PL.117 (iv)). |
+| 10 | Requirements vs capabilities | The matrix writes only cells with receipts; a CI skip or candidate code qualifies nothing; one set of accepted releases for each family, PostgreSQL 18.6, MySQL 8.4.12, DuckDB 2.0.1 and SQLite 3.53.1, a release added after requalification (PL.120 (4)); an extra's pin moves after requalification (PL.120 (5)); O1's hosted job is CI evidence of the cells it runs (G7). |
+| 11 | Interchange | No new process or serialization boundary. The review's export: the contract pages' texts and their diff in a new directory, with no local path, credential or private data, read by Codex with read-only access (PL.120 (9)). The extension's one sync push (PL.101 (4) (b)). R1's argv, exit codes, bytes and files are the Rust stage's handoff. |
+| 12 | Execution | No new execution route; no database container on the normal path; PFX takes one MySQL slot for a native run (PL.14, PL.120 (10)), and any other receipt needs its own authorization. |
+| 13 | Resource lifecycle | Lanes create their candidate refs, worktrees and scratch, and the lead removes them; containers hold PL.14's slot locks and are removed after; the acquisition consolidation is reserved at the start and at the midpoint and done before the final audit-only boundary. |
+| 14 | Security and trust | γ only after "冻结"; the extension's one push and at most one repair push, with no tag or Marketplace action; the review's export carries no credential, private key or host path, and Codex reads it read-only; the anchor pins the wheel's and sdist's bytes; CI health only with PL.07's read-only token; lanes never read `~/.config/pietto/`; the Rust stage's temporary branches are PL.121 (3)'s and PL.124 (4)'s, not Phase82's. |
+| 15 | Algorithms | α1's reader of the opening header lines over the token list, its value set from the ATN's FIRST set (PL.126 (1) (a)); α2's gaps classified in the tree walk that `fmt` already makes, and L2 (PL.126 (2)); R11's probe by bisection with a subprocess recheck. |
+| 16 | Complexity | R11's drafts on `90333319`, deepest accepted and shallowest refused: parentheses 97/98, a function call 88/89, `not` and a right-nested conditional 242/243, unary minus 323/324, an addition chain 450/451 in a single file and 492/493 in a project, LSP 1000/1001, a bundle 32/33, a TOML array 493/494 and an inline table 328/329; final values on the frozen tree; the depth limits are r19's question, not this Gate 1's. α1's reader and α2's gaps are linear in tokens. |
+| 17 | Invalidation | A new baseline reruns P01's refresh, ledger count, identifiers, the sync script's readings and line numbers; R11 is measured again on Gate 0's head and on the frozen tree; the candidates' corpora run again on their rebased base, and α2 on α1's token stream; C2b checks row 19 and the B group again; the sandbox recaptures its baseline at γ and at `0.2.3` (PL.116 (iii), PL.119 (ii), PL.127). |
+| 18 | Cache | None added; the inventory's data and the sandbox's baselines are observations, not authority; no digest file (AGENTS.md). |
+| 19 | Concurrency | The single writers above; one Gate 2 at a time on the integration host; Stage 2's lanes run in the sandbox, yield first near the weekly limit and stop during a release's drain (PL.116, PL.119 (i)). |
+| 20 | Diagnostics | Codes and locked orders freeze, texts may change (PL.100 (ii)); unlocked orders by M2, with those the corpus pins marked (R4); α1 keeps every PIE-P1000 hint and `migrate` output on well-formed input, while malformed header-like lines and the recovery at a file's start change as its fragment lists (PL.126 (1)); PIE-S2333's narrowing is listed in `0.2.3`'s notes with an example (PL.113 (1)); P10-L4 changes no diagnostic; R3 states the place of texts and JSON bytes in parity (β). |
+| 21 | Inspection | Internal identifiers may change in any `0.2.x` (PL.99 (2), PL.120 (3)); `pietto.sql-emission-observation.v1` and `pietto.package-inspection.v1` are conformance aids, not contracts (R7); `check`, `explain` and LSP stay read-only. |
+| 22 | UX | No new spelling, so the canonical-form and usability-row item is `NOT_APPLICABLE`: no spelling is admitted, since this Gate 1 is the cutoff (PL.58 (4)); owner, the first Gate 1 that admits a spelling. α1 lets the seven header words serve as names, a compatible opening; α2 writes the layout of existing spellings, and T′ leaves two spellings of some gaps (PL.126 (2) (b)); `fmt --check` is listed as breaking, and LSP formatting changes the same way. |
+| 23 | Conformance | The two new pages, provisionally `docs/spec/compatibility-policy-v1.md` and `docs/spec/support-matrix-v1.md` (the plan's A1, bound when P02 and P07 expand); the contract pages of G6; each current contract's change clause; R1–R13 (PL.109 (6)), each placed in the [Ledger mapping](#ledger-mapping); owner tests and an installed-wheel consumer sample (A2). |
+| 24 | Differential and fuzz | R1's corpus, anchored to the freeze release's results, lands in P10; 81-A's generators and seeds; the sandbox's DRAFT baseline is recaptured at γ and at `0.2.3`; the candidates' differentials run again on their rebased base. |
+| 25 | Packaging | α1 changes the grammar and regenerates the parser through the documented generator, with the reproducibility and package checks; γ runs the package check and the installed-wheel consumer sample; the classifier stays `2 - Pre-Alpha` (PL.99 (7)); no new dependency. |
+| 26 | Support matrix | Phase81's freeze inputs: Linux x86-64 on CPython 3.12, 3.13 and 3.14, with 3.14's extras, SQLite build, `save` and R2 only as measured; Windows x86-64 for the CLI and `pietto.compiler` on 3.12 and 3.13, directory output from 3.12.4, execution and extras not claimed; macOS and Linux aarch64 not claimed; the target releases of field 10; the Rust stage's four platforms are `0.3.0`'s (PL.109 (3)), not this matrix's. |
+| 27 | Release | No release before the freeze release (PL.127); γ only after "冻结"; the freeze release `0.2.3` by Phase83 (PL.124 (3), PL.127); deprecations in the documentation only (PL.100 (viii)); no `0.2.x` window after `0.3.0` (PL.100 (ix)). If γ's natural CI fails, the freeze does not hold; a repair of tests or CI only carries the owner's word, and one that changes a contract needs it again; stop point 12 is the unfreeze rule. |
+| 28 | Readiness and deferrals | Closed: 81-A, C1 with Phase81's audit, DEP, O1, T2, E4B, MC, and C2a with J2, PL.113's root fix, J3, the saved-job store's other rows and the R2 journey's count; every Gate 1 question (Gate 1 record); the CI health readings that Phase81's audit deferred to this Gate 1, NOT_OBSERVED ([Gate 0](#gate-0)). Deferred, each with its owner and latest point: C2b, JF's lane with the owner's class table, before the behaviour freeze; the bare PIE-S2104 of `round` of an unknown name, P05, before γ; the `STORE_BUSY` hand-off, the lead, before γ; rows 1h and 6b, P07, before γ; G5's two deferral rows, the lead's reading, then the owner if it is the owner's, by the midpoint; the extension's sync push, P03 under the lead, after α lands and by Phase83's publication, or just after it if its tests need the released core (PL.101 (4) (b)); the freeze record's place, the lead, when P10 expands; the next breaking release's number, the owner, before `0.3.0` is approved. |
+| 29 | Slice route | P01; the α batch with this record, before C2b; β (P02, P03's refusal checks, P05–P08) beside it; the midpoint; PFX; the review's export and repairs (P09); γ with P09 and P10 after "冻结". Ready positions batch: one Gate 2, one push, one natural CI, one commit each. |
+| 30 | Repair and stop | The budget above under PL.15, PFX outside it; the stop points above; a failed Gate 2 repaired and run again on the new tree; a failed natural CI kept and repaired in a new child, never rerun; failed runs and their evidence kept. |
+
+The second round, `J V K L → Q`, is the [Acceptance](#acceptance), the
+[Midpoint](#midpoint), the [Stop points](#stop-points), the
+[Budget](#budget), the [Single writers](#single-writers-and-the-other-lines)
+and the [Closure](#closure-and-handoff). Its Q check: each ledger row has a
+position, and R1–R13 each have a place ([Ledger mapping](#ledger-mapping)); the locked
+choices are the [Gate 1 record](#gate-1-record); the ledger's median sits
+inside its ceiling with PFX outside it; the positions' dependencies point
+only to earlier positions, batches on `main` or owner answers, and the
+one chain to the freeze release (α, C2b, γ, `0.2.3`) has no cycle;
+and safe execution is fields 12–14 with stop points 5 and 10.
+
+## Closure and handoff
+
+Phase82 closes with P10's completion audit after the phase-end
+acquisition review. It records the planned and actual positions, rework
+and its causes, the three acceptance layers and regression, the ledger's
+use, where each untaken item went, the applicable CI health, the
+acquisition review, the ten-slowest profile, Gate 2 durations and the
+questions that changed a decision, and it holds the freeze record: the
+contract pages, the matrix, the alpha clauses, the refusal list, the
+extension's compatibility identity and the breaking queue, with the
+freeze's commit and tree. The handoff gives Phase83 the freeze baseline
+as its first comparison and the last public release as its second, with
+the consumer sample and 82-A2's owner tests as its material, and
+the freeze release `0.2.3` to publish under PL.124 (3) and PL.127; it
+gives the Rust stage the R1 corpus and the freeze release's results on
+it, with the two recaptures; and it tells Phases 84–89 which additions
+the freeze leaves compatible.
