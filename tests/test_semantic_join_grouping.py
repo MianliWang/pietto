@@ -5193,6 +5193,23 @@ _OTHERS_REMEDY = (
     "use `any(...)` for an input that only filters rows, or aggregate in a "
     "separate query first"
 )
+# Payments grouped by order and channel, the order key selected twice.
+_PER_CHANNEL = (
+    "query per_channel:\n    from payments\n    group by:\n        order_id\n"
+    "        channel\n    select:\n        oid = order_id\n        o2 = order_id\n"
+    "{}        paid_sum = sum(paid)\n"
+)
+# The same with the order key selected once.
+_PER_ORDER_CHANNEL = (
+    "query per_order_channel:\n    from payments\n    group by:\n"
+    "        order_id\n        channel\n    select:\n        oid = order_id\n"
+    "        channel\n        paid_sum = sum(paid)\n"
+)
+_PER_CHANNEL_LET = (
+    "query per_channel:\n    from payments\n    let oid = {}\n    group by:\n"
+    "        oid\n        channel\n    select:\n        oid\n        o2 = oid\n"
+    "        channel\n        paid_sum = sum(paid)\n"
+)
 
 
 def _keyed(name: str) -> str:
@@ -5464,19 +5481,6 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         ("sum(orders.amount)",),
         "JOIN per_channel; " + _OTHERS_REMEDY,
     ),
-    # A GROUP BY key selected under two names is a key with both of them.
-    "grouped_query_key_selected_twice_matched_once": (
-        "query paid_twice:\n    from payments\n    group by:\n        order_id\n"
-        "    select:\n        order_id\n        oid = order_id\n"
-        "        paid_sum = sum(paid)\n"
-        "query q:\n    from orders\n"
-        "    left join paid_twice on paid_twice.oid == orders.id\n"
-        "    group by:\n        orders.customer_id\n"
-        "    select:\n        customer_id = orders.customer_id\n"
-        "        revenue = sum(orders.amount)\n",
-        ("sum(orders.amount)",),
-        "JOIN paid_twice; " + _OTHERS_REMEDY,
-    ),
     "grouped_query_key_selected_twice_matched_on_both": (
         "query paid_twice:\n    from payments\n    group by:\n        order_id\n"
         "    select:\n        order_id\n        oid = order_id\n"
@@ -5489,6 +5493,48 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         "        revenue = sum(orders.amount)\n",
         (),
         None,
+    ),
+    # A key selected under two names is one GROUP BY key, never the other
+    # one: matched by `on`, the two names leave a row per `channel`, so each
+    # order is summed once per channel (0.2.2 took the first two outputs as
+    # the key and accepted these with VERIFIED SQL that counts so).
+    **{
+        f"grouped_query_key_twice_{name}": (
+            grouped
+            + "query paid_rows:\n    from per_channel\n    select:\n        oid\n"
+            f"        o2\n{channel}        paid_sum\n"
+            "query q:\n    from paid_rows\n    inner join orders on orders.id == "
+            "paid_rows.oid and orders.id == paid_rows.o2\n"
+            "    group by:\n        paid_rows.oid\n"
+            "    select:\n        oid = paid_rows.oid\n"
+            "        revenue = sum(orders.amount)\n",
+            ("sum(orders.amount)",),
+            "JOIN orders" if not channel else "JOIN orders; " + _OTHERS_REMEDY,
+        )
+        for name, grouped, channel in (
+            (
+                "beside_another",
+                _PER_CHANNEL.format("        channel\n"),
+                "        channel\n",
+            ),
+            ("unselected", _PER_CHANNEL.format(""), ""),
+            ("constant", _PER_CHANNEL_LET.format("1"), "        channel\n"),
+            ("let", _PER_CHANNEL_LET.format("order_id"), "        channel\n"),
+        )
+    },
+    # A reader that lists the key of `per_order_channel` in another order
+    # keeps it, so the refusal names the JOIN (0.2.2 raised a traceback).
+    "grouped_query_reader_reorders_its_key": (
+        _PER_ORDER_CHANNEL
+        + "query paid_rows:\n    from per_order_channel\n    select:\n"
+        "        channel\n        oid\n        paid_sum\n"
+        "query q:\n    from paid_rows\n"
+        "    inner join orders on orders.customer_id == paid_rows.channel\n"
+        "    group by:\n        paid_rows.oid\n"
+        "    select:\n        oid = paid_rows.oid\n"
+        "        revenue = sum(orders.amount)\n",
+        ("sum(orders.amount)",),
+        "JOIN orders; " + _OTHERS_REMEDY,
     ),
     "grouped_query_in_from": (
         _PAID_PER_ORDER + "query q:\n    from paid_per_order\n"
@@ -5539,6 +5585,246 @@ def test_joined_aggregates_admit_exactly_their_proved_rows(
         for call in calls
     ]
     assert _fanout_check(tmp_path, name, source) == (
+        []
+        if clause is None
+        else [
+            (
+                "PIE-S2333",
+                f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause})",
+            )
+        ]
+    )
+
+
+# A grouped query whose GROUP BY key `order_id` is selected under each
+# spelling, and the output a LEFT JOIN's `on` matches.
+_GROUPED_KEY_SPELLINGS: dict[str, tuple[str, str]] = {
+    "field_twice": (
+        "    group by:\n        order_id\n"
+        "    select:\n        order_id\n        oid = order_id\n",
+        "oid",
+    ),
+    "let_key": (
+        "    let oid = order_id\n    group by:\n        oid\n    select:\n        oid\n",
+        "oid",
+    ),
+    "let_beside_field": (
+        "    let oid = order_id\n    group by:\n        order_id\n"
+        "    select:\n        order_id\n        oid\n",
+        "order_id",
+    ),
+    "let_renamed_beside_field": (
+        "    let oid = order_id\n    group by:\n        oid\n"
+        "    select:\n        x = oid\n        order_id\n",
+        "x",
+    ),
+    "computed_key": (
+        "    let oid = order_id + 0\n    group by:\n        oid\n    select:\n        oid\n",
+        "oid",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", _GROUPED_KEY_SPELLINGS)
+def test_a_grouped_key_is_one_value_class_however_it_is_selected(
+    tmp_path: Path, name: str
+) -> None:
+    """In a project, every output that selects a GROUP BY key, as the field,
+    under another name, through a `let` that renames the field or as the
+    `let` of a computed key, is one value class of the grouped query, so its
+    key stays minimal and an `on` that matches any one of them proves that a
+    LEFT JOIN onto it repeats no row (before: no key for a `let` name, and a
+    key that needed every name). A single file still asks for every name it
+    selects as the key's plain read."""
+
+    grouped, column = _GROUPED_KEY_SPELLINGS[name]
+    source = (
+        _JOINED_ROWS
+        + "query paid:\n    from payments\n"
+        + grouped
+        + "        paid_sum = sum(paid)\n"
+        + "query q:\n    from orders\n"
+        f"    left join paid on paid.{column} == orders.id\n"
+        "    group by:\n        orders.customer_id\n"
+        "    select:\n        customer_id = orders.customer_id\n"
+        "        revenue = sum(orders.amount)\n"
+    )
+    root = tmp_path / name
+    root.mkdir()
+    (root / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    (root / "main.pietto").write_text(source, encoding="utf-8")
+    completed = build_project_completed_semantic_result(
+        build_empty_project_semantic_result(check_project_parse_only(root))
+    )
+    assert type(completed) is ProjectConcreteCompletedSemanticResult
+    assert completed.diagnostics == ()
+    ((paid, keys),) = (
+        (properties, properties.keys)
+        for region in completed.effective_outputs.current_regions
+        if region.ledger.owner.identity.declared_name == "q"
+        for properties in region.input_properties[1:]
+    )
+    selected = {"order_id", "oid", "x"}
+    ((key,),) = (tuple(key.determinants) for key in keys)
+    assert {member.evidence.name for member in key.members} == {
+        item.evidence.name for item in paid.fields
+    } & selected
+    if name == "field_twice":
+        line = source.splitlines().index("        revenue = sum(orders.amount)") + 1
+        assert _single_file_check(source) == [
+            (
+                "PIE-S2381",
+                "An aggregate may read rows repeated by JOIN paid" + _ROUTE,
+                line,
+                19,
+            )
+        ]
+
+
+# Queries over payments grouped by order and channel whose rows have a key
+# that `on` matches, so `q` sums each order once: each checks in a project.
+_PER_PAYMENT = (
+    "query per_payment:\n    from payments\n    group by:\n        id\n"
+    "        channel\n    select:\n        oid = id\n        o2 = id\n"
+    "        channel\n        paid_sum = sum(paid)\n"
+)
+_KEPT_ROWS: dict[str, tuple[str, str]] = {
+    # `select distinct` keeps one row per (oid, o2), which is one value:
+    # accepted by 0.2.2 through the first two outputs, which happened to be
+    # the reader's whole row.
+    "distinct_names": (
+        _PER_CHANNEL.format("        channel\n")
+        + "query paid_rows:\n    from per_channel\n    select distinct:\n"
+        "        oid\n        o2\n",
+        "sum(orders.amount)",
+    ),
+    # The same with the key named once: refused by 0.2.2.
+    "distinct_one_name": (
+        _PER_CHANNEL.format("        channel\n")
+        + "query paid_rows:\n    from per_channel\n    select distinct:\n"
+        "        oid\n        o2 = oid\n",
+        "sum(orders.amount)",
+    ),
+    # `id` is a key of payments inside the GROUP BY items, so it is a key of
+    # the groups, through a reader, `select distinct` or INTERSECT.
+    **{
+        f"input_key_{name}": (_PER_PAYMENT + reader, "sum(orders.amount)")
+        for name, reader in (
+            (
+                "plain",
+                "query paid_rows:\n    from per_payment\n    select:\n        oid\n"
+                "        o2\n        channel\n        paid_sum\n",
+            ),
+            (
+                "distinct",
+                "query paid_rows:\n    from per_payment\n    select distinct:\n"
+                "        oid\n        o2\n        channel\n        paid_sum\n",
+            ),
+            (
+                "intersect",
+                "query paid_rows:\n    intersect distinct per_payment, per_payment\n",
+            ),
+        )
+    },
+    # An EXCEPT ALL whose left rows have no key is its own row domain, so a
+    # set-insensitive aggregate over a JOIN onto it checks: accepted by 0.2.2
+    # through the first two outputs.
+    "except_all": (
+        _PER_CHANNEL.format("")
+        + "query paid_rows:\n    except all per_channel, per_channel\n",
+        "count_distinct(orders.id)",
+    ),
+    # A key's columns are a set: a reader that lists them in another order
+    # keeps the key (0.2.2 raised a traceback), as does `select distinct`
+    # (before: its row key and the imaged key cancelled each other).
+    **{
+        f"{name}_reordered": (
+            _PER_ORDER_CHANNEL
+            + f"query paid_rows:\n    from per_order_channel\n    {select}:\n"
+            "        o2 = channel\n        oid\n",
+            "sum(orders.amount)",
+        )
+        for name, select in (("names", "select"), ("distinct", "select distinct"))
+    },
+    # A nullable unique key inside the GROUP BY items keys the groups whose
+    # key is not NULL, which `==` alone matches (0.2.2 took the first two
+    # outputs as the key).
+    "lax_input_key": (
+        "shape Refund:\n    id: Int\n    payment_id: Int | None\n"
+        "    channel: Int\n    pk = unique(id)\n"
+        "    by_payment = unique(payment_id)\n"
+        'source refunds: Refund = postgres.table("refunds")\n'
+        "query per_refund:\n    from refunds\n    group by:\n        payment_id\n"
+        "        channel\n    select:\n        oid = payment_id\n"
+        "        o2 = payment_id\n        channel\n        n = count()\n"
+        "query paid_rows:\n    from per_refund\n    select:\n        oid\n"
+        "        o2\n        channel\n        n\n",
+        "sum(orders.amount)",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", _KEPT_ROWS)
+def test_a_query_over_a_grouped_query_keeps_the_keys_its_rows_have(
+    tmp_path: Path, name: str
+) -> None:
+    """A query over a grouped query that selects its key twice keeps the keys
+    its rows have, by `select distinct`, by an input key inside the GROUP BY
+    items or as an EXCEPT ALL's own rows, so `q` checks where `on` matches
+    them, while the same readers of every row stay refused (the
+    double-counting cases of `_JOINED_PROOFS`)."""
+
+    body, aggregate = _KEPT_ROWS[name]
+    source = (
+        _JOINED_ROWS
+        + body
+        + "query q:\n    from paid_rows\n    inner join orders on orders.id == "
+        "paid_rows.oid and orders.id == paid_rows.o2\n"
+        "    group by:\n        paid_rows.oid\n"
+        f"    select:\n        oid = paid_rows.oid\n        revenue = {aggregate}\n"
+    )
+    assert _fanout_check(tmp_path, name, source) == []
+    # A single file keeps its rules: no DISTINCT or set operation (PIE-S2334)
+    # and no key of a query over a grouped one (PIE-S2381).
+    codes = [d[0] for d in _single_file_check(source)]
+    assert codes == (
+        ["PIE-S2334"] * 2
+        if "intersect" in body or "except" in body
+        else ["PIE-S2334", "PIE-S2381"]
+        if "distinct" in body
+        else ["PIE-S2381"]
+    )
+
+
+@pytest.mark.parametrize(
+    "aggregate,clause",
+    (("count_distinct(orders.id)", None), ("sum(orders.amount)", "JOIN orders")),
+)
+def test_a_keyless_except_all_is_its_own_row_domain(
+    tmp_path: Path, aggregate: str, clause: str | None
+) -> None:
+    """Payment rows less those of channel 1 keep no key, so which of two equal
+    rows survives is no fact: the EXCEPT ALL's rows are their own domain. An
+    aggregate that repeated rows cannot change checks over a JOIN onto them,
+    and another names the JOIN that repeats its rows (before: neither had a
+    grain, and both were a bare PIE-S2333)."""
+
+    rows = "    select:\n        oid = order_id\n        o2 = order_id\n"
+    source = (
+        _JOINED_ROWS
+        + "query paid_all:\n    from payments\n"
+        + rows
+        + "query paid_one:\n    from payments\n    where channel == 1\n"
+        + rows
+        + "query paid_rows:\n    except all paid_all, paid_one\n"
+        "query q:\n    from paid_rows\n    inner join orders on orders.id == "
+        "paid_rows.oid and orders.id == paid_rows.o2\n"
+        "    group by:\n        paid_rows.oid\n"
+        f"    select:\n        oid = paid_rows.oid\n        revenue = {aggregate}\n"
+    )
+    assert _fanout_check(tmp_path, "rows", source) == (
         []
         if clause is None
         else [

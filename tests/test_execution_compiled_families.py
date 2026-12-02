@@ -3135,6 +3135,33 @@ def test_right_join_match_replays_only_for_aggregates_skipping_unmatched_rows(
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_nullable_unique_key_in_the_group_items_replays(tmp_path, target):
+    """A nullable unique key that a GROUP BY item compares keys the groups
+    whose key is not NULL, so `on` both names of that key bounds the JOIN;
+    the replay rebuilds that LAX key (before: no key, so PIE-S2333)."""
+    item = emission.fixture(target, "Y_aggregate_satisfying", "retained")
+    header = emission.AGGREGATE_HEADER.format(target=target).replace(
+        "    agg_row = unique(rid)",
+        "    agg_match = unique(key)\n    agg_row = unique(rid)",
+    )
+    body = (
+        "query per_key:\n    from agg\n    group by:\n        key\n        value\n"
+        "    select:\n        k = key\n        j = key\n        value\n"
+        "        n = count()\n"
+        "query result:\n    from per_key\n    let a = agg\n"
+        "    inner join a on a.key == per_key.k and a.key == per_key.j\n"
+        "    group by per_key.k\n    select:\n        k = per_key.k\n"
+        "        n = count(a.rid)\n"
+    )
+    checked, original = emission.build_case(
+        tmp_path, header + body, item["contract"], item["policy"]
+    )
+    assert checked.verified and original.status == "VERIFIED"
+    assert original.artifact is not None
+    _compare(original.artifact)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
 @pytest.mark.parametrize("nullable_key", (False, True))
 def test_correlated_match_and_non_null_group_key_replay(tmp_path, target, nullable_key):
     item = emission.fixture(target, "Y_aggregate_satisfying", "retained")
@@ -3573,6 +3600,94 @@ query over_any:
     select:
         id
         key
+query per_let:
+    from rhs
+    let k = id
+    group by:
+        k
+    select:
+        k
+        n = count()
+query per_twice:
+    from rhs
+    let k = id
+    group by:
+        id
+    select:
+        id
+        k
+        n = count()
+query per_dup:
+    from rhs
+    group by:
+        id
+    select:
+        id
+        x = id
+        n = count()
+query over_let:
+    from per_let
+    select:
+        id = k
+        n
+query per_computed:
+    from rhs
+    let k = id + 1
+    group by:
+        k
+    select:
+        k
+        n = count()
+query per_id_key:
+    from rhs
+    group by:
+        id
+        key
+    select:
+        k = id
+        j = id
+        key
+        n = count()
+query over_id_key:
+    from per_id_key
+    select:
+        k
+        j
+        key
+        n
+query per_pair_twice:
+    from rhs
+    group by:
+        key
+        id
+    select:
+        k = key
+        j = key
+        n = count()
+query distinct_twice:
+    from per_pair_twice
+    select distinct:
+        k
+        j
+query except_twice:
+    except all per_pair_twice, per_pair_twice
+query intersect_id_key:
+    intersect distinct per_id_key, per_id_key
+query distinct_pair:
+    from rhs
+    select distinct:
+        key
+        c = id >= 2
+query pair_reversed:
+    from distinct_pair
+    select:
+        c
+        key
+query distinct_pair_reversed:
+    from distinct_pair
+    select distinct:
+        c
+        key
 """
 )
 # A relationship call over the shape of rhs, which the guarded witness below
@@ -3731,6 +3846,71 @@ DERIVED_JOINS = {
         "    let r = joined\n    full join r on r.id == lhs.key\n    where r.id == 1\n"
         "    group by r.id\n    select:\n        k = r.id\n        n = count(lhs.id)\n"
     ),
+    # Every output that selects one GROUP BY key is one value class however
+    # it is spelled, a key read from the GROUP BY items, so `on` one of them
+    # proves `grouped_one`, directly and through a reader.
+    "let_grouped": "    let g = per_let\n    inner join g on g.k == lhs.key\n"
+    + _DERIVED_SELECT.format("g.n"),
+    "let_grouped_counts": "    let g = per_let\n    inner join g on g.k == lhs.key\n"
+    + _DERIVED_COUNTS.format("id", "id"),
+    "twice_grouped_counts": "    let g = per_twice\n    left join g on g.id == lhs.key\n"
+    + _DERIVED_COUNTS.format("id", "id"),
+    "dup_grouped_counts": "    let g = per_dup\n    inner join g on g.x == lhs.key\n"
+    + _DERIVED_COUNTS.format("id", "id"),
+    "over_let_by_right": (
+        "    let r = over_let\n    inner join r on r.id == lhs.key\n"
+        "    group by r.id\n    select:\n        k = r.id\n        n = count(lhs.id)\n"
+    ),
+    # A selected computed GROUP BY key is a key too; MySQL emits no such key.
+    "computed_grouped_counts": (
+        "    let g = per_computed\n    left join g on g.k == lhs.key\n"
+        + _DERIVED_COUNTS.format("id", "id")
+    ),
+    # A strict input key inside the GROUP BY items keys the groups.
+    "input_key_counts": "    let g = per_id_key\n    inner join g on g.k == lhs.key\n"
+    + _DERIVED_COUNTS.format("id", "id"),
+    "over_input_key_counts": (
+        "    from over_id_key\n    let s = lhs\n"
+        "    inner join s on s.key == over_id_key.k and s.key == over_id_key.j\n"
+        "    group by over_id_key.k\n    select:\n        k = over_id_key.k\n"
+        "        n = count(s.id)\n"
+    ),
+    # `select distinct` keys its whole row; a keyless EXCEPT ALL is its own
+    # row domain, which a set-insensitive aggregate reads.
+    "distinct_over_twice": (
+        "    from distinct_twice\n    let s = lhs\n"
+        "    inner join s on s.key == distinct_twice.k and s.key == distinct_twice.j\n"
+        "    group by distinct_twice.k\n    select:\n        k = distinct_twice.k\n"
+        "        n = count(s.id)\n"
+    ),
+    # A key's columns are a set, whatever order a reader lists them in.
+    "reversed_pair_counts": (
+        "    from pair_reversed\n    let s = lhs\n"
+        "    inner join s on s.key == pair_reversed.key\n"
+        "    group by:\n        pair_reversed.key\n        pair_reversed.c\n"
+        "    select:\n        k = pair_reversed.key\n        n = count(s.id)\n"
+    ),
+    "distinct_reversed_pair_counts": (
+        "    from distinct_pair_reversed\n    let s = lhs\n"
+        "    inner join s on s.key == distinct_pair_reversed.key\n"
+        "    group by:\n        distinct_pair_reversed.key\n"
+        "        distinct_pair_reversed.c\n"
+        "    select:\n        k = distinct_pair_reversed.key\n"
+        "        n = count(s.id)\n"
+    ),
+    "except_over_twice": (
+        "    from except_twice\n    let s = lhs\n"
+        "    inner join s on s.key == except_twice.k\n"
+        "    group by except_twice.k\n    select:\n        k = except_twice.k\n"
+        "        n = count_distinct(s.id)\n"
+    ),
+    "intersect_over_input_key": (
+        "    from intersect_id_key\n    let s = lhs\n"
+        "    inner join s on s.key == intersect_id_key.k"
+        " and s.key == intersect_id_key.j\n"
+        "    group by intersect_id_key.k\n    select:\n"
+        "        k = intersect_id_key.k\n        n = count(s.id)\n"
+    ),
 }
 
 
@@ -3793,13 +3973,119 @@ def _derived_artifact(directory, target, name):
     return original.artifact
 
 
+# The PostgreSQL SQL of four queries whose key, or own row domain, now has
+# its own proof: `select distinct`, an input key inside the GROUP BY items,
+# read plainly or through INTERSECT, and a keyless EXCEPT ALL; the same
+# bytes as before these proofs.
+_KEPT_KEY_SQL = {
+    "distinct_over_twice": ", ".join(
+        (
+            'WITH "p0" ("c0", "c1", "c2") AS (SELECT "s0"."key value" AS "c0",'
+            ' "s0"."order.id" AS "c1", COUNT(*) AS "c2" FROM "public"."phase66'
+            ' rhs é" AS "s0" GROUP BY "s0"."key value", "s0"."order.id")',
+            '"p1" ("c0", "c1", "c2") AS (SELECT "t1"."c0" AS "c0", "t1"."c0"'
+            ' AS "c1", "t1"."c2" AS "c2" FROM "p0" AS "t1")',
+            '"p2" ("c0", "c1") AS (SELECT "s1"."c0" AS "c0", "s1"."c1" AS "c1"'
+            ' FROM "p1" AS "s1")',
+            '"p3" ("c0", "c1") AS (SELECT DISTINCT "t0"."c0" AS "c0",'
+            ' "t0"."c1" AS "c1" FROM "p2" AS "t0")',
+            '"p4" ("c0", "c1", "c2", "c3") AS (SELECT "m0"."c0" AS "c0",'
+            ' "m0"."c1" AS "c1", "m1"."order.id" AS "c2", "m1"."key value" AS'
+            ' "c3" FROM "p3" AS "m0" INNER JOIN "public"."phase66 lhs é" AS'
+            ' "m1" ON (("m1"."key value" = "m0"."c0") AND ("m1"."key value" ='
+            ' "m0"."c1")))',
+            '"p5" ("c0", "c1") AS (SELECT "t0"."c0" AS "c0", COUNT("t0"."c2")'
+            ' AS "c1" FROM "p4" AS "t0" GROUP BY "t0"."c0") SELECT "t4"."c0"'
+            ' AS "k", "t4"."c1" AS "n" FROM "p5" AS "t4"',
+        )
+    ),
+    "over_input_key_counts": ", ".join(
+        (
+            'WITH "p0" ("c0", "c1", "c2") AS (SELECT "s0"."order.id" AS "c0",'
+            ' "s0"."key value" AS "c1", COUNT(*) AS "c2" FROM'
+            ' "public"."phase66 rhs é" AS "s0" GROUP BY "s0"."order.id",'
+            ' "s0"."key value")',
+            '"p1" ("c0", "c1", "c2", "c3") AS (SELECT "t1"."c0" AS "c0",'
+            ' "t1"."c0" AS "c1", "t1"."c1" AS "c2", "t1"."c2" AS "c3" FROM'
+            ' "p0" AS "t1")',
+            '"p2" ("c0", "c1", "c2", "c3") AS (SELECT "s1"."c0" AS "c0",'
+            ' "s1"."c1" AS "c1", "s1"."c2" AS "c2", "s1"."c3" AS "c3" FROM'
+            ' "p1" AS "s1")',
+            '"p3" ("c0", "c1", "c2", "c3", "c4", "c5") AS (SELECT "m0"."c0" AS'
+            ' "c0", "m0"."c1" AS "c1", "m0"."c2" AS "c2", "m0"."c3" AS "c3",'
+            ' "m1"."order.id" AS "c4", "m1"."key value" AS "c5" FROM "p2" AS'
+            ' "m0" INNER JOIN "public"."phase66 lhs é" AS "m1" ON (("m1"."key'
+            ' value" = "m0"."c0") AND ("m1"."key value" = "m0"."c1")))',
+            '"p4" ("c0", "c1") AS (SELECT "t0"."c0" AS "c0", COUNT("t0"."c4")'
+            ' AS "c1" FROM "p3" AS "t0" GROUP BY "t0"."c0") SELECT "t4"."c0"'
+            ' AS "k", "t4"."c1" AS "n" FROM "p4" AS "t4"',
+        )
+    ),
+    "except_over_twice": ", ".join(
+        (
+            'WITH "p0" ("c0", "c1", "c2") AS (SELECT "s0"."key value" AS "c0",'
+            ' "s0"."order.id" AS "c1", COUNT(*) AS "c2" FROM "public"."phase66'
+            ' rhs é" AS "s0" GROUP BY "s0"."key value", "s0"."order.id")',
+            '"p1" ("c0", "c1", "c2") AS (SELECT "t1"."c0" AS "c0", "t1"."c0"'
+            ' AS "c1", "t1"."c2" AS "c2" FROM "p0" AS "t1")',
+            '"p2" ("c0", "c1", "c2") AS ((SELECT "o0"."c0" AS "c0", "o0"."c1"'
+            ' AS "c1", "o0"."c2" AS "c2" FROM "p1" AS "o0") EXCEPT ALL (SELECT'
+            ' "o1"."c0" AS "c0", "o1"."c1" AS "c1", "o1"."c2" AS "c2" FROM'
+            ' "p1" AS "o1"))',
+            '"p3" ("c0", "c1", "c2", "c3", "c4") AS (SELECT "m0"."c0" AS "c0",'
+            ' "m0"."c1" AS "c1", "m0"."c2" AS "c2", "m1"."order.id" AS "c3",'
+            ' "m1"."key value" AS "c4" FROM "p2" AS "m0" INNER JOIN'
+            ' "public"."phase66 lhs é" AS "m1" ON ("m1"."key value" ='
+            ' "m0"."c0"))',
+            '"p4" ("c0", "c1") AS (SELECT "t0"."c0" AS "c0", COUNT(DISTINCT'
+            ' "t0"."c3") AS "c1" FROM "p3" AS "t0" GROUP BY "t0"."c0") SELECT'
+            ' "t3"."c0" AS "k", "t3"."c1" AS "n" FROM "p4" AS "t3"',
+        )
+    ),
+    "intersect_over_input_key": ", ".join(
+        (
+            'WITH "p0" ("c0", "c1", "c2") AS (SELECT "s0"."order.id" AS "c0",'
+            ' "s0"."key value" AS "c1", COUNT(*) AS "c2" FROM'
+            ' "public"."phase66 rhs é" AS "s0" GROUP BY "s0"."order.id",'
+            ' "s0"."key value")',
+            '"p1" ("c0", "c1", "c2", "c3") AS (SELECT "t1"."c0" AS "c0",'
+            ' "t1"."c0" AS "c1", "t1"."c1" AS "c2", "t1"."c2" AS "c3" FROM'
+            ' "p0" AS "t1")',
+            '"p2" ("c0", "c1", "c2", "c3") AS ((SELECT "o0"."c0" AS "c0",'
+            ' "o0"."c1" AS "c1", "o0"."c2" AS "c2", "o0"."c3" AS "c3" FROM'
+            ' "p1" AS "o0") INTERSECT DISTINCT (SELECT "o1"."c0" AS "c0",'
+            ' "o1"."c1" AS "c1", "o1"."c2" AS "c2", "o1"."c3" AS "c3" FROM'
+            ' "p1" AS "o1"))',
+            '"p3" ("c0", "c1", "c2", "c3", "c4", "c5") AS (SELECT "m0"."c0"'
+            ' AS "c0", "m0"."c1" AS "c1", "m0"."c2" AS "c2", "m0"."c3" AS'
+            ' "c3", "m1"."order.id" AS "c4", "m1"."key value" AS "c5" FROM'
+            ' "p2" AS "m0" INNER JOIN "public"."phase66 lhs é" AS "m1" ON'
+            ' (("m1"."key value" = "m0"."c0") AND ("m1"."key value" ='
+            ' "m0"."c1")))',
+            '"p4" ("c0", "c1") AS (SELECT "t0"."c0" AS "c0", COUNT("t0"."c4")'
+            ' AS "c1" FROM "p3" AS "t0" GROUP BY "t0"."c0") SELECT "t3"."c0"'
+            ' AS "k", "t3"."c1" AS "n" FROM "p4" AS "t3"',
+        )
+    ),
+}
+
+
+@pytest.mark.parametrize("name", _KEPT_KEY_SQL)
+def test_a_proved_grouped_key_keeps_its_sql(tmp_path, name):
+    """A JOIN over a query that keeps a key of its grouped input by its own
+    proof emits VERIFIED SQL, byte for byte as before the positional key
+    was replaced."""
+    artifact = _derived_artifact(tmp_path, "postgres", name)
+    assert artifact.rendered.sql.decode() == _KEPT_KEY_SQL[name]
+
+
 @pytest.mark.parametrize(
     "target,name",
     [
         (target, name)
         for target in ("postgres", "mysql")
         for name in DERIVED_JOINS
-        if target == "postgres" or "full" not in name
+        if target == "postgres" or not {"full", "computed"} & set(name.split("_"))
     ],
 )
 def test_joins_onto_derived_inputs_replay_their_live_facts(tmp_path, target, name):

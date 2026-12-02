@@ -6062,8 +6062,8 @@ table or query that selects each of its GROUP BY keys as its plain read
 (`order_id` or `oid = order_id`), every output that selects one: GROUP BY
 gives one row per distinct key tuple, and a NULL key, one group, never equals
 anything under `==`. A key selected under two names (`order_id` and
-`oid = order_id`) is matched only by an `on` that matches both, as in a
-project.
+`oid = order_id`) is matched only by an `on` that matches both; a project
+reads both names as one value of the key (see below).
 
 - In an INNER or LEFT JOIN's `on`, an equality written by hand, such as
   `orders.customer_id == customer.id`, or one in the body of a relationship
@@ -6238,8 +6238,23 @@ same equality in a relationship body proves. A project also matches a key
 that a query carries from its FROM input through only `select`, a `where`
 without `any(...)`, `order by` and `limit`, and, for an aggregate's fan-out
 proof, the GROUP BY keys of a grouped query, all of them matched by an INNER
-or LEFT JOIN's `on` (each output that selects one, when one is selected
-twice). Where a FULL JOIN's `on` already matches the key of an earlier input,
+or LEFT JOIN's `on`. A project reads which GROUP BY key an output selects
+from the GROUP BY items, never from the order of the select list, and a
+key's outputs in any order: the field, `x = id`, a `let` that renames the
+field and the `let` of a computed key each select their key, and an `on`
+that matches either of two outputs that select one key matches it. The
+outputs that select GROUP BY keys holding a key of the grouped query's own
+input, such as `id` of `group by id, grp` over a source keyed by `id`, are
+a key too; a nullable unique key keys the groups whose key is not NULL, as
+on a source. A query that reads a grouped query keeps these keys. A
+`select distinct` query's whole row is a key of its rows. An INTERSECT or
+EXCEPT ALL whose left input has no strict key is its own row domain, as a
+source's rows are. These keys and row domains enter every fan-out proof
+that reads an input's keys; an `on` still matches the key of a query that
+a JOIN reads only as said above. A project never leaves a GROUP BY key out
+of the key because a WHERE, HAVING or `limit` fixes it, or because it is
+computed from another GROUP BY key. Where a FULL JOIN's
+`on` already matches the key of an earlier input,
 which nothing proves, a refusal names only the last two remedies; where it
 matches the key of its own input, it names the rows that JOIN keeps without a
 match, as for RIGHT. An `on` equality does not match yet the key of a query

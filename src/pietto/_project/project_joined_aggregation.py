@@ -2096,7 +2096,7 @@ class ProjectJoinedGroupProtection:
             )
             or len(self.determinations) != len(self.strict_keys)
             or any(
-                determination.requested.classes != key.determinants
+                set(determination.requested.classes) != set(key.determinants)
                 for determination, key in zip(
                     self.determinations,
                     self.strict_keys,
@@ -5765,7 +5765,14 @@ def verify_compiled_aggregate_evidence(
                 need(
                     determination.seed is protection.seed
                     and determination.requested.index is properties.fd_index
-                    and same(determination.requested.classes, key.determinants)
+                    and same(
+                        determination.requested.classes,
+                        tuple(
+                            c
+                            for c in properties.fd_index.universe
+                            if c in key.determinants
+                        ),
+                    )
                     and determination.closure == closure
                     and determination.status is status,
                     "GROUP_PROTECTION_DETERMINATION",

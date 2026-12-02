@@ -1280,3 +1280,155 @@ def test_a_membership_join_merges_the_fds_its_left_input_repeats(
             == _fd_signatures(entry.join_properties[0].relational)
             == [((0,), (1, 2), strict)]
         )
+
+
+LAX_GROUPED_SOURCE = """shape Lax:
+    id: Int
+    key: Int | None
+    grp: Int
+    row_key = unique(id)
+    key_key = unique(key)
+source lhs: Lax = postgres.table("lhs")
+source rhu: Lax = postgres.table("rhu")
+query lax:
+    from rhu
+    group by:
+        key
+        grp
+    select:
+        k = key
+        j = key
+        grp
+        n = count()
+"""
+
+
+def test_a_nullable_unique_input_key_keys_its_groups_on_every_route(
+    tmp_path: Path,
+) -> None:
+    """A nullable unique key that a GROUP BY item compares is a LAX key of
+    the groups, beside their STRICT key of every GROUP BY item, whether the
+    query keeps its own analysis or is replayed beside a JOIN onto it
+    (before: only the STRICT key)."""
+
+    strict = ProjectRowUniquenessStrength.STRICT
+    lax = ProjectRowUniquenessStrength.LAX
+    for context, extra in (
+        ("alone", ""),
+        (
+            "joined",
+            "query rd:\n    from lhs\n    let g = lax\n"
+            "    inner join g on g.k == lhs.key\n    select:\n        a = lhs.id\n",
+        ),
+    ):
+        root = tmp_path / context
+        root.mkdir()
+        snapshot = _snapshot(root, LAX_GROUPED_SOURCE + extra)
+        assert verify_project_query_block_ir(snapshot).issues == ()
+        (entry,) = (
+            e
+            for e in snapshot.entries
+            if not isinstance(e, ProjectIRQueryBlockTerminal)
+            and e.owner.identity.declared_name == "lax"
+        )
+        properties = entry.active_properties.relational
+        positions = {item: i for i, item in enumerate(properties.value_classes)}
+        assert [
+            (tuple(positions[item] for item in key.determinants), key.strength)
+            for key in properties.keys
+        ] == [((0, 1), strict), ((0,), lax)]
+
+
+GROUPED_KEY_SOURCE = """shape Row:
+    id: Int
+    key: Int | None
+    grp: Int
+    row_key = unique(id)
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+query twice:
+    from rhs
+    group by:
+        id
+    select:
+        id
+        x = id
+        n = count()
+query pair:
+    from rhs
+    group by:
+        grp
+        id
+    select:
+        grp
+        k = id
+        n = count()
+"""
+_GROUPED_KEY_READERS = (
+    "query rd_{0}:\n    from lhs\n    let g = {0}\n"
+    "    inner join g on g.{1} == lhs.key\n    select:\n        a = lhs.id\n"
+)
+
+
+def test_a_grouped_key_is_read_from_its_group_items_on_every_route(
+    tmp_path: Path,
+) -> None:
+    """Every output that selects one GROUP BY key is one value class, the
+    groups are keyed by their GROUP BY items, never by the select list's
+    first outputs, and an input key inside those items keys them too: the
+    same classes and keys whether a query keeps its own analysis or is
+    replayed beside a JOIN onto it (before: one class per output, and a key
+    of the first outputs or of every output)."""
+
+    def facts(properties):
+        positions = {item: i for i, item in enumerate(properties.value_classes)}
+        return (
+            tuple(
+                tuple(member.field_position for member in item.members)
+                for item in properties.value_classes
+            ),
+            tuple(
+                tuple(positions[item] for item in key.determinants)
+                for key in properties.keys
+            ),
+        )
+
+    observed = []
+    for context, extra in (
+        ("alone", ""),
+        (
+            "joined",
+            _GROUPED_KEY_READERS.format("twice", "x")
+            + _GROUPED_KEY_READERS.format("pair", "k"),
+        ),
+    ):
+        root = tmp_path / context
+        root.mkdir()
+        snapshot = _snapshot(root, GROUPED_KEY_SOURCE + extra)
+        assert verify_project_query_block_ir(snapshot).issues == ()
+        entries = {
+            e.owner.identity.declared_name: e
+            for e in snapshot.entries
+            if not isinstance(e, ProjectIRQueryBlockTerminal)
+        }
+        observed.append(
+            {
+                name: facts(entries[name].active_properties.relational)
+                for name in ("twice", "pair")
+            }
+        )
+        if extra:
+            # Each JOIN reads its grouped input with the same key.
+            images = tuple(
+                facts(region.input_properties[1])
+                for region in snapshot.completed.effective_outputs.current_regions
+            )
+            assert images == tuple(observed[-1].values())
+    assert (
+        observed[0]
+        == observed[1]
+        == {
+            "twice": (((0, 1), (2,)), ((0,),)),
+            "pair": (((0,), (1,), (2,)), ((1,),)),
+        }
+    )

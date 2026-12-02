@@ -171,7 +171,9 @@ from pietto._project.project_ir_relational_properties import (
     ProjectIROutputValueClass,
     _compile_output_fd_index,
     distinct_output_grain,
+    grouped_key_classes,
     transfer_set_properties,
+    with_distinct_row_key,
     _field_occurrences,
     _image_keys_and_fds,
     _key_fds,
@@ -3826,8 +3828,9 @@ def _computed_key_fields(
 def _group_output_positions(
     output: ProjectIRRelationalRowOutput,
     context: ProjectIRQueryBlockAggregateEvaluationContext,
-) -> tuple[int, ...]:
-    """Image the complete determinant; a proper projection need not expose it."""
+) -> tuple[tuple[int, ...], ...]:
+    """The output positions that select each GROUP BY key, in GROUP BY order;
+    a proper projection need not expose a key."""
     basis = context.semantic_basis
     expected_keys, _ = _aggregate_basis_values(basis, context.mode)
     if not _same_objects(context.group_keys, expected_keys) or not expected_keys:
@@ -3865,8 +3868,7 @@ def _group_output_positions(
                 if id(item) in selected_keys:
                     raise ValueError("One projection cannot stand for two group keys.")
                 selected_keys[id(item)] = index
-    covered: set[int] = set()
-    positions: list[int] = []
+    positions: list[list[int]] = [[] for _ in expected_keys]
     for position, row_field in enumerate(output.row_shape.fields):
         if row_field.evidence.result_role is not ProjectRowResultRole.GROUP_KEY:
             continue
@@ -3909,9 +3911,8 @@ def _group_output_positions(
             raise ValueError(
                 "Grouped output must image one exact determinant component."
             )
-        covered.add(matches[0])
-        positions.append(position)
-    return tuple(positions) if len(covered) == len(expected_keys) else ()
+        positions[matches[0]].append(position)
+    return tuple(tuple(group) for group in positions)
 
 
 def _grouped_relational_properties(
@@ -3939,9 +3940,46 @@ def _grouped_relational_properties(
         key_positions=_group_output_positions(output, context)
         if context.mode is ProjectJoinedAggregationMode.GROUPED
         else (),
+        key_inputs=_group_key_inputs(context, incoming)
+        if context.mode is ProjectJoinedAggregationMode.GROUPED
+        else (),
         witness=context,
         origin=origin,
         origins=origins,
+    )
+
+
+def _group_key_inputs(
+    context: ProjectIRQueryBlockAggregateEvaluationContext,
+    incoming: ProjectIROutputRelationalProperties,
+) -> tuple[ProjectIROutputValueClass | None, ...]:
+    """The input value class each GROUP BY key of a no-JOIN grouped body
+    compares; None for a computed key and for every key of a JOIN query."""
+
+    basis = context.semantic_basis
+    if type(basis) is ProjectConcreteJoinedAggregation:
+        return tuple(None for _ in basis.group_keys)
+    assert isinstance(
+        basis, (ProjectConcreteNoJoinReplay, ProjectModuleRelationSemanticFacts)
+    )
+    readiness = (
+        basis.aggregate_readiness
+        if isinstance(basis, ProjectConcreteNoJoinReplay)
+        else basis.aggregate_grouped_clause_readiness
+    )
+    if readiness is None:
+        raise ValueError("GROUPED projection requires retained clause authority.")
+    return tuple(
+        next(
+            (
+                value
+                for value in incoming.value_classes
+                if any(member.evidence is fact.target_field for member in value.members)
+            ),
+            None,
+        )
+        for fact in readiness.dependency_facts
+        if fact.kind is ProjectRelationClauseDependencyKind.GROUP_KEY_INPUT
     )
 
 
@@ -3953,11 +3991,16 @@ def resolved_grouped_relational_properties(
     factor,
     input_group_classes,
     key_positions,
+    key_inputs,
     witness,
     origin,
     origins,
 ) -> ProjectIROutputRelationalProperties:
-    """Original grouped/global property kernel after resolved input admission."""
+    """Original grouped/global property kernel after resolved input admission.
+
+    `key_positions[i]` holds the output positions that select the i-th GROUP
+    BY key and `key_inputs[i]` the input class that key compares (None for
+    none), as `grouped_key_classes` reads them."""
     fields = _field_occurrences(output)
     classes = _singleton_classes(output, fields)
     dependencies = list(incoming.grain.dependencies)
@@ -3986,23 +4029,15 @@ def resolved_grouped_relational_properties(
             )
         # A nested GROUP BY key (D73.05) is in no value class (D-S04-3), so no
         # candidate key names its groups.
-        by_position = {item.members[0].field_position: item for item in classes}
-        key_classes = (
-            tuple(by_position[position] for position in key_positions)
-            if all(position in by_position for position in key_positions)
-            else ()
-        )
-        keys = (
-            (
-                ProjectIROutputCandidateKey(
-                    output=output,
-                    determinants=key_classes,
-                    strength=ProjectRowUniquenessStrength.STRICT,
-                    supports=(witness, origin),
-                ),
-            )
-            if key_classes
-            else ()
+        classes, keys = grouped_key_classes(
+            output,
+            fields,
+            tuple(
+                tuple(fields[position] for position in group) for group in key_positions
+            ),
+            key_inputs,
+            incoming,
+            (witness, origin),
         )
         state = ProjectGrainBasisState.FACTORIZED
     else:
@@ -4202,7 +4237,10 @@ def _query_relational_properties(
             grain = distinct_output_grain(
                 output, comparison.semantic.origin, witness=comparison
             )
-            relational = replace(relational, grain=replace(grain, origin_set=origins))
+            relational = with_distinct_row_key(
+                replace(relational, grain=replace(grain, origin_set=origins)),
+                comparison,
+            )
         if operator.kind is ProjectIRLogicalOperatorKind.RELATION_ORDERING:
             relation_ordering = pending.semantic_entry.ordering
             if relation_ordering is None:
@@ -5555,6 +5593,9 @@ def compiled_relational_properties(
             operation=record,
             uses=tuple(references[a] for a in record.get("operands")),
             fields=fields,
+            subset_factor=None
+            if factor is not None
+            else base_factor(ProjectGrainFactorKind.SET_DOMAIN),
         )
         return replace(result, grain=replace(result.grain, origin_set=origin))
     incoming = built[record.get("input")].properties.relational
@@ -5593,7 +5634,14 @@ def compiled_relational_properties(
             input_group_classes=tuple(
                 class_by_port[records[a].get("port")] for a in record.get("keys")
             ),
-            key_positions=tuple(range(len(record.get("keys")))),
+            key_positions=tuple((i,) for i in range(len(record.get("keys")))),
+            # Only a no-JOIN body's GROUP BY key reads an input key's class.
+            key_inputs=tuple(
+                None
+                if record.get("risk_law") == "current"
+                else class_by_port[records[a].get("port")]
+                for a in record.get("keys")
+            ),
             witness=record,
             origin=record,
             origins=origin,
@@ -5629,5 +5677,7 @@ def compiled_relational_properties(
         )
         change = CompiledGrainChange(origin=origin, witness=record, factor=factor)
         grain = distinct_output_grain(output, change, witness=record)
-        result = replace(result, grain=replace(grain, origin_set=origin))
+        result = with_distinct_row_key(
+            replace(result, grain=replace(grain, origin_set=origin)), record
+        )
     return result

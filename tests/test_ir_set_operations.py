@@ -11,7 +11,11 @@ from pietto._project.project_final_outputs import (
     ProjectEffectiveOutputCompletionTerminal,
 )
 from pietto._project.project_set_operations import ProjectSetMultiplicityLaw
-from pietto._project.project_grain import ProjectGrainBasisState, ProjectGrainOriginKind
+from pietto._project.project_grain import (
+    ProjectGrainBasisState,
+    ProjectGrainOriginKind,
+    ProjectSetGrainFactorIdentity,
+)
 
 from _pietto_project_join import (
     _completed,
@@ -365,13 +369,22 @@ def test_exact_set_property_and_grain_transfer(
 def test_duplicate_subset_does_not_choose_left_occurrence(
     tmp_path: Path, kind: str
 ) -> None:
+    """Without a strict key on its left input, which of two equal left rows
+    an INTERSECT or EXCEPT ALL keeps is no fact: its rows are their own
+    domain, as a UNION ALL's are, with no key and no left factor (before:
+    an UNKNOWN grain, so no aggregate could read them)."""
     completed = _completed(tmp_path, _property_source(kind, "all", unique=False))
     assert completed.ok, completed.diagnostics
     incoming = completed.effective_outputs.current_regions[-1].joins[0].left_input
-    assert incoming.grain.state is ProjectGrainBasisState.UNKNOWN
-    assert not incoming.grain.active and not incoming.keys
     entry = _entry(completed)
     assert isinstance(entry, ProjectCompletedSetOutput) and entry.uniqueness is None
+    origin = entry.row_domain.set_origin
+    assert origin is not None and origin.kind is ProjectGrainOriginKind.SET_SUBSET
+    assert incoming.grain.state is ProjectGrainBasisState.FACTORIZED
+    ((factor,),) = (incoming.grain.active,)
+    assert type(factor) is ProjectSetGrainFactorIdentity and factor.origin is origin
+    assert tuple(f.identity for f in incoming.grain.factors) == (factor,)
+    assert not incoming.grain.dependencies and not incoming.keys
 
 
 def test_union_branch_local_fd_counterexample(tmp_path: Path) -> None:

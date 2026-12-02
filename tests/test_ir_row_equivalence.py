@@ -483,7 +483,9 @@ def test_unknown_upstream_gets_quotient_factor(tmp_path: Path) -> None:
     incoming = result.effective_outputs.current_regions[-1].joins[0].left_input
     assert incoming.grain.state is ProjectGrainBasisState.FACTORIZED
     assert incoming.grain.active == (distinct.origin.factor,)
-    assert not incoming.keys
+    # DISTINCT keeps no two equal rows, so its complete row is its one key.
+    ((key,),) = ((key.determinants,) for key in incoming.keys)
+    assert key == incoming.value_classes
 
 
 @pytest.mark.parametrize(

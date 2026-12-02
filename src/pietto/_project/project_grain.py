@@ -164,7 +164,9 @@ class ProjectDistinctGrainFactorIdentity:
 
 @dataclass(frozen=True, slots=True, kw_only=True, eq=False)
 class ProjectSetGrainFactorIdentity:
-    """An alternative or quotient domain, never a product or surviving input row."""
+    """An alternative or quotient domain, or the rows of a subset whose left
+    input has no strict key (which equal left row survives is no fact);
+    never a product or an identified surviving input row."""
 
     origin: ProjectSetGrainOrigin = field(repr=False)
     owner: ProjectDeclarationOccurrenceIdentity = field(init=False)
@@ -178,10 +180,9 @@ class ProjectSetGrainFactorIdentity:
         if self.origin.kind not in {
             ProjectGrainOriginKind.SET_ALTERNATIVES,
             ProjectGrainOriginKind.SET_QUOTIENT,
+            ProjectGrainOriginKind.SET_SUBSET,
         }:
-            raise ValueError(
-                "Set factor requires an exact alternative/quotient origin."
-            )
+            raise ValueError("Set factor requires an exact set origin.")
         object.__setattr__(
             self, "owner", _declaration_identity(self.origin.witness.owner)
         )
@@ -230,14 +231,10 @@ class CompiledGrainFactorIdentity:
             ):
                 raise ValueError("Compiled base grain requires its exact operator.")
             record = self.origin.root.records[address]
-            if (
-                (self.ref.kind == "aggregate" and record.get("mode") != "grouped")
-                or (self.ref.kind == "result" and record.get("distinct") is not True)
-                or (
-                    self.ref.kind == "set"
-                    and record.get("quantifier") != "distinct"
-                    and record.get("kind") != "union"
-                )
+            # Every set operation may establish its domain: a keyless
+            # INTERSECT or EXCEPT ALL is its own row domain too.
+            if (self.ref.kind == "aggregate" and record.get("mode") != "grouped") or (
+                self.ref.kind == "result" and record.get("distinct") is not True
             ):
                 raise ValueError(
                     "Compiled grain factor is not established by this operator."

@@ -203,8 +203,8 @@ def _grouped_keys(relation: TableDef | QueryDef) -> tuple[tuple[str, ...], ...]:
     key, which no `==` matches), so these outputs are a unique key of its rows:
     an `on` that matches them all matches at most one of its rows. A key that
     is not selected leaves no such key; a key selected under several names
-    puts every one of them in the key, so none is preferred, as in the key a
-    project gives a grouped relation."""
+    puts every one of them in the key, so none is preferred, where a project
+    reads them as one value of the key."""
 
     clause = relation.group_by_clause
     if clause is None:

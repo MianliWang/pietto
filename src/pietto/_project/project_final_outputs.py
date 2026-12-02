@@ -126,8 +126,10 @@ from pietto._project.project_ir_relational_properties import (
     ProjectIRProvidedIntrinsicGrain,
     ProjectIROutputRelationalProperties,
     ProjectIROutputValueClass,
-    ProjectIROutputCandidateKey,
+    ProjectIROutputFieldOccurrence,
     _field_occurrences,
+    grouped_key_classes,
+    with_distinct_row_key,
     _singleton_classes,
     _projection_classes_from_sources,
     _image_keys_and_fds,
@@ -157,7 +159,6 @@ from pietto._project.project_grain import (
     ProjectGroupedGrainFactorIdentity,
     ProjectGrainDependencyFact,
 )
-from pietto._project.project_row_keys import ProjectRowUniquenessStrength
 from pietto._project.project_values import ProjectValuesColumn, ProjectValuesRelation
 from pietto._project.project_table_function import ProjectTableFunctionRelation
 from pietto._project.project_unnest import ProjectUnnestColumn, ProjectUnnestRelation
@@ -2512,6 +2513,43 @@ def _input_source_class(
     return matches[0]
 
 
+def _selected_group_basis(
+    root: object,
+    domain: ProjectCompletedRowDomain,
+    selected: ProjectCompletedOutputField,
+) -> object | None:
+    """The GROUP BY basis item that one selected grouped output projects, or
+    None. A joined grouped output names its key; a replayed one is the key
+    that its select item projects in the grouped finalization, as the
+    query-block IR reads it, so a field, `x = id`, a `let` name that renames
+    the field and the `let` of a computed key all select that key."""
+
+    source = selected.source
+    if isinstance(source, ProjectJoinedStageOutputOccurrence):
+        return source.group_key
+    if not (
+        isinstance(source, ProjectNoJoinGroupedOutput)
+        and selected.result_role is ProjectRowResultRole.GROUP_KEY
+        and isinstance(root, ProjectConcreteNoJoinReplay)
+    ):
+        return None
+    projected = tuple(
+        key
+        for item, key in source.readiness.finalization.group_projections
+        if item is selected.item
+    )
+    if len(projected) != 1:
+        return None
+    matches = tuple(
+        fact
+        for fact in domain.grouped_basis
+        if isinstance(fact, ProjectRelationClauseDependencyFact)
+        and fact.source_occurrence is projected[0].item
+        and fact.target_field is projected[0].key_field
+    )
+    return matches[0] if len(matches) == 1 else None
+
+
 def _current_input_properties(
     authority: ProjectEffectiveJoinInputAuthority,
     output: ProjectCurrentMaterializedInput,
@@ -2696,54 +2734,42 @@ def _current_input_properties(
                         determinants=original.active, dependents=active
                     )
                 )
-            selected_keys: list[ProjectIROutputValueClass] = []
-            represented: list[object] = []
-            for i, selected in enumerate(entry.fields):
-                source = selected.source
-                basis = None
-                if isinstance(source, ProjectJoinedStageOutputOccurrence):
-                    basis = source.group_key
-                elif (
-                    isinstance(source, ProjectNoJoinGroupedOutput)
-                    and selected.result_role is ProjectRowResultRole.GROUP_KEY
-                    and isinstance(root, ProjectConcreteNoJoinReplay)
-                ):
-                    expression = selected.item.expression
-                    name = (
-                        expression.name
-                        if isinstance(expression, NameExpr)
-                        else expression.parts[-1]
-                        if isinstance(expression, DottedNameExpr)
-                        else None
-                    )
-                    target = (
-                        None if name is None else root.input_schema.fields.get(name)
-                    )
-                    matches = tuple(
-                        item
-                        for item in domain.grouped_basis
-                        if isinstance(item, ProjectRelationClauseDependencyFact)
-                        and item.target_field is target
-                    )
-                    basis = matches[0] if len(matches) == 1 else None
-                if basis is not None:
-                    selected_keys.append(classes[i])
-                    represented.append(basis)
-            complete = all(
-                any(item is retained for retained in represented)
-                for item in domain.grouped_basis
-            )
-            keys = (
-                (
-                    ProjectIROutputCandidateKey(
-                        output=output,
-                        determinants=tuple(selected_keys),
-                        strength=ProjectRowUniquenessStrength.STRICT,
-                        supports=(authority, context),
-                    ),
+            # Every selected output that projects one GROUP BY key is one
+            # member of that key's value class, however the selection spells
+            # it, as the query-block IR and the compiled replay read it.
+            members: list[list[ProjectIROutputFieldOccurrence]] = [
+                [] for _ in domain.grouped_basis
+            ]
+            for position, selected in enumerate(entry.fields):
+                basis = _selected_group_basis(root, domain, selected)
+                index = tuple(
+                    i for i, item in enumerate(domain.grouped_basis) if item is basis
                 )
-                if complete and selected_keys
-                else ()
+                if len(index) == 1:
+                    members[index[0]].append(fields[position])
+            classes, keys = grouped_key_classes(
+                output,
+                fields,
+                tuple(tuple(group) for group in members),
+                tuple(
+                    next(
+                        (
+                            value
+                            for value in incoming.value_classes
+                            if any(
+                                member.evidence is item.target_field
+                                for member in value.members
+                            )
+                        ),
+                        None,
+                    )
+                    if isinstance(root, ProjectConcreteNoJoinReplay)
+                    and isinstance(item, ProjectRelationClauseDependencyFact)
+                    else None
+                    for item in domain.grouped_basis
+                ),
+                incoming,
+                (authority, context),
             )
             state = ProjectGrainBasisState.FACTORIZED
         fds = _key_fds(output, classes, keys)
@@ -2758,7 +2784,7 @@ def _current_input_properties(
         )
     if distinct is not None:
         grain = distinct_output_grain(output, distinct.origin, witness=authority)
-    return ProjectIROutputRelationalProperties(
+    properties = ProjectIROutputRelationalProperties(
         output=output,
         fields=fields,
         value_classes=classes,
@@ -2766,6 +2792,11 @@ def _current_input_properties(
         fds=fds,
         fd_index=_compile_output_fd_index(output, classes, fds),
         grain=grain,
+    )
+    return (
+        properties
+        if distinct is None
+        else with_distinct_row_key(properties, distinct.origin)
     )
 
 

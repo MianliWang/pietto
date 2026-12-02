@@ -4,16 +4,20 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from heapq import heappop, heappush
 from types import MappingProxyType
 from typing import Any, cast
 
+from pietto._project.aggregate_grouped_clause_facts import (
+    ProjectRelationClauseDependencyKind,
+)
 from pietto._project.model import (
     ProjectResolvedTypeKind,
     ProjectRowField,
     ProjectRowFieldNullability,
+    ProjectRowResultRole,
 )
 from pietto._project.project_grain import (
     ProjectGrainBasisState,
@@ -22,6 +26,7 @@ from pietto._project.project_grain import (
     ProjectGrainFactorIdentity,
     ProjectGrainOriginAuthority,
     ProjectGrainOriginSet,
+    ProjectSetGrainFactorIdentity,
     ProjectSetGrainOrigin,
     ProjectDistinctGrainOrigin,
     CompiledGrainChange,
@@ -441,6 +446,20 @@ def _preserving_classes(
     return tuple(classes), images
 
 
+def historical_select_source(fact, semantic_facts):
+    """The incoming field evidence a historical select item reads unchanged:
+    its own field when the input already carries it (a grouped output), and
+    the field a name or dotted name reads."""
+
+    expression = fact.item.expression
+    if type(expression) not in {NameExpr, DottedNameExpr} or len(fact.references) != 1:
+        return (fact.field,)
+    reference = fact.references[0]
+    if reference.input_field is not None:
+        return (fact.field, reference.input_field)
+    return (fact.field,)
+
+
 def _projection_images(
     incoming: ProjectIROutputRelationalProperties,
     operator: ProjectIRLogicalOperatorOccurrence,
@@ -449,19 +468,14 @@ def _projection_images(
 ):
     source_classes: list[ProjectIROutputValueClass | None] = [None] * len(fields)
     for fact in operator.evidence.select_facts:
-        if (
-            fact.selected_output_ordinal >= len(fields)
-            or len(fact.references) != 1
-            or type(fact.item.expression) not in {NameExpr, DottedNameExpr}
-        ):
+        if fact.selected_output_ordinal >= len(fields):
             continue
-        reference = fact.references[0]
+        sources = historical_select_source(fact, operator.evidence)
         matches = tuple(
             old
             for old in incoming.value_classes
             if any(
-                reference.input_field is member.evidence
-                or fact.field is member.evidence
+                any(source is member.evidence for source in sources)
                 for member in old.members
             )
         )
@@ -516,6 +530,102 @@ def _projection_classes_from_sources(
     return tuple(classes), images
 
 
+def grouped_key_classes(
+    output: ProjectIRRelationalRowOutput,
+    fields: tuple[ProjectIROutputFieldOccurrence, ...],
+    members: tuple[tuple[ProjectIROutputFieldOccurrence, ...], ...] | None,
+    key_inputs: tuple[ProjectIROutputValueClass | None, ...],
+    incoming: ProjectIROutputRelationalProperties,
+    supports: tuple[object, ...],
+) -> tuple[
+    tuple[ProjectIROutputValueClass, ...], tuple[ProjectIROutputCandidateKey, ...]
+]:
+    """The value classes and candidate keys of one grouped output.
+
+    `members[i]` holds the outputs that select the i-th GROUP BY key, read
+    from the GROUP BY items, never from the select list's order; None when
+    an output selects no exact key. `key_inputs[i]` is the input value class
+    that key compares, or None (a computed key, or no such input key law).
+    The outputs of one key are one value class. The groups are a key when
+    every GROUP BY key is selected. An input key whose every class one
+    selected GROUP BY key compares is a key too, of its own strength: each
+    of its values (non-NULL ones for a LAX key) lies in one input row, so in
+    one group. Both rest on the same grouping authority, as the groups'
+    dependency on their source rows (by a strict input key) does.
+    """
+
+    if members is None or len({id(item) for group in members for item in group}) != sum(
+        len(group) for group in members
+    ):
+        return _singleton_classes(output, fields), ()
+    key_classes = tuple(
+        ProjectIROutputValueClass(output=output, members=group)
+        if group
+        and group[0].evidence.resolved_type.kind
+        is not ProjectResolvedTypeKind.NESTED_RELATION
+        else None
+        for group in members
+    )
+    grouped = {id(item) for group in members for item in group}
+    classes = tuple(
+        sorted(
+            (
+                *(item for item in key_classes if item is not None),
+                *_singleton_classes(
+                    output, tuple(item for item in fields if id(item) not in grouped)
+                ),
+            ),
+            key=lambda item: item.members[0].field_position,
+        )
+    )
+    keys: list[ProjectIROutputCandidateKey] = []
+    if key_classes and all(item is not None for item in key_classes):
+        keys.append(
+            ProjectIROutputCandidateKey(
+                output=output,
+                determinants=tuple(
+                    item for item in classes if any(item is key for key in key_classes)
+                ),
+                strength=ProjectRowUniquenessStrength.STRICT,
+                supports=supports,
+            )
+        )
+    for key in incoming.keys:
+        chosen: list[ProjectIROutputValueClass] = []
+        for determinant in key.determinants:
+            image = next(
+                (
+                    item
+                    for item, source in zip(key_classes, key_inputs, strict=True)
+                    if item is not None and source is determinant
+                ),
+                None,
+            )
+            if image is None:
+                break
+            if image not in chosen:
+                chosen.append(image)
+        else:
+            # Only a key that the groups' own key does not already give.
+            if any(
+                set(chosen) == set(item.determinants)
+                and item.strength in {ProjectRowUniquenessStrength.STRICT, key.strength}
+                for item in keys
+            ):
+                continue
+            keys.append(
+                ProjectIROutputCandidateKey(
+                    output=output,
+                    determinants=tuple(
+                        item for item in classes if any(item is c for c in chosen)
+                    ),
+                    strength=key.strength,
+                    supports=supports,
+                )
+            )
+    return classes, _frontier(tuple(keys))
+
+
 def _frontier(keys: tuple[ProjectIROutputCandidateKey, ...]):
     merged: list[ProjectIROutputCandidateKey] = []
     for key in keys:
@@ -524,7 +634,7 @@ def _frontier(keys: tuple[ProjectIROutputCandidateKey, ...]):
                 item
                 for item in merged
                 if item.output is key.output
-                and item.determinants == key.determinants
+                and set(item.determinants) == set(key.determinants)
                 and item.strength is key.strength
             ),
             None,
@@ -535,7 +645,7 @@ def _frontier(keys: tuple[ProjectIROutputCandidateKey, ...]):
             supports = (*existing.supports, *key.supports)
             merged[merged.index(existing)] = ProjectIROutputCandidateKey(
                 output=key.output,
-                determinants=key.determinants,
+                determinants=existing.determinants,
                 strength=key.strength,
                 supports=supports,
             )
@@ -822,6 +932,55 @@ def _source_seed(origins, output, classes):
     )
 
 
+def _group_key_members(context, fields, incoming):
+    """Each GROUP BY key's selected outputs and compared input class, read
+    from the grouped finalization's projections as the query-block IR reads
+    them; no members when an output selects no exact key."""
+
+    readiness = context.readiness
+    keys = tuple(
+        fact.target_occurrence
+        for fact in readiness.dependency_facts
+        if fact.kind is ProjectRelationClauseDependencyKind.GROUP_KEY_INPUT
+    )
+    key_inputs = tuple(
+        next(
+            (
+                item
+                for item in incoming.value_classes
+                if any(member.evidence is key.key_field for member in item.members)
+            ),
+            None,
+        )
+        for key in keys
+    )
+    members: list[list[ProjectIROutputFieldOccurrence]] = [[] for _ in keys]
+    for member in fields:
+        if member.evidence.result_role is not ProjectRowResultRole.GROUP_KEY:
+            continue
+        items = tuple(
+            fact.item
+            for fact in context.semantic_facts.select_facts
+            if fact.field is member.evidence
+        )
+        projected = tuple(
+            key
+            for item, key in readiness.finalization.group_projections
+            if len(items) == 1 and item is items[0]
+        )
+        index = tuple(
+            position
+            for position, key in enumerate(keys)
+            if len(projected) == 1
+            and key.item is projected[0].item
+            and key.key_field is projected[0].key_field
+        )
+        if len(index) != 1:
+            return None, key_inputs
+        members[index[0]].append(member)
+    return tuple(tuple(group) for group in members), key_inputs
+
+
 def build_project_ir_relational_property_stage(
     origins: ProjectGrainOriginSet,
     verification: ProjectIRVerificationResult,
@@ -890,22 +1049,9 @@ def build_project_ir_relational_property_stage(
                             dependents=incoming.grain.active,
                         )
                     )
-                visible = (
-                    classes[: len(context.group_keys)]
-                    if len(classes) >= len(context.group_keys)
-                    else ()
-                )
-                keys = (
-                    (
-                        ProjectIROutputCandidateKey(
-                            output=output,
-                            determinants=visible,
-                            strength=ProjectRowUniquenessStrength.STRICT,
-                            supports=(context, origin),
-                        ),
-                    )
-                    if visible
-                    else ()
+                members, key_inputs = _group_key_members(context, fields, incoming)
+                classes, keys = grouped_key_classes(
+                    output, fields, members, key_inputs, incoming, (context, origin)
                 )
                 state = ProjectGrainBasisState.FACTORIZED
             else:
@@ -1321,6 +1467,9 @@ def transfer_set_properties(
         operation=operation,
         uses=operation.uses,
         fields=fields,
+        subset_factor=ProjectSetGrainFactorIdentity(origin=origin)
+        if origin.factor is None
+        else None,
     )
 
 
@@ -1333,8 +1482,14 @@ def transfer_resolved_set_properties(
     operation,
     uses,
     fields=None,
+    subset_factor=None,
 ) -> ProjectIROutputRelationalProperties:
-    """The same positional key/FD/grain kernel after resolved SET admission."""
+    """The same positional key/FD/grain kernel after resolved SET admission.
+
+    An INTERSECT or EXCEPT ALL keeps its left input's grain when a strict
+    key identifies each left row. Without one, which of two equal left rows
+    survives is no fact, so its rows are their own domain (`subset_factor`),
+    as a UNION ALL's are."""
     fields = _field_occurrences(output) if fields is None else fields
     if len(inputs) != len(uses) or any(len(p.fields) != len(fields) for p in inputs):
         raise ValueError("Set property transfer requires every exact positional input.")
@@ -1426,6 +1581,16 @@ def transfer_resolved_set_properties(
             origin_set=origin,
             witness=(operation, inputs[0]),
         )
+    elif left.state is ProjectGrainBasisState.FACTORIZED and subset_factor is not None:
+        grain = ProjectIRProvidedIntrinsicGrain(
+            output=output,
+            state=ProjectGrainBasisState.FACTORIZED,
+            factors=(ProjectGrainDomainFactor(identity=subset_factor),),
+            active=(subset_factor,),
+            dependencies=(),
+            origin_set=origin,
+            witness=operation,
+        )
     else:
         grain = ProjectIRProvidedIntrinsicGrain(
             output=output,
@@ -1445,6 +1610,27 @@ def transfer_resolved_set_properties(
         fd_index=_compile_output_fd_index(output, classes, retained_fds),
         grain=grain,
     )
+
+
+def with_distinct_row_key(
+    properties: ProjectIROutputRelationalProperties, support: object
+) -> ProjectIROutputRelationalProperties:
+    """A SELECT DISTINCT output keeps no two equal rows, so its complete row
+    is a key; a nested field has no equality, so it leaves no such key."""
+
+    if not properties.value_classes or any(
+        item.evidence.resolved_type.kind is ProjectResolvedTypeKind.NESTED_RELATION
+        for item in properties.fields
+    ):
+        return properties
+    key = ProjectIROutputCandidateKey(
+        output=properties.output,
+        determinants=properties.value_classes,
+        strength=ProjectRowUniquenessStrength.STRICT,
+        supports=(support,),
+    )
+    keys = _frontier((*properties.keys, key))
+    return properties if keys == properties.keys else replace(properties, keys=keys)
 
 
 def distinct_output_grain(

@@ -76,6 +76,7 @@ from pietto._project.project_grain import (
     ProjectGrainOriginKind,
     ProjectGroupedGrainFactorIdentity,
     ProjectJoinGrainFactorIdentity,
+    ProjectSetGrainFactorIdentity,
 )
 from pietto._project.project_ir import (
     _declaration_identity,
@@ -109,6 +110,7 @@ from pietto._project.project_ir_properties import (
 )
 from pietto._project.project_ir_relational_properties import (
     ProjectIROutputRelationalProperties,
+    historical_select_source,
 )
 from pietto._project.project_ir_verification import (
     _verify_cross_relation_endpoints,
@@ -2127,19 +2129,14 @@ def _historical_projection_class_signatures(
     assigned: set[int] = set()
     output_count = len(entry.active_output.row_shape.fields)
     for fact in semantic.select_facts:
-        if (
-            fact.selected_output_ordinal >= output_count
-            or len(fact.references) != 1
-            or type(fact.item.expression) not in {NameExpr, DottedNameExpr}
-        ):
+        if fact.selected_output_ordinal >= output_count:
             continue
-        reference = fact.references[0]
+        sources = historical_select_source(fact, semantic)
         matches = tuple(
             position
             for position, value_class in enumerate(incoming.value_classes)
             if any(
-                reference.input_field is member.evidence
-                or fact.field is member.evidence
+                any(source is member.evidence for source in sources)
                 for member in value_class.members
             )
         )
@@ -2203,7 +2200,9 @@ def _frontier_key_signatures(
 ) -> tuple[_KeySignature, ...]:
     merged: list[_KeySignature] = []
     for value in values:
-        if value not in merged:
+        if not any(
+            set(item[0]) == set(value[0]) and item[1] is value[1] for item in merged
+        ):
             merged.append(value)
     retained: list[_KeySignature] = []
     for position, key in enumerate(merged):
@@ -2248,19 +2247,14 @@ def _mapped_class_signatures(
         elif type(owner_entry) is ProjectIRReboundExistingOutput:
             semantic = owner_entry.rebuilt_fragment.semantic_facts
             for fact in semantic.select_facts:
-                if (
-                    fact.selected_output_ordinal >= output_count
-                    or len(fact.references) != 1
-                    or type(fact.item.expression) not in {NameExpr, DottedNameExpr}
-                ):
+                if fact.selected_output_ordinal >= output_count:
                     continue
-                reference = fact.references[0]
+                sources = historical_select_source(fact, semantic)
                 matches = tuple(
                     position
                     for position, value_class in enumerate(incoming.value_classes)
                     if any(
-                        reference.input_field is member.evidence
-                        or fact.field is member.evidence
+                        any(source is member.evidence for source in sources)
                         for member in value_class.members
                     )
                 )
@@ -2375,8 +2369,9 @@ def _expected_imaged_key_fd_signatures(
 def _group_key_positions(
     properties: ProjectIROutputRelationalProperties,
     context: ProjectIRQueryBlockAggregateEvaluationContext,
-) -> tuple[int, ...] | None:
-    """Independently check determinant authority and its visible occurrence image."""
+) -> tuple[tuple[int, ...], ...] | None:
+    """Independently check determinant authority and its visible occurrence
+    image: the output positions that select each GROUP BY key."""
     readiness = None
     basis = context.semantic_basis
     if type(basis) is ProjectConcreteJoinedAggregation:
@@ -2480,8 +2475,7 @@ def _group_key_positions(
         a is not b for a, b in zip(context.aggregate_outputs, outputs)
     ):
         return None
-    covered = set()
-    positions = []
+    positions: list[list[int]] = [[] for _ in keys]
     for position, row_field in enumerate(properties.output.row_shape.fields):
         if row_field.evidence.result_role is not ProjectRowResultRole.GROUP_KEY:
             continue
@@ -2513,9 +2507,52 @@ def _group_key_positions(
             if len(selections) != 1 or id(selections[0].item) not in selected:
                 return None
             index = selected[id(selections[0].item)]
-        covered.add(index)
-        positions.append(position)
-    return tuple(positions) if len(covered) == len(keys) else ()
+        positions[index].append(position)
+    return tuple(tuple(group) for group in positions)
+
+
+def _group_key_input_positions(context, incoming) -> tuple[int | None, ...] | None:
+    """Independently: the input position each GROUP BY key of a no-JOIN
+    grouped body compares; None for a computed key and for every key of a
+    JOIN query."""
+    basis = context.semantic_basis
+    if isinstance(basis, ProjectConcreteJoinedAggregation):
+        return tuple(None for _ in basis.group_keys)
+    readiness = (
+        basis.aggregate_readiness
+        if isinstance(basis, ProjectConcreteNoJoinReplay)
+        else basis.aggregate_grouped_clause_readiness
+    )
+    if readiness is None:
+        return None
+    values: list[int | None] = []
+    for fact in readiness.dependency_facts:
+        if fact.kind is not ProjectRelationClauseDependencyKind.GROUP_KEY_INPUT:
+            continue
+        matches = [
+            item.field_position
+            for item in incoming.fields
+            if item.evidence is fact.target_field
+        ]
+        if len(matches) > 1:
+            return None
+        values.append(matches[0] if matches else None)
+    return tuple(values)
+
+
+def _grouped_class_signatures(
+    groups: tuple[tuple[int, ...], ...], count: int, nested: set[int]
+) -> tuple[tuple[int, ...], ...]:
+    """One class per GROUP BY key holding every output that selects it."""
+    grouped = {position for group in groups for position in group}
+    values = [group for group in groups if group and group[0] not in nested]
+    values.extend(
+        (position,)
+        for position in range(count)
+        if position not in grouped and position not in nested
+    )
+    values.sort(key=min)
+    return tuple(values)
 
 
 def _group_input_has_key(context, incoming, root) -> bool | None:
@@ -2643,27 +2680,68 @@ def _group_properties_valid(
         return False
     origin = origin_matches[0]
     if context.mode is ProjectJoinedAggregationMode.GROUPED:
-        positions = _group_key_positions(properties, context)
-        if positions is None:
+        groups = _group_key_positions(properties, context)
+        sources = _group_key_input_positions(context, incoming)
+        if (
+            groups is None
+            or sources is None
+            or len(sources) != len(groups)
+            or len({p for g in groups for p in g}) != sum(map(len, groups))
+        ):
             return False
-        if set(positions) & _nested_positions(properties):
-            # A nested GROUP BY key (D73.05) is in no value class, so no
-            # candidate key or FD names the groups.
-            positions = ()
-        key = ((positions, ProjectRowUniquenessStrength.STRICT),) if positions else ()
-        expected_fds = (
-            (
-                positions,
-                tuple(
-                    position
-                    for position in range(len(properties.value_classes))
-                    if position not in positions
-                ),
-                ProjectRowUniquenessStrength.STRICT,
-            ),
+        nested = _nested_positions(properties)
+        signatures = _grouped_class_signatures(groups, len(properties.fields), nested)
+        # A nested GROUP BY key (D73.05) is in no value class, so no
+        # candidate key or FD names the groups.
+        images = tuple(
+            signatures.index(group) if group and group[0] not in nested else None
+            for group in groups
         )
-        expected_fds = (
-            tuple(item for item in expected_fds if item[1]) if positions else ()
+        candidates: list[_KeySignature] = []
+        if images and all(image is not None for image in images):
+            candidates.append(
+                (
+                    tuple(sorted({cast(int, image) for image in images})),
+                    ProjectRowUniquenessStrength.STRICT,
+                )
+            )
+        for input_key in incoming.keys:
+            chosen: list[int] = []
+            for determinant in input_key.determinants:
+                image = next(
+                    (
+                        image
+                        for image, source in zip(images, sources, strict=True)
+                        if image is not None
+                        and source is not None
+                        and any(
+                            member.field_position == source
+                            for member in determinant.members
+                        )
+                    ),
+                    None,
+                )
+                if image is None:
+                    break
+                if image not in chosen:
+                    chosen.append(image)
+            else:
+                candidates.append((tuple(sorted(chosen)), input_key.strength))
+        key = _frontier_key_signatures(tuple(candidates))
+        expected_fds = tuple(
+            dict.fromkeys(
+                (
+                    determinants,
+                    tuple(
+                        position
+                        for position in range(len(signatures))
+                        if position not in determinants
+                    ),
+                    strength,
+                )
+                for determinants, strength in key
+                if len(determinants) < len(signatures)
+            )
         )
         input_has_key = _group_input_has_key(context, incoming, root)
         if input_has_key is None:
@@ -2774,9 +2852,20 @@ def _expected_class_signatures(
     kind: ProjectIRLogicalOperatorKind | ProjectIRQueryBlockOperatorExtensionKind,
     incoming: ProjectIROutputRelationalProperties,
     output: ProjectIROutputRelationalProperties,
+    context: ProjectIRQueryBlockAggregateEvaluationContext | None = None,
 ) -> tuple[tuple[int, ...], ...]:
     if kind is ProjectIRLogicalOperatorKind.GROUP_AGGREGATE:
-        signatures = tuple((position,) for position in range(len(output.fields)))
+        groups = (
+            None
+            if context is None
+            or context.mode is not ProjectJoinedAggregationMode.GROUPED
+            else _group_key_positions(output, context)
+        )
+        signatures = (
+            tuple((position,) for position in range(len(output.fields)))
+            if groups is None
+            else _grouped_class_signatures(groups, len(output.fields), set())
+        )
     elif kind is ProjectIRLogicalOperatorKind.FINAL_PROJECTION:
         if type(entry) is ProjectIRCompletedQueryBlockOutput:
             signatures = _query_projection_class_signatures(entry, incoming)
@@ -2824,6 +2913,17 @@ def _properties_are_imaged(
     if kind is ProjectIRQueryBlockOperatorExtensionKind.DISTINCT:
         if not isinstance(entry, ProjectIRCompletedQueryBlockOutput):
             return False
+        # Independently: a SELECT DISTINCT row with no nested field is a key.
+        if output.value_classes and not _nested_positions(output):
+            expected_keys = _frontier_key_signatures(
+                (
+                    *expected_keys,
+                    (
+                        tuple(range(len(output.value_classes))),
+                        ProjectRowUniquenessStrength.STRICT,
+                    ),
+                )
+            )
         distinct = entry.semantic_entry.row_domain.distinct
         if distinct is None:
             return False
@@ -2890,6 +2990,9 @@ def _verify_properties(
                 kind=kind,
                 incoming=current,
                 output=output,
+                context=_operator_context(entry, operator)
+                if kind is ProjectIRLogicalOperatorKind.GROUP_AGGREGATE
+                else None,
             )
             if _class_signatures(output) != class_signatures:
                 _record(
@@ -4988,11 +5091,18 @@ def _verify_set_operations(
                 key.strength is ProjectRowUniquenessStrength.STRICT
                 for key in inputs[0].keys
             )
+            # Independently: a keyless subset of a factorized input is its
+            # own row domain.
+            fresh = (
+                not global_input
+                and not retained
+                and left.state is ProjectGrainBasisState.FACTORIZED
+            )
             expected_state = (
                 ProjectGrainBasisState.GLOBAL
                 if global_input
                 else ProjectGrainBasisState.FACTORIZED
-                if retained
+                if retained or fresh
                 else ProjectGrainBasisState.UNKNOWN
             )
             valid = valid and result.grain.state is expected_state
@@ -5001,6 +5111,19 @@ def _verify_set_operations(
                     valid
                     and not result.grain.factors
                     and not result.grain.active
+                    and not result.grain.dependencies
+                )
+            elif fresh:
+                active = result.grain.active
+                valid = (
+                    valid
+                    and len(active) == 1
+                    and type(active[0]) is ProjectSetGrainFactorIdentity
+                    and active[0].origin is origin
+                    and _same_objects(
+                        tuple(factor.identity for factor in result.grain.factors),
+                        active,
+                    )
                     and not result.grain.dependencies
                 )
             else:
@@ -5530,6 +5653,22 @@ def verify_compiled_property_laws(root):
             keys, fds = _expected_imaged_key_fd_signatures(
                 incoming=incoming, output=actual, images=images
             )
+            if (
+                kind == "result"
+                and record.get("distinct")
+                and actual.value_classes
+                and not _nested_positions(actual)
+            ):
+                # Independently: a SELECT DISTINCT row is a key.
+                keys = _frontier_key_signatures(
+                    (
+                        *keys,
+                        (
+                            tuple(range(len(actual.value_classes))),
+                            ProjectRowUniquenessStrength.STRICT,
+                        ),
+                    )
+                )
             if kind == "result" and record.get("distinct"):
                 factor_kind = (
                     None
@@ -5568,6 +5707,34 @@ def verify_compiled_property_laws(root):
                 if count and not nested
                 else ()
             )
+            if count and not nested and record.get("risk_law") != "current":
+                # Independently: a no-JOIN body's strict input key whose every
+                # class a GROUP BY key compares is a key of the groups.
+                sources = tuple(
+                    records[records[a].get("port")].get("ordinal")
+                    for a in record.get("keys")
+                )
+                for unique in incoming.keys:
+                    chosen = []
+                    for determinant in unique.determinants:
+                        index = next(
+                            (
+                                i
+                                for i, source in enumerate(sources)
+                                if any(
+                                    m.field_position == source
+                                    for m in determinant.members
+                                )
+                            ),
+                            None,
+                        )
+                        if index is None:
+                            break
+                        if index not in chosen:
+                            chosen.append(index)
+                    else:
+                        keys = (*keys, (tuple(sorted(chosen)), unique.strength))
+                keys = _frontier_key_signatures(keys)
             fds = key_fds(keys, len(actual.value_classes))
             if count:
                 factor = base_grain(
@@ -5674,8 +5841,20 @@ def verify_compiled_property_laws(root):
                     )
                     else ProjectGrainBasisState.UNKNOWN
                 )
-                need(actual.grain.state is expected_state, "PROPERTY_SET_GRAIN")
-                if expected_state is ProjectGrainBasisState.GLOBAL:
+                # A keyless subset of a factorized input is its own row domain.
+                fresh = (
+                    expected_state is ProjectGrainBasisState.UNKNOWN
+                    and left.state is ProjectGrainBasisState.FACTORIZED
+                )
+                if fresh:
+                    base_grain(
+                        operator,
+                        ProjectGrainFactorKind.SET_DOMAIN,
+                        ProjectGrainBasisState.FACTORIZED,
+                    )
+                    need(not actual.grain.dependencies, "PROPERTY_SET_DEPENDENCIES")
+                elif expected_state is ProjectGrainBasisState.GLOBAL:
+                    need(actual.grain.state is expected_state, "PROPERTY_SET_GRAIN")
                     need(
                         not actual.grain.active
                         and not actual.grain.factors
@@ -5683,6 +5862,7 @@ def verify_compiled_property_laws(root):
                         "PROPERTY_SET_GLOBAL",
                     )
                 else:
+                    need(actual.grain.state is expected_state, "PROPERTY_SET_GRAIN")
                     need(
                         actual.grain.factors == left.factors
                         and actual.grain.dependencies == left.dependencies
