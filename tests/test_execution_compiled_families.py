@@ -4104,7 +4104,9 @@ def test_a_proved_grouped_key_keeps_its_sql(tmp_path, name):
         (target, name)
         for target in ("postgres", "mysql")
         for name in DERIVED_JOINS
-        if target == "postgres" or not {"full", "computed"} & set(name.split("_"))
+        # MySQL has no FULL JOIN and blocks computed_grouped_counts (PIE-B1002).
+        if target == "postgres"
+        or not ("full" in name or name == "computed_grouped_counts")
     ],
 )
 def test_joins_onto_derived_inputs_replay_their_live_facts(tmp_path, target, name):
