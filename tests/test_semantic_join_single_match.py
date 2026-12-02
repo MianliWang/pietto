@@ -491,6 +491,45 @@ def test_effective_right_proofs_use_real_tail_producers(
     assert checked.ok
 
 
+@pytest.mark.parametrize("beside", (False, True))
+@pytest.mark.parametrize("hops", (1, 2))
+def test_a_reader_of_a_global_query_bounds_a_join_onto_it(
+    tmp_path: Path, hops: int, beside: bool
+) -> None:
+    """A query that reads a global aggregate, itself or through another
+    reader, has at most one row, so a JOIN onto it matches at most one row,
+    whether or not another query joins the aggregate itself, as the
+    compiled replay proves (before: proved only beside such a JOIN, which
+    replays the readers, and legal_unproved alone)."""
+
+    source = BASE + (
+        "query totals:\n    from rhs\n    select:\n        n = count()\n"
+        "query reader1:\n    from totals\n    select:\n        n\n"
+        "query reader2:\n    from reader1\n    select:\n        n\n"
+        f"query result:\n    from lhs\n    let r = reader{hops}\n"
+        "    inner join r on True\n    select:\n        id = lhs.id\n"
+    )
+    if beside:
+        source += (
+            "query other:\n    from lhs\n    let t = totals\n"
+            "    left join t on True\n    select:\n        id = lhs.id\n"
+        )
+    original = _completed(tmp_path, source)
+    assert original.ok, original.diagnostics
+    checked = with_project_single_match_requests(original, (_request(original),))
+    (entry,) = checked.single_matches.entries
+    assert entry.state is ProjectSingleMatchState.PROVED
+    (proof,) = entry.proofs
+    assert proof.kind is ProjectSingleMatchProofKind.RIGHT_GLOBAL
+    names = [
+        item.owner.definition.name
+        for root in proof.roots
+        for item in original.effective_outputs.entries
+        if root is item
+    ]
+    assert names == [f"reader{i}" for i in range(hops, 0, -1)] + ["totals"]
+
+
 @pytest.mark.parametrize("limited", (False, True))
 def test_real_unknown_right_grain_is_not_a_row_count_proof(
     tmp_path: Path, limited: bool

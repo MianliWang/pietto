@@ -167,6 +167,24 @@ def _right_proofs(
                     limit = None
                 else:
                     retained.append(operators[0])
+            # A historical global aggregate has at most one row, as a
+            # completed one does.
+            aggregates = tuple(
+                operator
+                for operator in entry.fragment.logical_stage.operators
+                if operator.kind is ProjectIRLogicalOperatorKind.GROUP_AGGREGATE
+            )
+            if (
+                len(aggregates) == 1
+                and isinstance(definition, (TableDef, QueryDef))
+                and definition.group_by_clause is None
+            ):
+                proofs.append(
+                    ProjectSingleMatchProof(
+                        kind=ProjectSingleMatchProofKind.RIGHT_GLOBAL,
+                        roots=(*retained, aggregates[0]),
+                    )
+                )
         if isinstance(limit, ProjectRelationLimit) and limit.row_count_upper_bound <= 1:
             proofs.append(
                 ProjectSingleMatchProof(
@@ -174,6 +192,27 @@ def _right_proofs(
                     roots=(*retained, limit),
                 )
             )
+        if isinstance(entry, ProjectExistingEffectiveOutput):
+            # A historical relation without an aggregate reads the rows of
+            # its one FROM relation, as a no-JOIN replay does.
+            upstream = (
+                ()
+                if any(
+                    operator.kind is ProjectIRLogicalOperatorKind.GROUP_AGGREGATE
+                    for operator in entry.fragment.logical_stage.operators
+                )
+                or len(entry.dependencies) != 1
+                else tuple(
+                    item
+                    for item in root.entries
+                    if item.owner is entry.dependencies[0].target
+                )
+            )
+            if len(upstream) != 1:
+                break
+            entry = upstream[0]
+            retained.append(entry)
+            continue
         if (
             not isinstance(entry, ProjectCompletedEffectiveOutput)
             or not isinstance(entry.root, ProjectConcreteNoJoinReplay)
