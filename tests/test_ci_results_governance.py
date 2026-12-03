@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -368,6 +369,31 @@ def test_two_of_three_comparable_history_and_topology_domain_patch_drift():
             result["status"] == "INSUFFICIENT_EVIDENCE"
             and result["history_comparisons"][0]["differences"]
         )
+
+
+def test_group_drift_names_changed_files_not_parts_dealt_to_other_shards():
+    def split(*parts):
+        runtime = history_sample(0)["runtimes"]["3.13"]
+        runtime["shards"] = [shard(f"general-runtime-{i}") for i in (1, 2, 3)]
+        for part, (a, b) in zip(runtime["shards"], parts):
+            part["groups"] = {
+                "tests/test_a.py": {"count": 3, "sha256": a * 64},
+                "tests/test_b.py": {"count": 2, "sha256": b * 64},
+            }
+        return runtime
+
+    current, previous = history_sample(4), history_sample(3)
+    # A node added before both files deals their parts one shard on; only
+    # test_b.py's own nodes changed.
+    previous["runtimes"]["3.13"] = split("ad", "be", "cf")
+    current["runtimes"]["3.13"] = split("cf", "ad", "b0")
+    (comparison,) = w.analyze(current, [previous], ci.POLICY["thresholds"])[
+        "history_comparisons"
+    ]
+    assert comparison["membership_drift"]["3.13"]["changed_groups"] == [
+        "tests/test_b.py"
+    ]
+    assert comparison["membership_drift"]["3.12"]["changed_groups"] == []
 
 
 def test_slow_correct_workload_only_suggests_review_and_preserves_selection():
@@ -850,6 +876,7 @@ def test_history_adapter_checks_raw_provenance_and_is_bounded(monkeypatch):
         calls.append(path)
         assert token == "test-only-token"
         if path.endswith("/artifacts/123/zip"):
+            w.require(len(raw) <= limit, "HTTP byte/time limit exceeded")
             return raw
         if "/artifacts?" in path:
             return w.canonical({"artifacts": [artifact]})
@@ -905,6 +932,100 @@ def test_history_adapter_checks_raw_provenance_and_is_bounded(monkeypatch):
     assert (
         provenance["rejected"][-1]["reason"] == "HISTORY_READ_OR_VALIDATION_UNAVAILABLE"
     )
+    # A workflow report holds three runtime summaries of up to 1 MiB each: it
+    # is read beyond 1 MiB and refused only beyond that composed bound.
+    for padding, accepted in (
+        (w.MAX_HEALTH_BYTES, True),
+        (w.MAX_WORKFLOW_HEALTH_BYTES, False),
+    ):
+        value["assessment"]["history_comparisons"] = [{"padding": "x" * padding}]
+        raw = w.canonical(value)
+        artifact["size_in_bytes"] = len(raw)
+        artifact["digest"] = "sha256:" + hashlib.sha256(raw).hexdigest()
+        records, _, _ = w.fetch_history(context, "test-only-token", ci.POLICY)
+        assert bool(records) is accepted
+
+
+def test_workflow_health_is_written_and_verified_within_its_composed_bound(
+    tmp_path, monkeypatch, capsys
+):
+    import hashlib
+
+    value = complete_history_fixture()
+    for name in (
+        "GITHUB_REPOSITORY",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_REF_NAME",
+        "GITHUB_STEP_SUMMARY",
+        "CI_HEALTH_TOKEN",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    context = value["runtimes"]["3.13"]["context"]
+    monkeypatch.setattr(ci, "runtime_context", lambda *args: dict(context))
+    monkeypatch.setattr(ci, "readiness_inputs", lambda: ("a" * 64, "b" * 64))
+    summaries = tmp_path / "summaries"
+    for py, runtime in value["runtimes"].items():
+        w.write_json(summaries / f"ci-health-37-1-{py}-summary.json", runtime)
+    python = f"{sys.version_info.major}.{sys.version_info.minor}"
+    analyze = w.analyze
+
+    def health(padding):
+        # A large assessment stands in for history comparisons beside the
+        # three runtime summaries, each of up to 1 MiB.
+        monkeypatch.setattr(
+            w,
+            "analyze",
+            lambda *args: {
+                **analyze(*args),
+                "history_comparisons": [{"padding": "x" * padding}],
+            },
+        )
+        report = tmp_path / f"workflow-{padding}.json"
+        code = ci.main(
+            [
+                "health",
+                "--python",
+                python,
+                "--report",
+                str(report),
+                "--health-dir",
+                str(summaries),
+                "--compiler-status",
+                "success",
+                "--target-status",
+                "success",
+            ]
+        )
+        return code, report
+
+    def artifact(report):
+        return ci.main(
+            [
+                "artifact",
+                "--python",
+                python,
+                "--report",
+                str(report),
+                "--artifact-id",
+                "1",
+                "--artifact-digest",
+                hashlib.sha256(report.read_bytes()).hexdigest(),
+            ]
+        )
+
+    code, report = health(w.MAX_HEALTH_BYTES)
+    assert code == 0 and report.stat().st_size > w.MAX_HEALTH_BYTES
+    assert artifact(report) == 0
+    code, refused = health(w.MAX_WORKFLOW_HEALTH_BYTES)
+    assert code == 1 and not refused.exists()
+    assert "report exceeds byte limit" in capsys.readouterr().err
+    value = json.loads(report.read_bytes())
+    value["assessment"]["history_comparisons"] = [
+        {"padding": "x" * w.MAX_WORKFLOW_HEALTH_BYTES}
+    ]
+    refused.write_bytes(w.canonical(value))
+    assert artifact(refused) == 1
+    assert "health exceeds its byte bound" in capsys.readouterr().err
 
 
 def test_mandatory_current_raw_transport_fails_on_digest_or_context_drift(

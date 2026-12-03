@@ -80,7 +80,8 @@ runtime及明确standalone/forward/reverse/native目的不是重复。只有acqu
 
 ## advisory health、历史与信任
 
-health v1每份≤1MiB、30日retention，独立于coverage/receipts。包含context、policy/topology、patch、
+partition与runtime health v1每份≤1MiB；workflow汇总逐字包含各Python的runtime summary，上限是它们的上限之和
+再加1MiB（共4MiB）。30日retention，独立于coverage/receipts。包含context、policy/topology、patch、
 实际可用child-domain、runner image/OS/arch、worker数、node/group counts、scheduler、elapsed/startup、
 worker phase sums/finish spread、bounded slow nodes/groups、managed production与完整性。可选CPU/memory缺失为null。
 phase时长包含等待/child/preparation，不当CPU；finish spread只筛查，必须同时呈现粒度和任务数。
@@ -95,7 +96,9 @@ completed success、attempt1的health。PR不入trusted history；集成主机�
 raw长度/digest/schema/context先验证；不执行、
 不加载其配置；过期/失败则记录不足证据，不循环抓取。首轮无history正常；R1仅标记旧reference，不伪造v1health。
 数值历史建议至少最近3个可比样本中2个；structural observation可立即建议review。policy/topology/runner/
-patch/child-domain差异与test-set/group drift显式呈现，不能虚构按节点数归一化。
+patch/child-domain差异与test-set/group drift显式呈现，不能虚构按节点数归一化。group drift逐文件比较它在各分片的
+成员digest集合：负载拉平后分片按轮次分发一个文件的节点，前面增删节点只让未变文件的部分换分片，不算drift；
+拉平前分发的文件可能被重新切分，照实列为drift（只多报，不漏报）。
 
 job elapsed、test elapsed、依赖关键路径、queue与job sum分开；当前run尚未结束或API不可用时cost为partial，
 不能用已完成jobs之和假装完整成本。历史完整run可由只读API补足真实job成本。所有Markdown/labels escaped，

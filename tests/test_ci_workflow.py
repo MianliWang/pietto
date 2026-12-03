@@ -910,6 +910,7 @@ def test_qualified_job_runs_on_uv_cpython_under_both_qualified_classes() -> None
         "run: uv run python scripts/ci_validation.py check-qualified --python 3.13\n",
         "uv run pytest -n 4 --dist=loadfile ",
         "--pietto-storage-class=qualified --pietto-sqlite-class=qualified",
+        "-o faulthandler_timeout=300 ",
         '--junitxml "$RUNNER_TEMP/qualified.xml"',
         'check-qualified --python 3.13 \\\n            --junit "$RUNNER_TEMP/qualified.xml"\n',
         'run: uv run python scripts/package_smoke.py --dist-dir "$RUNNER_TEMP/dist"\n',

@@ -25,6 +25,9 @@ READINESS_FORMAT = "pietto.arrow-readiness.v1"
 MAX_HEALTH_BYTES = 1024 * 1024
 # The CPython runtimes of natural CI, each with its own completion context.
 PYTHONS = ("3.12", "3.13", "3.14")
+# A workflow report holds each runtime's summary verbatim, each within
+# MAX_HEALTH_BYTES, and its own assessment and history within one more.
+MAX_WORKFLOW_HEALTH_BYTES = (len(PYTHONS) + 1) * MAX_HEALTH_BYTES
 # Natural CI's job on uv's CPython 3.13.13 under the qualified classes
 # (PL.108); it needs no job and no job needs it.
 QUALIFIED_JOB = "Qualified 3.13"
@@ -490,6 +493,18 @@ def group_members(nodes: list[str]) -> dict[str, dict[str, Any]]:
         name: {"count": len(ids), "sha256": digest(sorted(ids))}
         for name, ids in sorted(groups.items())
     }
+
+
+def file_parts(shards: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Each file's group digests over the shards, sorted. Once their loads are
+    level `place` deals a split file's nodes to the shards in turn, so a node
+    added or removed before it moves its unchanged parts to other shards; a
+    file dealt before that can be split anew and then shows as drift."""
+    parts: dict[str, list[str]] = {}
+    for shard in shards:
+        for name, group in shard["groups"].items():
+            parts.setdefault(name, []).append(group["sha256"])
+    return {name: sorted(digests) for name, digests in parts.items()}
 
 
 def managed_observations(
@@ -1298,16 +1313,8 @@ def analyze(
         for py, runtime in current["runtimes"].items():
             older = previous["runtimes"].get(py)
             if older:
-                before = {
-                    name: group
-                    for s in older["shards"]
-                    for name, group in s["groups"].items()
-                }
-                after = {
-                    name: group
-                    for s in runtime["shards"]
-                    for name, group in s["groups"].items()
-                }
+                before = file_parts(older["shards"])
+                after = file_parts(runtime["shards"])
                 drift[py] = {
                     "node_growth": runtime["coverage"]["collected"]
                     - older["coverage"]["collected"],
@@ -1909,7 +1916,9 @@ def fetch_history(context, token, policy):
                 continue
             artifact = artifacts[0]
             integer(artifact["id"], 1, 2**63 - 1, "artifact ID")
-            integer(artifact["size_in_bytes"], 1, MAX_HEALTH_BYTES, "artifact size")
+            integer(
+                artifact["size_in_bytes"], 1, MAX_WORKFLOW_HEALTH_BYTES, "artifact size"
+            )
             require(
                 artifact["workflow_run"]["id"] == run["id"]
                 and artifact["workflow_run"]["head_sha"] == run["head_sha"]
@@ -1921,7 +1930,7 @@ def fetch_history(context, token, policy):
                 + context["repository"]
                 + f"/actions/artifacts/{artifact['id']}/zip",
                 token,
-                MAX_HEALTH_BYTES,
+                MAX_WORKFLOW_HEALTH_BYTES,
                 deadline,
             )
             require(
@@ -1935,7 +1944,9 @@ def fetch_history(context, token, policy):
                 "run_id": str(run["id"]),
                 "run_attempt": 1,
             }
-            value = verify_workflow_health(json_bytes(raw), expected)
+            value = verify_workflow_health(
+                json_bytes(raw, MAX_WORKFLOW_HEALTH_BYTES), expected
+            )
             # The completed run's actual API jobs can now fill its formerly partial cost.
             old_jobs = api(prefix + str(run["id"]) + "/jobs?per_page=100")
             require(

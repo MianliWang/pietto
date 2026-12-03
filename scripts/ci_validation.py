@@ -887,7 +887,9 @@ def complete_health(args, context):
                 "explicit local history is only for bounded local reproduction"
             )
         history = [
-            workloads.verify_workflow_health(workloads.read_json(p))
+            workloads.verify_workflow_health(
+                workloads.read_json(p, workloads.MAX_WORKFLOW_HEALTH_BYTES)
+            )
             for p in args.history_file
         ]
         provenance = {
@@ -918,7 +920,7 @@ def complete_health(args, context):
     }
     value["assessment"] = workloads.analyze(value, history, POLICY["thresholds"])
     workloads.verify_workflow_health(value, identity)
-    workloads.write_json(args.report, value)
+    workloads.write_json(args.report, value, workloads.MAX_WORKFLOW_HEALTH_BYTES)
     summary_path = args.summary or (
         Path(os.environ["GITHUB_STEP_SUMMARY"])
         if os.environ.get("GITHUB_STEP_SUMMARY")
@@ -1059,8 +1061,12 @@ def main(argv: list[str] | None = None) -> int:
             elif report.get("format") == workloads.READINESS_FORMAT:
                 workloads.verify_readiness(report, context, *readiness_inputs())
             elif report.get("format") == workloads.HEALTH_FORMAT:
-                if args.report.stat().st_size > workloads.MAX_HEALTH_BYTES:
-                    raise ValueError("health exceeds 1 MiB")
+                if args.report.stat().st_size > (
+                    workloads.MAX_WORKFLOW_HEALTH_BYTES
+                    if report["kind"] == "workflow"
+                    else workloads.MAX_HEALTH_BYTES
+                ):
+                    raise ValueError("health exceeds its byte bound")
                 if report["kind"] == "workflow":
                     workloads.verify_workflow_health(report, workflow_context(context))
                 elif (

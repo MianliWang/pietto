@@ -1320,9 +1320,11 @@ jobs:
         run: uv sync --locked --extra arrow
       - name: Require CPython 3.13.13, qualified storage and the measured SQLite build
         run: uv run python scripts/ci_validation.py check-qualified --python 3.13
+      # A test still running after five minutes dumps every thread's stack.
       - name: Run storage positives and SQLite native files
         run: |
           uv run pytest -n 4 --dist=loadfile -rfEs --durations=20 --basetemp "$RUNNER_TEMP/ext4/pytest" \
+            -o faulthandler_timeout=300 \
             --pietto-storage-class=qualified --pietto-sqlite-class=qualified \
             --junitxml "$RUNNER_TEMP/qualified.xml" \
             tests/test_execution_api_job_inspection.py \
