@@ -1185,7 +1185,7 @@ declares:
 
 - a comparison of a `Float` with an `Int` (`price > 1`; write `price > 1.0`)
   or of a `Decimal` value with a literal (`amount > 1.5`);
-- `Decimal` division;
+- `Decimal` division outside a SELECT item (below);
 - `matches(...)`;
 - a nonliteral `Text` default of `lag` or `lead` (a header parameter or field);
 - `Int` arithmetic whose result is not proved to fit a signed 64-bit integer,
@@ -1197,6 +1197,42 @@ declares:
   are admitted, as they are over `my_int`, and `qty + 1` over `pg_int8` is
   admitted with the checked `bigint` rule above, while `qty + 1` over
   `my_bigint` is BLOCKED with `PIE-B1002`.
+
+A project refuses `matches(...)`, `Decimal` division and `avg`, and `round`
+of a `Float` with digits on every target:
+
+- `round(value, digits)` of a `Float`, such as `round(level, 2)` or
+  `round(avg(level), 2)`, fails `check` with `PIE-S2104` (`Invalid arguments
+  for function round: ...`), in a single file too.
+- `matches(...)` passes `check --project` and is BLOCKED with `PIE-B1003`:
+  `scalar_call_signature_not_admitted` on PostgreSQL and MySQL,
+  `duckdb_projection_not_admitted` in a SELECT item and
+  `duckdb_filter_not_admitted` in a `where` on DuckDB, and
+  `sqlite_expression_not_admitted` on SQLite.
+- A SELECT item that reads a `Decimal` quotient, such as `half = amount / 2`
+  or `ok = amount / 2 > 1`, fails `check --project` with the bare
+  `PIE-S2333`, as the quotient has no type. One elsewhere passes
+  `check --project` and is BLOCKED, such as one in a `where` test,
+  `where amount / 2 > 1`, with `PIE-B1003`: `expression_evidence_unavailable`
+  on PostgreSQL and MySQL and `duckdb_relation_shape_not_admitted` on DuckDB.
+- A grouped or whole-relation `avg` of a `Decimal` passes `check --project`
+  and is BLOCKED: `PIE-B1004` `decimal_aggregate_range_proof_missing` on
+  PostgreSQL and MySQL, `PIE-B1003` `duckdb_aggregate_not_admitted` on
+  DuckDB. In a window it is `PIE-B1004`
+  `decimal_aggregate_range_proof_missing` on PostgreSQL; MySQL refuses it as
+  every aggregate window, with `PIE-B1003`
+  `window_aggregate_approved_non_support_on_mysql`, and DuckDB as every
+  window, with `PIE-B1003` `duckdb_relation_shape_not_admitted` and
+  `duckdb_projection_not_admitted`.
+- SQLite has no `Decimal` field: its contracts have no `Decimal` storage,
+  and a source with a `Decimal` field is BLOCKED with `PIE-B1003`
+  `sqlite_field_type_not_admitted` unless an earlier refusal of the
+  [order](spec/sqlite-project-v1.md#compile-refusals) comes first.
+
+In a single file PostgreSQL emits `matches(...)` as `~`, PostgreSQL and
+MySQL emit `Decimal` division and `avg` as `/` and `AVG`, and MySQL refuses
+`matches(...)`, as SQLite refuses `matches(...)`, arithmetic and a `Decimal`
+field, with `PIE-B1000`. DuckDB has no single file.
 
 On MySQL `emit-sql --project` also reports BLOCKED the `Float` forms that
 PostgreSQL emits (above): arithmetic and a sign on a `Float`

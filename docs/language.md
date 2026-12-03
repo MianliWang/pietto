@@ -842,7 +842,8 @@ None, so `type Email = Text | None` is PIE-P1000: write `type Email = Text`
 and declare `email: Email | None` where the value may be None. The retired
 spellings `T not null` and `T nullable` are PIE-P1000 too, with a suggestion
 to write `T` or `T | None`. A field of a source without a shape keeps unknown
-nullability.
+nullability. These nullability rules, Nullability v1, freeze with `0.2.3`; a
+Nullability v2 is not part of `0.2.x`.
 
 ```pietto
 type Age = Int:
@@ -914,8 +915,12 @@ value.
   a zero included (`0.0 * -2.0` and `-(0.0)` are `-0.0`, `x - x` is `0.0`). A
   result outside binary64 is not a value: project SQL on PostgreSQL fails the
   statement with SQLSTATE 22003 instead, and also fails it where a product of
-  two non-zero values rounds to zero, which Python gives as `0.0`. Project
-  SQL on MySQL fails the same statements in
+  two non-zero values rounds to zero, which Python gives as `0.0`. As for an
+  `Int` operation ([Aggregates and grouping](#aggregates-and-grouping)),
+  whether and when PostgreSQL fails such a statement depends on the
+  execution plan: a value that the plan may leave uncomputed, such as that of
+  a `let` that no output reads or of a WHERE condition beside another, need
+  not fail it. Project SQL on MySQL fails the same statements in
   [E4's cell](#mysql-float-arithmetic-cell) and
   [E4B's cells](#mysql-float-wider-cells), with error 1690 (SQLSTATE
   22003). It never returns an infinity or a wrong value. Project SQL folds
@@ -3404,7 +3409,9 @@ a sign preserves `(p, s)`. MySQL projects retain their refusal, except in
 a statement that is one of fourteen paired forms with only its names changed
 ([0.1.12](release-notes.md#decimal-and-int-arithmetic-and-signs-in-fourteen-mysql-project-forms)).
 Decimal/Float arithmetic remains PIE-S2105; this rule does not introduce a
-Decimal literal or a project Decimal division or average.
+Decimal literal or a project Decimal division or average. These exact
+numeric rules, with those of `Int` below and in
+[Aggregates and grouping](#aggregates-and-grouping), freeze with `0.2.3`.
 
 `/` follows SQL division. `Int / Int` is an `Int` truncated toward zero (`7 /
 2` is `3`, `-7 / 2` is `-3`): PostgreSQL emits `a / b`, and MySQL, whose `/`
@@ -4707,6 +4714,12 @@ The current aggregate family is:
 ```text
 count count_distinct sum avg min max stddev variance pvariance pstdev median quantile string_agg first last
 ```
+
+Each gives its finished value only: there is no public aggregate state that
+a later aggregate merges, and an aggregate inside another is PIE-S2311
+(`Nested aggregate count() is not supported`). To aggregate again, select
+the value under a name and aggregate it in a query that reads it with
+`from`.
 
 `string_agg(value, delimiter, order by key[, key ...])` accepts two Text row
 expressions and at least one internal order key. It preserves every key,
@@ -6261,7 +6274,11 @@ neighbours stated above. The style page's example, whose `amount` is non-null,
 is not T1; since `0.2.2` (MC G8) MySQL emits it, and levels above it, as the
 chains of levels stated above.
 
-GROUP BY accepts fields and `let` names that rename fields. Self-join keys
+GROUP BY accepts fields and `let` names that rename fields. The grouping
+extensions ROLLUP, CUBE and GROUPING SETS are not available:
+`group by rollup(a)` and `group by cube(a)` are PIE-P1000 at the `(`, whose
+message says that `group by` lists names, and `group by grouping sets ((a))`
+is PIE-P1000 at `sets`. Self-join keys
 such as `customers.id` and `peer.id` remain distinct; a bare and qualified
 read of the same field remain one key. SELECT aggregates must be directly
 aliased (PIE-S2313). `having` and grouped ORDER BY read their selected
@@ -6379,7 +6396,10 @@ same-shaped row or a key on the aggregated side alone does not supply the
 missing proof. Nullable keys retain their existing
 NULL-sensitive restrictions, especially after RIGHT/FULL unmatched rows.
 A project refuses such an aggregate with PIE-S2333 at the relation, naming
-the JOINs that PIE-S2381 names. A JOIN relation that also mixes an aggregate
+the JOINs that PIE-S2381 names. Neither a single file nor a project repairs
+a fan-out itself, as by aggregating an input before the JOIN: where a remedy
+applies, the message names it, such as
+`aggregate in a separate query first`. A JOIN relation that also mixes an aggregate
 with another projection without GROUP BY (PIE-S2312) reports PIE-S2381 at
 each refused aggregate after that PIE-S2312 instead, in a project as in a
 single file, also beside a refused `let:` clause or WHERE (see PIE-S2312

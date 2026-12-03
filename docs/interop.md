@@ -1,10 +1,23 @@
-# Python interoperability (alpha)
+# Python interoperability
 
 `pietto.interop` turns one open `ResultBatch` into one pandas or Polars
 DataFrame, NumPy array, SciPy CSR array or Matplotlib artist on your own Axes.
-It is an alpha interface beside `pietto.compiler` and `pietto.execution`, which
-it leaves unchanged: its names, refusals and messages may change with
-documented notes. It adds no Pietto syntax, CLI command or diagnostic code.
+It sits beside `pietto.compiler` and `pietto.execution`, which it leaves
+unchanged, and adds no Pietto syntax, CLI command or diagnostic code.
+
+From `0.2.3` this contract is frozen within `0.2.x`: the six functions of
+[Calls](#calls) and what each returns, what each admits in
+[Field admission](#field-admission), the order of [Errors](#errors), and
+the five extras of
+[Installing](#installing) with their pins. A pin moves only after the cells
+that it covers are requalified, with the move in the release notes' upgrade
+section and no change of a function or of what it returns. A function added
+later may raise a `ValueError` for a value after that order, which the six
+keep. A field nested beyond one level is not supported: each function that
+reads it refuses it with a `ValueError` that names the field and the fix
+`leave it out of the query` (F in [Refusals and fixes](#refusals-and-fixes)),
+and no Pietto query makes one, since collecting a collected field is
+PIE-S2803. `to_polars` refuses a `decimal256` field, alone or nested (E).
 
 ## From a project to a library
 

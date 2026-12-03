@@ -428,6 +428,13 @@ def test_contract_refusals(
             [("PIE-B1003", "sqlite_relation_shape_not_admitted", 12)],
         ),
         (
+            "query result:\n    let recent:\n        from orders\n"
+            "        select:\n            id\n        order by id\n"
+            "    from orders\n    select:\n        id\n"
+            "        recent_orders = collect recent\n",
+            [("PIE-B1003", "sqlite_relation_shape_not_admitted", 16)],
+        ),
+        (
             "query result:\n    from orders\n    where amount + 1 > 3\n"
             "    select:\n        id\n        s = -1\n",
             [("PIE-B1004", "int_arithmetic_range_proof_missing", 12)],

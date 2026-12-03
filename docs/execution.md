@@ -1373,8 +1373,19 @@ fit. These are result-transport bounds, not bounds on server executor memory or
 all protocol, driver or Arrow allocation costs. A parent collection is never
 split across batches.
 
-ADBC, MySQL and guarded/refined nested execution remain refused before a
-connection. Ordinary `save(..., route="postgres_rows")` preserves admitted
+`postgres_rows` is the only route of a collection. `postgres_adbc` refuses
+one before a connection with `PIE-R1003` `COLLECTION_ROUTE`. A MySQL project
+refuses every Collect read and Unnest when it is compiled (`PIE-B1003`
+`collect_not_admitted_on_target` and `unnest_not_admitted_on_target`; from
+`compile_query`, a `CompileRejected` that carries them), so `mysql_rows`
+never runs one, and a PostgreSQL query given to `mysql_rows` is `PIE-R1003`
+`PUBLIC_ROUTE_UNAVAILABLE`, as any query compiled for another dialect is.
+DuckDB and SQLite projects refuse a Collect read as a relation shape they do
+not admit (`PIE-B1003` `duckdb_relation_shape_not_admitted` with
+`duckdb_projection_not_admitted`, and `sqlite_relation_shape_not_admitted`).
+There is one collection layer: collecting a let whose field is itself
+collected is PIE-S2803, so no result holds a list inside a list. Ordinary
+`save(..., route="postgres_rows")` preserves admitted
 nested results in the existing v7 workspace, including final-flat Unnest.
 Source-free R1 and independent `verified_export` read the fixed saved checkpoint
 with the original nested schema and complete child lists. Checkpoint extents,
@@ -1382,8 +1393,11 @@ batch row limits and ACKs count top-level parent occurrences; children have no
 separate cursor or ACK. An empty capture retains its schema-bearing EOF member.
 Each exported member is verified before its first returned slice; a zero-row
 export returns no slice, and exhaustion is only the end of its local scope.
-R2/recovery, relay and nested sink effects remain refused. Nested IPC remains an
-internal checked transport, not a public IPC API.
+`save_recoverable` and `recover`, R2's guarded and refined execution, refuse
+a collection with `PIE-R1004` `PUBLIC_R2_COLLECTION`, and `relay_live`, whose
+sink would take nested effects, refuses it with `PIE-R1004`
+`COLLECTION_ENTRY`.
+Nested IPC remains an internal checked transport, not a public IPC API.
 
 ## Results
 
@@ -1397,6 +1411,14 @@ libraries: a library that accepts an iterable can iterate a handle and thereby
 open and consume its attempt. `pietto.interop` converts one batch into a pandas
 or Polars DataFrame, a NumPy array, a SciPy CSR array or a Matplotlib artist
 ([Python interoperability](interop.md)).
+
+A collected field is an Arrow `list<item: struct<...> not null>`: one
+non-null struct for each child row, in the collection's order, whose fields
+are the child fields in order with their own types and nullability, such as
+`list<item: struct<i: int64 not null, b: bool, t: string> not null>`. The
+list is null only for a missing outer-JOIN container
+([Bounded Collect and Unnest](#bounded-collect-and-unnest)). From `0.2.3`
+this result format, flat and nested, is frozen within `0.2.x`.
 
 `batch_rows` and `batch_bytes` bound one batch; `max_rows` and `max_bytes` bound
 the whole attempt. All are finite positive integers; their defaults are 256

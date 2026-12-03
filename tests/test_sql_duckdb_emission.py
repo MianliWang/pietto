@@ -605,6 +605,15 @@ SHAPES = {
         + "table result:\n    from base\n    select:\n        id\n",
         [("PIE-B1003", "duckdb_relation_shape_not_admitted")],
     ),
+    "collect": (
+        "query result:\n    let recent:\n        from orders\n        select:\n"
+        "            id\n        order by id\n    from orders\n    select:\n"
+        "        id\n        recent_orders = collect recent\n",
+        [
+            ("PIE-B1003", "duckdb_relation_shape_not_admitted"),
+            ("PIE-B1003", "duckdb_projection_not_admitted"),
+        ],
+    ),
     # amount ranges over all of signed 64 bits, so `+ 1` is not proved.
     "computed": (
         PROJECTION.replace("        note\n", "        more = amount + 1\n"),
@@ -2709,6 +2718,15 @@ TYPED_REFUSALS = {
     ),
     "decimal_with_a_float_parameter": ("where cost > ratio", "ratio: Float", FILTER),
     "decimal_with_an_int_parameter": ("where cost > n", "n: Int", FILTER),
+    # DuckDB admits no window, so a Decimal avg in one meets that first.
+    "window_avg_of_a_decimal": (
+        "select:\n        id\n        m = avg(cost) window(order by id)",
+        "",
+        [
+            ("PIE-B1003", "duckdb_relation_shape_not_admitted"),
+            ("PIE-B1003", "duckdb_projection_not_admitted"),
+        ],
+    ),
     # A `having` compares the tier 1 types only (HAVING_TYPES).
     "having_on_a_date_output": (
         "group by cost\n    select:\n        cost\n        first = min(day)\n"

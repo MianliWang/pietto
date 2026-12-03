@@ -560,6 +560,19 @@ PRESENTATION_CASES = {
             (23, 14, "Unexpected '-'. " + _GROUP_BY),
         ],
     ),
+    # ROLLUP, CUBE and GROUPING SETS are no GROUP BY form: each breaks there.
+    "group_by_extensions": (
+        _query(
+            "    group by rollup(a)\n    select a\n"
+            "query q2:\n    from r\n    group by cube(a)\n    select a\n"
+            "query q3:\n    from r\n    group by grouping sets ((a))\n    select a\n"
+        ),
+        [
+            (6, 20, "Unexpected '('; expected ',' or end of line. " + _GROUP_BY),
+            (10, 18, "Unexpected '('; expected ',' or end of line. " + _GROUP_BY),
+            (14, 23, "Unexpected 'sets'; expected ',' or end of line."),
+        ],
+    ),
     "qualify_header_without_colon": (
         _query(
             "    select:\n        a\n        n = row_number() window(order by a)\n"

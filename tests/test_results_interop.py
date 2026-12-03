@@ -180,6 +180,7 @@ def _damaged(cell: str):
     yield "two reads", lambda r: r["cases"]["inert"][-1][2].update(array=2)
     yield "wrapped", lambda r: r["cases"]["unwrapped_failure"].__setitem__(3, "pandas")
     yield "shape admitted", lambda r: r["cases"]["kinds"][-1].__setitem__(1, "nested")
+    yield "deeper nesting admitted", lambda r: r["cases"]["deeper"].pop()
     yield "null compared", lambda r: r["cases"]["envelope_nulls"].__setitem__(0, 1)
     if cell == "numpy":
         yield from _damaged_numpy()

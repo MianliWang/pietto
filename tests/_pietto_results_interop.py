@@ -84,6 +84,7 @@ COMMON = (
     "inert",
     "unwrapped_failure",
     "kinds",
+    "deeper",
     "envelope_nulls",
 )
 FRAME = (
@@ -182,6 +183,8 @@ COORDINATES = "row field 4 ('i16') and column field 5 ('i32')"
 NESTED = "list<item: struct<i: int64 not null, b: bool, t: string> not null>"
 UUID16 = "fixed_size_binary[16]"
 NESTED_WIDE = "list<item: struct<d: decimal256(40, 2) not null> not null>"
+# A field nested beyond the one admitted level: every function refuses it (F).
+DEEPER = "list<item: struct<x: list<item: struct<i: int64> not null>> not null>"
 # PL.47's batches, each from a real producer, and each field's Arrow type as
 # to_pandas holds it: a UUID, nested too, as its 16 bytes. nested_kinds has a
 # child of each other admitted kind, and outer is an outer JOIN's, whose
@@ -293,7 +296,7 @@ KINDS = [
     ["list<item: int64 not null>", None],
     ["list<item: struct<> not null>", None],
     ["list<item: struct<f: float> not null>", None],
-    ["list<item: struct<x: list<item: struct<i: int64> not null>> not null>", None],
+    [DEEPER, None],
     ["struct<i: int64>", None],
     ["null", None],
 ]
@@ -853,6 +856,18 @@ def common_cases(cell, fx):
     common: Any = importlib.import_module("pietto.interop._common")
     observations["kinds"] = [[str(t), common.kind(pa, t)] for t in kind_types(pa)]
 
+    # No query yields a field nested beyond one level (PIE-S2803), so the one
+    # read returns a batch of one: both frame functions refuse it before their
+    # target import.
+    deeper = pa.array([], kind_types(pa)[KINDS.index([DEEPER, None])])
+    with mock.patch.object(
+        common, "read", lambda item: (pa, pa.record_batch([deeper], names=["c"]))
+    ):
+        observations["deeper"] = [
+            refusal(lambda: interop.to_pandas(numeric), numeric),
+            refusal(lambda: interop.to_polars(numeric), numeric),
+        ]
+
     # A null is skipped and keeps its record's number: field 3 is nullable.
     def envelope(values):
         item = batch(fx["numeric"][0], [[0, 0.0, True, v, 0, 1] for v in values])
@@ -1288,6 +1303,16 @@ def expected_common(cell):
             [],
         ],
         "kinds": KINDS,
+        "deeper": [
+            _value_error(
+                f"to_pandas: field 0 ('c') has Arrow type {DEEPER};"
+                f" to_pandas {PANDAS_ADMITS}{LEAVE}"
+            ),
+            _value_error(
+                f"to_polars: field 0 ('c') has Arrow type {DEEPER};"
+                f" to_polars {POLARS_ADMITS}{LEAVE}"
+            ),
+        ],
         "envelope_nulls": [
             None,
             _value_error(

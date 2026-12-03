@@ -1,4 +1,4 @@
-"""Alpha interop: one open ResultBatch to one pandas, Polars, NumPy, SciPy or
+"""Interop: one open ResultBatch to one pandas, Polars, NumPy, SciPy or
 Matplotlib object.
 
     from pietto.interop import to_pandas
@@ -20,8 +20,8 @@ what docs/interop.md states, and a mismatch is refused with ``ValueError``; no
 value, and nothing in a Matplotlib artist, is compared. A refused call leaves
 the batch open and draws nothing.
 
-This is an alpha interface. Importing it loads no PyArrow, no target library
-and no ``pietto.execution``. See docs/interop.md.
+Its contract is frozen from 0.2.3 (docs/interop.md). Importing it loads no
+PyArrow, no target library and no ``pietto.execution``.
 """
 
 from __future__ import annotations
