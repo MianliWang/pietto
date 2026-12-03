@@ -1703,10 +1703,11 @@ def mysql_float_select(plan) -> bool:
 # each read, every one of them by the WHERE when there is one, a WHERE that
 # is one whole comparison, or its `not`, of such an operation or `let` name
 # with a Float literal, ORDER BY keys that are `let` names, and `count`s of
-# the unary `-` of a nullable field under a GROUP BY of direct fields at
-# most, with no WHERE (lead ruling R-E4B-P6). (3) Its clauses make one of
-# E4B_SHAPES; an operation of two fields or a nesting stands only in
-# E4B_WIDE_SHAPES. (4) With each operation replaced by its field the
+# such operations under a GROUP BY of direct fields at most, which MySQL
+# computes whatever a column's nullability (MYSQL_COUNTED_OPERATION; PL.82's
+# first complete fix). (3) Its clauses make one of E4B_SHAPES; an operation
+# of two fields or a nesting stands only in E4B_WIDE_SHAPES or as a `count`
+# argument. (4) With each operation replaced by its field the
 # statement is main's, so it adds nothing main refuses.
 E4B_PLAN_TABLES = _MYSQL_CELL_PLAN_TABLES | {
     "parameters",
@@ -1913,14 +1914,16 @@ def _mysql_float_statement(plan) -> frozenset:
 
     cells, kinds = set(), set()
 
-    def admit(expression) -> str | None:
+    def admit(expression, counted=False) -> str | None:
         kind = operation(expression)
         if kind is not None and not substitutable(expression):
             kind = None
         if kind is not None:
             cells.add(expression)
             cells.update(o for o in operands(expression) if operation(o, True))
-            kinds.add(kind)
+            # (3): a `count` argument of any kind stands in either P6 shape.
+            if not counted:
+                kinds.add(kind)
         return kind
 
     carried = {}
@@ -1994,23 +1997,17 @@ def _mysql_float_statement(plan) -> frozenset:
             return frozenset()
         read |= keyed
     for aggregate in plan.aggregates if not lets else ():
-        # P6 (lead ruling R-E4B-P6): `count` of the unary `-` of a nullable
-        # field, with no WHERE. MySQL may count a row without computing an
-        # argument it types non-nullable, as over a NOT NULL column under a
-        # nullable declaration, where PostgreSQL computes it and fails; a
-        # sign cannot fail, and a `+`, `-` or `*` can.
+        # P6: `count` of such an operation, of a nullable value or not. Its
+        # argument renders under MYSQL_COUNTED_OPERATION, so MySQL computes
+        # it on every counted row whatever a column's nullability, as
+        # PostgreSQL does; a parameter beside it stays refused (P7, below).
         arguments = [node(item) for item in aggregate.arguments]
         if (
             function_name(aggregate.source) != "count"
             or len(arguments) != 1
-            or operation(arguments[0]) != "narrow"
-            or type(arguments[0]) is not row.ProjectSQLUnary
-            or not nullable(arguments[0])
-            or plan.filters
+            or admit(arguments[0], counted=True) is None
         ):
             return frozenset()
-        cells.add(arguments[0])
-        kinds.add(operation(arguments[0]))
         items = True
     if len(plan.order_items) != len(plan.order_uses) or not all(
         type(item.expression) is NameExpr for item in plan.order_expressions
@@ -2075,6 +2072,32 @@ def mysql_guarded_product(family: str, operation) -> bool:
         and operation.original.expression.operator == "*"
         and operation.realization.tag == "Float"
         and any(_float_literal_value(o) is None for o in operation.operands)
+    )
+
+
+# PL.82's first complete fix: a MySQL `count` of a Float operation (E4B's
+# P6) reads it between these (role, text) tokens. MySQL counts a row without
+# computing an argument it types non-nullable, as over a NOT NULL column under
+# a nullable declaration; it types this CASE nullable, so it computes the
+# argument on every counted row and fails where it overflows, as PostgreSQL.
+MYSQL_COUNTED_OPERATION = (
+    ("aggregate_evaluate_open", "CASE WHEN TRUE THEN "),
+    ("aggregate_evaluate_close", " END"),
+)
+
+
+def mysql_counted_operation(family: str, column) -> bool:
+    """Whether one aggregate column renders MYSQL_COUNTED_OPERATION: a MySQL
+    `count` of a Float `+`, `-`, `*` or sign, which only E4B's P6 admits."""
+    argument = column.argument
+    return (
+        family == "mysql"
+        and column.function == "count"
+        and not column.distinct
+        and column.argument_cast is None
+        and type(argument) is SQLOperation
+        and argument.kind in {"arithmetic", "sign"}
+        and argument.realization.tag == "Float"
     )
 
 
@@ -3394,14 +3417,13 @@ def mysql_compiled_float_statement(records, entry) -> frozenset:
     WHERE row's predicate is a comparison, or its `not`, of a Float literal
     with such an operation or a read of a `let` value; each projection value
     reads a field or a `let` value, or is such an operation (with no `let`);
-    each ORDER BY key reads a `let` value. An aggregate has no WHERE row
-    below it and, with no `let` row below it, keys that read fields and
-    `count`s of the `-` of a read of a nullable field (lead ruling
-    R-E4B-P6), or over P8's `let` rows those values as keys and `count()`
+    each ORDER BY key reads a `let` value. An aggregate, with no `let` row
+    below it, has keys that read fields and `count`s of such operations, or
+    over P8's `let` rows and no WHERE row those values as keys and `count()`
     alone; the projection only reads it. Every `let` value is read, every
     one by the WHERE when there is one; the clauses make one of
     _E4B_COMPILED_SHAPES, and two fields or a nesting stand only in
-    _E4B_COMPILED_WIDE_SHAPES."""
+    _E4B_COMPILED_WIDE_SHAPES or as a `count` argument."""
 
     from pietto._project.project_compiled_schema import Address
 
@@ -3568,7 +3590,7 @@ def mysql_compiled_float_statement(records, entry) -> frozenset:
             return records[records[address].get("parameter")].get("nullable") is True
         return (field_logical(address) or (("", ""),))[0][1] == "nullable"
 
-    def admit(address, holder) -> str | None:
+    def admit(address, holder, counted=False) -> str | None:
         kind = operation(address, holder)
         if kind is not None and not any(
             not item.kind == "parameter_read"
@@ -3585,7 +3607,9 @@ def mysql_compiled_float_statement(records, entry) -> frozenset:
                 for item in records[address].get("operands")
                 if operation(item, address, True) is not None
             )
-            kinds.add(kind)
+            # A `count` argument of any kind stands in either P6 shape.
+            if not counted:
+                kinds.add(kind)
         return kind
 
     def value(address):
@@ -3674,26 +3698,16 @@ def mysql_compiled_float_statement(records, entry) -> frozenset:
         for item in unit.get("values"):
             aggregate = records[item]
             arguments = aggregate.get("arguments")
-            kind = (
-                operation(arguments[0], item)
-                if item.kind == "aggregate_value" and len(arguments) == 1
-                else None
-            )
-            # P6 (lead ruling R-E4B-P6, as emission's): the `-` of a read
-            # of a nullable field, which cannot fail, with no WHERE row.
+            # P6, as emission's: such an operation, of a nullable value or
+            # not; a parameter beside it stays refused (P7, below).
             if (
                 aggregate.get("function") != "count"
                 or aggregate.get("order_by") != ()
-                or kind != "narrow"
-                or records[arguments[0]].get("operator") != ("unary", "-")
-                or not any(
-                    (field_logical(operand) or (("", ""),))[0][1] == "nullable"
-                    for operand in records[arguments[0]].get("operands")
-                )
-                or where
+                or item.kind != "aggregate_value"
+                or len(arguments) != 1
+                or admit(arguments[0], item, counted=True) is None
             ):
                 return frozenset()
-            admit(arguments[0], item)
             items = True
     for item, _ in order:
         if value(item) not in carried:

@@ -3181,14 +3181,13 @@ def _mysql_float_statement(doc) -> frozenset:
     operation or a read of a `let` column, whatever carries it there. Each
     projection column reads a source field or a `let` column, or is such an
     operation (with no `let`); each ORDER BY key reads a `let` column. An
-    aggregate body has no WHERE body below it and, with no `let` body below
-    it, keys that read source fields and `count`s of the `-` sign of a read
-    of a nullable source field (lead ruling R-E4B-P6), or over P8's `let`
-    bodies those columns as keys and `count()` alone; the projection body
-    only reads it. Every `let` column is read, every one by the WHERE when
+    aggregate body, with no `let` body below it, has keys that read source
+    fields and `count`s of such operations, or over P8's `let` bodies and no
+    WHERE body those columns as keys and `count()` alone; the projection
+    body only reads it. Every `let` column is read, every one by the WHERE when
     there is one; each operation is named once; the clauses make one of
     _E4B_SHAPES, and two fields or a nesting stand only in
-    _E4B_WIDE_SHAPES."""
+    _E4B_WIDE_SHAPES or as a `count` argument."""
 
     if not _E4B_KINDS.issuperset(doc.kinds) or len(doc.all("sql_row_query")) != 1:
         return frozenset()
@@ -3264,7 +3263,7 @@ def _mysql_float_statement(doc) -> frozenset:
     cells: set[Ref] = set()
     found: set[str] = set()
 
-    def admit(ref) -> str | None:
+    def admit(ref, counted=False) -> str | None:
         kind = _mysql_float_kind(doc, ref)
         if kind is not None:
             inner = [
@@ -3273,7 +3272,9 @@ def _mysql_float_statement(doc) -> frozenset:
                 if _mysql_float_kind(doc, item, True) is not None
             ]
             cells.update((ref, *inner))
-            found.add(kind)
+            # A `count` argument of any kind stands in either P6 shape.
+            if not counted:
+                found.add(kind)
         return kind
 
     carried: dict[Ref, Ref] = {}
@@ -3363,26 +3364,15 @@ def _mysql_float_statement(doc) -> frozenset:
             continue
         for column in stage["values"]:
             fields = doc[column]
-            argument = fields["argument"]
-            kind = _mysql_float_kind(doc, argument)
-            # P6 (lead ruling R-E4B-P6, restated): the `-` sign of a read of
-            # a nullable field, which cannot fail, with no WHERE body.
+            # P6, restated: such an operation, of a nullable value or not.
             if (
                 fields["function"] != "count"
                 or fields["distinct"] is not False
                 or fields["extra_arguments"] != ()
                 or fields["order_by"] != ()
-                or kind != "narrow"
-                or doc[argument]["kind"] != "sign"
-                or not any(
-                    doc[doc[item]["realization"]]["nullable"] is True
-                    for item in doc[argument]["operands"]
-                    if item.kind == "sql_stage_reference"
-                )
-                or where
+                or admit(fields["argument"], counted=True) is None
             ):
                 return frozenset()
-            admit(argument)
             items = True
     for item in order:
         found_let = origin(doc[item]["read"])
@@ -7493,6 +7483,26 @@ class _Tokens:
                             " AS " + column["argument_cast"] + ")",
                         )
                     )
+                argument = column["argument"]
+                if (
+                    self.family == "mysql"
+                    and column["function"] == "count"
+                    and not column["distinct"]
+                    and column["argument_cast"] is None
+                    and type(argument) is Ref
+                    and argument.kind == "sql_operation"
+                    and doc[argument]["kind"] in {"arithmetic", "sign"}
+                    and doc[doc[argument]["realization"]]["tag"] == "Float"
+                ):
+                    # PL.82: MySQL computes a counted Float operation
+                    # whatever a column's nullability only under this CASE.
+                    expected += [
+                        (role, schema.SYNTAX[role])
+                        for role in (
+                            "aggregate_evaluate_open",
+                            "aggregate_evaluate_close",
+                        )
+                    ]
                 expected.append(("aggregate_close", ")"))
                 if column["result_cast"] is not None:
                     expected.append(
@@ -11175,6 +11185,19 @@ class _Render:
             o("CAST(", "aggregate_argument_cast_open")
             self.scalar(c["argument"], alias)
             o(" AS " + argument_cast + ")", "aggregate_argument_cast_close")
+        elif (
+            family == "mysql"
+            and function == "count"
+            and argument_cast is None
+            and c["argument"].kind == "sql_operation"
+            and self[c["argument"]]["kind"] in {"arithmetic", "sign"}
+            and argument_tag == "Float"
+        ):
+            # PL.82: MySQL computes a counted Float operation whatever a
+            # column's nullability only under a CASE it types nullable.
+            o("CASE WHEN TRUE THEN ", "aggregate_evaluate_open")
+            self.scalar(c["argument"], alias)
+            o(" END", "aggregate_evaluate_close")
         else:
             if c["distinct"]:
                 o("DISTINCT ", "aggregate_distinct")

@@ -3655,12 +3655,14 @@ def test_e4s_refusals_that_e4b_opens_emit(tmp_path, shape):
 def test_mysql_e4b_chain_c_forms_emit_and_every_reader_accepts(tmp_path, form, target):
     """E4B's P4-P8: two DOUBLE fields, one level of nesting and a Float
     header parameter beside a field as a whole item, a `let` value, a WHERE
-    comparison or an ORDER BY key; `count` of the `-` of a nullable field
-    (lead ruling R-E4B-P6); and computed `let` GROUP BY keys in S07's shape,
-    emit on MySQL. Both families emit the pinned SQL, every reader
-    accepts it (a template bound to several values), each operation column
-    is a finite binary64 double and each `count` a 64-bit integer of the
-    target, and the operations' evidence is PostgreSQL's."""
+    comparison or an ORDER BY key; `count` of such an operation, narrow or
+    wide, of a nullable value or not, under an E4B WHERE or not, its MySQL
+    argument under the counted CASE (PL.82's first complete fix); and
+    computed `let` GROUP BY keys in S07's shape, emit on MySQL. Both
+    families emit the pinned SQL, every reader accepts it (a template bound
+    to several values), each operation column is a finite binary64 double
+    and each `count` a 64-bit integer of the target, and the operations'
+    evidence is PostgreSQL's."""
     body = probe.E4BC_FORMS[form]
     checked, outcome = probe.e4bc_world(tmp_path, target, body)
     assert checked.verified
@@ -3758,27 +3760,49 @@ def test_a_bind_safe_literal_leaves_the_mysql_e4b_chain_c_cells(tmp_path):
 def test_mysql_e4b_law_forms_no_list_holds_emit(tmp_path, lines):
     """Law item 4 reads `y - x` as `x`, the first field of the value's
     nullability, not the first written (`y`); a `count` of a sign stands
-    beside field GROUP BY keys (lead ruling R-E4B-P6). Each emits on MySQL
-    and every reader accepts it."""
+    beside field GROUP BY keys. Each emits on MySQL and every reader accepts
+    it."""
     _, outcome = probe.e4bc_world(
         tmp_path, "mysql", probe._e4b("query", "csrc", *lines)
     )
     probe.numeric_readers_accept(outcome)
 
 
-def test_a_mysql_e4b_count_argument_emits_alike_under_bind_safe(tmp_path):
-    """A `count` of a sign holds no literal, so P6 emits the same SQL under
-    both literal policies and plain verification accepts it."""
-    body = probe.E4BC_FORMS["EC6N"]
+@pytest.mark.parametrize(
+    "form",
+    (
+        "EC6N",
+        "count_difference_literal",
+        "count_product_literal_grouped",
+        "count_nested",
+        "count_non_null",
+        "count_sign_nested",
+        "count_nested_field_grouped",
+    ),
+)
+def test_a_mysql_e4b_count_argument_emits_alike_under_bind_safe(tmp_path, form):
+    """A `count` argument's literal is a specialized position that stays
+    inline under bind_safe_literals, as on PostgreSQL, so P6 emits the same
+    SQL under both literal policies and every reader accepts it."""
+    body = probe.E4BC_FORMS[form]
     sql = {}
     for policy in ("preserve_literals", "bind_safe_literals"):
         _, outcome = probe.e4bc_world(tmp_path / policy, "mysql", body, policy)
-        assert outcome.status == "VERIFIED", outcome.blockers
-        artifact = outcome.artifact
-        assert artifact is not None
-        assert verify_project_sql_emission(artifact, artifact.request).verified
-        sql[policy] = artifact.rendered.sql
+        probe.numeric_readers_accept(outcome)
+        assert outcome.artifact is not None
+        sql[policy] = outcome.artifact.rendered.sql
     assert sql["preserve_literals"] == sql["bind_safe_literals"]
+
+
+def test_a_bind_safe_where_literal_refuses_a_mysql_e4b_count(tmp_path):
+    """A WHERE literal becomes a bind-safe `?`, which no E4B cell holds, so a
+    `count` under an E4B WHERE keeps main's blocker under bind_safe."""
+    body = probe.E4BC_FORMS["count_product_under_where"]
+    _, outcome = probe.e4bc_world(tmp_path, "mysql", body, "bind_safe_literals")
+    assert outcome.artifact is None
+    assert _e4_blockers(outcome) == [
+        ("PIE-B1003", "float_literal_operands_required", 13, 5)
+    ]
 
 
 @pytest.mark.parametrize("form", sorted(f for f in probe.E4BC_FORMS if "EC8" in f))

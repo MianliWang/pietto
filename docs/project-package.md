@@ -1021,8 +1021,9 @@ as a `let` in the ordinary case. For example, `sum(qty * 2)` has the same
 admission as `let t = qty * 2` with `sum(t)`. An argument that reads a `let`
 name inside it, such as `sum(t + 1)`, reads that `let`'s column of the row
 stage, as `sum(t)` does (PL.48 (1)). On MySQL,
-[E4B's count cell](language.md#mysql-float-wider-cells) emits `count(-x)`
-over a nullable `Float` field when written directly. `let t = -x` with
+[E4B's count cell](language.md#mysql-float-wider-cells) emits `count(-x)`,
+`count(x * 2.0)` or `count(x * w)` over `Float` fields when written directly.
+`let t = -x` with
 `count(t)` keeps `unary_sign_requires_int_operand`, and so does `let t = x`
 with `count(-t)`, whose `let` the project keeps as a column of its row
 stage. Over JOIN rows PostgreSQL also emits an

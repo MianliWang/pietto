@@ -1057,6 +1057,9 @@ SYNTAX = {
     "product_guard_then": " <> 0 THEN CAST(9223372036854775807 AS SIGNED)"
     " + CAST(1 AS SIGNED) ELSE (",
     "product_guard_close": ") END",
+    # PL.82: a MySQL `count` of a Float operation (rows.MYSQL_COUNTED_OPERATION).
+    "aggregate_evaluate_open": "CASE WHEN TRUE THEN ",
+    "aggregate_evaluate_close": " END",
     "window_partition": "PARTITION BY ",
     "window_partition_separator": ", ",
     "window_partition_qualifier": ".",

@@ -1376,6 +1376,11 @@ def _aggregate_value(w: _Writer, column, alias) -> None:
             "aggregate_argument_cast_close",
             reference,
         )
+    elif rows.mysql_counted_operation(w.request.family, column):
+        (opening, opened), (closing, closed) = rows.MYSQL_COUNTED_OPERATION
+        w.emit(opened, "syntax", opening, reference)
+        w.scalar(column.argument, alias)
+        w.emit(closed, "syntax", closing, reference)
     else:
         if column.distinct:
             w.emit("DISTINCT ", "syntax", "aggregate_distinct", reference)

@@ -602,8 +602,12 @@ carry the same evidence,
 storage, domain and spelling, `*` under the same guard and roles with an
 inner operation read as its own SQL in place of `x` or `y`; a `Float`
 header parameter operand beside a field is read as `CAST(? AS DOUBLE)`, as
-a `Float` header parameter is read elsewhere. No other role or field is
-added.
+a `Float` header parameter is read elsewhere. A MySQL `count` of such an
+operation writes its argument as `CASE WHEN TRUE THEN e END`, which MySQL
+types nullable and so computes on every row it counts whatever a column's
+nullability, between the `syntax` roles `aggregate_evaluate_open` (`CASE
+WHEN TRUE THEN `) and `aggregate_evaluate_close` (` END`) inside its
+`aggregate` range. No other role or field is added.
 
 After `0.1.10`, a project `Float / Float` or `Float % Float` that is not
 emitted is BLOCKED with the additive PIE-B1003 detail

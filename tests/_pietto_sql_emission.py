@@ -11444,6 +11444,24 @@ def _decode_fixed_public(document, limits):
                     if peek() != "aggregate_order_separator":
                         break
                     take("syntax", "aggregate_order_separator", ", ", subject)
+            elif peek() == "aggregate_evaluate_open":
+                # PL.82: a MySQL COUNT(CASE WHEN TRUE THEN x END) of a Float
+                # `+`, `-`, `*` or sign, which MySQL computes on every row.
+                _need(
+                    family == "mysql" and spelling == "COUNT(" and not distinct,
+                    "counted operation form",
+                )
+                take(
+                    "syntax", "aggregate_evaluate_open", "CASE WHEN TRUE THEN ", subject
+                )
+                # An aggregate argument literal stays a literal under
+                # BIND_SAFE, a specialized position as in the product.
+                held = specialized[0]
+                specialized[0] = True
+                argument = row_parse(block)
+                specialized[0] = held
+                _need(argument["kind"] in {"arithmetic", "sign"}, "counted operation")
+                take("syntax", "aggregate_evaluate_close", " END", subject)
             else:
                 has_argument_cast = peek() == "aggregate_argument_cast_open"
                 if has_argument_cast:
@@ -25520,12 +25538,15 @@ E4B_FORM_SQL = {
 }
 # The emitted list `e4b-c-emitted` (PREREG Emitted forms, chain C): P4 two
 # fields, P5 one level of nesting, P6 `count` of a sign, P8 computed `let`
-# GROUP BY keys and P7 a Float header parameter beside a field. Lead ruling
-# R-E4B-P6 keeps every `count` of a `+`, `-` or `*` refused on MySQL, which
-# may count a row without computing it, so EC6A, EC6S, EC6M and EC6W stand
-# in E4BC_REFUSALS; P7's five forms of `*` beside a parameter (EPM1, EPN1,
-# EPW1, EPL2, EPO2) are not here, since MC.05's guard would render the
-# parameter's one read three times and a MySQL read is one `?`.
+# GROUP BY keys and P7 a Float header parameter beside a field; and the P6
+# `count`s of a `+`, `-` or `*` and under a WHERE that PL.82's first
+# complete fix opens (the PREREG's EC6A, EC6S, EC6M and EC6W among them,
+# named by what they count), and its neighbours of a non-null value, a
+# nesting, a `*` of two fields and two fields under a WHERE, whose MySQL
+# argument stands under the counted CASE. P7's five forms of `*` beside a
+# parameter (EPM1, EPN1, EPW1, EPL2, EPO2) are not here, since MC.05's
+# guard would render the parameter's one read three times and a MySQL read
+# is one `?`.
 E4BC_FORMS = {
     "EC4A": _e4b("query", "csrc", "select:", "    id", "    r = x + w"),
     "EC4A2": _e4b("table", "csrc", "select:", "    id", "    r = y + v"),
@@ -25574,6 +25595,84 @@ E4BC_FORMS = {
         "    g",
         "    n = count(-x)",
         "    m = count(-w)",
+    ),
+    "count_sum_literal": _e4b("query", "csrc", "select:", "    n = count(x + {B})"),
+    "count_difference_literal": _e4b(
+        "query", "csrc", "select:", "    n = count(x - 2.0)"
+    ),
+    "count_product_literal_grouped": _e4b(
+        "query",
+        "csrc",
+        "group by g, kn",
+        "select:",
+        "    g",
+        "    kn",
+        "    n = count(x * 0.5)",
+    ),
+    "count_product_under_where": _e4b(
+        "query", "csrc", "where x * 2.0 > 1.0", "select:", "    n = count(w * 2.0)"
+    ),
+    "count_sum_of_fields": _e4b("query", "csrc", "select:", "    n = count(x + w)"),
+    "count_difference_of_fields_grouped": _e4b(
+        "table", "csrc", "group by g", "select:", "    g", "    n = count(x - w)"
+    ),
+    "count_sum_of_fields_grouped": _e4b(
+        "query", "csrc", "group by g", "select:", "    g", "    n = count(y + x)"
+    ),
+    "two_counts_of_operations": _e4b(
+        "query",
+        "csrc",
+        "group by g",
+        "select:",
+        "    g",
+        "    n = count(x * 2.0)",
+        "    m = count(w + 1.0)",
+    ),
+    "count_sign_under_where": _e4b(
+        "query", "csrc", "where x * 2.0 > 1.0", "select:", "    n = count(-w)"
+    ),
+    "count_nested": _e4b("query", "csrc", "select:", "    n = count((x * 2.0) + 1.0)"),
+    "count_product_of_fields": _e4b("query", "csrc", "select:", "    n = count(x * w)"),
+    "count_fields_under_where": _e4b(
+        "query", "csrc", "where x * 2.0 > 1.0", "select:", "    n = count(x - w)"
+    ),
+    "count_non_null": _e4b("query", "csrc", "select:", "    n = count(y * 2.0)"),
+    "count_non_null_fields": _e4b("query", "csrc", "select:", "    n = count(y * v)"),
+    "count_sign_non_null": _e4b("query", "csrc", "select:", "    n = count(-y)"),
+    "count_sign_nested": _e4b("query", "csrc", "select:", "    n = count(-(x * 2.0))"),
+    "count_nested_field": _e4b(
+        "query", "csrc", "select:", "    n = count((y * 2.0) + x)"
+    ),
+    "count_nested_field_grouped": _e4b(
+        "query",
+        "csrc",
+        "group by g",
+        "select:",
+        "    g",
+        "    n = count((v * 2.0) + w)",
+    ),
+    "count_nested_of_fields": _e4b(
+        "query", "csrc", "select:", "    n = count((x + w) * 2.0)"
+    ),
+    "count_nested_under_where": _e4b(
+        "query",
+        "csrc",
+        "where not (u - 1.0 <= 0.0)",
+        "group by g",
+        "select:",
+        "    g",
+        "    n = count(-(w * 2.0))",
+    ),
+    "count_product_of_fields_under_where": _e4b(
+        "query", "csrc", "where -u < 0.0", "select:", "    n = count(x * w)"
+    ),
+    "count_non_null_under_where": _e4b(
+        "query",
+        "csrc",
+        "where x * 2.0 > 1.0",
+        "select:",
+        "    n = count(y * 2.0)",
+        "    m = count(-v)",
     ),
     "EC8M": _e4b(
         "query",
@@ -25862,7 +25961,7 @@ E4BC_FORM_SQL = {
     (
         "EC6NG2",
         "mysql",
-    ): "WITH `p0` (`c0`, `c1`, `c2`) AS (SELECT `s0`.`g` AS `c0`, COUNT((-`s0`.`x`)) AS `c1`, COUNT((-`s0`.`w`)) AS `c2` FROM `phase66`.`phase77 csrc` AS `s0` GROUP BY `s0`.`g`) SELECT `t1`.`c0` AS `g`, `t1`.`c1` AS `n`, `t1`.`c2` AS `m` FROM `p0` AS `t1`",
+    ): "WITH `p0` (`c0`, `c1`, `c2`) AS (SELECT `s0`.`g` AS `c0`, COUNT(CASE WHEN TRUE THEN (-`s0`.`x`) END) AS `c1`, COUNT(CASE WHEN TRUE THEN (-`s0`.`w`) END) AS `c2` FROM `phase66`.`phase77 csrc` AS `s0` GROUP BY `s0`.`g`) SELECT `t1`.`c0` AS `g`, `t1`.`c1` AS `n`, `t1`.`c2` AS `m` FROM `p0` AS `t1`",
     (
         "EC6N",
         "postgres",
@@ -25870,7 +25969,183 @@ E4BC_FORM_SQL = {
     (
         "EC6N",
         "mysql",
-    ): "WITH `p0` (`c0`) AS (SELECT COUNT((-`s0`.`x`)) AS `c0` FROM `phase66`.`phase77 csrc` AS `s0`) SELECT `t1`.`c0` AS `n` FROM `p0` AS `t1`",
+    ): "WITH `p0` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN (-`s0`.`x`) END) AS `c0` FROM `phase66`.`phase77 csrc` AS `s0`) SELECT `t1`.`c0` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_sum_literal",
+        "postgres",
+    ): 'WITH "p0" ("c0") AS (SELECT COUNT(("s0"."x" + CAST(\'1e+308\' AS pg_catalog.float8))) AS "c0" FROM "public"."phase77 csrc" AS "s0") SELECT "t1"."c0" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_sum_literal",
+        "mysql",
+    ): "WITH `p0` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN (`s0`.`x` + CAST(1e+308 AS DOUBLE)) END) AS `c0` FROM `phase66`.`phase77 csrc` AS `s0`) SELECT `t1`.`c0` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_difference_literal",
+        "postgres",
+    ): 'WITH "p0" ("c0") AS (SELECT COUNT(("s0"."x" - CAST(\'2.0\' AS pg_catalog.float8))) AS "c0" FROM "public"."phase77 csrc" AS "s0") SELECT "t1"."c0" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_difference_literal",
+        "mysql",
+    ): "WITH `p0` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN (`s0`.`x` - CAST(2.0e0 AS DOUBLE)) END) AS `c0` FROM `phase66`.`phase77 csrc` AS `s0`) SELECT `t1`.`c0` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_product_literal_grouped",
+        "postgres",
+    ): 'WITH "p0" ("c0", "c1", "c2") AS (SELECT "s0"."g" AS "c0", "s0"."kn" AS "c1", COUNT(("s0"."x" * CAST(\'0.5\' AS pg_catalog.float8))) AS "c2" FROM "public"."phase77 csrc" AS "s0" GROUP BY "s0"."g", "s0"."kn") SELECT "t1"."c0" AS "g", "t1"."c1" AS "kn", "t1"."c2" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_product_literal_grouped",
+        "mysql",
+    ): "WITH `p0` (`c0`, `c1`, `c2`) AS (SELECT `s0`.`g` AS `c0`, `s0`.`kn` AS `c1`, COUNT(CASE WHEN TRUE THEN CASE WHEN (`s0`.`x` * CAST(0.5e0 AS DOUBLE)) = 0 AND `s0`.`x` <> 0 AND CAST(0.5e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`s0`.`x` * CAST(0.5e0 AS DOUBLE)) END END) AS `c2` FROM `phase66`.`phase77 csrc` AS `s0` GROUP BY `s0`.`g`, `s0`.`kn`) SELECT `t1`.`c0` AS `g`, `t1`.`c1` AS `kn`, `t1`.`c2` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_product_under_where",
+        "postgres",
+    ): 'WITH "p0" ("c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7") AS (SELECT "s0"."id" AS "c0", "s0"."g" AS "c1", "s0"."x" AS "c2", "s0"."y" AS "c3", "s0"."w" AS "c4", "s0"."v" AS "c5", "s0"."u" AS "c6", "s0"."kn" AS "c7" FROM "public"."phase77 csrc" AS "s0" WHERE (("s0"."x" * CAST(\'2.0\' AS pg_catalog.float8)) > CAST(\'1.0\' AS pg_catalog.float8))), "p1" ("c0") AS (SELECT COUNT(("t1"."c4" * CAST(\'2.0\' AS pg_catalog.float8))) AS "c0" FROM "p0" AS "t1") SELECT "t2"."c0" AS "n" FROM "p1" AS "t2"',
+    (
+        "count_product_under_where",
+        "mysql",
+    ): "WITH `p0` (`c0`, `c1`, `c2`, `c3`, `c4`, `c5`, `c6`, `c7`) AS (SELECT `s0`.`id` AS `c0`, `s0`.`g` AS `c1`, `s0`.`x` AS `c2`, `s0`.`y` AS `c3`, `s0`.`w` AS `c4`, `s0`.`v` AS `c5`, `s0`.`u` AS `c6`, `s0`.`kn` AS `c7` FROM `phase66`.`phase77 csrc` AS `s0` WHERE (CASE WHEN (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) = 0 AND `s0`.`x` <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) END > CAST(1.0e0 AS DOUBLE))), `p1` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN CASE WHEN (`t1`.`c4` * CAST(2.0e0 AS DOUBLE)) = 0 AND `t1`.`c4` <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`t1`.`c4` * CAST(2.0e0 AS DOUBLE)) END END) AS `c0` FROM `p0` AS `t1`) SELECT `t2`.`c0` AS `n` FROM `p1` AS `t2`",
+    (
+        "count_sum_of_fields",
+        "postgres",
+    ): 'WITH "p0" ("c0") AS (SELECT COUNT(("s0"."x" + "s0"."w")) AS "c0" FROM "public"."phase77 csrc" AS "s0") SELECT "t1"."c0" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_sum_of_fields",
+        "mysql",
+    ): "WITH `p0` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN (`s0`.`x` + `s0`.`w`) END) AS `c0` FROM `phase66`.`phase77 csrc` AS `s0`) SELECT `t1`.`c0` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_difference_of_fields_grouped",
+        "postgres",
+    ): 'WITH "p0" ("c0", "c1") AS (SELECT "s0"."g" AS "c0", COUNT(("s0"."x" - "s0"."w")) AS "c1" FROM "public"."phase77 csrc" AS "s0" GROUP BY "s0"."g") SELECT "t1"."c0" AS "g", "t1"."c1" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_difference_of_fields_grouped",
+        "mysql",
+    ): "WITH `p0` (`c0`, `c1`) AS (SELECT `s0`.`g` AS `c0`, COUNT(CASE WHEN TRUE THEN (`s0`.`x` - `s0`.`w`) END) AS `c1` FROM `phase66`.`phase77 csrc` AS `s0` GROUP BY `s0`.`g`) SELECT `t1`.`c0` AS `g`, `t1`.`c1` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_sum_of_fields_grouped",
+        "postgres",
+    ): 'WITH "p0" ("c0", "c1") AS (SELECT "s0"."g" AS "c0", COUNT(("s0"."y" + "s0"."x")) AS "c1" FROM "public"."phase77 csrc" AS "s0" GROUP BY "s0"."g") SELECT "t1"."c0" AS "g", "t1"."c1" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_sum_of_fields_grouped",
+        "mysql",
+    ): "WITH `p0` (`c0`, `c1`) AS (SELECT `s0`.`g` AS `c0`, COUNT(CASE WHEN TRUE THEN (`s0`.`y` + `s0`.`x`) END) AS `c1` FROM `phase66`.`phase77 csrc` AS `s0` GROUP BY `s0`.`g`) SELECT `t1`.`c0` AS `g`, `t1`.`c1` AS `n` FROM `p0` AS `t1`",
+    (
+        "two_counts_of_operations",
+        "postgres",
+    ): 'WITH "p0" ("c0", "c1", "c2") AS (SELECT "s0"."g" AS "c0", COUNT(("s0"."x" * CAST(\'2.0\' AS pg_catalog.float8))) AS "c1", COUNT(("s0"."w" + CAST(\'1.0\' AS pg_catalog.float8))) AS "c2" FROM "public"."phase77 csrc" AS "s0" GROUP BY "s0"."g") SELECT "t1"."c0" AS "g", "t1"."c1" AS "n", "t1"."c2" AS "m" FROM "p0" AS "t1"',
+    (
+        "two_counts_of_operations",
+        "mysql",
+    ): "WITH `p0` (`c0`, `c1`, `c2`) AS (SELECT `s0`.`g` AS `c0`, COUNT(CASE WHEN TRUE THEN CASE WHEN (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) = 0 AND `s0`.`x` <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) END END) AS `c1`, COUNT(CASE WHEN TRUE THEN (`s0`.`w` + CAST(1.0e0 AS DOUBLE)) END) AS `c2` FROM `phase66`.`phase77 csrc` AS `s0` GROUP BY `s0`.`g`) SELECT `t1`.`c0` AS `g`, `t1`.`c1` AS `n`, `t1`.`c2` AS `m` FROM `p0` AS `t1`",
+    (
+        "count_sign_under_where",
+        "postgres",
+    ): 'WITH "p0" ("c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7") AS (SELECT "s0"."id" AS "c0", "s0"."g" AS "c1", "s0"."x" AS "c2", "s0"."y" AS "c3", "s0"."w" AS "c4", "s0"."v" AS "c5", "s0"."u" AS "c6", "s0"."kn" AS "c7" FROM "public"."phase77 csrc" AS "s0" WHERE (("s0"."x" * CAST(\'2.0\' AS pg_catalog.float8)) > CAST(\'1.0\' AS pg_catalog.float8))), "p1" ("c0") AS (SELECT COUNT((-"t1"."c4")) AS "c0" FROM "p0" AS "t1") SELECT "t2"."c0" AS "n" FROM "p1" AS "t2"',
+    (
+        "count_sign_under_where",
+        "mysql",
+    ): "WITH `p0` (`c0`, `c1`, `c2`, `c3`, `c4`, `c5`, `c6`, `c7`) AS (SELECT `s0`.`id` AS `c0`, `s0`.`g` AS `c1`, `s0`.`x` AS `c2`, `s0`.`y` AS `c3`, `s0`.`w` AS `c4`, `s0`.`v` AS `c5`, `s0`.`u` AS `c6`, `s0`.`kn` AS `c7` FROM `phase66`.`phase77 csrc` AS `s0` WHERE (CASE WHEN (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) = 0 AND `s0`.`x` <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) END > CAST(1.0e0 AS DOUBLE))), `p1` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN (-`t1`.`c4`) END) AS `c0` FROM `p0` AS `t1`) SELECT `t2`.`c0` AS `n` FROM `p1` AS `t2`",
+    (
+        "count_nested",
+        "postgres",
+    ): 'WITH "p0" ("c0") AS (SELECT COUNT((("s0"."x" * CAST(\'2.0\' AS pg_catalog.float8)) + CAST(\'1.0\' AS pg_catalog.float8))) AS "c0" FROM "public"."phase77 csrc" AS "s0") SELECT "t1"."c0" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_nested",
+        "mysql",
+    ): "WITH `p0` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN (CASE WHEN (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) = 0 AND `s0`.`x` <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) END + CAST(1.0e0 AS DOUBLE)) END) AS `c0` FROM `phase66`.`phase77 csrc` AS `s0`) SELECT `t1`.`c0` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_product_of_fields",
+        "postgres",
+    ): 'WITH "p0" ("c0") AS (SELECT COUNT(("s0"."x" * "s0"."w")) AS "c0" FROM "public"."phase77 csrc" AS "s0") SELECT "t1"."c0" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_product_of_fields",
+        "mysql",
+    ): "WITH `p0` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN CASE WHEN (`s0`.`x` * `s0`.`w`) = 0 AND `s0`.`x` <> 0 AND `s0`.`w` <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`s0`.`x` * `s0`.`w`) END END) AS `c0` FROM `phase66`.`phase77 csrc` AS `s0`) SELECT `t1`.`c0` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_fields_under_where",
+        "postgres",
+    ): 'WITH "p0" ("c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7") AS (SELECT "s0"."id" AS "c0", "s0"."g" AS "c1", "s0"."x" AS "c2", "s0"."y" AS "c3", "s0"."w" AS "c4", "s0"."v" AS "c5", "s0"."u" AS "c6", "s0"."kn" AS "c7" FROM "public"."phase77 csrc" AS "s0" WHERE (("s0"."x" * CAST(\'2.0\' AS pg_catalog.float8)) > CAST(\'1.0\' AS pg_catalog.float8))), "p1" ("c0") AS (SELECT COUNT(("t1"."c2" - "t1"."c4")) AS "c0" FROM "p0" AS "t1") SELECT "t2"."c0" AS "n" FROM "p1" AS "t2"',
+    (
+        "count_fields_under_where",
+        "mysql",
+    ): "WITH `p0` (`c0`, `c1`, `c2`, `c3`, `c4`, `c5`, `c6`, `c7`) AS (SELECT `s0`.`id` AS `c0`, `s0`.`g` AS `c1`, `s0`.`x` AS `c2`, `s0`.`y` AS `c3`, `s0`.`w` AS `c4`, `s0`.`v` AS `c5`, `s0`.`u` AS `c6`, `s0`.`kn` AS `c7` FROM `phase66`.`phase77 csrc` AS `s0` WHERE (CASE WHEN (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) = 0 AND `s0`.`x` <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) END > CAST(1.0e0 AS DOUBLE))), `p1` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN (`t1`.`c2` - `t1`.`c4`) END) AS `c0` FROM `p0` AS `t1`) SELECT `t2`.`c0` AS `n` FROM `p1` AS `t2`",
+    (
+        "count_non_null",
+        "postgres",
+    ): 'WITH "p0" ("c0") AS (SELECT COUNT(("s0"."y" * CAST(\'2.0\' AS pg_catalog.float8))) AS "c0" FROM "public"."phase77 csrc" AS "s0") SELECT "t1"."c0" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_non_null",
+        "mysql",
+    ): "WITH `p0` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN CASE WHEN (`s0`.`y` * CAST(2.0e0 AS DOUBLE)) = 0 AND `s0`.`y` <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`s0`.`y` * CAST(2.0e0 AS DOUBLE)) END END) AS `c0` FROM `phase66`.`phase77 csrc` AS `s0`) SELECT `t1`.`c0` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_non_null_fields",
+        "postgres",
+    ): 'WITH "p0" ("c0") AS (SELECT COUNT(("s0"."y" * "s0"."v")) AS "c0" FROM "public"."phase77 csrc" AS "s0") SELECT "t1"."c0" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_non_null_fields",
+        "mysql",
+    ): "WITH `p0` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN CASE WHEN (`s0`.`y` * `s0`.`v`) = 0 AND `s0`.`y` <> 0 AND `s0`.`v` <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`s0`.`y` * `s0`.`v`) END END) AS `c0` FROM `phase66`.`phase77 csrc` AS `s0`) SELECT `t1`.`c0` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_sign_non_null",
+        "postgres",
+    ): 'WITH "p0" ("c0") AS (SELECT COUNT((-"s0"."y")) AS "c0" FROM "public"."phase77 csrc" AS "s0") SELECT "t1"."c0" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_sign_non_null",
+        "mysql",
+    ): "WITH `p0` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN (-`s0`.`y`) END) AS `c0` FROM `phase66`.`phase77 csrc` AS `s0`) SELECT `t1`.`c0` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_sign_nested",
+        "postgres",
+    ): 'WITH "p0" ("c0") AS (SELECT COUNT((-("s0"."x" * CAST(\'2.0\' AS pg_catalog.float8)))) AS "c0" FROM "public"."phase77 csrc" AS "s0") SELECT "t1"."c0" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_sign_nested",
+        "mysql",
+    ): "WITH `p0` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN (-CASE WHEN (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) = 0 AND `s0`.`x` <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) END) END) AS `c0` FROM `phase66`.`phase77 csrc` AS `s0`) SELECT `t1`.`c0` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_nested_field",
+        "postgres",
+    ): 'WITH "p0" ("c0") AS (SELECT COUNT((("s0"."y" * CAST(\'2.0\' AS pg_catalog.float8)) + "s0"."x")) AS "c0" FROM "public"."phase77 csrc" AS "s0") SELECT "t1"."c0" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_nested_field",
+        "mysql",
+    ): "WITH `p0` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN (CASE WHEN (`s0`.`y` * CAST(2.0e0 AS DOUBLE)) = 0 AND `s0`.`y` <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`s0`.`y` * CAST(2.0e0 AS DOUBLE)) END + `s0`.`x`) END) AS `c0` FROM `phase66`.`phase77 csrc` AS `s0`) SELECT `t1`.`c0` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_nested_field_grouped",
+        "postgres",
+    ): 'WITH "p0" ("c0", "c1") AS (SELECT "s0"."g" AS "c0", COUNT((("s0"."v" * CAST(\'2.0\' AS pg_catalog.float8)) + "s0"."w")) AS "c1" FROM "public"."phase77 csrc" AS "s0" GROUP BY "s0"."g") SELECT "t1"."c0" AS "g", "t1"."c1" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_nested_field_grouped",
+        "mysql",
+    ): "WITH `p0` (`c0`, `c1`) AS (SELECT `s0`.`g` AS `c0`, COUNT(CASE WHEN TRUE THEN (CASE WHEN (`s0`.`v` * CAST(2.0e0 AS DOUBLE)) = 0 AND `s0`.`v` <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`s0`.`v` * CAST(2.0e0 AS DOUBLE)) END + `s0`.`w`) END) AS `c1` FROM `phase66`.`phase77 csrc` AS `s0` GROUP BY `s0`.`g`) SELECT `t1`.`c0` AS `g`, `t1`.`c1` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_nested_of_fields",
+        "postgres",
+    ): 'WITH "p0" ("c0") AS (SELECT COUNT((("s0"."x" + "s0"."w") * CAST(\'2.0\' AS pg_catalog.float8))) AS "c0" FROM "public"."phase77 csrc" AS "s0") SELECT "t1"."c0" AS "n" FROM "p0" AS "t1"',
+    (
+        "count_nested_of_fields",
+        "mysql",
+    ): "WITH `p0` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN CASE WHEN ((`s0`.`x` + `s0`.`w`) * CAST(2.0e0 AS DOUBLE)) = 0 AND (`s0`.`x` + `s0`.`w`) <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE ((`s0`.`x` + `s0`.`w`) * CAST(2.0e0 AS DOUBLE)) END END) AS `c0` FROM `phase66`.`phase77 csrc` AS `s0`) SELECT `t1`.`c0` AS `n` FROM `p0` AS `t1`",
+    (
+        "count_nested_under_where",
+        "postgres",
+    ): 'WITH "p0" ("c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7") AS (SELECT "s0"."id" AS "c0", "s0"."g" AS "c1", "s0"."x" AS "c2", "s0"."y" AS "c3", "s0"."w" AS "c4", "s0"."v" AS "c5", "s0"."u" AS "c6", "s0"."kn" AS "c7" FROM "public"."phase77 csrc" AS "s0" WHERE (NOT (("s0"."u" - CAST(\'1.0\' AS pg_catalog.float8)) <= CAST(\'0.0\' AS pg_catalog.float8)))), "p1" ("c0", "c1") AS (SELECT "t1"."c1" AS "c0", COUNT((-("t1"."c4" * CAST(\'2.0\' AS pg_catalog.float8)))) AS "c1" FROM "p0" AS "t1" GROUP BY "t1"."c1") SELECT "t2"."c0" AS "g", "t2"."c1" AS "n" FROM "p1" AS "t2"',
+    (
+        "count_nested_under_where",
+        "mysql",
+    ): "WITH `p0` (`c0`, `c1`, `c2`, `c3`, `c4`, `c5`, `c6`, `c7`) AS (SELECT `s0`.`id` AS `c0`, `s0`.`g` AS `c1`, `s0`.`x` AS `c2`, `s0`.`y` AS `c3`, `s0`.`w` AS `c4`, `s0`.`v` AS `c5`, `s0`.`u` AS `c6`, `s0`.`kn` AS `c7` FROM `phase66`.`phase77 csrc` AS `s0` WHERE (NOT ((`s0`.`u` - CAST(1.0e0 AS DOUBLE)) <= CAST(0.0e0 AS DOUBLE)))), `p1` (`c0`, `c1`) AS (SELECT `t1`.`c1` AS `c0`, COUNT(CASE WHEN TRUE THEN (-CASE WHEN (`t1`.`c4` * CAST(2.0e0 AS DOUBLE)) = 0 AND `t1`.`c4` <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`t1`.`c4` * CAST(2.0e0 AS DOUBLE)) END) END) AS `c1` FROM `p0` AS `t1` GROUP BY `t1`.`c1`) SELECT `t2`.`c0` AS `g`, `t2`.`c1` AS `n` FROM `p1` AS `t2`",
+    (
+        "count_product_of_fields_under_where",
+        "postgres",
+    ): 'WITH "p0" ("c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7") AS (SELECT "s0"."id" AS "c0", "s0"."g" AS "c1", "s0"."x" AS "c2", "s0"."y" AS "c3", "s0"."w" AS "c4", "s0"."v" AS "c5", "s0"."u" AS "c6", "s0"."kn" AS "c7" FROM "public"."phase77 csrc" AS "s0" WHERE ((-"s0"."u") < CAST(\'0.0\' AS pg_catalog.float8))), "p1" ("c0") AS (SELECT COUNT(("t1"."c2" * "t1"."c4")) AS "c0" FROM "p0" AS "t1") SELECT "t2"."c0" AS "n" FROM "p1" AS "t2"',
+    (
+        "count_product_of_fields_under_where",
+        "mysql",
+    ): "WITH `p0` (`c0`, `c1`, `c2`, `c3`, `c4`, `c5`, `c6`, `c7`) AS (SELECT `s0`.`id` AS `c0`, `s0`.`g` AS `c1`, `s0`.`x` AS `c2`, `s0`.`y` AS `c3`, `s0`.`w` AS `c4`, `s0`.`v` AS `c5`, `s0`.`u` AS `c6`, `s0`.`kn` AS `c7` FROM `phase66`.`phase77 csrc` AS `s0` WHERE ((-`s0`.`u`) < CAST(0.0e0 AS DOUBLE))), `p1` (`c0`) AS (SELECT COUNT(CASE WHEN TRUE THEN CASE WHEN (`t1`.`c2` * `t1`.`c4`) = 0 AND `t1`.`c2` <> 0 AND `t1`.`c4` <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`t1`.`c2` * `t1`.`c4`) END END) AS `c0` FROM `p0` AS `t1`) SELECT `t2`.`c0` AS `n` FROM `p1` AS `t2`",
+    (
+        "count_non_null_under_where",
+        "postgres",
+    ): 'WITH "p0" ("c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7") AS (SELECT "s0"."id" AS "c0", "s0"."g" AS "c1", "s0"."x" AS "c2", "s0"."y" AS "c3", "s0"."w" AS "c4", "s0"."v" AS "c5", "s0"."u" AS "c6", "s0"."kn" AS "c7" FROM "public"."phase77 csrc" AS "s0" WHERE (("s0"."x" * CAST(\'2.0\' AS pg_catalog.float8)) > CAST(\'1.0\' AS pg_catalog.float8))), "p1" ("c0", "c1") AS (SELECT COUNT(("t1"."c3" * CAST(\'2.0\' AS pg_catalog.float8))) AS "c0", COUNT((-"t1"."c5")) AS "c1" FROM "p0" AS "t1") SELECT "t2"."c0" AS "n", "t2"."c1" AS "m" FROM "p1" AS "t2"',
+    (
+        "count_non_null_under_where",
+        "mysql",
+    ): "WITH `p0` (`c0`, `c1`, `c2`, `c3`, `c4`, `c5`, `c6`, `c7`) AS (SELECT `s0`.`id` AS `c0`, `s0`.`g` AS `c1`, `s0`.`x` AS `c2`, `s0`.`y` AS `c3`, `s0`.`w` AS `c4`, `s0`.`v` AS `c5`, `s0`.`u` AS `c6`, `s0`.`kn` AS `c7` FROM `phase66`.`phase77 csrc` AS `s0` WHERE (CASE WHEN (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) = 0 AND `s0`.`x` <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`s0`.`x` * CAST(2.0e0 AS DOUBLE)) END > CAST(1.0e0 AS DOUBLE))), `p1` (`c0`, `c1`) AS (SELECT COUNT(CASE WHEN TRUE THEN CASE WHEN (`t1`.`c3` * CAST(2.0e0 AS DOUBLE)) = 0 AND `t1`.`c3` <> 0 AND CAST(2.0e0 AS DOUBLE) <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`t1`.`c3` * CAST(2.0e0 AS DOUBLE)) END END) AS `c0`, COUNT(CASE WHEN TRUE THEN (-`t1`.`c5`) END) AS `c1` FROM `p0` AS `t1`) SELECT `t2`.`c0` AS `n`, `t2`.`c1` AS `m` FROM `p1` AS `t2`",
     (
         "EC8M",
         "postgres",
@@ -26547,10 +26822,9 @@ E4B_POSTGRES_BLOCKERS = {
 # under a WHERE beside an operation item or a key over a WHERE or a second
 # key; a literal or scalar call item beside a wide item or `let` read; two
 # levels of nesting, two inner operations or a folded inner one;
-# `count` of a nesting, of two fields under `*` or a WHERE, of a non-null
-# value, beside another aggregate, of a `let` name or of a sign of one
-# (PL.48 (1)), under a non-E4 WHERE, ordered, composed or under HAVING,
-# and `count_distinct` of an operation;
+# `count` under a WHERE of two fields, beside another aggregate, of a `let`
+# name or of a sign of one (PL.48 (1)), under a non-E4 WHERE, ordered,
+# composed or under HAVING, and `count_distinct` of an operation;
 # and two fields under a WHERE that compares no operation.
 E4BC_REFUSALS = {
     "p4_long_label": _e4b(
@@ -26629,13 +26903,9 @@ E4BC_REFUSALS = {
     "folded_inner": _e4b(
         "query", "csrc", "select:", "    id", "    r = (2.0 * 3.0) + x"
     ),
-    "count_nested": _e4b("query", "csrc", "select:", "    n = count((x * 2.0) + 1.0)"),
-    "count_product_of_fields": _e4b("query", "csrc", "select:", "    n = count(x * w)"),
-    "count_fields_under_where": _e4b(
-        "query", "csrc", "where x * 2.0 > 1.0", "select:", "    n = count(x - w)"
+    "count_under_fields_where": _e4b(
+        "query", "csrc", "where x + w > 0.0", "select:", "    n = count(x * 2.0)"
     ),
-    "count_non_null": _e4b("query", "csrc", "select:", "    n = count(y * 2.0)"),
-    "count_non_null_fields": _e4b("query", "csrc", "select:", "    n = count(y * v)"),
     "count_beside_count": _e4b(
         "query", "csrc", "select:", "    n = count(x * 2.0)", "    m = count()"
     ),
@@ -26674,65 +26944,10 @@ E4BC_REFUSALS = {
         "having:",
         "    n > 1",
     ),
-    # Lead ruling R-E4B-P6: MySQL may count a row without computing an
-    # argument it types non-nullable, as over a NOT NULL column under a
-    # nullable declaration, so a `count` of a `+`, `-` or `*`, which can
-    # fail, stays refused, the PREREG's EC6A, EC6S, EC6M and EC6W included;
-    # and since EC6W was P6's only form under a WHERE, so does any `count`
-    # under one.
-    "count_sum_literal": _e4b("query", "csrc", "select:", "    n = count(x + {B})"),
-    "count_difference_literal": _e4b(
-        "query", "csrc", "select:", "    n = count(x - 2.0)"
-    ),
-    "count_product_literal_grouped": _e4b(
-        "query",
-        "csrc",
-        "group by g, kn",
-        "select:",
-        "    g",
-        "    kn",
-        "    n = count(x * 0.5)",
-    ),
-    "count_product_under_where": _e4b(
-        "query", "csrc", "where x * 2.0 > 1.0", "select:", "    n = count(w * 2.0)"
-    ),
-    "count_sum_of_fields": _e4b("query", "csrc", "select:", "    n = count(x + w)"),
-    "count_difference_of_fields_grouped": _e4b(
-        "table", "csrc", "group by g", "select:", "    g", "    n = count(x - w)"
-    ),
-    "count_sum_of_fields_grouped": _e4b(
-        "query", "csrc", "group by g", "select:", "    g", "    n = count(y + x)"
-    ),
-    "two_counts_of_operations": _e4b(
-        "query",
-        "csrc",
-        "group by g",
-        "select:",
-        "    g",
-        "    n = count(x * 2.0)",
-        "    m = count(w + 1.0)",
-    ),
     # Each other exclusion of P6 beside a `count` of a sign, which P6 takes,
-    # so that it alone refuses: a non-null field, a sign of a nesting, a
-    # nesting over a field read directly (alone and grouped), a WHERE over an
-    # operation or a field, a `count()` or a `max` beside it, ORDER BY,
-    # HAVING, a `let` name, `count_distinct` and a composition.
-    "count_sign_non_null": _e4b("query", "csrc", "select:", "    n = count(-y)"),
-    "count_sign_nested": _e4b("query", "csrc", "select:", "    n = count(-(x * 2.0))"),
-    "count_nested_field": _e4b(
-        "query", "csrc", "select:", "    n = count((y * 2.0) + x)"
-    ),
-    "count_nested_field_grouped": _e4b(
-        "query",
-        "csrc",
-        "group by g",
-        "select:",
-        "    g",
-        "    n = count((v * 2.0) + w)",
-    ),
-    "count_sign_under_where": _e4b(
-        "query", "csrc", "where x * 2.0 > 1.0", "select:", "    n = count(-w)"
-    ),
+    # so that it alone refuses: a WHERE over a field, a `count()` or a `max`
+    # beside it, ORDER BY, HAVING, a `let` name, `count_distinct` and a
+    # composition.
     "count_sign_under_field_where": _e4b(
         "query", "csrc", "where id > 1", "select:", "    n = count(-x)"
     ),
@@ -27115,7 +27330,8 @@ E4BC_S3_REFUSALS = {
         "    k",
     ),
     # P8 excludes the computed key beside a sign count. P7 excludes the
-    # parameter in a WHERE beside the count, and P6 also excludes the WHERE.
+    # parameter in a WHERE beside the count, and the MC E4B law (3) also
+    # excludes the WHERE.
     "key_with_sign_count": _e4b(
         "query",
         "csrc",
@@ -27167,15 +27383,9 @@ E4BC_REFUSAL_BLOCKERS = {
     "two_levels": [("PIE-B1003", "float_literal_operands_required", 15, 9)],
     "two_inner": [("PIE-B1003", "float_literal_operands_required", 15, 9)],
     "folded_inner": [("PIE-B1003", "float_literal_operands_required", 15, 9)],
-    "count_nested": [("PIE-B1003", "float_literal_operands_required", 14, 9)],
-    "count_product_of_fields": [
-        ("PIE-B1003", "float_literal_operands_required", 14, 9)
-    ],
-    "count_fields_under_where": [
+    "count_under_fields_where": [
         ("PIE-B1003", "float_literal_operands_required", 13, 5)
     ],
-    "count_non_null": [("PIE-B1003", "float_literal_operands_required", 14, 9)],
-    "count_non_null_fields": [("PIE-B1003", "float_literal_operands_required", 14, 9)],
     "count_beside_count": [("PIE-B1003", "float_literal_operands_required", 14, 9)],
     "count_beside_max": [("PIE-B1003", "float_literal_operands_required", 14, 9)],
     "count_of_let": [("PIE-B1003", "float_literal_operands_required", 13, 5)],
@@ -27194,34 +27404,6 @@ E4BC_REFUSAL_BLOCKERS = {
         ("PIE-B1003", "float_literal_operands_required", 16, 9)
     ],
     "count_having": [("PIE-B1003", "float_literal_operands_required", 16, 9)],
-    "count_sum_literal": [("PIE-B1003", "float_literal_operands_required", 14, 9)],
-    "count_difference_literal": [
-        ("PIE-B1003", "float_literal_operands_required", 14, 9)
-    ],
-    "count_product_literal_grouped": [
-        ("PIE-B1003", "float_literal_operands_required", 17, 9)
-    ],
-    "count_product_under_where": [
-        ("PIE-B1003", "float_literal_operands_required", 13, 5)
-    ],
-    "count_sum_of_fields": [("PIE-B1003", "float_literal_operands_required", 14, 9)],
-    "count_difference_of_fields_grouped": [
-        ("PIE-B1003", "float_literal_operands_required", 16, 9)
-    ],
-    "count_sum_of_fields_grouped": [
-        ("PIE-B1003", "float_literal_operands_required", 16, 9)
-    ],
-    "two_counts_of_operations": [
-        ("PIE-B1003", "float_literal_operands_required", 16, 9),
-        ("PIE-B1003", "float_literal_operands_required", 17, 9),
-    ],
-    "count_sign_non_null": [("PIE-B1003", "unary_sign_requires_int_operand", 14, 9)],
-    "count_sign_nested": [("PIE-B1003", "float_literal_operands_required", 14, 9)],
-    "count_nested_field": [("PIE-B1003", "float_literal_operands_required", 14, 9)],
-    "count_nested_field_grouped": [
-        ("PIE-B1003", "float_literal_operands_required", 16, 9)
-    ],
-    "count_sign_under_where": [("PIE-B1003", "float_literal_operands_required", 13, 5)],
     "count_sign_under_field_where": [
         ("PIE-B1003", "unary_sign_requires_int_operand", 15, 9)
     ],

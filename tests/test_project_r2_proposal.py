@@ -1682,11 +1682,20 @@ PHASE77_MYSQL_FORMS = {
     # comparison of a `let` value.
     "E4B_let": ("e4b", sql_emission.E4B_FORMS["EB1M"]),
     "E4B_where": ("e4b", sql_emission.E4B_FORMS["EB2LM"]),
-    # Two fields as a `let` value, a nesting compared in a WHERE and a
-    # `count` of a sign (lead ruling R-E4B-P6).
+    # Two fields as a `let` value, a nesting compared in a WHERE, a `count`
+    # of a sign, one of a product under a WHERE (PL.82's first fix) and one
+    # of a nesting under a WHERE (its neighbours).
     "E4B_fields": ("e4bc", sql_emission.E4BC_FORMS["EC4L"]),
     "E4B_nested": ("e4bc", sql_emission.E4BC_FORMS["EC5W"]),
     "E4B_count": ("e4bc", sql_emission.E4BC_FORMS["EC6N"]),
+    "E4B_count_where": (
+        "e4bc",
+        sql_emission.E4BC_FORMS["count_product_under_where"],
+    ),
+    "E4B_count_nested_where": (
+        "e4bc",
+        sql_emission.E4BC_FORMS["count_nested_under_where"],
+    ),
     # A Float header parameter beside a field, in a `let` and in a WHERE.
     "E4B_parameter_let": ("e4bc", sql_emission.E4BC_FORMS["EPL1"]),
     "E4B_parameter_where": ("e4bc", sql_emission.E4BC_FORMS["EPW3"]),

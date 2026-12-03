@@ -8992,12 +8992,10 @@ _E4B_SIGN_COUNT = _pietto_sql_emission._e4b(
     "query", "csrc", "group by g, kn", "select:", "    g", "    kn", "    n = count(-x)"
 )
 # Each edit of that bundle that the compiled E4B law refuses: the function a
-# `sum`, the argument reading the non-null `y`, an aggregate risk law, and
-# `x` an INT, so that the sign is no E4B operation while its read stays one
-# of a nullable Float field.
+# `sum`, an aggregate risk law, and `x` an INT, so that the sign is no E4B
+# operation while its read stays one of a nullable Float field.
 _E4B_COUNT_EDITS = {
     "function": _record_edit(_A("aggregate_value", 0), function="sum"),
-    "non_null": _record_edit(_A("read", 2), port=_A("port", 3)),
     "risk_law": _record_edit(_A("aggregate", 0), risk_law="s02"),
     "field_storage": _physical_storage({"kind": "my_int"}, position=2),
 }
@@ -9082,8 +9080,8 @@ _E4BC_UNFORGEABLE = {
 }
 # Every other chain C neighbour, each of whose exclusions (its shape, its
 # operands or its `count`) the later readers refuse from their own input:
-# the `count` of a `+`, `-` or `*` of lead ruling R-E4B-P6, and each other
-# exclusion of P6 beside a `count` of a sign, among them.
+# each exclusion of P6 beside a `count` of an operation or of a sign among
+# them.
 _E4BC_FORGED = tuple(
     sorted(
         set(_pietto_sql_emission.E4BC_REFUSALS)
@@ -9098,10 +9096,10 @@ def test_forged_mysql_e4b_chain_c_cells_fail_every_later_reader(
     tmp_path, monkeypatch, shape
 ):
     """An artifact of a chain C neighbour, emitted while every MySQL Float
-    operation counts as a cell and plain verification takes any operands and
-    any `count` argument, fails plain verification once the laws are back,
-    and compiled replay and the pure boundary, each from its own input; an
-    unforgeable neighbour reports its other rule's code."""
+    operation counts as a cell and plain verification takes any operands,
+    fails plain verification once the laws are back, and compiled replay and
+    the pure boundary, each from its own input; an unforgeable neighbour
+    reports its other rule's code."""
     import _pietto_sql_emission_portable as portable
     import _pietto_sql_emission_pure_boundary as pure
     from pietto._project import project_sql_emission_rows as rows
@@ -9111,7 +9109,6 @@ def test_forged_mysql_e4b_chain_c_cells_fail_every_later_reader(
     with monkeypatch.context() as patch:
         patch.setattr(rows, "mysql_float_arithmetic_cell", lambda *_: True)
         patch.setattr(verification, "_mysql_float_shape", lambda *_: True)
-        patch.setattr(verification, "_mysql_float_count", lambda *_: True)
         _, outcome = _pietto_sql_emission.e4bc_world(
             tmp_path, "mysql", _pietto_sql_emission.E4BC_REFUSALS[shape]
         )
@@ -9174,48 +9171,6 @@ def test_each_mysql_e4b_operand_law_refuses_alone(tmp_path, monkeypatch, shape):
     ]
 
 
-# P6 neighbours of lead ruling R-E4B-P6 that plain verification's own `count`
-# law refuses alone: a `count` of a `+`, `-` or `*`, of a field and a literal
-# or of two fields, of a sign of a non-null field or of a nesting, and of a
-# sign under a WHERE.
-_E4BC_COUNT_ALONE = (
-    "count_sum_literal",
-    "count_difference_literal",
-    "count_product_literal_grouped",
-    "count_sum_of_fields",
-    "count_sign_non_null",
-    "count_sign_nested",
-    "count_sign_under_where",
-)
-
-
-@pytest.mark.parametrize("shape", _E4BC_COUNT_ALONE)
-def test_each_mysql_e4b_count_law_refuses_alone(tmp_path, monkeypatch, shape):
-    """P6's law (lead ruling R-E4B-P6) stands in emission and in plain
-    verification alone: with emission's cell function taking every MySQL
-    Float operation, plain verification's own `count` law still refuses a
-    `count` of anything but the `-` of a nullable field and one under a
-    WHERE (PIE-B1008 plan_ast_correspondence); with that law taking any
-    `count`, emission still reports main's blockers."""
-    from pietto._project import project_sql_emission_rows as rows
-    from pietto._project import project_sql_emission_verification as verification
-
-    body = _pietto_sql_emission.E4BC_REFUSALS[shape]
-    with monkeypatch.context() as patch:
-        patch.setattr(rows, "mysql_float_arithmetic_cell", lambda *_: True)
-        _, outcome = _pietto_sql_emission.e4bc_world(tmp_path / "v", "mysql", body)
-    assert outcome.status == "BLOCKED" and outcome.artifact is None
-    assert [(b.code, b.detail) for b in outcome.blockers] == [
-        ("PIE-B1008", "plan_ast_correspondence")
-    ]
-    monkeypatch.setattr(verification, "_mysql_float_count", lambda *_: True)
-    _, outcome = _pietto_sql_emission.e4bc_world(tmp_path / "e", "mysql", body)
-    assert [(b.code, b.detail) for b in outcome.blockers] == [
-        (code, detail)
-        for code, detail, _, _ in _pietto_sql_emission.E4BC_REFUSAL_BLOCKERS[shape]
-    ]
-
-
 # P7 and P8 neighbours whose forged artifact another rule refuses first, by
 # the blocker code it reports instead: a label too long, and plain
 # verification's own operand law for an operation without a field and for a
@@ -9253,10 +9208,9 @@ def test_forged_mysql_e4b_p7_and_p8_cells_fail_every_later_reader(
 ):
     """An artifact of a P7 or P8 neighbour, emitted while every MySQL Float
     operation and Float GROUP BY key counts as a cell and plain verification
-    takes any operands and any `count` argument, fails plain verification
-    once the laws are back, and compiled replay and (without a header) the
-    pure boundary, each from its own input; an unforgeable neighbour reports
-    its other rule's code."""
+    takes any operands, fails plain verification once the laws are back, and
+    compiled replay and (without a header) the pure boundary, each from its
+    own input; an unforgeable neighbour reports its other rule's code."""
     import _pietto_sql_emission_portable as portable
     import _pietto_sql_emission_pure_boundary as pure
     from pietto._project import project_sql_emission_rows as rows
@@ -9268,7 +9222,6 @@ def test_forged_mysql_e4b_p7_and_p8_cells_fail_every_later_reader(
         patch.setattr(rows, "mysql_float_arithmetic_cell", lambda *_: True)
         patch.setattr(rows, "mysql_float_key_admitted", lambda *_: True)
         patch.setattr(verification, "_mysql_float_shape", lambda *_: True)
-        patch.setattr(verification, "_mysql_float_count", lambda *_: True)
         _, outcome = _pietto_sql_emission.e4bc_world(
             tmp_path, "mysql", _pietto_sql_emission.E4BC_REFUSALS[shape]
         )

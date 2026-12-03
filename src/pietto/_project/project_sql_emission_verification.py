@@ -1497,8 +1497,6 @@ def _row_realization(request, expression, operands, operand_values):
         mysql_float=request.family == "mysql"
         and rows.mysql_float_arithmetic_cell(request.plan, expression, operand_values)
         and _mysql_float_shape(operand_values)
-        # E4B P6, by this reader's own law (lead ruling R-E4B-P6).
-        and _mysql_float_count(request.plan, expression, operand_values)
         # E4B P7, by this reader's own law: `*` beside a header parameter
         # stays refused (MC.05's guard would repeat its one read).
         and not (
@@ -1510,31 +1508,6 @@ def _row_realization(request, expression, operands, operand_values):
         and _mysql_float_join(request.plan, expression),
         # This reader's own S17 pairing check.
         paired=tag == "Decimal" and pairing.project_form(request) is not None,
-    )
-
-
-def _mysql_float_count(plan, operation, values) -> bool:
-    """Independent E4B P6 law (lead ruling R-E4B-P6): an operation that is a
-    `count` argument is the unary `-` of a read of a nullable source field,
-    in a statement with no WHERE. MySQL may count a row without computing an
-    argument it types non-nullable, as over a NOT NULL column under a
-    nullable declaration, where PostgreSQL computes it and fails; a sign
-    cannot fail, and a `+`, `-` or `*` can."""
-
-    if all(
-        item is not operation.ref
-        for aggregate in plan.aggregates
-        for item in aggregate.arguments
-    ):
-        return True
-    return (
-        type(operation) is row.ProjectSQLUnary
-        and operation.expression.operator == "-"
-        and len(values) == 1
-        and type(values[0]) is rows.SQLStageReference
-        and values[0].column.field is not None
-        and values[0].realization.nullable is True
-        and not plan.filters
     )
 
 
@@ -9158,6 +9131,25 @@ def verify_row_bytes(query, rendered):
                     reference,
                     " AS " + column.argument_cast + ")",
                 )
+            elif (
+                query.request.family == "mysql"
+                and column.function == "count"
+                and not column.distinct
+                and column.argument_cast is None
+                and type(column.argument) is rows.SQLOperation
+                and column.argument.kind in {"arithmetic", "sign"}
+                and column.argument.realization.tag == "Float"
+            ):
+                # PL.82: MySQL computes a counted Float operation whatever a
+                # column's nullability only under a CASE it types nullable.
+                take(
+                    "syntax",
+                    "aggregate_evaluate_open",
+                    reference,
+                    "CASE WHEN TRUE THEN ",
+                )
+                scalar(column.argument, alias)
+                take("syntax", "aggregate_evaluate_close", reference, " END")
             else:
                 if column.distinct:
                     take("syntax", "aggregate_distinct", reference, "DISTINCT ")

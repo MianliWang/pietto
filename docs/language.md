@@ -1096,8 +1096,11 @@ bind-safe `?`, and its clauses make one of these shapes:
 - ORDER BY keys that are `let` names, selected or not: one key over one
   `let`, narrow or wide, one over a narrow `let` under such a WHERE over
   it, or two keys over two narrow `let`s (`order by t, u desc`);
-- `count` of the unary `-` of a nullable field, ungrouped or beside GROUP
-  BY keys that are fields, with no WHERE (`n = count(-x)`, `group by g`);
+- `count` of an operation, narrow or wide, of a nullable value or not,
+  ungrouped or beside GROUP BY keys that are fields, with no WHERE or under
+  the WHERE above over a narrow operation (`n = count(-x)`,
+  `n = count(y * 2.0)`, `group by g`, `n = count(x * w)`,
+  `n = count((x * 2.0) + 1.0)`, `where x * 2.0 > 1.0`, `n = count(x - w)`);
 - one or two `let` values of narrow operations as GROUP BY keys in an S07
   form (`let k = w * 2.0`, `group by k`, `k`, `n = count()`), with no WHERE
   and no other `let`: each key stands for its operation's field, and the
@@ -1105,13 +1108,17 @@ bind-safe `?`, and its clauses make one of these shapes:
   forms that [Float values](#float-values) lists, so the fields differ and
   give the carriers of an S07 key set.
 
-A `count` of a `+`, `-` or `*` keeps its refusal on MySQL, and so does any
-`count` under a WHERE, whose only form counted a product. MySQL may count a
-row without computing an argument that it types non-nullable, as over a
-`NOT NULL` column that a nullable declaration describes, which the contract
-allows: PostgreSQL computes the argument there and fails the statement where
-it overflows, while MySQL returns a count. A sign cannot fail, so its
-`count` is the same on both.
+MySQL may count a row without computing an argument that it types
+non-nullable, as over a non-null field's column or a `NOT NULL` column that
+a nullable declaration describes, which the contract allows, while
+PostgreSQL computes the argument and fails the statement where it
+overflows. So MySQL SQL writes the argument of each such `count` as
+`CASE WHEN TRUE THEN e END`, which MySQL types nullable and computes on
+every row it counts whatever the column's nullability:
+`n = count(x - 2.0)` is `COUNT(CASE WHEN TRUE THEN (x - CAST(2.0e0 AS
+DOUBLE)) END)` on MySQL and `COUNT((x - CAST('2.0' AS pg_catalog.float8)))`
+on PostgreSQL, and both fail the statement where the argument overflows on
+a row it counts.
 
 An operand beside the field may also be a `Float` header parameter
 (`query result(p: Float | None)`, `r = p + x`, `let t = x - p`,
@@ -1128,7 +1135,8 @@ Every `let` is read, and every one by the WHERE when there is one; the
 select list reads fields, those `let`s, or the GROUP BY keys and `count`s.
 The SQL is PostgreSQL's in MySQL's spelling: a `let` value is computed for
 every source row in the first CTE, a WHERE filters in its own CTE, `count`
-counts in the aggregate CTE over it, and each `*` stands under E4's guard,
+counts in the aggregate CTE over it, its argument under the `CASE` above,
+and each `*` stands under E4's guard,
 an inner operation written inside it as its own SQL. Values, failures,
 evidence and nullability are E4's. Every other statement keeps the blockers
 it has without this paragraph, among them a `let` nothing reads or that a
@@ -1136,9 +1144,9 @@ WHERE beside it does not read, a WHERE with another condition or comparing
 with a field or another operation, a `let` name as an operand, a `let` or
 ORDER BY key beside an operation item, an ORDER BY key that reads a field
 beside a `let` key,
-three `let`s, a wide operation in any other shape, `count` of a non-null
-value, of a nesting or of a `+`, `-` or `*`, `count` beside an aggregate
-other than such a `count` (`count()`, `max(y)`), ordered or under a WHERE,
+three `let`s, a wide operation in any other shape, a WHERE over one beside
+a `count` among them, `count` beside an aggregate other than such a
+`count` (`count()`, `max(y)`) or ordered,
 a computed key under a WHERE, beside another `let`, of a wide operation or
 standing for a field another key reads, a parameter beside a computed key
 or a `count`, and any clause above.
@@ -5639,8 +5647,9 @@ In project SQL an admitted expression argument (`sum(qty * 2)`,
 `count(lower(label))`) is emitted inside the aggregate by the same rules as a
 `let` in the ordinary case. For example, `sum(qty * 2)` has the same
 admission and blockers as `let t = qty * 2` with `sum(t)`. On MySQL,
-[E4B's count cell](#mysql-float-wider-cells) emits `count(-x)` over a
-nullable `Float` field when the sign is written inside the count.
+[E4B's count cell](#mysql-float-wider-cells) emits `count(-x)`,
+`count(x * 2.0)` or `count(x * w)` over `Float` fields when the operation is
+written inside the count.
 `let t = -x` with `count(t)` keeps `unary_sign_requires_int_operand`, and
 so does `let t = x` with `count(-t)`, whose `let` a project keeps as a
 column of its row stage. Over JOIN rows PostgreSQL also
