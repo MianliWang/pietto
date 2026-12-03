@@ -1067,7 +1067,12 @@ def _predicate_claims(fields, kinds, declared, require):
                     )
                 )
             )
-            matched = {fields[fields[p][side]]["input_field"] for p, side in pairs}
+            # By position: a materialized input's current field stands for
+            # the member of its properties at that position.
+            matched = {
+                fields[fields[fields[p][side]]["input_field"]]["field_position"]
+                for p, side in pairs
+            }
             expected_matches.extend(
                 (binding, properties_ref, key)
                 for key in properties["keys"]
@@ -1075,7 +1080,10 @@ def _predicate_claims(fields, kinds, declared, require):
                 # `key_matches`.
                 if matched
                 and all(
-                    any(member in matched for member in fields[group]["members"])
+                    any(
+                        fields[member]["field_position"] in matched
+                        for member in fields[group]["members"]
+                    )
                     for group in fields[key]["determinants"]
                 )
             )
@@ -1120,10 +1128,16 @@ def _predicate_claims(fields, kinds, declared, require):
                 )
             )
             require(match["equalities"] == tuple(p for p, _ in pairs))
-            matched = {fields[fields[p][side]]["input_field"] for p, side in pairs}
+            matched = {
+                fields[fields[fields[p][side]]["input_field"]]["field_position"]
+                for p, side in pairs
+            }
             require(
                 all(
-                    any(member in matched for member in fields[group]["members"])
+                    any(
+                        fields[member]["field_position"] in matched
+                        for member in fields[group]["members"]
+                    )
                     for group in key["determinants"]
                 )
             )

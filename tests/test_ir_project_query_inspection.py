@@ -814,7 +814,8 @@ def test_handwritten_on_over_keyless_inputs_records_its_equality_without_keys(
 ) -> None:
     """A set result has no relational keys: a hand-written ON equality over it,
     or the predicate of the hidden SEMI/ANTI JOIN of a JOIN-prefix `any`, is
-    inspected with its equality and without bindings, keys or matches."""
+    inspected with its equality and its bindings, whose materialized
+    properties hold no key, so with no keys or matches."""
     from _pietto_ir_sources import set_source
     from _pietto_project_join import _completed
     from pietto._project.project_query_block_ir import build_project_query_block_ir
@@ -851,9 +852,9 @@ def test_handwritten_on_over_keyless_inputs_records_its_equality_without_keys(
     absent = pure.PROJECT_QUERY_BLOCK_IR_PURE_ABSENT
     values = {item.key: item.value for item in join.fields}
     assert values["expression"] == absent and values["equalities"] != absent
-    assert all(
-        values[key] == absent for key in ("bindings", "key_counts", "keys", "matches")
-    )
+    assert values["bindings"] != absent
+    assert set(values["key_counts"].integers) == {0}
+    assert values["keys"] == absent and values["matches"] == absent
     (equality,) = (r for r in document.records if r.kind is kinds.PREDICATE_EQUALITY)
     assert {item.key: item.value for item in equality.fields}["calls"] == absent
 

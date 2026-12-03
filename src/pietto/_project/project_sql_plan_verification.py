@@ -7827,13 +7827,11 @@ def _verify_compiled_match_inventory(plan: CompiledSQLPlan):
     assessments, all_images = {}, []
 
     def boundary_grounds(address):
-        from pietto._project.project_current_joins import compiled_matched_keys
-
         record = records[address]
         right_use = records[record.get("inputs")[1]]
         right = operators[right_use.get("producer")].properties.relational
-        # Only the keys that `key_matches` reaches ground a match (PL.61 (1)).
-        right_keys = compiled_matched_keys(records, right_use.address, right)
+        # The keys of the right input, as `key_matches` reaches them (PL.61 (1)).
+        right_keys = right.keys
         grounds = []
         if record.get("equalities"):
             positions = tuple(

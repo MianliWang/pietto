@@ -526,7 +526,6 @@ def _compiled_right_bounds(ir, address):
 
 
 def compiled_boundary_proofs(ir, address):
-    from pietto._project.project_current_joins import compiled_matched_keys
     from pietto._project.project_join_conditions import resolved_matching_keys
 
     records = ir.completed.root.records
@@ -534,8 +533,8 @@ def compiled_boundary_proofs(ir, address):
     join = records[address]
     right_use = records[join.get("inputs")[1]]
     right = by_address[right_use.get("producer")].properties.relational
-    # Only the keys that `key_matches` reaches prove a match (PL.61 (1)).
-    right_keys = compiled_matched_keys(records, right_use.address, right)
+    # The keys of the right input, as `key_matches` reaches them (PL.61 (1)).
+    right_keys = right.keys
     proofs = []
     if join.get("equalities"):
         positions = tuple(

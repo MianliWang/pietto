@@ -6160,10 +6160,7 @@ def verify_compiled_property_laws(root):
 
 
 def _compiled_join_inputs(root, operator, built):
-    from pietto._project.project_current_joins import (
-        compiled_historical_input,
-        compiled_join_input_properties,
-    )
+    from pietto._project.project_current_joins import compiled_join_input_properties
 
     records = root.completed.root.records
     record = operator.record
@@ -6188,12 +6185,9 @@ def _compiled_join_inputs(root, operator, built):
             )
         )
     left_keys = _actual_key_signatures(left)
-    # Only the keys that `key_matches` reaches bound the right side (PL.61 (1)).
-    right_keys = (
-        _actual_key_signatures(right)
-        if compiled_historical_input(records, uses[1].address)
-        else ()
-    )
+    # The right input's keys bound the right side, as `key_matches` reaches
+    # them (PL.61 (1)).
+    right_keys = _actual_key_signatures(right)
     forward = bool(matched[1]) and any(set(k[0]) <= set(matched[1]) for k in right_keys)
     reverse = bool(matched[0]) and any(set(k[0]) <= set(matched[0]) for k in left_keys)
     if record.get("law") == "current":
@@ -6271,7 +6265,8 @@ def compiled_join_property_signatures(root, operator, built):
             # for its matched rows only and does not transfer.
             if weaken and not positions:
                 continue
-            image = tuple(i + shift for i in positions)
+            # In output order, as a JOIN images an input's key.
+            image = tuple(sorted(i + shift for i in positions))
             non_null = all(
                 all(
                     m.effective_nullability is ProjectRowFieldNullability.NON_NULL
@@ -6343,9 +6338,10 @@ def compiled_join_property_signatures(root, operator, built):
             )
             if weaken and (kind in ("right", "full") or not non_null):
                 strength = ProjectRowUniquenessStrength.LAX
+            # In output order, as a JOIN images an input's FD.
             item = (
-                tuple(i + shift for i in determinants),
-                tuple(i + shift for i in dependent),
+                tuple(sorted(i + shift for i in determinants)),
+                tuple(sorted(i + shift for i in dependent)),
                 strength,
             )
             if item not in fds:

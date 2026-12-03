@@ -15,6 +15,7 @@ from pietto._project import project_joined_row_filter as row_filter
 from pietto._project import project_multifact as multifact
 from pietto._project import project_ir_relational_properties as relational
 from pietto._project.check import check_project_parse_only
+from pietto._project.project_current_join_inputs import ProjectCurrentPreMatchInputs
 from pietto._project.model import (
     ProjectSemanticResult,
     build_empty_project_semantic_result,
@@ -3054,22 +3055,14 @@ def test_an_aggregate_over_a_query_over_a_grouped_one_keeps_active_factors(
     active factors. So over a JOIN of any kind onto it, grouped by the left
     key, `count(r.n)`, `count()` and `max(r.n)` read the JOIN's full grain
     and need no fan-out proof, as over the same JOIN onto `per_id` (before:
-    `check --project` raised `ValueError`). No `on` matches a key of
-    `over_id`, so `count(lhs.id)` stays PIE-S2333."""
+    `check --project` raised `ValueError`). The `on` matches the key of
+    `over_id`, which completion materializes (PL.61 (1)), so `count(lhs.id)`
+    checks too."""
     aggregates = "        m = count(r.n)\n        c = count()\n        x = max(r.n)\n"
     for name, extra, expected in (
         ("over_id", "", []),
         ("per_id", "", []),
-        (
-            "over_id",
-            "        n = count(lhs.id)\n",
-            [
-                "Project relation semantic completion is unavailable: result "
-                "(an aggregate may read rows repeated by JOIN r; use `any(...)` "
-                "for an input that only filters rows, or aggregate in a "
-                "separate query first)"
-            ],
-        ),
+        ("over_id", "        n = count(lhs.id)\n", []),
     ):
         root = tmp_path / f"{name}{len(extra)}"
         root.mkdir()
@@ -3099,7 +3092,7 @@ def test_an_aggregate_over_a_query_over_a_grouped_one_keeps_active_factors(
             if result.input_filter.entry.owner.identity.declared_name == "result"
         )
         assert type(result) is aggregation.ProjectConcreteJoinedAggregation
-        assert len(result.grain_linkages) == 3
+        assert len(result.grain_linkages) == 3 + bool(extra)
         for linkage in result.grain_linkages:
             assert linkage.contextual_grain.factors == linkage.final_grain.active
             assert linkage.multiplicity_exposures == ()
@@ -4328,18 +4321,38 @@ query m_source:
             "    from customers\n"
             "    where any(o.customer_id == customers.id for o in orders)\n"
             "    select:\n        k = id\n",
-            False,
+            True,
         ),
+        ("    from orders\n    let z = id\n    select:\n        k = z\n", True),
+        ("    from orders\n    select distinct:\n        k = id\n", True),
+        (
+            "    from orders\n    select:\n        k = id\n"
+            "        n = row_number() window(order by id)\n",
+            True,
+        ),
+        ("    from orders\n    let z = id + 1\n    select:\n        k = z\n", False),
     ],
-    ids=["carried", "filtered", "grouped", "grouped_by_source_key", "any_filtered"],
+    ids=[
+        "carried",
+        "filtered",
+        "grouped",
+        "grouped_by_source_key",
+        "any_filtered",
+        "let_alias",
+        "distinct",
+        "window",
+        "computed",
+    ],
 )
 def test_an_on_equality_proves_only_the_keys_a_project_can_match(
     tmp_path: Path, producer: str, proved: bool
 ) -> None:
-    """A key carried through a query without GROUP BY or an any(...) filter
-    proves the ON match, and so do the GROUP BY keys of a grouped query, one
-    row per key; the key of an any(...)-filtered query does not yet, so the
-    refusal does not ask to match it."""
+    """A key carried through a query without GROUP BY proves the ON match,
+    and so do the GROUP BY keys of a grouped query, one row per key, and the
+    key of a query that completion materializes (PL.61 (1)): one with an
+    any(...) filter, a `let` that renames the key, `select distinct` or a
+    window. A computed `let` keeps no key, so the refusal stands, naming no
+    input whose key would close it."""
 
     source = _PRODUCED_KEY.format(producer=producer)
     assert _fanout_check(tmp_path, "project", source) == (
@@ -4348,12 +4361,53 @@ def test_an_on_equality_proves_only_the_keys_a_project_can_match(
         else [
             (
                 "PIE-S2333",
-                f"{_UNAVAILABLE}p (an aggregate may read rows repeated by JOIN m; "
-                "use `any(...)` for an input that only filters rows, or "
-                "aggregate in a separate query first)",
+                f"{_UNAVAILABLE}p (an aggregate may read rows repeated by JOIN m)",
             )
         ]
     )
+
+
+def test_an_on_matches_the_key_of_the_materialized_input(tmp_path: Path) -> None:
+    """An `on` matches the key of a query that its region materializes, read
+    from the very properties the region holds (PL.61 (1)); pre-match inputs
+    refuse materialized properties that are not their bindings'."""
+
+    root = tmp_path / "materialized"
+    root.mkdir()
+    (root / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    (root / "main.pietto").write_text(
+        _PRODUCED_KEY.format(
+            producer="    from orders\n    let z = id\n    select:\n        k = z\n"
+        ),
+        encoding="utf-8",
+    )
+    completed = build_project_completed_semantic_result(
+        build_empty_project_semantic_result(check_project_parse_only(root))
+    )
+    assert type(completed) is ProjectConcreteCompletedSemanticResult
+    (region,) = (
+        region
+        for region in completed.effective_outputs.current_regions
+        if region.ledger.owner.identity.declared_name == "p"
+    )
+    (condition,) = region.operative
+    scope = region.input_scope
+    assert scope is not None
+    # `m.k == customers.id` matches the key of each input.
+    assert [(match.binding, match.properties) for match in condition.key_matches] == [
+        (item.binding, properties)
+        for item, properties in zip(scope.bindings, region.input_properties)
+    ]
+    for materialized in (
+        tuple(reversed(region.input_properties)),
+        region.input_properties[:1],
+    ):
+        with pytest.raises(ValueError, match="(foreign|every scope binding)"):
+            ProjectCurrentPreMatchInputs(
+                scope=scope, use=condition.use, materialized=materialized
+            )
 
 
 _FANOUT_PARITY = """shape Order:
@@ -5232,6 +5286,11 @@ def _keyed(name: str) -> str:
     return f"match a unique key of {name} in `on`, {_OTHERS_REMEDY}"
 
 
+# A grouped query and a reader of one, whose keys `on` matches once a
+# project materializes them (PL.61 (1)); a single file reads no key of theirs.
+_MATERIALIZED = ("paid_rows", "per_channel")
+
+
 # Each relation `q` with the aggregate calls a single file refuses (PIE-S2381)
 # and the clause of its project refusal (PIE-S2333), or () and None where
 # both modes admit it.
@@ -5495,7 +5554,7 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         "    select:\n        customer_id = orders.customer_id\n"
         "        revenue = sum(orders.amount)\n",
         ("sum(orders.amount)",),
-        "JOIN per_channel; " + _OTHERS_REMEDY,
+        "JOIN per_channel; " + _keyed("per_channel"),
     ),
     "grouped_query_key_selected_twice_matched_on_both": (
         "query paid_twice:\n    from payments\n    group by:\n        order_id\n"
@@ -5525,7 +5584,7 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
             "    select:\n        oid = paid_rows.oid\n"
             "        revenue = sum(orders.amount)\n",
             ("sum(orders.amount)",),
-            "JOIN orders" if not channel else "JOIN orders; " + _OTHERS_REMEDY,
+            "JOIN orders" if not channel else "JOIN orders; " + _keyed("paid_rows"),
         )
         for name, grouped, channel in (
             (
@@ -5552,7 +5611,7 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
             "    select:\n        oid = paid_rows.oid\n"
             "        revenue = sum(orders.amount)\n",
             ("sum(orders.amount)",),
-            "JOIN orders; " + _OTHERS_REMEDY,
+            "JOIN orders; " + _keyed("paid_rows"),
         )
         for name, grouped in (
             (
@@ -5616,6 +5675,19 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         ("sum(fees.id)",),
         "JOIN r",
     ),
+    # A window query keeps its source's key only where it selects it: no
+    # `on` matches a key of `r`, so the refusal asks to match none.
+    "window_query_without_its_key": (
+        "query paid_rows:\n    from payments\n    select:\n        oid = order_id\n"
+        "        rn = row_number() window(order by id)\n"
+        "query q:\n    from orders\n    let r = paid_rows\n"
+        "    inner join r on r.oid == orders.id and r.rn == orders.customer_id\n"
+        "    group by:\n        orders.customer_id\n"
+        "    select:\n        customer_id = orders.customer_id\n"
+        "        revenue = sum(orders.amount)\n",
+        ("sum(orders.amount)",),
+        "JOIN r; " + _OTHERS_REMEDY,
+    ),
     # Only an `Int` key is fixed by `==`: a `Float` one is not.
     "grouped_query_key_twice_float_constant": (
         "shape Fee:\n    id: Int\n    order_id: Int\n    rate: Float\n"
@@ -5631,7 +5703,7 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         "    select:\n        oid = paid_rows.oid\n"
         "        revenue = sum(orders.amount)\n",
         ("sum(orders.amount)",),
-        "JOIN orders; " + _OTHERS_REMEDY,
+        "JOIN orders; " + _keyed("paid_rows"),
     ),
     # A reader that lists the key of `per_order_channel` in another order
     # keeps it, so the refusal names the JOIN (0.2.2 raised a traceback).
@@ -5645,7 +5717,7 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         "    select:\n        oid = paid_rows.oid\n"
         "        revenue = sum(orders.amount)\n",
         ("sum(orders.amount)",),
-        "JOIN orders; " + _OTHERS_REMEDY,
+        "JOIN orders; " + _keyed("paid_rows"),
     ),
     "grouped_query_in_from": (
         _PAID_PER_ORDER + "query q:\n    from paid_per_order\n"
@@ -5681,10 +5753,15 @@ def test_joined_aggregates_admit_exactly_their_proved_rows(
         return line, lines[line - 1].index(call) + 1
 
     # Where no input's key would close the rule, a single file names no
-    # remedy, while a project names the others.
+    # remedy, while a project names the others; nor does it read the key of
+    # a query that a project materializes, which a project names.
     single = (
         clause.split("; ")[0]
-        if clause is not None and clause.endswith(f"; {_OTHERS_REMEDY}")
+        if clause is not None
+        and (
+            clause.endswith(f"; {_OTHERS_REMEDY}")
+            or any(_keyed(name) in clause for name in _MATERIALIZED)
+        )
         else clause
     )
     assert _single_file_check(source) == [
@@ -6197,7 +6274,7 @@ def test_keys_that_determine_each_other_key_a_wide_group_boundedly(
             (
                 "PIE-S2333",
                 f"{_UNAVAILABLE}q (an aggregate may read rows repeated by JOIN w; "
-                + _OTHERS_REMEDY
+                + _keyed("w")
                 + ")",
             )
         ]

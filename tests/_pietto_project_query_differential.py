@@ -44,9 +44,9 @@ EXPECTED_REVIEW_SUMMARY: dict[str, object] = {
         (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     )["project"]["version"],
     "owner_count": 35,
-    "record_count": 2626,
-    "canonical_size": 763162,
-    "canonical_sha256": "0150d0ae7d990bc88351816aae2554e2c380bc713ad45a12f94c64e70e8d9194",
+    "record_count": 2627,
+    "canonical_size": 763328,
+    "canonical_sha256": "20191b5ca7e6dd8634a4842ab92fbe7430ff40900d64add8a65c640d2621f8d1",
     "phase61_size": 90142,
     "phase61_sha256": "b01e22a5c6fc603b99da93267ce4f4f5e90a6ccb06e692e3690ca878cc464144",
     "phase62_size": 66441,

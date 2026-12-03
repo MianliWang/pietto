@@ -412,6 +412,11 @@ class ProjectCurrentPreMatchInputs:
     scope: ProjectCurrentJoinInputScope = field(repr=False)
     use: ProjectNonConcreteJoinUse = field(repr=False)
     prefix: tuple[ProjectJoinCondition, ...] = field(default=(), repr=False)
+    # Each scope binding's materialized properties, once its region has them:
+    # an `on` matches a completed input's keys too (PL.61 (1)).
+    materialized: tuple[ProjectIROutputRelationalProperties, ...] = field(
+        default=(), repr=False
+    )
     rows: tuple[ProjectCurrentInputRow, ...] = field(init=False)
     blocked_bindings: tuple[ProjectRelationBindingOccurrence, ...] = field(init=False)
 
@@ -423,6 +428,13 @@ class ProjectCurrentPreMatchInputs:
                 "Pre-match inputs require exact current scope/use membership."
             )
         position = self.use.identity.join_position
+        if self.materialized:
+            if len(self.materialized) != len(self.scope.bindings):
+                raise ValueError("Pre-match properties require every scope binding.")
+            for item, properties in zip(
+                self.scope.bindings, self.materialized, strict=True
+            ):
+                require_current_input_properties(item, properties)
         if len(self.prefix) != position or any(
             item.use is not use
             for item, use in zip(

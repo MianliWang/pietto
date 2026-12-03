@@ -6253,11 +6253,12 @@ In both single files and projects a mandatory positive equality is a top-level
 `and` conjunct of `on` that compares two fields, bare or qualified, with `==`;
 one written by hand, as in
 `inner join customers on orders.customer_id == customers.id`, proves what the
-same equality in a relationship body proves. A project also matches a key
-that a query carries from its FROM input through only `select`, a `where`
-without `any(...)`, `order by` and `limit`, and, for an aggregate's fan-out
-proof, the GROUP BY keys of a grouped query, all of them matched by an INNER
-or LEFT JOIN's `on`. A project reads which GROUP BY key an output selects
+same equality in a relationship body proves. A project also matches the
+keys that `check` derives for the query a JOIN reads, whatever that query
+does: a key it carries from its FROM input, the GROUP BY keys of a grouped
+query, and the keys of a query with an `any(...)` filter, a `let`, a window,
+QUALIFY, `select distinct`, a JOIN, a set operation or a FROM over a query
+block. A project reads which GROUP BY key an output selects
 from the GROUP BY items, never from the order of the select list, and a
 key's outputs in any order: the field, `x = id`, a `let` that renames the
 field and the `let` of a computed key each select their key, and an `on`
@@ -6269,8 +6270,7 @@ on a source. A query that reads a grouped query keeps these keys, a `let`
 there that renames such an output included. A `select distinct` query's
 whole row is a key of its rows. An INTERSECT or EXCEPT ALL whose left input
 has no strict key is its own row domain, as a source's rows are. These keys
-and row domains enter every fan-out proof that reads an input's keys; an
-`on` still matches the key of a query that a JOIN reads only as said above.
+and row domains enter every fan-out proof that reads an input's keys.
 A relation with a `limit` of 0 or 1 keeps at most one row, and an EXCEPT
 of a query by itself keeps none: no column is a key of theirs, the key of at
 most one row, beside the keys they keep, and an `on` equality that reads
@@ -6324,10 +6324,7 @@ Where a FULL JOIN's `on` already matches the
 key of an earlier input,
 which nothing proves, a refusal names only the last two remedies; where it
 matches the key of its own input, it names the rows that JOIN keeps without a
-match, as for RIGHT. An `on` equality does not match yet the key of a query
-with an `any(...)` filter, a window, QUALIFY, `select distinct`, a JOIN or a
-FROM over a query block, and a refusal then does not ask to match it; nor does
-a refusal ask to match a grouped query's keys. A single file matches the keys
+match, as for RIGHT. A single file matches the keys
 a source's shape declares and the GROUP BY keys of a grouped table or query. A project takes these
 equalities only from `on`, never from WHERE, not even from a relationship call
 there; a single file also takes those of a relationship call in WHERE (see

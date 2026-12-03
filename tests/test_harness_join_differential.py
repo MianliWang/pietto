@@ -400,16 +400,17 @@ def test_real_authored_continuity_and_required_metamorphics_are_exact(
         for key in cast(
             list[list[object]], cast(dict[str, object], left["output"])["keys"]
         )
-    ] == [[[1], "lax"]]
-    assert left["forward_at_most_one"] is False
-    # The hand-written equality matches the declared key of customers only.
+    ] == [[[0], "strict"], [[1], "lax"]]
+    assert left["forward_at_most_one"] is True
+    # The hand-written equality matches the declared key of customers and the
+    # GROUP BY key of the materialized coarse_orders (PL.61 (1)).
     assert [
         (cast(list[object], proof[0])[1], proof[6])
         for proof in cast(
             list[list[object]],
             cast(dict[str, object], left["condition"])["key_matches"],
         )
-    ] == [("customers", [0])]
+    ] == [("customers", [0]), ("coarse_orders", [0])]
     assert any(
         cast(list[object], factor)[4]
         for factor in cast(
@@ -539,15 +540,16 @@ def test_explicit_output_controls_retain_final_ir_key_proofs_and_left_nulling(
             ]
             assert len(plain) == 1
             # A hand-written ON equality is recorded without a predicate use and
-            # matches the declared key of customers, which no_unique removes.
+            # matches the declared key of customers, which no_unique removes,
+            # and the GROUP BY key of the materialized coarse_orders.
             (predicate,) = [
                 row
                 for kind, row in records
                 if kind == "predicate_join" and row["node"] == plain[0]["node"]
             ]
-            assert predicate["expression"] is None and predicate["bindings"] == [0]
+            assert predicate["expression"] is None and predicate["bindings"] == [0, 1]
             assert len(predicate["matches"] or ()) == (
-                0 if variant == "no_unique" else 1
+                1 if variant == "no_unique" else 2
             )
             conditions = [
                 row
@@ -936,9 +938,12 @@ def test_negative_states_and_pure_rejections_are_typed_and_stable(
         if item["owner"] == ["main.pietto", "ambiguous_fact_join"]
     ]
     assert len(ambiguous) == 1 and ambiguous[0]["ready"] is True
-    # The hand-written equality is a match equality that matches no key here.
+    # The hand-written equality matches the GROUP BY key of both materialized
+    # grouped inputs (PL.61 (1)).
     assert [item[0] for item in ambiguous[0]["equalities"]] == [0]
-    assert ambiguous[0]["key_matches"] == []
+    assert [
+        cast(list[object], proof[0])[1] for proof in ambiguous[0]["key_matches"]
+    ] == ["orders_by_customer", "coarse_returns"]
     assert [item[1] for item in ambiguous[0]["references"]] == ["resolved", "resolved"]
     assert [item[:2] for item in ambiguous[0]["null_rejections"]] == [[0, 0], [0, 1]]
     terminal, nodes = terminal_graph("chasm_aggregate_refusal")

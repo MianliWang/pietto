@@ -26,7 +26,6 @@ from pietto._project.project_current_joins import (
     compiled_forward_at_most_one,
     compiled_grouped_input,
     compiled_grouped_key_match,
-    compiled_historical_input,
     current_forward_at_most_one,
     current_grouped_key_match,
 )
@@ -5315,11 +5314,6 @@ def compiled_orphan_free_dependencies(ir, region, stage, arguments):
                         equated.setdefault(other[0], set()).add(other[1])
         pins = set()
         for use, ordinals in equated.items():
-            # A live binding pins only through a historical output: the
-            # fields of a materialized one are current fields of no class
-            # of that output.
-            if not compiled_historical_input(records, use):
-                continue
             properties = region.uses[use].producer.properties.relational
             if _holds_key(
                 properties,

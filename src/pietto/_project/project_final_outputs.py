@@ -8491,13 +8491,32 @@ class _CurrentJoinBuild:
         if not supported:
             return base_entry
         properties: list[ProjectIROutputRelationalProperties] = []
+        completed = False
         for item in bindings:
             authority = item.authority
             if type(authority) is not ProjectEffectiveJoinInputAuthority:
                 raise TypeError(
                     "Current input requires its exact effective-output adapter."
                 )
+            completed = completed or authority.historical_properties is None
             properties.append(self.materialize(authority))
+        if completed:
+            # An `on` matches a completed input's keys once it is
+            # materialized (PL.61 (1)): analyze the conditions again over them.
+            materialized: list[ProjectJoinCondition] = []
+            for old in predicates:
+                current = rebuild_project_join_condition(
+                    old,
+                    ProjectCurrentPreMatchInputs(
+                        scope=scope,
+                        use=old.use,
+                        prefix=tuple(materialized),
+                        materialized=tuple(properties),
+                    ),
+                )
+                materialized.append(current)
+                self.operative[id(old.use)] = current
+            rebuilt = materialized
         region = ProjectCurrentJoinRegion(
             conditions=self.conditions,
             ledger=ledger,

@@ -950,20 +950,23 @@ def _matching_properties(
     condition: ProjectJoinCondition,
     binding: ProjectRelationBindingOccurrence,
 ) -> ProjectIROutputRelationalProperties | None:
+    """The properties whose keys an `on` matches: a historical input's, or a
+    completed input's once its region materializes it (PL.61 (1))."""
     properties = binding.output
-    if properties is None:
+    inputs = condition.inputs
+    if inputs is None:
+        return properties
+    positions = tuple(
+        i for i, item in enumerate(inputs.scope.bindings) if item.binding is binding
+    )
+    if len(positions) != 1:
         return None
-    if condition.inputs is not None:
-        matches = tuple(
-            item for item in condition.inputs.scope.bindings if item.binding is binding
-        )
-        if (
-            len(matches) != 1
-            or matches[0].authority is None
-            or (matches[0].authority.historical_properties is not properties)
-        ):
-            return None
-    return properties
+    authority = inputs.scope.bindings[positions[0]].authority
+    if authority is None:
+        return None
+    if authority.historical_properties is not None:
+        return properties if authority.historical_properties is properties else None
+    return inputs.materialized[positions[0]] if inputs.materialized else None
 
 
 def _binding_equalities(
@@ -987,13 +990,16 @@ def _binding_equalities(
 
 
 def _matched_classes(condition, binding, properties):
-    fields = tuple(
-        field.input_field for _, field in _binding_equalities(condition, binding)
-    )
+    # A field of the binding's own properties, or the current field of a
+    # materialized input at its position.
+    positions = {
+        field.input_field.field_position
+        for _, field in _binding_equalities(condition, binding)
+    }
     return tuple(
         group
         for group in properties.value_classes
-        if any(member is field for member in group.members for field in fields)
+        if any(member.field_position in positions for member in group.members)
     )
 
 

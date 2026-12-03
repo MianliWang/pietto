@@ -1137,10 +1137,13 @@ def test_join_over_grouped_input_retains_history_and_uses_current_producer(
     authority = region.input_scope.bindings[0].authority
     assert authority is not None
     assert authority.entry is grouped
-    assert all(
-        condition.ready and condition.key_matches == ()
-        for condition in region.operative
-    )
+    # The `on` matches the materialized grouped input's key (PL.61 (1)).
+    (condition,) = region.operative
+    assert condition.ready
+    assert [match.binding for match in condition.key_matches] == [
+        region.input_scope.bindings[0].binding
+    ]
+    assert condition.key_matches[0].properties is region.input_properties[0]
     assert result.ok, result.diagnostics
     assert verify_project_query_block_ir(build_project_query_block_ir(result)).verified
 

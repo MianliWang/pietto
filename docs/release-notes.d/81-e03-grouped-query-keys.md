@@ -101,9 +101,8 @@ A query keeps the keys its rows do have:
   `select distinct` reader so ordered lost its key.
 
 These keys and row domains enter every fan-out proof that reads an input's
-keys. An `on` still matches the key of a query that a JOIN reads only as
-before (a query that carries its key from its FROM input through only
-`select`, `where`, `order by` and `limit`, and a grouped query itself).
+keys, and an `on` matches them wherever a JOIN reads the query (see "An
+`on` matches the keys of every query a JOIN reads").
 
 `emit-sql --project` writes each such query as the same JOIN without the
 aggregate emits, and keeps that JOIN's blocker where it has one: on MySQL a
@@ -114,7 +113,7 @@ before and still checks is unchanged.
 
 | Code | Case | Before | After |
 | --- | --- | --- | --- |
-| PIE-S2333 | an aggregate that repeated rows change, over a JOIN whose `on` matches the two names of one GROUP BY key of a query read as above, its other GROUP BY key selected | none: the query checked, and `emit-sql --project` was VERIFIED | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN l; use `any(...)` for an input that only filters rows, or aggregate in a separate query first)`` |
+| PIE-S2333 | an aggregate that repeated rows change, over a JOIN whose `on` matches the two names of one GROUP BY key of a query read as above, its other GROUP BY key selected | none: the query checked, and `emit-sql --project` was VERIFIED | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN l; match a unique key of m in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)`` |
 | PIE-S2333 | the same, the other GROUP BY key not selected | none, as above | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN l)`` |
 | PIE-S2333 | P11's `let k = key`, `group by k, grp`, `select k, j = k, grp`, read and joined as above | ``Project relation semantic completion is unavailable: p`` in `0.2.2` | the first row's PIE-S2333 at `result` |
 | PIE-S2333 | an aggregate over a JOIN whose `on` matches one output of a GROUP BY key selected twice, a `let` that renames the field or a computed key, as in the first item above | ``Project relation semantic completion is unavailable: q (an aggregate may read rows repeated by JOIN g; ...)`` | none: the query checks |

@@ -471,8 +471,6 @@ _COMPILED_JOIN_DERIVATIONS = {
         "compiled_forward_at_most_one",
         "compiled_grouped_key_match",
         "compiled_local_reverse_sources",
-        "compiled_historical_input",
-        "compiled_matched_keys",
         "compiled_grouped_input",
         "compiled_join_input_properties",
         "_compiled_matched_classes",

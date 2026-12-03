@@ -3794,6 +3794,42 @@ query per_alias_fixed:
         k = key
         j = key
         n = count()
+query joined_swapped:
+    from lhs
+    let x = rhs
+    inner join x on x.id == lhs.id
+    select:
+        a = lhs.id
+        b = x.id
+        k = lhs.key
+query loose_rows:
+    from rhs
+    let l = lhs
+    inner join l on l.key == rhs.key
+    select:
+        key = rhs.key
+        a = l.id
+        c = rhs.id >= 2
+query per_loose:
+    from loose_rows
+    group by:
+        c
+        key
+    select:
+        key
+        c
+        n = count()
+query per_loose_fixed:
+    from loose_rows
+    where key == 1
+    group by:
+        key
+        c
+        a
+    select:
+        a
+        c
+        n = count()
 query per_image:
     from rhs
     let k = 3 - -id * 2
@@ -3869,10 +3905,9 @@ _DERIVED_COUNTS = (
     "    group by lhs.{}\n    select:\n        k = lhs.{}\n"
     "        n = count(lhs.id)\n        m = count(g.n)\n"
 )
-# JOINs onto inputs that live completion materializes, so that a live `on`
-# matches none of their keys (PL.61 (1)), and onto a filtered query, whose
-# keys it does match. A grouped input's GROUP BY keys reach only an
-# aggregate's fan-out proof.
+# JOINs onto inputs that live completion materializes, whose keys a live `on`
+# matches once they are materialized (PL.61 (1)), and onto a filtered query,
+# whose keys it matches as its relation carries them.
 DERIVED_JOINS = {
     **{
         f"grouped_{kind}": (
@@ -3904,8 +3939,8 @@ DERIVED_JOINS = {
     "joined_query": "    let r = joined\n    inner join r on r.id == lhs.key\n"
     + _DERIVED_SELECT.format("r.id"),
     # A `let`, a computed value, a WHERE `any(...)` or relationship call, a
-    # window or a DISTINCT also materializes the input after the `on`; a
-    # filter, an order and a limit do not.
+    # window or a DISTINCT also materializes the input; a filter, an order and
+    # a limit do not.
     "computed_query": "    let r = computed\n    inner join r on r.id == lhs.key\n"
     + _DERIVED_SELECT.format("r.c"),
     "filtered_query": "    let r = filtered\n    left join r on r.id == lhs.key\n"
@@ -3930,6 +3965,9 @@ DERIVED_JOINS = {
         "    from lhs\n    inner join kids on kids.id == lhs.key\n"
         + _DERIVED_SELECT.format("kids.key")
     ),
+    # A regrouping of a computed key is keyed by either column it groups.
+    "computed_regroup": "    let g = per_regrouped\n    left join g on g.j == lhs.key\n"
+    + _DERIVED_SELECT.format("g.n"),
     # A later JOIN's local reverse source is no grouped input's key.
     "chain_local": (
         "    let g = per_key\n    inner join g on g.key == lhs.key\n"
@@ -3984,8 +4022,8 @@ DERIVED_JOINS = {
         "    let r = joined\n    right join r on r.id == lhs.key\n"
         "    group by r.id\n    select:\n        k = r.id\n        n = count(lhs.id)\n"
     ),
-    # Only a historical input that an `on` matches pins a later JOIN's rows:
-    # a joined or grouped one does not.
+    # An input whose key an `on` matches pins a later JOIN's rows, a
+    # materialized one included.
     **{
         f"pinned_{name}": (
             f"    let r = {query}\n    inner join r on r.{key} == lhs.key\n"
@@ -4122,6 +4160,19 @@ DERIVED_JOINS = {
         "    from over_limited\n    let s = lhs\n    cross join s\n"
         "    select:\n        a = over_limited.n\n        b = s.id\n"
     ),
+    # A reader of a JOIN whose select orders the classes otherwise.
+    "over_swapped": "    let s = joined_swapped\n    inner join s on s.k == lhs.key\n"
+    + _DERIVED_SELECT.format("s.a"),
+    # Grouped queries over a keyless input whose key lists its classes out
+    # of the order of their outputs, as selected or once WHERE fixes `key`.
+    "loose_swapped": "    let g = per_loose\n    left join g on g.key == lhs.id\n"
+    + _DERIVED_SELECT.format("g.n"),
+    "loose_fixed_swapped": "    let g = per_loose_fixed\n    left join g on g.a == lhs.id\n"
+    + _DERIVED_SELECT.format("g.n"),
+    # `on` matches the key of a reader whose `let` renames it, on the JOIN
+    # side too.
+    "over_alias_by_left": "    let g = over_alias\n    inner join g on g.id == lhs.key\n"
+    + _DERIVED_COUNTS.format("id", "id"),
     # Each image of the input key `id` among the GROUP BY items keys the
     # groups: `j` alone keys `per_two_images`, as `id` does.
     "computed_second_image_counts": (
@@ -4752,18 +4803,32 @@ def test_an_aggregate_over_a_query_over_a_grouped_one_replays_beside_it(
     assert loaded._template.artifact.rendered.sql == original.artifact.rendered.sql
 
 
-@pytest.mark.parametrize("target", ("postgres", "mysql"))
 @pytest.mark.parametrize(
-    "name",
-    ("grouped_inner", "grouped_unique", "over_grouped", "chain_local", "any_query"),
+    "target,name",
+    [
+        (target, name)
+        for target in ("postgres", "mysql")
+        for name in (
+            "grouped_inner",
+            "grouped_unique",
+            "over_grouped",
+            "chain_local",
+            "any_query",
+            "computed_regroup",
+        )
+        # MySQL emits no computed GROUP BY key.
+        if target == "postgres" or name != "computed_regroup"
+    ],
 )
 def test_a_join_onto_a_materialized_input_replays_its_single_match_as_live(
     tmp_path, target, name
 ):
     """A requested single match onto a grouped query's GROUP BY key, onto a
-    query read from one or onto a key of a query that WHERE filters with
-    `any(...)` is unproved live (PIE-S2337), so its replay keeps the
-    obligation and the downstream guard requirement."""
+    query read from one, onto either key of a query that regroups a computed
+    key or onto a key of a query that WHERE filters with `any(...)` is proved
+    live, as `key_matches` reads a completed input's keys (PL.61 (1)), so its
+    replay proves it too and needs no guard; a later JOIN that matches no key
+    stays unproved and guarded."""
     from _pietto_execution_guard_cases import planned
     from pietto._project.project_guard_preparation import prepare_guarded
 
@@ -4800,17 +4865,23 @@ def test_a_join_onto_a_materialized_input_replays_its_single_match_as_live(
         )
 
     expected = states(guarded.artifact.request.plan)
-    assert expected and all(state[2] for state in expected)
+    assert expected == (("proved", 1, False),) + (
+        (("legal_unproved", 0, True),) if name == "chain_local" else ()
+    )
     assert states(candidate.request.plan) == expected
     _compare_requirements(guarded.artifact, candidate)
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
-def test_a_replayed_join_onto_a_grouped_input_refuses_the_wider_facts(tmp_path, target):
-    """The facts a compiled JOIN onto a query grouped by a key derived
-    before PL.61 (1) is replayed by its law are refused: the right input's
-    GROUP BY key as a key the `on` matches, and the dependency of the groups
-    on their source rows (PL.62 (3))."""
+def test_a_replayed_join_onto_a_grouped_input_refuses_facts_beyond_its_law(
+    tmp_path, target
+):
+    """A compiled JOIN onto a query grouped by a key, its `on` matching the
+    groups' key, replays the facts of its law: each lhs row matches at most
+    one group (lhs -> groups, as `key_matches` reads the grouped input's key,
+    PL.61 (1)), while the groups determine their source rows only inside the
+    grouped query (PL.62 (3)). A forged dependency of the groups on their
+    rows, a dropped lhs -> groups dependency and a forged key are refused."""
     from dataclasses import replace
     from pietto._project.project_compiled_schema import CompiledError
     from pietto._project.project_grain import ProjectGrainDependencyFact
@@ -4838,21 +4909,24 @@ def test_a_replayed_join_onto_a_grouped_input_refuses_the_wider_facts(tmp_path, 
     verify_compiled_join_grain(ir, operator, parents)
     properties = operator.properties.relational
     grain = properties.grain
-    # lhs, rhs and the groups of per_id: lhs -> groups, groups -> rhs.
+    # lhs, rhs and the groups of per_id.
     lhs, rows, groups = (factor.identity for factor in grain.factors)
     assert grain.active == (lhs, groups)
-    for extra in (
-        ProjectGrainDependencyFact(determinants=(lhs,), dependents=(groups,)),
-        ProjectGrainDependencyFact(determinants=(groups,), dependents=(rows,)),
+    bound = ProjectGrainDependencyFact(determinants=(lhs,), dependents=(groups,))
+    assert bound in grain.dependencies
+    for dependencies in (
+        (
+            *grain.dependencies,
+            ProjectGrainDependencyFact(determinants=(groups,), dependents=(rows,)),
+        ),
+        tuple(item for item in grain.dependencies if item != bound),
     ):
-        assert extra not in grain.dependencies
         forged = replace(
             operator,
             properties=replace(
                 operator.properties,
                 relational=replace(
-                    properties,
-                    grain=replace(grain, dependencies=(*grain.dependencies, extra)),
+                    properties, grain=replace(grain, dependencies=dependencies)
                 ),
             ),
         )
@@ -4860,10 +4934,13 @@ def test_a_replayed_join_onto_a_grouped_input_refuses_the_wider_facts(tmp_path, 
             CompiledError, match="^COMPILED_PROPERTY_JOIN_DEPENDENCIES$"
         ):
             verify_compiled_join_grain(ir, forged, parents)
-    (left_key,) = tuple(key for key in properties.keys if len(key.determinants) == 2)
-    narrow = ProjectIROutputCandidateKey(
+    (left_key,) = properties.keys
+    (other,) = tuple(
+        item for item in properties.value_classes if item not in left_key.determinants
+    )[-1:]
+    wide = ProjectIROutputCandidateKey(
         output=left_key.output,
-        determinants=left_key.determinants[:1],
+        determinants=(other,),
         strength=left_key.strength,
         supports=left_key.supports,
     )
@@ -4871,7 +4948,7 @@ def test_a_replayed_join_onto_a_grouped_input_refuses_the_wider_facts(tmp_path, 
         operator,
         properties=replace(
             operator.properties,
-            relational=replace(properties, keys=_frontier((narrow,))),
+            relational=replace(properties, keys=_frontier((left_key, wide))),
         ),
     )
     with pytest.raises(CompiledError, match="^COMPILED_PROPERTY_KEY_FD_DERIVATION$"):

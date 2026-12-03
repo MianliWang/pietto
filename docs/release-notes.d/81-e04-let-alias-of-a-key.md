@@ -47,15 +47,13 @@ query result:
 The compiled replay already rebuilt that key, so it now matches the facts
 `check` derives.
 
-An `on` still does not match that key where a JOIN reads `m`: a project
-matches the key of a query that a JOIN reads only where the query carries
-it from its FROM input through only `select`, `where`, `order by` and
-`limit`, and a `let` is none of these. So `result` grouped by `lhs.grp`
-instead of `r.id` stays refused, though over `select id` it checks.
+An `on` matches that key where a JOIN reads `m` too (see "An `on` matches
+the keys of every query a JOIN reads"), so `result` grouped by `lhs.grp`
+instead of `r.id` checks, as over `select id`.
 
 | Code | Case | Before | After |
 | --- | --- | --- | --- |
 | PIE-S2333 | an aggregate over a JOIN onto such a query grouped by its key, or over a JOIN that reads it with FROM and whose `on` matches its key, as above | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN r)`` | none: the query checks |
-| PIE-S2333 | another refused aggregate over a JOIN onto such a query, such as `result` grouped by `lhs.grp` | that clause | the clause with ``; use `any(...)` for an input that only filters rows, or aggregate in a separate query first`` |
+| PIE-S2333 | an aggregate over a JOIN onto such a query whose `on` matches its key, such as `result` grouped by `lhs.grp` | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN r)`` | none: the query checks |
 
 No PIE code or detail is added, and no SQL changes.

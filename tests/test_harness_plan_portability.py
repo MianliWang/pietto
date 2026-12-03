@@ -66,6 +66,11 @@ _KEYED_INPUTS = """shape Row:
     row_key = unique(id)
 source lhs: Row = postgres.table("lhs")
 source rhs: Row = postgres.table("rhs")
+query renamed:
+    from rhs
+    let z = id
+    select:
+        id = z
 query first:
     from rhs
     select:
@@ -91,6 +96,9 @@ query result:
 @pytest.mark.parametrize(
     "body",
     (
+        # An `on` matches the key of a query that completion materializes.
+        "query result:\n    from lhs\n    let r = renamed\n"
+        "    inner join r on r.id == lhs.key\n    select:\n        id = lhs.id\n",
         # A JOIN without an equality matches no key, beside an input of at
         # most one row whose key holds no column.
         "query result:\n    from first\n    let l = lhs\n    cross join l\n"
@@ -98,9 +106,9 @@ query result:
         # Nor does a call without an equality.
         _AFTER_CALL,
     ),
-    ids=("one_row", "one_row_call"),
+    ids=("materialized", "one_row", "one_row_call"),
 )
-def test_key_matches_over_one_row_inputs_are_portable(tmp_path, body):
+def test_key_matches_over_materialized_and_one_row_inputs_are_portable(tmp_path, body):
     from _pietto_plan_joins import _roots
     from _pietto_plan_reports import _reported, P
 

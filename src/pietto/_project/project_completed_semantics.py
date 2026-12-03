@@ -1515,10 +1515,13 @@ def _fanout_clause(
             )
         )
     )
-    # An `on` equality proves only the keys its condition can match (not yet
-    # those of a grouped or any(...)-filtered query), so only those are named.
+    # An `on` equality proves only the keys its condition can match, so only
+    # a source or a query that keeps a key among its outputs is named.
     matchable = {
-        id(binding) for join in joins for binding, _ in join.condition.match_inputs
+        id(binding)
+        for join in joins
+        for binding, properties in join.condition.match_inputs
+        if properties.keys or source_shape(binding) is not None
     }
     picked = tuple(name for name in keyed if id(inputs[name][0]) in matchable)
     if grouped(picked):
