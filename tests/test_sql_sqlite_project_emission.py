@@ -617,6 +617,25 @@ def test_tier2_aggregates_and_having_emit_their_sql(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize("name", ("a", "b"))
+def test_a_having_reads_either_output_of_a_repeated_key(
+    tmp_path: Path, name: str
+) -> None:
+    """Both outputs of one `group by` key read that key's one column."""
+    body = (
+        "query result:\n    from orders\n    group by:\n        id\n"
+        "        amount\n    select:\n        a = id\n        b = id\n"
+        f"        amount\n        n = count()\n    having amount == {name}\n"
+    )
+    status, document = emit(tmp_path, body)
+    assert (status, document["sql"]) == (
+        "VERIFIED",
+        "SELECT `s0`.`id` AS `a`, `s0`.`id` AS `b`, `s0`.`amount` AS `amount`,"
+        " COUNT(*) AS `n` FROM `main`.`orders` AS `s0`"
+        " GROUP BY `s0`.`id`, `s0`.`amount` HAVING `s0`.`amount` = `s0`.`id`",
+    )
+
+
 @pytest.mark.parametrize(
     ("low", "high", "admitted"),
     [

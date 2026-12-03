@@ -964,6 +964,88 @@ def test_multiple_determinants_keep_their_order_rename_and_repeat(tmp_path, targ
 
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize(
+    ("test", "where"),
+    (
+        ("value == {}", '"t1"."c1" = "t1"."c0"'),
+        ("{} == 1", '"t1"."c0" = CAST(1 AS pg_catalog.int8)'),
+        ("total > {}", '"t1"."c2" > "t1"."c0"'),
+    ),
+    ids=("key", "literal", "count"),
+)
+def test_having_reads_either_output_of_one_repeated_key(tmp_path, target, test, where):
+    """A `having` that reads one of two outputs of one GROUP BY key (`k = key`,
+    `j = key`) reads that key's one result `c0`, whichever name it uses, and
+    so does every reader of the query. Before: `check` passed and every one
+    of them was INPUT_REJECTED `Project planning roots are unavailable.`"""
+    if target == "mysql":
+        where = where.replace('"', "`").replace("pg_catalog.int8", "SIGNED")
+    grouped = (
+        "    from agg\n    group by:\n        key\n        value\n    select:\n"
+        "        k = key\n        j = key\n        value\n        total = count()\n"
+        "    having {}\n"
+    )
+    sql = {}
+    for name in ("k", "j"):
+        outcome = emit_source(
+            tmp_path / name,
+            target,
+            "query result:\n" + grouped.format(test.format(name)),
+        )
+        data = public(outcome)
+        assert data["status"] == "VERIFIED", data["blockers"]
+        assert [item["label"] for item in document(outcome)["columns"]] == [
+            "k",
+            "j",
+            "value",
+            "total",
+        ]
+        sql[name] = data["sql"]
+    assert sql["k"] == sql["j"]
+    assert f" WHERE ({where}))" in sql["k"]
+    reader = emit_source(
+        tmp_path / "reader",
+        target,
+        "query p:\n"
+        + grouped.format(test.format("j"))
+        + "query result:\n    from p\n    select:\n        j\n        total\n",
+    )
+    assert public(reader)["status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_join_reads_a_having_over_a_repeated_key_beside_a_fixing_where(
+    tmp_path, target
+):
+    """`where value == 1` fixes the other GROUP BY key, so the key alone keys
+    `p` and `on r.j == agg.key` repeats no row of `agg`: `result` checks, and
+    the `having` over either output of the repeated key reads that key's one
+    column `c0`. Before: INPUT_REJECTED `Project planning roots are
+    unavailable.`"""
+    sql = {}
+    for name in ("k", "j"):
+        outcome = emit_source(
+            tmp_path / name,
+            target,
+            "query p:\n    from agg\n    where value == 1\n    group by:\n"
+            "        key\n        value\n    select:\n        k = key\n"
+            "        j = key\n        value\n        total = count()\n"
+            f"    having {name} == 2\n"
+            "query result:\n    from agg\n    let r = p\n"
+            "    inner join r on r.j == agg.key\n    group by agg.value\n"
+            "    select:\n        value = agg.value\n        n = count(agg.rid)\n",
+        )
+        data = public(outcome)
+        assert data["status"] == "VERIFIED", data["blockers"]
+        sql[name] = data["sql"]
+    assert sql["k"] == sql["j"]
+    where = '"t2"."c0" = CAST(2 AS pg_catalog.int8)'
+    if target == "mysql":
+        where = where.replace('"', "`").replace("pg_catalog.int8", "SIGNED")
+    assert f" WHERE ({where}))" in sql["k"]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
     "body",
     (
         "    let k = key\n    group by k\n    select:\n        k\n"

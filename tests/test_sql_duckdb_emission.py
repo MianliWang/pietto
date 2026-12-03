@@ -290,6 +290,14 @@ GROUPED_FORMS = {
         ' GROUP BY "pietto_arrow_0"."c2"'
         ' HAVING count(*) > CAST(3 AS BIGINT) OR "pietto_arrow_0"."c2" <> CAST($1 AS VARCHAR)',
     ),
+    # Either output of one repeated key reads that key's one column.
+    "having_repeated_key": (
+        "table result:\n    from orders\n    group by id\n    select:\n"
+        "        a = id\n        b = id\n        n = count()\n    having b == 1\n",
+        'SELECT "c0" AS "a", "c0" AS "b", count(*) AS "n"'
+        ' FROM temp.main."pietto_arrow_0" GROUP BY "pietto_arrow_0"."c0"'
+        ' HAVING "pietto_arrow_0"."c0" = CAST(1 AS BIGINT)',
+    ),
     # One parameter read in both, one placeholder.
     "where_and_having": (
         _grouped(

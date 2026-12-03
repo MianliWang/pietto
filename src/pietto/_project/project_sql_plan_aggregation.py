@@ -712,7 +712,9 @@ def result_key(site: ProjectSQLAggregateSite, reference: Reference) -> ResultKey
             )
         )
     )
-    if len(matches) != 1:
+    # Outputs that select one GROUP BY key twice (`k = key`, `j = key`) share
+    # that key's one result; only distinct keys are ambiguous.
+    if len({id(key) for key in matches}) != 1:
         raise ValueError("Satisfying target is not one exact aggregate-stage output")
     return matches[0]
 
