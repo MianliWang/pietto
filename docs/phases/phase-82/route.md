@@ -595,6 +595,232 @@ stopping a lane in a dialog.
     rounds leave it unclean, `fmt` freezes as it stands under PL.101 (3)'s
     fallback and P04 writes only its clause (PL.126 (2) (e), (f)).
 
+## P08 record
+
+P08 audited ledger rows 16, 19, 20 and 22 on `10d55d6c` (tree
+`5867efa8`), the head that carries this route and the α batch, on CPython
+3.13.13 with no database. Its probes built bundles with the test owners'
+helpers and forged their records in memory, and its mutation runs broke a
+scratch copy of `src` or patched the named functions for one run; none
+changed a tracked file, and the lane's evidence keeps them outside Git. It
+decides nothing: PL.61, PL.69, PL.113, PL.117, PL.118 and PL.122 stand,
+and C2b's class table is the owner's (PL.120 (1)). Each row holds, so
+nothing goes to M1; P08 adds one test, to an existing owner, where a
+promise had none.
+
+- **Row 16, Nullability v2.** The freeze keeps Nullability v1, and v2 is
+  a breaking item for the next breaking release after `0.3.0` (PL.69,
+  PL.117). No page promises v2 in `0.2.x` or `0.3.0`: the roadmap's
+  Phase81 and Phase90 scopes and its ledger row name the next breaking
+  release after `0.3.0`, and no other current page names v2. The v1
+  rules that `docs/language.md` states and the tests that hold them:
+  - a bare type is never None and `T | None` may be; an alias of
+    `T | None` and the retired spellings are PIE-P1000:
+    `tests/test_parser_types.py`
+    (`test_bare_types_are_not_null_and_not_null_is_a_retired_spelling`,
+    `test_type_alias_including_none_is_refused_where_the_alias_is_declared`);
+  - LEFT, RIGHT, FULL and CROSS null-extension and a WHERE that never
+    narrows a type, the v2 example `where x is not None`: the oracle of
+    `tests/test_harness_generated_forms.py` states these premises
+    (`test_oracle_restates_the_documents_without_pietto`), its corpus must
+    reach each (`test_registered_corpus_reaches_every_oracle_rule`), and
+    every public route's columns are compared with it
+    (`test_generated_case_matches_the_oracle_on_every_route`); and
+    `tests/test_ir_join_null_extensions.py`
+    (`test_minimal_new_kinds_complete_exact_rows`,
+    `test_join_on_and_later_where_keep_separate_authority`);
+  - an INNER JOIN's `on` proving the direct field leaves of its top-level
+    `and` operands non-null, a comparison's field operand, a Bool field
+    or `field is not None`, and `or` proving nothing:
+    `tests/test_semantic_join_conditions.py`
+    (`test_sound_ordered_null_rejection_proofs` in a project,
+    `test_single_file_inner_join_proofs_make_fields_non_null` in a single
+    file). The oracle's corpus reaches that premise only through a
+    comparison and states no `or` premise: its generator writes no Bool
+    or `is not None` leaf in an INNER JOIN's `on`, whose project emission
+    refuses an optional Bool one as `docs/language.md` states and the
+    `is not None` one as Phase81's F1, which M1 gathers (P01's item 7);
+  - a later INNER JOIN never clears an earlier outer JOIN's
+    null-extension: the field invariant "Null-generated joined fields
+    must be nullable." of `project_ir_properties.py`; a scratch copy whose
+    JOIN law lets an INNER JOIN clear it failed 17 nodes of the whole
+    suite at that invariant, among them
+    `test_full_nulls_every_authored_prefix_binding_and_following_on_sees_it`
+    of `tests/test_ir_join_null_extensions.py` and
+    `test_project_predicate_uses_current_outer_join_nullability` of
+    `tests/test_semantic_join_conditions.py`;
+  - UNION combines nullability conservatively:
+    `test_nullability_is_independent_of_type_identity` of
+    `tests/test_ir_set_operations.py`;
+  - a captured field is nullable when its outer input field is or an
+    outer LEFT, RIGHT or FULL JOIN may null-extend its binding, and an
+    `on` of the outer query does not narrow it:
+    `test_a_captured_field_keeps_the_outer_type_and_join_null_extension`
+    of `tests/test_project_let_relations.py` and, through load,
+    `test_a_captured_field_an_on_condition_narrows_stays_nullable_through_load`
+    of `tests/test_execution_api_queries.py`;
+  - `scalar r.c` is always nullable, of a non-null `count()` column too:
+    `test_scalar_reads_emit_one_column_subqueries_without_a_limit` and
+    `test_a_source_read_only_through_a_scalar_read_is_a_statement_source`
+    of `tests/test_sql_relation_scalar.py`; a scratch copy that keeps the
+    column's own nullability fails 26 of the file's 49 nodes.
+
+  The row holds. C2b changes no nullability rule.
+- **Row 19, JOIN key and grain facts.** Live semantic analysis is the
+  only authority for a project JOIN's keys, grain, fan-out and
+  single-match facts, adapters read them only from the verified plan, and
+  the compiled replay rebuilds them by the same law and refuses a
+  mismatch (PL.61 (1)); a grouped query is keyed by its GROUP BY items
+  (PL.113 (2)); programs that counted rows twice are refused with
+  PIE-S2333 and listed in `0.2.3`'s notes with an example (PL.113 (1)).
+  - The adapters: PL.62 (2)'s fence as J2 widened it,
+    `tests/test_repo_static_checks.py`
+    (`test_the_adapters_name_no_compiled_join_derivation`, which also
+    checks that each name it lists exists, and
+    `test_the_sqlite_adapter_reads_no_join_properties`).
+  - The five compiled derivations, PL.62 (1)'s four and PL.109 (10)'s
+    `boundary_grounds` in `_verify_compiled_match_inventory` of
+    `project_sql_plan_verification.py`, are each named by that fence and
+    compared with the live side together in
+    `tests/test_execution_compiled_families.py`:
+    `test_joins_onto_derived_inputs_replay_their_live_facts` (keys, FDs,
+    grain, orphan-free dependencies, aggregate evidence and the selected
+    output),
+    `test_a_join_onto_a_materialized_input_replays_its_single_match_as_live`
+    (single-match states, proofs and the guard requirement) and
+    `test_a_replayed_join_onto_a_grouped_input_refuses_the_wider_facts`.
+    A scratch copy whose `boundary_grounds` reads every key of the right
+    input in place of `compiled_matched_keys` fails ten nodes of the
+    second and none of the other 132 JOIN and grouping nodes of the file
+    that P08 ran.
+  - The GROUP BY items as the key: `tests/test_semantic_join_grouping.py`
+    (`test_a_grouped_key_is_one_value_class_however_it_is_selected`,
+    `test_a_query_over_a_grouped_query_keeps_the_keys_its_rows_have`,
+    `test_a_keyless_except_all_is_its_own_row_domain`),
+    `tests/test_ir_query_block_composition.py`
+    (`test_a_grouped_key_is_read_from_its_group_items_on_every_route`,
+    `test_a_nullable_unique_input_key_keys_its_groups_on_every_route`)
+    and, on the compiled side, `test_a_proved_grouped_key_keeps_its_sql`.
+  - PIE-S2333's narrowing:
+    `test_joined_aggregates_admit_exactly_their_proved_rows` of
+    `tests/test_semantic_join_grouping.py`, its `grouped_query_key_twice_*`
+    cases. The fragment `81-e03` states it with its example, `result`
+    over `p`'s key selected as `k` and `j`, and its table of changed
+    diagnostics; `81-j02` states the replay's alignment with PL.61 with its
+    example. Both are on `10d55d6c` for `0.2.3`'s notes.
+
+  The row holds on `10d55d6c`. C2b (PL.122) is not on `main`, so row 19
+  is audited on `10d55d6c` and is checked again after C2b (field 17): the
+  fence's list with C2b's helpers, the five derivations changed and
+  tested together with PL.122's proofs and `key_matches` over a completed
+  query's keys (PL.118 (7)), the tests above, and the texts that C2b
+  changes, `81-e03`'s paragraph on the forms refused although they count
+  no row twice, `81-e04`'s `on` that does not match a `let` key where a
+  JOIN reads the query, and `docs/language.md`'s sentences on a GROUP BY
+  key that a WHERE, HAVING or `limit` fixes and on the keys an `on` does
+  not match yet.
+- **Row 20, a forged compiled aggregate.** A bundle whose aggregate
+  argument compile_query refuses is refused by `load_bundle` with
+  PIE-R1004, and an alias `let:` name reads as its field (the roadmap
+  row after Phase81 P09). The replay and its semantic verifier restate
+  the source's argument law (`_source_argument`), PIE-S2355's law
+  (`_reads_a_parameter`) and a group's field-only operands
+  (`_field_operands`), held by `tests/test_execution_compiled_families.py`
+  (`test_a_compiled_aggregate_argument_keeps_the_source_law`,
+  `test_the_compiled_argument_law_is_the_semantic_one`,
+  `test_a_compiled_read_of_a_computed_let_port_is_refused`,
+  `test_a_compiled_aggregate_argument_never_reads_a_query_parameter`,
+  `test_a_compiled_let_read_inside_an_argument_never_reads_a_query_parameter`,
+  `test_a_compiled_string_agg_delimiter_never_reads_a_query_parameter`,
+  `test_a_compiled_let_of_a_query_parameter_keeps_its_aggregates`). The
+  two matters that Phase81 P09 left to this audit:
+  1. `count`'s law accepts a `None` operand under `and` or `or`, as the
+     semantic shape law does, while check refuses `count(flag and None)`
+     with PIE-S2315. P08 forged VERIFIED bundles of `count(flag and True)`
+     and `count(flag or True)` on PostgreSQL and MySQL, `True` on either
+     side or inside an `and` under an `or`, into a `None` on the same site,
+     whose reason was kept or written as a typed NULL's: `load_bundle`
+     refuses each with PIE-R1004 `COMPILED_NULL_CONTEXT`, from the
+     replay's typing of a NULL before the argument law, and renders no
+     SQL; a scratch copy that gives such a `None` a `Bool` context in both
+     the derivation and the verifier still refuses it, with
+     `COMPILED_PHYSICAL_DOMAIN`. No test held that refusal, so P08 adds
+     `test_a_compiled_count_of_none_under_and_or_or_is_refused` beside the
+     tests above.
+  2. The verifier calls the replay's `_source_argument`,
+     `_reads_a_parameter` and `_field_operands`, so a defect in one of
+     them would pass the replay, `load_bundle` and the verifier alike.
+     Each is held against the source side rather than the replay: broken
+     for the replay and the verifier together, `sum` admitting any
+     argument, no parameter read or no field-only operand failed 4, 13 and
+     5 nodes of the tests above, the first of them with
+     `test_the_compiled_argument_law_is_the_semantic_one`, which compares
+     `_source_argument` with the semantic layer's
+     `is_supported_semantic_aggregate_argument_expression` over each form
+     to depth two. The same comparison over 10,935 seeded random forms of
+     depth three and four found no difference. Of the 112 forgeries that
+     rename `count`, `avg`, `min` or `max` of a `let:` value that reads a
+     query parameter to each other aggregate on both targets, `load_bundle`
+     refused 108 (PIE-R1004 `COMPILED_AGGREGATE_ARGUMENT` or
+     `COMPILED_AGGREGATE_TYPE`, PIE-R1008 `COMPILED_AGGREGATE_SIGNATURE`),
+     whose source forms check refuses with PIE-S2355 or which rename one
+     admitted form into another, and loaded the four that rename `min` and
+     `max` into each other, whose SQL equals what compile_query emits for
+     them.
+
+  The row holds: no forged bundle loaded with SQL other than
+  compile_query's. Row 20 reads no JOIN fact, so C2b checks nothing of it
+  again.
+- **Row 22, `now()` and R2's statement time.** `now()` is a `Timestamp`
+  that is never None, the start of the running statement in UTC without
+  a time zone, one value per statement. An output whose whole value is
+  `now()` carries the result contract's own meaning `statement_clock`,
+  the fixed civil `Timestamp` meaning (UTC, no zone, microseconds, Arrow
+  `timestamp[us]`), with a `Timestamp` source field's carrying rules; a
+  computed expression over `now()` stays refused with PIE-R1004
+  `MEANING_OUTPUT` (D77.42). An
+  R2 generation is one statement for `now()`: `save_recoverable` reads
+  the server's UTC statement time once, before its first page, and records
+  it with the generation, and every page of that attempt and of each later
+  `recover` binds that value as a parameter, compared with nothing fresh.
+  - `now()`: `test_now_is_a_never_none_timestamp_in_select_items_and_where`
+    of `tests/test_semantic_functions.py`,
+    `test_now_is_one_value_per_statement_so_a_repeated_argument_keeps_it`
+    of `tests/test_semantic_inline_functions.py`,
+    `test_now_is_the_statement_start_in_utc_whatever_the_session_time_zone`
+    of `tests/test_sql_postgres_expressions.py`,
+    `test_now_is_the_utc_statement_start_with_microseconds` of
+    `tests/test_sql_mysql_expressions.py`, and
+    `tests/test_results_timestamp_uuid.py`
+    (`test_now_outputs_carry_the_statement_clock_meaning`,
+    `test_now_output_beside_a_source_timestamp_runs_with_its_own_meaning`,
+    `test_now_and_source_outputs_keep_their_own_meanings`).
+  - R2 and `relay_live`: `tests/test_jobs_recovery.py`
+    (`test_a_now_generation_records_the_time_every_recovery_binds`,
+    `test_every_recovery_reader_refuses_a_changed_statement_time`),
+    `test_public_recover_binds_the_recorded_statement_time` of
+    `tests/test_execution_recovery.py`,
+    `test_an_attempt_reads_its_statement_time_once_where_now_is_read` of
+    `tests/test_execution_refinement_jit.py`,
+    `test_every_page_of_an_attempt_binds_its_one_statement_time` of
+    `tests/test_execution_refinement_enumeration.py`,
+    `test_r2_pages_bind_one_statement_clock_for_every_now_read` of
+    `tests/test_execution_refinement.py`,
+    `tests/test_project_r2_proposal.py` (`test_r2_reads_now_on_postgres`,
+    `test_mysql_r2_refuses_now_in_its_place`) and
+    `test_relay_runs_a_now_read_as_one_statement` of
+    `tests/test_execution_api_live_relay.py`.
+
+  The row holds, and C2b changes nothing here. R2's alpha clause, which
+  p02api drafts in `docs/execution.md` and the compose review checks
+  against this record, must keep the statement time on its fixed side,
+  with the result contract: one UTC statement time per generation, read
+  once by `save_recoverable` before the first page, recorded with the
+  generation and bound by every page of that attempt and of each later
+  `recover`, whatever snapshot it reads, so that `now()` keeps the
+  meaning above. What the clause lets change must not include that
+  value, when it is read or how a page binds it.
+
 ## Budget
 
 Phase82's ledger P82 is `C79/F765/D17,050/S8` (PL.99 (5)), with PL.15's

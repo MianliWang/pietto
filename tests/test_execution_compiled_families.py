@@ -732,6 +732,52 @@ def test_a_compiled_aggregate_argument_never_reads_a_query_parameter(
         semantics.verify_compiled_semantics(completed)
 
 
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("operator", ("and", "or"))
+def test_a_compiled_count_of_none_under_and_or_or_is_refused(
+    tmp_path, target, operator
+):
+    """`count`'s argument law, which the replay restates
+    (`_source_argument`), admits a `None` operand under `and` and `or`, as
+    the semantic shape law does, while check refuses `count(flag and None)`
+    (PIE-S2315). A bundle of `count(flag and True)` forged to read `None`
+    in place of `True`, its site's reason a typed NULL's, is refused by the
+    replay and load_bundle before that law, since a `None` under `and` or
+    `or` has no typed context."""
+    body = _AGG_QUERY + f"    select:\n        c = count(flag {operator} True)\n"
+    built = build_compiled(_agg_build(tmp_path, target, body).artifact)
+    (true,) = (
+        r
+        for r in built.root.description.records
+        if r.address.kind == "literal" and r.get("tag") == "Bool"
+    )
+    site = built.root.records[true.get("site")]
+    reason = compiled_schema.FIELDS["site"].index("reason")
+    null = compiled_schema.Address("null_literal", 0)
+
+    def swapped(value):
+        if value == true.address:
+            return null
+        return tuple(map(swapped, value)) if type(value) is tuple else value
+
+    def forged(record):
+        if record.address == true.address:
+            return compiled_schema.Record(null, (site.address,))
+        values = tuple(map(swapped, record.values))
+        if record.address == site.address:
+            values = (*values[:reason], "contextual_typed_null", *values[reason + 1 :])
+        return compiled_schema.Record(record.address, values)
+
+    description = replace(
+        built.root.description,
+        members=tuple(
+            (name, tuple(map(forged, records)))
+            for name, records in built.root.description.members
+        ),
+    )
+    _argument_refused(built, description, "COMPILED_NULL_CONTEXT")
+
+
 def _agg_build(directory, target, body):
     """The `inline_arguments` declarations with ``body`` as the query."""
     item = emission.fixture(target, "V_aggregate_blocked", "inline_arguments")
