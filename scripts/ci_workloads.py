@@ -31,6 +31,11 @@ MAX_WORKFLOW_HEALTH_BYTES = (len(PYTHONS) + 1) * MAX_HEALTH_BYTES
 # Natural CI's job on uv's CPython 3.13.13 under the qualified classes
 # (PL.108); it needs no job and no job needs it.
 QUALIFIED_JOB = "Qualified 3.13"
+# Natural CI's Windows shards of each runtime, in ci.yml's matrix order.
+WINDOWS_SHARDS = ("sql-a-f-and-areas", "sql-g-and-semantic", "sql-h-z")
+# One hosted job per runtime shard and Python: with this ceiling a run starts
+# 39 jobs at once, within the account's 40 concurrent hosted jobs.
+MAX_RUNTIME_SHARDS = 7
 KINDS = ("shared-acquisition", "process-portability", "general-runtime")
 FIELDS = ("kind", "family", "acquisition_group", "dependency_profile")
 CASES = (
@@ -223,7 +228,7 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
             "duplicate shard, unsupported scheduler/profile",
         )
         shards[row["id"]] = row
-    require(len(shards) <= 6, "runtime job ceiling exceeded")
+    require(len(shards) <= MAX_RUNTIME_SHARDS, "runtime job ceiling exceeded")
     placements = {}
     group_owners: dict[str, set[str]] = {}
     for row in policy["placements"]:
@@ -1443,6 +1448,19 @@ def analyze(
     }
 
 
+def natural_jobs(policy: dict[str, Any]) -> set[str]:
+    """The job names of one complete natural CI run of this topology."""
+    return {
+        *(f"{job} {p}" for job in ("Compiler", "Package", "Python") for p in PYTHONS),
+        *(f"Runtime {p} / {s['id']}" for p in PYTHONS for s in policy["shards"]),
+        *(f"Windows {p} / {s}" for p in PYTHONS for s in WINDOWS_SHARDS),
+        QUALIFIED_JOB,
+        "Target postgres",
+        "Target mysql",
+        "Target conformance aggregate",
+    }
+
+
 def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
     """Separate actual wall, job sum, dependency-path job time and queue observations."""
 
@@ -1461,16 +1479,7 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
         and j.get("completed_at")
         and j.get("status") == "completed"
     }
-    expected = {
-        *(f"Compiler / Package {p}" for p in PYTHONS),
-        *(f"Runtime {p} / {s['id']}" for p in PYTHONS for s in policy["shards"]),
-        *(f"Python {p}" for p in PYTHONS),
-        *(f"Windows {p}" for p in PYTHONS),
-        QUALIFIED_JOB,
-        "Target postgres",
-        "Target mysql",
-        "Target conformance aggregate",
-    }
+    expected = natural_jobs(policy)
     complete = (
         run.get("status") == "completed"
         and len(jobs) == len(expected)
@@ -1480,7 +1489,8 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
     if complete:
         branches = [
             max(
-                durations[f"Compiler / Package {p}"],
+                durations[f"Compiler {p}"],
+                durations[f"Package {p}"],
                 *(durations[f"Runtime {p} / {s['id']}"] for s in policy["shards"]),
             )
             + durations["Python " + p]
@@ -1491,7 +1501,7 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
         critical = max(
             max(*branches, durations["Target postgres"], durations["Target mysql"])
             + durations["Target conformance aggregate"],
-            *(durations["Windows " + p] for p in PYTHONS),
+            *(durations[f"Windows {p} / {s}"] for p in PYTHONS for s in WINDOWS_SHARDS),
             durations[QUALIFIED_JOB],
         )
     return {
@@ -1606,7 +1616,8 @@ def verify_workflow_health(value, expected_context=None):
             "foreign runtime summary",
         )
         require(
-            type(runtime["shards"]) is list and 1 <= len(runtime["shards"]) <= 6,
+            type(runtime["shards"]) is list
+            and 1 <= len(runtime["shards"]) <= MAX_RUNTIME_SHARDS,
             "invalid runtime shard inventory",
         )
         require(

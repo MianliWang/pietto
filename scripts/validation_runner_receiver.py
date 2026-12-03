@@ -43,11 +43,7 @@ MAX_MANIFEST_BYTES = 256 * 1024
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
 MAX_INVENTORY_ENTRIES = 100_000
 MAX_ACCEPTANCE_BYTES = 64 * 1024 * 1024
-REMOTE_PARTITIONS = (
-    "shared-acquisition",
-    "plan-portability",
-    "emission-portability",
-)
+REMOTE_PARTITIONS = ("shared-acquisition", "process-portability")
 STATIC_GATES = tuple(name for name, _command in validate.GATES[:5])
 TEACH_RUNNER_CATEGORY = "owner-controlled-teach"
 LOCAL_ACCEPTANCE_FILES = frozenset({"tests/test_harness_validation_runner_receiver.py"})
@@ -1045,24 +1041,7 @@ def observe_bootstrap(repo: Path, run_id: int, token: str) -> dict[str, Any]:
         set(names)
     ) != len(names):
         raise ValueError("natural CI job identity is malformed")
-    pythons = ci_validation.workloads.PYTHONS
-    expected_jobs = {
-        *(
-            f"{job} {python}"
-            for job in ("Compiler / Package", "Python", "Windows")
-            for python in pythons
-        ),
-        ci_validation.workloads.QUALIFIED_JOB,
-        "Target postgres",
-        "Target mysql",
-        "Target conformance aggregate",
-        *{
-            f"Runtime {python} / {partition}"
-            for python in pythons
-            for partition in ci_validation.PARTITIONS
-        },
-    }
-    if set(names) != expected_jobs:
+    if set(names) != ci_validation.workloads.natural_jobs(ci_validation.POLICY):
         raise ValueError(
             "natural CI job inventory differs from required workflow consumers"
         )

@@ -302,8 +302,8 @@ and the cells and bullets that state them say "not in `0.2.2`"
   On Linux, CI runs every test area; on Windows, it runs the parser,
   semantic, IR, plan, SQL, project, CLI and results tests and those of the
   SQLite file route, which there assert its refusal, with no optional extra
-  installed, and smoke-tests the installed wheel (the three Windows jobs of
-  the [CI workflow](../.github/workflows/ci.yml),
+  installed, and smoke-tests the installed wheel (the Windows jobs of the
+  [CI workflow](../.github/workflows/ci.yml),
   [Phase81 scope](roadmap.md#phase81-scope)).
 - **supported**: the page claims that the capability works there, on the
   evidence that CI gathers there: on Linux, CPython 3.12.14 and 3.13.15 with

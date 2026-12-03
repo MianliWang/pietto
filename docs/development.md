@@ -255,7 +255,7 @@ unmarked or special nodes stay local; only explicitly declared ordinary
 `general-runtime` nodes may appear in Teach's exact plan subset, never one of
 `tests/test_harness_validation_runner_receiver.py`, which tests these rules
 (`LOCAL_ACCEPTANCE_FILES`). The plan keeps
-the six existing partitions and proves each remote/local complement is complete
+the seven existing partitions and proves each remote/local complement is complete
 and disjoint. Teach runs only static gates and its nonempty subset using
 `scripts/ci_validation.py run --nodes-file`; the host keeps all local nodes,
 storage positives, native/database, generated, golden, package and installed
@@ -944,9 +944,9 @@ CI runtime 使用 `--durations=30 --durations-min=1`，另从实际 pytest repor
 ## 当前 CI workload governance 与 Phase67
 
 [CI governance v1](architecture/ci-workload-governance-v1.md) 取代R1的当前placement；旧段落保留历史。
-当前六个分区是 shared-acquisition/loadfile、plan-portability/load、emission-portability/load、
-general-runtime-1/2/3/loadfile（general-runtime/default 拆成三份，拆法见上面的治理文档，
-三分片的来历见[插段记录](spec/post-phase68-performance-interlude-v1.md)）。普通local validator仍不改变selection；pytest.ini只注册marker。
+当前七个分区是 shared-acquisition/loadfile、process-portability/load（plan 与 emission 两个 family）、
+general-runtime-1/2/3/4/5/loadfile（general-runtime/default 拆成五份，拆法见上面的治理文档，
+三分片的来历见[插段记录](spec/post-phase68-performance-interlude-v1.md)，五分片见治理文档）。普通local validator仍不改变selection；pytest.ini只注册marker。
 新special节点用ci_workload声明class/family/group/profile，registry负责placement；无placement即拒绝。
 新ordinary自动纳入实际U。添加测试时说明扩展的assurance、预计资源影响及正负检查，不要求精确秒数。
 
@@ -956,7 +956,7 @@ health通过required报告与GitHub Job Summary进入正常CI；最终aggregate�
 和bounded main history，artifact字节按ID/size/digest/context验证。只有此job有actions:read，无写权限。
 health不足历史可为INSUFFICIENT_EVIDENCE；slow正确结果不失败，不自动调参、改配置、retry或省略测试。
 
-三compiler/package jobs各在独立环境跑真实PyArrow26.0.1 probe，completion要求完整readiness；core安装与CLI
+三个Package jobs各在独立环境跑真实PyArrow26.0.1 probe，completion要求完整readiness；core安装与CLI
 仍无Arrow。开发机统一外部launcher固定既有project解释器，隔离实验明确指定现有解释器，禁止环境重建。
 本次Gate2仅一次3.13完整equivalent：static、独立U、四分区串行、全部对账/health、auxiliary和精确输入匹配的
 两解释器小probe；不能另加monolithic/full3.12/cold-matrix。本期 [brief](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/brief.md)、
@@ -965,7 +965,7 @@ health不足历史可为INSUFFICIENT_EVIDENCE；slow正确结果不失败，不�
 ## Phase67 private result product checks
 
 [Slice02](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-02.md) 在普通 Arrow-free tests 中检查 retained contract/producer identity；
-三 compiler/package jobs 另在 fresh isolated3.12/3.13/3.14 环境安装 locked core dependencies、candidate wheel，
+三个 Package jobs 另在 fresh isolated3.12/3.13/3.14 环境安装 locked core dependencies、candidate wheel，
 然后按原 hash lock 安装 PyArrow25.0.1（Slice02历史路径；当前S13见下）。原九组 SDK probe 保持；新增 installed product consumer 使用 `-I`，
 核验全部实际 Pietto import origins、当前 source input closure、14组测值/负例及 run context。
 completion 必须消费独立 product artifact；coverage、health 和 SDK report schema 不变。
@@ -978,7 +978,7 @@ HOLD 则给出 focused continuation 或 consolidated decision sheet。执行代�
 
 ## Slice03 private result contract 与轻量过程记录
 
-[Slice03](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-03.md) 增加三private owners：stdlib-only pure boundary、checked exporter、独立runtime correspondence。三compiler/package jobs及completion沿用现有required product report；不得把pure PASS、metadata或canonical bytes当作producer binding authority。比较两runtime的完整documents，排除外部evidence envelope；native inputs随新模块改变，必须消费fresh自然CI receipts。
+[Slice03](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-03.md) 增加三private owners：stdlib-only pure boundary、checked exporter、独立runtime correspondence。三个Package jobs及completion沿用现有required product report；不得把pure PASS、metadata或canonical bytes当作producer binding authority。比较两runtime的完整documents，排除外部evidence envelope；native inputs随新模块改变，必须消费fresh自然CI receipts。
 
 每个后续Slice在原外部ledger旁记录轻量JSONL步骤及中文成本摘要：meaningful step的start/end/recovered/note，workflow/step/parent、起止/monotonic elapsed、timing basis、purpose、sanitized action、outcome/reason/retry、evidence refs、budget categories。长命令启动前写start，结束后写同step end；ledger仍唯一计数权威，raw logs留外部。报告区分Slice观察窗口、命令时间、HOLD/user wait、CI wall与runner sum，parent/child不重复相加；缺失时间明确unknown。终态附evidence-linked步骤/成本摘要和下一Slice至多三条改进建议，历史缺口不否定正确执行的product gates，不自动增加benchmark、豁免或scope。
 
@@ -1022,7 +1022,7 @@ HOLD 则给出 focused continuation 或 consolidated decision sheet。执行代�
 
 [Slice13](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-13.md) 通过唯一 `pietto[arrow]` 选择精确
 `pyarrow==26.0.1`（已发布 `0.1.10` 为 `26.0.0`），默认 locked setup 与既有core `.venv` 保持Arrow-free。
-三compiler/package jobs由 `scripts/package_smoke.py --dist-dir ... --extra-env ...`
+三个Package jobs由 `scripts/package_smoke.py --dist-dir ... --extra-env ...`
 各构建一个wheel/sdist，先在全新core环境验证无PyArrow、lazy imports、真实缺依赖
 拒绝及原CLI/SQL，再在另一个全新prefix以候选wheel的 `[arrow,execute-duckdb]` 安装
 （D79.07；裸 `--extra-env PATH` 即该arrow-ready单元，其installed check另跑七条真实
@@ -1034,7 +1034,7 @@ HOLD 则给出 focused continuation 或 consolidated decision sheet。执行代�
 requirements仅预置并校验tested dependencies，随后wheel extra完整解析，不使用 `--no-deps`
 绕过selector。独立SDK9、product102/100及原22份neutral全文仍走既有required reports。
 
-已发布 `0.1.10` 的实测矩阵只覆盖Linux x86-64、CPython3.12/3.13、PyArrow26.0.0；本checkout的PyArrow26.0.1由三compiler/package jobs在CPython3.12/3.13/3.14上检查；不是环境marker或其他平台
+已发布 `0.1.10` 的实测矩阵只覆盖Linux x86-64、CPython3.12/3.13、PyArrow26.0.0；本checkout的PyArrow26.0.1由三个Package jobs在CPython3.12/3.13/3.14上检查；不是环境marker或其他平台
 支持承诺。安装日志记录exact wheel SHA、distribution metadata与resolved site-packages
 origins；raw/native闭合分别证明CI产物与既有native设施；除arrow-ready单元那几条进程内
 DuckDB查询外，不宣称数据库执行安装测试。

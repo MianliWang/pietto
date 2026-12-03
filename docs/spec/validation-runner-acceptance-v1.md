@@ -68,7 +68,7 @@ CI policy or placement. An unmarked node is local. A node is remote eligible
 only when it has an explicit `ci_workload("general-runtime")` declaration,
 resolves to the ordinary core descriptor and is not in
 `tests/test_harness_validation_runner_receiver.py`, which tests these rules;
-every special descriptor remains local. The six existing partition names are
+every special descriptor remains local. The seven existing partition names are
 retained. For every partition the
 acceptance plan names an exact remote subset and its local complement; an empty
 side has an explicit no-op receipt. A gap, overlap, foreign node, changed

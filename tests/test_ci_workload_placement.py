@@ -18,7 +18,7 @@ assert spec is not None and spec.loader is not None
 workloads: Any = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(workloads)
 POLICY = workloads.load_policy()
-GENERAL = ["general-runtime-1", "general-runtime-2", "general-runtime-3"]
+GENERAL = [f"general-runtime-{n}" for n in range(1, 6)]
 
 
 def _universe() -> list[str]:
@@ -43,13 +43,15 @@ def test_general_runtime_nodes_alternate_and_every_node_is_placed_once():
     for part, shard in enumerate(GENERAL):
         assert placed[shard] == ordinary[part :: len(GENERAL)]
     assert sorted(n for part in placed.values() for n in part) == nodes
-    assert [row["id"] for row in POLICY["shards"]][-3:] == GENERAL
+    assert [row["id"] for row in POLICY["shards"]][-5:] == GENERAL
 
 
 def test_whole_files_stay_on_one_shard_and_dealt_nodes_even_out_the_rest():
     policy = deepcopy(POLICY)
     general = next(p for p in policy["placements"] if p["kind"] == "general-runtime")
     general["whole_files"] = ["tests/test_c.py", "tests/test_a.py"]
+    general["shards"] = GENERAL[:3]
+    policy["shards"] = [s for s in policy["shards"] if s["id"] not in GENERAL[3:]]
     nodes = [
         *_universe(),
         *(f"tests/test_{f}.py::test_{n}" for f in "cd" for n in range(6)),
@@ -60,8 +62,8 @@ def test_whole_files_stay_on_one_shard_and_dealt_nodes_even_out_the_rest():
         name: [n for n in nodes if n.startswith(f"tests/test_{name}.py::")]
         for name in "abcd"
     }
-    # c (six nodes) and a (three) go out in listed turn; b fills the empty
-    # shard, and d evens the other two out against c.
+    # On three shards, c (six nodes) and a (three) go out in listed turn; b
+    # fills the empty shard, and d evens the other two out against c.
     assert placed[GENERAL[0]] == file["c"]
     assert placed[GENERAL[1]] == [*file["a"], *file["d"][0::2]]
     assert placed[GENERAL[2]] == [*file["b"], *file["d"][1::2]]
@@ -112,7 +114,7 @@ def test_malformed_split_placements_fail_before_execution(damage):
     elif damage == "repeated":
         general["shards"] = [GENERAL[0], GENERAL[0]]
     elif damage == "unknown":
-        general["shards"] = [*GENERAL, "general-runtime-4"]
+        general["shards"] = [*GENERAL, "general-runtime-6"]
     elif damage == "string":
         general["shards"] = GENERAL[0]
     elif damage == "old_field":
@@ -120,7 +122,7 @@ def test_malformed_split_placements_fail_before_execution(damage):
     elif damage == "split_group":
         shared["shards"] = ["shared-acquisition", GENERAL[0]]
     elif damage == "load_shard":
-        general["shards"] = [*GENERAL, "plan-portability"]
+        general["shards"] = [*GENERAL, "process-portability"]
     elif damage == "whole_empty":
         general["whole_files"] = []
     elif damage == "whole_string":
@@ -132,6 +134,6 @@ def test_malformed_split_placements_fail_before_execution(damage):
     elif damage == "whole_single_shard":
         shared["whole_files"] = ["tests/test_a.py"]
     else:
-        policy["shards"].append({**policy["shards"][-1], "id": "general-runtime-4"})
+        policy["shards"].append({**policy["shards"][-1], "id": "general-runtime-6"})
     with pytest.raises(ValueError):
         workloads.validate_policy(policy)

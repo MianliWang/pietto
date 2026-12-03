@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from copy import deepcopy
+import fnmatch
 import importlib.util
 import json
 import re
@@ -23,12 +24,15 @@ PRIMARY = (("3.12", "twelve"), ("3.13", "thirteen"), ("3.14", "fourteen"))
 SETUP_PATCH = {"3.12": "3.12.14", "3.13": "3.13.15", "3.14": "3.14.10"}
 EXPECTED_JOBS = (
     "checks_twelve",
+    "package_twelve",
     "runtime_twelve",
     "python_twelve",
     "checks_thirteen",
+    "package_thirteen",
     "runtime_thirteen",
     "python_thirteen",
     "checks_fourteen",
+    "package_fourteen",
     "runtime_fourteen",
     "python_fourteen",
     "windows_twelve",
@@ -91,19 +95,46 @@ def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
         runtime = _job(workflow, f"runtime_{word}")
         assert re.findall(r"(?m)^          - ([\w-]+)$", runtime) == [
             "shared-acquisition",
-            "plan-portability",
-            "emission-portability",
+            "process-portability",
             "general-runtime-1",
             "general-runtime-2",
             "general-runtime-3",
+            "general-runtime-4",
+            "general-runtime-5",
         ]
         assert "fail-fast: false" in runtime
-        assert "needs:" not in runtime and "needs:" not in _job(
-            workflow, f"checks_{word}"
-        )
+        for owner in ("checks", "package"):
+            assert "needs:" not in _job(workflow, f"{owner}_{word}")
+        assert "needs:" not in runtime
         assert "include:" not in runtime and "exclude:" not in runtime
-    # Three six-way runtime matrices and the two-target matrix add sixteen jobs.
-    assert len(EXPECTED_JOBS) + 16 == 31
+    # Three seven-way runtime matrices, three three-way Windows matrices and the
+    # two-target matrix: 43 jobs. All but the three completions and the
+    # aggregate start at once, within the account's 40 concurrent hosted jobs.
+    realized = _realized_job_names(workflow)
+    assert sorted(realized) == sorted(ci.workloads.natural_jobs(ci.POLICY))
+    assert len(realized) == 43
+    assert len(realized) - len(re.findall(r"(?m)^    needs: ", workflow)) == 39
+
+
+def _realized_job_names(workflow: str) -> list[str]:
+    names = []
+    for job in EXPECTED_JOBS:
+        block = _job(workflow, job)
+        name = re.search(r"(?m)^    name: (.*)$", block)
+        assert name is not None
+        key = re.search(r"\$\{\{ matrix\.([a-z]+) \}\}", name[1])
+        if key is None:
+            names.append(name[1])
+            continue
+        values = re.search(
+            rf"(?m)^        {key[1]}:\n((?:          - [\w-]+\n)+)", block
+        )
+        assert values is not None
+        names += [
+            name[1].replace(key[0], value)
+            for value in re.findall(r"- ([\w-]+)", values[1])
+        ]
+    return names
 
 
 @pytest.mark.parametrize(
@@ -126,6 +157,9 @@ def test_one_floating_or_differently_patched_setup_site_is_rejected(target, old,
 def test_ci_sets_java_21_and_pins_the_local_uv_version() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
     for python, word in PRIMARY:
+        # The ANTLR guard of the compiler checks and of the runtime tests needs
+        # Java; the package job builds and installs wheels only.
+        assert "setup-java" not in _job(workflow, f"package_{word}")
         for owner in ("checks", "runtime"):
             job = _job(workflow, f"{owner}_{word}")
             for fragment in (
@@ -135,7 +169,7 @@ def test_ci_sets_java_21_and_pins_the_local_uv_version() -> None:
                 "verify-signature: true",
             ):
                 assert fragment in job
-        for owner in ("checks", "runtime", "python"):
+        for owner in ("checks", "package", "runtime", "python"):
             job = _job(workflow, f"{owner}_{word}")
             for fragment in (
                 'version: "0.11.19"',
@@ -147,19 +181,35 @@ def test_ci_sets_java_21_and_pins_the_local_uv_version() -> None:
                 assert fragment in job
             assert job.count("UV_PYTHON") == 1
             assert job.count("uv sync --locked") == 1
-            assert job.index("uv sync --locked") < job.index(
-                "uv run python scripts/ci_validation.py"
-            )
+            assert job.index("uv sync --locked") < job.index("uv run python scripts/")
     for forbidden in ("uv sync --python", "--upgrade", "--refresh"):
         assert forbidden not in workflow
 
 
+def _windows_shards(job: str) -> dict[str, list[str]]:
+    arms = re.findall(r"(?ms)^            ([\w-]+)\) set -- (.*?) ;;$", job)
+    return {name: files.replace("\\", " ").split() for name, files in arms}
+
+
+def _expand(pattern: str) -> set[str]:
+    brace = re.search(r"\{([^}]*)\}", pattern)
+    if brace is not None:
+        return set().union(
+            *(_expand(pattern.replace(brace[0], o, 1)) for o in brace[1].split(","))
+        )
+    return {path.relative_to(REPO_ROOT).as_posix() for path in REPO_ROOT.glob(pattern)}
+
+
 def test_windows_jobs_run_the_platform_neutral_areas_outside_coverage() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    areas = _expand("tests/test_{parser,semantic,ir,plan,sql,project,cli,results}_*.py")
+    # The SQLite file route asserts its own refusal there (PL.59).
+    areas.add("tests/test_execution_api_sqlite_file.py")
     for python, word in PRIMARY:
         job = _job(workflow, f"windows_{word}")
-        assert f"name: Windows {python}" in job
+        assert f"name: Windows {python} / ${{{{ matrix.shard }}}}" in job
         assert "    defaults:\n      run:\n        shell: bash\n" in job
+        assert "fail-fast: false" in job
         for fragment in (
             'version: "0.11.19"',
             "enable-cache: false",
@@ -167,11 +217,15 @@ def test_windows_jobs_run_the_platform_neutral_areas_outside_coverage() -> None:
             'echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"',
             'echo "UV_PYTHON=$pythonLocation/python.exe" >> "$GITHUB_ENV"',
             "uv sync --locked",
-            "uv run pytest -n 4 --dist=loadfile ",
-            " tests/test_{parser,semantic,ir,plan,sql,project,cli,results}_*.py \\\n",
-            # The SQLite file route asserts its own refusal there (PL.59).
-            "            tests/test_execution_api_sqlite_file.py\n",
-            # The installed wheel smoke without extras backs the Windows claim.
+            "          SHARD: ${{ matrix.shard }}\n",
+            # An unknown shard fails rather than run pytest's default selection.
+            "            *) exit 1 ;;\n",
+            # Tests, not files, are dealt: test_sql_grouped.py alone is a
+            # third of the areas' time.
+            "uv run pytest -n 4 --dist=worksteal ",
+            # The installed wheel smoke without extras backs the Windows claim;
+            # one shard of each Python runs it.
+            "        if: matrix.shard == 'sql-g-and-semantic'\n"
             "        run: uv run python scripts/package_smoke.py\n",
         ):
             assert job.count(fragment) == 1
@@ -180,6 +234,18 @@ def test_windows_jobs_run_the_platform_neutral_areas_outside_coverage() -> None:
         # POSIX-only tests skip themselves; the job joins no coverage reconcile.
         for absent in ("needs:", "scripts/ci_validation.py", "-artifact@"):
             assert absent not in job
+        shards = _windows_shards(job)
+        assert tuple(shards) == ci.workloads.WINDOWS_SHARDS
+        assert re.findall(r"(?m)^          - ([\w-]+)$", job) == list(shards)
+        # Every file of the areas runs in exactly one shard of each Python.
+        files = [_expand(p) for patterns in shards.values() for p in patterns]
+        assert all(files) and sum(map(len, files)) == len(set().union(*files))
+        assert set().union(*files) == areas
+        # So does any future SQL file, whatever its name.
+        sql = [p for patterns in shards.values() for p in patterns if "_sql_" in p]
+        for first in "abcdefghijklmnopqrstuvwxyz0123456789_":
+            name = f"tests/test_sql_{first}x.py"
+            assert sum(fnmatch.fnmatchcase(name, p) for p in sql) == 1
     assert "windows_" not in "".join(re.findall(r"(?m)^    needs: .*$", workflow))
     # Goldens and fixtures are compared as bytes, so a Windows checkout keeps LF.
     attributes = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
@@ -191,12 +257,14 @@ def test_ci_invokes_only_the_accepted_release_readiness_commands() -> None:
     assert workflow.count(" --common") == 1
     for python, word in PRIMARY:
         checks = _job(workflow, f"checks_{word}")
+        package = _job(workflow, f"package_{word}")
         assert f"scripts/ci_validation.py gates --python {python}" in checks
         assert (" --common" in checks) == (python == "3.12")
         for command in AUXILIARY:
-            assert checks.count(command) == 1
+            owner = package if "package_smoke" in command else checks
+            assert (checks + package).count(command) == owner.count(command) == 1
         assert f"scripts/ci_validation.py collect --python {python}" in checks
-        assert "scripts/ci_validation.py run" not in checks
+        assert "scripts/ci_validation.py run" not in checks + package
         runtime = _job(workflow, f"runtime_{word}")
         assert (
             f"scripts/ci_validation.py run --python {python} --partition ${{{{ matrix.partition }}}}"
@@ -274,16 +342,17 @@ def test_ci_has_no_write_credentials_and_only_scoped_evidence_artifacts() -> Non
             ):
                 assert fragment in job
         summary = _job(workflow, f"python_{word}")
-        assert summary.count("digest-mismatch: error") == 15
-        assert summary.count("skip-decompress: true") == 15
+        assert summary.count("digest-mismatch: error") == 17
+        assert summary.count("skip-decompress: true") == 17
         for part in (
             "collection",
             "shared-acquisition",
-            "plan-portability",
-            "emission-portability",
+            "process-portability",
             "general-runtime-1",
             "general-runtime-2",
             "general-runtime-3",
+            "general-runtime-4",
+            "general-runtime-5",
         ):
             assert (
                 f"name: ci-coverage-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}-{python}-{part}.json"
@@ -348,9 +417,12 @@ def test_two_target_cells_and_strict_always_aggregate_are_explicit() -> None:
     for python, word in PRIMARY:
         summary = _job(workflow, f"python_{word}")
         assert f"name: Python {python}" in summary
-        assert f"needs: [checks_{word}, runtime_{word}]" in summary
+        assert f"needs: [checks_{word}, package_{word}, runtime_{word}]" in summary
         assert "if: always()" in summary
-        assert f"CHECKS_STATUS: ${{{{ needs.checks_{word}.result }}}}" in summary
+        assert (
+            f"CHECKS_STATUS: ${{{{ needs.checks_{word}.result == 'success' && needs.package_{word}.result == 'success' && 'success' || 'failure' }}}}"
+            in summary
+        )
         assert f"RUNTIME_STATUS: ${{{{ needs.runtime_{word}.result }}}}" in summary
         assert (
             '--checks-status "$CHECKS_STATUS" --runtime-status "$RUNTIME_STATUS"'
@@ -417,6 +489,8 @@ def _universe():
             FUTURE + "_other",
             FUTURE + "_third",
             FUTURE + "_fourth",
+            FUTURE + "_fifth",
+            FUTURE + "_sixth",
         ]
     )
 
@@ -475,13 +549,18 @@ def _verify(collection, partitions, checks="success", runtime="success"):
 def test_unknown_ordinary_nodes_and_six_standalone_modes_keep_complete_coverage():
     collection, reports = _reports()
     result = _verify(collection, reports)
-    matrix, plan, emission, first, second, third = reports
-    # Sorted general-runtime nodes are dealt to the three shards in turn.
-    assert first["nodes"] == [FUTURE, FUTURE + "_third"]
-    assert second["nodes"] == [FUTURE + "_fourth"]
-    assert third["nodes"] == [FUTURE + "_other"]
-    assert sorted(plan["nodes"] + emission["nodes"]) == sorted(ci.STANDALONE_NODES)
-    assert len(plan["nodes"]) == len(emission["nodes"]) == 3
+    matrix, portability, *general = reports
+    # Sorted general-runtime nodes are dealt to the five shards in turn.
+    assert [report["nodes"] for report in general] == [
+        [FUTURE, FUTURE + "_third"],
+        [FUTURE + "_fifth"],
+        [FUTURE + "_fourth"],
+        [FUTURE + "_other"],
+        [FUTURE + "_sixth"],
+    ]
+    # Both portability families' six standalone modes share one load shard.
+    assert portability["nodes"] == sorted(ci.STANDALONE_NODES)
+    assert len(portability["nodes"]) == 6
     assert matrix["nodes"] == sorted(p + "::test_existing" for p in ci.MATRIX_FILES)
     selections = [set(report["nodes"]) for report in reports]
     assert sum(map(len, selections)) == len(set.union(*selections))
@@ -712,7 +791,7 @@ def test_default_local_gates_and_existing_worker_policy_remain_complete(monkeypa
         "2",
         "--dist=loadfile",
     )
-    assert ci.runtime_command(4, "plan-portability")[-1] == "--dist=load"
+    assert ci.runtime_command(4, "process-portability")[-1] == "--dist=load"
     for part in ("general-runtime-1", "general-runtime-2"):
         assert ci.runtime_command(4, part)[-1] == "--dist=loadfile"
     assert tuple(
@@ -731,7 +810,7 @@ def test_raw_artifact_names_bind_current_run_attempt_runtime_and_partition():
     )
     assert (
         len({ci.report_name(CONTEXT, part) for part in ("collection", *ci.PARTITIONS)})
-        == 7
+        == 8
     )
     with pytest.raises(ValueError):
         ci.report_name(CONTEXT, "missing")

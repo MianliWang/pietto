@@ -352,9 +352,9 @@ def test_aggregate_replay_is_required_after_original_strict_and_keeps_topology()
     )
     assert '"$RUNNER_TEMP/integration-reports/' in aggregate
     assert "--artifact-id" in aggregate and "--artifact-digest" in aggregate
-    assert "--extra-env" in _job(workflow, "checks_twelve")
-    assert "--extra-env" in _job(workflow, "checks_thirteen")
-    assert "--extra-env" in _job(workflow, "checks_fourteen")
+    assert "--extra-env" in _job(workflow, "package_twelve")
+    assert "--extra-env" in _job(workflow, "package_thirteen")
+    assert "--extra-env" in _job(workflow, "package_fourteen")
     assert "_pietto_results_product.py" not in aggregate
     assert "_pietto_results_arrow_compatibility.py" not in aggregate
     assert (

@@ -28,11 +28,12 @@ v1只作历史，不允许宽松fallback。coverage仍≤8MiB，所有旧semanti
 | shard | requirement | scheduler |
 | --- | --- | --- |
 | shared-acquisition | compiler-differential cohort／named group | loadfile |
-| plan-portability | process-portability / plan | load |
-| emission-portability | process-portability / emission | load |
+| process-portability | process-portability / plan与emission | load |
 | general-runtime-1 | general-runtime / default 的一份（拆法见下段） | loadfile |
 | general-runtime-2 | general-runtime / default 的一份（拆法见下段） | loadfile |
 | general-runtime-3 | general-runtime / default 的一份（拆法见下段） | loadfile |
+| general-runtime-4 | general-runtime / default 的一份（拆法见下段） | loadfile |
+| general-runtime-5 | general-runtime / default 的一份（拆法见下段） | loadfile |
 
 placement以`shards`列出目标；列出多个shard时，可选的`whole_files`（经review的现有`tests/test_*.py`，非空、不重复，
 只用于多shard）按列出顺序轮流各占一个shard（第j个到`shards[j % n]`），整文件的module fixture只建一次；该需求的
@@ -41,18 +42,24 @@ placement以`shards`列出目标；列出多个shard时，可选的`whole_files`
 不在列表中的文件仍可分在多个job，每个job内仍按loadfile；有acquisition group的需求只能有一个shard，
 旧单值`shard`字段拒绝。改`whole_files`即改policy身份，health把前后样本作为policy差异呈现。
 
-托管CI每job资源选择≤4workers，无嵌套池。checks/runtime/targets/windows/qualified独立启动；共31realized jobs（CPython 3.12、3.13、3.14各一个checks job、
-六个runtime分片、一个completion job与一个Windows job，加两个target job与target aggregate，PL.50 Q2 A；再加`Qualified 3.13`，PL.108）；保留三个Python
-completion contexts与strict target aggregate。共享lock/Ruff、双Pyright/generated/golden/installed和pins不变；
+托管CI每job资源选择≤4workers，无嵌套池。compiler/package/runtime/targets/windows/qualified独立启动；共43realized jobs（CPython 3.12、3.13、3.14各一个
+`Compiler` job（lock/Ruff/双Pyright、generated、golden与独立full collection）、一个`Package` job（installed smoke、interop、Arrow readiness与
+installed product）、七个runtime分片、一个completion job与三个Windows分片，加两个target job与target aggregate，PL.50 Q2 A；再加`Qualified 3.13`，PL.108）；
+保留三个Python completion contexts与strict target aggregate：completion needs该Python的Compiler、Package与runtime jobs，两个checks job都成功
+才把checks status记为success。除三个completion与aggregate外的39个job同时启动，不超过账户的40个并发托管job（2026-11-30三个PR run重叠时实测
+同时运行的上限为40）；runtime分片数上限`MAX_RUNTIME_SHARDS`为7即由此而来，再加job会排队而不是缩短wall time。
+plan与emission两个portability family因此合用一个load分片：六个standalone节点在4个worker上两轮跑完，仍短于最长的general-runtime分片。
+aggregate必须等三个completion：它的verdict要求三者与两个target都成功，health还要读三份completion summary；它自身约1分钟。
+共享lock/Ruff、双Pyright/generated/golden/installed和pins不变；
 两个Pyright gate各以`--threads 4`运行，仍是两个独立权威。
-小Arrow实验是三compiler/package jobs中的required隔离step，core全量测试不靠缺依赖skip。
+小Arrow实验是三个Package jobs中的required隔离step，core全量测试不靠缺依赖skip。
 
 | job | runner | 范围 | coverage/health |
 | --- | --- | --- | --- |
-| Windows 3.12 / 3.13 / 3.14 | windows-latest；确切setup-python补丁pin：3.13、3.14与Linux同为3.13.15、3.14.10，3.12安全补丁无Windows构建，固定为最后一个有Windows构建的3.12.10 | parser、semantic、ir、plan、sql、project、cli、results八个area的`tests/test_<area>_*.py`，加SQLite文件路由的`tests/test_execution_api_sqlite_file.py`（原生格在此断言路由自身的拒绝后跳过，PL.59），`-n 4 --dist=loadfile` | 不进exact v2 coverage与partition health；health成本把它们记为必需job与各自独立的路径 |
+| Windows 3.12 / 3.13 / 3.14 | windows-latest；确切setup-python补丁pin：3.13、3.14与Linux同为3.13.15、3.14.10，3.12安全补丁无Windows构建，固定为最后一个有Windows构建的3.12.10 | parser、semantic、ir、plan、sql、project、cli、results八个area的`tests/test_<area>_*.py`，加SQLite文件路由的`tests/test_execution_api_sqlite_file.py`（原生格在此断言路由自身的拒绝后跳过，PL.59）；每个Python分成三个分片：`sql-a-f-and-areas`（`tests/test_sql_[a-f]*.py`、parser、ir、plan、project、cli、results六个area与SQLite文件路由）、`sql-g-and-semantic`（`tests/test_sql_g*.py`与semantic area，使三片本地时长相近）、`sql-h-z`（`tests/test_sql_[!a-g]*.py`），未知分片名直接失败；各`-n 4 --dist=worksteal`，按测试而不按文件发放，因为`tests/test_sql_grouped.py`一个文件约占这些area三分之一的时间，loadfile下它独占一个worker，是此前Windows job时长的下限；`tests/test_ci_workflow.py`展开三组glob，证明每个文件恰在一个分片，任何`test_sql_`新文件也恰落入一个；无extra的installed wheel smoke每个Python只在`sql-g-and-semantic`分片跑一次 | 不进exact v2 coverage与partition health；health成本把它们记为必需job与各自独立的路径 |
 | Qualified 3.13 | ubuntu-latest；不用setup-python，uv 0.11.19安装的CPython 3.13.13（集成主机的补丁）；不needs任何job，也不被needs | 一个带`arrow` extra的locked环境：应用存储类或SQLite类的全部测试文件，`--pietto-storage-class=qualified --pietto-sqlite-class=qualified`，`-n 4 --dist=loadfile`；测试前`scripts/ci_validation.py check-qualified`核对补丁、临时根上的存储profile与`sqlite_file`路由的构建，测试后只容许`QUALIFIED_SKIPS`列出的跳过（所列测试函数的每个cell，各带其原因），且清单中每个文件都要有运行过的case；然后Phase70联合验收的`param_r2`形状在PostgreSQL 18.6上跑`postgres_rows`与`postgres_adbc`（镜像按pins文件的digest拉取），checker只答MATCHED | 不进exact v2 coverage与partition health；health成本把它记为必需job与独立路径；结果只是Gate 3证据 |
 
-Windows job不needs其他job，也不被needs；失败即整个run失败。POSIX专属测试以自身的skipif/importorskip跳过，
+Windows分片不needs其他job，也不被needs；失败即整个run失败。POSIX专属测试以自身的skipif/importorskip跳过，
 不另设选择清单；job、execution（上述SQLite文件路由测试除外）、harness、ci、release、repo与其余文件只在Linux运行。`.gitattributes`
 的`* text=auto eol=lf`让Windows checkout保持与Linux相同的LF字节。此前的run没有这两个job，成本不完整，
 history在有三次含Windows job的run之前保持INSUFFICIENT_EVIDENCE。
@@ -62,13 +69,14 @@ INSUFFICIENT_EVIDENCE。
 集成主机的权威validator至多20workers（`PYTEST_MAX_RESOURCE_WORKERS`；显式worker数绕过该上限与内存估算，须经批准，
 现行常设为显式20（owner 2026-11-10要求试用20、至多24，lead实测后采用，D77.17），见[开发文档](../development.md#validation-tiers)）。改动上述任一上限都需单独授权。
 
-loadfile的发放顺序由`tests/conftest.py`的`pytest_xdist_make_scheduler`决定，覆盖本地validator与两个loadfile分片：
+loadfile的发放顺序由`tests/conftest.py`的`pytest_xdist_make_scheduler`决定，覆盖本地validator与各loadfile分片：
 文件单元与stock loadfile相同，只先发registry中经review的`[[file_costs]]`估计（一次完整本地session里该文件
 setup/call/teardown秒数之和）最大的单元，未估计文件保持xdist按测试数的顺序；仍有未完成已估计文件的worker
 补充最小单元，避免重文件排在单节点长尾之后。registry `[[legacy_nodes]]`的standalone节点（CI已在load分片独立运行）
 在loadfile会话里各自成为单元并沿用所属文件的估计。估计只改变顺序，不选择、放置、跳过、重试或限时测试；路径必须是
 现有`tests/test_*.py`，畸形或重复即拒绝。health只能建议review，估计只经普通reviewed commit维护。load分片不变。
-拓扑版本为2：general-runtime拆分后的分区ID与历史不同，health把这一差异作为拓扑差异呈现，不与旧分区数值硬比。
+拓扑版本为3（owner 2026-12-03要求进一步拆分并行，缩短CI时长，[PL.128](../decisions.md)）：general-runtime拆成五份、两个portability分片合一后的分区ID与历史不同，health把这一差异作为拓扑差异呈现，不与旧分区数值硬比。
+拆分前的run没有`Compiler`、`Package`与Windows分片这些job名，成本不完整，history在有三次新拓扑的run之前保持INSUFFICIENT_EVIDENCE。
 
 ## managed locality与观察
 

@@ -1,5 +1,5 @@
 version = 1
-topology_version = 2
+topology_version = 3
 
 [thresholds]
 imbalance_watch = 1.25
@@ -45,7 +45,13 @@ dependency_profile = "core"
 [[placements]]
 kind = "general-runtime"
 family = "default"
-shards = ["general-runtime-1", "general-runtime-2", "general-runtime-3"]
+shards = [
+    "general-runtime-1",
+    "general-runtime-2",
+    "general-runtime-3",
+    "general-runtime-4",
+    "general-runtime-5",
+]
 whole_files = [
     "tests/test_harness_target_conformance.py",
     "tests/test_harness_execution_api.py",
@@ -61,25 +67,22 @@ shards = ["shared-acquisition"]
 [[placements]]
 kind = "process-portability"
 family = "plan"
-shards = ["plan-portability"]
+shards = ["process-portability"]
 
 [[placements]]
 kind = "process-portability"
 family = "emission"
-shards = ["emission-portability"]
+shards = ["process-portability"]
 
 [[shards]]
 id = "shared-acquisition"
 scheduler = "loadfile"
 dependency_profile = "core"
 
+# Both portability families share one load shard, one hosted job per Python,
+# so that a run's jobs fit the account's 40 concurrent hosted jobs.
 [[shards]]
-id = "plan-portability"
-scheduler = "load"
-dependency_profile = "core"
-
-[[shards]]
-id = "emission-portability"
+id = "process-portability"
 scheduler = "load"
 dependency_profile = "core"
 
@@ -95,6 +98,16 @@ dependency_profile = "core"
 
 [[shards]]
 id = "general-runtime-3"
+scheduler = "loadfile"
+dependency_profile = "core"
+
+[[shards]]
+id = "general-runtime-4"
+scheduler = "loadfile"
+dependency_profile = "core"
+
+[[shards]]
+id = "general-runtime-5"
 scheduler = "loadfile"
 dependency_profile = "core"
 

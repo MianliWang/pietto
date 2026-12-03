@@ -23,7 +23,7 @@ CANDIDATE_FILES = (
     "docs/development.md",
     "docs/spec/validation-runner-acceptance-v1.md",
 )
-NODES = tuple(f"tests/test_runner_{index}.py::test_x" for index in range(6))
+NODES = tuple(f"tests/test_runner_{index}.py::test_x" for index in range(8))
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -103,7 +103,7 @@ def _collection(repo: Path) -> dict[str, object]:
             "requirements_sha256": "b" * 64,
         },
         "domain": [[3, 12], [3, 13]],
-        "requirements": {"indices": [0, 1, 2, 3, 0, 0]},
+        "requirements": {"indices": [0, 1, 2, 3, 0, 0, 0, 0]},
     }
 
 
@@ -123,11 +123,12 @@ def _bind_collection(monkeypatch, collection: dict[str, Any]) -> None:
         assert indices == collection["requirements"]["indices"]
         return {
             "shared-acquisition": [NODES[0]],
-            "plan-portability": [NODES[1]],
-            "emission-portability": [NODES[2]],
+            "process-portability": [NODES[1], NODES[2]],
             "general-runtime-1": [NODES[3]],
             "general-runtime-2": [NODES[4]],
             "general-runtime-3": [NODES[5]],
+            "general-runtime-4": [NODES[6]],
+            "general-runtime-5": [NODES[7]],
         }
 
     monkeypatch.setattr(runner.ci_validation, "read_report", read)
@@ -389,16 +390,14 @@ def test_full_collection_derives_remote_subset_and_rejects_false_closure(
         )
 
     omitted = json.loads(json.dumps(reports))
-    omitted["plan-portability"]["nodes"] = []
+    omitted["process-portability"]["nodes"] = []
     with pytest.raises(ValueError, match="incomplete"):
         runner.verify_received(
             manifest, proof, static, omitted, source, inventory, collection
         )
 
     duplicate = json.loads(json.dumps(reports))
-    duplicate["emission-portability"]["nodes"] = duplicate["shared-acquisition"][
-        "nodes"
-    ]
+    duplicate["process-portability"]["nodes"] = duplicate["shared-acquisition"]["nodes"]
     with pytest.raises(ValueError, match="incomplete"):
         runner.verify_received(
             manifest, proof, static, duplicate, source, inventory, collection
@@ -553,19 +552,20 @@ def _natural_ci_job_names() -> tuple[str, ...]:
     return tuple(
         sorted(
             {
-                "Compiler / Package 3.12",
-                "Compiler / Package 3.13",
-                "Compiler / Package 3.14",
-                "Python 3.12",
-                "Python 3.13",
-                "Python 3.14",
-                "Windows 3.12",
-                "Windows 3.13",
-                "Windows 3.14",
                 "Qualified 3.13",
                 "Target postgres",
                 "Target mysql",
                 "Target conformance aggregate",
+                *{
+                    f"{job} {python}"
+                    for job in ("Compiler", "Package", "Python")
+                    for python in ("3.12", "3.13", "3.14")
+                },
+                *{
+                    f"Windows {python} / {shard}"
+                    for python in ("3.12", "3.13", "3.14")
+                    for shard in ("sql-a-f-and-areas", "sql-g-and-semantic", "sql-h-z")
+                },
                 *{
                     f"Runtime {python} / {partition}"
                     for python in ("3.12", "3.13", "3.14")
@@ -593,7 +593,8 @@ def test_acceptance_uses_only_explicit_core_and_requires_bootstrap(
     # NODES[4] is the only explicitly declared ordinary core requirement.
     requirements = _acceptance_requirements(manifest, collection, (NODES[4],))
     plan = runner.acceptance_plan(manifest, collection, requirements)
-    assert [row["nodes"] for row in plan["remote"]] == [[], [], [], [], [NODES[4]], []]
+    remote = [row["nodes"] for row in plan["remote"]]
+    assert remote == [[], [], [], [NODES[4]], [], [], []]
     assert sum(len(row["nodes"]) for row in plan["local"]) == len(NODES) - 1
     assert (
         runner.verify_acceptance_plan(plan, manifest, collection, requirements) == plan
@@ -882,7 +883,8 @@ def test_captured_markers_send_only_explicit_core_nodes_to_teach(tmp_path, monke
         )
     ]
     plan = runner.acceptance_plan(manifest, collection, requirements)
-    assert [row["nodes"] for row in plan["remote"]] == [[], [], [], [], [NODES[4]], []]
+    remote = [row["nodes"] for row in plan["remote"]]
+    assert remote == [[], [], [], [NODES[4]], [], [], []]
     with pytest.raises(ValueError, match="must be fresh"):
         runner.capture_acceptance_requirements(tree, manifest, collection_path, output)
 

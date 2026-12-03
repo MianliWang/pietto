@@ -395,11 +395,11 @@ def test_each_python_job_runs_every_interop_cell_at_its_extra_pin() -> None:
         ("3.13", "thirteen"),
         ("3.14", "fourteen"),
     ):
-        checks = job(workflow, "checks_" + word)
+        package = job(workflow, "package_" + word)
         for target in targets:
             extra = consumer.EXTRA[target]
-            assert f'--extra-env "{extra}=$RUNNER_TEMP/{extra}"' in checks
-        step = checks.split("- name: Run real isolated interop consumers\n")[1]
+            assert f'--extra-env "{extra}=$RUNNER_TEMP/{extra}"' in package
+        step = package.split("- name: Run real isolated interop consumers\n")[1]
         step = step.split("\n      - name: ")[0]
         assert f'"$RUNNER_TEMP/arrow-ready{run}arrow ' in step
         assert f"for cell in {' '.join(targets)}; do" in step

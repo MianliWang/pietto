@@ -2114,7 +2114,7 @@ def tuning(directory, ledger, *, target, interpreters, wheel, routes=None):
 
 # ---------------------------------------------------------------------------
 # CI-shaped installed consumers, run locally with explicit LOCAL labels: the
-# Compiler/Package job's Arrow readiness and installed result-product consumers
+# Package job's Arrow readiness and installed result-product consumers
 # and the aggregate's real-consumer prepare/replay/verify over archived native
 # receipts with their ORIGINAL identity (local HEAD equals that identity only
 # before the next commit; nothing is rewritten). The caller names the receipts

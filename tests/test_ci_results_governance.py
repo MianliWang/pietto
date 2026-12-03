@@ -28,6 +28,8 @@ def universe():
             "tests/test_new.py::test_ordinary",
             "tests/test_new.py::test_other",
             "tests/test_new.py::test_third",
+            "tests/test_new.py::test_fourth",
+            "tests/test_new.py::test_fifth",
             "tests/test_new.py::test_marked",
         ]
     )
@@ -43,10 +45,8 @@ def test_new_ordinary_and_module_function_parameter_declarations_preserve_u():
     placed = w.place(ci.POLICY, nodes, indices)
     assert (
         ordinary
-        in placed["general-runtime-1"]
-        + placed["general-runtime-2"]
-        + placed["general-runtime-3"]
-        and marked in placed["plan-portability"]
+        in sum((placed[s] for s in placed if s.startswith("general-runtime-")), [])
+        and marked in placed["process-portability"]
     )
     assert (
         sum(map(len, placed.values()))
@@ -68,7 +68,7 @@ def test_new_ordinary_and_module_function_parameter_declarations_preserve_u():
         (("process-portability",), {"family": True}),
         (("process-portability",), {"family": "plan", "dependency_profile": "arrow"}),
         (("process-portability",), {"family": "plan", "acquisition_group": True}),
-        (("process-portability",), {"family": "plan", "shard": "plan-portability"}),
+        (("process-portability",), {"family": "plan", "shard": "process-portability"}),
     ],
 )
 def test_unknown_or_malformed_markers_do_not_become_general(args, kwargs):
@@ -156,12 +156,14 @@ def test_new_family_requires_only_registration_and_approved_placement():
         {
             "kind": "process-portability",
             "family": "future-family",
-            "shards": ["plan-portability"],
+            "shards": ["process-portability"],
         }
     )
     assert (
         node
-        in w.place(w.validate_policy(policy), universe(), indices)["plan-portability"]
+        in w.place(w.validate_policy(policy), universe(), indices)[
+            "process-portability"
+        ]
     )
 
 
@@ -530,13 +532,13 @@ def test_marker_registration_and_workflow_policy_are_connected():
             for line in runtime.splitlines()
             if line.startswith("          - ")
         ] == list(ci.PARTITIONS)
-        checks = _job(workflow, "checks_" + word)
-        assert "name: Compiler / Package " + py in checks
+        package = _job(workflow, "package_" + word)
+        assert "name: Package " + py in package
         assert (
-            "Run real isolated Arrow readiness consumer" in checks
-            and "check-arrow --python " + py in checks
+            "Run real isolated Arrow readiness consumer" in package
+            and "check-arrow --python " + py in package
         )
-        assert '--extra-env "$RUNNER_TEMP/arrow-ready"' in checks
+        assert '--extra-env "$RUNNER_TEMP/arrow-ready"' in package
         completion = _job(workflow, "python_" + word)
         assert (
             "--health-dir" in completion
@@ -881,20 +883,7 @@ def test_history_adapter_checks_raw_provenance_and_is_bounded(monkeypatch):
         if "/artifacts?" in path:
             return w.canonical({"artifacts": [artifact]})
         if "/jobs?" in path:
-            names = [
-                *(f"Compiler / Package {py}" for py in w.PYTHONS),
-                *(
-                    f"Runtime {py} / {part}"
-                    for py in w.PYTHONS
-                    for part in ci.PARTITIONS
-                ),
-                *(f"Python {py}" for py in w.PYTHONS),
-                *(f"Windows {py}" for py in w.PYTHONS),
-                w.QUALIFIED_JOB,
-                "Target postgres",
-                "Target mysql",
-                "Target conformance aggregate",
-            ]
+            names = sorted(w.natural_jobs(ci.POLICY))
             return w.canonical(
                 {
                     "jobs": [
@@ -1185,15 +1174,7 @@ def test_cost_intervals_and_named_group_owners_fail_closed():
 
 
 def test_cost_needs_the_qualified_job_as_a_path_of_its_own():
-    names = [
-        *(f"Compiler / Package {py}" for py in w.PYTHONS),
-        *(f"Runtime {py} / {part}" for py in w.PYTHONS for part in ci.PARTITIONS),
-        *(f"Python {py}" for py in w.PYTHONS),
-        *(f"Windows {py}" for py in w.PYTHONS),
-        "Target postgres",
-        "Target mysql",
-        "Target conformance aggregate",
-    ]
+    names = sorted(w.natural_jobs(ci.POLICY) - {w.QUALIFIED_JOB})
     start = "2026-11-28T00:00:00+00:00"
 
     def job(name, minutes):
@@ -1212,3 +1193,10 @@ def test_cost_needs_the_qualified_job_as_a_path_of_its_own():
     assert cost["complete"] and cost["longest_dependency_path_job_seconds"] == 540
     cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0)], ci.POLICY)
     assert cost["longest_dependency_path_job_seconds"] == 180
+    # A package job is on its Python's path to the aggregate; each Windows
+    # shard is a path alone.
+    for windows, path in ((7, 480), (9, 540)):
+        minutes = {"Package 3.13": 6, f"Windows 3.14 / {w.WINDOWS_SHARDS[-1]}": windows}
+        jobs = [job(name, minutes.get(name, 1)) for name in names]
+        cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0)], ci.POLICY)
+        assert cost["longest_dependency_path_job_seconds"] == path
