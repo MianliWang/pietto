@@ -6271,9 +6271,22 @@ whole row is a key of its rows. An INTERSECT or EXCEPT ALL whose left input
 has no strict key is its own row domain, as a source's rows are. These keys
 and row domains enter every fan-out proof that reads an input's keys; an
 `on` still matches the key of a query that a JOIN reads only as said above.
-A project never leaves a GROUP BY key out of the key because a WHERE,
-HAVING or `limit` fixes it, or because it is computed from another GROUP BY
-key. Where a FULL JOIN's `on` already matches the
+A relation with a `limit` of 0 or 1 keeps at most one row, and an EXCEPT
+of a query by itself keeps none: no column is a key of theirs, the key of at
+most one row, beside the keys they keep, and an `on` equality that reads
+such a relation matches it. A capturing let's `limit` keeps at most one row
+for each outer row only, which is no such key, and a JOIN that NULL-extends
+such a relation keeps only its other keys, for the rows it NULL-extends
+repeat. The two reads of the query that such an EXCEPT reads twice
+are one CTE, which PostgreSQL computes once and MySQL computes once or
+merges into each read. A merged read runs again each capturing let's
+`limit` that the query reads, itself or through the relations and blocks
+it reads, and such a `limit` may pick other tied rows each time: an EXCEPT
+of a query that reads one keeps its other keys only, and of any other
+query both reads give the same rows.
+A project never leaves a GROUP BY key out of the key because a WHERE or
+HAVING fixes it, or because it is computed from another GROUP BY key.
+Where a FULL JOIN's `on` already matches the
 key of an earlier input,
 which nothing proves, a refusal names only the last two remedies; where it
 matches the key of its own input, it names the rows that JOIN keeps without a

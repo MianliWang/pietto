@@ -108,9 +108,12 @@ class ProjectRelationshipMaximumBound(StrEnum):
 
 
 def resolved_matching_keys(keys, matched_classes):
-    """All exact target keys covered by the complete matched class vector."""
+    """All exact target keys covered by the complete matched class vector; no
+    key, that of at most one row neither, when the vector is empty."""
     matched = frozenset(matched_classes)
-    return tuple(key for key in keys if frozenset(key.determinants) <= matched)
+    return tuple(
+        key for key in keys if matched and frozenset(key.determinants) <= matched
+    )
 
 
 def _condition_conjuncts(expression: Expression) -> tuple[Expression, ...]:

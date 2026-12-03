@@ -3700,6 +3700,26 @@ query distinct_pair_reversed:
     select distinct:
         c
         key
+query per_pair_limited:
+    from rhs
+    group by:
+        key
+        id
+    select:
+        k = key
+        j = key
+        id
+        n = count()
+    order by:
+        k
+        id
+    limit 1
+query over_limited:
+    from per_pair_limited
+    select:
+        k
+        j
+        n
 """
 )
 # A relationship call over the shape of rhs, which the guarded witness below
@@ -3922,6 +3942,44 @@ DERIVED_JOINS = {
         "    inner join s on s.key == except_twice.k\n"
         "    group by except_twice.k\n    select:\n        k = except_twice.k\n"
         "        n = count_distinct(s.id)\n"
+    ),
+    # At most one row is keyed by no column: `limit 1`, an EXCEPT of a query
+    # by itself.
+    **{
+        f"{name}_counts": (
+            f"    from {query}\n    let s = lhs\n"
+            f"    {kind} join s on s.key == {query}.k and s.key == {query}.j\n"
+            f"    group by {query}.k\n    select:\n        k = {query}.k\n"
+            "        n = count(s.id)\n"
+        )
+        for name, query, kind in (
+            ("limited", "over_limited", "inner"),
+            ("except_self", "except_twice", "inner"),
+        )
+    },
+    # A NULL-extended relation of at most one row keeps the keys it holds
+    # beside the key with no column.
+    **{
+        f"{kind}_limited": (
+            f"    let g = over_limited\n    {kind} join g on g.k == lhs.id\n"
+            + _DERIVED_SELECT.format("g.n")
+        )
+        for kind in ("left", "full")
+    },
+    # An `on` that reads no column of a relation of at most one row, a CROSS
+    # JOIN onto it or onto an EXCEPT of a query by itself, or an equality of
+    # its own columns, matches no key, the key with no column neither.
+    **{
+        name: f"    let g = {query}\n    {join}\n" + _DERIVED_SELECT.format("g.n")
+        for name, query, join in (
+            ("cross_limited", "over_limited", "cross join g"),
+            ("cross_except_self", "except_twice", "cross join g"),
+            ("own_columns_limited", "over_limited", "inner join g on g.k == g.j"),
+        )
+    },
+    "cross_from_limited": (
+        "    from over_limited\n    let s = lhs\n    cross join s\n"
+        "    select:\n        a = over_limited.n\n        b = s.id\n"
     ),
     "intersect_over_input_key": (
         "    from intersect_id_key\n    let s = lhs\n"
@@ -4168,6 +4226,50 @@ def test_joins_onto_derived_inputs_replay_their_live_facts(tmp_path, target, nam
         for value in evidence.stage.record.get("values")
     )
     _live(artifact)
+
+
+def _replayed_keys(directory, item, kind):
+    """The key count of the first compiled `kind` operator of a VERIFIED
+    witness, after its compiled replay and its verifier rebuilt each JOIN's
+    facts as live."""
+    _, original = emission.build_case(
+        directory, item["source"], item["contract"], item["policy"]
+    )
+    assert original.status == "VERIFIED", original.blockers
+    artifact = original.artifact
+    assert artifact is not None
+    candidate = _compare(artifact, refinement=False)
+    operators = candidate.request.plan.ir.operators
+    live = artifact.request.plan.joins
+    compiled = tuple(o for o in operators if o.kind == "join")
+    signatures = _join_signatures(
+        live, tuple(o.properties.relational for o in compiled)
+    )
+    assert signatures[: len(live)] == signatures[len(live) :]
+    _live(artifact)
+    return next(len(o.properties.relational.keys) for o in operators if o.kind == kind)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_an_except_that_reads_a_capturing_limit_replays_no_key(tmp_path, target):
+    """An EXCEPT of a query by itself that reads a capturing let's `limit`
+    has no key with no column, live, compiled or verified: MySQL may run
+    that `limit` in each of its two reads (before: that key)."""
+    item = emission.join_witness(
+        target,
+        {
+            "main.pietto": JOINED_AGGREGATE_HEADER.format(target=target)
+            + "query lateral_pick:\n    let pick:\n        capture rhs\n"
+            "        from lhs\n        where lhs.key == rhs.key\n"
+            "        select:\n            id\n        limit 1\n    from rhs\n"
+            "    let o = pick\n    inner join o on True\n    select:\n"
+            "        k = key\n        m = o.id\n"
+            "query except_lateral:\n    except all lateral_pick, lateral_pick\n"
+            "query result:\n    from lhs\n    let g = except_lateral\n"
+            "    inner join g on g.k == lhs.key\n" + _DERIVED_SELECT.format("g.m")
+        },
+    )
+    assert _replayed_keys(tmp_path, item, "set") == 0
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))

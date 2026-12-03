@@ -1947,22 +1947,30 @@ LATERAL_DIAGNOSTICS = {
     # is no proof of at most one row either: an aggregate of the left rows
     # over that JOIN stays the declaration's fan-out PIE-S2333.
     "top_1_left": (_top_k("left", limit="        limit 1\n"), []),
-    "top_1_aggregate": (
-        _top_k("left", limit="        limit 1\n").replace(
-            "    select:\n        a = lhs.id\n",
-            "    group by lhs.key\n    select:\n        k = lhs.key\n"
-            "        ids = sum(lhs.id)\n",
-        ),
-        [
-            (
-                "PIE-S2333",
-                "Project relation semantic completion is unavailable: q (an "
-                "aggregate may read rows repeated by JOIN x)",
-                6,
-                1,
-            )
-        ],
-    ),
+    **{
+        f"top_1_aggregate{suffix}": (
+            _top_k("left", on=on, limit="        limit 1\n").replace(
+                "    select:\n        a = lhs.id\n",
+                "    group by lhs.key\n    select:\n        k = lhs.key\n"
+                "        ids = sum(lhs.id)\n",
+            ),
+            [
+                (
+                    "PIE-S2333",
+                    "Project relation semantic completion is unavailable: q (an "
+                    "aggregate may read rows repeated by JOIN x)",
+                    6,
+                    1,
+                )
+            ],
+        )
+        # Over `on True` and over an `on` equality: the let keeps at most one
+        # row for each lhs row, which is no key of its rows.
+        for suffix, on in (
+            ("", "        on True\n"),
+            ("_matched", "        on x.id == lhs.id\n"),
+        )
+    },
     # Joined twice, the let keeps its LATERAL body rule; the second JOIN is
     # refused like any later read.
     "top_k_joined_twice": (

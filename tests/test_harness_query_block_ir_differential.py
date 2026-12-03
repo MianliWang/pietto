@@ -745,10 +745,12 @@ def test_gate_c_real_authored_manifest_full_records_and_metamorphics_are_frozen(
         None,
         "ProjectRelationOrdering",
     ]
+    # `limit 1` keeps at most one row, keyed by no column; `limit 2` keeps
+    # its input's keys.
     assert metamorphics["limit"] == [
         1,
         2,
-        True,
+        False,
         "factorized",
         "factorized",
     ]

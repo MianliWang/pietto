@@ -53,7 +53,13 @@ from pietto._project.project_ir_verification import (
     derive_project_ir_topological_order,
 )
 from pietto._project.project_row_keys import ProjectRowUniquenessStrength
-from pietto.ast_nodes import DottedNameExpr, NameExpr, SetOperationKind
+from pietto.ast_nodes import (
+    DottedNameExpr,
+    LetRelationDef,
+    LiteralExpr,
+    NameExpr,
+    SetOperationKind,
+)
 
 __all__: tuple[str, ...] = ()
 
@@ -142,9 +148,9 @@ class ProjectIROutputCandidateKey:
     supports: tuple[object, ...] = field(repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
+        # No determinant at all is the key of at most one row.
         if (
             not _is_relational_row_output(self.output)
-            or not self.determinants
             or any(item.output is not self.output for item in self.determinants)
             or not self.supports
         ):
@@ -162,7 +168,6 @@ class ProjectIROutputValueFD:
     def __post_init__(self) -> None:
         if (
             not _is_relational_row_output(self.output)
-            or not self.determinants
             or not self.dependents
             or any(
                 item.output is not self.output
@@ -664,8 +669,11 @@ def _frontier(keys: tuple[ProjectIROutputCandidateKey, ...]):
     retained: list[ProjectIROutputCandidateKey] = []
     for position, key in enumerate(merged):
         fields = frozenset(key.determinants)
+        # The key of at most one row hides no other key: a NULL-extending JOIN
+        # drops it and keeps the others.
         if any(
             other.output is key.output
+            and (bool(other.determinants) or not fields)
             and frozenset(other.determinants) <= fields
             and (
                 other.strength is ProjectRowUniquenessStrength.STRICT
@@ -848,7 +856,8 @@ def strict_output_fd_closure(index, seed):
     closure_mask = seed.mask
     unsatisfied = [rule.lhs_mask.bit_count() for rule in index.strict_rules]
     pending: deque[int] = deque(index.positions[item] for item in seed.classes)
-    ready: list[int] = []
+    # A rule with no determinant (the key of at most one row) always fires.
+    ready = [position for position, count in enumerate(unsatisfied) if not count]
     fired = [False] * len(index.strict_rules)
     witness: list[ProjectIROutputFDProofStep] = []
     while pending or ready:
@@ -1110,6 +1119,12 @@ def build_project_ir_relational_property_stage(
             fd_index=_compile_output_fd_index(output, classes, fds),
             grain=provided_grain,
         )
+        if (
+            incoming is not None
+            and operator.kind is ProjectIRLogicalOperatorKind.LIMIT
+            and limit_at_most_one(operator.evidence.owner)
+        ):
+            item = with_at_most_one_row(item, operator)
         values.append(item)
         built[output.occurrence.ref] = item
     return ProjectIRRelationalPropertyStage(
@@ -1482,6 +1497,10 @@ def transfer_set_properties(
         subset_factor=ProjectSetGrainFactorIdentity(origin=origin)
         if origin.factor is None
         else None,
+        repeatable=kind is not SetOperationKind.EXCEPT
+        or not reads_capturing_limit(
+            operation.uses[0].authority.owner, operation.uses[0].authority.completion
+        ),
     )
 
 
@@ -1495,13 +1514,15 @@ def transfer_resolved_set_properties(
     uses,
     fields=None,
     subset_factor=None,
+    repeatable: bool,
 ) -> ProjectIROutputRelationalProperties:
     """The same positional key/FD/grain kernel after resolved SET admission.
 
     An INTERSECT or EXCEPT ALL keeps its left input's grain when a strict
     key identifies each left row. Without one, which of two equal left rows
     survives is no fact, so its rows are their own domain (`subset_factor`),
-    as a UNION ALL's are."""
+    as a UNION ALL's are. `repeatable` says whether two reads of the left
+    input give the same rows."""
     fields = _field_occurrences(output) if fields is None else fields
     if len(inputs) != len(uses) or any(len(p.fields) != len(fields) for p in inputs):
         raise ValueError("Set property transfer requires every exact positional input.")
@@ -1548,7 +1569,9 @@ def transfer_resolved_set_properties(
             output,
             classes,
             images,
-            support=(operation, uses[ordinal]),
+            # One anchor, which a portable plan encodes; the use names its
+            # operation.
+            support=uses[ordinal],
             coalesced=True,
         )
         keys.extend(mapped_keys)
@@ -1613,7 +1636,7 @@ def transfer_resolved_set_properties(
             origin_set=origin,
             witness=operation,
         )
-    return ProjectIROutputRelationalProperties(
+    result = ProjectIROutputRelationalProperties(
         output=output,
         fields=fields,
         value_classes=classes,
@@ -1622,6 +1645,15 @@ def transfer_resolved_set_properties(
         fd_index=_compile_output_fd_index(output, classes, retained_fds),
         grain=grain,
     )
+    # An EXCEPT that removes the rows of its own left input keeps none where
+    # both reads of that one CTE give the same rows.
+    if (
+        kind is SetOperationKind.EXCEPT
+        and repeatable
+        and any(item is inputs[0] for item in inputs[1:])
+    ):
+        return with_at_most_one_row(result, operation)
+    return result
 
 
 def with_distinct_row_key(
@@ -1643,6 +1675,70 @@ def with_distinct_row_key(
     )
     keys = _frontier((*properties.keys, key))
     return properties if keys == properties.keys else replace(properties, keys=keys)
+
+
+def with_at_most_one_row(
+    properties: ProjectIROutputRelationalProperties, support: object
+) -> ProjectIROutputRelationalProperties:
+    """An output of at most one row: the empty column set is its key, and it
+    determines every value class."""
+
+    output, classes = properties.output, properties.value_classes
+    key = ProjectIROutputCandidateKey(
+        output=output,
+        determinants=(),
+        strength=ProjectRowUniquenessStrength.STRICT,
+        supports=(support,),
+    )
+    fds = _key_fds(output, classes, (key,), properties.fds)
+    return replace(
+        properties,
+        keys=_frontier((*properties.keys, key)),
+        fds=fds,
+        fd_index=_compile_output_fd_index(output, classes, fds),
+    )
+
+
+def limit_at_most_one(owner: object) -> bool:
+    """Whether a relation's `limit` literal keeps at most one row of it. A
+    capturing let runs once per outer row, so its `limit` bounds the rows
+    of one outer row only."""
+
+    let = getattr(owner, "authored_block", None)
+    if type(let) is LetRelationDef and let.captures:
+        return False
+    clause = getattr(getattr(owner, "definition", None), "limit_clause", None)
+    literal = None if clause is None else clause.expression
+    return (
+        type(literal) is LiteralExpr
+        and type(literal.value) is int
+        and literal.value <= 1
+    )
+
+
+def reads_capturing_limit(owner: object, completion: Any) -> bool:
+    """Whether a relation reads a capturing let with a `limit`, itself or
+    through the relations and blocks it reads. MySQL may merge a CTE into
+    each of its reads, each of which then runs that `limit` again, and the
+    `limit` may pick other tied rows each time."""
+
+    edges = (*completion.dependencies, *completion.expression_uses)
+    pending, seen = [owner], set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        let = getattr(current, "authored_block", None)
+        if (
+            type(let) is LetRelationDef
+            and let.captures
+            and getattr(getattr(current, "definition", None), "limit_clause", None)
+            is not None
+        ):
+            return True
+        pending.extend(edge.target for edge in edges if edge.consumer is current)
+    return False
 
 
 def distinct_output_grain(

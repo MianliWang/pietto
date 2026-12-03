@@ -130,6 +130,8 @@ from pietto._project.project_ir_relational_properties import (
     ProjectIROutputFieldOccurrence,
     _field_occurrences,
     grouped_key_classes,
+    limit_at_most_one,
+    with_at_most_one_row,
     with_distinct_row_key,
     _singleton_classes,
     _projection_classes_from_sources,
@@ -2806,11 +2808,12 @@ def _current_input_properties(
         fd_index=_compile_output_fd_index(output, classes, fds),
         grain=grain,
     )
-    return (
-        properties
-        if distinct is None
-        else with_distinct_row_key(properties, distinct.origin)
-    )
+    if distinct is not None:
+        properties = with_distinct_row_key(properties, distinct.origin)
+    limit = entry.limit
+    if isinstance(limit, ProjectRelationLimit) and limit_at_most_one(limit.owner):
+        properties = with_at_most_one_row(properties, limit)
+    return properties
 
 
 @dataclass(frozen=True, slots=True, kw_only=True, eq=False)

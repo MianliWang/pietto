@@ -634,6 +634,11 @@ def resolved_join_properties(
         )
     else:
         fields, classes, left_images, right_images, left_keys, right_keys = prepared
+    # A NULL-extended side's key over no column (at most one row) holds for
+    # its matched rows only, which no column tells apart: neither it nor an
+    # FD over no column transfers.
+    left_keys = tuple(k for k in left_keys if k.determinants or not left_nulling)
+    right_keys = tuple(k for k in right_keys if k.determinants or not right_nulling)
     keys = list(left_keys) if forward_at_most_one else []
     if reverse_at_most_one:
         keys.extend(right_keys)
@@ -665,7 +670,8 @@ def resolved_join_properties(
             (right, right_images, right_nulling),
         )
         for fact in properties.fds
-        if (
+        if (fact.determinants or not weaken)
+        and (
             image := _image_fd(
                 fact,
                 images,

@@ -173,7 +173,9 @@ from pietto._project.project_ir_relational_properties import (
     _compile_output_fd_index,
     distinct_output_grain,
     grouped_key_classes,
+    limit_at_most_one,
     transfer_set_properties,
+    with_at_most_one_row,
     with_distinct_row_key,
     _field_occurrences,
     _image_keys_and_fds,
@@ -4266,6 +4268,8 @@ def _query_relational_properties(
             cardinality = pending.semantic_entry.limit
             if cardinality is None:
                 raise ValueError("LIMIT operator requires exact Slice-12 authority.")
+            if limit_at_most_one(cardinality.owner):
+                relational = with_at_most_one_row(relational, cardinality)
         effects = tuple(item for item in pending.effects if item.output is output)
         if len(effects) != 1:
             raise ValueError("Query-block row requires one unknown effect object.")
@@ -4386,6 +4390,10 @@ def _rebound_relational_properties(
                 operator=operator,
                 origins=origins,
             )
+            if operator.kind is ProjectIRLogicalOperatorKind.LIMIT and (
+                limit_at_most_one(operator.evidence.owner)
+            ):
+                relational = with_at_most_one_row(relational, operator)
         result = _historical_result_properties(
             fragment=pending.fragment,
             relational=relational,
@@ -5495,7 +5503,11 @@ def compiled_relational_properties(
 ):
     """Feed validated resolved inputs into the existing property kernels."""
     from pietto._project.model import ProjectResolvedTypeKind
-    from pietto._project.project_compiled_schema import CompiledError
+    from pietto._project.project_compiled_schema import (
+        CompiledError,
+        reads_inline_limit,
+        unit_position,
+    )
     from pietto._project.project_grain import (
         CompiledGrainFactorIdentity,
         ProjectGrainFactorKind,
@@ -5613,6 +5625,10 @@ def compiled_relational_properties(
             subset_factor=None
             if factor is not None
             else base_factor(ProjectGrainFactorKind.SET_DOMAIN),
+            repeatable=record.get("kind") != "except"
+            or not reads_inline_limit(
+                records, records[record.get("operands")[0]].get("producer")
+            ),
         )
         return replace(result, grain=replace(result.grain, origin_set=origin))
     incoming = built[record.get("input")].properties.relational
@@ -5697,4 +5713,13 @@ def compiled_relational_properties(
         result = with_distinct_row_key(
             replace(result, grain=replace(grain, origin_set=origin)), record
         )
+    # A capturing let's units render inline, without a layout position: its
+    # `limit` bounds the rows of one outer row only.
+    if (
+        kind == "result"
+        and record.get("limit") is not None
+        and record.get("limit") <= 1
+        and unit_position(record) is not None
+    ):
+        result = with_at_most_one_row(result, record)
     return result

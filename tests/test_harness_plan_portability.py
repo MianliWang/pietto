@@ -60,6 +60,57 @@ def test_current_runtime_families_both_policies(tmp_path, case):
             assert sum(original is demand for original in inventory.values()) == 1
 
 
+_KEYED_INPUTS = """shape Row:
+    id: Int
+    key: Int | None
+    row_key = unique(id)
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+query first:
+    from rhs
+    select:
+        id
+    order by:
+        id
+    limit 1
+"""
+
+_AFTER_CALL = """relationship after(a: Row, b: Row):
+    a.id > b.id
+query result:
+    from lhs
+    let r = rhs
+    inner join r on r.id == lhs.key
+    let f = first
+    inner join f on after(lhs, r) and f.id > lhs.id
+    select:
+        id = lhs.id
+"""
+
+
+@pytest.mark.parametrize(
+    "body",
+    (
+        # A JOIN without an equality matches no key, beside an input of at
+        # most one row whose key holds no column.
+        "query result:\n    from first\n    let l = lhs\n    cross join l\n"
+        "    select:\n        id = l.id\n",
+        # Nor does a call without an equality.
+        _AFTER_CALL,
+    ),
+    ids=("one_row", "one_row_call"),
+)
+def test_key_matches_over_one_row_inputs_are_portable(tmp_path, body):
+    from _pietto_plan_joins import _roots
+    from _pietto_plan_reports import _reported, P
+
+    roots = _roots(tmp_path, _KEYED_INPUTS + body)
+    for policy in P:
+        _, _, verified, _, report, _ = _reported(roots, policy)
+        product = portable.build_project_sql_plan_portable(verified, report=report)
+        assert portable.verify_project_sql_plan_portable(product, verified).verified
+
+
 @pytest.mark.parametrize("index", range(11))
 def test_all_window_policy_variants_are_finite_typed_evidence(tmp_path, index):
     from _pietto_plan_windows import FAMILIES, _family_source, _planned

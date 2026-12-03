@@ -301,7 +301,21 @@ def test_source_and_unary_outputs_transfer_keys_fds_and_grain(tmp_path: Path) ->
     assert filtered[-1].keys
     assert filtered[-1].grain.state is grain.ProjectGrainBasisState.FACTORIZED
     assert filtered[-1].grain.active == rows[0].grain.active
-    assert not any(not key.determinants for item in filtered for key in item.keys)
+    assert not any(not key.determinants for item in filtered[:-1] for key in item.keys)
+    # `limit 1` keeps at most one row: the empty column set is a key beside
+    # the input's keys, which it hides not, and it determines every value
+    # class.
+    limited = filtered[-1]
+    assert [key.determinants for key in limited.keys][-1] == ()
+    assert len(limited.keys) == len(filtered[-2].keys) + 1
+    proof = relational.strictly_determines_output(
+        limited.fd_index,
+        relational.ProjectIROutputValueClassSet(index=limited.fd_index, classes=()),
+        relational.ProjectIROutputValueClassSet(
+            index=limited.fd_index, classes=limited.value_classes
+        ),
+    )
+    assert proof.status is relational.ProjectIROutputDeterminationStatus.PROVEN
     unkeyed = _outputs(stage, "unkeyed")[0]
     assert unkeyed.keys == () and unkeyed.grain.active
 

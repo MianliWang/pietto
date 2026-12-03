@@ -112,6 +112,8 @@ from pietto._project.project_ir_properties import (
 from pietto._project.project_ir_relational_properties import (
     ProjectIROutputRelationalProperties,
     historical_select_source,
+    limit_at_most_one,
+    reads_capturing_limit,
 )
 from pietto._project.project_ir_verification import (
     _verify_cross_relation_endpoints,
@@ -2226,7 +2228,8 @@ def _frontier_key_signatures(
         determinants, strength = key
         fields = frozenset(determinants)
         if any(
-            frozenset(other[0]) <= fields
+            (bool(other[0]) or not fields)
+            and frozenset(other[0]) <= fields
             and (
                 other[1] is ProjectRowUniquenessStrength.STRICT or other[1] is strength
             )
@@ -2291,6 +2294,17 @@ def _mapped_class_signatures(
         )
         for value_class in incoming.value_classes
     )
+
+
+def _at_most_one_row_signatures(
+    keys: tuple[_KeySignature, ...], fds: tuple[_FDSignature, ...], width: int
+) -> tuple[tuple[_KeySignature, ...], tuple[_FDSignature, ...]]:
+    """Independently: at most one row is keyed by no column, which determines
+    every value class."""
+    strict = ProjectRowUniquenessStrength.STRICT
+    if width:
+        fds = tuple(dict.fromkeys((*fds, ((), tuple(range(width)), strict))))
+    return _frontier_key_signatures((*keys, ((), strict))), fds
 
 
 def _expected_imaged_key_fd_signatures(
@@ -2962,6 +2976,12 @@ def _properties_are_imaged(
                 tuple(f.identity for f in output.grain.factors),
                 () if factor is None else (factor,),
             )
+        )
+    if kind is ProjectIRLogicalOperatorKind.LIMIT and limit_at_most_one(
+        entry.semantic_entry.owner
+    ):
+        expected_keys, expected_fds = _at_most_one_row_signatures(
+            expected_keys, expected_fds, len(output.value_classes)
         )
     return (
         _actual_key_signatures(output) == expected_keys
@@ -5079,10 +5099,22 @@ def _verify_set_operations(
         for fact in facts:
             if fact not in expected_fds:
                 expected_fds.append(fact)
+        retained_fds = tuple(expected_fds)
+        # Independently: an EXCEPT of its own left relation keeps no row where
+        # both reads give the same rows.
+        first = operation.uses[0].authority
+        if (
+            kind == "except"
+            and any(use.authority.owner is first.owner for use in operation.uses[1:])
+            and not reads_capturing_limit(first.owner, first.completion)
+        ):
+            expected_keys, retained_fds = _at_most_one_row_signatures(
+                expected_keys, retained_fds, len(result.value_classes)
+            )
         valid = (
             valid
             and _actual_key_signatures(result) == expected_keys
-            and _actual_fd_signatures(result) == tuple(expected_fds)
+            and _actual_fd_signatures(result) == retained_fds
         )
         if origin is None:
             valid = False
@@ -5549,6 +5581,10 @@ def verify_compiled_query_block_ir(root: CompiledQueryBlockIR):
 
 def verify_compiled_property_laws(root):
     """Independent signatures from resolved inputs; never call property builders."""
+    from pietto._project.project_compiled_schema import (
+        reads_inline_limit,
+        unit_position,
+    )
     from pietto._project.project_compiled_verification import need
     from pietto._project.project_grain import (
         ProjectGrainBasisState,
@@ -5913,6 +5949,29 @@ def verify_compiled_property_laws(root):
             keys, fds = (), ()
         else:
             raise ValueError("COMPILED_PROPERTY_OPERATOR")
+        if (
+            kind == "result"
+            and record.get("limit") is not None
+            and record.get("limit") <= 1
+            and unit_position(record) is not None
+        ) or (
+            kind == "set"
+            and record.get("kind") == "except"
+            and any(
+                records[a].get("producer") == records[operands[0]].get("producer")
+                for operands in (record.get("operands"),)
+                for a in operands[1:]
+            )
+            and not reads_inline_limit(
+                records, records[record.get("operands")[0]].get("producer")
+            )
+        ):
+            # Independently: a LIMIT of 0 or 1 outside a capturing let, or an
+            # EXCEPT of its own left relation whose reads give the same rows,
+            # keeps at most one row.
+            keys, fds = _at_most_one_row_signatures(
+                keys, fds, len(actual.value_classes)
+            )
         need(
             _actual_key_signatures(actual) == keys
             and _actual_fd_signatures(actual) == fds,
@@ -5992,8 +6051,12 @@ def _compiled_join_inputs(root, operator, built):
             )
             for side, incoming in enumerate((left, right))
         )
-        forward |= any(set(key[0]) <= set(predicate_matched[1]) for key in right_keys)
-        reverse |= any(set(key[0]) <= set(predicate_matched[0]) for key in left_keys)
+        forward |= bool(predicate_matched[1]) and any(
+            set(key[0]) <= set(predicate_matched[1]) for key in right_keys
+        )
+        reverse |= bool(predicate_matched[0]) and any(
+            set(key[0]) <= set(predicate_matched[0]) for key in left_keys
+        )
         forward |= right.grain.state is ProjectGrainBasisState.GLOBAL
         reverse |= left.grain.state is ProjectGrainBasisState.GLOBAL
     return uses, parents, left, right, tuple(matched), forward, reverse
@@ -6023,6 +6086,10 @@ def compiled_join_property_signatures(root, operator, built):
     def mapped_keys(parent, shift, weaken):
         result = []
         for positions, strength in _actual_key_signatures(parent):
+            # Independently: a NULL-extended side's key over no column holds
+            # for its matched rows only and does not transfer.
+            if weaken and not positions:
+                continue
             image = tuple(i + shift for i in positions)
             non_null = all(
                 all(
@@ -6075,6 +6142,8 @@ def compiled_join_property_signatures(root, operator, built):
         *(((right, offset, right_null),) if not left_only else ()),
     ):
         for determinants, dependent, strength in _actual_fd_signatures(parent):
+            if weaken and not determinants:
+                continue
             non_null = all(
                 all(
                     m.effective_nullability is ProjectRowFieldNullability.NON_NULL

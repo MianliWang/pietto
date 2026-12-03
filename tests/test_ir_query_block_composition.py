@@ -402,12 +402,24 @@ def test_property_transfer_group_global_projection_order_and_limit_are_narrow(
     assert ordered.result_properties.ordering is ordered.semantic_entry.ordering
     assert ordered.result_properties.cardinality is ordered.semantic_entry.limit
     assert ordered.result_properties.row_count_upper_bound == 1
-    assert tuple(
-        (key.strength, tuple(len(item.members) for item in key.determinants))
-        for key in ordered.row_properties[-2].relational.keys
-    ) == tuple(
-        (key.strength, tuple(len(item.members) for item in key.determinants))
-        for key in ordered.result_properties.relational.keys
+    assert ordered.row_properties[-2].relational.keys
+    assert all(key.determinants for key in ordered.row_properties[-2].relational.keys)
+    # `limit 1` keeps at most one row: no column is a key beside the input's
+    # keys, and it determines every value class.
+    limited = ordered.result_properties.relational
+
+    def shape(keys):
+        return tuple(
+            (key.strength, tuple(len(item.members) for item in key.determinants))
+            for key in keys
+        )
+
+    assert shape(limited.keys) == (
+        *shape(ordered.row_properties[-2].relational.keys),
+        (ProjectRowUniquenessStrength.STRICT, ()),
+    )
+    assert ((), tuple(limited.value_classes)) in (
+        (fact.determinants, fact.dependents) for fact in limited.fds
     )
 
 

@@ -1071,7 +1071,10 @@ def _predicate_claims(fields, kinds, declared, require):
             expected_matches.extend(
                 (binding, properties_ref, key)
                 for key in properties["keys"]
-                if all(
+                # A key matches only where an `on` equality reads the input, as
+                # `key_matches`.
+                if matched
+                and all(
                     any(member in matched for member in fields[group]["members"])
                     for group in fields[key]["determinants"]
                 )

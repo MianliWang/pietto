@@ -770,6 +770,8 @@ def test_rebound_order_and_limit_use_original_to_active_input_correspondence(tmp
     roots, plan, view = _product(tmp_path, source)
     entry = plan.bindings.definitions[-1].entry
     assert isinstance(entry, ProjectIRReboundExistingOutput)
+    # `limit 1` keeps at most one row: the key that holds no column.
+    assert [k.determinants for k in entry.active_properties.relational.keys] == [()]
     assert roots[0].roots.order_facts[-1].entry is entry.semantic_entry
     assert len(view.order_uses) == 1 and view.order_uses[0].ports
     incoming = next(

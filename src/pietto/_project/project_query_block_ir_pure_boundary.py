@@ -679,8 +679,9 @@ _SCHEMAS: dict[ProjectQueryBlockIRRecordKind, tuple[_FieldSpec, ...]] = {
         _spec("binding", _I),
         _spec("ordinal", _I),
         _spec("strength", _E),
-        _spec("class_sizes", ProjectQueryBlockIRPureTag.INTEGERS),
-        _spec("fields", ProjectQueryBlockIRPureTag.INTEGERS),
+        # The key of at most one row has no class.
+        _spec("class_sizes", ProjectQueryBlockIRPureTag.INTEGERS, optional=True),
+        _spec("fields", ProjectQueryBlockIRPureTag.INTEGERS, optional=True),
     ),
     _K.PREDICATE_KEY_MATCH: (
         _spec("ref", _R, _D.PREDICATE_KEY_MATCH),
@@ -813,16 +814,17 @@ _SCHEMAS: dict[ProjectQueryBlockIRRecordKind, tuple[_FieldSpec, ...]] = {
         _spec("property", _R, _D.RELATIONAL_PROPERTY),
         _spec("members", _RS, _D.ROW_FIELD),
     ),
+    # The key of at most one row, and its FD, have no determinant.
     _K.CANDIDATE_KEY: (
         _spec("ref", _R, _D.CANDIDATE_KEY),
         _spec("property", _R, _D.RELATIONAL_PROPERTY),
-        _spec("determinants", _RS, _D.VALUE_CLASS),
+        _spec("determinants", _RS, _D.VALUE_CLASS, optional=True),
         _spec("strength", _E),
     ),
     _K.VALUE_FD: (
         _spec("ref", _R, _D.VALUE_FD),
         _spec("property", _R, _D.RELATIONAL_PROPERTY),
-        _spec("determinants", _RS, _D.VALUE_CLASS),
+        _spec("determinants", _RS, _D.VALUE_CLASS, optional=True),
         _spec("dependents", _RS, _D.VALUE_CLASS),
         _spec("strength", _E),
     ),
@@ -3746,11 +3748,7 @@ def _validate_predicates(document, declared):
                     and _integer(key, "ordinal") == ordinal
                 )
                 need(_enumeration(key, "strength") in {"strict", "lax"})
-                need(
-                    bool(sizes)
-                    and all(size > 0 for size in sizes)
-                    and sum(sizes) == len(key_fields)
-                )
+                need(all(size > 0 for size in sizes) and sum(sizes) == len(key_fields))
                 offset = 0
                 covered = True
                 for size in sizes:
@@ -3758,7 +3756,9 @@ def _validate_predicates(document, declared):
                         matched.intersection(key_fields[offset : offset + size])
                     )
                     offset += size
-                if covered:
+                # A key matches only where an `on` equality reads the input, as
+                # `key_matches`.
+                if covered and matched:
                     expected_matches.append((key, supporting))
         local_matches = matches[match_cursor : match_cursor + len(expected_matches)]
         match_cursor += len(expected_matches)

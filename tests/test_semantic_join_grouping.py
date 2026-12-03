@@ -5212,6 +5212,13 @@ _PER_CHANNEL_LET = (
 )
 
 
+# The first payment by id: at most one row.
+_FIRST_PAYMENT = (
+    "query first_payment:\n    from payments\n    select:\n        id\n"
+    "        order_id\n    order by:\n        id\n    limit 1\n"
+)
+
+
 def _keyed(name: str) -> str:
     return f"match a unique key of {name} in `on`, {_OTHERS_REMEDY}"
 
@@ -5748,6 +5755,20 @@ _KEPT_ROWS: dict[str, tuple[str, str]] = {
         )
         for name, select in (("names", "select"), ("distinct", "select distinct"))
     },
+    # At most one row is keyed by no column: a `limit 1` (accepted by 0.2.2
+    # through the first two outputs) and an EXCEPT of a query by itself.
+    "limit_one": (
+        _PER_CHANNEL.format("        channel\n")
+        + "    order by:\n        oid\n        channel\n    limit 1\n"
+        + "query paid_rows:\n    from per_channel\n    select:\n        oid\n"
+        "        o2\n        channel\n        paid_sum\n",
+        "sum(orders.amount)",
+    ),
+    "except_self": (
+        _PER_CHANNEL.format("        channel\n")
+        + "query paid_rows:\n    except all per_channel, per_channel\n",
+        "sum(orders.amount)",
+    ),
     # A nullable unique key inside the GROUP BY items keys the groups whose
     # key is not NULL, which `==` alone matches (0.2.2 took the first two
     # outputs as the key).
@@ -5834,6 +5855,100 @@ def test_a_keyless_except_all_is_its_own_row_domain(
             )
         ]
     )
+
+
+_MATCH_MISSED = (
+    "read no row that JOIN {} keeps without a match, use `any(...)` for an "
+    "input that only filters rows, or aggregate in a separate query first"
+)
+# Rows that no column keys: a relation of at most one row that a JOIN
+# NULL-extends (the LEFT JOIN keeps every order, so the JOIN onto customers
+# repeats them; a FULL JOIN of two keeps two rows where neither matches),
+# an INTERSECT ALL of a query by itself, which keeps its rows, and an EXCEPT
+# of a query by itself that reads a capturing let's `limit`, which MySQL may
+# run again in each read and which may then pick other tied rows.
+_NO_EMPTY_KEY: dict[str, tuple[str, str]] = {
+    "left_one_row": (
+        _FIRST_PAYMENT + "query q:\n    from orders\n    let f = first_payment\n"
+        "    left join f on f.id == orders.id\n"
+        "    inner join customers on customers.id == orders.customer_id\n"
+        "    group by:\n        customers.region\n"
+        "    select:\n        region = customers.region\n"
+        "        n = count(customers.id)\n",
+        "JOIN customers; " + _MATCH_MISSED.format("f"),
+    ),
+    "full_two_one_rows": (
+        _FIRST_PAYMENT + "query first_item:\n    from items\n    select:\n"
+        "        id\n        order_id\n    order by:\n        id desc\n"
+        "    limit 1\n"
+        "query q:\n    from first_payment\n    let i = first_item\n"
+        "    full join i on i.id == first_payment.id\n"
+        "    inner join orders on orders.id == first_payment.order_id or "
+        "orders.id == i.order_id\n"
+        "    group by:\n        orders.customer_id\n"
+        "    select:\n        customer_id = orders.customer_id\n"
+        "        n = count(orders.id)\n",
+        "JOIN orders; " + _MATCH_MISSED.format("i"),
+    ),
+    "intersect_self": (
+        _PER_CHANNEL.format("        channel\n")
+        + "query paid_rows:\n    intersect all per_channel, per_channel\n"
+        "query q:\n    from paid_rows\n    inner join orders on orders.id == "
+        "paid_rows.oid and orders.id == paid_rows.o2\n"
+        "    group by:\n        paid_rows.oid\n"
+        "    select:\n        oid = paid_rows.oid\n"
+        "        revenue = sum(orders.amount)\n",
+        "JOIN orders",
+    ),
+    # The let joined LATERAL in the query itself, or read by `scalar` in a
+    # query that another query reads.
+    **{
+        f"except_self_{name}": (
+            "query picked:\n    let pick:\n        capture customers\n"
+            "        from orders\n        where orders.customer_id == customers.id\n"
+            "        select:\n            amount\n        limit 1\n"
+            f"    from customers\n{read}"
+            f"query gone:\n    except all {operand}, {operand}\n"
+            "query q:\n    from orders\n"
+            "    inner join gone on gone.amount == orders.amount\n"
+            "    group by:\n        orders.customer_id\n"
+            "    select:\n        customer_id = orders.customer_id\n"
+            "        n = count(orders.id)\n",
+            "JOIN gone",
+        )
+        for name, read, operand in (
+            (
+                "lateral_limit",
+                "    let o = pick\n    inner join o on True\n"
+                "    select:\n        id\n        amount = o.amount\n",
+                "picked",
+            ),
+            (
+                "reads_scalar_limit",
+                "    select:\n        id\n        amount = scalar pick.amount\n"
+                "query wrapped:\n    from picked\n    select:\n        id\n"
+                "        amount\n",
+                "wrapped",
+            ),
+        )
+    },
+}
+
+
+@pytest.mark.parametrize("name", _NO_EMPTY_KEY)
+def test_rows_that_no_column_keys_stay_refused(tmp_path: Path, name: str) -> None:
+    """The key with no column holds only where a relation keeps at most one
+    row: not on the rows a JOIN NULL-extends, nor on an INTERSECT ALL of a
+    query by itself, nor on an EXCEPT of a query by itself that reads a
+    capturing let's `limit`, unlike an EXCEPT of another query."""
+
+    body, clause = _NO_EMPTY_KEY[name]
+    assert _fanout_check(tmp_path, name, _JOINED_ROWS + body) == [
+        (
+            "PIE-S2333",
+            f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause})",
+        )
+    ]
 
 
 def test_an_outer_match_already_in_on_is_not_asked_for_again(

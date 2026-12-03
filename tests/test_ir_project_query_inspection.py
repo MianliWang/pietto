@@ -858,6 +858,50 @@ def test_handwritten_on_over_keyless_inputs_records_its_equality_without_keys(
     assert {item.key: item.value for item in equality.fields}["calls"] == absent
 
 
+def test_an_on_with_a_call_and_no_equality_matches_no_key_of_one_row(
+    tmp_path: Path,
+) -> None:
+    """An input of at most one row is keyed by no column, which only an `on`
+    equality matches: an `on` whose call holds no equality matches none."""
+    from _pietto_project_join import _completed
+    from pietto._project.project_query_block_ir import build_project_query_block_ir
+    from pietto._project.project_query_block_ir_verification import (
+        build_project_query_block_ir_analysis_bundle,
+        verify_project_query_block_ir,
+    )
+
+    source = (
+        "shape Row:\n    id: Int\n    key: Int | None\n    row_key = unique(id)\n"
+        'source lhs: Row = postgres.table("lhs")\n'
+        'source rhs: Row = postgres.table("rhs")\n'
+        "relationship after(a: Row, b: Row):\n    a.id > b.id\n"
+        "query first:\n    from rhs\n    select:\n        id\n"
+        "    order by:\n        id\n    limit 1\n"
+        "query result:\n    from lhs\n    let r = rhs\n"
+        "    inner join r on r.id == lhs.key\n    let f = first\n"
+        "    inner join f on after(lhs, r) and f.id > lhs.id\n"
+        "    select:\n        id = lhs.id\n"
+    )
+    verified = verify_project_query_block_ir(
+        build_project_query_block_ir(_completed(tmp_path, source))
+    )
+    assert verified.verified, verified.issues
+    document = inspection.build_project_query_block_ir_inspection(
+        build_project_query_block_ir_analysis_bundle(verified)
+    ).document
+    outcome = pure.evaluate_project_query_block_ir_document(document)
+    assert outcome.status is pure.ProjectQueryBlockIRPureStatus.OK
+    kinds = pure.ProjectQueryBlockIRRecordKind
+    absent = pure.PROJECT_QUERY_BLOCK_IR_PURE_ABSENT
+    joins = [
+        {item.key: item.value for item in r.fields}
+        for r in document.records
+        if r.kind is kinds.PREDICATE_JOIN
+    ]
+    assert len(joins) == 2
+    assert [values["matches"] == absent for values in joins] == [False, True]
+
+
 @pytest.mark.parametrize("form", ("distinct", "intersect"))
 def test_float_equivalence_capability_admits_only_a_null_reason(tmp_path, form):
     """Float DISTINCT and set capabilities decode; a forged non-null reason on

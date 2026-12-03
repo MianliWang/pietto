@@ -674,6 +674,32 @@ def unit_position(record):
     return layout[-1]
 
 
+def reads_inline_limit(records, unit):
+    """Whether a unit reads an inline (capturing) let's unit with a `limit`,
+    itself or through the units it uses or reads as a block: such a `limit`
+    may pick other tied rows in each read that MySQL merges a CTE into."""
+    pending, seen = [unit], set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        record = records[current]
+        if (
+            current.kind == "result"
+            and record.get("limit") is not None
+            and unit_position(record) is None
+        ):
+            return True
+        pending.extend(
+            r.get("producer")
+            for r in records.values()
+            if r.address.kind in ("use", "expression_block_use")
+            and r.get("consumer") == current
+        )
+    return False
+
+
 def inline_units(records, block_use):
     """The inline let units one capturing read renders, outermost first: an
     expression block use, or the use of a JOIN's right input read LATERAL."""

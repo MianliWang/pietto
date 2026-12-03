@@ -62,16 +62,16 @@ and `limit`, `select distinct` of every output, INTERSECT, EXCEPT, a
 
 Some forms that count no row twice, but that only the first outputs
 accepted, are refused as well, since no proof covers them: a project never
-leaves a GROUP BY key out of the key because a WHERE, HAVING or `limit`
-fixes it, or because it is computed from another GROUP BY key. So `result`
-above is refused also where `p` fixes `grp` (`where grp == 1`,
-`where grp == key`, `having grp == 1`, or `where amt is None` with
-`group by key, amt`), where `p` computes its other key from `key`
-(`let g = key + 1`, `group by key, g`), and where `order by k, grp` and
-`limit 1` leave `p` one row. So are a computed key selected twice whose
-expression keeps a unique field unique, such as `let k = id + 1`,
-`group by k, grp`, `select k, j = k, grp` over a source keyed by `id`, and
-an `except all p, p` reader, whose rows are none.
+leaves a GROUP BY key out of the key because a WHERE or HAVING fixes it,
+or because it is computed from another GROUP BY key. So `result` above is
+refused also where `p` fixes `grp` (`where grp == 1`, `where grp == key`,
+`having grp == 1`, or `where amt is None` with `group by key, amt`) and
+where `p` computes its other key from `key` (`let g = key + 1`,
+`group by key, g`). So is a computed key selected twice whose expression
+keeps a unique field unique, such as `let k = id + 1`, `group by k, grp`,
+`select k, j = k, grp` over a source keyed by `id`. A `limit 1` that leaves
+`p` one row and an `except all p, p` reader keep their key (see "A relation
+of at most one row is keyed by no column").
 
 A query keeps the keys its rows do have:
 
@@ -130,7 +130,7 @@ before and still checks is unchanged.
 | PIE-S2333 | an aggregate that repeated rows change, over a JOIN whose `on` matches the two names of one GROUP BY key of a query read as above, its other GROUP BY key selected | none: the query checked, and `emit-sql --project` was VERIFIED | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN l; use `any(...)` for an input that only filters rows, or aggregate in a separate query first)`` |
 | PIE-S2333 | the same, the other GROUP BY key not selected | none, as above | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN l)`` |
 | PIE-S2333 | P11's `let k = key`, `group by k, grp`, `select k, j = k, grp`, read and joined as above | ``Project relation semantic completion is unavailable: p`` in `0.2.2` | the first row's PIE-S2333 at `result` |
-| PIE-S2333 | the forms above that count no row twice: a WHERE or HAVING that fixes the other GROUP BY key, another key computed from the key selected twice, `order by` and `limit 1`, a computed key that keeps a unique field unique, an `except all p, p` reader | none: the query checked, and `emit-sql --project` was VERIFIED or kept the JOIN's blocker | the first or the second row's PIE-S2333 |
+| PIE-S2333 | the forms above that count no row twice: a WHERE or HAVING that fixes the other GROUP BY key, another key computed from the key selected twice, a computed key that keeps a unique field unique | none: the query checked, and `emit-sql --project` was VERIFIED or kept the JOIN's blocker | the first or the second row's PIE-S2333 |
 | PIE-S2333 | an aggregate over a JOIN whose `on` matches one output of a GROUP BY key selected twice, a `let` that renames the field or a computed key, as in the first item above | ``Project relation semantic completion is unavailable: q (an aggregate may read rows repeated by JOIN g; ...)`` | none: the query checks |
 | PIE-S2333, traceback | a query over `group by id, grp` that selects `id` and is matched on it, and a direct JOIN onto a grouped query matched on a nullable unique key of its input, as in the second item | PIE-S2333, or for a plain reader `ValueError: Contextual factors require the exact active universe.` and exit code 1 | none |
 | PIE-S2333 | a `select distinct` reader matched on its whole row with FROM, or grouped by its whole row after a JOIN onto it, as in the third item | PIE-S2333 | none |
