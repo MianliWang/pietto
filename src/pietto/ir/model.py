@@ -1,4 +1,6 @@
-"""Immutable public models for Pietto Semantic IR."""
+"""Immutable internal models for Pietto Semantic IR: values that callers pass
+on, whose fields may change in any release, apart from ``IrResult``'s ``ir``
+and ``diagnostics`` (see ``pietto.ir``)."""
 
 from __future__ import annotations
 

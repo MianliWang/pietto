@@ -67,6 +67,25 @@ def test_public_sql_api_is_complete_and_internal_helpers_stay_private() -> None:
     assert not hasattr(ir_api, "compile_to_ir")
 
 
+def test_the_path_to_emit_postgres_sql_keeps_the_names_it_reads() -> None:
+    """Its input is built only through analyze and build_ir, so they, the
+    parameters the path passes and the attributes read here freeze with
+    emit_postgres_sql; analyze's mode_override, the semantic model and
+    ScriptIR stay internal."""
+    assert tuple(inspect.signature(analyze).parameters)[0] == "script"
+    assert tuple(inspect.signature(build_ir).parameters) == ("script", "semantic_model")
+    parsed = parse_source(PIPELINE_SOURCE)
+    assert parsed.ast is not None and parsed.diagnostics == ()
+    analyzed = analyze(parsed.ast)
+    lowered = build_ir(parsed.ast, analyzed.model)
+    assert lowered.ir is not None
+    assert (analyzed.diagnostics, lowered.diagnostics) == ((), ())
+    assert [artifact.name for artifact in emit_postgres_sql(lowered.ir).artifacts] == [
+        "active_users",
+        "active_user_emails",
+    ]
+
+
 def test_empty_script_ir_returns_successful_empty_result() -> None:
     result = emit_postgres_sql(ScriptIR(definitions=()))
 

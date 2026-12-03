@@ -529,7 +529,7 @@ def test_public_errors_carry_no_credential_or_chained_driver_exception(
     assert PASSWORD not in repr(handle) and PASSWORD not in repr(query)
 
 
-def test_public_surface_is_exactly_the_alpha_names():
+def test_public_surface_is_exactly_these_names():
     """The supported exports; no private owner, coordinator, runtime or
     collect entry is part of them."""
     assert execution.__all__ == sorted(execution.__all__)

@@ -1,4 +1,9 @@
-"""Public Semantic IR construction API."""
+"""Internal Semantic IR construction; its names may change in any release.
+
+Within ``0.2.x``, ``build_ir`` and the ``ir`` and ``diagnostics`` of its
+result are frozen as part of the path to ``pietto.sql.emit_postgres_sql``;
+the ``ScriptIR`` is a value the caller passes on to it.
+"""
 
 from pietto.ir.builder import build_ir
 from pietto.ir.model import (

@@ -1,4 +1,4 @@
-# Execution (public alpha)
+# Execution
 
 **Version:** This document describes the public alpha API of the `0.2.2`
 candidate. Release availability is established only when the exact accepted
@@ -53,10 +53,42 @@ To get only the SQL emission document of a project's tables and queries,
 without preparing an execution, use `pietto.compiler.compile_sql()` or
 `compile_all_sql()` ([Python compile API](spec/python-compile-api-v1.md)).
 
-This is an **alpha interface**. It is separate from the public contracts listed
-in the README: its names, fields, error codes and behavior may change in later
-alpha releases, and each change is noted in the release notes. The compiler, the
-CLI and their contracts do not change.
+From the freeze release `0.2.3` these names of `pietto.execution` are
+frozen: `compile_query`, `execute`, `load_bundle`, `export_bundle`,
+`CompiledQuery`, `QueryBundle`, `ResultBatch`, `ResultHandle`, `Outcome`,
+`Failure`, `ExecutionError`, `CompileRejected`, `RequestRejected`,
+`AttemptFailed`, `HandleMisuse`, `UnclosedHandleWarning`, `PostgresAccess`,
+`MySQLAccess`, `PostgresDeploymentPremise`, `MySQLDeploymentPremise` and
+`ExecutionLimits`. Within `0.2.x` they change only as the compatibility
+policy allows, while the `detail` words of their errors may change (see
+[Errors](#errors)). The other names stay alpha, each group under its own
+change clause.
+
+The `duckdb_arrow` and `sqlite_file` routes stay alpha, with
+`DuckDBArrowInput` and `SQLiteFileInput`. A `0.2.x` release may change their
+route limits, such as DuckDB's capture limits and `memory_limit`, their
+`detail` words and session settings, add a qualified release or build to
+the one set of accepted releases of their family, and add optional
+request inputs. Their route names, existing request fields and their types,
+the error classes and `PIE-R` codes of their refusals, `ResultBatch` and the
+result contract stay.
+
+Saved results, relay, jobs and R2 stay alpha: `save`, `SaveReply`,
+`SaveCloseHandle`, `SavedBatch`, `SavedRead`, `SavedReadEnd`,
+`open_saved_read`, `release_saved_read`, `WorkspaceRef`, `create_workspace`,
+`open_workspace`, `new_operation`, `operation_result`, `OperationReply`,
+`inspect_job`, `JobObservation`, `GenerationObservation`,
+`publish_saved_generation`, `PublicationReply`, `retire_generation`,
+`create_reference_sink`, `ReferenceSinkDescriptor`,
+`new_consumer_identity`, `relay_live`, `RelayReply`, `RelayCloseHandle`,
+`verified_export`, `VerifiedExport`, `save_recoverable`, `recover` and
+`R2SourceInput`. A `0.2.x` release may change the versions of the workspace
+and record formats, which other code already refuses, the group's limits
+and `detail` words, and the defaults of the tuning parameters
+`budget_bytes`, `busy_seconds` and `sink_busy_seconds`. Their existing
+public names, their signatures apart from those defaults, the error classes
+and `PIE-R` codes, and the meaning of R2 records and of the statement time
+that `recover` binds stay.
 
 - `Managed operator compliance: NOT_INDEPENDENTLY_VERIFIED`
 - `Native all-definition lifetime exclusion: NOT_DEMONSTRATED / NOT CLAIMED`
@@ -66,7 +98,7 @@ requalifies the sources on every attempt, but it cannot verify that the operator
 keeps the premise, and it does not claim that native definitions stay unchanged
 for the attempt's whole lifetime.
 
-The alpha covers `postgres_rows` and `postgres_adbc`, against PostgreSQL 18.6,
+Execution covers `postgres_rows` and `postgres_adbc`, against PostgreSQL 18.6,
 and `mysql_rows`, against MySQL 8.4.12. Both PostgreSQL routes use the same
 explicit TCP inputs and deployment premise; `postgres_adbc` selects only its
 pinned ADBC driver closure. `duckdb_arrow` runs one limited query in process
@@ -848,10 +880,12 @@ replaced by an execution error.
 
 Errors carry a `PIE-R` code (see [Diagnostics](spec/diagnostics.md)), its
 `category`, and a `failure` with the private `detail` word, the `phase`, the
-server's `sqlstate` and the exception class as `cause`. Code against `code`;
-`detail` may change between alpha releases. A `scalar` read of more than one
-row is the database's own runtime error: `PIE-R3003` with `sqlstate` `21000`,
-in no promised order relative to other runtime errors of the statement.
+server's `sqlstate` and the exception class as `cause`. Code against `code`:
+the error classes and `PIE-R` codes are frozen from the freeze release
+`0.2.3`, while `detail` may change in any release. A `scalar` read of more
+than one row is the database's own runtime error: `PIE-R3003` with
+`sqlstate` `21000`, in no promised order relative to other runtime errors of
+the statement.
 `RequestRejected` (PIE-R1xxx) means nothing connected; it also carries the
 PIE-R2xxx refusals of the checks that `execute()` runs itself: `PIE-R2003`
 on `mysql_rows` and `postgres_adbc`, and `PIE-R2001` and `PIE-R2002` of the
@@ -879,7 +913,9 @@ input names are checked against the contract's relation names right after
 `sqlite_file` the path (`PIE-R1002` `EXECUTION_ACCESS`), `isolation` and
 `limits` are checked after the binding, and then the platform and SQLite
 build (`PIE-R2002` `SQLITE_BUILD`); `execute()` opens no file
-([SQLite project mode](spec/sqlite-project-v1.md#request)).
+([SQLite project mode](spec/sqlite-project-v1.md#request)). Neither of these
+two routes refuses a result for its width: `PIE-R1004` `LIMIT` for a result
+wider than one batch covers only the PostgreSQL and MySQL routes.
 When an attempt opens, refused environment variables run first; then the
 pinned driver and its selected implementation; then pinned PyArrow; all run
 before a connection. On `duckdb_arrow`, `execute()` has already checked
@@ -1226,7 +1262,7 @@ A bundle never vouches for itself. Each entry has its own trust basis:
   when it comes from your own records: whoever can change the bytes can also
   compute a pin for the changed bytes, and changed bytes loaded with such a pin
   are accepted. Keep the records where the sender of the bytes cannot change
-  them. This alpha has no signing, registry or revocation. The records are
+  them. Pietto has no signing, registry or revocation. The records are
   deterministic identities of the content, not secrets: they confirm a guess
   of the query's literals and names, so where the literals matter, keep the
   records as confidential as the bundle.
@@ -1248,11 +1284,19 @@ A bundle never vouches for itself. Each entry has its own trust basis:
   compiled by the same installed code, gives byte-identical bundles wherever
   the project directory is.
 - A bundle loads only while the installed code has the identity that its
-  compatibility names: changing any installed Pietto `.py` file or the ANTLR
-  runtime, which includes every Pietto release, refuses its records with
-  `PIE-R1005`. Export the bundle again from the project with the new code, or
-  keep the environment that built it to run it; there is no migration and no
-  compatibility between versions.
+  compatibility names. A bundle from other code is refused with `PIE-R1005`,
+  and a saved job from other code with `PIE-R1009` (`detail`
+  `JOB_COMPATIBILITY`) by every call but `inspect_job`, which reads only its
+  recorded metadata (see [Known limitations](#known-limitations)); neither is
+  read as if the code were the same: that refusal, rather than a misreading,
+  is what this contract promises. How the identity is computed is an
+  implementation detail; this implementation computes it from the bytes of
+  every installed Pietto `.py` file and of the ANTLR runtime, so a change of
+  any of them, which includes every Pietto release, refuses earlier records.
+  Export the bundle again from the project with the new code, or keep the
+  environment that built it to run it; there is no migration and no
+  compatibility between versions, and no promise that a version's bundle or
+  job loads on every supported installation of that version.
 
 ## Repeated calls and invalidation
 

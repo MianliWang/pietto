@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -186,6 +187,43 @@ def test_a_result_wider_than_one_batch_is_refused_before_it_runs(tmp_path):
             workspace, wide, operation="op-" + "0" * 32, **WIDE_ACCESS
         )
     ) == ("PIE-R1004", "LIMIT")
+
+
+def test_postgres_adbc_and_mysql_rows_refuse_the_same_width(tmp_path):
+    """The width refusal covers every PostgreSQL and MySQL route; the local
+    routes deliver such a result whole (their owners' cells)."""
+    adbc = dict(WIDE_ACCESS, route="postgres_adbc")
+    assert _refusal(lambda: execution.execute(_wide(tmp_path / "pg", 65), **adbc)) == (
+        "PIE-R1004",
+        "LIMIT",
+    )
+    access = execution.MySQLAccess(
+        "mysql.example.test", 3306, "app", "reader", "pw", "/ca.pem", "reader"
+    )
+
+    def mysql(fields):
+        body = "table result:\n    from lhs\n    select:\n" + "".join(
+            f"        v{i} = id\n" for i in range(fields)
+        )
+        project = api.write_join_witness(tmp_path / f"my{fields}", "mysql", body)
+        contract = json.loads((project / "contract.json").read_text(encoding="utf-8"))
+        premise = execution.MySQLDeploymentPremise(
+            (contract["sources"][0]["relation"]["namespace"],)
+        )
+        query = execution.compile_query(
+            project,
+            module="main.pietto",
+            kind="table",
+            name="result",
+            dialect="mysql",
+            emission_contract="contract.json",
+        )
+        return lambda: execution.execute(
+            query, route="mysql_rows", access=access, premise=premise
+        )
+
+    mysql(64)().close()
+    assert _refusal(mysql(65)) == ("PIE-R1004", "LIMIT")
 
 
 def test_a_collected_field_counts_each_child_field_against_the_batch(tmp_path):

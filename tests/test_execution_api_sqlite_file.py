@@ -395,6 +395,25 @@ def test_compile_query_compiles_a_join(
 
 
 @NATIVE
+def test_a_result_wider_than_a_database_route_batch_is_delivered_whole(
+    tmp_path: Path,
+) -> None:
+    """PIE-R1004 `LIMIT` for 65 fields is the PostgreSQL and MySQL routes'
+    only (docs/execution.md, "Errors")."""
+    body = "table result:\n    from orders\n    select:\n" + "".join(
+        f"        v{i} = id\n" for i in range(65)
+    )
+    _judged(
+        _handle(
+            _compiled(tmp_path / "p", body), _database(tmp_path / "o.db"), parameters={}
+        ),
+        [(row[0],) * 65 for row in ROWS],
+        tuple((f"v{i}", "int64", False) for i in range(65)),
+        ordered=False,
+    )
+
+
+@NATIVE
 def test_a_join_runs_over_each_checked_source(tmp_path: Path) -> None:
     query = _joined(tmp_path / "p")
     path = _joined_database(tmp_path / "joined.db")

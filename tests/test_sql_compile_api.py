@@ -9,6 +9,8 @@ interpreter. Faults injected with monkeypatch are labelled as stubs.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import inspect
 import io
 import json
 import os
@@ -22,7 +24,7 @@ import pytest
 import _pietto_sql_duckdb as duckdb
 import _pietto_sql_emission as probe
 import _pietto_sql_sqlite as sqlite
-from pietto import cli, execution
+from pietto import cli, compiler, execution
 from pietto._project import project_public_execution
 from pietto._project import project_sql_emission_cli as emission_cli
 from pietto.compiler import SqlEmission, compile_all_sql, compile_sql
@@ -299,6 +301,26 @@ def test_batch_output_limit_is_a_returned_document(
     document = same(emission, space_argv(root, values, batch=True))
     assert emission.status == "INPUT_REJECTED" and document["items"] == []
     assert document["failure"]["cli_errors"][0]["kind"] == "batch_output_limit"
+
+
+def test_the_frozen_names_signatures_and_fields_are_exact() -> None:
+    assert compiler.__all__ == ("SqlEmission", "compile_all_sql", "compile_sql")
+    assert [
+        str(inspect.signature(call, eval_str=True))
+        for call in (compile_sql, compile_all_sql)
+    ] == [
+        "(project: str | os.PathLike[str], *, module: str, kind: str, name: str,"
+        " dialect: str, emission_contract: str, literal_policy: str = 'preserve')"
+        " -> pietto.compiler.SqlEmission",
+        "(project: str | os.PathLike[str], *, dialect: str, emission_contract: str,"
+        " module: str | None = None, kind: str | None = None,"
+        " name: str | None = None, literal_policy: str = 'preserve')"
+        " -> pietto.compiler.SqlEmission",
+    ]
+    assert [field.name for field in dataclasses.fields(SqlEmission)] == [
+        "status",
+        "document",
+    ]
 
 
 class _BytesPath:

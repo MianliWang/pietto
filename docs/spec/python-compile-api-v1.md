@@ -2,11 +2,17 @@
 
 ## Status
 
-This is an **alpha** interface. Before the support-matrix freeze, its names,
-signatures and `SqlEmission` fields may change in any `0.2.x` release; each
-change gets a release-note line, with no deprecation period. The documents it
-returns are the existing [project CLI JSON v2](project-cli-json-v2.md#emit-sql-result)
-emission documents, whose own contract is unchanged.
+This interface is frozen from the freeze release `0.2.3`. Within `0.2.x`
+these change only as the compatibility policy allows: its names
+`SqlEmission`, `compile_sql` and `compile_all_sql`, their signatures under
+[Entry Points](#entry-points), `SqlEmission`'s two fields `status` and
+`document`, the [Equality Law](#equality-law) and the two exceptions under
+[Raised Exceptions](#raised-exceptions), `TypeError` and
+`UnicodeEncodeError`. By the equality law each document is a
+[project CLI JSON v2](project-cli-json-v2.md#emit-sql-result) emission
+document, whose own contract is unchanged. An executable batch,
+`compile_queries(...)`, is not part of it; it may come later as a
+compatible addition.
 
 ## Entry Points
 
@@ -73,7 +79,7 @@ Each call reads `pietto.toml`, the sources and the emission contract afresh,
 with the same pinned reads and identity checks as the command. It keeps
 nothing between calls, writes no file (there is no `--output`), produces no
 text format, and opens no database or network connection. The 64 MiB batch
-limit bounds the returned bytes, not peak memory. This alpha makes no
+limit bounds the returned bytes, not peak memory. This interface makes no
 thread-safety claim.
 
 ## Related Entries

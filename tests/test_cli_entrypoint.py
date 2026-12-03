@@ -127,6 +127,12 @@ def test_console_script_targets_cli_main() -> None:
     assert project["project"]["scripts"] == {"pietto": "pietto.cli:main"}
 
 
+def test_cli_main_keeps_its_documented_signature() -> None:
+    assert str(inspect.signature(cli.main, eval_str=True)) == (
+        "(argv: collections.abc.Sequence[str] | None = None) -> int"
+    )
+
+
 def test_help_and_version_do_not_invoke_compiler_stages(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

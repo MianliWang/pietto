@@ -1,4 +1,5 @@
-"""Immutable public models for generated SQL artifacts."""
+"""Immutable models for generated SQL artifacts: the three types are public
+through ``pietto.sql``, and this module path is internal."""
 
 from __future__ import annotations
 

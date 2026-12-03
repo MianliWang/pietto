@@ -1632,6 +1632,20 @@ def test_batches_have_the_compiled_schema_and_follow_the_limits(
     assert (failure.outcome.batches, failure.outcome.rows) == (1, 2)
 
 
+def test_a_result_wider_than_a_database_route_batch_is_delivered_whole(
+    tmp_path: Path,
+) -> None:
+    """PIE-R1004 `LIMIT` for 65 fields is the PostgreSQL and MySQL routes'
+    only (docs/execution.md, "Errors")."""
+    pa = _engine()
+    body = "table result:\n    from orders\n    select:\n" + "".join(
+        f"        v{i} = id\n" for i in range(65)
+    )
+    rows, handle = run(pa, compiled(tmp_path / "p", body), orders(pa))
+    assert bag(rows) == bag([{f"v{i}": row[0] for i in range(65)} for row in ROWS])
+    assert handle.outcome.end == "COMPLETE"
+
+
 class _Reader:
     """DuckDB's batch reader, giving the batches that `extra` makes for its
     schema before its own."""

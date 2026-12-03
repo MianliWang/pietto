@@ -2,9 +2,12 @@
 
 `pietto explain --project ROOT [--format text|json]` on a `schema_version = 2`
 (explicit-module) project lists the output columns of every table and query.
-The JSON document is `pietto.project-relation-columns.v1`. It is alpha: before
-the Phase82 public format freeze its fields may change in any release, with a
-release-note line and no deprecation period.
+The JSON document is `pietto.project-relation-columns.v1`. It is frozen from
+the freeze release `0.2.3` as this page states it, with nothing narrowed:
+within `0.2.x` its fields stay, with the type kinds `type_alias` and
+`unknown`, which no project produces today, and the `module` field of an
+`enum` or `shape` type. A new member comes only in a parallel new version
+that a caller chooses, while v1 stays as it is.
 
 The view only inspects. It reports the column facts that the completed project
 check computed, the same facts `emit-sql --project` reads. It infers, repairs

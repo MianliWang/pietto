@@ -1,4 +1,4 @@
-"""Public execution alpha: compile a project query, run it explicitly on
+"""Public execution: compile a project query, run it explicitly on
 PostgreSQL 18.6 through the PostgreSQL rows route and read typed Arrow batches.
 
     query = compile_query(project, module=..., kind=..., name=...,
@@ -19,11 +19,13 @@ premise=None), or a tuple of such inputs, one for each ``duckdb.arrow`` key
 one SQLite file you name, opened read-only, with execute(query,
 route="sqlite_file", access=SQLiteFileInput(path), premise=None).
 
-This is an alpha interface: names, fields and PIE-R codes may change with
-documented notes. Importing it loads no database driver, no PyArrow and no
-saved-result job module, which the saved-result calls import when first
-named; compiling, exporting, loading and execute() make no connection. See
-docs/execution.md.
+From 0.2.3 the query, bundle, result and error names, the PostgreSQL and
+MySQL access and premise classes and ExecutionLimits are frozen;
+DuckDBArrowInput, SQLiteFileInput and the saved-result, relay, job and R2
+names stay alpha under the change clauses of docs/execution.md. Importing it
+loads no database driver, no PyArrow and no saved-result job module, which
+the saved-result calls import when first named; compiling, exporting,
+loading and execute() make no connection.
 
 Managed operator compliance: NOT_INDEPENDENTLY_VERIFIED
 Native all-definition lifetime exclusion: NOT_DEMONSTRATED / NOT CLAIMED

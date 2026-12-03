@@ -1,4 +1,6 @@
-"""Readonly public models produced by semantic analysis."""
+"""Readonly internal models produced by semantic analysis: values that callers
+pass on, whose fields may change in any release, apart from
+``SemanticResult``'s ``model`` and ``diagnostics`` (see ``pietto.semantic``)."""
 
 from __future__ import annotations
 

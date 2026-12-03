@@ -1,4 +1,11 @@
-"""Public Pietto parsing facade that keeps ANTLR objects internal."""
+"""Internal Pietto parsing facade that keeps ANTLR objects internal; its names
+may change in any release.
+
+Within ``0.2.x``, ``parse_source`` and the ``ParseResult`` fields that the
+editor extension's sync script and the path to ``pietto.sql.emit_postgres_sql``
+read, ``ast`` and ``diagnostics`` with each diagnostic's ``code`` and
+``message``, are a limited tool contract bound to this implementation.
+"""
 
 from __future__ import annotations
 

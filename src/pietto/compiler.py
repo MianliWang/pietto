@@ -1,4 +1,4 @@
-"""Public project SQL compile entry (alpha): the bytes of
+"""Public project SQL compile entry (frozen from 0.2.3): the bytes of
 ``pietto emit-sql --project ... --format json`` without a subprocess.
 
     emission = compile_sql(project, module="models/queries.pietto",
@@ -8,9 +8,10 @@
         document = json.loads(emission.document)
 
 compile_all_sql() is the ``--all`` batch. Each call returns the status and the
-exact stdout bytes of that command with the same arguments. Only a wrong
-Python argument type raises TypeError; every other outcome is a returned
-document, and an unexpected internal error propagates unchanged. A call reads
+exact stdout bytes of that command with the same arguments. A wrong Python
+argument type raises TypeError and a document that cannot be encoded raises
+UnicodeEncodeError; every other outcome is a returned document, and an
+unexpected internal error propagates unchanged. A call reads
 the project afresh, writes no file and opens no database; execution stays in
 pietto.execution. See docs/spec/python-compile-api-v1.md.
 """
