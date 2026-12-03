@@ -292,7 +292,9 @@ capability on Linux x86-64, Windows x86-64 and macOS. It adds no claim: the
 pages in the last column, and for CI-tested cells the CI workflow, state each
 one with its limits. Phase81 sets the Windows scope and the CPython matrix,
 and the cells and bullets that state them say "not in `0.2.2`"
-([Phase81 scope](roadmap.md#phase81-scope)).
+([Phase81 scope](roadmap.md#phase81-scope)). The
+[support matrix](spec/support-matrix-v1.md) is the authority for support
+claims, and this page stays a hand-kept snapshot.
 
 - **qualified**: the page states that the capability was verified or
   qualified there, only within the Python versions, pins and builds that the
