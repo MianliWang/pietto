@@ -364,9 +364,11 @@ def null_rejected_ports(join, equalities, predicate) -> frozenset:
 
     Only a matched-pairs INNER join publishes every row through its condition, so
     only there does a NULL operand remove the row. A conjunct proves its own direct
-    comparison operands; an OR branch, a NULL test and a computed operand prove
-    nothing. Retained relationship equalities are comparisons over two pre-match
-    ports and prove both.
+    comparison operands, the operand of its `is not None` test, and itself when it
+    is a direct field read (the semantic layer's three null-rejection reasons); an
+    OR branch, an `is None` test and a computed operand prove nothing. Retained
+    relationship equalities are comparisons over two pre-match ports and prove
+    both.
     """
     nodes = {}
     pending = [] if predicate is None else [predicate]
@@ -377,9 +379,12 @@ def null_rejected_ports(join, equalities, predicate) -> frozenset:
         if type(value) is rows.SQLStageReference:
             nodes[id(value)] = ("read", None, (), value.port)
         elif type(value) is rows.SQLOperation:
+            expression = value.original.expression
             nodes[id(value)] = (
                 value.kind,
-                getattr(value.original.expression, "operator", None),
+                ("is_not_null" if expression.negated else "is_null")
+                if value.kind == "null_test"
+                else getattr(expression, "operator", None),
                 tuple(id(v) for v in value.operands),
                 None,
             )
@@ -406,10 +411,15 @@ def resolved_null_rejected_ports(kind, equalities, predicate, nodes) -> frozense
         if address in seen:
             continue
         seen.add(address)
-        operation, token, operands, _port = nodes[address]
+        operation, token, operands, port = nodes[address]
         if operation == "logical" and token == "and":
             pending.extend(operands)
-        elif operation == "comparison":
+        elif operation == "read":
+            proved.add(port)
+        elif operation == "comparison" or (operation, token) == (
+            "null_test",
+            "is_not_null",
+        ):
             proved.update(nodes[a][3] for a in operands if nodes[a][0] == "read")
     return frozenset(proved)
 

@@ -15524,9 +15524,10 @@ def _decode_fixed_public(document, limits):
 
         Only a matched-pairs INNER join publishes every row through its condition,
         so only there does a NULL operand remove the row. A top-level AND conjunct
-        proves its own direct comparison operands; an OR branch, a null test and a
-        computed operand prove nothing. This is derived from the parsed condition
-        alone -- never from a published realization.
+        proves its own direct comparison operands, the operand of its IS NOT NULL
+        test, and itself when it is a direct reference; an OR branch, an IS NULL
+        test and a computed operand prove nothing. This is derived from the parsed
+        condition alone -- never from a published realization.
         """
         if kind != "inner":
             return []
@@ -15543,9 +15544,15 @@ def _decode_fixed_public(document, limits):
                 if node["operator"] == " AND ":
                     pending.extend(node["operands"])
                 continue
-            if node["kind"] != "comparison":
+            if node["kind"] == "reference":
+                operands = [node]
+            elif node["kind"] == "comparison" or (
+                node["kind"] == "null_test" and node["operator"] == "is not null"
+            ):
+                operands = node["operands"]
+            else:
                 continue
-            for operand in node["operands"]:
+            for operand in operands:
                 if operand["kind"] != "reference":
                     continue
                 item = scoped.get(operand["alias"])

@@ -48,7 +48,7 @@ PROFILES = ("broad", "narrow")
 # generator change registers a new campaign: rerun the oracle rule census of
 # tests/test_harness_generated_forms.py and record the new digest with it.
 SEEDS = range(40)
-CORPUS_SHA256 = "d3f51a419f955d952de34d24fc8fcc7dfa8d9a40ebdc69dfef961e7e66198d3f"
+CORPUS_SHA256 = "b843282bc9d706bacea67cfcbb9535d9684b84e72d1605bf417739262476ce03"
 FORMS = ("row", "aggregate", "join")
 TYPES = ("Int", "Float", "Text", "Bool", "Date")
 # Campaign bounds: fields besides id, lets, select items, expression budget,
@@ -337,18 +337,14 @@ class _Generator:
         keyed = ("Int",) if kind == "full" else ("Int", "Text", "Date")
         equal = [name for name in fields[1:] if types[name] in keyed] or ["id"]
         conjuncts = []
-        # shortcut: no `is not None` conjunct in an INNER JOIN `on`, which projects
-        # BLOCK with PIE-B1002 `join_output_nullability_drift` while docs/language.md
-        # states that only for a Bool field; add it once the two agree.
-        tests = kind != "inner"
         for _ in range(rng.randint(1, BOUNDS["conjuncts"])):
             roll = rng.random()
-            if kind == "full" or roll < 0.6 or not tests and self.profile == "narrow":
+            if kind == "full" or roll < 0.6:
                 name = rng.choice(equal)
                 conjuncts.append(
                     ("cmp", "==", ("field", f"t.{name}"), ("field", f"r.{name}"))
                 )
-            elif tests and (roll < 0.8 or self.profile == "narrow"):
+            elif roll < 0.8 or self.profile == "narrow":
                 conjuncts.append(
                     ("isnone", ("field", f"r.{rng.choice(fields[1:] or fields)}"), True)
                 )

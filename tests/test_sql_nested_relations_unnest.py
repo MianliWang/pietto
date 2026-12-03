@@ -766,6 +766,32 @@ def test_unnest_left_public_reader_requires_null_extension(public_unnest_documen
         public.decode_public(json.dumps(document).encode())
 
 
+@pytest.mark.parametrize(
+    "on,narrowed",
+    (
+        ("o.flag", ["flag"]),
+        ("o.note is not None", ["note"]),
+        ("o.v > 10 and o.flag", ["v", "flag"]),
+        ("o.flag is None", []),
+    ),
+)
+def test_an_unnest_inner_join_on_narrows_its_null_tests(tmp_path, on, narrowed):
+    """An Unnest INNER JOIN's `on` narrows a nullable Bool conjunct and the
+    field of an `is not None` conjunct as a flat INNER JOIN's does."""
+    from pietto._project.project_sql_emission import serialize_project_sql_emission
+
+    files = dict(oracle.program("U3_inner_v_gt_10").files)
+    files["main.pietto"] = files["main.pietto"].replace("on o.v > 10", f"on {on}")
+    outcome = collecting.wired_outcome(
+        tmp_path / "u", files, collecting.oracle_contract()
+    )
+    assert outcome.status == "VERIFIED", [(b.code, b.detail) for b in outcome.blockers]
+    document = json.loads(serialize_project_sql_emission(outcome))
+    assert public.decode_public(json.dumps(document).encode()) == document
+    assert " INNER JOIN LATERAL ROWS FROM (" in document["sql"]
+    assert [c["label"] for c in document["columns"] if not c["nullable"]] == narrowed
+
+
 def test_real_unnest_preserves_each_authored_collection_inventory(tmp_path):
     program = oracle.program("U1_cross")
     files = dict(program.files)

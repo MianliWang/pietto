@@ -1140,6 +1140,28 @@ def test_a_compiled_let_read_inside_an_argument_over_join_rows_replays(tmp_path,
     _compare(outcome.artifact, refinement=False)
 
 
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("test", ("o.flag", "o.flag is not None"))
+def test_an_inner_join_on_null_test_replays_its_narrowing(tmp_path, target, test):
+    """An INNER JOIN's `on` conjunct that is a nullable Bool field, or tests
+    one with `is not None`, makes the field non-null; its bundle replays the
+    narrowing from its own records as it was emitted."""
+    item = emission.join_fixture(target, "W_join_shapes", "inner")
+    body = (
+        "query result:\n    from rows\n    let o = rows\n"
+        f"    inner join o on rows.id == o.id and {test}\n"
+        "    select:\n        a = rows.id\n        f = o.flag\n"
+    )
+    header = item["source"].split("query result:", 1)[0]
+    _, outcome = emission.build_case(
+        tmp_path, header + body, item["contract"], item["policy"]
+    )
+    assert outcome.status == "VERIFIED", outcome.blockers
+    columns = prepare_output(outcome.artifact).columns
+    assert [c.realization.nullable for c in columns] == [False, False]
+    _compare(outcome.artifact, refinement=False)
+
+
 @pytest.mark.parametrize(
     "target,lets,item,old,new",
     (

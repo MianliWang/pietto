@@ -1506,13 +1506,17 @@ Inputs, duplicate names, future references and unavailable targets fail closed.
 No JOIN kind by itself proves uniqueness, coverage or aggregate fan-out safety.
 
 Selected project SQL retains its existing physical-type limits. An INNER JOIN
-whose ON contains a nullable Bool field as a mandatory conjunct can pass
-`check --project` yet be BLOCKED by `emit-sql --project` or `compile_query`
-with PIE-B1002 `join_output_nullability_drift`. Comparing that field with `True`
-does not establish a supported Bool comparison: it can instead report PIE-B1003
-`comparison_type_pair_not_admitted`. These target restrictions are separate from
-row-predicate and ANY syntax. Moving a condition to WHERE can change outer-JOIN
-semantics and is not an automatic rewrite.
+narrows in `emit-sql --project` and `compile_query` the fields it narrows in a
+single file ([Single-file JOINs](#single-file-joins)): a nullable Bool field
+that is a top-level `and` operand of its ON, `field is not None` as such an
+operand, and a comparison's field operand there. Each such field is non-null in
+the result unless an earlier outer JOIN NULL-extended it or a later RIGHT or
+FULL JOIN NULL-extends it, and the emitted ON keeps the test that proves it.
+Comparing a Bool field with `True` does not establish a supported Bool
+comparison: it can instead report PIE-B1003 `comparison_type_pair_not_admitted`.
+These target restrictions are separate from row-predicate and ANY syntax. The
+same test in WHERE narrows nothing; moving a condition to WHERE can change
+outer-JOIN semantics and is not an automatic rewrite.
 
 ### Boolean existence with `any`
 

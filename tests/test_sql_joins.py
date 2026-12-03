@@ -530,6 +530,9 @@ NARROWING = (
     ("inner", "lhs.key > r.key", "r.key", False),
     ("inner", "lhs.id == r.id or lhs.key == r.key", "r.key", True),
     ("inner", "lhs.id == r.id and r.key is None", "r.key", True),
+    ("inner", "lhs.id == r.id and r.key is not None", "r.key", False),
+    ("inner", "lhs.id == r.id and (r.key is not None or lhs.id == 1)", "r.key", True),
+    ("inner", "lhs.key is not None and lhs.id == r.id", "lhs.key", False),
     ("inner", "lhs.key + 0 == r.key", "lhs.key", True),
     ("inner", "lhs.key + 0 == r.key", "r.key", False),
     ("left", "lhs.key == r.key", "r.key", True),
@@ -544,8 +547,9 @@ NARROWING = (
 def test_only_a_matched_pairs_condition_narrows_its_own_direct_operands(
     tmp_path, target, kind, predicate, value, nullable
 ):
-    """A conjunct proves its own operands; an OR, a NULL test and a computed
-    operand prove nothing, and a preserved side is never narrowed at all."""
+    """A conjunct proves its own operands and the operand of its `is not None`;
+    an OR, an `is None` test and a computed operand prove nothing, and a
+    preserved side is never narrowed at all."""
     outcome = emit(
         tmp_path,
         target,
@@ -1530,33 +1534,79 @@ def test_repr_changes_no_field_verification_or_published_byte(tmp_path, target):
     assert probe.decode_public(after) == document
 
 
-# A current limitation (docs/language.md): an INNER JOIN whose ON has a nullable
-# Bool field as an AND conjunct of its own is BLOCKED at emission on both
-# targets; the same test in WHERE emits.
+# An INNER JOIN's own ON narrows a nullable Bool field that is an AND conjunct
+# of its own, or the operand of an `is not None` conjunct, as a single file
+# does; the same test in WHERE narrows nothing (docs/language.md).
 NULLABLE_BOOL_ON = (
     "query result:\n    from rows\n    let o = rows\n"
-    "    inner join o on rows.id == o.id{on}\n{where}    select:\n        a = rows.id\n"
+    "    inner join o on {on}\n{where}    select:\n"
+    "        a = rows.id\n        f = o.flag\n"
 )
 
 
 @pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("test", ("o.flag", "o.flag is not None"))
 @pytest.mark.parametrize("place", ("on", "where"))
-def test_a_nullable_bool_on_conjunct_is_blocked_and_its_where_form_emits(
-    tmp_path, target, place
+def test_a_nullable_bool_on_conjunct_narrows_it_and_its_where_form_does_not(
+    tmp_path, target, test, place
 ):
     item = probe.join_fixture(target, "W_join_shapes", "inner")
     header = item["source"].split("query result:", 1)[0]
     body = NULLABLE_BOOL_ON.format(
-        on=" and o.flag" if place == "on" else "",
-        where="    where o.flag\n" if place == "where" else "",
+        on="rows.id == o.id" + (f" and {test}" if place == "on" else ""),
+        where=f"    where {test}\n" if place == "where" else "",
     )
     _, outcome = probe.build_case(
         tmp_path, header + body, item["contract"], item["policy"]
     )
-    published = json.loads(serialize_project_sql_emission(outcome))
-    if place == "where":
-        assert published["status"] == "VERIFIED", published
-        return
+    doc = public(outcome)
+    assert doc["status"] == "VERIFIED", doc
+    assert nullability(doc) == [("a", False), ("f", place == "where")]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("test", ("flag", "flag is not None"))
+def test_a_relationship_body_narrows_as_its_on_written_inline(tmp_path, target, test):
+    """A relationship call's body narrows the INNER JOIN as the same `on`
+    written inline does, and emits that form's SQL."""
+    item = probe.join_fixture(target, "W_join_shapes", "inner")
+    header = item["source"].split("query result:", 1)[0]
+    docs = []
+    for name, declared, on in (
+        (
+            "call",
+            f"relationship link(l: Row, x: Row): l.id == x.id and x.{test}\n",
+            "link(rows, o)",
+        ),
+        ("inline", "", f"rows.id == o.id and o.{test}"),
+    ):
+        body = declared + NULLABLE_BOOL_ON.format(on=on, where="")
+        _, outcome = probe.build_case(
+            tmp_path / name, header + body, item["contract"], item["policy"]
+        )
+        docs.append(public(outcome))
+    call, inline = docs
+    assert call["status"] == "VERIFIED", call
+    assert nullability(call) == [("a", False), ("f", False)]
+    assert call["sql"] == inline["sql"]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_narrowing_its_own_on_does_not_prove_is_blocked(
+    tmp_path, monkeypatch, target
+):
+    """Emission narrows a port only where its own ON proves it: with that proof
+    grafted away, the semantic NON NULL of `o.flag` is refused, never published."""
+    from pietto._project import project_sql_emission_joins as joining
+
+    monkeypatch.setattr(joining, "null_rejected_ports", lambda *args: frozenset())
+    item = probe.join_fixture(target, "W_join_shapes", "inner")
+    header = item["source"].split("query result:", 1)[0]
+    body = NULLABLE_BOOL_ON.format(on="rows.id == o.id and o.flag", where="")
+    _, outcome = probe.build_case(
+        tmp_path, header + body, item["contract"], item["policy"]
+    )
+    published = document(outcome)
     assert (published["status"], published["diagnostics"]) == ("BLOCKED", [])
     assert [
         (b["code"], b["subject"]["detail"], b["location"])

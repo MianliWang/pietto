@@ -52,7 +52,7 @@ ROUTES = {"postgres": "postgres_rows", "mysql": "mysql_rows"}
 # The registered campaign: these narrow seeds and the digest of their cases
 # and rows. A generator or row change registers a new campaign.
 SEEDS = range(1000)
-CORPUS_SHA256 = "e60e26559667321fbc2c47740b5720555d24f2e61c5a9464a80c24434328569e"
+CORPUS_SHA256 = "faad1c006fb8dfddd11394f967b16c4d345b1f1c95c974a4c9649e8c0d657c30"
 # Values within the contract's domains (Int -1000..1000, Text of at most 16
 # characters with no padding), few enough that joins, groups and ties occur.
 POOL: dict[str, tuple] = {
