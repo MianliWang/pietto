@@ -428,11 +428,11 @@ The times are those of the answers.
 
 | Question | Answer | What it changes |
 | --- | --- | --- |
-| M1-1: Phase81 P07's F1, a top-level `x is not None` conjunct in a project INNER JOIN `on`, which `check --project` accepts and `emit-sql --project` refuses with PIE-B1002 `join_output_nullability_drift`, while a single file emits it | "冻结前修好" (translated: "fix it before the freeze"), about 07:16:33Z, against the recommendation | A PFX defect batch repairs it; no page states it as unsupported |
-| M1-2: the F5 and F7 residuals: after a failing `where` or `let:`, a project check reports fewer diagnostics than a single file | "冻结前修好", about 07:16:33Z, against the recommendation | A PFX defect batch, with the semantic layer's root fix that the roadmap's project-mode follow-up holds; the known difference that PIE-S2312's row states goes with it |
-| M1-3: P10-L4's sibling: a MySQL `Timestamp` literal or constant without a fraction renders as `DATETIME`, so `max(t)` after `let t = stamp0` is a `DATETIME` column | "冻结前修好", about 07:16:33Z, against the recommendation; it authorizes the change of public MySQL SQL, listed as incompatible | A PFX defect batch; the known limitation of the fragment `82-f01` goes with it |
-| M1-4: E4B's MySQL `count` of a `Float` `+`, `-` or `*`, and any E4B `count` under a WHERE, refused | "冻结前修" (translated: "fix it before the freeze"), about 07:16:33Z, against the recommendation; it authorizes the first complete fix, MySQL SQL that computes the argument whatever the column's nullability, a change of public MySQL SQL listed as incompatible, with one MySQL slot and a chain C witness | A PFX defect batch; the [support matrix](../../spec/support-matrix-v1.md#refusals) names the refusal an open defect, not one that `0.2.3` keeps |
-| C2b's remainder: four correct forms outside C2b's named classes that stay refused, and `0.2.2`'s defect that `having grp == k`, `k` a second name of the key, passes `check` and is INPUT_REJECTED at emission | "两项都在冻结前修（推荐）" (translated: "fix both before the freeze (recommended)"), about 07:31:32Z | PFX defect batches after C2b |
+| M1-1: Phase81 P07's F1, a top-level `x is not None` conjunct in a project INNER JOIN `on`, which `check --project` accepts and `emit-sql --project` refuses with PIE-B1002 `join_output_nullability_drift`, while a single file emits it | "冻结前修好" (translated: "fix it before the freeze"), about 07:16:33Z, against the recommendation | A PFX defect batch repairs it; no page states it as unsupported. Repaired by `9174b4a5` ([PFX record](#pfx-record)) |
+| M1-2: the F5 and F7 residuals: after a failing `where` or `let:`, a project check reports fewer diagnostics than a single file | "冻结前修好", about 07:16:33Z, against the recommendation | A PFX defect batch, with the semantic layer's root fix that the roadmap's project-mode follow-up holds; the known difference that PIE-S2312's row states goes with it. Repaired by `7e7b4b41`, with the known limitations its fragment states ([PFX record](#pfx-record)) |
+| M1-3: P10-L4's sibling: a MySQL `Timestamp` literal or constant without a fraction renders as `DATETIME`, so `max(t)` after `let t = stamp0` is a `DATETIME` column | "冻结前修好", about 07:16:33Z, against the recommendation; it authorizes the change of public MySQL SQL, listed as incompatible | A PFX defect batch; the known limitation of the fragment `82-f01` goes with it. Repaired by `09edd62b`, with the `nullif` neighbour of PL.132 (2) ([PFX record](#pfx-record)) |
+| M1-4: E4B's MySQL `count` of a `Float` `+`, `-` or `*`, and any E4B `count` under a WHERE, refused | "冻结前修" (translated: "fix it before the freeze"), about 07:16:33Z, against the recommendation; it authorizes the first complete fix, MySQL SQL that computes the argument whatever the column's nullability, a change of public MySQL SQL listed as incompatible, with one MySQL slot and a chain C witness | A PFX defect batch. Repaired by `58c82995`, with the neighbours of PL.132 (3); the [support matrix](../../spec/support-matrix-v1.md#refusals)'s paragraph that named the refusal an open defect went with it ([PFX record](#pfx-record)) |
+| C2b's remainder: four correct forms outside C2b's named classes that stay refused, and `0.2.2`'s defect that `having grp == k`, `k` a second name of the key, passes `check` and is INPUT_REJECTED at emission | "两项都在冻结前修（推荐）" (translated: "fix both before the freeze (recommended)"), about 07:31:32Z | PFX defect batches after C2b. Repaired by `2bb6160e` and `1420dfe8` ([PFX record](#pfx-record)) |
 | M2-1: the orders of several diagnostics that no page locked | "按表逐项建议批（推荐）" (translated: "approve the table's recommendation item by item (recommended)"), about 07:28:25Z | [Order of diagnostics](../../spec/diagnostics.md#order-of-diagnostics) locks U1, U2's code order, U4 for the parse stage, U5 and U8, and names U2's equal codes and ties in all but text, U3, U3a, U4's order across files in semantic analysis, U6, U7 and U9 as not promised (PL.131 (g), (h)); [project JSON v2](../../spec/project-cli-json-v2.md#ordering) narrows its ordering clause for U3, U3a and semantic analysis's order across files; a test that fixes an instance of an order not promised stays as a regression check of the reference's bytes and changes with the repair that moves the order. No order is pinned by R1's corpus yet (R4): P10 registers it |
 | M2-2: `AGENTS.md`'s "diagnostic codes and ordering" | "改成“诊断码与已锁定的顺序”（推荐）" (translated: "change it to 'diagnostic codes and the locked orders' (recommended)"), about 07:28:25Z | The sentence changes with γ (stop point 11); β leaves `AGENTS.md` alone |
 | M3-1: the grouping of `pietto.execution`'s 54 names | "按三组批（推荐）" (translated: "approve the three groups (recommended)"), about 07:28:25Z | 21 names frozen; `DuckDBArrowInput` and `SQLiteFileInput` alpha with their routes; the 31 names of saved results, relay, jobs and R2 alpha ([execution](../../execution.md)) |
@@ -447,7 +447,8 @@ its own PFX defect batch on `main` before the behaviour freeze and γ
 of public SQL carries its owner's item authorization, which M1-3 and M1-4
 give (PL.100 (iii)); M1-4 takes one MySQL slot under PL.14. PFX lies
 outside P82's ceiling ([Budget](#budget)). The behaviour freeze now waits
-for C2b and these six batches.
+for C2b and these six batches, which land with β in one batch
+([PFX record](#pfx-record)).
 
 **The lead's rulings** (PL.131):
 
@@ -478,7 +479,8 @@ for C2b and these six batches.
   order across files is not promised, as U3 already leaves different
   relations' errors. The owner kept U4 on the wrong description, so the
   lead reports this to the owner, who may keep U4 there instead with a
-  change of the stage's order.
+  change of the stage's order. The owner confirmed U4 for the parse stage
+  only at about 14:18:46Z (PL.132 (1)).
 - (h) U2's not-promised part also covers two diagnostics that agree in
   all that a locked order reads but their texts, since texts may change
   (PL.100 (ii)); among them two module resolution diagnostics that differ
@@ -496,6 +498,65 @@ explicit later decision as PL.120 (4) says, the SQLite and compile API
 `sqlite_file` route in `execute()`'s route check, and a release-note line
 for the DuckDB and SQLite emission freeze, and added a test of U1; U2's
 code order is already fixed by two semantic owner tests.
+
+## PFX record
+
+The midpoint's six PFX items, each one defect batch of one commit on C2b's
+head, land with C2b (PL.129) and β in one batch on `main` at `bae16d65`,
+the CI repair's head (PL.128), in the order C2b, PFX, β; the lead composed
+it under PL.132's rulings R1–R5. The neighbours of PL.132 (2) and (3) join
+the batches of M1-3 and M1-4. Each change of public SQL carries its item
+authorization (PL.130 (3), (4), PL.132 (2), (3)) and is listed as
+incompatible in its fragment, and each item's known-limit text that its
+repair ends is gone.
+
+| Item | Commit (candidate) | Outcome | Fragment | What stays |
+| --- | --- | --- | --- | --- |
+| M1-1 | `9174b4a5` (`0b84d873`) | `emit-sql --project` and `compile_query` narrow, as a single file does, a nullable `Bool` field and `field is not None` that are top-level `and` operands of an INNER JOIN `on`, in a relationship's body too and, on PostgreSQL, over `unnest(...)`; the SQL of every query that emitted before is unchanged; `language.md` states the law in place of the known limitation; native PostgreSQL and MySQL witnesses and the campaign below | `82-f03` | Nothing; `0.1.3`'s notes keep the limitation they list |
+| M1-2 | `7e7b4b41` (`84c492ea`) | A project relation with JOIN inputs whose `let:` or WHERE is refused reports the errors of its later clauses as a single file does, beside the refusal, and reads a binding the clause refused as written where a project reads `let` values; nothing that `check --project` accepted changes; PIE-S2312's row and the roadmap's follow-up of the F5 and F7 residuals go | `82-f04` | The known limitations the fragment lists: the differences that do not follow a refused clause, `0.1.8`'s among them, and, where a project reads no `let` value (QUALIFY outside a mixed aggregate relation, an aggregate window's argument, an `any(...)` predicate), a read of a binding such as `k = None` that reports nothing |
+| M1-3 and PL.132 (2) | `09edd62b` (`a38420d6` without its `Date` part) | Single-file MySQL writes a `Timestamp` constant or `--set` value with six fractional digits, a `DATETIME(6)`; MySQL writes a `nullif` of `Timestamp` values cast back through its text, a `DATETIME(6)`, which also ends wrong results of `hour`, `minute`, `date_of`, `year`, `month`, `day` and `date_trunc` of it and of its comparison with a field for fractional seconds; native MySQL 8.4.12: 34 single-file and 7 project cells equal to the Pietto values, the four `Date` `nullif` cells with `main`'s SQL | `82-f05` | A single file's `nullif` of `Date` values, still `NULLIF(a, b)`, a `VARCHAR(10)` of the same dates, which PL.132 (2) does not name; a `nullif` of `Json`, `Bytes` or an enum keeps its first argument's protocol type; `main`'s ORDER BY of a MySQL ENUM `nullif` by label and single-file `year(x)` typed YEAR, each for its own owner answer |
+| M1-4 and PL.132 (3) | `58c82995` (`7cb013ab`) | MySQL project SQL writes a counted E4B argument under `CASE WHEN TRUE THEN e END`, which opens the `count`s that PL.82 refused and their neighbours; native PostgreSQL 18.6 and MySQL 8.4.12 over E4B's chain C table: 49 statements, 784 cells equal to a float8 oracle | `82-f06` | The `count`s that the fragment and [E4B's cells](../../language.md#mysql-float-wider-cells) keep refused, with no target (the roadmap's row); R2's refusal of E4B forms |
+| C2b's four forms | `2bb6160e` (`5d328a1f`) | A `Text` literal, `Float(x) == c` below 2**53 and `not (x != c)` fix a key, and a reader's own WHERE leaves its key, in a project; a binding of `c` from 2**53 is `BINDING_INVALID` only where the fix is what checks the query (R1); DuckDB in memory: 29 programs, 9 values, 200 instances, 0 differ | `82-f07` | The private guarded compiled path's refusal (PL.132 (4)) |
+| `0.2.2`'s `having` defect | `1420dfe8` (`97deda1a`) | A `having` that reads an output of a GROUP BY key that another output selects emits SQL on every target, and so does each query that reads it, unless a blocker of the target refuses it as without the repeated key; PostgreSQL 18.6 and MySQL 8.4.12: 200 instances, 1,095 comparisons, 0 differ | `82-f08` | Nothing |
+
+**R2's registrations** (PL.132 (5)). The generator's INNER JOIN `on` draws
+`is not None` conjuncts as LEFT and RIGHT do, which changes 2 of the 80
+registered cases and 48 of the differential's 1,000 narrow seeds:
+
+| Registration | Before | After |
+| --- | --- | --- |
+| 80-case corpus (`CORPUS_SHA256` of `tests/_pietto_harness_generated_forms.py`) | `d3f51a41…` | `b843282bc9d706bacea67cfcbb9535d9684b84e72d1605bf417739262476ce03` |
+| 1,000-seed differential corpus (`tests/_pietto_harness_generated_forms_differential.py`) | `e60e2655…` | `faad1c006fb8dfddd11394f967b16c4d345b1f1c95c974a4c9649e8c0d657c30` |
+| Phase81 row 9's compile-time workload of 120 units ([its audit](../phase-81/completion-audit.md)) | `8b13703d…` | `d686aee1a20ebb9c3a60802e0e050ebd835946c5f354c0c0c5e1eb52425c1f27` |
+| P07's offline corpus of 2,000 cases ([Phase81 route](../phase-81/route.md)) | `e486b5d8…` | `2051f68941b903ab4732a966e137e17cf893cd8273e24fd439c18cdfbcf51eca` |
+
+The campaign of record ran on this batch, on a tree whose generator,
+differential helper and pins this head keeps and whose `src` differs only
+by the single-file MySQL `nullif` of `Date` values and by the external
+review's repairs, the bound on a grouped query's key choices and the rule
+of an EXCEPT of a query by itself, which the generator never draws (at
+most two GROUP BY keys, no set operation or capturing let), through the
+helper's own entry point on PostgreSQL 18.6 and
+MySQL 8.4.12, each in its engine slot, from 23:02:00Z to 23:16:55Z:
+complete, 1,000 cases (334 row, 328 JOIN, 338 aggregate), no disagreement
+and no error, its report's SHA-256
+`8ca5c67e1f2dc62e73fcfe5e391ab62c7ae52147ba566b25060496176a97445d`. Row 9's
+baseline on the new workload, on M1-1's candidate on a quiet host: 120
+compilations `VERIFIED` in each of five passes, the same output, a median
+pass of 4.895 s. The offline P07 campaign over the new corpus, on M1-1's
+candidate, found no disagreement in 2,000 cases. Phase81's records keep the
+digests of the campaigns they record.
+
+**C2b's landing**, checked again as the [P01 record](#p01-record) and the
+[P08 record](#p08-record) ask: C2b and PFX add or rename no schema
+identifier, so the B group keeps 25 and row 15 holds, a bundle built before
+them refused across the code identity (PIE-R1005). Row 19's fence also
+names C2b's compiled key links (`compiled_group_key_links`, from
+`b78d0bd1`) and the compiled WHERE facts of C2b's four forms
+(`compiled_where_fixed_ports`, from `2bb6160e`), which no adapter names; its five derivations, the tests that the P08
+record lists and the texts `81-e03`, `81-e04` and `language.md` are those
+of PL.129, and row 19 holds. The matrix's fan-out and `Decimal` division
+rows hold on this batch, whose owner tests of them pass.
 
 ## P03 refusal checks
 
@@ -767,7 +828,9 @@ promise had none.
     output),
     `test_a_join_onto_a_materialized_input_replays_its_single_match_as_live`
     (single-match states, proofs and the guard requirement) and
-    `test_a_replayed_join_onto_a_grouped_input_refuses_the_wider_facts`.
+    `test_a_replayed_join_onto_a_grouped_input_refuses_the_wider_facts`
+    (C2b renames it
+    `test_a_replayed_join_onto_a_grouped_input_refuses_facts_beyond_its_law`).
     A scratch copy whose `boundary_grounds` reads every key of the right
     input in place of `compiled_matched_keys` fails ten nodes of the
     second and none of the other 132 JOIN and grouping nodes of the file
@@ -797,7 +860,7 @@ promise had none.
   no row twice, `81-e04`'s `on` that does not match a `let` key where a
   JOIN reads the query, and `docs/language.md`'s sentences on a GROUP BY
   key that a WHERE, HAVING or `limit` fixes and on the keys an `on` does
-  not match yet.
+  not match yet. Checked again in the [PFX record](#pfx-record).
 - **Row 20, a forged compiled aggregate.** A bundle whose aggregate
   argument compile_query refuses is refused by `load_bundle` with
   PIE-R1004, and an alias `let:` name reads as its field (the roadmap

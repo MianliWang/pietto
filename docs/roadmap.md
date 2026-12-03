@@ -186,17 +186,22 @@ each release, and the [Phase82 freeze ledger](#phase82-freeze-ledger)
 rules on it (MC.10). E4B, the part of C04's E4 that MC.04 left to the
 owner's plan (PL.58 (4), PL.75), opened E4's wider positions in
 [E4B's cells](language.md#mysql-float-wider-cells), each chain after its
-own raw and emitted campaigns (PL.78, PL.79). A MySQL `count` of a `Float`
-`+`, `-` or `*`, and any E4B `count` under a WHERE, wait for one of two
-fixes before the Phase82 freeze (PL.82); a `*` beside a header parameter
-(PL.76), a `Float` operation in a JOIN `on` (PL.68) and every other
-position of PostgreSQL's E4 keep their refusal with no target, listed
-under J12 (3) (MC.10). MySQL R2's first page that ends `FAILED` without a
-public reason stays as it is, since D19 did not extend D77.80's precheck
-([MC completion audit](mysql-catchup/completion-audit.md#d19)): MC2, the
-MySQL catch-up after the freeze, measures it again with D19's three
-repairs and the corrected codes of MySQL's source refusals, and D19's
-extension does not ship before then (PL.106). `stddev`
+own raw and emitted campaigns (PL.78, PL.79). E4B's MySQL `count`s of a
+`Float` `+`, `-` or `*`, of a non-null value, of one nesting, of a `*` of
+two fields and under a WHERE that compares a `Float` literal with an
+operation of a field and a literal or the `-` of a field opened before the
+Phase82 freeze with PL.82's first complete fix, MySQL SQL that computes the
+argument whatever the column's nullability (Phase82 M1-4 and its
+neighbours, PL.130 (4), PL.132); the other E4B `count`s stay refused as
+[E4B's cells](language.md#mysql-float-wider-cells) state, and a `*` beside
+a header parameter (PL.76), a `Float` operation in a JOIN `on` (PL.68) and
+every other position of PostgreSQL's E4 keep their refusal with no target,
+listed under J12 (3) (MC.10). MySQL R2's first page that ends `FAILED`
+without a public reason stays as it is, since D19 did not extend D77.80's
+precheck ([MC completion audit](mysql-catchup/completion-audit.md#d19)):
+MC2, the MySQL catch-up after the freeze, measures it again with D19's
+three repairs and the corrected codes of MySQL's source refusals, and
+D19's extension does not ship before then (PL.106). `stddev`
 of an `Int` (J12, D76.10) is one with no target phase (D77.34), and MySQL
 nested results (D71.05) one with the target of the separate later nested
 work package (D77.32). The MySQL `UUID` header parameter stays withdrawn,
@@ -563,8 +568,7 @@ before its owner's Gate 1 takes it.
 | SQLite RIGHT, FULL, CROSS and asof JOINs, a JOIN to a query or relation `let`, other `on` forms, `Float` keys, relationship matches, single-match obligations and `any` and `not any` reads; `qualify`, `lag`, `lead`, `ntile`, the value functions, `percent_rank`, `cume_dist`, a window `avg`, named windows, windows over grouped or joined rows, a window `sum` in another frame and `count()` with no partition or order key in a frame other than the default | a later SQLite Gate 1 with a use case; each untaken one a Phase82 freeze input (D78.14; [second tier record](phases/phase-78/route.md#b2-second-tier-record)) |
 | SQLite run-time guarded and `Float` arithmetic, `/` and `%`, and arithmetic that reads a parameter; arithmetic in `having`, as the argument of `min` or `max` and `abs` in an aggregate's argument, which `check` refuses on every target; `Text` that holds NUL; SQLite bundles, saved results, relay, jobs and R2; other SQLite builds and platforms; the SQLite capability-facts profile | a later Gate 1 with a use case for the arithmetic; the owner for what `check` refuses, since opening it changes the `check` that every target shares (D78.15 (1), P5 of the [second tier stops](phases/phase-78/route.md#b2-second-tier-order-and-stop-points)); a later SQLite execution Gate 1 for NUL; the later execution and recovery owners; the Phase82 support matrix, where each is not qualified; the editor capability-facts Gate 1; each untaken one a Phase82 freeze input ([B2 deferred owners](phases/phase-78/route.md#b2-deferred-owners)) |
 | The MySQL project `sum(Int)` forms that MC did not open | no target: an approved exception listed under J12 (3) in each release, and the Phase82 freeze ledger's MC.10 row (D77.76, MC.10; [MC completion audit](mysql-catchup/completion-audit.md#handoff)) |
-| MySQL `count` of a `Float` `+`, `-` or `*` in E4B's cells, and any E4B `count` under a WHERE, kept refused since MySQL may count a row without computing an argument it types non-nullable (a `NOT NULL` column under a nullable declaration), where PostgreSQL fails: first complete fix, MySQL SQL that computes the argument whatever the column's nullability | E4B's chain C owner, with new MySQL bytes and a chain C witness, before the Phase82 freeze (D77.78, MC.04, PL.58, PL.82) |
-| The same `count`: second complete fix, MySQL source admission that refuses a `NOT NULL` column under a nullable declaration for each field such a `count` reads, on every reader's route | the MySQL source admission owner with E4B's chain C owner, with a chain C witness of a nullable declaration over a `NOT NULL` column, before the Phase82 freeze (D77.78, MC.04, PL.58, PL.82) |
+| The E4B `count`s that M1-4's fix leaves refused on MySQL: one under any other WHERE (`where x + w > 0.0`, `where id > 1`), beside an aggregate other than such a `count` (`count()`, `max(y)`) or a `let`, ordered, under HAVING, of a `let` name, a `count_distinct` and a composition, and under `bind_safe_literals` any such `count` under a WHERE | no target: kept refused and stated (owner, 2026-12-03; PL.130 (4), PL.132; [E4B's cells](language.md#mysql-float-wider-cells)) |
 | Every other position of PostgreSQL's E4 on MySQL, outside E4B's positions, such as two levels of nesting, `/` or an aggregate other than `count` of an operation, a `*` beside a header parameter or `Float` arithmetic in a JOIN `on` | no target (MC.04, MC.10, PL.68, PL.76) |
 | `verify_project_sql_plan` runs 38 times in one `compile_query` call on a one-relation fixture on PostgreSQL and 70 on MySQL, since that call's emission (32 checks; 64 on MySQL) and the serialization of its document in `pietto.execution` (5) run outside any call scope, beside the one check of its `prepare_live_template` scope; since [Phase81 P15](phases/phase-81/route.md#p15-record), `emit-sql --project` and `compile_sql` check each plan once per call | `0.3.0`, the Rust rewrite, to which Phase81's P16 moved it ([completion audit](phases/phase-81/completion-audit.md#open-items-and-deferrals)); reused only inside one public call (PL.40, D15; PL.50 Q6) |
 
