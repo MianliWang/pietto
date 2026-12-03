@@ -28,4 +28,9 @@ publication refused a closing failure 10,000 levels deep as
 other two, and the reference sink's check accepted an effect whose layout
 nested 10,000 levels on 3.14.5 but refused it on the other two. After: such
 rows are refused from 33 levels on each of the three, and a row at most 32
-levels deep reads as before. No PIE code or public shape changes.
+levels deep reads as before. The reference sink loads the store's reader
+only when it checks an effect, so `create_reference_sink` and
+`ReferenceSinkDescriptor` still import without the POSIX `fcntl` module,
+which Windows CPython lacks, as
+[the execution guide](../execution.md#known-limitations) says. No PIE code
+or public shape changes.

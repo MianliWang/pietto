@@ -31,7 +31,6 @@ import stat
 import time
 from urllib.parse import quote
 
-from pietto._project.project_job_store import _stored
 from pietto._project.project_job_workspace import (
     CONTROL_RESERVE,
     DEFAULT_BUDGET,
@@ -245,6 +244,9 @@ def _verify_database(connection, identity, namespace, epoch, retention) -> None:
 
 def _parsed(text, keys):
     """A bounded canonical JSON object with exactly `keys`, or SINK_EFFECT."""
+    # The store imports fcntl, which create_reference_sink must not need.
+    from pietto._project.project_job_store import _stored
+
     try:
         value = _stored(text)
     except (ValueError, RecursionError):
@@ -292,6 +294,8 @@ def check_effect(layout: str, payload: str) -> None:
     if (scheme is None) != (coordinates is None):
         raise JobStoreError("SINK_EFFECT")
     if coordinates is not None:
+        from pietto._project.project_job_store import _stored  # as in _parsed
+
         width = len(_stored(scheme)["coordinates"])
         if type(coordinates) is not list or len(coordinates) != width:
             raise JobStoreError("SINK_EFFECT")

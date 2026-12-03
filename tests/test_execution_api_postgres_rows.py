@@ -372,6 +372,59 @@ def test_import_loads_only_access_and_direct_execution_loads_no_job_module(
     assert not sentinel.connected()
 
 
+NO_FCNTL_CHILD = r"""
+import json, sys
+sys.modules["fcntl"] = None
+sys.path.insert(0, sys.argv[1])
+import pietto.execution as pe
+from pietto.execution import (
+    AttemptFailed, CompileRejected, CompiledQuery, DuckDBArrowInput,
+    ExecutionError, ExecutionLimits, Failure, HandleMisuse, MySQLAccess,
+    MySQLDeploymentPremise, Outcome, PostgresAccess, PostgresDeploymentPremise,
+    QueryBundle, ReferenceSinkDescriptor, RequestRejected, ResultBatch,
+    ResultHandle, SQLiteFileInput, UnclosedHandleWarning, compile_query,
+    create_reference_sink, execute, export_bundle, load_bundle,
+)
+try:
+    pe.create_workspace
+except ModuleNotFoundError as error:
+    missing = error.name
+sys.platform = "win32"
+try:
+    create_reference_sink(sys.argv[2], namespace="ns", epoch=1, retention_seconds=60)
+except RequestRejected as error:
+    refusal = [error.failure.code, error.failure.cause]
+print(json.dumps({"workspace": missing, "refusal": refusal}))
+"""
+
+
+def test_without_fcntl_the_documented_names_import_and_the_sink_refuses(tmp_path):
+    """Without `fcntl`, which Windows CPython lacks, the names that
+    docs/execution.md lists as fcntl-free import, a workspace name raises
+    ModuleNotFoundError for `fcntl`, and `create_reference_sink` refuses as on
+    Windows with PIE-R1009 instead of failing on a missing `fcntl`. Linux
+    stands in for Windows by hiding `fcntl` and setting `sys.platform`."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            NO_FCNTL_CHILD,
+            str(ROOT / "src"),
+            str(tmp_path / "sink"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        "workspace": "fcntl",
+        "refusal": ["PIE-R1009", "JobStoreError"],
+    }
+
+
 @pytest.mark.parametrize(
     "blocks",
     (api.example_blocks, api.bundle_blocks),
