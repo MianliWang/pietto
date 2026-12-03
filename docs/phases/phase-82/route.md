@@ -304,6 +304,102 @@ inventory itself stays a working record outside Git.
 10. Close the inventory's low findings, and replace its line numbers with
     those of `main`.
 
+## P01 record
+
+P01 ran on `main` at `10d55d6cf6fc49794adf01f481f6bc7723232ca1` (tree
+`5867efa830053ec7c5e2278a45b1458ee70cd052`): Gate 0's head `5233358b`
+with this route's record `8154e1eb` and the α batch, `13eda9c7`,
+`8a6617ec` and `10d55d6c`, on top. The refreshed inventory, its scripts
+and logs and the fact sheets named below are P01's working record outside
+Git.
+
+| Surface | On `10d55d6c` | Since the inventory of `d2298193` |
+| --- | --- | --- |
+| Module paths without an underscore, other than `pietto.generated` | 93 | Unchanged; α1 deleted `Header` from `pietto.ast_nodes` |
+| Names of `pietto.execution` | 54 | Unchanged |
+| CLI | Six subcommands, their options and help, exit codes 0, 1 and 2 | Unchanged, byte for byte |
+| Schema identifiers | 46 with a class, 5 P, 24 B and 17 I; 45 only in tests, scripts or CI, with none | Unchanged; C2a added or renamed none |
+| PIE codes | 191 documented, 184 of them in `src/`, nine retired | Unchanged |
+| Grammar rules with a position that only `identifier` fills | 39 | 41 before α1 removed `dialectDecl` and `encodingDecl`; `typeArgumentName` lost its `ENCODING` alternative |
+| Freeze ledger rows | 32 | 31 on `5233358b`; row 32 is P01's |
+
+The seven header words are now ordinary identifiers: each may name what
+an `identifier` names, in the 39 rules, in every field, output, `let` and
+parameter name, and as a top-level constant (`mode: Int = 1` parses),
+while a file's opening header lines keep their PIE-P1000 hints, since the
+parser reads them before the grammar.
+
+**Registrations.** In the [freeze ledger](../../roadmap.md#phase82-freeze-ledger),
+as PL.109 (6) and (7) ask and PL.126 (4) assigns, from the drafted (a)
+texts of β's wording: row 32, R3 with R12, "The reference that the Rust
+stage ports to", recorded by PL.100, PL.109 and PL.116, with R12's clause
+written where the draft pointed to it, positioned R12 → P02 and R3 → P05;
+R5's ruling in row 21 and R6's clause at the end of row 15, each now also
+recorded by PL.109. No other ruling text changed. Row 32 has no
+disposition yet and no row in the [Ledger mapping](#ledger-mapping), which
+ends at row 31; both are the lead's. Rows 16 and 30 already read as PL.117
+left them, and the inventory now cites them so. In the inventory the
+conformance class column is headed as a draft, it reaches sections 4–7,
+and R13's routing key and family columns sit beside it, all drafts until
+90A; its low findings are closed and its line numbers are `10d55d6c`'s.
+
+**R11 on `10d55d6c`** (deepest accepted / shallowest refused), measured as
+field 15 says, on uv's CPython 3.13.13 with the runtime dependency only:
+
+| Construct or reader | Draft on `90333319` | On `10d55d6c` |
+| --- | --- | --- |
+| Parentheses | 97/98 | 97/98 |
+| A function call | 88/89 | 88/89 |
+| `not`; a right-nested conditional | 242/243 | 242/243 |
+| Unary minus | 323/324 | 323/324 |
+| An addition chain, in a single file; in a project | 450/451; 492/493 | 450/451; 492/493 |
+| `pietto lsp` | 1000/1001 | 1000/1001 |
+| A bundle | 32/33 | 32/33 |
+| A TOML array; an inline table | 493/494; 328/329 | 493/494; 328/329 |
+| The emission contract file of the three families | — | 128/129, invalid JSON included |
+| The saved-job store's rows | — | 32/33 |
+
+These are values only; the limits stay r19's question 4.1, the owner's.
+
+**The sync script.** Run read-only on `10d55d6c`, the extension's
+`tests/sync_language.py` of `3487d9a1` reads the generated lexer and
+parser, two functions of `pietto.indentation`, `parse_source` with its
+diagnostics' codes and messages, the grammar's keyword rules and its
+`identifier`, `softKeyword`, `typeArgumentName` and four header rules, the
+built-in names of three semantic modules, the documentation's `pietto`
+blocks and every `examples/**/*.pietto` file. It fails as expected:
+`KeyError: 'versionDecl'` on its header rules, and without them its
+"retired header" self-check fails; without both it runs, so every other
+name it reads is present. The repair is the extension's sync push, the
+lead's under PL.101 (4) (b).
+
+**M1's inputs**, facts with a proposed reading where the sheet gives one,
+never a ruling:
+
+- Phase81 P07's F1 reproduces on both targets: `facts/m1-p07-f1.md`.
+- P10-L4's sibling, a `Timestamp` constant without a fraction:
+  `facts/m1-l4-sibling.md`.
+- The F5 and F7 residuals: `facts/m1-f5-f7.md`.
+- G5's two deferral rows with PL.58 (4) and PL.82, for the lead's
+  reading: `facts/g5-deferral-rows.md`.
+- The inventory's section 12: 81-A closed items 4 and 10, 81-B item 5.
+
+**The matrix draft** holds Phase81's freeze inputs, with TLS rebound to
+Psycopg `3.3.9`'s 18/18 and the interop cells to NumPy `2.5.5`. The
+`sqlite_file`, saved-result and PostgreSQL R2 cells keep their
+qualification receipts, with O1's `Qualified 3.13` job in natural CI
+`46996419168` on `5233358b` as CI evidence beside them (G7); its job-level
+figures are NOT_OBSERVED without PL.07's token.
+
+**For P10**, the rows whose ruling text predates its disposition: 3 (its
+line width, options and JSON output), 4, 5, 6, 7, 9, 10 (its
+table-function half), 12 and 22–28.
+
+**For C2b**, to check again: row 19's text, the B group of the schema
+identifiers and row 15. C2a added or renamed no identifier and touched no
+`project_compiled_*` module; a bundle built before it is refused across
+the code identity (PIE-R1005).
+
 ## Midpoint
 
 The midpoint comes after β's three candidate contracts, API, language
