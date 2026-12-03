@@ -35,13 +35,3 @@ change:
 | MySQL column type | such a value, or a value computed from it such as its `min` or `max`, a `coalesce` or a conditional | `DATETIME` | `DATETIME(6)` |
 
 No diagnostic code is added and no JSON shape changes.
-
-Known limitations:
-
-- A `Timestamp` constant or `--set` value without fractional seconds, or
-  whose fractional seconds are zero (also when written `.000000`), is
-  still written without them, as `TIMESTAMP '2024-01-31 08:30:00'`, which
-  MySQL types as a `DATETIME(0)`: the column of such a value, or of its
-  `min` or `max`, stays a `DATETIME`, not a `DATETIME(6)`. A value with
-  nonzero fractional seconds is written with six digits
-  (`TIMESTAMP '2024-01-31 08:30:00.250000'`) and is a `DATETIME(6)`.

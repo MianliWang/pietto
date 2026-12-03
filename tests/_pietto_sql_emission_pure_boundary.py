@@ -7699,6 +7699,12 @@ class _Tokens:
                     "coalesce": "COALESCE",
                 },
             }[self.family]
+            # MySQL types a NULLIF of DATETIMEs as VARCHAR; its text is cast back.
+            text_cast = (
+                name == "nullif"
+                and self.family == "mysql"
+                and doc[node["realization"]]["tag"] == "Timestamp"
+            )
             if role == "scalar_call_open":
                 if name == "now":
                     expected = (
@@ -7741,11 +7747,15 @@ class _Tokens:
                         + ("sign" if self.family == "postgres" else "SIGN")
                         + "("
                     )
+                elif text_cast:
+                    expected = "CAST(CAST(NULLIF("
                 else:
                     expected = simple.get(name, "") + "("
                 _require(bool(expected) and text == expected, "scalar call spelling")
             elif role == "scalar_call_close":
-                if (
+                if text_cast:
+                    expected = ") AS CHAR) AS DATETIME(6))"
+                elif (
                     name
                     in {
                         "substr",
@@ -10984,12 +10994,16 @@ class _Render:
             ):
                 raise _Mismatch("call arity")
             opening, separator = variadic
+            closing = ")"
+            if self.family == "mysql" and name == "nullif" and tag == "Timestamp":
+                # MySQL types a NULLIF of DATETIMEs as VARCHAR; its text is cast back.
+                opening, closing = "CAST(CAST(NULLIF(", ") AS CHAR) AS DATETIME(6))"
             self.syntax(opening, "scalar_call_open", reference)
             for position in range(len(operands)):
                 if position:
                     self.syntax(separator, "scalar_call_separator", reference)
                 self.operand(value, position, alias)
-            self.syntax(")", "scalar_call_close", reference)
+            self.syntax(closing, "scalar_call_close", reference)
         self.enclose("scalar_call", reference, start)
 
     # -- aggregate and window ---------------------------------------------

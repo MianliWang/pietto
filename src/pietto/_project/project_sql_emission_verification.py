@@ -8248,13 +8248,23 @@ def verify_row_bytes(query, rendered):
                     return
                 if spelling is None or not value.operands:
                     raise ValueError("scalar call spelling")
-                take("syntax", "scalar_call_open", reference, spelling + "(")
+                opening, closing = spelling + "(", ")"
+                if (
+                    name == "nullif"
+                    and query.request.family == "mysql"
+                    and value.realization.tag == "Timestamp"
+                ):
+                    # MySQL types this NULLIF as VARCHAR; the cast of its
+                    # text is the DATETIME(6) the realization claims.
+                    opening = "CAST(CAST(NULLIF("
+                    closing = ") AS CHAR) AS DATETIME(6))"
+                take("syntax", "scalar_call_open", reference, opening)
                 separator = " || " if spelling == "" else ", "
                 for position in range(len(value.operands)):
                     if position:
                         take("syntax", "scalar_call_separator", reference, separator)
                     operation_operand(value, position, alias)
-                take("syntax", "scalar_call_close", reference, ")")
+                take("syntax", "scalar_call_close", reference, closing)
                 spans.append(("scalar_call", reference, start, offset))
                 return
             if value.kind == "conditional":

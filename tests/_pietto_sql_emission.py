@@ -9153,6 +9153,12 @@ def _decode_fixed_public(document, limits):
                     "starts/ends repeated operand",
                 )
                 operands, close = [left, right], ")"
+            elif opening == "CAST(CAST(NULLIF(" and family == "mysql":
+                first, widened = widened_operand(block, port_kind, original)
+                _need(not widened, "int8 widening")
+                take("syntax", "scalar_call_separator", ", ", original)
+                operands = [first, row_parse(block, port_kind)]
+                name, close = "nullif", ") AS CHAR) AS DATETIME(6))"
             elif opening == "CAST(" and family == "postgres":
                 operands, name, close = (
                     [row_parse(block, port_kind)],
@@ -9226,6 +9232,7 @@ def _decode_fixed_public(document, limits):
                 "name": name,
                 "operands": operands,
                 "widened": name == "abs" and widened,
+                "text_cast": opening == "CAST(CAST(NULLIF(",
             }
         if role == "exists_open":
             # An existence read of one complete named producer terminal; a
@@ -10257,6 +10264,18 @@ def _decode_fixed_public(document, limits):
                 )
                 text_carrier_result(operands)
                 return row_bool(nullable)
+            # MySQL types a NULLIF of DATETIMEs as VARCHAR: only that call, and
+            # every such call, casts its text back to DATETIME(6).
+            _need(
+                node.get("text_cast", False)
+                == (
+                    name == "nullif"
+                    and family == "mysql"
+                    and carrier is not None
+                    and carrier["tag"] == "Timestamp"
+                ),
+                "nullif text cast",
+            )
             if name in {"coalesce", "nullif"}:
                 _need(
                     (name == "coalesce" and len(operands) >= 2)

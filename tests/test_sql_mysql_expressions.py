@@ -564,6 +564,29 @@ def test_q1_closed_function_rendering(expression: ExpressionIR, expected: str) -
     assert render_mysql_expression(expression) == expected
 
 
+@pytest.mark.parametrize(
+    ("type_name", "expected"),
+    [
+        ("Timestamp", "CAST(CAST(NULLIF(`a`, `b`) AS CHAR) AS DATETIME(6))"),
+        # No owner item names a Date NULLIF, a VARCHAR(10) of the same dates.
+        ("Date", "NULLIF(`a`, `b`)"),
+    ],
+)
+def test_a_timestamp_nullif_casts_its_text_back_to_datetime6(
+    type_name: str, expected: str
+) -> None:
+    """MySQL types a NULLIF of DATETIME values as VARCHAR, and reads it as a
+    number rounded to the second where a temporal is needed (`hour`, a
+    comparison with a field); the text it returns is exact."""
+    call = _typed_call(
+        "nullif", type_name, _typed_field("a", type_name), _typed_field("b", type_name)
+    )
+
+    assert render_mysql_expression(call) == expected
+    text = _typed_call("nullif", "Text", _typed_field("a", "Text"), _text("x"))
+    assert render_mysql_expression(text) == "NULLIF(`a`, 'x')"
+
+
 def test_q1_int_to_float_cast_uses_explicit_double() -> None:
     cast = CastIR(
         span=SPAN,

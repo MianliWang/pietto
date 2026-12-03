@@ -1112,6 +1112,11 @@ def _render_call(expression: CallIR) -> str:
             _number_operand(expression, argument, sql)
             for argument, sql in zip(expression.arguments, arguments, strict=True)
         )
+        # MySQL types a DATETIME NULLIF as VARCHAR, and reads it as a number,
+        # losing digits, where a DATETIME is needed; cast its text instead. A
+        # Date NULLIF, a VARCHAR(10) of the same dates, keeps its SQL (PL.132).
+        if _builtin_type_name(expression) == "Timestamp":
+            return f"CAST(CAST(NULLIF({first}, {second}) AS CHAR) AS DATETIME(6))"
         return f"NULLIF({first}, {second})"
     if expression.callee == "substr":
         return f"SUBSTRING({arguments[0]}, {arguments[1]}, {arguments[2]})"

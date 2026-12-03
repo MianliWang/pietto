@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import math
+from datetime import datetime
 
 import pytest
 
@@ -88,6 +89,12 @@ def test_quote_qualified_identifier_rejects_empty_parts(
         ("Alice", "'Alice'"),
         ("O'Reilly", "'O''Reilly'"),
         ("你好", "'你好'"),
+        # Six digits even when zero: MySQL types the literal DATETIME(6).
+        (datetime(2024, 1, 31, 8, 30), "TIMESTAMP '2024-01-31 08:30:00.000000'"),
+        (
+            datetime(2024, 1, 31, 8, 30, 0, 250000),
+            "TIMESTAMP '2024-01-31 08:30:00.250000'",
+        ),
     ],
 )
 def test_render_literal_supports_approved_scalar_values(

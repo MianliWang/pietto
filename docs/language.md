@@ -560,8 +560,12 @@ constant `name` is PIE-S2391. Each read is the constant's literal at the
 read, typed as declared: a `Date` constant is a `Date` (so `year(cutoff)` and
 `date_of(at) == cutoff` work, and comparing it with a Text field is a type
 error), and PostgreSQL and MySQL SQL write it as `DATE '2024-01-31'` /
-`TIMESTAMP '2024-01-31 08:30:00.250000'`; `Bool`, `Int`, `Float` and `Text`
-reads emit exactly the literal written. A constant changes only SQL bytes,
+`TIMESTAMP '2024-01-31 08:30:00.250000'`. MySQL writes a `Timestamp` with
+all six fractional digits, also when they are zero
+(`TIMESTAMP '2024-01-31 08:30:00.000000'`), because it types the literal by
+its digits and a `Timestamp` field is a `DATETIME(6)`; PostgreSQL writes
+them only when they are not zero. `Bool`, `Int`, `Float` and `Text` reads
+emit exactly the literal written. A constant changes only SQL bytes,
 never a semantic fact. `explain` shows each read after substitution: a
 projection that only reads a constant is a `literal` of the declared type. So
 that a name has one meaning, a constant named like any other name declared in
@@ -618,7 +622,7 @@ first column give every rule.
 | Always-null numbers, D-12 ([Expressions](#expressions)) | typed NULL casts | typed NULL casts | `Int` arithmetic with `None`; `Float` and `Decimal` refused | as PostgreSQL |
 | `Float` equality ([Float values](#float-values)) | comparisons and GROUP BY; DISTINCT and set forms are project-only | as PostgreSQL; GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY and UNION ALL; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
 | JOIN aggregates without fan-out ([Aggregates](#aggregates-and-grouping)) | accepted | accepted | accepted | accepted; `sum(Int)` stays PIE-B1004, except the guarded `SUM` of the S03 JOIN and two-level forms ([Aggregates](#aggregates-and-grouping)) |
-| Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL | refused (PIE-S2392) | refused (PIE-S2392) |
+| Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | refused (PIE-S2392) | refused (PIE-S2392) |
 | Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL, except `count_distinct` of a `Float` (PIE-B1003), `sum`/`avg` of a `Float`, `sum` of a `Decimal`, and `sum` of an `Int` such as `sum(qty * 2)` (PIE-B1004) outside the sum cell of [Aggregates](#aggregates-and-grouping), and over JOIN rows an argument holding a scalar call (PIE-B1003) outside two paired forms ([0.1.12](release-notes.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms)); an `Int` expression not proved to fit BIGINT is PIE-B1002 first |
 | `count_distinct(a, b, ...)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END)` | `COUNT(DISTINCT a, b)` | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project), also over JOIN rows | refused (PIE-B1003 `count_distinct_tuple_not_admitted_on_target`) outside eleven paired forms ([0.1.12](release-notes.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms)) |
 | `len(c.xs)`, `sum(o.f for o in c.xs ...)`, `any(t for o in c.xs)` ([Nested relations](#nested-relations-collect-and-unnest)) | `sum` and `any` refused at check (PIE-S2334; a single file collects no list); `len(c.xs)` has no list to read (PIE-S2102 for an unknown field, or only the Collect's own refusals) | as PostgreSQL | the count column; `sum` and `any` a scalar subquery over `pg_catalog.unnest` of the list's arrays | refused (PIE-B1003 `collect_not_admitted_on_target`) |
@@ -4264,6 +4268,15 @@ two digits. It assumes a Date is a valid calendar date, without
 MySQL's zero day or month. Each unit but `day` writes `x` more than once, so
 MySQL refuses (PIE-B1000) such a `date_trunc` whose value holds another
 `date_trunc`, whose SQL would grow exponentially with nesting.
+MySQL types `NULLIF` of two `DATETIME` values as a `VARCHAR` and, where it
+needs a temporal value, such as in `HOUR(...)`, `DATE(...)` or a comparison
+with a field, reads it as a number rounded to the second, so MySQL SQL, in a
+single file and in a project, writes a `nullif` of `Timestamp` values as
+`CAST(CAST(NULLIF(a, b) AS CHAR) AS DATETIME(6))`: the text is exact, while
+a `CAST` of the `NULLIF` itself would round it too. A single file writes a
+`nullif` of `Date` values as `NULLIF(a, b)`, which MySQL types as a
+`VARCHAR(10)` of the same dates, and a MySQL project refuses it
+(PIE-B1003).
 `in`/`not in`, `not`,
 conditional expressions, `like`/`not like` with `ESCAPE '!'`, and inclusive comparison chains
 retain their ordinary SQL NULL behavior. In a single file, a nonempty `not in` list

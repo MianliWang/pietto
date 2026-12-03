@@ -805,6 +805,52 @@ def test_now_is_one_utc_statement_snapshot_evaluated_at_execution(tmp_path, targ
 
 
 @pytest.mark.parametrize("target", TARGETS)
+def test_a_mysql_timestamp_nullif_casts_its_text_back_to_datetime6(tmp_path, target):
+    """MySQL types a NULLIF of DATETIME(6) values as VARCHAR, and reads it as a
+    number rounded to the second where a DATETIME is needed (`hour`, a
+    comparison with a field); its text is exact, so a MySQL project casts that
+    back to the DATETIME(6) the realization claims. A UUID NULLIF already has
+    the BINARY(16) protocol type."""
+    outcome = emit_temporal(
+        tmp_path / target,
+        target,
+        """table result:
+    from rows
+    select:
+        kept = nullif(stamp, optional_stamp)
+        hour_part = hour(nullif(stamp, optional_stamp))
+        key = nullif(identifier, optional_identifier)
+""",
+    )
+
+    assert outcome.status == "VERIFIED" and outcome.artifact is not None
+    artifact = outcome.artifact
+    assert verify_project_sql_emission(artifact, artifact.request).verified
+    observed = portable.export_emission_observation(artifact, artifact.request)
+    assert observed.canonical_bytes is not None
+    assert (
+        pure.parse_emission_observation(observed.canonical_bytes).status
+        is pure.Status.OK
+    )
+    document = probe.decode_public(serialize_project_sql_emission(outcome))
+    assert document["columns"][0]["representation"]["storage"]["kind"] == (
+        "pg_timestamp" if target == "postgres" else "my_datetime"
+    )
+    sql = artifact.rendered.sql
+    if target == "postgres":
+        assert b"CAST(CAST(" not in sql and sql.count(b"NULLIF(") == 3
+        return
+    plain = b"NULLIF(`s0`.`stamp`, `s0`.`optional_stamp`)"
+    cast = b"CAST(CAST(" + plain + b" AS CHAR) AS DATETIME(6))"
+    assert sql.count(cast) == 2 and sql.count(b"NULLIF(") == 3
+    assert b"NULLIF(`s0`.`identifier`, `s0`.`optional_identifier`) AS `key`" in sql
+    changed = replace(
+        artifact, rendered=replace(artifact.rendered, sql=sql.replace(cast, plain))
+    )
+    assert verify_project_sql_emission(changed, artifact.request).verified is False
+
+
+@pytest.mark.parametrize("target", TARGETS)
 def test_date_of_derives_the_date_result_carrier_and_civil_parts(tmp_path, target):
     outcome = emit_temporal(
         tmp_path / target,

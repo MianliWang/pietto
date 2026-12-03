@@ -56,7 +56,8 @@ def render_literal(value: object) -> str:
             raise MySqlRenderError("MySQL float literals must be finite")
         return repr(value)
     if isinstance(value, datetime):
-        return f"TIMESTAMP '{value.isoformat(sep=' ')}'"
+        # MySQL types the literal by its digits; a Timestamp is DATETIME(6).
+        return f"TIMESTAMP '{value.isoformat(sep=' ', timespec='microseconds')}'"
     if isinstance(value, date):
         return f"DATE '{value.isoformat()}'"
     if isinstance(value, str):

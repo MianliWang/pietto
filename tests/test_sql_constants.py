@@ -86,6 +86,9 @@ def test_set_values_emit_the_bytes_of_the_same_source_values(dialect: str) -> No
 
     assert overridden == _sql(parsed(written), dialect)
     assert "DATE '2024-02-29'" in overridden and "LIMIT 1000" in overridden
+    # A MySQL Timestamp literal always has six digits, so it is DATETIME(6).
+    fraction = ".000000" if dialect == "mysql" else ""
+    assert f"TIMESTAMP '2024-02-29 23:59:59{fraction}'" in overridden
     negative = override_constants(parsed(source), (("limit_n", "-7"),))
     (limit_n,) = (item for item in negative.constants if item.name == "limit_n")
     assert type(limit_n.value) is UnaryExpr
