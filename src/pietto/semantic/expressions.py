@@ -4572,13 +4572,27 @@ def _call_value_type(
             value is not None
             and len(argument_types) in {1, 2}
             and argument_types[0].kind is ValueTypeKind.UNKNOWN
-            and is_semantic_aggregate_call(value)
-            and not has_unknown_field_reference(value, value_types)
+            and (
+                # An aggregate over fields of known type is Unknown only
+                # where its position or its own check refuses it (such as
+                # PIE-S2308, PIE-S2310, PIE-S2311, PIE-S2314, PIE-S2315 or
+                # its own PIE-S2104).
+                (
+                    is_semantic_aggregate_call(value)
+                    and not has_unknown_field_reference(value, value_types)
+                )
+                # A `let:` binding with an error of its own; not any
+                # suppressed name, as a project suppresses each `let:` name.
+                # shortcut: an aggregate's argument re-wraps the `let:` values
+                # without their erroneous set, so `sum(round(bad, 2))` keeps
+                # PIE-S2104; carry the set through to drop it there too.
+                or unknown_explained(value, (), row_schema, bare_value_expressions)
+                # A name that is no field, also in an aggregate, whose
+                # PIE-S2102 is reported; a field of unknown type has none.
+                or _reads_reported_unknown_name(value, diagnostics)
+            )
         ):
-            # An aggregate over fields of known type is Unknown only where
-            # its position or its own check refuses it (such as PIE-S2308,
-            # PIE-S2310, PIE-S2311, PIE-S2314, PIE-S2315 or its own
-            # PIE-S2104), which is the error.
+            # That error is reported; `round` adds none.
             return _UNKNOWN_VALUE_TYPE
         return _round_value_type(
             expression,
@@ -5794,6 +5808,24 @@ def _static_literal(
     ):
         return -expression.operand.value
     return None
+
+
+def _reads_reported_unknown_name(
+    expression: Expression, diagnostics: Sequence[Diagnostic]
+) -> bool:
+    """Whether ``expression`` reads a name whose PIE-S2102 is among
+    ``diagnostics``, as typing it, or its aggregate before it, reported."""
+
+    pending = [expression]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (NameExpr, DottedNameExpr)):
+            # Latest first: it was reported while typing this value.
+            if _unknown_field_diagnostic(node) in reversed(diagnostics):
+                return True
+        else:
+            pending.extend(_captured_field_children(node))
+    return False
 
 
 def _round_value_type(

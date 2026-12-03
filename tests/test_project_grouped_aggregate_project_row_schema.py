@@ -2229,6 +2229,41 @@ def test_a_let_read_a_file_checks_otherwise_keeps_the_bare_fallback(
     assert [row[0] for row in project[1]] == ["PIE-S2333"]
 
 
+@pytest.mark.parametrize("schema_version", (1, 2))
+@pytest.mark.parametrize(
+    ("body", "codes"),
+    (
+        ("    select:\n        m = round(nosuch, 2)\n", ["PIE-S2102"]),
+        (
+            "    let bad = nosuch + 1\n    select:\n        m = round(bad, 2)\n",
+            ["PIE-S2102"],
+        ),
+        (_BY_LABEL + "        m = round(sum(nosuch), 2)\n", ["PIE-S2102"]),
+        # A value of unknown type with no error of its own keeps PIE-S2104.
+        ("    select:\n        m = round(None, 2)\n", ["PIE-S2104"]),
+        ("    let n = None\n    select:\n        m = round(n, 2)\n", ["PIE-S2104"]),
+    ),
+    ids=(
+        "unknown_name",
+        "let_with_an_error",
+        "aggregate_of_an_unknown_name",
+        "null",
+        "let_of_null",
+    ),
+)
+def test_round_of_a_missing_name_reports_its_error_alone(
+    tmp_path, capsys, schema_version, body, codes
+):
+    """`round` adds no bare PIE-S2104 to a name that is no field, directly,
+    through a `let` with an error of its own or in an aggregate, as in a
+    single file."""
+    project, single = _project_and_file_diagnostics(
+        tmp_path, capsys, schema_version, body
+    )
+    assert project == single
+    assert [row[0] for row in project[1]] == codes
+
+
 def test_a_generator_test_error_is_reported_beside_a_parameter(tmp_path, capsys):
     """A query parameter read in HAVING, which a single file has not, leaves the
     test's own error to the project."""

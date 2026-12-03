@@ -20,6 +20,7 @@ from pietto.ast_nodes import (
 from pietto.errors import Severity
 from pietto.parser_api import parse_source
 from pietto.semantic import (
+    CheckMode,
     EffectiveNullability,
     SemanticResult,
     TypeKind,
@@ -212,6 +213,52 @@ def test_round_refusals_name_the_decimal_digits(
             "    from values\n"
             f"    select cut = {call}\n"
         )
+    )
+
+    assert [(d.code, d.message) for d in result.diagnostics] == expected
+
+
+_NOSUCH = [("PIE-S2102", "Unknown field: nosuch")]
+_BARE_ROUND = [("PIE-S2104", "Invalid arguments for function round")]
+
+
+# A name that is no field, also in an aggregate, or a `let` with an error of
+# its own is the error; a value of unknown type with none, as a field of a
+# source without a shape, keeps PIE-S2104. Loose mode reports no such source.
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("    from values\n    select cut = round(nosuch, 2)\n", _NOSUCH),
+        (
+            "    from values\n    select cut = round(values.nosuch, 2)\n",
+            [("PIE-S2102", "Unknown field: values.nosuch")],
+        ),
+        (
+            "    from values\n    let bad = nosuch + 1\n    select cut = round(bad, 2)\n",
+            _NOSUCH,
+        ),
+        ("    from values\n    select cut = round(sum(nosuch), 2)\n", _NOSUCH),
+        ("    from raw\n    select cut = round(x, 2)\n", _BARE_ROUND),
+        ("    from raw\n    select cut = round(sum(x), 2)\n", _BARE_ROUND),
+        ("    from values\n    select cut = round(None, 2)\n", _BARE_ROUND),
+        (
+            "    from values\n    let n = None\n    select cut = round(n, 2)\n",
+            _BARE_ROUND,
+        ),
+    ],
+)
+def test_round_adds_nothing_to_a_missing_name(
+    body: str, expected: list[tuple[str, str]]
+) -> None:
+    result = analyze(
+        _parse(
+            "shape Values:\n"
+            "    amount: Decimal(12, 4)\n"
+            'source values: Values = postgres.table("values")\n'
+            'source raw = postgres.table("raw")\n'
+            "query q:\n" + body
+        ),
+        mode_override=CheckMode.LOOSE,
     )
 
     assert [(d.code, d.message) for d in result.diagnostics] == expected
