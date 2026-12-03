@@ -922,8 +922,10 @@ def _input_scope_values(completed):
 
 
 # Closed causal readers reject new fields until their authority is reviewed.
+# A terminal's `twin` analyses the clauses after a refused WHERE or `let:`
+# for diagnostics only; it blocks nothing, so the graph does not read it.
 _TERMINAL_FIELDS = {
-    ProjectEffectiveOutputCompletionTerminal: "owner base_entry reason blocker dependencies joined_qualify replay_root upstream_entry diagnostics current_region current_inputs output",
+    ProjectEffectiveOutputCompletionTerminal: "owner base_entry reason blocker dependencies joined_qualify replay_root upstream_entry diagnostics current_region current_inputs twin output",
     ProjectEffectiveOutputTerminal: "owner fragment reason dependencies joined_completion resolution pending_dependencies pending_entries cycle_blocker output",
     ProjectNonConcreteQueryBlock: "compilation_mode owner_bridge reason relation_fragment verification join_region state row_source",
     ProjectIRNonConcreteJoinRegion: "ledger starting_allocation ending_allocation state blockers",

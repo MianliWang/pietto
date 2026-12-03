@@ -434,11 +434,7 @@ def _resolve_group_keys(
                 )
                 diagnostics.append(
                     _unknown_field_diagnostic(
-                        item.key,
-                        "a query cannot group by a computed `let` value here "
-                        f"yet: {_two_query_route(_field_text(item.key))}"
-                        if computed
-                        else "",
+                        item.key, computed_key_hint(item.key) if computed else ""
                     )
                 )
             continue
@@ -1703,6 +1699,22 @@ def _unknown_field_diagnostic(
     )
 
 
+def computed_key_hint(key: NameExpr | DottedNameExpr) -> str:
+    """The hint of a GROUP BY key that names a computed `let` value."""
+
+    return (
+        "a query cannot group by a computed `let` value here yet: "
+        + _two_query_route(_field_text(key))
+    )
+
+
+def no_key_hint(name: str) -> str:
+    """The hint of a grouped `select` of the `let` ``name`` that no GROUP BY
+    key names."""
+
+    return f"{name} is not a GROUP BY key"
+
+
 def _two_query_route(name: str) -> str:
     """The route a single file has for the computed `let` ``name`` as a key."""
 
@@ -1811,7 +1823,7 @@ def grouped_let_select_hint(
     if value is None:
         return ""
     if not _is_group_key(definition, name, input_schema, let_expansions or {}):
-        return f"{name} is not a GROUP BY key"
+        return no_key_hint(name)
     if value:
         return ""
     return (

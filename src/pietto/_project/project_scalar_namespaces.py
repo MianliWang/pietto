@@ -68,6 +68,7 @@ from pietto.semantic.expressions import (
     infer_row_expression,
 )
 from pietto.semantic.model import RowSchema, ValueType, ValueTypeKind
+from pietto.semantic.window_input_analysis import computed_let_names
 
 __all__: tuple[str, ...] = ()
 
@@ -162,6 +163,17 @@ class ProjectJoinedScalarNamespace:
     written_lets: LetValues | None = field(
         default=None, repr=False, compare=False, hash=False
     )
+    # The source ordinals of a POST_LET twin's refused bindings
+    # (`refused_let_twin`): their names read nothing and report nothing.
+    refused: frozenset[int] = frozenset()
+    # The names of those that PIE-S2329 refuses, which, as in a single file,
+    # an ORDER BY key reads as no input field either.
+    rejected: frozenset[str] = frozenset()
+    # The type each refused binding without an error of its own has as
+    # written, as a single file types its reads.
+    unadmitted_types: Mapping[str, ValueType] = field(
+        default_factory=dict, repr=False, compare=False, hash=False
+    )
     projection_aliases: tuple[object, ...] = field(init=False, default=())
 
     def __post_init__(self) -> None:
@@ -212,9 +224,45 @@ class ProjectJoinedScalarNamespace:
             ):
                 raise ValueError("LET_BINDING sees only admitted earlier values.")
         elif self.binding_ordinal is not None or ordinals != tuple(
-            range(len(self.occurrences))
+            ordinal
+            for ordinal in range(len(self.occurrences))
+            if ordinal not in self.refused
         ):
             raise ValueError("POST_LET requires every authored LET value.")
+        if (
+            self.refused or self.rejected
+        ) and self.stage is not ProjectScalarNamespaceStage.POST_LET:
+            raise ValueError("Only a POST_LET twin refuses LET bindings.")
+
+    @property
+    def refused_names(self) -> frozenset[str]:
+        """The names of the refused bindings that no admitted one has."""
+
+        admitted = {value.occurrence.binding.name for value in self.let_values}
+        return frozenset(
+            self.occurrences[ordinal].binding.name for ordinal in self.refused
+        ).difference(admitted)
+
+    @property
+    def written_let_expressions(self) -> dict[str, Expression]:
+        """Each `let` name's written value: an admitted one's, and a refused
+        one's that PIE-S2329 does not refuse, which a single file reads as
+        written."""
+
+        written: dict[str, Expression] = {}
+        admitted = {id(value.occurrence) for value in self.let_values}
+        readable = self.refused_names - self.rejected
+        for occurrence in self.occurrences:
+            name = occurrence.binding.name
+            if id(occurrence) in admitted or name in readable:
+                written.setdefault(name, occurrence.expression)
+        return written
+
+    @property
+    def refused_computed_names(self) -> frozenset[str]:
+        """The refused names whose written value is computed, no field."""
+
+        return computed_let_names(self.written_let_expressions) & self.refused_names
 
     @property
     def bindings(self) -> tuple[ProjectVisibleJoinedBinding, ...]:
@@ -656,6 +704,8 @@ class ProjectNonConcreteJoinedNamespaceExpression:
                 resolution.status is ProjectModuleCandidateBucketStatus.ABSENT
                 for resolution in expected
             )
+            # A read of a refused binding reports nothing.
+            refused = self.namespace.refused_names
             if (
                 not expected
                 or self.blocking_resolutions != expected
@@ -668,6 +718,9 @@ class ProjectNonConcreteJoinedNamespaceExpression:
                             diagnostic.severity is Severity.ERROR
                             for diagnostic in self.diagnostics
                         )
+                        and not any(
+                            refused_read(resolution, refused) for resolution in expected
+                        )
                     )
                     if absent
                     else (
@@ -677,6 +730,7 @@ class ProjectNonConcreteJoinedNamespaceExpression:
                         != tuple(
                             joined_read_diagnostic(self.namespace, resolution)
                             for resolution in expected
+                            if not refused_read(resolution, refused)
                         )
                     )
                 )
@@ -757,6 +811,7 @@ def analyze_project_joined_namespace_expression(
         resolution.status is not ProjectModuleCandidateBucketStatus.ABSENT
         for resolution in blockers
     ):
+        refused = namespace.refused_names
         return ProjectNonConcreteJoinedNamespaceExpression(
             namespace=namespace,
             expression=expression,
@@ -768,7 +823,9 @@ def analyze_project_joined_namespace_expression(
             ),
             blocking_resolutions=blockers,
             diagnostics=tuple(
-                joined_read_diagnostic(namespace, resolution) for resolution in blockers
+                joined_read_diagnostic(namespace, resolution)
+                for resolution in blockers
+                if not refused_read(resolution, refused)
             ),
         )
 
@@ -820,8 +877,11 @@ def analyze_project_joined_namespace_expression(
             # one is.
             field_qualifier="" if blockers else None,
             bare_value_types={
-                value.occurrence.binding.name: value.value_type
-                for value in namespace.let_values
+                **namespace.unadmitted_types,
+                **{
+                    value.occurrence.binding.name: value.value_type
+                    for value in namespace.let_values
+                },
             },
             # A `let:` name is typed as its value; a def argument is checked
             # with the values written in, as emission writes it, and a check
@@ -829,6 +889,7 @@ def analyze_project_joined_namespace_expression(
             bare_value_expressions=namespace.written_lets,
             relation_columns=read_types,
             failed_relationship_calls=() if record is None else record.failed_calls,
+            suppressed_unknown_names=set(namespace.refused_names) or None,
         )
 
     start = len(diagnostics)
@@ -877,6 +938,19 @@ def analyze_project_joined_namespace_expression(
         value_type=root_value_type,
         value_types=value_types,
         diagnostics=retained_diagnostics,
+    )
+
+
+def refused_read(
+    resolution: ProjectScalarReferenceResolution, refused: frozenset[str]
+) -> bool:
+    """Whether a read that resolves to no field names a refused binding."""
+
+    expression = resolution.reference.expression
+    return (
+        resolution.status is ProjectModuleCandidateBucketStatus.ABSENT
+        and type(expression) is NameExpr
+        and expression.name in refused
     )
 
 
@@ -1056,7 +1130,7 @@ class ProjectConcreteJoinedLetNamespaces:
             self.post_let.binding_environment is not self.binding_environment
             or self.post_let.occurrences is not self.occurrences
             or self.post_let.stage is not ProjectScalarNamespaceStage.POST_LET
-            or len(self.values) != len(self.occurrences)
+            or len(self.values) != len(self.occurrences) - len(self.post_let.refused)
             or any(
                 actual is not expected
                 for actual, expected in zip(
@@ -1092,9 +1166,8 @@ class ProjectNonConcreteJoinedLetNamespaces:
     diagnostics: tuple[Diagnostic, ...] = ()
     # The values admitted anyway, their written forms and the type of each
     # binding without an error of its own that is not admitted (`k = null`,
-    # unknown, and each binding that reads one), with which a later clause is
-    # still typed for its own errors
-    # (`project_final_outputs.joined_let_unreached_diagnostics`).
+    # unknown, and each binding that reads one), with which the later clauses
+    # are still analysed for their own errors (`refused_let_twin`).
     admitted_values: tuple[ProjectJoinedLetValue, ...] = field(
         default=(), repr=False, compare=False, hash=False
     )
@@ -1132,6 +1205,44 @@ class ProjectNonConcreteJoinedLetNamespaces:
 type ProjectJoinedLetNamespaceResult = (
     ProjectConcreteJoinedLetNamespaces | ProjectNonConcreteJoinedLetNamespaces
 )
+
+
+def refused_let_twin(
+    namespaces: ProjectNonConcreteJoinedLetNamespaces,
+) -> ProjectConcreteJoinedLetNamespaces:
+    """The values a refused `let:` clause admits, as a POST_LET namespace in
+    which each other binding is refused, so that the later clauses are
+    analysed for their own diagnostics, as a single file checks them beside
+    that refusal. It emits nothing: its relation stays refused."""
+
+    admitted = {id(value.occurrence) for value in namespaces.admitted_values}
+    post_let = ProjectJoinedScalarNamespace(
+        binding_environment=namespaces.binding_environment,
+        occurrences=namespaces.occurrences,
+        stage=ProjectScalarNamespaceStage.POST_LET,
+        let_values=namespaces.admitted_values,
+        written_lets=namespaces.written_lets,
+        refused=frozenset(
+            occurrence.source_ordinal
+            for occurrence in namespaces.occurrences
+            if id(occurrence) not in admitted
+        ),
+        rejected=frozenset(
+            occurrence.binding.name
+            for occurrence in namespaces.inadmissible_occurrences
+        ).difference(
+            value.occurrence.binding.name for value in namespaces.admitted_values
+        ),
+        unadmitted_types=namespaces.unadmitted_value_types,
+    )
+    return ProjectConcreteJoinedLetNamespaces(
+        binding_environment=namespaces.binding_environment,
+        occurrences=namespaces.occurrences,
+        post_join_input=namespaces.post_join_input,
+        binding_namespaces=namespaces.binding_namespaces,
+        values=namespaces.admitted_values,
+        post_let=post_let,
+    )
 
 
 def build_project_joined_let_namespaces(

@@ -1275,16 +1275,21 @@ def _fanout_linkages(
 def _entry_and_mixed_aggregate_diagnostics(
     entry: ProjectEffectiveOutputCompletionEntry,
     read_types: Mapping[Expression, ValueType] | None,
+    completion: ProjectCompletion,
 ) -> tuple[Diagnostic, ...]:
-    """The entry's own errors with `_mixed_aggregate_diagnostics` merged in
-    source order. A single file sorts its diagnostics by position, then code
-    (`analyzer._diagnostic_order`), so when `_mixed_aggregate_diagnostics`
-    reports any, and the entry's own errors and those are all located in one
-    file, they are sorted that way: a repeated dotted item's PIE-S2102 then
-    precedes its PIE-S2305. Otherwise the merge order stands."""
+    """The entry's own errors with `_mixed_aggregate_diagnostics` and
+    `_twin_diagnostics` merged in source order. A single file sorts its
+    diagnostics by position, then code (`analyzer._diagnostic_order`), so
+    when either reports any, and the entry's own errors and those are all
+    located in one file, they are sorted that way: a repeated dotted item's
+    PIE-S2102 then precedes its PIE-S2305. Otherwise the merge order
+    stands."""
 
     own = _entry_error_diagnostics(entry)
-    mixed = _mixed_aggregate_diagnostics(entry, read_types)
+    mixed = (
+        *_mixed_aggregate_diagnostics(entry, read_types),
+        *_twin_diagnostics(entry, read_types, completion),
+    )
     merged = module_semantic_fact_preservation.merge_in_source_order(own, mixed)
     paths = {
         diagnostic.location.path
@@ -1298,6 +1303,54 @@ def _entry_and_mixed_aggregate_diagnostics(
     ):
         return merged
     return tuple(sorted(merged, key=_diagnostic_order))
+
+
+def _twin_diagnostics(
+    entry: ProjectEffectiveOutputCompletionEntry,
+    read_types: Mapping[Expression, ValueType] | None,
+    completion: ProjectCompletion,
+) -> tuple[Diagnostic, ...]:
+    """The errors of the clauses after a refused WHERE or `let:` clause, as
+    the relation's twin analysed past it reports them, which a single file
+    reports beside that refusal."""
+
+    twin = (
+        entry.twin
+        if type(entry) is ProjectEffectiveOutputCompletionTerminal
+        else project_final_outputs.joined_let_twin(completion, entry)
+    )
+    if type(twin) is not ProjectEffectiveOutputCompletionTerminal:
+        return ()
+    qualify = twin.joined_qualify
+    namespace = (
+        None
+        if qualify is None
+        else qualify.window_stage.input_aggregation.input_filter.namespace
+    )
+    # As in a single file, a read of a binding that PIE-S2329 refuses is no
+    # unknown field anywhere, and one of any refused binding in an ANY
+    # predicate reports nothing.
+    rejected = frozenset() if namespace is None else namespace.rejected
+    refused = frozenset() if namespace is None else namespace.refused_names
+    return tuple(
+        diagnostic
+        for diagnostic in _entry_and_mixed_aggregate_diagnostics(
+            twin, read_types, completion
+        )
+        if diagnostic.code != "PIE-S2102"
+        or not (
+            any(
+                diagnostic.message == f"Unknown field: {name}"
+                or diagnostic.message.startswith(f"Unknown field: {name};")
+                for name in rejected
+            )
+            or any(
+                diagnostic.message
+                == f"Unknown or unavailable field in ANY predicate: {name}"
+                for name in refused
+            )
+        )
+    )
 
 
 def _mixed_aggregate_diagnostics(
@@ -2141,7 +2194,9 @@ def _final_diagnostics(
                 *module_semantic_fact_preservation.merge_in_source_order(
                     ()
                     if completed
-                    else _entry_and_mixed_aggregate_diagnostics(entry, read_types),
+                    else _entry_and_mixed_aggregate_diagnostics(
+                        entry, read_types, effective_outputs.base
+                    ),
                     distinct,
                 ),
                 *unnest_field_diagnostics(owner_facts),
@@ -2149,9 +2204,6 @@ def _final_diagnostics(
                     diagnostic
                     for facts in owner_facts
                     for diagnostic in _read_diagnostics(facts)
-                ),
-                *project_final_outputs.joined_let_unreached_diagnostics(
-                    entry, read_types
                 ),
             )
             if id(diagnostic) not in retired_ids
@@ -2273,17 +2325,20 @@ def _selected_unknown_group_keys(
             if type(name) is not NameExpr or name.name not in keys:
                 continue
             message = f"Unknown field: {name.name}"
-            located = [
-                diagnostic for diagnostic in unknown if diagnostic.message == message
-            ]
+            # The key's own may name its remedy (a computed `let` value).
             if any(
-                _within(cast(SourceLocation, diagnostic.location), keys[name.name])
-                for diagnostic in located
+                (
+                    diagnostic.message == message
+                    or diagnostic.message.startswith(f"{message};")
+                )
+                and _within(cast(SourceLocation, diagnostic.location), keys[name.name])
+                for diagnostic in unknown
             ):
                 found.update(
                     id(diagnostic)
-                    for diagnostic in located
-                    if _within(cast(SourceLocation, diagnostic.location), name.span)
+                    for diagnostic in unknown
+                    if diagnostic.message == message
+                    and _within(cast(SourceLocation, diagnostic.location), name.span)
                 )
     return found
 

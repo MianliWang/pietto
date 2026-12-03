@@ -69,6 +69,7 @@ from pietto._project.project_scalar_namespaces import (
     ProjectNonConcreteJoinedNamespaceExpression,
     analyze_project_joined_namespace_expression,
     joined_read_diagnostic,
+    refused_read,
     resolve_project_joined_namespace_reference,
 )
 from pietto._project.project_scalar_references import (
@@ -99,9 +100,11 @@ from pietto.ast_nodes import (
     SourceDef,
     TableDef,
     UnaryExpr,
+    WhereClause,
     WindowExpr,
 )
 from pietto.errors import Diagnostic, Severity, SourceLocation
+from pietto.semantic.analyzer import _diagnostic_order
 from pietto.semantic import catalog as semantic_catalog
 from pietto.semantic import group_by as semantic_group_by
 from pietto.semantic import satisfying as semantic_satisfying
@@ -211,11 +214,20 @@ def _direct_read_diagnostic(
     input_filter: ProjectConcreteJoinedRowFilter,
     expression: NameExpr | DottedNameExpr,
     resolutions: tuple[ProjectJoinedNamespaceReferenceResolution, ...],
+    computed_hint: str = "",
 ) -> Diagnostic:
     """The error of a field read that resolves to no one field: its own
-    lookup's when it reads no `let:` value, else an unknown field."""
+    lookup's when it reads no `let:` value, else an unknown field; a read of
+    a refused binding whose value is computed, as a single file reads it,
+    with ``computed_hint``."""
 
     resolution = resolutions[0]
+    if (
+        computed_hint
+        and type(expression) is NameExpr
+        and expression.name in input_filter.namespace.refused_computed_names
+    ):
+        return semantic_group_by._unknown_field_diagnostic(expression, computed_hint)
     if len(resolutions) == 1 and type(resolution) is ProjectScalarReferenceResolution:
         return joined_read_diagnostic(input_filter.namespace, resolution)
     return semantic_group_by._unknown_field_diagnostic(expression)
@@ -640,10 +652,20 @@ class ProjectJoinedAggregateIssue:
             or self.selected_output_ordinal >= len(definition.select_items)
             or definition.select_items[self.selected_output_ordinal] is not self.item
             or type(self.kind) is not ProjectJoinedAggregateIssueKind
-            or not self.diagnostics
+            or not (self.diagnostics or _reads_refused(self.argument_analysis))
             or any(type(item) is not Diagnostic for item in self.diagnostics)
         ):
             raise ValueError("Aggregate issue requires exact selected evidence.")
+
+
+def _reads_refused(analysis: ProjectJoinedNamespaceExpressionResult | None) -> bool:
+    """Whether ``analysis`` reads a refused binding, which reports nothing."""
+
+    return analysis is not None and any(
+        type(resolution) is ProjectScalarReferenceResolution
+        and refused_read(resolution, analysis.namespace.refused_names)
+        for resolution in analysis.resolutions
+    )
 
 
 type ProjectJoinedAggregateResult = (
@@ -708,7 +730,10 @@ def _build_group_keys(
                         semantic_group_by._unknown_field_diagnostic(item.key)
                         if computed
                         else _direct_read_diagnostic(
-                            input_filter, item.key, resolutions
+                            input_filter,
+                            item.key,
+                            resolutions,
+                            semantic_group_by.computed_key_hint(item.key),
                         ),
                     ),
                 )
@@ -954,9 +979,11 @@ def _reference_blocker_diagnostics(
     analysis: ProjectNonConcreteJoinedNamespaceExpression,
 ) -> tuple[Diagnostic, ...]:
     if analysis.blocking_resolutions:
+        refused = analysis.namespace.refused_names
         return tuple(
             joined_read_diagnostic(analysis.namespace, resolution)
             for resolution in analysis.blocking_resolutions
+            if not refused_read(resolution, refused)
         )
     return analysis.diagnostics
 
@@ -1045,7 +1072,13 @@ def _aggregate_attempt(
         )
         if type(analysis) is ProjectNonConcreteJoinedNamespaceExpression:
             diagnostics = _reference_blocker_diagnostics(analysis)
-            if not analysis.blocking_resolutions and not _unfit_argument_alone(
+            # A read of a binding without an error of its own (`k = None`) is
+            # typed as written, as in a single file.
+            written = frozenset(analysis.namespace.unadmitted_types)
+            if all(
+                refused_read(resolution, written)
+                for resolution in analysis.blocking_resolutions
+            ) and not _unfit_argument_alone(
                 function_name,
                 argument,
                 analysis,
@@ -1946,10 +1979,25 @@ def _build_stage_outputs(
                 issue_kind = (
                     ProjectJoinedSelectedOutputIssueKind.UNKNOWN_GROUP_KEY_PROJECTION
                 )
+                name = semantic_group_by._field_text(
+                    cast(NameExpr | DottedNameExpr, item.expression)
+                )
                 diagnostic = _direct_read_diagnostic(
                     input_filter,
                     cast(NameExpr | DottedNameExpr, item.expression),
                     resolutions,
+                    # As a single file's `grouped_let_select_hint`: a key that
+                    # names it reports it instead.
+                    ""
+                    if any(
+                        semantic_group_by._field_text(key.key) == name
+                        for key in (
+                            ()
+                            if definition.group_by_clause is None
+                            else definition.group_by_clause.items
+                        )
+                    )
+                    else semantic_group_by.no_key_hint(name),
                 )
             else:
                 issue_kind = (
@@ -1963,6 +2011,34 @@ def _build_stage_outputs(
             diagnostic = semantic_group_by._scalar_grouped_projection_diagnostic(
                 item.expression
             )
+            # Beside the item's own errors, in single-file order.
+            facts = input_filter.completion.plan.semantic_facts.find_owner(
+                input_filter.entry.owner
+            )
+            issues.append(
+                ProjectJoinedSelectedOutputIssue(
+                    input_filter=input_filter,
+                    selected_output_ordinal=ordinal,
+                    item=item,
+                    kind=issue_kind,
+                    diagnostics=tuple(
+                        sorted(
+                            (
+                                *analyze_project_joined_namespace_expression(
+                                    input_filter.namespace,
+                                    item.expression,
+                                    facts[0].scalar_read_types
+                                    if len(facts) == 1
+                                    else None,
+                                ).diagnostics,
+                                diagnostic,
+                            ),
+                            key=_diagnostic_order,
+                        )
+                    ),
+                )
+            )
+            continue
         issues.append(
             ProjectJoinedSelectedOutputIssue(
                 input_filter=input_filter,
@@ -2687,12 +2763,21 @@ def _field_values(input_field, use, maybe: frozenset) -> frozenset:
     return frozenset((_VALUE, _NULL))
 
 
+def _where(input_filter: ProjectConcreteJoinedRowFilter) -> WhereClause | None:
+    """The WHERE the rows of ``input_filter`` pass, a refused one included:
+    as in a single file, what its text determines still holds for the
+    diagnostics of the stages after it."""
+
+    refused = input_filter.refused
+    return input_filter.where_clause if refused is None else refused.where_clause
+
+
 def current_unread(input_filter: ProjectConcreteJoinedRowFilter, argument):
     """Whether an aggregate of ``argument`` reads no row in which every input
     of ``nulls`` is NULL-extended: its argument is NULL there, or else WHERE
     is never TRUE there."""
 
-    where = input_filter.where_clause
+    where = _where(input_filter)
     answers: dict = {}
 
     def unread(nulls: frozenset, maybe: frozenset) -> bool:
@@ -2710,7 +2795,7 @@ def current_held(input_filter: ProjectConcreteJoinedRowFilter):
     """The fields that WHERE holds to one Int constant each (`_held`) in the
     rows in which every input of ``nulls`` is NULL-extended."""
 
-    where = input_filter.where_clause
+    where = _where(input_filter)
     answers: dict = {}
 
     def held(nulls: frozenset, maybe: frozenset) -> frozenset:

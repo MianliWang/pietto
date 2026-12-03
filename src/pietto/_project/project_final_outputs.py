@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pietto._flat_relational_admission import syntax_diagnostics
 
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import InitVar, dataclass, field, replace
 from enum import StrEnum
 from types import MappingProxyType
@@ -123,6 +123,7 @@ from pietto._project.project_joined_row_semantics import (
     ProjectConcreteJoinedRowSemantics,
     ProjectNonConcreteJoinedRowSemantics,
     _canonical_field,
+    build_project_joined_row_semantics,
 )
 from pietto._project.project_ir_relational_properties import (
     ProjectIRProvidedIntrinsicGrain,
@@ -209,9 +210,11 @@ from pietto._project.project_joined_qualify import (
 )
 from pietto._project.project_joined_row_filter import (
     ProjectConcreteJoinedRowFilter,
+    ProjectJoinedRowFilterResult,
     ProjectJoinedRowFilterSet,
     ProjectNonConcreteJoinedRowFilter,
     build_project_joined_row_filter,
+    refused_where_twin,
     ProjectJoinedRowRetentionEffect,
     _SQL_ROW_RETENTION_EFFECTS,
 )
@@ -220,7 +223,6 @@ from pietto._project.project_joined_windows import (
     ProjectSelectedWindowResultBinding,
 )
 from pietto._project.project_scalar_bindings import (
-    ProjectJoinedScalarBindingEnvironment,
     resolve_project_joined_scalar_reference,
 )
 from pietto._project.project_scalar_namespaces import (
@@ -231,6 +233,7 @@ from pietto._project.project_scalar_namespaces import (
     ProjectNonConcreteJoinedLetNamespaces,
     ProjectNonConcreteJoinedNamespaceExpression,
     analyze_project_joined_namespace_expression,
+    refused_let_twin,
     resolve_project_joined_namespace_reference,
 )
 from pietto._project.project_scalar_references import (
@@ -315,8 +318,6 @@ from pietto._project.row_expression_type_facts import (
 )
 from pietto.semantic.group_by import (
     _grouped_order_by_unsupported_diagnostic,
-    _non_grouped_projection_diagnostic,
-    _scalar_grouped_projection_diagnostic,
 )
 from pietto.semantic.model import (
     CheckMode,
@@ -2178,6 +2179,11 @@ class ProjectEffectiveOutputCompletionTerminal:
     current_region: ProjectCurrentJoinRegion | None = field(default=None, repr=False)
     current_inputs: ProjectCurrentJoinInputScope | None = field(
         default=None, repr=False
+    )
+    # The relation analysed past its refused WHERE or `let:` clause, for the
+    # diagnostics of its later clauses only; never an output.
+    twin: ProjectEffectiveOutputCompletionEntry | None = field(
+        default=None, repr=False, compare=False, hash=False
     )
     output: None = field(init=False, default=None)
 
@@ -4346,255 +4352,6 @@ def _joined_final_fields(
     return tuple(completed), None, ()
 
 
-def joined_let_unreached_diagnostics(
-    entry: object,
-    read_types: Mapping[Expression, ValueType] | None = None,
-) -> tuple[Diagnostic, ...]:
-    """`_joined_let_unreached_diagnostics` of a historical joined terminal."""
-
-    if type(entry) is not ProjectEffectiveOutputTerminal or (
-        type(entry.joined_completion) is not ProjectNonConcreteJoinedRowSemantics
-    ):
-        return ()
-    return _joined_let_unreached_diagnostics(
-        entry.joined_completion, entry.owner, read_types
-    )
-
-
-def _joined_let_unreached_diagnostics(
-    semantics: ProjectNonConcreteJoinedRowSemantics,
-    owner: ProjectDeclarationOccurrence,
-    read_types: Mapping[Expression, ValueType] | None = None,
-) -> tuple[Diagnostic, ...]:
-    """The diagnostics of a joined relation whose `let:` clause is not
-    concrete and leaves its WHERE and SELECT items untyped, as a single file
-    reports them: those of the WHERE, then those of the SELECT items as
-    `_unreached_select_item_diagnostics` reports them. Each is typed with the
-    values the clause admits and the type every other binding without an
-    error of its own has as written, one bound to `null` (such as `k = null`)
-    taking its type from where it stands, and with ``read_types``, the
-    owner's typed relation reads. A read of a binding with an error of its own
-    is of unknown type, and a field that does not resolve is an unknown field,
-    as without the error. One that reads a field of several bindings, or a
-    captured field, is left to those."""
-
-    namespaces = semantics.namespaces
-    if type(namespaces) is not ProjectNonConcreteJoinedLetNamespaces:
-        return ()
-    environment = namespaces.binding_environment
-    definition = _derived_definition(owner)
-    known = {
-        **{
-            value.occurrence.binding.name: value.value_type
-            for value in namespaces.admitted_values
-        },
-        **namespaces.unadmitted_value_types,
-    }
-    names = {occurrence.binding.name for occurrence in namespaces.occurrences}
-
-    def own(
-        expression: Expression, *, where: bool, typed: bool = True
-    ) -> list[Diagnostic]:
-        found: list[Diagnostic] = []
-        region = namespaces.binding_environment.region
-        record = select_project_predicate_expression(
-            region.conditions.predicate_expressions
-            if isinstance(region, ProjectCurrentJoinRegion)
-            else (),
-            owner,
-            expression,
-        )
-        if record is not None:
-            expression = record.expression
-            found.extend(record.diagnostics)
-        if not typed:
-            return found
-        if where and contains_semantic_aggregate(expression):
-            found.append(invalid_context_diagnostic(expression, context="where clause"))
-        pending = [expression]
-        captured = False
-        while pending and not captured:
-            node = pending.pop()
-            captured = type(node) is CapturedFieldExpr
-            pending.extend(child_expressions(node))
-        if captured:
-            return found
-        value_types = scalar_read_types_within(expression, read_types)
-        unresolved = False
-        leaves = (
-            scalar_field_reference_leaves(expression)
-            if record is None
-            else record.scalar_references
-        )
-        for leaf in leaves:
-            if type(leaf) is NameExpr and leaf.name in names:
-                continue
-            resolution = resolve_project_joined_scalar_reference(
-                environment,
-                ProjectScalarReferenceOccurrence(
-                    environment=environment.scalar_environment, expression=leaf
-                ),
-            )
-            if resolution.target is not None:
-                value_types[leaf] = resolution.target.value_type
-            elif resolution.status is ProjectModuleCandidateBucketStatus.ABSENT:
-                unresolved = True
-            else:
-                break
-        else:
-            local: list[Diagnostic] = []
-            value_type = infer_row_expression(
-                expression,
-                RowSchema(),
-                value_types,
-                local,
-                report_unknown_name=True,
-                # As `analyze_project_joined_namespace_expression` reports one.
-                field_qualifier="" if unresolved else None,
-                bare_value_types=known,
-                bare_value_expressions=namespaces.written_lets,
-                suppressed_unknown_names=names - set(known),
-                relation_columns=read_types,
-                failed_relationship_calls=() if record is None else record.failed_calls,
-            )
-            owned = {id(d) for d in (() if record is None else record.diagnostics)}
-            found.extend(
-                diagnostic for diagnostic in local if id(diagnostic) not in owned
-            )
-            if (
-                where
-                and not any(item.severity is Severity.ERROR for item in local)
-                and (
-                    bool_diagnostic := semantic_predicates._check_bool_expression(
-                        expression,
-                        context="where clause",
-                        expression_value_types=value_types,
-                        explained=value_type.kind is ValueTypeKind.KNOWN
-                        or unknown_explained(
-                            expression, local, RowSchema(), namespaces.written_lets
-                        ),
-                        row_schema=RowSchema(),
-                        lets=namespaces.written_lets,
-                    )
-                )
-                is not None
-            ):
-                found.append(bool_diagnostic)
-        return found
-
-    where_clause = definition.where_clause
-    return (
-        *(() if where_clause is None else own(where_clause.expression, where=True)),
-        *_unreached_select_item_diagnostics(
-            definition,
-            lambda item, typed: own(item.expression, where=False, typed=typed),
-            environment,
-            names,
-        ),
-    )
-
-
-def _unreached_joined_select_diagnostics(
-    completion: ProjectCompletion,
-    result: ProjectNonConcreteJoinedQualify,
-) -> tuple[Diagnostic, ...]:
-    """The errors of a joined relation's WHERE that is not concrete, then those
-    of its SELECT items, which that WHERE leaves unreached, as
-    `_unreached_select_item_diagnostics` reports them, typed as the output
-    would be. Every other stage keeps its own diagnostics."""
-
-    aggregation = result.window_stage.input_aggregation
-    row_filter = aggregation.input_filter
-    if type(row_filter) is not ProjectNonConcreteJoinedRowFilter:
-        return ()
-    owner = row_filter.entry.owner
-    definition = _derived_definition(owner)
-    read_types = _semantic_facts(completion, owner).scalar_read_types
-    namespace = row_filter.namespace
-    return (
-        *row_filter.diagnostics,
-        *_unreached_select_item_diagnostics(
-            definition,
-            lambda item, typed: (
-                analyze_project_joined_namespace_expression(
-                    namespace, item.expression, read_types=read_types
-                ).diagnostics
-                if typed
-                else ()
-            ),
-            namespace.binding_environment,
-            {value.occurrence.binding.name for value in namespace.let_values},
-        ),
-    )
-
-
-def _unreached_select_item_diagnostics(
-    definition: TableDef | QueryDef,
-    errors: Callable[[SelectItem, bool], Iterable[Diagnostic]],
-    environment: ProjectJoinedScalarBindingEnvironment,
-    let_names: Collection[str],
-) -> tuple[Diagnostic, ...]:
-    """The diagnostics of the SELECT items of a joined relation whose WHERE
-    or `let:` clause is not concrete and leaves them unreached, as
-    `_select_item_diagnostics` reports them. ``errors(item, typed)`` are the
-    item's errors, its own read errors included only when ``typed``. An item
-    is typed unless it is a window or, with GROUP BY, an aggregate or a
-    Collect read; with aggregates and no GROUP BY, none is. The callers'
-    ``errors`` differ: after a failing WHERE the concrete `let:` namespace
-    analyses an item; after a failing `let:` there is none, so an item is
-    typed with the values the clause admits. A field read resolves in
-    ``environment``, a bare name in ``let_names`` being no field read.
-
-    With GROUP BY, an item that repeats no earlier output name reports as in
-    a single file (`group_by.project_grouped_schema`): a field read without
-    errors of its own is PIE-S2318 unless it reads a GROUP BY key, and any
-    other scalar is PIE-S2319 beside its own errors, in single-file order. A
-    field read is left alone while a GROUP BY key reads no one field. Any
-    other item that repeats no name keeps the order of its own errors, which
-    for a call such as `abs(rows.nosuch, 1)` is not the single-file one."""
-
-    def field_of(
-        expression: NameExpr | DottedNameExpr,
-    ) -> ProjectScalarEnvironmentField | None:
-        if type(expression) is NameExpr and expression.name in let_names:
-            return None
-        return resolve_project_joined_scalar_reference(
-            environment,
-            ProjectScalarReferenceOccurrence(
-                environment=environment.scalar_environment, expression=expression
-            ),
-        ).target
-
-    mode = _mode(definition)
-    clause = definition.group_by_clause
-    keys = () if clause is None else tuple(field_of(item.key) for item in clause.items)
-
-    def own(_: int, item: SelectItem, repeated: bool) -> tuple[Diagnostic, ...]:
-        expression = item.expression
-        typed = type(expression) is not WindowExpr and (
-            mode is ProjectJoinedAggregationMode.ABSENT
-            or mode is ProjectJoinedAggregationMode.GROUPED
-            and type(expression) is not CollectRelationExpr
-            and not contains_semantic_aggregate(expression)
-        )
-        found = tuple(errors(item, typed))
-        if not typed or repeated or mode is ProjectJoinedAggregationMode.ABSENT:
-            return found
-        if not isinstance(expression, (NameExpr, DottedNameExpr)):
-            return tuple(
-                sorted(
-                    (*found, _scalar_grouped_projection_diagnostic(expression)),
-                    key=_diagnostic_order,
-                )
-            )
-        field = None if found else field_of(expression)
-        if field is None or any(key is None or key is field for key in keys):
-            return found
-        return (_non_grouped_projection_diagnostic(expression),)
-
-    return _select_item_diagnostics(definition.select_items, own)
-
-
 def _repeated_joined_select_diagnostics(
     completion: ProjectCompletion,
     result: ProjectConcreteJoinedQualify,
@@ -4718,10 +4475,8 @@ def _select_item_diagnostics(
     SELECT item, with PIE-S2305 at an item that repeats an earlier output
     name, as a single file reports them: a repeated item's as
     `_repeated_item_diagnostics` gives them, and every other item's in the
-    order ``own`` gives them. Of the callers,
-    `_repeated_joined_select_diagnostics` gives each item's errors sorted;
-    `_unreached_select_item_diagnostics` sorts only a grouped scalar item's,
-    and every other item keeps the order of its analysis."""
+    order ``own`` gives them; `_repeated_joined_select_diagnostics` gives
+    each item's errors sorted."""
 
     outputs: set[str] = set()
     found: list[Diagnostic] = []
@@ -5189,9 +4944,11 @@ def mixed_aggregate_diagnostics(
     aggregate's JOIN fan-out (PIE-S2381), and reports only that read's error
     there. ``read_types`` is the owner's typed relation reads, taken by the
     caller under the guard the joined WHERE (`build_project_joined_row_filter`)
-    and `joined_let_unreached_diagnostics` take them under: None unless the
-    owner has exactly one semantic fact, so these reads are typed as that
-    WHERE's are. tests/test_semantic_join_grouping.py compares both over the
+    takes them under: None unless the owner has exactly one semantic fact, so
+    these reads are typed as that WHERE's are. Past a refused WHERE or `let:`
+    clause (a twin, `_twin_output`), a refused binding is no input field
+    where PIE-S2329 refuses it, and the refused clause's failing reads fail
+    here too. tests/test_semantic_join_grouping.py compares both over the
     same text.
     """
 
@@ -5218,7 +4975,22 @@ def mixed_aggregate_diagnostics(
         }
     }
     found: list[Diagnostic] = []
-    analyses: list[ProjectJoinedNamespaceExpressionResult] = []
+    # A refused WHERE or `let:` binding reports its own errors, and its reads
+    # fail as others do.
+    bound = tuple(
+        analyze_project_joined_namespace_expression(
+            namespace, namespace.occurrences[ordinal].expression, read_types
+        )
+        for ordinal in sorted(namespace.refused)
+    )
+    analyses: list[ProjectJoinedNamespaceExpressionResult] = [
+        *(
+            ()
+            if input_filter.refused is None
+            else (input_filter.refused.expression_analysis,)
+        ),
+        *bound,
+    ]
     failed: set[SourceLocation] = set()
 
     def fails(analysis: ProjectJoinedNamespaceExpressionResult) -> bool:
@@ -5302,9 +5074,16 @@ def mixed_aggregate_diagnostics(
                 if repeats
                 else analysis.diagnostics
             )
+    # A binding without an error of its own is inlined as written (`k = None`).
     lets = {
-        value.occurrence.binding.name: value.normalized_expression
-        for value in namespace.let_values
+        **{
+            name: (namespace.written_lets or {})[name]
+            for name in namespace.unadmitted_types
+        },
+        **{
+            value.occurrence.binding.name: value.normalized_expression
+            for value in namespace.let_values
+        },
     }
     if predicate is not None:
         found.extend(
@@ -5316,19 +5095,39 @@ def mixed_aggregate_diagnostics(
             if diagnostic.location not in failed
         )
 
+    def nothing(analysis: ProjectJoinedNamespaceExpressionResult) -> set[str]:
+        """The names ``analysis`` reads that resolve to nothing."""
+
+        return {
+            reference.name
+            for resolution in analysis.resolutions
+            if type(resolution) is ProjectScalarReferenceResolution
+            and resolution.target is None
+            and resolution.status is ProjectModuleCandidateBucketStatus.ABSENT
+            and type(reference := resolution.reference.expression) is NameExpr
+        }
+
+    # As in a single file, a key reads a binding refused for its value as
+    # written, and what that value reads resolves as the key's own reads do.
+    order_lets = {**namespace.written_let_expressions, **lets}
+    unbound = {name for analysis in bound for name in nothing(analysis)}
+
     def resolve(key: Expression) -> tuple[Mapping[str, Expression], set[str]]:
         ambiguity = _joined_order_output_ambiguity(namespace, definition, key)
         if ambiguity is not None:
             found.append(ambiguity)
-            return lets, set()
+            return order_lets, set()
         analysis = analyze_project_joined_namespace_expression(
             namespace, key, read_types
         )
         analyses.append(analysis)
+        # A name that PIE-S2329 refused reads the field it shadows, if any,
+        # and never a SELECT output.
         name = (
             key.name
             if type(key) is NameExpr
-            and key.name not in lets
+            and key.name not in order_lets
+            and key.name not in namespace.rejected
             and type(analysis) is ProjectNonConcreteJoinedNamespaceExpression
             and _joined_fallback_is_absent(analysis)
             else None
@@ -5338,7 +5137,7 @@ def mixed_aggregate_diagnostics(
             for selected in definition.select_items
             if name is not None and _projection_output_name(selected) == name
         )
-        key_lets: Mapping[str, Expression] = lets
+        key_lets: Mapping[str, Expression] = order_lets
         if (
             name is not None
             and len(outputs) == 1
@@ -5349,20 +5148,13 @@ def mixed_aggregate_diagnostics(
             # the output's errors stand at its SELECT item, and PIE-S2380
             # inlines the output, whose names that read nothing are no input
             # fields.
-            key_lets = {**lets, name: outputs[0]}
+            key_lets = {**order_lets, name: outputs[0]}
             analysis = analyze_project_joined_namespace_expression(
                 namespace, outputs[0], read_types
             )
         elif len(outputs) < 2:
             found.extend(analysis.diagnostics)
-        return key_lets, {
-            reference.name
-            for resolution in analysis.resolutions
-            if type(resolution) is ProjectScalarReferenceResolution
-            and resolution.target is None
-            and resolution.status is ProjectModuleCandidateBucketStatus.ABSENT
-            and type(reference := resolution.reference.expression) is NameExpr
-        }
+        return key_lets, nothing(analysis) | unbound
 
     for key in keys:
         # The relation has an aggregate, as its PIE-S2312 says.
@@ -5437,8 +5229,9 @@ def _mixed_qualify_diagnostics(
             for value in namespace.let_values
         },
         let_expressions=lets,
-        # The joined `let:` stage is concrete only without errors.
-        rejected_lets=set(),
+        # The bindings a refused `let:` clause does not admit; one without an
+        # error of its own is still typed as written (`lets`).
+        rejected_lets=set(namespace.refused_names),
         output_types={
             name: item_types.get(ordinal, _UNKNOWN_VALUE_TYPE)
             for ordinal, name in enumerate(names)
@@ -6368,6 +6161,7 @@ def _terminal(
     upstream_entry: ProjectEffectiveOutputCompletionEntry | None = None,
     current_region: ProjectCurrentJoinRegion | None = None,
     current_inputs: ProjectCurrentJoinInputScope | None = None,
+    twin: ProjectEffectiveOutputCompletionEntry | None = None,
 ) -> ProjectEffectiveOutputCompletionTerminal:
     if current_region is None and joined_qualify is not None:
         current_region = _current_region_for_result(joined_qualify)
@@ -6383,6 +6177,7 @@ def _terminal(
         diagnostics=diagnostics,
         current_region=current_region,
         current_inputs=current_inputs,
+        twin=twin,
     )
 
 
@@ -7108,6 +6903,7 @@ def _complete_joined_output(
     result: ProjectJoinedQualifyResult,
 ) -> ProjectCompletedEffectiveOutput | ProjectEffectiveOutputCompletionTerminal:
     if type(result) is ProjectNonConcreteJoinedQualify:
+        row_filter = result.window_stage.input_aggregation.input_filter
         return _terminal(
             base_entry=base_entry,
             reason=(
@@ -7116,10 +6912,14 @@ def _complete_joined_output(
             blocker=result,
             diagnostics=(
                 *result.diagnostics,
-                *_unreached_joined_select_diagnostics(completion, result),
                 *_repeated_aggregated_select_diagnostics(completion, result),
             ),
             joined_qualify=result,
+            twin=(
+                _twin_output(completion, base_entry, refused_where_twin(row_filter))
+                if type(row_filter) is ProjectNonConcreteJoinedRowFilter
+                else None
+            ),
         )
     if type(result) is not ProjectConcreteJoinedQualify:
         raise TypeError("Joined completion requires one exact Slice-11 variant.")
@@ -7193,6 +6993,62 @@ def _complete_joined_output(
         ordering=cast(ProjectRelationOrdering | None, ordering),
         limit=cast(ProjectRelationLimit | None, limit),
         dependencies=base_entry.dependencies,
+    )
+
+
+def _twin_output(
+    completion: ProjectCompletion,
+    base_entry: ProjectEffectiveOutputTerminal,
+    row_filter: ProjectJoinedRowFilterResult,
+) -> ProjectEffectiveOutputCompletionEntry:
+    """The relation completed from ``row_filter``, a filter of its refused
+    WHERE's or `let:` clause's twin, for the diagnostics of its later stages
+    only: its own terminal keeps the refusal and emits nothing."""
+
+    filters = ProjectJoinedRowFilterSet(
+        completion=completion,
+        results=(row_filter,),
+        current_semantics=row_filter.current_semantics,
+    )
+    return _complete_joined_output(
+        completion=completion,
+        base_entry=base_entry,
+        result=build_project_joined_tail(filters).results[0],
+    )
+
+
+def joined_let_twin(
+    completion: ProjectCompletion, entry: object
+) -> ProjectEffectiveOutputCompletionEntry | None:
+    """`_let_twin_output` of a historical joined terminal."""
+
+    if type(entry) is not ProjectEffectiveOutputTerminal or (
+        type(entry.joined_completion) is not ProjectNonConcreteJoinedRowSemantics
+    ):
+        return None
+    return _let_twin_output(completion, entry, entry.joined_completion)
+
+
+def _let_twin_output(
+    completion: ProjectCompletion,
+    base_entry: ProjectEffectiveOutputTerminal,
+    semantics: ProjectNonConcreteJoinedRowSemantics,
+) -> ProjectEffectiveOutputCompletionEntry | None:
+    """`_twin_output` past a refused `let:` clause (`refused_let_twin`); None
+    when the joined row has no concrete lineage either."""
+
+    namespaces = semantics.namespaces
+    if type(namespaces) is not ProjectNonConcreteJoinedLetNamespaces:
+        return None
+    twin = build_project_joined_row_semantics(
+        namespaces=refused_let_twin(namespaces), attribution=semantics.attribution
+    )
+    if type(twin) is not ProjectConcreteJoinedRowSemantics:
+        return None
+    return _twin_output(
+        completion,
+        base_entry,
+        build_project_joined_row_filter(completion, base_entry, current_semantics=twin),
     )
 
 
@@ -8546,20 +8402,12 @@ class _CurrentJoinBuild:
             raise TypeError("Current row source lost its exact semantic result.")
         self.readiness.append(readiness)
         if isinstance(readiness, ProjectNonConcreteJoinedRowSemantics):
-            unreached = _joined_let_unreached_diagnostics(
-                readiness,
-                base_entry.owner,
-                _semantic_facts(self.completion, base_entry.owner).scalar_read_types,
-            )
             return _terminal(
                 base_entry=base_entry,
                 reason=ProjectEffectiveOutputCompletionTerminalReason.CURRENT_JOIN_TAIL_NON_CONCRETE,
                 blocker=readiness,
-                # The `let:` clause's own diagnostics come first.
-                diagnostics=(
-                    (*readiness.namespaces.diagnostics, *unreached) if unreached else ()
-                ),
                 current_region=region,
+                twin=_let_twin_output(self.completion, base_entry, readiness),
             )
         row_filter = build_project_joined_row_filter(
             self.completion, base_entry, current_semantics=readiness

@@ -804,6 +804,8 @@ def _analyze_operands(
     references: list[ProjectQualifyReferenceResolution] = []
     hidden: list[ProjectHiddenWindowComputationResult] = []
     diagnostics: list[Diagnostic] = []
+    # A read of a refused binding reports nothing.
+    refused = stage.input_aggregation.input_filter.namespace.refused_names
     for operand in _qualify_operands(clause.expression):
         if type(operand) is WindowExpr:
             attempt = analyze_hidden_project_window_computation(stage, operand)
@@ -820,7 +822,9 @@ def _analyze_operands(
             ),
         )
         references.append(resolution)
-        if resolution.target is None:
+        if resolution.target is None and not (
+            type(operand) is NameExpr and operand.name in refused
+        ):
             diagnostics.append(_reference_diagnostic(resolution))
     return tuple(references), tuple(hidden), tuple(diagnostics)
 

@@ -1119,11 +1119,9 @@ def _analyze_site(
         prepare_inputs=prepare_inputs,
         aggregate_windows_admitted=True,
         computed_let_names=computed_let_names(
-            {
-                value.occurrence.binding.name: value.occurrence.expression
-                for value in namespace.aggregation.input_filter.namespace.let_values
-            }
+            namespace.aggregation.input_filter.namespace.written_let_expressions
         ),
+        erroneous_lets=namespace.aggregation.input_filter.namespace.refused_names,
     )
     _report_ambiguous_reads(diagnostics, resolutions)
     if nested:

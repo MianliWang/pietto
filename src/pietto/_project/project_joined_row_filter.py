@@ -200,6 +200,11 @@ class ProjectConcreteJoinedRowFilter:
     preservation: ProjectJoinedRowFilterPreservationWitness
     diagnostics: tuple[Diagnostic, ...] = ()
     retention_effects: tuple[ProjectJoinedRowRetentionEffect, ...] = ()
+    # The refused WHERE this filter stands in for (`refused_where_twin`),
+    # which the later stages analyse past for their diagnostics only.
+    refused: ProjectNonConcreteJoinedRowFilter | None = field(
+        default=None, repr=False, compare=False, hash=False
+    )
     joined_semantics: ProjectConcreteJoinedRowSemantics = field(
         init=False,
         repr=False,
@@ -227,10 +232,18 @@ class ProjectConcreteJoinedRowFilter:
             diagnostic.severity is Severity.ERROR for diagnostic in self.diagnostics
         ):
             raise ValueError("Concrete joined filtering forbids blocking diagnostics.")
+        if self.refused is not None and (
+            self.kind is not ProjectJoinedRowFilterKind.ABSENT
+            or type(self.refused) is not ProjectNonConcreteJoinedRowFilter
+            or self.refused.entry is not self.entry
+            or self.refused.joined_semantics is not joined
+            or self.refused.where_clause is not definition.where_clause
+        ):
+            raise ValueError("A WHERE twin stands in for its exact refused WHERE.")
         if self.kind is ProjectJoinedRowFilterKind.ABSENT:
             if any(
                 (
-                    definition.where_clause is not None,
+                    definition.where_clause is not None and self.refused is None,
                     self.where_clause is not None,
                     self.expression_analysis is not None,
                     bool(self.diagnostics),
@@ -382,6 +395,26 @@ class ProjectNonConcreteJoinedRowFilter:
 type ProjectJoinedRowFilterResult = (
     ProjectConcreteJoinedRowFilter | ProjectNonConcreteJoinedRowFilter
 )
+
+
+def refused_where_twin(
+    refused: ProjectNonConcreteJoinedRowFilter,
+) -> ProjectConcreteJoinedRowFilter:
+    """The filter of the joined rows that a refused WHERE would filter, which
+    the later stages analyse for their own diagnostics, as a single file
+    checks the rest of a relation whose WHERE has an error. It retains the
+    refused WHERE, which emits nothing: its relation stays refused."""
+
+    joined = refused.joined_semantics
+    return ProjectConcreteJoinedRowFilter(
+        completion=refused.completion,
+        entry=refused.entry,
+        current_semantics=joined,
+        kind=ProjectJoinedRowFilterKind.ABSENT,
+        namespace=refused.namespace,
+        preservation=ProjectJoinedRowFilterPreservationWitness(joined_semantics=joined),
+        refused=refused,
+    )
 
 
 def build_project_joined_row_filter(

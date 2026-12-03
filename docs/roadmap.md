@@ -631,8 +631,8 @@ and implement them later:
   each form with reviewed SQL and a real-database run. The forms of D76.03
   stay refused, and MySQL FULL JOIN stays an approved non-support.
 
-These ARCHITECTURE_DECISIONs have no phase yet; the first two are inputs of
-the editor latency budget:
+These ARCHITECTURE_DECISIONs have no phase yet; both are inputs of the
+editor latency budget:
 
 - Linear project analysis of layered JOIN DAGs. When each relation JOINs the
   relation before it and the one before that, a project's check time still
@@ -644,13 +644,12 @@ the editor latency budget:
 - Sharing functional-dependency structure across JOIN steps (PMS-6). Every
   JOIN step still images every FD of its inputs, so the cost grows faster than
   the JOIN count; on 2026-11-04 the owner did not adopt the proposed sharing.
-- The F5 and F7 residuals: project joined aggregation analysis beside a
-  refused WHERE or `let:` binding, and the SELECT and ORDER BY diagnostics
-  after a failing JOIN `where` or `let:`; the
-  [0.1.8 release notes](release-notes.md#project-mode-quality-public-alpha-release-notes--018)
-  list them. The other differences listed there, such as the order of some
-  diagnostics, the severity of PIE-S2304 and ORDER BY keys after a SELECT
-  error, have no scheduled home.
+
+The differences from a single file that the
+[0.1.8 release notes](release-notes.md#project-mode-quality-public-alpha-release-notes--018)
+list without a refused or failing `where` or `let:`, such as the order of some
+diagnostics, the severity of PIE-S2304 and ORDER BY keys after a SELECT error,
+have no scheduled home.
 
 The other [known limitations of 0.1.7](release-notes.md#known-limitations)
 have no scheduled home yet.

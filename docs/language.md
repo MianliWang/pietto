@@ -1313,11 +1313,11 @@ aggregate with another projection, a window included, and whose aggregates
 have no error of their own reports PIE-S2312,
 the errors of its other SELECT items and QUALIFY and the errors of each key as
 above, in a single file and in a project (see PIE-S2312 and PIE-S2380 in the
-[diagnostics](spec/diagnostics.md)), except that a project relation whose
+[diagnostics](spec/diagnostics.md)), also where a project relation's
 `let:` clause or WHERE is refused, such as by a `let` name that is also a
-SELECT output name (PIE-S2329), by an unknown or ambiguous field in a `let` value or WHERE or by a type error in WHERE, still reports only that refusal and the
-PIE-S2305 of a repeated output name, a known limitation that the PIE-S2312
-row lists case by case.
+SELECT output name (PIE-S2329), by an unknown or ambiguous field in a `let`
+value or WHERE or by a type error in WHERE: it reports them beside that
+refusal, as a single file does.
 A grouped key stays PIE-S2321. When a SELECT item would capture a key that is
 a bare input field once `let` names and SELECT output names are inlined (an
 output of the same name, which MySQL compares case-insensitively, or any
@@ -6341,12 +6341,11 @@ A project refuses such an aggregate with PIE-S2333 at the relation, naming
 the JOINs that PIE-S2381 names. A JOIN relation that also mixes an aggregate
 with another projection without GROUP BY (PIE-S2312) reports PIE-S2381 at
 each refused aggregate after that PIE-S2312 instead, in a project as in a
-single file, except where the project relation's `let:` clause or WHERE is
-refused: it then reports neither PIE-S2312 nor PIE-S2381 (a known limitation;
-see PIE-S2312 in the [diagnostics](spec/diagnostics.md)). Neither a single
-file nor a project reports that PIE-S2381 when a SELECT item, a window,
-QUALIFY or an ORDER BY key reads a name that several inputs have (PIE-S2335)
-or a dotted name of no field (PIE-S2102).
+single file, also beside a refused `let:` clause or WHERE (see PIE-S2312
+in the [diagnostics](spec/diagnostics.md)). Neither a single file nor a
+project reports that PIE-S2381 when a SELECT item, a window, QUALIFY, an
+ORDER BY key, or a refused WHERE or `let` value reads a name that several
+inputs have (PIE-S2335) or a dotted name of no field (PIE-S2102).
 
 The bounded RIGHT/FULL proof starts only when each left row has at most one
 RHS match. A RIGHT or FULL JOIN can then keep unmatched right rows beside an
@@ -6828,9 +6827,8 @@ rows, is the same PIE-S2103 as in a single file (`a query with aggregates and
 no GROUP BY admits no hidden QUALIFY window`), at the call. A project
 relation with JOIN inputs that mixes an aggregate with another projection
 without GROUP BY (PIE-S2312) checks its QUALIFY by the single-file rules
-above beside that error, unless its `let:` clause or WHERE is refused, when
-it reports only that refusal (a known limitation; see PIE-S2312 in the
-[diagnostics](spec/diagnostics.md)).
+above beside that error, also beside a refused `let:` clause or WHERE (see
+PIE-S2312 in the [diagnostics](spec/diagnostics.md)).
 
 An EXPLICIT_MODULES QUALIFY requires at least one selected or hidden window
 computation. A single-file QUALIFY has no corresponding window-presence gate,

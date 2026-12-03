@@ -756,13 +756,14 @@ def _analyze_aggregate_window_computation(
     computed: frozenset[str] | None = None,
     prepare_inputs: Callable[[WindowExpr], None] | None = None,
     key_lets: Mapping[str, Expression] | None = None,
+    erroneous_lets: frozenset[str] = frozenset(),
 ) -> AggregateWindowComputation | WindowComputationUnsupported:
     """Admit one aggregate using the ordinary aggregate signature contract.
 
     ``computed`` names the `let:` bindings whose value is no field, when no
     ``let_expressions`` give them; ``prepare_inputs`` sees the effective
     expression of an admitted shape, as `analyze_window_computation` does;
-    ``key_lets`` as for ``analyze_window_computation``.
+    ``key_lets`` and ``erroneous_lets`` as for ``analyze_window_computation``.
     """
 
     name = semantic_aggregate_call_name(expression.call)
@@ -851,7 +852,7 @@ def _analyze_aggregate_window_computation(
         allow_aggregate_projection=True,
         bare_value_types=aggregate_bare_value_types,
         bare_value_expressions=let_expressions,
-        suppressed_unknown_names=None,
+        suppressed_unknown_names=set(erroneous_lets) or None,
         type_expansions=type_expansions,
         relation_columns=None,
     )
@@ -863,11 +864,8 @@ def _analyze_aggregate_window_computation(
             expression.call,
             input_schema,
             let_expressions or {},
-            (
-                let_expressions.erroneous
-                if type(let_expressions) is LetValues
-                else set()
-            ),
+            (let_expressions.erroneous if type(let_expressions) is LetValues else set())
+            | erroneous_lets,
         )
         if explained:
             return WindowComputationUnsupported(
@@ -1036,6 +1034,7 @@ def analyze_window_computation(
     aggregate_windows_admitted: bool = False,
     let_value_types: Mapping[str, ValueType] | None = None,
     let_expressions: Mapping[str, Expression] | None = None,
+    erroneous_lets: frozenset[str] = frozenset(),
 ) -> (
     WindowComputationAnalysis
     | AggregateWindowComputation
@@ -1052,7 +1051,11 @@ def analyze_window_computation(
     an aggregate window analyzed, as a project's hidden or joined window,
     reading direct fields only; and only where this relation context admits
     windows (no ``admission_failure``) does a refused aggregate window name
-    the admitted ones.
+    the admitted ones. An aggregate window's argument that reads a name in
+    ``erroneous_lets`` (`let:` bindings that are no value and that no
+    ``let_expressions`` give, a project JOIN relation's refused ones) is
+    refused without an error of its own, as a read of an erroneous binding
+    is.
     """
 
     if type(expression) is not WindowExpr:
@@ -1106,6 +1109,7 @@ def analyze_window_computation(
             computed=computed_let_names,
             prepare_inputs=prepare_inputs,
             key_lets=key_lets,
+            erroneous_lets=erroneous_lets,
         )
 
     advance_policy = _ranking_policy(expression)

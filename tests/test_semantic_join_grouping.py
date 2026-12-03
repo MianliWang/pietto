@@ -24,6 +24,10 @@ from pietto._project.project_completed_semantics import (
     ProjectConcreteCompletedSemanticResult,
     build_project_completed_semantic_result,
 )
+from pietto._project.project_final_outputs import (
+    ProjectCompletedEffectiveOutput,
+    ProjectEffectiveOutputCompletionTerminal,
+)
 from pietto.ast_nodes import DottedNameExpr, QueryDef
 from pietto.errors import Diagnostic, Severity
 from pietto.parser_api import parse_source
@@ -4787,9 +4791,9 @@ def test_a_mixed_aggregate_join_reports_its_other_items_as_a_single_file_does(
     bare name makes the key read nothing. A key that names a window output is
     an unknown field, and one that names an output that two items share reads
     neither. A `let` name that is also a SELECT output (PIE-S2329), or a
-    `let` value or WHERE with an error of its own, stops a project relation
-    before its aggregates instead
-    (test_a_mixed_aggregate_join_with_a_let_or_where_error_stops_before_its_aggregates)."""
+    `let` value or WHERE with an error of its own, reports these beside its
+    own error
+    (test_a_mixed_aggregate_join_with_a_let_or_where_error_reports_what_a_single_file_reports)."""
 
     text = _MIXED_FANOUT.format(kind=kind, select=select, order=order)
     assert _mixed_parity_codes(tmp_path, text) == list(expected)
@@ -5179,7 +5183,7 @@ def test_a_mixed_aggregate_join_names_no_window_aggregates_it_refuses(
         "where_type_error",
     ),
 )
-def test_a_mixed_aggregate_join_with_a_let_or_where_error_stops_before_its_aggregates(
+def test_a_mixed_aggregate_join_with_a_let_or_where_error_reports_what_a_single_file_reports(
     tmp_path: Path,
     kind: str,
     clauses: str,
@@ -5187,22 +5191,410 @@ def test_a_mixed_aggregate_join_with_a_let_or_where_error_stops_before_its_aggre
     order: str,
     single_codes: tuple[str, ...],
 ) -> None:
-    """Pins pre-existing behaviour, unchanged from 0.1.7 (4c8348a4): the known
-    limitation of the PIE-S2312 row of docs/spec/diagnostics.md. A project JOIN
-    relation that mixes an aggregate with another projection builds no joined
-    aggregation once its `let:` clause (a `let` name that is also a SELECT
-    output, PIE-S2329, or a `let` value with an error) or its WHERE is
-    refused, so it reports what a single file reports there without PIE-S2312
-    and PIE-S2381, with the same messages and positions. The later
-    architecture item "project joined aggregation analysis beside a refused
-    WHERE/let binding" turns this into parity."""
+    """A project JOIN relation that mixes an aggregate with another projection
+    keeps analysing its joined aggregation once its `let:` clause (a `let`
+    name that is also a SELECT output, PIE-S2329, or a `let` value with an
+    error) or its WHERE is refused, as a single file does: PIE-S2312, and
+    PIE-S2381 unless a read of the refused clause fails (a name several
+    inputs have, a dotted name of no field), with the same messages,
+    positions and order."""
 
     text = _WINDOW_MIXED.format(kind=kind, lets=clauses, select=select, order=order)
+    assert _mixed_parity_codes(tmp_path, text) == list(single_codes)
+
+
+# A JOIN relation whose `let:` clause or WHERE is refused, the clause and its
+# later clauses as a single file checks them.
+_REFUSED_CLAUSE_PARITY = (
+    (
+        "    let z = o.nosuch\n",
+        "        k = items.id\n        v = o.id",
+        "    order by items.id, nosuch\n",
+        ("PIE-S2102", "PIE-S2102"),
+    ),
+    (
+        "    where id > 1\n",
+        "        k = items.id\n        v = o.id",
+        "    order by o.nosuch\n",
+        ("PIE-S2335", "PIE-S2102"),
+    ),
+    (
+        "    where items.cat + 1 > 0\n",
+        "        k = items.id\n        v = o.id",
+        "    order by items.cat + 1\n",
+        ("PIE-S2105", "PIE-S2105"),
+    ),
+    (
+        "    let z = o.nosuch\n",
+        "        k = items.id\n        w = row_number() window(order by z)",
+        "",
+        ("PIE-S2102", "PIE-S2102"),
+    ),
+    (
+        "    where nosuch > 1\n",
+        "        k = items.id\n        w = lag(nosuch) window(order by id)",
+        "",
+        ("PIE-S2102", "PIE-S2335"),
+    ),
+    (
+        "    let z = id\n",
+        "        n = sum(o.nosuch)",
+        "",
+        ("PIE-S2335", "PIE-S2102"),
+    ),
+    ("    where count() > 1\n", "        n = sum(id)", "", ("PIE-S2308", "PIE-S2335")),
+    (
+        "    let z = o.nosuch\n",
+        "        k = items.id\n        v = z + 1",
+        "    order by z\n",
+        ("PIE-S2102",),
+    ),
+    (
+        "    let z = o.nosuch\n",
+        "        k = items.id\n        w = row_number() window(order by items.id)",
+        "    qualify z > 1\n",
+        ("PIE-S2102",),
+    ),
+    (
+        "    let z = o.nosuch\n",
+        "        k = items.id\n        n = count()",
+        "    order by z\n",
+        ("PIE-S2102", "PIE-S2312", "PIE-S2380"),
+    ),
+    (
+        "    let z = o.nosuch\n",
+        "        k = items.id\n        n = sum(z)",
+        "",
+        ("PIE-S2102",),
+    ),
+    (
+        "    let z = o.nosuch\n",
+        "        k = z\n        n = sum(items.price)",
+        "    order by k\n",
+        ("PIE-S2102", "PIE-S2312", "PIE-S2380"),
+    ),
+    (
+        "    let z = o.nosuch\n    group by items.id\n",
+        "        k = items.id\n        n = sum(o.nosuch)",
+        "",
+        ("PIE-S2102", "PIE-S2102"),
+    ),
+    (
+        "    where nosuch > 1\n    group by items.id\n",
+        "        k = items.id\n        n = count()",
+        "    order by o.id\n",
+        ("PIE-S2102", "PIE-S2321"),
+    ),
+    (
+        "    let z = o.nosuch\n    group by items.id\n",
+        "        k = items.id\n        v = z\n        n = count()",
+        "",
+        ("PIE-S2102", "PIE-S2102"),
+    ),
+    (
+        "    let z = o.nosuch\n    group by items.id\n",
+        "        k = items.id\n        x = z + nosuch\n        n = count()",
+        "",
+        ("PIE-S2102", "PIE-S2319", "PIE-S2102"),
+    ),
+    (
+        "    where nosuch\n    group by items.id\n",
+        "        k = items.id + 1\n        n = count()",
+        "",
+        ("PIE-S2102",),
+    ),
+    (
+        "    group by items.id\n",
+        "        k = items.id\n        p = p\n        n = count()",
+        "",
+        ("PIE-S2329",),
+    ),
+    (
+        "    where id > 1\n",
+        "        p = o.id",
+        "",
+        ("PIE-S2329", "PIE-S2335"),
+    ),
+    (
+        "",
+        "        p = o.id\n        w = lag(p) window(order by items.id)",
+        "",
+        ("PIE-S2329",),
+    ),
+    (
+        "    group by p\n",
+        "        p = o.id\n        n = count()",
+        "",
+        ("PIE-S2329", "PIE-S2318"),
+    ),
+    (
+        "    let z = o.nosuch\n    let y = z + 1\n",
+        "        k = items.id\n        w = row_number() window(order by y)",
+        "",
+        ("PIE-S2102", "PIE-S2103"),
+    ),
+    (
+        "    let z = o.nosuch\n    let y = z\n",
+        "        k = items.id\n        w = row_number() window(order by y)",
+        "",
+        ("PIE-S2102", "PIE-S2102"),
+    ),
+    (
+        "    let z = o.nosuch\n    let y = z + 1\n    group by items.id\n",
+        "        k = items.id\n        v = y\n        n = count()",
+        "",
+        ("PIE-S2102", "PIE-S2102"),
+    ),
+    (
+        "    let z = items.cat + 1\n    group by z\n",
+        "        k = z\n        n = count()",
+        "",
+        ("PIE-S2105", "PIE-S2102"),
+    ),
+    (
+        "    let z = o.nosuch\n",
+        "        k = items.id\n        w = sum(z) window(order by o.id)",
+        "",
+        ("PIE-S2102",),
+    ),
+    (
+        "    let z = o.nosuch\n",
+        "        k = items.id\n        w = row_number() window(order by items.id)",
+        "    qualify max(z) window(order by items.id) > 1\n",
+        ("PIE-S2102",),
+    ),
+    (
+        "    let z = o.nosuch\n",
+        "        k = items.id\n        b = any(x.id == z for x in orders)",
+        "",
+        ("PIE-S2102",),
+    ),
+    (
+        "    let k0 = None\n    let z = o.nosuch\n    group by items.id\n",
+        "        k = items.id\n        v = k0\n        n = count()",
+        "",
+        ("PIE-S2102", "PIE-S2102"),
+    ),
+    (
+        "    let k0 = None\n    let z = o.nosuch\n    group by k0\n",
+        "        k = k0\n        n = count()",
+        "",
+        ("PIE-S2102", "PIE-S2102"),
+    ),
+    (
+        "    let k0 = None\n    where nosuch > 1\n",
+        "        k = items.id\n        n = count()",
+        "    order by k0\n",
+        ("PIE-S2102", "PIE-S2312", "PIE-S2380"),
+    ),
+    (
+        "    let k0 = None\n    let z = o.nosuch\n",
+        "        k = items.id\n        n = count(k0)",
+        "",
+        ("PIE-S2102", "PIE-S2315"),
+    ),
+    (
+        "    let k0 = None\n    let z = o.nosuch\n",
+        "        k = items.id\n        n = count()",
+        "    qualify k0 > 1\n",
+        ("PIE-S2102", "PIE-S2312", "PIE-S2105"),
+    ),
+    (
+        "    let z = nosuch\n",
+        "        k = items.id\n        n = count()",
+        "    order by z\n",
+        ("PIE-S2102", "PIE-S2312"),
+    ),
+    (
+        "    let z = nosuch\n    let y = z\n",
+        "        k = y\n        n = count()",
+        "    order by k\n",
+        ("PIE-S2102", "PIE-S2312"),
+    ),
+    (
+        "    let price = items.price + 1\n",
+        "        k = items.id\n        n = count()",
+        "    order by price\n",
+        ("PIE-S2329", "PIE-S2312", "PIE-S2380"),
+    ),
+)
+
+
+@pytest.mark.parametrize("kind", ("left", "inner"))
+@pytest.mark.parametrize(
+    ("clauses", "select", "order", "single_codes"), _REFUSED_CLAUSE_PARITY
+)
+def test_a_join_with_a_let_or_where_error_checks_its_later_clauses_as_a_single_file_does(
+    tmp_path: Path,
+    kind: str,
+    clauses: str,
+    select: str,
+    order: str,
+    single_codes: tuple[str, ...],
+) -> None:
+    """Past a refused `let:` clause or WHERE, a project JOIN relation reports
+    the errors of its SELECT items, aggregates, windows, QUALIFY and ORDER BY
+    keys that a single file reports, in its order. A binding refused for its
+    value reads nothing: its read reports nothing in a SELECT item, WHERE,
+    QUALIFY, an `any(...)` predicate or the argument of an aggregate or
+    aggregate window, and is an unknown field in a window's keys and as a
+    grouped output; as an ORDER BY key beside an aggregate it is its written
+    value, an input field (PIE-S2380) only when that value reads one. One
+    that PIE-S2329 refuses reads there the field it shadows. One without an
+    error of its own, `k = None`, is read as its written value where a
+    project reads a `let` value
+    (test_a_join_past_a_refused_let_misses_k_none_errors_outside_let_values)."""
+
+    text = _WINDOW_MIXED.format(kind=kind, lets=clauses, select=select, order=order)
+    assert _mixed_parity_codes(tmp_path, text) == list(single_codes)
+
+
+@pytest.mark.parametrize("kind", ("left", "inner"))
+@pytest.mark.parametrize(
+    ("select", "order", "missing"),
+    (
+        (
+            "        k = items.id\n        w = row_number() window(order by items.id)",
+            "    qualify k0 > 1\n",
+            ("PIE-S2105",),
+        ),
+        (
+            "        k = items.id\n        w = sum(k0) window(order by items.id)",
+            "",
+            ("PIE-S2315",),
+        ),
+        (
+            "        k = items.id\n        b = any(x.id == k0 for x in orders)",
+            "",
+            ("PIE-S2105",),
+        ),
+    ),
+)
+def test_a_join_past_a_refused_let_misses_k_none_errors_outside_let_values(
+    tmp_path: Path,
+    kind: str,
+    select: str,
+    order: str,
+    missing: tuple[str, ...],
+) -> None:
+    """Pins a known limitation (docs/release-notes.d/82-f04-f5f7.md): past a
+    refused `let:` clause, a project reads a binding without an error of its
+    own that the clause does not admit (`k0 = None`) as written only where it
+    reads a `let` value. In QUALIFY, an aggregate window's argument and an
+    `any(...)` predicate, which read no such binding in a project, its read
+    reports nothing, where a single file types it as written."""
+
+    text = _WINDOW_MIXED.format(
+        kind=kind,
+        lets="    let k0 = None\n    let z = o.nosuch\n",
+        select=select,
+        order=order,
+    )
     single, project = _mixed_rows(tmp_path, text)
-    assert [item[0] for item in single] == list(single_codes)
-    assert project == [
-        item for item in single if item[0] not in {"PIE-S2312", "PIE-S2381"}
-    ]
+    assert [item[0] for item in single] == ["PIE-S2102", *missing]
+    assert project == single[:1]
+
+
+@pytest.mark.parametrize("kind", ("left", "inner"))
+@pytest.mark.parametrize(
+    ("select", "expected"),
+    (
+        (
+            "        k = items.id\n        x = abs(o.nosuch, 1)\n        n = count()",
+            ("PIE-S2104", "PIE-S2319", "PIE-S2102"),
+        ),
+        (
+            "        k = items.id\n        x = id + 1\n        n = count()",
+            ("PIE-S2319", "PIE-S2335"),
+        ),
+        (
+            "        k = items.id\n        x = items.cat + 1\n        n = count()",
+            ("PIE-S2105", "PIE-S2319"),
+        ),
+    ),
+)
+def test_a_grouped_joined_computed_output_reports_its_own_errors(
+    tmp_path: Path, kind: str, select: str, expected: tuple[str, ...]
+) -> None:
+    """A computed output that GROUP BY refuses (PIE-S2319) reports its own
+    errors beside it, in a single file's order."""
+
+    text = _WINDOW_MIXED.format(
+        kind=kind, lets="    group by items.id\n", select=select, order=""
+    )
+    assert _mixed_parity_codes(tmp_path, text) == list(expected)
+
+
+@pytest.mark.parametrize(("kind", "fanout"), (("left", ()), ("inner", ("PIE-S2381",))))
+def test_a_refused_where_still_keeps_only_unmatched_rows_of_a_left_join(
+    tmp_path: Path, kind: str, fanout: tuple[str, ...]
+) -> None:
+    """A refused WHERE's `o.id is None` still keeps only the rows of LEFT
+    JOIN `o` without a match, so no aggregate reads rows that JOIN repeats
+    (no PIE-S2381), as in a single file; beside an INNER JOIN it keeps none."""
+
+    text = _WINDOW_MIXED.format(
+        kind=kind,
+        lets="    where o.id is None and nosuch > 1\n",
+        select=_MIXED_SUM,
+        order="",
+    )
+    assert _mixed_parity_codes(tmp_path, text) == ["PIE-S2102", "PIE-S2312", *fanout]
+
+
+@pytest.mark.parametrize(
+    ("clauses", "single_codes"),
+    (
+        ("    let z = id\n", ("PIE-S2335", "PIE-S2312")),
+        ("    where nosuch > 1\n", ("PIE-S2102", "PIE-S2312", "PIE-S2381")),
+    ),
+)
+def test_a_join_of_a_query_with_a_let_or_where_error_checks_its_aggregates(
+    tmp_path: Path, clauses: str, single_codes: tuple[str, ...]
+) -> None:
+    """A JOIN of a query, which a project completes from that query's
+    output, reports past its refused clause what a single file reports."""
+
+    text = (
+        _WINDOW_MIXED.replace(
+            'source items: Item = postgres.table("items")',
+            'source raw: Item = postgres.table("items")\nquery items:\n'
+            "    from raw\n    select:\n        id = raw.id\n"
+            "        price = raw.price\n        cat = raw.cat",
+        )
+    ).format(kind="left", lets=clauses, select=_MIXED_SUM, order="")
+    assert _mixed_parity_codes(tmp_path, text) == list(single_codes)
+
+
+def test_a_join_with_a_where_error_stays_refused_where_its_later_clauses_hold(
+    tmp_path: Path,
+) -> None:
+    """The analysis past a refused WHERE reports the later clauses' errors
+    only: the relation stays a terminal and completes no output, so nothing
+    plans or emits it."""
+
+    text = _WINDOW_MIXED.format(
+        kind="left",
+        lets="    where nosuch > 1\n",
+        select="        k = items.id\n        v = o.id",
+        order="",
+    )
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    (tmp_path / "main.pietto").write_text(text, encoding="utf-8")
+    completed = build_project_completed_semantic_result(
+        build_empty_project_semantic_result(check_project_parse_only(tmp_path))
+    )
+    assert type(completed) is ProjectConcreteCompletedSemanticResult
+    (entry,) = (
+        item
+        for item in completed.effective_outputs.entries
+        if item.owner.identity.declared_name == "q"
+    )
+    assert type(entry) is ProjectEffectiveOutputCompletionTerminal
+    assert type(entry.twin) is ProjectCompletedEffectiveOutput
+    assert [d.code for d in completed.diagnostics] == ["PIE-S2102"]
 
 
 _JOINED_ROWS = """shape Customer:
