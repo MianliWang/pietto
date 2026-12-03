@@ -623,6 +623,83 @@ def test_close_is_finite_and_a_replacement_reconciles(setup):
     verify_store(x.workspace)
 
 
+def test_a_failed_control_lane_ends_every_open_unit(setup, monkeypatch):
+    x = setup
+    if x is None:
+        return
+    opened = runtime(x)
+    gate = probe.Gate()
+    probe.PLANS[x.generation] = probe.Plan(1, gate)
+    running = opened.submit(probe.unit(x, "CAPTURE"))
+    assert gate.entered.wait(TIMEOUT)
+    entered, queued = threading.Event(), threading.Event()
+
+    def refused(self, workspace, record):
+        entered.set()
+        assert queued.wait(TIMEOUT)
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(rt.Runtime, "_admit", refused)
+    first, first_generation = job(x)
+    admitting = opened.submit(probe.unit(x, "CAPTURE", first_generation, first))
+    assert entered.wait(TIMEOUT)
+    second, second_generation = job(x)
+    waiting = opened.submit(probe.unit(x, "CAPTURE", second_generation, second))
+    assert opened.query(waiting).state == "QUEUED"
+    queued.set()
+    # Reserved (admitting), queued and running units all end; none waits on
+    # the dead lane for its deadline.
+    failure = "RuntimeError:can't start new thread"
+    for handle, settlement in ((admitting, "UNKNOWN"), (waiting, "NONE")):
+        state = terminal(opened, handle)
+        assert (state.terminal, state.failure, state.settlement) == (
+            "REFUSED",
+            "CONTROL:" + failure,
+            settlement,
+        )
+    assert terminal(opened, running).terminal == "STOPPED"
+    assert opened._used == rt.Vector(0, 0, 0, 0, 0)
+    with pytest.raises(JobStoreError, match="RUNTIME_CLOSED"):
+        opened.submit(probe.unit(x, "CAPTURE", second_generation, second))
+    with pytest.raises(JobStoreError, match="RUNTIME_CLOSED"):
+        opened.grant(second, probe.unit(x, "PUBLISH"))
+    report = opened.close(timeout=30)
+    assert (report["unjoined"], report["control_failure"]) == ([], failure)
+    verify_store(x.workspace)
+
+
+def test_a_control_lane_failing_on_a_queued_cancel_returns_no_credit(
+    setup, monkeypatch
+):
+    x = setup
+    if x is None:
+        return
+    opened = runtime(x, workers=1, connections=1)
+    gate = probe.Gate()
+    probe.PLANS[x.generation] = probe.Plan(1, gate)
+    running = opened.submit(probe.unit(x, "CAPTURE"))
+    assert gate.entered.wait(TIMEOUT)
+    other, generation = job(x)
+    waiting = opened.submit(probe.unit(x, "CAPTURE", generation, other))
+
+    def exhausted(*args, **kwargs):
+        raise OSError(24, "Too many open files")
+
+    # The lane takes the cancelled, never reserved unit out of the queue,
+    # then fails recording its durable cancel.
+    monkeypatch.setattr(s, "claim_publisher", exhausted)
+    opened.cancel(waiting)
+    state = terminal(opened, waiting)
+    assert (state.terminal, state.failure, state.settlement) == (
+        "REFUSED",
+        "CONTROL:OSError:[Errno 24] Too many open files",
+        "NONE",
+    )
+    assert terminal(opened, running).terminal == "STOPPED"
+    assert opened._used == rt.Vector(0, 0, 0, 0, 0)
+    verify_store(x.workspace)
+
+
 # --- storage pressure, failures and cancel races -----------------------------------
 
 

@@ -399,6 +399,46 @@ def test_path_object_and_permission_substitutions_refuse_without_repair(
         tmp_path.chmod(0o700)
 
 
+@pytest.mark.parametrize("race", ["removed", "unlinking"])
+def test_a_sidecar_the_last_other_close_removes_is_not_a_damaged_object(
+    tmp_path, qualified, monkeypatch, race
+):
+    if not qualified:
+        return
+    root = tmp_path / "workspace"
+    workspace = w.create_workspace(str(root))
+    workspace.close()
+    sidecars = {"store.sqlite-wal", "store.sqlite-shm"}
+    other = sqlite3.connect(root / "store.sqlite")
+    other.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+    listdir, real_stat = os.listdir, os.stat
+
+    def last_close(path):
+        # SQLite removes both sidecars as the last connection closes.
+        names = listdir(path)
+        assert sidecars <= set(names)
+        other.close()
+        assert not sidecars & set(listdir(path))
+        return names
+
+    def unlinking(path, *args, **kwargs):
+        state = real_stat(path, *args, **kwargs)
+        if path not in sidecars:
+            return state
+        return os.stat_result((*state[:3], 0, *state[4:10]))
+
+    try:
+        with monkeypatch.context() as patch:
+            if race == "removed":
+                patch.setattr(os, "listdir", last_close)
+            else:
+                patch.setattr(os, "stat", unlinking)
+            again = w.open_workspace(str(root), expected_identity=workspace.identity)
+        again.close()
+    finally:
+        other.close()
+
+
 def test_every_connection_setting_is_read_back(tmp_path, qualified):
     if not qualified:
         return

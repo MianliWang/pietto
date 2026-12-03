@@ -45,6 +45,7 @@ from pietto._project.project_job_workspace import (
     _canonical_root,
     _configure,
     _private,
+    _private_file,
     category,
     new_identity,
     storage_profile,
@@ -780,11 +781,7 @@ def open_sink(root: str, *, expected_identity: str, busy_seconds: float = 5.0) -
         if names - {ENVELOPE, DATABASE, DATABASE + "-wal", DATABASE + "-shm"}:
             raise JobStoreError("SINK_OBJECT")
         for child in names:
-            _private(
-                os.stat(child, dir_fd=root_fd, follow_symlinks=False),
-                stat.S_IFREG,
-                single=True,
-            )
+            _private_file(root_fd, child)
         envelope_fd = os.open(ENVELOPE, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=root_fd)
         try:
             raw = os.read(envelope_fd, MAX_ENVELOPE_BYTES + 1)

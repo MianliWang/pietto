@@ -621,6 +621,20 @@ def _private(state: os.stat_result, kind: int, *, single: bool = False) -> None:
         raise JobStoreError("WORKSPACE_OBJECT")
 
 
+def _private_file(root_fd: int, name: str) -> None:
+    """A listed child is a private single-link regular file, except a SQLite
+    -wal/-shm that another handle's last close removed after the listing."""
+    sidecar = name.endswith(("-wal", "-shm"))
+    try:
+        state = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        if sidecar:
+            return
+        raise
+    if not (sidecar and state.st_nlink == 0):
+        _private(state, stat.S_IFREG, single=True)
+
+
 def _canonical_root(root: object) -> tuple[str, str, str]:
     if (
         type(root) is not str
@@ -1188,11 +1202,7 @@ def open_workspace(
         } or not names.issuperset(directories):
             raise JobStoreError("WORKSPACE_OBJECT")
         for child in names - {ENVELOPE, LOCKS, *directories}:
-            _private(
-                os.stat(child, dir_fd=root_fd, follow_symlinks=False),
-                stat.S_IFREG,
-                single=True,
-            )
+            _private_file(root_fd, child)
         found = {}
         for directory in directories:
             state = os.stat(directory, dir_fd=root_fd, follow_symlinks=False)

@@ -398,6 +398,37 @@ def test_sink_identity_envelope_and_schema_are_closed(tmp_path, monkeypatch):
         k.open_sink(str(tmp_path / "sink"), expected_identity=handle.identity)
 
 
+def test_a_sidecar_the_last_other_close_removes_is_not_a_sink_object(
+    tmp_path, monkeypatch
+):
+    if not qualified(tmp_path):
+        return
+    handle = probe.sink(tmp_path / "sink")
+    handle.close()
+    sidecars = {"sink.sqlite-wal", "sink.sqlite-shm"}
+    other = sqlite3.connect(tmp_path / "sink" / "sink.sqlite")
+    other.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+    listdir = os.listdir
+
+    def last_close(path):
+        # SQLite removes both sidecars as the last connection closes.
+        names = listdir(path)
+        assert sidecars <= set(names)
+        other.close()
+        assert not sidecars & set(listdir(path))
+        return names
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "listdir", last_close)
+            again = k.open_sink(
+                str(tmp_path / "sink"), expected_identity=handle.identity
+            )
+        again.close()
+    finally:
+        other.close()
+
+
 def test_unqualified_profiles_refuse_sink_and_workspace_creation(tmp_path, monkeypatch):
     monkeypatch.setattr(w, "QUALIFIED_SQLITE", frozenset())
     for create in (

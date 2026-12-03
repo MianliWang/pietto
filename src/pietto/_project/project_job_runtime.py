@@ -998,9 +998,34 @@ class Runtime:
                 for record in chosen:
                     workspace = self._admit(workspace, record)
         except BaseException as error:
+            owners = []
             with self._cond:
-                self._control_failure = type(error).__name__ + ":" + str(error)
+                failure = type(error).__name__ + ":" + str(error)
+                self._control_failure = failure
+                # Only this lane admits units and enforces their deadlines:
+                # none may stay open after it, and no new one may arrive.
+                self._closing = True
+                for record in self._records.values():
+                    if record.terminal is not None or record.state == "GRANTED":
+                        continue
+                    if record.thread is not None and record.thread.is_alive():
+                        record.stop = True
+                        if record.owner is not None:
+                            owners.append(record.owner)
+                        continue
+                    if record in self._queue:
+                        self._queue.remove(record)
+                    elif record.state not in ("QUEUED", "WAITING_FOR_ADMISSION"):
+                        # Reserved by _choose; its admission may be durable.
+                        self._release(record)
+                        record.settlement = "UNKNOWN"
+                    self._finish(record, "REFUSED", "CONTROL:" + failure)
                 self._cond.notify_all()
+            for owner in owners:
+                try:
+                    owner.cancel()
+                except BaseException:
+                    pass
         finally:
             if workspace is not None:
                 try:

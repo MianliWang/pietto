@@ -158,6 +158,7 @@ def test_record_checker_rejects_independent_damage(tmp_path):
     """Synthetic receipt tests the checker only; the native lab owns live proof."""
     from copy import deepcopy
     import hashlib
+    import importlib
     import json
     from pathlib import Path
     import sys
@@ -179,7 +180,7 @@ def test_record_checker_rejects_independent_damage(tmp_path):
     origins = {}
     for name in names:
         name = "pietto._project." + name
-        filename = sys.modules[name].__file__
+        filename = importlib.import_module(name).__file__
         assert filename is not None
         path = Path(filename).resolve()
         origins[name] = dict(
