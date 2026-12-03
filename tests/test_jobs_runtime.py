@@ -12,6 +12,7 @@ the S13/S15 Arrow-free replay/payload steps and ARROW_FREE_MEMBER_CHECK.
 import sqlite3
 import threading
 import time
+import types
 
 import pytest
 
@@ -633,13 +634,19 @@ def test_a_failed_control_lane_ends_every_open_unit(setup, monkeypatch):
     running = opened.submit(probe.unit(x, "CAPTURE"))
     assert gate.entered.wait(TIMEOUT)
     entered, queued = threading.Event(), threading.Event()
+    admit = rt.Runtime._admit
+
+    class Unstartable(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
 
     def refused(self, workspace, record):
         entered.set()
         assert queued.wait(TIMEOUT)
-        raise RuntimeError("can't start new thread")
+        return admit(self, workspace, record)  # admitted; its worker cannot start
 
     monkeypatch.setattr(rt.Runtime, "_admit", refused)
+    monkeypatch.setattr(rt, "threading", types.SimpleNamespace(Thread=Unstartable))
     first, first_generation = job(x)
     admitting = opened.submit(probe.unit(x, "CAPTURE", first_generation, first))
     assert entered.wait(TIMEOUT)
@@ -757,6 +764,115 @@ def test_storage_pressure_waits_and_explicit_collection_frees_capacity(
         for item in x.runtimes:
             item.close(timeout=30)
         workspace.close()
+
+
+def test_a_unit_requeued_for_storage_returns_its_credit_once_admitted(
+    setup, monkeypatch
+):
+    x = setup
+    if x is None:
+        return
+    opened = runtime(x, workers=1, connections=1)
+    real = rt._insert_admission
+    full = []
+
+    def full_once(*args):
+        if not full:
+            full.append(args[3])
+            raise JobStoreError("STORE_LIMIT")
+        real(*args)
+
+    monkeypatch.setattr(rt, "_insert_admission", full_once)
+    probe.PLANS[x.generation] = probe.Plan(1)
+    first = opened.submit(probe.unit(x, "CAPTURE"))
+    deadline = time.monotonic() + TIMEOUT
+    while opened.query(first).limiting != "STORE_LIMIT":
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    opened.reconcile()  # signals capacity: the waiting unit is admitted again
+    assert terminal(opened, first).terminal == "COMPLETED" and full == [first]
+    assert opened._used == rt.Vector(0, 0, 0, 0, 0)
+    # The one worker is free for the next unit.
+    other, generation = job(x)
+    probe.PLANS[generation] = probe.Plan(1)
+    second = opened.submit(probe.unit(x, "CAPTURE", generation, other))
+    assert terminal(opened, second).terminal == "COMPLETED"
+    verify_store(x.workspace)
+
+
+def test_a_worker_whose_durable_cancel_raises_still_ends_its_unit(setup, monkeypatch):
+    x = setup
+    if x is None:
+        return
+    opened = runtime(x)
+    gate = probe.Gate()
+    probe.PLANS[x.generation] = probe.Plan(1, gate)
+    handle = opened.submit(probe.unit(x, "CAPTURE"))
+    assert gate.entered.wait(TIMEOUT)
+
+    def broken(publisher, **kwargs):
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(s, "cancel_job", broken)
+    opened.cancel(handle)
+    state = terminal(opened, handle)
+    assert (state.terminal, state.durable_cancel, state.settlement) == (
+        "CANCELLED",
+        "UNKNOWN",
+        "RELEASED",
+    )
+    order = [k for _t, k in state.events]
+    # The rest of the closure still ran after the failed durable cancel.
+    assert order.index("DURABLE_CANCEL:UNKNOWN") < order.index(
+        "CLOSURE_FAILED:RuntimeError"
+    )
+    assert opened._used == rt.Vector(0, 0, 0, 0, 0)
+    record = s.job_record(x.workspace, x.job)
+    assert record.state == "ACTIVE" and record.attempts[0].terminal == "OUTCOME"
+    verify_store(x.workspace)
+
+
+@pytest.mark.parametrize(
+    "fault, error, failure, settlement",
+    [
+        ("ledger", "RUNTIME_ACCOUNTING", None, "RELEASED"),
+        # Its admission is left to reconcile.
+        ("closure", "injected", "CLOSURE:RuntimeError", "UNKNOWN"),
+    ],
+)
+def test_a_unit_ends_whatever_its_worker_raises_at_its_end(
+    setup, monkeypatch, fault, error, failure, settlement
+):
+    x = setup
+    if x is None:
+        return
+    opened = runtime(x)
+    gate = probe.Gate()
+    probe.PLANS[x.generation] = probe.Plan(1, gate)
+    handle = opened.submit(probe.unit(x, "CAPTURE"))
+    assert gate.entered.wait(TIMEOUT)
+    raised = []
+    monkeypatch.setattr(threading, "excepthook", raised.append)
+    if fault == "ledger":
+        with opened._cond:
+            opened._used = rt.Vector(0, 0, 0, 0, 0)  # the unit's credit lost
+    else:
+
+        def broken(self, record, context):
+            raise RuntimeError("injected")
+
+        monkeypatch.setattr(rt.Runtime, "_closure", broken)
+    gate.released.set()
+    state = terminal(opened, handle)
+    assert (state.terminal, state.failure, state.settlement) == (
+        "COMPLETED",
+        failure,
+        settlement,
+    )
+    worker = opened._records[handle].thread
+    assert worker is not None
+    worker.join(TIMEOUT)
+    assert [str(args.exc_value) for args in raised] == [error]
 
 
 def test_a_failing_worker_does_not_disturb_another(setup):

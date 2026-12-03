@@ -547,7 +547,7 @@ class _Record:
         "overtaken",
         "deadline",
         "thread",
-        "released",
+        "reserved",
         "resume",
         "outbox",
         "acks",
@@ -570,7 +570,7 @@ class _Record:
         self.overtaken = 0
         self.deadline = deadline
         self.thread: threading.Thread | None = None
-        self.released = False
+        self.reserved = False  # holds its vector in Runtime._used
         self.resume = 0
         self.outbox: Any = None
         self.acks: deque = deque(maxlen=1)
@@ -783,7 +783,7 @@ class Runtime:
         _ADMITTED.add(admission)
         with self._cond:
             record = _Record(unit, identity, wanted, float("inf"))
-            record.state, record.released = "GRANTED", False
+            record.state, record.reserved = "GRANTED", True
             self._records[identity] = record
         return admission
 
@@ -914,9 +914,9 @@ class Runtime:
             )
 
     def _release(self, record) -> None:
-        """Return reusable in-memory capacity exactly once (caller holds mutex)."""
-        if not record.released:
-            record.released = True
+        """Return a held reservation exactly once (caller holds mutex)."""
+        if record.reserved:
+            record.reserved = False
             self._used = Vector(
                 *(getattr(self._used, f) - getattr(record.vector, f) for f in _FIELDS)
             )
@@ -925,11 +925,13 @@ class Runtime:
             self._capacity = True
 
     def _finish(self, record, terminal, failure) -> None:
-        """Caller holds the mutex."""
+        """Every submitted unit's one end (caller holds the mutex): the terminal
+        first, then the return of the reservation it still holds."""
         record.state, record.activity = "TERMINAL", None
         record.terminal, record.failure = terminal, failure
         self._event(record, "TERMINAL:" + terminal)
         self._cond.notify_all()
+        self._release(record)
 
     def _choose(self) -> list:
         """FIFO, work-conserving, with bounded overtaking: a later unit that fits
@@ -944,6 +946,7 @@ class Runtime:
             ):
                 self._queue.remove(record)
                 self._used = _total((self._used, record.vector))
+                record.reserved = True
                 record.state, record.limiting = "ADMITTING", None
                 if blocked is not None:
                     blocked.overtaken += 1
@@ -1015,9 +1018,8 @@ class Runtime:
                         continue
                     if record in self._queue:
                         self._queue.remove(record)
-                    elif record.state not in ("QUEUED", "WAITING_FOR_ADMISSION"):
+                    elif record.reserved:
                         # Reserved by _choose; its admission may be durable.
-                        self._release(record)
                         record.settlement = "UNKNOWN"
                     self._finish(record, "REFUSED", "CONTROL:" + failure)
                 self._cond.notify_all()
@@ -1104,7 +1106,6 @@ class Runtime:
                 workspace = self._fresh(workspace)
                 if admission_fact(workspace, record.handle) is None:
                     with self._cond:
-                        self._release(record)
                         self._finish(record, "REFUSED", "ADMISSION_ABSENT")
                     return workspace
             else:
@@ -1131,7 +1132,6 @@ class Runtime:
                 record.settlement = (
                     "UNKNOWN" if fact.settlement is None else fact.settlement[1]
                 )
-                self._release(record)
                 self._finish(record, "STOPPED_CLOSE", None)
             return workspace
         admission = Admission(
@@ -1147,13 +1147,14 @@ class Runtime:
         with self._cond:
             record.state, record.settlement = "RUNNING", "OPEN"
             self._event(record, "ADMITTED")
-            record.thread = threading.Thread(
+            thread = threading.Thread(
                 target=self._work,
                 args=(record, admission),
                 name="pietto-runtime-" + unit.mode.lower() + "-" + record.handle[4:12],
                 daemon=True,
             )
-            record.thread.start()
+            thread.start()
+            record.thread = thread  # only a started worker is joined on close
         return workspace
 
     # --- worker side ------------------------------------------------------------
@@ -1209,8 +1210,8 @@ class Runtime:
             terminal = "CANCELLED" if record.cancel_requested else "STOPPED"
         except BaseException as error:
             # A native call woken by the control lane ends as that control's
-            # terminal; the owner's own failure category is kept beside it.
-            failure = type(error).__name__ + ":" + str(error)[:200]
+            # terminal; the owner's own failure category is kept beside it
+            # (the terminal first: str() of the error may raise).
             terminal = (
                 "CANCELLED"
                 if record.cancel_requested
@@ -1218,66 +1219,79 @@ class Runtime:
                 if record.stop
                 else "FAILED"
             )
+            failure = type(error).__name__ + ":" + str(error)[:200]
         finally:
-            # The durable cancellation first (forbid new work), by this thread,
-            # which owns the publisher and its SQLite connection.
-            if record.cancel_requested:
-                self._durable_cancel(record, publisher)
-            for step in context["closers"][::-1] + self._closure(record, context):
-                try:
-                    step()
-                except BaseException as error:
-                    with self._cond:
-                        self._event(record, "CLOSURE_FAILED:" + type(error).__name__)
-                    if failure is None:
-                        failure = (
-                            "CLOSURE:" + type(error).__name__ + ":" + str(error)[:100]
-                        )
             settlement = "UNKNOWN"
-            if workspace is not None:
-                try:
-                    if workspace._retired:
-                        workspace.close()
-                        workspace = open_workspace(
-                            self.root, expected_identity=self.identity
-                        )
-                    fact = settle(workspace, self.owner, admission.identity)
-                    settlement = None if fact.settlement is None else fact.settlement[1]
-                except BaseException:
-                    settlement = "UNKNOWN"
-            _ADMITTED.discard(admission)
-            for item in (publisher, workspace):
-                if item is not None:
+            try:
+                # The durable cancellation first (forbid new work), by this
+                # thread, which owns the publisher and its SQLite connection;
+                # a failed step never skips the next one.
+                steps = context["closers"][::-1] + self._closure(record, context)
+                if record.cancel_requested:
+                    steps.insert(0, lambda: self._durable_cancel(record, publisher))
+                for step in steps:
                     try:
-                        item.close()
+                        step()
+                    except BaseException as error:
+                        name = type(error).__name__
+                        with self._cond:
+                            self._event(record, "CLOSURE_FAILED:" + name)
+                        if failure is None:
+                            failure = "CLOSURE:" + name + ":" + str(error)[:100]
+                if workspace is not None:
+                    try:
+                        if workspace._retired:
+                            workspace.close()
+                            workspace = open_workspace(
+                                self.root, expected_identity=self.identity
+                            )
+                        fact = settle(workspace, self.owner, admission.identity)
+                        settlement = (
+                            None if fact.settlement is None else fact.settlement[1]
+                        )
                     except BaseException:
-                        pass
-            with self._cond:
-                record.settlement = settlement or "UNKNOWN"
-                record.owner = None
-                record.outbox = None
-                self._release(record)
-                self._finish(record, terminal, failure)
+                        settlement = "UNKNOWN"
+                _ADMITTED.discard(admission)
+                for item in (publisher, workspace):
+                    if item is not None:
+                        try:
+                            item.close()
+                        except BaseException:
+                            pass
+            except BaseException as error:
+                if failure is None:
+                    failure = "CLOSURE:" + type(error).__name__
+                raise
+            finally:
+                # Whatever the closure raised, the unit ends here.
+                with self._cond:
+                    record.settlement = settlement or "UNKNOWN"
+                    record.owner = None
+                    record.outbox = None
+                    self._finish(record, terminal, failure)
 
     def _durable_cancel(self, record, publisher) -> None:
         """The Publisher/SQLite owner records the durable job cancellation."""
         from pietto._project.project_job_store import cancel_job
 
-        if publisher is None:
-            outcome = "UNAVAILABLE:NO_PUBLISHER"
-        else:
-            try:
-                cancel_job(publisher, operation=new_operation())
-                outcome = "COMMITTED"
-            except JobStoreError as error:
-                outcome = (
-                    "UNKNOWN"
-                    if str(error) == "STORE_COMMIT_UNKNOWN"
-                    else "REFUSED:" + str(error)
-                )
-        with self._cond:
-            record.durable_cancel = outcome
-            self._event(record, "DURABLE_CANCEL:" + outcome)
+        outcome = "UNKNOWN"  # any other error is re-raised to the closure
+        try:
+            if publisher is None:
+                outcome = "UNAVAILABLE:NO_PUBLISHER"
+            else:
+                try:
+                    cancel_job(publisher, operation=new_operation())
+                    outcome = "COMMITTED"
+                except JobStoreError as error:
+                    outcome = (
+                        "UNKNOWN"
+                        if str(error) == "STORE_COMMIT_UNKNOWN"
+                        else "REFUSED:" + str(error)
+                    )
+        finally:
+            with self._cond:
+                record.durable_cancel = outcome
+                self._event(record, "DURABLE_CANCEL:" + outcome)
 
     def _closure(self, record, context) -> list:
         """The original closure of an opened attempt after a normal end, failure,
