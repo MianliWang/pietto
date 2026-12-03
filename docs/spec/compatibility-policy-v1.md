@@ -1,0 +1,250 @@
+# Pietto Compatibility Policy v1
+
+## Status
+
+This policy holds from the freeze release `0.2.3`, which first carries it;
+no earlier release makes these promises. It states what a later `0.2.x`
+release may change after that release and what stays. Its rules come from
+the owner's answers that the [decision record](../decisions.md) keeps as
+PL.99–PL.102, PL.105, PL.109, PL.117, PL.120 and PL.127, with the readings
+recorded beside them. The wording of the paragraph on texts and JSON bytes
+under [Diagnostics](#diagnostics), of the refusal under
+[Bundles and saved jobs](#bundles-and-saved-jobs) and of
+[The reference](#the-reference) is the lead's, which PL.126 records.
+
+## Scope
+
+From the freeze release `0.2.3`, these pages are Pietto's public contracts:
+
+- [CLI JSON v1](cli-json-v1.md), [diagnostics](diagnostics.md),
+  [project CLI JSON v2](project-cli-json-v2.md),
+  [semantic metadata artifact v1](semantic-metadata-artifact-v1.md),
+  [configuration](pietto-config-v1.md),
+  [golden fixtures](golden-fixture-policy-v1.md), the
+  [relation column view](project-relation-columns-v1.md), the
+  [Python compile API](python-compile-api-v1.md),
+  [`pietto lsp`](../editor-lsp.md), [`pietto.interop`](../interop.md),
+  the [DuckDB Arrow route](duckdb-arrow-route-v1.md) and
+  [SQLite project mode](sqlite-project-v1.md);
+- [execution](../execution.md), [LSP diagnostics v1](lsp-diagnostics-v1.md),
+  [LSP editor facts v1](lsp-editor-facts-v1.md),
+  [the language](../language.md) and
+  [projects and packages](../project-package.md);
+- this policy and the [support matrix](support-matrix-v1.md).
+
+Every other page is a historical record and promises nothing beyond the
+sentences that the [freeze ledger](../roadmap.md#phase82-freeze-ledger)
+names. Where such a page and a contract page conflict, the contract page
+governs.
+
+## Compatible changes
+
+From the freeze release `0.2.3`, a later `0.2.x` release may make these
+changes:
+
+- An input, such as a configuration, an emission contract or a request,
+  may gain optional keys.
+- An output gains no member in its existing version. A new member comes
+  only in a parallel new schema version that a caller chooses.
+- A reserved word or built-in name may be added only where no existing
+  program fails.
+- A documented refusal may be opened when every program that succeeded
+  keeps its diagnostics, SQL, JSON and results.
+- New public names may be added, such as subcommands, options that are off
+  by default, API functions and keyword-only arguments with defaults, while
+  existing names keep their behavior.
+- A new function of `pietto.interop` may raise `ValueError` for a value,
+  after the [shared order of exceptions](../interop.md#errors), which the
+  six existing functions keep.
+
+## Diagnostics
+
+From the freeze release `0.2.3`, diagnostic codes and the locked orders of
+diagnostics freeze, and a code is never reused for another meaning; message
+and hint texts may change. Which orders are locked is stated by the
+[diagnostics reference](diagnostics.md).
+
+**Texts and JSON bytes in the parity reference.** The reference of the
+Rust stage (see [The reference](#the-reference)) compares every output byte
+for byte: diagnostic messages and hints, the bytes of CLI JSON v1 and
+project JSON v2 documents, including the member order and whitespace that
+those contracts do not promise, and SQL. That strictness binds the
+reference, not users. A user may rely on what each contract states: codes,
+severities, locations and the locked orders of diagnostics; the structure
+of JSON documents. Message and hint texts may change between `0.2.x`
+releases, and a JSON reader should compare structure, as the
+[golden fixture policy](golden-fixture-policy-v1.md) does for JSON
+fixtures; the conformance corpus is not a golden fixture, and that policy
+is unchanged. A later `0.2.x` release that changes a message or hint text,
+or the member order or insignificant whitespace of a JSON document, after
+the freeze release `0.2.3` stays compatible under this policy; the Rust
+stage registers the difference as a repair of its reference. A change to a
+JSON value or field stays breaking as the
+[CLI JSON v1 contract](cli-json-v1.md) states.
+
+## The CLI
+
+From the freeze release `0.2.3`, the subcommands, option names, option
+values, defaults, positional arguments and mutual exclusions of the CLI
+freeze, and so do the [exit codes](cli-json-v1.md#exit-codes) `0`, `1` and
+`2` and the `pietto X.Y.Z` form of `pietto --version`. The descriptions in
+its help may change.
+
+## SQL
+
+From the freeze release `0.2.3`, the same source, target, option values and
+inputs give the same SQL bytes in every later `0.2.x` release, except for
+a [correctness or fail-open repair](#correctness-and-fail-open-repairs) and
+a security repair.
+
+The default compile keeps the form and order that the program authors:
+`not in` is never an ANTI JOIN and a correlated read is never decorrelated
+([relation blocks and relation references](../language.md#relation-blocks-and-relation-references)),
+a condition is never moved to WHERE by a rewrite
+([named inputs](../language.md#named-inputs-and-reusable-relationship-predicates)),
+and the authored JOIN order is kept
+([the canonical JOIN region](phase62-relationship-join-keys-fd-grain-fanout-multifact-architecture-source-audit-route-lock-v1.md#canonical-join-region-nulling-and-ordering)).
+A compile-time optimizer's rewrite comes only behind an option that a
+caller enables explicitly, and no `0.2.x` release has such an option.
+
+## Correctness and fail-open repairs
+
+From the freeze release `0.2.3`, a later `0.2.x` release may repair a
+correctness or fail-open defect as an exception to this policy. It lists
+each such repair at the top of its release notes, and each change of public
+SQL or of a carrier is authorized item by item.
+
+## Python surface and module boundary
+
+From the freeze release `0.2.3`, these Python names are public:
+
+- `pietto.compiler`: `compile_sql`, `compile_all_sql` and `SqlEmission`
+  (the [Python compile API](python-compile-api-v1.md)).
+- `pietto.sql`: `emit_postgres_sql`, `SqlArtifact`, `SqlArtifactKind` and
+  `SqlResult`, with the names along the path that builds the input of
+  `emit_postgres_sql`: `pietto.semantic.analyze`, `pietto.ir.build_ir`,
+  and the `.ast`, `.script`, `.model`, `.ir` and each `.diagnostics` that
+  the path reads. `build_ir` takes the analyzed `.script` and the `.model`
+  of `analyze`'s result, not the parsed `.ast`. `ScriptIR`, the analyzed
+  script and the semantic model are values that a caller only passes on;
+  their fields are internal.
+- `pietto.interop`: `to_pandas`, `to_polars`, `to_numpy`, `to_scipy_csr`,
+  `plot_line` and `plot_scatter` ([Python interoperability](../interop.md)).
+- `pietto.execution`, with its names in the groups that the
+  [execution reference](../execution.md) states.
+- `pietto.cli.main(argv)`, a documented entry point.
+- The limited tool contract of the VS Code extension's sync script, which
+  holds within `0.2.x` only and is bound to this implementation
+  ([editor support](../editor-lsp.md)).
+
+Every other module is internal, `pietto.semantic`, `pietto.ir`,
+`pietto.parser_api`, `pietto.ast_nodes`, `pietto.generated` and
+`pietto.indentation` included, but for the names that the path above and
+the tool contract name. An executable batch `compile_queries(...)` is not
+part of the frozen surface; a later `0.2.x` release may add it as a
+compatible new name.
+
+Deprecated, in the documentation only: `0.3.0` retires the AST objects of
+`pietto.parser_api`, `pietto.generated`, `pietto.indentation`, the exports
+of `pietto.semantic` and `pietto.ir`, and `emit_postgres_sql` over IR
+objects.
+
+## Schema identifiers
+
+From the freeze release `0.2.3`, these versioned `pietto.*` identifiers
+have these classes:
+
+| Class | Rule | Identifiers |
+| --- | --- | --- |
+| P, public | Frozen with its contract; it changes only as [compatible changes](#compatible-changes) allow. | `pietto.emission-contract.v1`, `pietto.sql-emission.v1`, `pietto.sql-emission.v2`, `pietto.project-explain.v1`, `pietto.project-relation-columns.v1` |
+| B, bound | Bound to the installed code: an artifact made by other code is refused, as [bundles and saved jobs](#bundles-and-saved-jobs) are, and never misread; its version number may change. | `pietto.binding-vector.v2`, `pietto.compiled-build.v1`, `pietto.compiled-execution.v1`, `pietto.compiled-execution.v2`, `pietto.compiled-result-contract.v1`, `pietto.compiled-result-contract.v2`, `pietto.compiled-semantic-code.v1`, `pietto.coordinate-atoms.v1`, `pietto.extraction-spec.v1`, `pietto.job-workspace.v1` to `pietto.job-workspace.v7`, `pietto.publication.v1`, `pietto.reference-sink.v1`, `pietto.result-chunk.v1`, `pietto.result-contract.v1`, `pietto.result-contract.v2`, `pietto.scalar-meaning.v1`, `pietto.sink-layout.v1`, `pietto.sink-retention.v1` |
+| I, internal | Any `0.2.x` release may change it. `pietto.sql-emission-observation.v1` and `pietto.package-inspection.v1` are conformance aids, not contracts. | `pietto.capability-inspection.v1`, `pietto.capability-profile.v1`, `pietto.extension-catalog.v1`, `pietto.extension-catalog-differential.v1`, `pietto.extension-catalog-inspection.v1`, `pietto.module-inspection.v1`, `pietto.package-inspection.v1`, `pietto.phase62-inspection.v1`, `pietto.phase63-query-block-ir-inspection.v1`, `pietto.phase64-flat-relational-ir-inspection.v1`, `pietto.phase65-sql-plan-observation.v1`, `pietto.project-ir-inspection.v1`, `pietto.sql-emission-observation.v1`, `pietto.target-conformance-receipt.v1` to `pietto.target-conformance-receipt.v3`, `pietto.validation-resource-pressure.v1` |
+
+An identifier that only the repository's tests, scripts or CI name gets no
+class.
+
+## Bundles and saved jobs
+
+From the freeze release `0.2.3`, query bundles and saved jobs are bound to
+the exact installed code. One made by other code is refused rather than
+misread: a bundle with `PIE-R1005`, a saved job with `PIE-R1009`
+(`JOB_COMPATIBILITY`). There is no migration and no upgrade-impact tool,
+and no promise that a version's bundle or job loads on every supported
+installation of that version. How the code's identity is computed is an
+implementation detail; [query bundles](../execution.md#query-bundles)
+states the whole rule.
+
+## Target releases and pins
+
+From the freeze release `0.2.3`, each SQL family has one set of accepted
+target releases. At the freeze each set holds one release: PostgreSQL
+18.6, MySQL 8.4.12, DuckDB 2.0.1 and SQLite 3.53.1
+([emission contract values](../project-package.md#emission-contract-values)).
+A later `0.2.x` release adds a release to a set only after requalifying
+it, with its receipts, and never replaces one. An emission contract names
+one release; the SQL for a release added later equals the frozen release's
+byte for byte unless the release that adds it states otherwise in its
+notes; and the emitted JSON reports the release that the contract names.
+The mechanism that accepts several releases comes with the first such
+addition.
+
+Within `0.2.x` an existing extra's exact pin may move once the cells of the
+[support matrix](support-matrix-v1.md) that it covers are requalified; the
+release notes' upgrade section lists the move, and no API or output
+changes. The `duckdb` pin moves only with a DuckDB release added as above.
+
+## Alpha surfaces
+
+From the freeze release `0.2.3`, every public surface freezes unless its
+page names it kept alpha. A surface kept alpha carries its change clause on
+its own page: [editor support](../editor-lsp.md),
+[LSP editor facts v1](lsp-editor-facts-v1.md), the
+[DuckDB Arrow route](duckdb-arrow-route-v1.md),
+[SQLite project mode](sqlite-project-v1.md) or the
+[execution reference](../execution.md). A change outside its clause is
+breaking.
+
+## Breaking changes and versions
+
+From the freeze release `0.2.3`, a later `0.2.x` release makes only the
+changes that this policy allows; any other change is breaking. `0.3.0`,
+the switch to the Rust implementation, carries only that switch and the
+breaking items it needs, such as the retirements under
+[Python surface and module boundary](#python-surface-and-module-boundary);
+every other breaking item waits for the next breaking release after
+`0.3.0`. A deprecation is written only in the documentation.
+
+In the owner's words: "现在处于高速迭代状态，在1.0之前不承诺老版本兼容性。"
+(translated: "We are iterating at high speed now; no compatibility of old
+versions is promised before 1.0."). Before `1.0` no compatibility across
+versions is promised beyond this policy, which governs changes inside the
+`0.2.x` line only, and `0.2.x` has no support window after `0.3.0`.
+
+## The reference
+
+This section governs only the `0.2.x` line and the Rust stage's own parity
+target. It promises no compatibility across versions before `1.0`.
+
+- **Release.** The reference is the last `0.2.x` release before `0.3.0`,
+  anchored to the freeze release `0.2.3`, with every later repair
+  registered. The anchor is the freeze release `0.2.3`'s wheel and sdist as
+  published, identified by the SHA-256 values in that release's
+  `SHA256SUMS`.
+- **Interpreter.** The reference interpreter is CPython 3.13.13. Naming it
+  changes no cell of the [support matrix](support-matrix-v1.md).
+- **Environment.** Each cell of the conformance corpus, which records argv,
+  exit codes, output bytes and written files by dialect, runs with
+  `LANG=C.UTF-8`, `TZ=UTC` and `COLUMNS=80`, with no `PG*`, `SSL*` or
+  `OPENSSL_*` variable, in a fixed relative working directory.
+- **Daily reference and anchor.** The implementation in the repository is
+  the daily reference, and the freeze release `0.2.3` is the anchor. Each
+  difference between them is a registered repair, a compatible addition or
+  a compatible opening.
+- **Clauses in CPython's terms.** A contract clause written in CPython's
+  terms, such as the [Python compile API](python-compile-api-v1.md)'s
+  "Usage messages come from the running interpreter's `argparse`", reads,
+  for this parity target, as byte-identical to the reference release on
+  the reference interpreter.
+- **Depths.** The depths at which parsing, semantic analysis or a JSON or
+  TOML reader refuses an input stay outside byte parity until the owner
+  decides the depth limits; the reference records them meanwhile.
