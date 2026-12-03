@@ -491,6 +491,11 @@ def test_contract_refusals(
             "        d = count_distinct(price)\n        s = sum(price)\n",
             [("PIE-B1003", "sqlite_aggregate_not_admitted", 16)],
         ),
+        (
+            "query result:\n    from orders\n    select:\n        id\n"
+            '        m = matches(note, "a")\n',
+            [("PIE-B1003", "sqlite_expression_not_admitted", 14)],
+        ),
         # A `let` that renames a GROUP BY field passes `check --project`, and
         # SQLite emission admits no `let` stage.
         (
@@ -1234,6 +1239,34 @@ def test_field_and_parameter_types_outside_the_tier(tmp_path: Path) -> None:
             ("PIE-B1002", "physical_storage_or_domain_mismatch"),
         ],
     )
+
+
+@pytest.mark.parametrize(
+    ("clauses", "expected"),
+    [
+        # A Decimal quotient has no type, so the statement has no plan.
+        (
+            "    where price / 2 > price\n    select:\n        id\n",
+            [("PIE-B1003", "sqlite_relation_shape_not_admitted")],
+        ),
+        (
+            "    select:\n        a = avg(price)\n",
+            [
+                ("PIE-B1003", "sqlite_field_type_not_admitted"),
+                ("PIE-B1003", "sqlite_aggregate_not_admitted"),
+                # The fixture's contract keeps `price` stored as a Float.
+                ("PIE-B1002", "physical_storage_or_domain_mismatch"),
+            ],
+        ),
+    ],
+)
+def test_decimal_division_and_avg_stay_refused(
+    tmp_path: Path, clauses: str, expected: list[tuple[str, str]]
+) -> None:
+    header = sqlite.HEADER.replace("price: Float", "price: Decimal(10, 2)")
+    body = "query result:\n    from orders\n" + clauses
+    status, document = emit(tmp_path, body, header=header)
+    assert (status, details(document)) == ("BLOCKED", expected)
 
 
 def test_unrelated_refusals_stay_beside_the_sqlite_ones(tmp_path: Path) -> None:

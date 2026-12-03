@@ -585,6 +585,12 @@ _LEGACY_FLAT_LET_TEMPORAL_EXTREMA = (
     'query reads:\n    from extrema\n    select:\n        x = earliest + "a"\n'
     "        p = lag(latest) window(order by latest)\n"
 )
+# A `Float` takes no digits, before any target is chosen.
+_FLOAT_ROUND_DIGITS = "shape T:\n    id: Int\n    ratio: Float\n" + "".join(
+    f'source {kind}_t: T = {kind}.table("t")\n'
+    f"query {kind}_q:\n    from {kind}_t\n    select cut = round(ratio, 2)\n"
+    for kind in ("postgres", "mysql")
+)
 _PLUS_TEXT = ANY
 # A legacy-flat project has no JOIN in the current syntax: each JOIN `on` of
 # these sources is PIE-S2334 there, before the shared diagnostics.
@@ -684,6 +690,19 @@ _LEGACY_FLAT_JOIN_REFUSALS = {
                 )
             ],
         ),
+        (
+            _FLOAT_ROUND_DIGITS,
+            [
+                (
+                    "PIE-S2104",
+                    ("main.pietto", line, 18, line, 33),
+                    "Invalid arguments for function round: write round(value) "
+                    "with a Decimal or Float value, or round(value, digits) with "
+                    "a Decimal value and digits an Int literal from -30 to 30",
+                )
+                for line in (7, 11)
+            ],
+        ),
     ),
     ids=(
         "join_binding_windows",
@@ -695,6 +714,7 @@ _LEGACY_FLAT_JOIN_REFUSALS = {
         "let_extrema_read",
         "let_extrema_temporal",
         "frame_offsets",
+        "float_round_digits",
     ),
 )
 def test_a_legacy_flat_check_refuses_what_an_explicit_module_check_refuses(
@@ -714,7 +734,8 @@ def test_a_legacy_flat_check_refuses_what_an_explicit_module_check_refuses(
     except an ORDER BY key written as a constant in a relation without JOIN
     inputs, which an explicit-module check refuses (PIE-S2380); a connector
     argument of another type or count, a let/output conflict, a
-    window value of no concrete type, a default of another type and a frame
+    window value of no concrete type, a default of another type, a `round`
+    of a `Float` with digits and a frame
     offset that is not a nonnegative Int literal up to signed64, of a selected
     or a QUALIFY window, are refused in both modes. A `min` or `max` of a
     `let:` name of an `Int`, `Float`, `Decimal`, `Date` or `Timestamp` value

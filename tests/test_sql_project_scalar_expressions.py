@@ -223,6 +223,26 @@ def test_mysql_decimal_sum_stays_refused(tmp_path):
     assert checked.verified and outcome.status == "BLOCKED"
 
 
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("test", "detail"),
+    (
+        ('matches(text, "a")', "scalar_call_signature_not_admitted"),
+        ("money / 2 > money", "expression_evidence_unavailable"),
+    ),
+)
+def test_matches_and_decimal_division_pass_check_and_stay_blocked(
+    tmp_path, target, test, detail
+):
+    """`check --project` accepts both, and emission refuses them whatever the
+    contract: no regex contract joins the targets to Python, and a Decimal
+    quotient has no scale rule."""
+    body = f"query result:\n    from rows\n    where {test}\n    select:\n        id\n"
+    _, outcome = emit(tmp_path, target, body)
+    assert not outcome.diagnostics and outcome.status == "BLOCKED"
+    assert [(b.code, b.detail) for b in outcome.blockers] == [("PIE-B1003", detail)]
+
+
 def test_postgres_scalar_project_forms_are_verified(tmp_path):
     checked, outcome = emit(tmp_path, "postgres", C5_POSTGRES_SCALAR_BODY)
     assert checked.verified and outcome.status == "VERIFIED"

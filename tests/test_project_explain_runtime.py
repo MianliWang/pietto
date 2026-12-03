@@ -686,6 +686,27 @@ _ROOT_MANIFEST = _at(
             _MISSING_DEPENDENCY,
             id="unnest-refusal",
         ),
+        # So is each def or relationship import or export item (PIE-S2707).
+        pytest.param(
+            b'from "other.pietto" import def pos as p\nexport (\n    relationship R)\n',
+            (),
+            _ON_DEPENDENCY,
+            ProjectExplainRuntimeOutcome.USAGE_OR_RESOURCE_ERROR,
+            [
+                (
+                    "PIE-S2707",
+                    "Unsupported module item: def pos",
+                    _at(line=1, column=28, end_line=1, end_column=40),
+                ),
+                (
+                    "PIE-S2707",
+                    "Unsupported module item: relationship R",
+                    _at(line=3, column=5, end_line=3, end_column=19),
+                ),
+            ],
+            _MISSING_DEPENDENCY,
+            id="module-item-refusal",
+        ),
         pytest.param(
             _BROKEN_SOURCE,
             (("dependency", b"\xff\n", ()),),

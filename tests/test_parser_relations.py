@@ -409,10 +409,26 @@ def test_table_function_from_keeps_its_call_and_binding_apart() -> None:
     )
     plain = parse_source("query q:\n    from generate_series\n    select:\n        n\n")
     assert plain.ast is not None and type(plain.ast.definitions[0]) is QueryDef
-    unbound = parse_source(
-        "query q:\n    from generate_series(1)\n    select:\n        n\n"
-    )
-    assert unbound.ast is None
+    # A call needs its binding, and only FROM reads one: a JOIN reads a let.
+    for body, at, message in (
+        (
+            "    from generate_series(1)\n",
+            (2, 28),
+            "Unexpected end of line; expected 'as'.",
+        ),
+        (
+            "    from rows\n"
+            "    inner join generate_series(1, 3, 1) as n on n == rows.id\n",
+            (3, 31),
+            "Unexpected '('.",
+        ),
+    ):
+        refused = parse_source(f"query q:\n{body}    select:\n        n\n")
+        assert refused.ast is None
+        assert [
+            (d.code, (d.location.line, d.location.column), d.message)
+            for d in refused.diagnostics
+        ] == [("PIE-P1000", at, message)]
 
 
 def test_existing_relation_forms_keep_their_existing_classes() -> None:

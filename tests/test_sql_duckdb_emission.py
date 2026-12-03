@@ -549,6 +549,10 @@ SHAPES = {
         _grouped("mean = avg(amount)"),
         [("PIE-B1003", "duckdb_aggregate_not_admitted")],
     ),
+    "matches": (
+        PROJECTION.replace("        note\n", '        m = matches(note, "a")\n'),
+        [("PIE-B1003", "duckdb_projection_not_admitted")],
+    ),
     "sum_of_a_float": (
         _grouped("s = sum(price)"),
         [("PIE-B1003", "duckdb_aggregate_not_admitted")],
@@ -632,6 +636,7 @@ SHAPES = {
             ("plus_sign", "amount > +5"),
             ("double_sign", "amount > - -5"),
             ("two_literals", "amount > 3 and 2 > 1"),
+            ("matches_test", 'matches(note, "a")'),
         )
     },
     "parameter_null_test": (
@@ -2728,6 +2733,17 @@ TYPED_REFUSALS = {
         "group by day\n    select:\n        day\n        total = sum(cost)",
         "",
         [("PIE-B1003", "duckdb_aggregate_not_admitted")],
+    ),
+    "avg_of_a_decimal": (
+        "group by day\n    select:\n        day\n        mean = avg(cost)",
+        "",
+        [("PIE-B1003", "duckdb_aggregate_not_admitted")],
+    ),
+    # A Decimal quotient has no type, so the statement has no plan.
+    "decimal_division": (
+        "where cost / 2 > big",
+        "",
+        [("PIE-B1003", "duckdb_relation_shape_not_admitted")],
     ),
 }
 

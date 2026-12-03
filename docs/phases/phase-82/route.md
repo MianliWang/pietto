@@ -418,6 +418,138 @@ the `KEPT_ALPHA` clauses; and M4, the review's material under PL.120 (9).
 C2b, α and the PFX items that M1 rules are what the behaviour freeze
 waits for (PL.116 (i)).
 
+## P03 refusal checks
+
+β's refusal checks of ledger rows 10, 12, 14 and 24 (PL.126 (1) (g)) ran
+on `10d55d6c`: each item is refused on a connected path, and the test named
+asserts its code and the detail it names (82-A1, lesson 81-4). Pages are
+under `docs/`, and each page line cited is `10d55d6c`'s; tests are under
+`tests/`, and (new) marks a test or case that this check added.
+PACKAGE_ROOT means `schema_version = 3` or `4`.
+
+| Row | Item | Code and detail | Page | Test |
+| --- | --- | --- | --- | --- |
+| 10 | A `def` or `relationship` import or export item of a PACKAGE_ROOT package module, under `explain --project`, the one command that reads such a module; a `def` declaration there is explained unchecked and is not available | PIE-S2707 `Unsupported module item: def pos` (`relationship R`), suggestion `Package modules do not support def/relationship imports yet.`, at the item | `spec/diagnostics.md:363`; `project-package.md:434-437`; `language.md:4404-4409`, `6858-6860` | `test_project_package_loading.py::test_def_and_relationship_module_items_are_refused_in_a_package`; `test_project_explain_runtime.py::test_a_root_module_failure_still_reports_its_dependencies_after_it[module-item-refusal]` (new) |
+| 10 | The same project under `check --project` and `emit-sql --project`, every dialect, before any module is read | `config_schema` at `pietto.toml`: `check --project reads schema_version 1 or 2 projects and emit-sql --project schema_version 2 ones; this schema_version 4 package-root project is read by explain --project.` (for 3, `... once converted to schema_version 4.`) | `project-package.md:91-98` | `test_project_source_selection.py::test_schema_v3_package_config_returns_before_candidate_discovery`, `::test_schema_v4_capability_environment_returns_before_candidate_discovery` |
+| 10 | A built-in table function other than `generate_series`, such as `from range(1, 3, 1) as n`, in an EXPLICIT_MODULES project, before any target | PIE-S2373 `Only generate_series(Int, Int, Int) is an admitted table function.` at the name | `spec/diagnostics.md:324`; `language.md:2634-2644` | `test_project_table_function.py::test_each_rejected_table_function_shape_has_its_own_diagnostic[other_function]` |
+| 10 | Any table-function FROM input, whatever its name, in a single file (`check`, `emit-sql`, `explain`) or a LEGACY_FLAT project | PIE-S2352 `Table-function FROM inputs are available only in EXPLICIT_MODULES projects (schema version 2).` at the FROM | `spec/diagnostics.md:303`; `language.md:385-389`, `2687-2694` | `test_project_table_function.py::test_single_file_commands_keep_the_pre_admission_gate`, `::test_table_functions_are_available_only_in_explicit_module_projects[1]` |
+| 10 | A table-function call without its binding (`from range(1, 3, 1)`) or as a JOIN input (`inner join generate_series(1, 3, 1) as n on ...`), in every mode | PIE-P1000 `Unexpected end of line; expected 'as'.` and `Unexpected '('.` | `language.md:2291-2297`, `2634-2638`: only `from` reads a table function, with `as`; a JOIN reads a let | `test_parser_relations.py::test_table_function_from_keeps_its_call_and_binding_apart` (new assertions) |
+| 12 | Project `matches(...)`, which `check --project` accepts; PostgreSQL and MySQL | PIE-B1003 `scalar_call_signature_not_admitted` at the call | `project-package.md:1181-1188`, `language.md:4274-4276`: BLOCKED, with no detail named (p06) | `test_sql_project_scalar_expressions.py::test_matches_and_decimal_division_pass_check_and_stay_blocked` (new); PostgreSQL inside a JOIN's input also `test_sql_joins.py::test_a_refused_call_in_a_query_a_join_reads_names_itself_on_postgresql` |
+| 12 | The same on DuckDB | PIE-B1003 `duckdb_projection_not_admitted` (rule 7) in SELECT, `duckdb_filter_not_admitted` (rule 8) in `where` | `spec/duckdb-arrow-route-v1.md:913`, `917` | `test_sql_duckdb_emission.py::test_unsupported_shapes_are_blocked_in_rule_order[matches]`, `[matches_test]` (new) |
+| 12 | The same on SQLite | PIE-B1003 `sqlite_expression_not_admitted` (rule 9) | `spec/sqlite-project-v1.md:449` | `test_sql_sqlite_project_emission.py::test_statement_refusals_at_their_first_site` (new case) |
+| 12 | Project `Decimal` division in a `where` or an unread `let`, which `check --project` accepts; PostgreSQL and MySQL | PIE-B1003 `expression_evidence_unavailable` | `project-package.md:911-913`, `1181-1187`; `language.md:3390-3391`: refused, with no detail named (p06) | `test_sql_project_scalar_expressions.py::test_matches_and_decimal_division_pass_check_and_stay_blocked` (new) |
+| 12 | The same on DuckDB's second tier and on SQLite | PIE-B1003 `duckdb_relation_shape_not_admitted` and `sqlite_relation_shape_not_admitted` (rule 5 of each: the plan is unavailable) | `spec/duckdb-arrow-route-v1.md:911`; `spec/sqlite-project-v1.md:442` | `test_sql_duckdb_emission.py::test_typed_forms_beyond_the_route_are_refused[decimal_division]` (new); `test_sql_sqlite_project_emission.py::test_decimal_division_and_avg_stay_refused` (new) |
+| 12 | Project `Decimal` `avg`; PostgreSQL and MySQL | PIE-B1004 `decimal_aggregate_range_proof_missing` | `language.md:4658-4659`; `project-package.md:911-913`, `950-952`; `spec/diagnostics.md:413` | `test_sql_grouped.py::test_numeric_aggregate_domains_require_proofs_beyond_source_declarations` |
+| 12 | The same on DuckDB's second tier | PIE-B1003 `duckdb_aggregate_not_admitted` (rule 7a) | `spec/duckdb-arrow-route-v1.md:914` | `test_sql_duckdb_emission.py::test_typed_forms_beyond_the_route_are_refused[avg_of_a_decimal]` (new) |
+| 12 | The same on SQLite, which reads no `Decimal` field | PIE-B1003 `sqlite_field_type_not_admitted` (rule 7) at the field, then `sqlite_aggregate_not_admitted` (rule 10); the test's third blocker, PIE-B1002 `physical_storage_or_domain_mismatch`, is its fixture contract's, which stores the field as a `Float`, and any `Decimal` read of that fixture has it | `spec/sqlite-project-v1.md:447`, `451` | `test_sql_sqlite_project_emission.py::test_decimal_division_and_avg_stay_refused` (new) |
+| 12 | `round` of a `Float` with digits, in single files and projects, every target | PIE-S2104 `Invalid arguments for function round: write round(value) with a Decimal or Float value, or round(value, digits) with a Decimal value and digits an Int literal from -30 to 30` at `check`, from the one semantic check both modes run before any target | `spec/diagnostics.md:243`; `language.md:4221-4223` | `test_semantic_functions.py::test_round_refusals_name_the_decimal_digits[round(ratio, 2)-expected0]` (a single file); `test_project_json_v2_semantic_diagnostics.py::test_a_legacy_flat_check_refuses_what_an_explicit_module_check_refuses[float_round_digits]` (new case: `check --project`, LEGACY_FLAT and EXPLICIT_MODULES, a `postgres.table` and a `mysql.table` source) |
+| 14 | `select distinct:` in a single file, the first project-only form | PIE-S2334 `SELECT DISTINCT is available only when an EXPLICIT_MODULES project (schema version 2) completes it.` | `language.md:385-389`, `396-401` | `test_semantic_relations.py::test_single_file_select_distinct_names_the_project_that_completes_it` |
+
+Row 12 is the project form of `matches`, `Decimal` division and `avg`: in a
+single file PostgreSQL emits all three, MySQL emits the last two and
+refuses `matches` (PIE-B1000), and SQLite refuses each (PIE-B1000). Row
+14's rule stands at `language.md:396-401` as the ledger words it, its last
+sentence the no-subset clause. Phase81 P10's opening agrees with it:
+`min` and `max` of a numeric, `Date` or `Timestamp` `let` were refused in
+single files by an aggregate rule (PIE-S2315), not as one of the listed
+project-only forms, and projects already accepted them, so DISTINCT stays
+the first of those forms to open.
+
+For M1 (stop point 4): `check --project` refuses a `Decimal` quotient that
+an output reads, such as `q = amount / 2`, `q = rid / amount` or `q =
+sum(amount) / 2` over `amount: Decimal(9, 2)`, with PIE-S2333 `Project
+relation semantic completion is unavailable: result` at the query, on
+every target, where `project-package.md:1181-1187` says that `check
+--project` accepts `Decimal` division; only a quotient that no output reads
+passes `check` (above).
+
+Row 24's list: the MySQL forms that open only as paired forms, names
+aside, byte for byte, by the names their qualification pack gives them
+(the comments above each module's `FORMS`), each slice with the test that
+emits each of its forms and the test that keeps main's code and detail for
+its near forms.
+
+- Wave A S25, single files, seven (`src/pietto/sql/mysql_paired.py`;
+  `language.md:626`, `2184-2187`): an asof JOIN beside a FULL JOIN in
+  P-S25-2 to 8, `s25_full_before`, `s25_full_before_inner`,
+  `s25_full_after`, `s25_full_after_inner`, `s25_between_fulls`,
+  `s25_full_inner_ids` and `s25_two_fulls_inner`; P-S25-9
+  `s25_full_on_asof` stays refused. A near file keeps PIE-B1000 `MySQL has
+  no ASOF JOIN in a relation with a FULL JOIN yet; emit with --dialect
+  postgres`.
+  `test_sql_join_emission.py::test_mysql_emits_an_asof_join_beside_a_full_join_in_a_paired_file`,
+  `::test_mysql_keeps_main_output_for_a_file_that_is_not_a_paired_form`,
+  `::test_mysql_refuses_an_asof_join_in_a_relation_with_a_full_join`.
+- Wave A, projects, 46 forms
+  (`src/pietto/_project/project_sql_emission_paired.py`), each near form
+  keeping main's PIE-B1003 details.
+  `test_execution_compiled_families.py::test_mysql_emits_the_paired_forms`,
+  `::test_mysql_unpaired_statements_keep_the_main_output`.
+  - S16, a `Text` literal default of `lag` or `lead`, three
+    (`project-package.md:1171-1172`): `s16_text_defaults`,
+    `s16_quote_default` and `s16_x_metadata`;
+    `window_default_literal_kind_not_realized_yet`.
+  - S10, conditional counts and tests of a group, three, one per body
+    (`language.md:6034-6036`; `project-package.md:1136-1138`,
+    `1159-1161`): `s10_grouped` (with `s10_empty_grouped`), `s10_keyed`
+    and `s10_ungrouped` (with `s10_empty_ungrouped`);
+    `conditional_count_not_admitted_on_target` and
+    `group_test_not_admitted_on_target`.
+  - S08, `count`, `min` and `max` windows, eleven
+    (`language.md:6499-6504`): `s08_count_star`, `s08_min_rows_frame`,
+    `s08_min_partition`, `s08_count_named_window`, `s08_grouped_window`,
+    `s08_qualify_count`, `s08_join_window`, `s08_temporal_candidate`,
+    `s08_temporal_nullable`, `s08_temporal_partition` and
+    `s08_temporal_peers`; `window_aggregate_approved_non_support_on_mysql`.
+  - S11, `count_distinct` of several columns, eleven, one per body
+    (`language.md:5596-5599`): `s11_join_left`, `s11_join_left_alias`,
+    `s11_join_inner`, `s11_join_inner_alias`, `s11_join_text_bykey`,
+    `s11_join_text_bykey_inner`, `s11_join_global`, `s11_join_collapse`,
+    `s11_tuples` (with `s11_empty`), `s11_int_pair` and `s11_grouped`;
+    `count_distinct_tuple_not_admitted_on_target`.
+  - S14, conditionals beside a JOIN and scalar calls in aggregate
+    arguments over JOIN rows, four (`project-package.md:664-670`,
+    `1029-1035`; `language.md:5632-5636`): `s14_e2_joined_pred`,
+    `s14_e2_from_pred`, `s14_e3_aggregate_calls` and `s14_e2e3_bind_safe`,
+    the last under bind-safe literals;
+    `scalar_projection_requires_later_slice`,
+    `operator_not_implemented_in_slice6` and
+    `join_shape_not_admitted_in_slice7`.
+  - S17 with S18, `Decimal` and `Int` arithmetic and signs, fourteen
+    (`language.md:3387-3389`; `project-package.md:913-916`): the bodies
+    `dec_param_add`, `rsub`, `mul` and `rmul`, then `dec_int_add_sub`,
+    `dec_int_left_add_sub`, `dec_times_int`, `dec_int_times`,
+    `dec_times_literal`, `dec_neg`, `dec_pos`, `dec_neg_product`,
+    `dec_different_scale` and `dec_65_30_product`;
+    `arithmetic_requires_signed_int_operands`,
+    `binary_operator_not_admitted` and `unary_sign_requires_int_operand`.
+- No Wave A form was replaced by a structural law. MC's laws replaced the
+  neighbours of Phase77 S03's nine `sum(Int)` forms, which are not Wave
+  A's and match a statement by its structure, its SELECT items a subset
+  of its form's in any order and under any names, not byte for byte; S03's
+  own paragraph keeps their list as the rule (`language.md:5029`, its
+  summary at `#mysql-project-sumint-forms`). A near form outside every law
+  keeps main's blockers, such as PIE-B1004
+  `sum_int_aggregate_range_proof_missing`. G4 (`language.md:4890`):
+  relation aliases, an unread window, imported sources, qualified reads
+  and an upstream other than T1's and T2's. G6 (`5067`): JOIN kinds, keys,
+  carriers and ON orders beyond J1–J3, two `sum`s over a JOIN and source
+  tables with extra fields. G7 (`5103`): C1–C4's conditional
+  sums with compound tests, negative literals, C3 under
+  `bind_safe_literals`, beside `count()` or a direct `sum`, parentheses and
+  qualified reads. s03n (`5139`): the neighbours that G7 and G8 leave,
+  Law C over C1 and Law T over T1 and T2.
+  `test_sql_grouped.py::test_mysql_s03_forms_are_paired_under_other_names`,
+  `::test_mysql_sums_outside_the_s03_forms_keep_main_refusal`,
+  `::test_mysql_g4_forms_emit_the_guarded_sum`,
+  `::test_mysql_g4_neighbours_keep_main_refusal`,
+  `::test_mysql_g6_forms_emit_the_guarded_sum`,
+  `::test_mysql_g6_neighbours_keep_main_refusal`,
+  `::test_mysql_s03n_forms_emit_the_guarded_sum`,
+  `::test_mysql_s03n_rule_two_keeps_main_refusal`;
+  `test_sql_conditional_aggregates.py::test_mysql_g7_forms_emit_the_guarded_conditional_sum`,
+  `::test_mysql_g7_neighbours_keep_main_refusal`.
+
 ## Stop points
 
 The workflow scripts carry these stop points; none relies on a person
