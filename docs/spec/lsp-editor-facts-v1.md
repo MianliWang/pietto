@@ -10,6 +10,19 @@ alpha contract is implemented by `pietto lsp`. It adds no CLI command, JSON
 artifact, or post-alpha compatibility promise. [LSP diagnostics
 v1](lsp-diagnostics-v1.md) continues to specify the diagnostic protocol.
 
+## Stability
+
+From the freeze release `0.2.3` the surfaces of this contract stay alpha:
+[formatting](#formatting) of the open buffer, document symbols,
+[workspace symbols and links on import paths](#workspace-symbols-and-document-links),
+[completion](#completion), and the [hover and definition facts](#first-facts).
+A `0.2.x` release may change the capabilities that `initialize` advertises for
+them, what completion offers, the text of a hover and the details of a
+symbol. Formatting always follows `pietto fmt`: its edit gives the bytes that
+`pietto fmt` prints for a file of the buffer's text. The protocol that carries
+these requests is frozen with
+[LSP diagnostics v1](lsp-diagnostics-v1.md#stability).
+
 ## Boundary
 
 The server keeps one immutable, in-process snapshot for an analysis
@@ -244,8 +257,7 @@ tab size, spaces, trailing whitespace and final newlines change nothing. A
 maps to no path, such as `untitled:Untitled-1`, formats like any other open
 buffer. Formatting depends only on the buffer at its URI, so a file open under
 two URIs formats each buffer apart and no root, URI or buffer wins. Range and
-on-type formatting are not provided. `fmt` output may change before the
-Phase82 freeze (D75.05), and the edit follows it.
+on-type formatting are not provided.
 
 ## Completion
 

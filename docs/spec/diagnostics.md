@@ -19,6 +19,40 @@ PIE-<PHASE><NUMBER>
 `NUMBER` is a four-digit identifier within the phase. Diagnostic severity is
 stored separately and is never encoded in the code.
 
+From the freeze release `0.2.3`, each code, its severity and the rule that
+places its location are frozen, and so are the orders that
+[Order of diagnostics](#order-of-diagnostics) lists. A message, a hint and a
+suggestion may change in any `0.2.x` release. A code is never reused for
+another meaning: a code that no source reports any more stays on this page
+as retired. The [compatibility policy](compatibility-policy-v1.md) states
+what else a `0.2.x` release may change.
+
+## Order of diagnostics
+
+From `0.2.3` these orders of several diagnostics are frozen:
+
+- Text output, CLI JSON v1, project JSON v2 and `pietto lsp` list one
+  check's diagnostics in the order that the compiler gives them, and none
+  reorders them. An EXPLICIT_MODULES project JSON v2 check reports a
+  diagnostic equal to an earlier one once, at its first position, and lists
+  related locations in path and source-position order
+  ([project JSON v2](project-cli-json-v2.md#ordering)).
+- A file's parser diagnostics, and a single file's semantic diagnostics,
+  come in source order.
+- Each order that a row or paragraph of this page states for a code or a
+  group of codes, as it states it: "in source order", "in (path, line,
+  column, code) order", "in selected-module order", "in JOIN order", "in
+  statement order", "in rule order", "in file order", or before or after
+  other diagnostics.
+- In an EXPLICIT_MODULES project check, a relation's errors of the checks
+  that [Semantic Diagnostics](#semantic-diagnostics) says a project reports
+  in a single file's order come in source order, with a `first` or `last`
+  order proof's error placed as that section states, and the module
+  resolution diagnostics, PIE-S2701 to PIE-S2707, come by code first.
+
+Every order of several diagnostics that this section does not list is ruled
+at Phase82's midpoint and stated here before the freeze release.
+
 ## Parser Diagnostics
 
 | Code | Meaning |
@@ -264,13 +298,13 @@ project commands take no check mode.
 | `PIE-S2313` | Aggregate projection without an explicit alias |
 | `PIE-S2314` | Aggregate field argument has an unsupported type; an argument of `count_distinct(a, b, ...)` of a type `count_distinct(x)` refuses is reported at that argument, the first such one, with `count_distinct(x)`'s message (`Aggregate function count_distinct expects Bool, Int, Float, Decimal, Text, Date, Timestamp, or UUID field argument, got Kind`), naming the type an alias expands to; `stddev`, `variance`, `pvariance`, `pstdev`, `median` and `quantile` take an `Int` or `Float` argument (`Aggregate function stddev expects Int or Float field argument, got Decimal`, and the same with each other name, also for a `Date` or `Timestamp`). A type alias argument is checked as the builtin or enum type it expands to, an alias chain included, so `sum` of an alias of `Decimal` is accepted and `count` of an alias of `Any` or of an enum is refused as `count` of `Any` or of the enum is; the message names the type as written, such as `got Email` for `min` of an alias of `Text`. An alias of a shape is not expanded. The summed field of a generator `sum(o.f for o in group if ...)` is an `Int`: `Aggregate function sum of a generator adds an Int field of o, got Bool; count with `sum(1 for o in group if o.paid)`` for a Bool field, `..., got Text` for another type, and `Aggregate function sum of a generator adds an Int field of o; a Float or Decimal sum is not available yet` for a Float or Decimal one. In a project, the summed element field of a list `sum(o.f for o in c.xs ...)` is an `Int` too: ``sum of a list adds an Int field of o, got Bool; count with `sum(1 for o in c.xs if o.paid)` `` for a Bool field and `sum of a list adds an Int field of o, got Decimal; a list sum adds Int values` for another type, at the call. A `sum` of a Bool field adds ``; count with `sum(1 for o in group if o.paid)` `` to its message, a `max` of one ``; for a test of the group write `any(o.paid for o in group)` `` and a `min` of one ``; for a test of the group write `all(o.paid for o in group)` `` (the field's name in place of `paid`). Each hint after `; ` is also the JSON `suggestion` |
 | `PIE-S2315` | Aggregate expression argument is not supported yet; an argument of `count_distinct(a, b, ...)` that is neither a direct field nor a `let:` name of one (`count_distinct(lower(a), b)`, `count_distinct(a, None)`), in a single file and a project alike, is `Aggregate function count_distinct of several columns requires a direct field for each argument; expression arguments are not supported` at the first such argument; in a single file, also the argument of a `min`, `max`, `stddev`, `variance`, `pvariance`, `pstdev`, `median` or `quantile` that is a whole aliased SELECT item over an input row of known shape and reads a `let` name, even where that argument with each name's value written in place is accepted (`max(w)` with `w = z` for a field `z` of unknown type), except a `min` or `max` whose whole argument is a `let` name of an `Int`, `Float`, `Decimal`, `Date` or `Timestamp` value, which it accepts as a project does (PL.48 (3)), and unless, written that way, it is of a known type that the aggregate refuses (PIE-S2314) or reads an unknown name, a binding that reads itself or a name that PIE-S2329 refused, whose errors then stand alone (see Aggregates and grouping in `docs/language.md`); over a source without a shape, also an argument in a form the aggregate takes that no types of the fields it reads make typed, with one type for each field however often it reads it, as its parts of known type, such as literals and built-in calls, are checked as over a known row (`count(x + "a")`, `count(lower(x + 1))`, `count((x + 1) and y)`, `count(len(x) + x)`), unless the argument reports an error of its own; a `None` operand, which has no type, is not checked there (`count(x + None)` passes); in an EXPLICIT_MODULES project, also an aggregate after a JOIN whose argument is a field typed by an enum or a shape, or by an alias of either, with the same message, and a `stddev`, `variance`, `pvariance`, `pstdev`, `median` or `quantile` whose argument is a `let` name (a query header parameter there is PIE-S2355); a generator `sum` whose body is neither `1` nor one member field `o.f` is `Aggregate function sum of a generator adds 1 or one field of o; expression bodies are not supported yet`, with ``; filter with `if` after the source: `sum(o.f for o in group if ...)` `` for a conditional body and ``; read the member as `o.amount` `` for a bare field (the hint also in the JSON `suggestion`); a `sum` or `count` whose argument is a conditional expression adds ``; write `sum(o.v for o in group if ...)` `` or ``; write `sum(1 for o in group if ...)` `` to its message, except in a window, the hint also in the JSON `suggestion`; in a project, a list `sum` over a row's field `c.xs` whose body is neither `1` nor one element field is `sum of a list adds 1 or one field of o; expression bodies are not supported yet` before semantic analysis, with ``; filter with `if` after the source: `sum(o.f for o in c.xs if ...)` `` for a conditional body and ``; read the element as `o.amount` `` for a bare field |
-| `PIE-S2316` | Historical GROUP BY IR/SQL lowering gate, retired after SQL lowering |
+| `PIE-S2316` | Historical GROUP BY IR/SQL lowering gate, retired after SQL lowering: no source reports it, and the code is not reused |
 | `PIE-S2317` | Duplicate GROUP BY key |
 | `PIE-S2318` | Non-grouped projection in grouped relation |
 | `PIE-S2319` | Grouped scalar projection is not supported yet |
 | `PIE-S2320` | Grouped output without an aggregate is not supported yet |
 | `PIE-S2321` | Grouped ORDER BY item that is not a supported select output name; over a row of unknown type, such as a source without a shape, any grouped ORDER BY, at the clause |
-| `PIE-S2322` | Historical `having` IR/SQL lowering gate, retired after source pipeline enablement |
+| `PIE-S2322` | Historical `having` IR/SQL lowering gate, retired after source pipeline enablement: no source reports it, and the code is not reused |
 | `PIE-S2323` | `having` used without `GROUP BY` |
 | `PIE-S2324` | Unknown select output name in `having` |
 | `PIE-S2325` | Input field referenced instead of select output in `having` |
@@ -425,12 +459,19 @@ FULL JOIN domain and reports unsupported target rules with PIE-B1003.
 
 ## Runtime Diagnostics
 
-These codes belong to the public execution alpha (`pietto.execution`, see
-[Execution](../execution.md)). They are an alpha interface: a code may be split,
-merged or retired with a note in the release notes, but is never reused for
-another meaning. They appear only on that Python interface, never in a CLI or
-JSON output. Each error also carries an unstable private `detail` word. Every
-attempt outcome carries the alpha's two declarations:
+These codes belong to `pietto.execution` (see [Execution](../execution.md)).
+From the freeze release `0.2.3` they freeze with its error classes
+([Errors](../execution.md#errors)): each code keeps its meaning and the class
+that carries it, and a code is never reused for another meaning.
+`RequestRejected` (PIE-R1xxx) means nothing connected; it also carries the
+PIE-R2xxx refusals of the checks that `execute()` runs itself: `PIE-R2003` on
+`mysql_rows` and `postgres_adbc`, `PIE-R2001` and `PIE-R2002` of the loaded
+PyArrow on `duckdb_arrow`, and `PIE-R2002` `SQLITE_BUILD` on `sqlite_file`.
+`AttemptFailed` (PIE-R2xxx and PIE-R3xxx once an attempt opens) ends the
+attempt, and `HandleMisuse` (PIE-R4xxx) leaves it unchanged. The codes appear
+only on that Python interface, never in a CLI or JSON output. Each error also
+carries an unstable private `detail` word. Every attempt outcome carries these
+two declarations:
 
 - `Managed operator compliance: NOT_INDEPENDENTLY_VERIFIED`
 - `Native all-definition lifetime exclusion: NOT_DEMONSTRATED / NOT CLAIMED`
@@ -439,7 +480,7 @@ attempt outcome carries the alpha's two declarations:
 |---|---|
 | `PIE-R1001` | INPUT_MISSING: a required argument of `compile_query`, `export_bundle`, `load_bundle`, `execute()` or `save()` is `None`; no default is substituted. On `duckdb_arrow` and `sqlite_file` the `premise` is `None`, because those routes take no deployment premise |
 | `PIE-R1002` | INPUT_INVALID: an input has the wrong type or an unsupported value, including SQL text instead of a compiled query, a `None` field of an access, premise or limits value, a Unix-socket or multi-host `host`, a PostgreSQL `ca_file` that is empty, `system` or given with `sslmode="disable"`, a premise that does not cover the query's sources, invalid limits or isolation, a `values` argument that is not a tuple, a `parameters` argument that is not `None` or a dict with string keys, a bundle payload that is not `bytes` or is empty or larger than 32 MiB, and a trust record that is not 64 lowercase hexadecimal characters. On `duckdb_arrow`, whose `access` is one `DuckDBArrowInput` or a tuple of them: an `access` of another type, such as a list (`PUBLIC_ACCESS_TYPE`); a `premise` other than `None` (`PUBLIC_PREMISE_TYPE`); input names that repeat, miss a relation name that the query reads or add one it does not, a table whose selected columns do not fit the compiled sources by name, type, nullability or value, and, when the query aggregates JOIN rows, an input that breaks a `unique(...)` key its shape declares (`DUCKDB_ARROW_SCHEMA`); and an input table of more than 1,048,576 rows, checked first, or selected columns of all inputs that measure more than 256 MiB of `pyarrow` `nbytes` together, a column that two source reads name, of two sources with one key or of one source read twice, counted once, checked after the schema (`DUCKDB_ARROW_CAPTURE_LIMIT`) ([DuckDB Arrow route](duckdb-arrow-route-v1.md#capture)). On `sqlite_file`, before any file opens: a `premise` other than `None` (`PUBLIC_PREMISE_TYPE`); and a path that is not a non-empty `str` without NUL after `os.fspath`, or a relative one when the working directory no longer exists (`EXECUTION_ACCESS`) ([SQLite project mode](sqlite-project-v1.md#request)) |
-| `PIE-R1003` | ROUTE_REFUSED: the route is not available in this alpha or does not fit the compiled query, including a MySQL compiled query that reads no physical relation or reads a table function  Collection operations on an unsupported route use detail `COLLECTION_ROUTE` before connecting. |
+| `PIE-R1003` | ROUTE_REFUSED: the route is not available or does not fit the compiled query, including a MySQL compiled query that reads no physical relation or reads a table function  Collection operations on an unsupported route use detail `COLLECTION_ROUTE` before connecting. |
 | `PIE-R1004` | QUERY_NOT_EXECUTABLE: the verified query cannot be prepared for execution, including a bundle with a guard program or a refinement, values with which the query cannot be prepared, on the PostgreSQL and MySQL routes a result wider than the 64 Arrow fields of one batch (`LIMIT`), a DuckDB query passed to `export_bundle` (`DUCKDB_BUNDLE_ENTRY`), a SQLite query passed to `export_bundle` (`SQLITE_BUNDLE_ENTRY`), an R2 call for a query that groups by a computed `let:` value, in the query or in a relation it reads (`PUBLIC_R2_COMPUTED_GROUP_KEY`), or with a typed VALUES body or a table-function input, unsupported collection children (`COLLECTION_LEAF`), a collection passed to saved/relay entry points (`COLLECTION_ENTRY`) or R2 (`PUBLIC_R2_COLLECTION`), a query that reads `now()` passed to R2 on MySQL, or on PostgreSQL one whose SQL R2 does not read (`PUBLIC_R2_STATEMENT_SNAPSHOT`), a PostgreSQL query that does not read `now()` and whose SQL R2 does not read ([R2 boundary](../execution.md#known-limitations)) passed to R2, after the other R2 preparation checks and before the trust check of `recover` (`REFINEMENT_NATIVE_SQL`), a MySQL query in one of the paired forms (Wave A [S16](../release-notes.md#text-literal-defaults-of-lag-and-lead-in-three-mysql-project-forms), [S10](../release-notes.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms), [S08](../release-notes.md#count-min-and-max-over-a-window-in-eleven-mysql-project-forms), [S11](../release-notes.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms), [S14](../release-notes.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms) and [S17](../release-notes.md#decimal-and-int-arithmetic-and-signs-in-fourteen-mysql-project-forms)) passed to R2 (`PUBLIC_R2_PAIRED_FORM`), a MySQL query in a form that `0.1.11` refused, one that Phase77 opened in `0.1.12` ([R2 boundary](../execution.md#known-limitations)), passed to R2 after every other R2 check, also by `recover` whose restated values or parameters cannot bind (`PUBLIC_R2_UNQUALIFIED_FORM`: no native qualification has run its refined statement), before external effects, and a recursion overflow (`cause` `RecursionError`) while the verified query is prepared: its template, by `compile_query` once the emission is VERIFIED and by `load_bundle` once the bytes are accepted, and its binding and request, by `execute()`, `save`, `save_recoverable`, `recover` and `relay_live` before they open a workspace or connect, with the R2 refinement of `save_recoverable` and `recover`. A recursion overflow elsewhere is never PIE-R1004. Before the template, `compile_query` raises CompileRejected, with the failure document of `emit-sql --project`, for one that the emission reports, such as PIE-S2006 (see that row) or TOML nested too deeply (`project_resource`), and RequestRejected PIE-R1999 for any other, for example one while it selects the project's sources or reads a caller's path object; `export_bundle` reports one as PIE-R1999 |
 | `PIE-R1005` | CODE_IDENTITY: the installed Pietto or ANTLR runtime code changed since `compile_query` or `load_bundle`, `accepted_compatibility` names other code, or the code's identity cannot be established |
 | `PIE-R1006` | VALUE_REFUSED: `execute(values=...)` does not give exactly one value per slot of `query.slots`, or a value is not of its slot's exact type and range (`Bool`: `bool`; `Int`: `int`, never `bool`, signed 64-bit; `Float`: finite `float`; `Text`: `str` that UTF-8 can encode, without NUL); `detail` is `BINDING_VALUE:<ordinal>:<tag>` with the 0-based slot ordinal for a value and `BINDING_SLOTS` for a wrong number of values, never the value. `execute(parameters=...)` with a missing or extra parameter name is `BINDING_PARAMETERS`, and a value outside its parameter's declared type or nullability is `BINDING_PARAMETER:<ordinal>:<tag>` with the 0-based declaration position, never the value, and on `sqlite_file` so is a `Text` parameter that holds NUL; the same holds on every route and in `save`, `save_recoverable` and `relay_live` (`recover` judges restated parameters by the saved binding: `PIE-R1009`) |
@@ -447,7 +488,7 @@ attempt outcome carries the alpha's two declarations:
 | `PIE-R1008` | BUNDLE_NOT_ACCEPTED: the bytes given to `load_bundle` are malformed, fail verification, or name a producer or compatibility other than `accepted_producer` and `accepted_compatibility` |
 | `PIE-R1009` | WORKSPACE_REFUSED: a saved-result workspace is absent, invalid, unqualified or not v7; a call given a `job` other than `inspect_job` (`save` or `save_recoverable` with a `job`, `recover`, `retire_generation`, `open_saved_read`, `release_saved_read`, `publish_saved_generation` or `verified_export`) loads a saved job whose record names a code identity other than the installed code's, as a job saved under an earlier release does (`JOB_COMPATIBILITY`); or a saved-result call restates `values` or `parameters` that differ from the saved binding (`BINDING_VECTOR`); in `recover` this includes any restatement that cannot bind at all once the query declares parameters or `parameters` names any, after the checks of its other inputs and the workspace's own checks. A nested saved template remains unavailable with `SAVED_READ_COLLECTION`. |
 | `PIE-R1010` | OPERATION_REFUSED: a caller operation identity is invalid or conflicts with a recorded step |
-| `PIE-R1999` | REQUEST_UNCLASSIFIED: a request refusal that the alpha does not classify yet |
+| `PIE-R1999` | REQUEST_UNCLASSIFIED: a request refusal that is not classified yet |
 | `PIE-R2001` | DEPENDENCY_MISSING: a pinned dependency of the selected route (driver or PyArrow) is not installed; refused before connecting |
 | `PIE-R2002` | DRIVER_PROFILE: the importable selected driver or PyArrow is not the pinned distribution, version and required implementation, is not that distribution's own files, or cannot be loaded; route-specific unsafe implementations are refused before they receive connection values. On `duckdb_arrow`, an engine that does not report the pinned version and source id is `DUCKDB_DRIVER_PROFILE`. On `sqlite_file`, `execute()` raises `SQLITE_BUILD` as RequestRejected, before any file opens, on a platform other than Linux x86-64 or when the linked SQLite's release, source id and compile options are not the measured build's ([SQLite project mode](sqlite-project-v1.md#request)) |
 | `PIE-R2003` | AMBIENT_ENVIRONMENT: a refused route environment variable is set; refused before connecting |
@@ -464,7 +505,7 @@ attempt outcome carries the alpha's two declarations:
 | `PIE-R3007` | CONSUMER_ERROR: the caller's code raised inside the `with` block (outcome only) |
 | `PIE-R3008` | INTERRUPTED: a `BaseException` that is not an `Exception` ended the attempt (outcome only) |
 | `PIE-R3009` | CANCELLED: the caller cancelled the attempt before it completed. On `sqlite_file`, a `cancel()` while the attempt waits for a lock that the caller holds takes effect only at the deadline |
-| `PIE-R3999` | ATTEMPT_UNCLASSIFIED: an attempt failure that the alpha does not classify yet, including an exception that is not the driver's before a session exists |
+| `PIE-R3999` | ATTEMPT_UNCLASSIFIED: an attempt failure that is not classified yet, including an exception that is not the driver's before a session exists |
 | `PIE-R4001` | HANDLE_REUSED: a result handle was opened again; it runs one attempt once |
 | `PIE-R4002` | BATCH_CLOSED: a closed result batch was exported |
 | `PIE-R4003` | BATCH_TRANSFER: a result batch cannot be exported as requested |
@@ -479,7 +520,11 @@ attempt outcome carries the alpha's two declarations:
 publishes the five messages below of its own (D75.12). They have no `code`
 and reserve no PIE code, their `source` is `pietto`, and no CLI command
 reports them. The [LSP diagnostics contract](lsp-diagnostics-v1.md#diagnostics)
-states when each is published; this list is their catalog. In the messages,
+states when each is published; this list is their catalog. From the freeze
+release `0.2.3` the five messages stay alpha, as partial analysis does
+([LSP stability](lsp-diagnostics-v1.md#stability)): their texts may change in
+any `0.2.x` release, and so may where partial analysis publishes the last, but
+none takes a PIE code. In the messages,
 `<n>` is `two` for two items and the number in digits for more, and
 `<names>` lists the items, the last after ` and ` and the others separated
 by `, `: the project roots in their `projectRoots` order, and the URIs,

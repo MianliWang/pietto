@@ -1,4 +1,4 @@
-# Editor support: `pietto lsp` (alpha)
+# Editor support: `pietto lsp` (frozen protocol, alpha editor features)
 
 `pietto lsp` checks files and configured projects for diagnostics, supplies
 hover, go-to-definition, document and workspace symbols, and links on import
@@ -10,9 +10,12 @@ refusals (`PIE-B...`) still appear only in
 
 The protocol, lifecycle, full-document synchronization, UTF-16 position,
 project-overlay, conflict, diagnostic, resource, and trust rules are the
-[LSP diagnostics v1](spec/lsp-diagnostics-v1.md) alpha contract. In
+[LSP diagnostics v1](spec/lsp-diagnostics-v1.md) contract. In
 particular, it has no context-aware completion, SQL preview or execution
-feature.
+feature. From the freeze release `0.2.3` that protocol is frozen, while the
+editor features below, partial project analysis and the editor-only messages
+stay alpha, as its [stability section](spec/lsp-diagnostics-v1.md#stability)
+states.
 
 Hover describes resolved type and `from` references, field and `let` reads
 and relationship calls. Go-to-definition follows their exact declaration,
@@ -75,7 +78,7 @@ the document is not open, when its last change was refused, or when the editor
 sent unpaired UTF-16 surrogates. It does not wait for the analyses that edits
 schedule, although one that is already running ends first. It writes no file
 and ignores the editor's tab and whitespace options, because `fmt` has one
-layout. Its output may change before the Phase82 freeze.
+layout.
 
 Completion offers one list everywhere in a file: the keywords that current
 Pietto source writes, `True`, `False` and `None` included, the builtin types,
@@ -113,6 +116,57 @@ has since published newer versions; [status](status.md) records its current
 repository state separately from the owner's Marketplace upload. Follow
 its repository's installation instructions or use a generic LSP client as
 the next section shows. The extension `0.1.0` accepted only Pietto `0.1.2`.
+
+The extension starts the server by calling
+`pietto.cli.main(argv: Sequence[str] | None = None) -> int`, the documented
+entry point of the `pietto` command. It runs the command with `argv` as its
+arguments, or with `sys.argv[1:]` when `argv` is `None`, and returns the exit
+status that the command exits with, so `main(["lsp"])` runs `pietto lsp`. Its
+name, signature and meaning hold from the freeze release `0.2.3`.
+
+### The sync script's tool contract (`0.2.x` only)
+
+The extension's language sync script, `tests/sync_language.py` in the
+extension repository, depends on the names and files below, and only on
+these; beside them it reads every file of the Pietto tree it is given only to
+hash them into a tree id. The contract is bound to this Python
+implementation and holds only within `0.2.x`, from the freeze release
+`0.2.3`: `0.3.0` retires `pietto.generated`, `pietto.indentation` and the AST
+objects of `pietto.parser_api` (see the
+[roadmap](roadmap.md#phase90-scope)), and the script then reads a vocabulary
+export. Within `0.2.x` the module paths and names below stay; what they
+return follows the installed release's grammar and vocabulary, so tokens,
+keywords, rules and built-in names may change in any release. Any other name
+of these modules is internal.
+
+- `pietto.generated.PiettoLexer.PiettoLexer`, with its `symbolicNames` and
+  `literalNames`, the token type of each keyword rule, and the token types
+  `NEWLINE`, `LPAREN`, `RPAREN`, `WINDOW`, `COLON`, `IDENTIFIER`, `ASSIGN`,
+  `STRING`, `UNTERMINATED_STRING` and `NUMBER`;
+  `pietto.generated.PiettoParser.PiettoParser`, with its token types `INDENT`,
+  `DEDENT` and `CONSTANT_NAME`, its `script()` rule and its rule contexts
+  `IdentifierContext`, `SoftKeywordContext` and `TypeArgumentNameContext`;
+  and the ANTLR runtime members that the script uses through these two
+  classes.
+- `pietto.indentation.join_parenthesized_lines(tokens, *, newline_type,
+  open_type, close_type, window_type, colon_type, path)` and
+  `pietto.indentation.inject_indentation(tokens, *, newline_type, indent_type,
+  dedent_type, path)`, with the `tokens` and `diagnostics` of their results.
+- `pietto.parser_api.parse_source(source)`, with the `ast` and `diagnostics`
+  of its result and each diagnostic's `code` and `message`.
+- Read as text: in `grammar/Pietto.g4`, the lexer rules whose spellings are
+  all words of letters and the parser rules `identifier`, `softKeyword` and
+  `typeArgumentName`; the built-in names that `src/pietto/semantic/catalog.py`
+  (its `BuiltinFunction(...)` calls, `SPECIAL_BUILTIN_FUNCTION_NAMES` and
+  `BUILTIN_TYPE_NAMES`), `src/pietto/semantic/aggregates.py` (the sets that
+  `semantic_aggregate_call_name` tests) and
+  `src/pietto/semantic/window_semantics.py` (`WINDOW_FUNCTION_NAMES`) define;
+  and the `pietto` blocks of `README.md`, `docs/language.md`, `docs/style.md`
+  and `docs/worked-example.md` and the files `examples/**/*.pietto`.
+
+A diagnostic's `message` is in the contract as a field, not as a text: the
+script's test of the prefix `This spelling is not accepted by the modern
+syntax.` reads a text that may change as every diagnostic text may.
 
 ## VS Code with a generic LSP client
 

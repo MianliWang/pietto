@@ -1,6 +1,7 @@
 # LSP diagnostics v1
 
-`pietto lsp` is an alpha Language Server Protocol server. This page specifies
+`pietto lsp` is a Language Server Protocol server whose protocol is frozen and
+whose editor features are alpha ([Stability](#stability)). This page specifies
 its diagnostic protocol; [editor facts v1](lsp-editor-facts-v1.md) specifies
 hover, definition, document symbols, workspace symbols, document links,
 formatting and completion. Neither contract adds
@@ -14,8 +15,28 @@ execution, package, compiled-build, workspace-edit or configuration-update
 operation. A request for an unsupported method receives JSON-RPC `-32601`
 after initialization.
 
-This contract remains alpha until the Phase82 freeze. Editor consumers must
-not infer facts or stability beyond the advertised, specified capabilities.
+## Stability
+
+From the freeze release `0.2.3` this protocol is frozen: its
+[transport and lifecycle](#transport-and-lifecycle),
+[initialization and roots](#initialization-and-roots),
+[documents, paths and freshness](#documents-paths-and-freshness), the
+publication of [diagnostics](#diagnostics) and its
+[resource and trust boundaries](#resource-and-trust-boundaries). A `0.2.x`
+release does not change the `pietto lsp` command, the JSON-RPC protocol and
+its framing, the lifecycle, full-document synchronization, the UTF-16
+position encoding or how compiler diagnostics are published.
+
+Partial project analysis and the five messages of the editor-only
+[catalog](diagnostics.md#editor-only-messages) stay alpha:
+`Not checked: ...` and the four messages of the [diagnostics](#diagnostics)
+table before `project error:`, which reports a CLI input error. So do the
+editor features of [editor facts v1](lsp-editor-facts-v1.md#stability).
+A `0.2.x` release may change the capabilities that `initialize` advertises
+beside `positionEncoding` and `textDocumentSync`, which diagnostics partial
+analysis publishes, and the text of an editor-only message. Editor consumers
+must not infer facts or stability beyond the advertised, specified
+capabilities.
 
 ## Transport and lifecycle
 
@@ -46,7 +67,9 @@ session to the shutdown state; later requests receive `-32600`. The `exit`
 notification ends with status 0 only after shutdown, and with status 1
 otherwise. Unknown notifications and `$/cancelRequest` add no behavior.
 
-The successful `initialize` result has exactly these advertised capabilities:
+In `0.2.3` the successful `initialize` result has exactly these advertised
+capabilities; [Stability](#stability) states which of them a `0.2.x` release
+may change:
 
 ```json
 {
