@@ -1816,6 +1816,45 @@ def _int_literal(expression: Expression) -> int | None:
     return None
 
 
+def _equality(conjunct: Expression) -> ComparisonExpr | None:
+    """`a == b`, or the `a != b` of `not (a != b)`, which keeps the same rows
+    under WHERE and HAVING: both are NULL where `a` or `b` is."""
+    if type(conjunct) is UnaryExpr and conjunct.operator == "not":
+        operand = conjunct.operand
+        return (
+            operand
+            if type(operand) is ComparisonExpr and operand.operator == "!="
+            else None
+        )
+    return (
+        conjunct
+        if type(conjunct) is ComparisonExpr and conjunct.operator == "=="
+        else None
+    )
+
+
+def _fixing_literal(tag: str | None, expression: Expression) -> bool:
+    """Whether `x == expression`, `x` a value of type `tag`, holds for one
+    value of `x` at most: an `Int` literal for `Int`; a `Text` literal for
+    `Text`, which every target compares under its binary collation (`COLLATE
+    "C"`, `utf8mb4_0900_bin`, `BINARY`), so the rows it keeps hold one string,
+    one group under any collation; for `Float(x)` of an `Int` (tag "Float"),
+    an `Int` or `Float` literal below 2**53 in magnitude: each `Int` up to
+    2**53 is its own double and any larger one rounds to 2**53 or beyond."""
+    if tag == "Text":
+        return type(expression) is LiteralExpr and type(expression.value) is str
+    if tag == "Float":
+        while type(expression) is UnaryExpr and expression.operator == "-":
+            expression = expression.operand
+        value = expression.value if type(expression) is LiteralExpr else None
+        return (
+            isinstance(value, (int, float))
+            and type(value) is not bool
+            and abs(value) < 2**53
+        )
+    return tag == "Int" and _int_literal(expression) is not None
+
+
 def _injective_int_operand(
     expression: Expression,
     let_expressions: Mapping[str, Expression],
@@ -1849,6 +1888,81 @@ def _injective_int_operand(
     return None
 
 
+def where_fixed_fields(
+    owner: object, let_scope: ProjectRelationLetScopeFacts | None
+) -> tuple[tuple[ProjectRowField, bool], ...]:
+    """The input fields that a top-level `and` conjunct of the WHERE of
+    `owner`'s body without JOIN fixes: to one value, True (`x == c` or
+    `Float(x) == c` as `_fixing_literal` reads them, also as `not (x != c)`),
+    or only to NULL, False (`x is None`). A name reads the field that it, or
+    a `let` alias of it, names; a dotted name only the FROM input's. A
+    capturing let's WHERE runs once per outer row: it fixes nothing, as its
+    `limit` keeps no row bound (`limit_at_most_one`)."""
+    if let_scope is None:
+        return ()
+    definition, schema = let_scope.definition, let_scope.input_schema
+    let = getattr(owner, "authored_block", None)
+    if (
+        (type(let) is ast.LetRelationDef and let.captures)
+        or definition is None
+        or schema is None
+        or definition.where_clause is None
+        or definition.join_clauses
+        or definition.join_filters
+    ):
+        return ()
+    lets = let_scope.binding_expressions
+    qualifier = (
+        definition.from_clause.binding_name or definition.from_clause.source_name
+    )
+
+    def field(expression: Expression) -> ProjectRowField | None:
+        resolved = (
+            _effective_field_let_expression(
+                expression, let_expressions=lets, seen=frozenset()
+            )
+            if type(expression) is NameExpr
+            else expression
+        )
+        if type(resolved) is NameExpr and resolved.name not in let_scope.value_types:
+            return schema.fields.get(resolved.name)
+        if type(resolved) is DottedNameExpr and resolved.parts[:-1] == (qualifier,):
+            return schema.fields.get(resolved.parts[-1])
+        return None
+
+    def tag(value: ProjectRowField | None) -> str | None:
+        kind = None if value is None else value.resolved_type
+        return (
+            None
+            if kind is None or kind.kind is not ProjectResolvedTypeKind.BUILTIN
+            else kind.name
+        )
+
+    fixed: dict[str, tuple[ProjectRowField, bool]] = {}
+    pending = [definition.where_clause.expression]
+    while pending:
+        conjunct = pending.pop()
+        if type(conjunct) is BinaryExpr and conjunct.operator == "and":
+            pending.extend((conjunct.right, conjunct.left))
+        elif type(conjunct) is IsNullExpr and not conjunct.negated:
+            found = field(conjunct.value)
+            if found is not None and found.name not in fixed:
+                fixed[found.name] = (found, False)
+        elif (equality := _equality(conjunct)) is not None:
+            for side, other in (
+                (equality.left, equality.right),
+                (equality.right, equality.left),
+            ):
+                found = field(side)
+                kind = tag(found) if tag(found) in ("Int", "Text") else None
+                if type(side) is CastExpr and side.target.name == "Float":
+                    found = field(side.value)
+                    kind = "Float" if tag(found) == "Int" else None
+                if found is not None and _fixing_literal(kind, other):
+                    fixed[found.name] = (found, True)
+    return tuple(fixed.values())
+
+
 def _is_int(field: ProjectRowField) -> bool:
     kind = field.resolved_type.kind
     return kind is ProjectResolvedTypeKind.BUILTIN and field.resolved_type.name == "Int"
@@ -1863,8 +1977,10 @@ def group_key_links(
     field of a closed `Int` form, `_injective_int_operand`), the first key
     that WHERE or HAVING makes it equal to (itself when none), and whether
     they fix its value. A conjunct of `and` gives these facts when it is
-    `a == b` of two `Int` keys, `a == c` of an `Int` key and an `Int`
-    literal, or `a is None`; a HAVING name reads the output it names, a
+    `a == b` of two `Int` keys, `a == c` of a key and a literal that holds
+    for one value of it at most (`_fixing_literal`: `Int`, `Text`, and
+    `Float(a)` of an `Int` key), either also as `not (a != b)`, or
+    `a is None`; a HAVING name reads the output it names, a
     WHERE name the key it names through `let` aliases. A computed key that
     no fact makes equal to another, that is no image of a field, and whose
     value reads, of the input, only `Int` fields of keys no expression
@@ -1951,11 +2067,20 @@ def group_key_links(
         )
         return matches[0] if len(matches) == 1 else None
 
-    def is_int(index: int) -> bool:
+    def tag(index: int | None) -> str | None:
+        # The builtin type of a key, or None.
+        if index is None:
+            return None
         key = keys[index]
-        if isinstance(key, ProjectComputedGroupKeyFact):
-            return key.value_type.resolved_type.name == "Int"
-        return _is_int(key.input_field)
+        resolved = (
+            key.value_type.resolved_type
+            if isinstance(key, ProjectComputedGroupKeyFact)
+            else key.input_field.resolved_type
+        )
+        return (
+            # A computed key's type is a semantic one, of its own kind enum.
+            resolved.name if resolved.kind == "builtin" else None
+        )
 
     parent = list(range(len(keys)))
     fixed = [False] * len(keys)
@@ -1978,19 +2103,23 @@ def group_key_links(
                 found = index(conjunct.value)
                 if found is not None:
                     fixed[found] = True
-            elif type(conjunct) is ComparisonExpr and conjunct.operator == "==":
-                left, right = index(conjunct.left), index(conjunct.right)
+            elif (equality := _equality(conjunct)) is not None:
+                left, right = index(equality.left), index(equality.right)
                 if left is not None and right is not None:
-                    if is_int(left) and is_int(right):
+                    if tag(left) == tag(right) == "Int":
                         low, high = sorted((root(left), root(right)))
                         parent[high] = low
                     continue
-                for found, other in ((left, conjunct.right), (right, conjunct.left)):
-                    if (
-                        found is not None
-                        and is_int(found)
-                        and _int_literal(other) is not None
-                    ):
+                for found, side, other in (
+                    (left, equality.left, equality.right),
+                    (right, equality.right, equality.left),
+                ):
+                    # A `Float` key is no such key: `f == 0.0` keeps 0.0 and -0.0.
+                    kind = tag(found) if tag(found) in ("Int", "Text") else None
+                    if type(side) is CastExpr and side.target.name == "Float":
+                        found = index(side.value)
+                        kind = "Float" if tag(found) == "Int" else None
+                    if found is not None and _fixing_literal(kind, other):
                         fixed[found] = True
     equal = tuple(root(i) for i in range(len(keys)))
     plain = {

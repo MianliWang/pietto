@@ -535,10 +535,10 @@ def _compiled_correspondence(template, artifact, values, named=()):
             or a.site.position.literal is b.site.position.literal
         ):
             raise BindingError("BINDING_COMPILED_SITE")
-    # A binding derives a grouped query's key facts from its values, and a
-    # key `x * c` is one to one only where c is not 0: a binding under which
-    # an aggregate may read rows a JOIN repeats, PIE-S2333 at `check`, binds
-    # nothing.
+    # A binding derives key facts from its values: a GROUP BY key `x * c`
+    # is one to one only where c is not 0, and WHERE's `Float(x) == c` fixes
+    # `x` only below 2**53. A binding under which an aggregate may read rows
+    # a JOIN repeats, PIE-S2333 at `check`, binds nothing.
     if any(
         b and not a
         for a, b in zip(_repeating(old.plan), _repeating(new.plan), strict=True)

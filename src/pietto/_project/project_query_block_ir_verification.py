@@ -47,6 +47,7 @@ from pietto._project.aggregate_grouped_clause_facts import (
     ProjectRelationClauseDependencyKind,
     _effective_field_let_expression,
     group_key_links,
+    where_fixed_fields,
 )
 from pietto._project.aggregate_grouped_schema import (
     ProjectComputedGroupKeyFact,
@@ -2313,6 +2314,41 @@ def _at_most_one_row_signatures(
     return _frontier_key_signatures((*keys, ((), strict))), fds
 
 
+def _fixed_class_signatures(
+    keys: tuple[_KeySignature, ...],
+    fds: tuple[_FDSignature, ...],
+    fixed: dict[int, bool],
+    width: int,
+) -> tuple[tuple[_KeySignature, ...], tuple[_FDSignature, ...]]:
+    """Independently: of the rows a WHERE keeps whose conjuncts fix the value
+    classes at `fixed` (to one value, True, or only to NULL, False), a key
+    holds without them, a LAX key only without those fixed to a value, and
+    determines the other classes."""
+    strict = ProjectRowUniquenessStrength.STRICT
+    reduced = tuple(
+        (rest, strength)
+        for determinants, strength in keys
+        if len(
+            rest := tuple(
+                p
+                for p in determinants
+                if not (p in fixed and (fixed[p] or strength is strict))
+            )
+        )
+        < len(determinants)
+    )
+    if not reduced:
+        return keys, fds
+    added = tuple(
+        (rest, dependents, strength)
+        for rest, strength in reduced
+        if (dependents := tuple(p for p in range(width) if p not in rest))
+    )
+    return _frontier_key_signatures((*keys, *reduced)), tuple(
+        dict.fromkeys((*fds, *added))
+    )
+
+
 def _expected_imaged_key_fd_signatures(
     *,
     incoming: ProjectIROutputRelationalProperties,
@@ -3154,6 +3190,30 @@ def _properties_are_imaged(
     ):
         expected_keys, expected_fds = _at_most_one_row_signatures(
             expected_keys, expected_fds, len(output.value_classes)
+        )
+    if kind is ProjectIRLogicalOperatorKind.ROW_FILTER:
+        root = (
+            entry.semantic_entry.root
+            if isinstance(entry, ProjectIRCompletedQueryBlockOutput)
+            else None
+        )
+        owner, scope = (
+            (
+                entry.rebuilt_fragment.semantic_facts.owner,
+                entry.rebuilt_fragment.semantic_facts.let_scope_facts,
+            )
+            if isinstance(entry, ProjectIRReboundExistingOutput)
+            else (root.owner, root.let_scope)
+            if type(root) is ProjectConcreteNoJoinReplay
+            else (None, None)
+        )
+        fixed: dict[int, bool] = {}
+        for field_, value in where_fixed_fields(owner, scope):
+            for position, value_class in enumerate(output.value_classes):
+                if any(member.evidence is field_ for member in value_class.members):
+                    fixed[position] = fixed.get(position, False) or value
+        expected_keys, expected_fds = _fixed_class_signatures(
+            expected_keys, expected_fds, fixed, len(output.value_classes)
         )
     return (
         _actual_key_signatures(output) == expected_keys
@@ -5757,6 +5817,7 @@ def verify_compiled_property_laws(root):
     which the builder shares and tests compare with the live links."""
     from pietto._project.project_compiled_schema import (
         compiled_group_key_links,
+        compiled_where_fixed_ports,
         reads_inline_limit,
         unit_position,
     )
@@ -5880,6 +5941,28 @@ def verify_compiled_property_laws(root):
             )
             keys, fds = _expected_imaged_key_fd_signatures(
                 incoming=incoming, output=actual, images=images
+            )
+            classes = _class_signatures(actual)
+            fixed: dict[int, bool] = {}
+            for port, value in compiled_where_fixed_ports(
+                records, record, root.completed.facts
+            ).items():
+                image = next(
+                    (
+                        image
+                        for image, group in zip(images, incoming.value_classes)
+                        if any(
+                            m.field_position == records[port].get("ordinal")
+                            for m in group.members
+                        )
+                    ),
+                    None,
+                )
+                if image is not None:
+                    position = classes.index(image)
+                    fixed[position] = fixed.get(position, False) or value
+            keys, fds = _fixed_class_signatures(
+                keys, fds, fixed, len(actual.value_classes)
             )
             if (
                 kind == "result"

@@ -5665,6 +5665,22 @@ _PER_COMPUTED = (
     "        order_id\n        c\n    select:\n        oid = order_id\n"
     "        o2 = order_id\n        channel = c\n        paid_sum = sum(paid)\n"
 )
+# Orders grouped by a `Text` label that WHERE tests.
+_TAGS = (
+    "shape Tag:\n    id: Int\n    order_id: Int\n    label: Text\n"
+    '    pk = unique(id)\nsource tags: Tag = postgres.table("tags")\n'
+    "query per_label:\n    from tags\n    where {}\n    group by:\n"
+    "        order_id\n        label\n    select:\n        oid = order_id\n"
+    "        o2 = order_id\n        label\n        n = count()\n"
+)
+# Seats unique with a nullable code: a LAX key, read where WHERE tests it.
+_SLOTS = (
+    "shape Slot:\n    code: Int | None\n    seat: Int\n"
+    "    slot_key = unique(code, seat)\n"
+    'source slots: Slot = postgres.table("slots")\n'
+    "query paid_rows:\n    from slots\n    where {}\n    select:\n"
+    "        oid = seat\n        o2 = seat\n        code\n"
+)
 
 
 # The first payment by id: at most one row.
@@ -5989,9 +6005,9 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
             ("let", _PER_CHANNEL_LET.format("order_id"), "        channel\n"),
         )
     },
-    # Only `and` of `==` and `is None` fixes a GROUP BY item, and only a
-    # closed `Int` form is one to one, not `* 0`: each order is still summed
-    # per channel.
+    # Only `and` of `==`, `not (... != ...)` and `is None` fixes a GROUP BY
+    # item, and only a closed `Int` form is one to one, not `* 0`: each order
+    # is still summed per channel.
     **{
         f"grouped_query_key_twice_{name}": (
             grouped
@@ -6052,6 +6068,22 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
                 "    select:\n        oid = order_id\n        o2 = order_id\n"
                 "        channel\n        paid_sum = sum(paid)\n",
             ),
+            # `not` of `==` keeps every other channel, `not` of `and` is an
+            # `or`, and from 2**53 on two `Int` values have one double.
+            *(
+                (
+                    name,
+                    _PER_CHANNEL.format("        channel\n").replace(
+                        "    from payments\n",
+                        f"    from payments\n    where {where}\n",
+                    ),
+                )
+                for name, where in (
+                    ("negated_equality", "not (channel == 1)"),
+                    ("negated_and", "not (channel != 1 and order_id != 1)"),
+                    ("float_beyond_doubles", "Float(channel) == 9007199254740992.0"),
+                )
+            ),
         )
     },
     # Nor is `+ 1` of a `Float` key one to one: `j` alone keys no row.
@@ -6080,7 +6112,70 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         ("sum(orders.amount)",),
         "JOIN r; " + _OTHERS_REMEDY,
     ),
-    # Only an `Int` key is fixed by `==`: a `Float` one is not.
+    # A reader's own WHERE fixes the other key the same way only: `>` and
+    # `or` keep several channels.
+    **{
+        f"grouped_query_key_twice_reader_{name}": (
+            _PER_CHANNEL.format("        channel\n")
+            + f"query paid_rows:\n    from per_channel\n    where {where}\n"
+            "    select:\n        oid\n        o2\n        channel\n"
+            "        paid_sum\n"
+            "query q:\n    from paid_rows\n    inner join orders on orders.id == "
+            "paid_rows.oid and orders.id == paid_rows.o2\n"
+            "    group by:\n        paid_rows.oid\n"
+            "    select:\n        oid = paid_rows.oid\n"
+            "        revenue = sum(orders.amount)\n",
+            ("sum(orders.amount)",),
+            "JOIN orders; " + _keyed("paid_rows"),
+        )
+        for name, where in (
+            ("range", "channel > 1"),
+            ("or_filter", "channel == 1 or oid == 2"),
+        )
+    },
+    # A `Text` key is fixed by `==` only: `!=` keeps every other label.
+    "grouped_query_key_twice_text_unequal": (
+        _TAGS.format('label != "a"')
+        + "query paid_rows:\n    from per_label\n    select:\n        oid\n"
+        "        o2\n        label\n        n\n"
+        "query q:\n    from paid_rows\n    inner join orders on orders.id == "
+        "paid_rows.oid and orders.id == paid_rows.o2\n"
+        "    group by:\n        paid_rows.oid\n"
+        "    select:\n        oid = paid_rows.oid\n"
+        "        revenue = sum(orders.amount)\n",
+        ("sum(orders.amount)",),
+        "JOIN orders; " + _keyed("paid_rows"),
+    ),
+    # A nullable unique key says nothing of rows with a NULL: `is None` of
+    # its column leaves several rows per seat.
+    "lax_key_null_filter": (
+        _SLOTS.format("code is None")
+        + "query q:\n    from paid_rows\n    inner join orders on orders.id == "
+        "paid_rows.oid and orders.id == paid_rows.o2\n"
+        "    group by:\n        paid_rows.oid\n"
+        "    select:\n        oid = paid_rows.oid\n"
+        "        revenue = sum(orders.amount)\n",
+        ("sum(orders.amount)",),
+        "JOIN orders",
+    ),
+    # Nor by a reader's WHERE: `rate == 0.0` keeps 0.0 and -0.0.
+    "grouped_query_key_twice_reader_float_key": (
+        "shape Fee:\n    id: Int\n    order_id: Int\n    rate: Float\n"
+        '    pk = unique(id)\nsource fees: Fee = postgres.table("fees")\n'
+        "query per_rate:\n    from fees\n    group by:\n        order_id\n"
+        "        rate\n    select:\n        oid = order_id\n        o2 = order_id\n"
+        "        rate\n        n = count()\n"
+        "query paid_rows:\n    from per_rate\n    where rate == 0.0\n"
+        "    select:\n        oid\n        o2\n        rate\n        n\n"
+        "query q:\n    from paid_rows\n    inner join orders on orders.id == "
+        "paid_rows.oid and orders.id == paid_rows.o2\n"
+        "    group by:\n        paid_rows.oid\n"
+        "    select:\n        oid = paid_rows.oid\n"
+        "        revenue = sum(orders.amount)\n",
+        ("sum(orders.amount)",),
+        "JOIN orders; " + _keyed("paid_rows"),
+    ),
+    # A `Float` key is not fixed by `==`: `0.0 == -0.0`.
     "grouped_query_key_twice_float_constant": (
         "shape Fee:\n    id: Int\n    order_id: Int\n    rate: Float\n"
         '    pk = unique(id)\nsource fees: Fee = postgres.table("fees")\n'
@@ -6429,6 +6524,66 @@ _KEPT_ROWS: dict[str, tuple[str, str]] = {
             ("negative", "id * -1"),
         )
     },
+    # WHERE fixes the other GROUP BY item to one value also as a `Text` key
+    # equal to a `Text` literal, which every target compares under its binary
+    # collation, as `Float(x) == c` of an `Int` key with |c| below 2**53, and
+    # as `not (x != c)`; and a reader's own WHERE fixes a column of its
+    # input's key, through a `let` alias too (all accepted by 0.2.2 through
+    # the first two outputs).
+    "fixed_text": (
+        _TAGS.format('label == "a"')
+        + "query paid_rows:\n    from per_label\n    select:\n        oid\n"
+        "        o2\n        label\n        n\n",
+        "sum(orders.amount)",
+    ),
+    # HAVING fixes it the same way, by the key's output name.
+    "fixed_text_having": (
+        _TAGS.replace("    where {}\n", "")
+        + '    having:\n        label == "a"\n'
+        + "query paid_rows:\n    from per_label\n    select:\n        oid\n"
+        "        o2\n        label\n        n\n",
+        "sum(orders.amount)",
+    ),
+    **{
+        f"fixed_{name}": (
+            _PER_CHANNEL.format("        channel\n").replace(
+                "    from payments\n", f"    from payments\n    where {where}\n"
+            )
+            + "query paid_rows:\n    from per_channel\n    select:\n"
+            "        oid\n        o2\n        channel\n        paid_sum\n",
+            "sum(orders.amount)",
+        )
+        for name, where in (
+            ("float_image", "Float(channel) == -2.0"),
+            ("not_unequal", "not (channel != 1)"),
+        )
+    },
+    **{
+        f"fixed_by_reader{name}": (
+            _PER_CHANNEL.format("        channel\n")
+            + f"query paid_rows:\n    from per_channel\n{where}"
+            "    select:\n        oid\n        o2\n        channel\n"
+            "        paid_sum\n",
+            "sum(orders.amount)",
+        )
+        for name, where in (
+            ("", "    where channel == 1\n"),
+            ("_alias", "    let c = channel\n    where not (c != 1)\n"),
+            ("_dotted", "    where per_channel.channel == 1\n"),
+            ("_float_image", "    where Float(channel) == 1.0\n"),
+        )
+    },
+    "fixed_by_reader_null": (
+        "query per_paid:\n    from payments\n    group by:\n        order_id\n"
+        "        paid\n    select:\n        oid = order_id\n        o2 = order_id\n"
+        "        paid\n        n = count()\n"
+        "query paid_rows:\n    from per_paid\n    where paid is None\n"
+        "    select:\n        oid\n        o2\n        paid\n        n\n",
+        "sum(orders.amount)",
+    ),
+    # A nullable unique key holds without a column fixed to a value, as
+    # every row then has one.
+    "lax_key_fixed": (_SLOTS.format("code == 1"), "sum(orders.amount)"),
     # A nullable unique key inside the GROUP BY items keys the groups whose
     # key is not NULL, which `==` alone matches (0.2.2 took the first two
     # outputs as the key).

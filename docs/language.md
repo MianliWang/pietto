@@ -6312,10 +6312,28 @@ of a query that reads one keeps its other keys only, and of any other
 query both reads give the same rows.
 A grouped query without a JOIN leaves out of its key a GROUP BY key that
 it fixes: a top-level `and` conjunct of WHERE or HAVING that is
-`x == c` of an `Int` key `x` and an `Int` literal, `-1` included, or
-`x is None`, fixes `x`, and `x == y` of two `Int` keys makes them one value,
+`x == c` of an `Int` key `x` and an `Int` literal, `-1` included, or of a
+`Text` key and a `Text` literal, which every target compares by its bytes
+(`COLLATE "C"`, `utf8mb4_0900_bin`, `COLLATE BINARY`, and on the DuckDB
+route its empty default collation, which the session reads back), so the
+rows it keeps hold one string, or `x is None`, fixes `x`, and so does one
+of WHERE alone that is `Float(x) == c` of an `Int` key and an `Int` or
+`Float` literal below 2**53 in magnitude, which one `Int` at most casts
+to, or any of these `==` written `not (x != c)`, which keeps the same rows
+(HAVING refuses the last two with PIE-S2327); under bind-safe such a
+`Float` conjunct fixes `x` only where its bound value is below 2**53 in
+magnitude (see [Execution](execution.md#values)); `x == y` of two `Int` keys makes them one value,
 whose outputs are one value class; a WHERE name reads the key that it, or a
-`let` alias of it, names. A computed key that no such conjunct makes equal
+`let` alias of it, names. No `==` fixes a `Float` key, as `0.0 == -0.0`
+(`x is None` still does).
+A query without a JOIN, grouped or not, reads its own WHERE the same way:
+a field of its input that such a conjunct fixes leaves each key of the
+input that holds it, which keeps the rest as its key, as in `from p where
+grp == 1` over a query `p` keyed by `key` and `grp`; a unique key that may
+hold NULL, whose NULL rows may repeat, leaves out only a field fixed to a
+value, not one `x is None` fixes, and a WHERE that leaves every field out
+of a key keeps at most one row. A
+computed key that no such conjunct makes equal
 to another, that is none of the forms below, and whose value reads only
 literals and `Int` fields of the query's input that are GROUP BY keys
 themselves, as `let g = key % 3` or `coalesce(key, 0)` with
@@ -6356,8 +6374,9 @@ equalities only from `on`, never from WHERE, not even from a relationship call
 there; a single file also takes those of a relationship call in WHERE (see
 above), never a hand-written WHERE equality.
 A filtered relationship may preserve an upper bound but does not prove coverage.
-OR, NOT, a source name, a same-shaped row or a key on the aggregated side alone
-does not supply the missing proof. Nullable keys retain their existing
+OR, a NOT other than WHERE's `not (x != c)` above, a source name, a
+same-shaped row or a key on the aggregated side alone does not supply the
+missing proof. Nullable keys retain their existing
 NULL-sensitive restrictions, especially after RIGHT/FULL unmatched rows.
 A project refuses such an aggregate with PIE-S2333 at the relation, naming
 the JOINs that PIE-S2381 names. A JOIN relation that also mixes an aggregate

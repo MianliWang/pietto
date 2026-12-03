@@ -1971,6 +1971,26 @@ LATERAL_DIAGNOSTICS = {
             ("_matched", "        on x.id == lhs.id\n"),
         )
     },
+    # Nor does its own WHERE that fixes its key `id` prove at most one row, as
+    # a reader's WHERE does: it runs once for each lhs row.
+    "where_fixed_key_aggregate": (
+        _lateral("left", "        on x.id == lhs.id\n")
+        .replace("rhs.key == lhs.key\n", "rhs.key == lhs.key and id == 2\n")
+        .replace(
+            "    select:\n        a = lhs.id\n",
+            "    group by lhs.key\n    select:\n        k = lhs.key\n"
+            "        ids = sum(lhs.id)\n",
+        ),
+        [
+            (
+                "PIE-S2333",
+                "Project relation semantic completion is unavailable: q (an "
+                "aggregate may read rows repeated by JOIN x)",
+                6,
+                1,
+            )
+        ],
+    ),
     # Joined twice, the let keeps its LATERAL body rule; the second JOIN is
     # refused like any later read.
     "top_k_joined_twice": (

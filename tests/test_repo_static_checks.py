@@ -500,6 +500,7 @@ _COMPILED_JOIN_DERIVATIONS = {
     "project_sql_plan_verification": {"_verify_compiled_match_inventory"},
     "project_compiled_schema": {
         "compiled_group_key_links",
+        "compiled_where_fixed_ports",
     },
     "project_single_match": {
         "compiled_boundary_proofs",

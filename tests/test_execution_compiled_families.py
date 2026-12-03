@@ -3909,6 +3909,71 @@ query per_alias:
         k
         a
         n = count()
+query per_float_fixed:
+    from rhs
+    where Float(id) == -2.0
+    group by:
+        key
+        id
+    select:
+        k = key
+        j = key
+        n = count()
+query per_not_fixed:
+    from rhs
+    where not (id != 2)
+    group by:
+        key
+        id
+    select:
+        k = key
+        j = key
+        n = count()
+query per_pair_named:
+    from rhs
+    group by:
+        key
+        id
+    select:
+        k = key
+        j = key
+        id
+        n = count()
+query reader_fixed:
+    from per_pair_named
+    let i = id
+    where i == 2
+    select:
+        k
+        j
+        n
+query reader_not_fixed:
+    from per_pair_named
+    where not (id != 2)
+    select:
+        k
+        j
+        n
+query rows_fixed:
+    from rhs
+    where id == 2
+    select:
+        k = key
+        j = key
+        n = id
+query let_rows_fixed:
+    from let_rows
+    where id == 2
+    select:
+        k = key
+        j = key
+        n = id
+query reader_null_fixed:
+    from per_pair_named
+    where k is None
+    select:
+        k = id
+        n
 """
 )
 # A relationship call over the shape of rhs, which the guarded witness below
@@ -4156,6 +4221,25 @@ DERIVED_JOINS = {
             ("computed_image", "per_image", "left"),
             ("determined", "per_determined", "left"),
             ("computed_alias_fixed", "per_alias_fixed", "left"),
+            # A reader's own WHERE fixes its input's key column, also over a
+            # query that completion materializes (a rebound fragment).
+            ("reader_fixed", "reader_fixed", "inner"),
+            ("let_rows_fixed", "let_rows_fixed", "left"),
+        )
+    },
+    # A reader's own WHERE fixes its input's key column, to a value or to
+    # NULL (`is None`, the GROUP BY key being one strict value), and one that
+    # fixes the key `id` of rhs keeps at most one row: single matches.
+    **{
+        f"{name}_match": (
+            f"    let g = {name}\n    inner join g on g.k == lhs.id\n"
+            + _DERIVED_SELECT.format("g.n")
+        )
+        for name in (
+            "reader_fixed",
+            "reader_null_fixed",
+            "rows_fixed",
+            "let_rows_fixed",
         )
     },
     # A NULL-extended relation of at most one row keeps the keys it holds
@@ -4825,6 +4909,80 @@ def test_an_aggregate_over_a_query_over_a_grouped_one_replays_beside_it(
     assert loaded._template.artifact.rendered.sql == original.artifact.rendered.sql
 
 
+# Single matches onto inputs whose WHERE fixes `id` as `Float(id) == c` or
+# `not (id != c)`: the refinement reads no NOT and no cast
+# (REFINEMENT_NATIVE_SQL), so these replay here only.
+_FIXED_MATCHES = {
+    f"{name}_match": f"query result:\n    from lhs\n    let g = {name}\n"
+    "    inner join g on g.k == lhs.id\n" + _DERIVED_SELECT.format("g.n")
+    for name in ("per_float_fixed", "per_not_fixed", "reader_not_fixed")
+}
+# A `Text` key fixed by WHERE or HAVING, which every target compares under its
+# binary collation, in the grouped query or in a reader of it.
+_TEXT_FIXED = {
+    f"text_{name}": text + "query result:\n    from lhs\n    let g = fixed\n"
+    "    inner join g on g.id == lhs.id\n" + _DERIVED_SELECT.format("g.n")
+    for name, text in (
+        (
+            "fixed",
+            'query fixed:\n    from rhs\n    where key == "a"\n    group by:\n'
+            "        key\n        id\n    select:\n        k = key\n        id\n"
+            "        n = count()\n",
+        ),
+        (
+            "reader_fixed",
+            "query per_text:\n    from rhs\n    group by:\n        key\n"
+            "        id\n    select:\n        k = key\n        id\n"
+            '        n = count()\nquery fixed:\n    from per_text\n    where k == "a"\n'
+            "    select:\n        k\n        id\n        n\n",
+        ),
+        (
+            "having_fixed",
+            "query fixed:\n    from rhs\n    group by:\n        key\n        id\n"
+            "    select:\n        k = key\n        id\n        n = count()\n"
+            '    having:\n        k == "a"\n',
+        ),
+    )
+}
+
+
+# Near misses, unproved live and so in the replay: from 2**53 on two `Int`
+# values cast to one double, a `Float` key is never fixed, a capturing let's
+# WHERE runs once for each lhs row, and a JOIN body's WHERE is not read (the
+# last two read rhs keyed by `id`).
+_UNFIXED_MATCHES = {
+    "join_body_match": (
+        "query p:\n    from rhs\n    group by:\n        key\n        id\n"
+        "    select:\n        k = key\n        id\n        n = count()\n"
+        "query j:\n    from p\n    let r = rhs\n    inner join r on r.id == p.n\n"
+        "    where p.id == 2\n    select:\n        k = p.k\n        n = p.n\n"
+        "query result:\n    from lhs\n    let g = j\n"
+        "    inner join g on g.k == lhs.id\n" + _DERIVED_SELECT.format("g.n")
+    ),
+    "capturing_let_match": (
+        "query result:\n    let m:\n        capture lhs\n        from rhs\n"
+        "        where rhs.key == lhs.key and id == 2\n        select:\n"
+        "            id\n            key\n    from lhs\n    let x = m\n"
+        "    inner join x on x.key == lhs.key\n" + _DERIVED_SELECT.format("x.id")
+    ),
+    **{
+        f"{name}_match": "query unfixed:\n    from rhs\n"
+        + where
+        + f"    group by:\n        key\n        {key}\n    select:\n        k = key\n"
+        "        n = count()\nquery result:\n    from lhs\n    let g = unfixed\n"
+        "    inner join g on g.k == lhs.id\n" + _DERIVED_SELECT.format("g.n")
+        for name, where, key in (
+            (
+                "float_beyond_doubles",
+                "    where Float(id) == 9007199254740992.0\n",
+                "id",
+            ),
+            ("float_key", "    let f = Float(id)\n    where f == 2.0\n", "f"),
+        )
+    },
+}
+
+
 @pytest.mark.parametrize(
     "target,name",
     [
@@ -4837,9 +4995,23 @@ def test_an_aggregate_over_a_query_over_a_grouped_one_replays_beside_it(
             "chain_local",
             "any_query",
             "computed_regroup",
+            "reader_fixed_match",
+            "reader_null_fixed_match",
+            "rows_fixed_match",
+            "let_rows_fixed_match",
+            *_FIXED_MATCHES,
+            *_TEXT_FIXED,
+            *_UNFIXED_MATCHES,
         )
-        # MySQL emits no computed GROUP BY key.
-        if target == "postgres" or name != "computed_regroup"
+        # MySQL emits no computed GROUP BY key and no `Float` cast here.
+        if target == "postgres"
+        or name
+        not in (
+            "computed_regroup",
+            "per_float_fixed_match",
+            "float_beyond_doubles_match",
+            "float_key_match",
+        )
     ],
 )
 def test_a_join_onto_a_materialized_input_replays_its_single_match_as_live(
@@ -4847,23 +5019,35 @@ def test_a_join_onto_a_materialized_input_replays_its_single_match_as_live(
 ):
     """A requested single match onto a grouped query's GROUP BY key, onto a
     query read from one, onto either key of a query that regroups a computed
-    key or onto a key of a query that WHERE filters with `any(...)` is proved
-    live, as `key_matches` reads a completed input's keys (PL.61 (1)), so its
-    replay proves it too and needs no guard; a later JOIN that matches no key
-    stays unproved and guarded."""
+    key, onto a key of a query that WHERE filters with `any(...)` or onto a
+    key that a WHERE fixing its other column leaves is proved live, as
+    `key_matches` reads a completed input's keys (PL.61 (1)), so its replay
+    proves it too and needs no guard; a later JOIN that matches no key stays
+    unproved and guarded."""
     from _pietto_execution_guard_cases import planned
     from pietto._project.project_guard_preparation import prepare_guarded
 
-    # The witness header declares lhs and rhs without a key; `any_query`
-    # reads rhs with its key `id`, which its `on` matches.
+    # The witness header declares lhs and rhs without a key; `any_query`,
+    # `rows_fixed` and the capturing let read rhs with its key `id`, which
+    # its `on` matches or WHERE fixes; `_TEXT_FIXED` reads a `Text` key.
     queries = DERIVED_INPUT_HEADER.format(target=target).split(
         f'source rhs: Row = {target}.table("rhs")\n', 1
     )[1]
     verified, contract = planned(
         tmp_path / name,
         target,
-        queries + _derived_result(name),
-        right_unique=name == "any_query",
+        _TEXT_FIXED.get(name)
+        or _UNFIXED_MATCHES.get(name)
+        or queries + (_FIXED_MATCHES.get(name) or _derived_result(name)),
+        right_unique=name
+        in (
+            "any_query",
+            "rows_fixed_match",
+            "let_rows_fixed_match",
+            "capturing_let_match",
+            "join_body_match",
+        ),
+        wide_text=name in _TEXT_FIXED,
     )
     guarded = prepare_guarded(verified, contract)
     built = build_compiled(guarded.artifact, guarded=guarded)
@@ -4887,11 +5071,44 @@ def test_a_join_onto_a_materialized_input_replays_its_single_match_as_live(
         )
 
     expected = states(guarded.artifact.request.plan)
-    assert expected == (("proved", 1, False),) + (
-        (("legal_unproved", 0, True),) if name == "chain_local" else ()
-    )
+    if name in _UNFIXED_MATCHES:
+        assert expected[-1] == ("legal_unproved", 0, True)
+    else:
+        assert expected == (("proved", 1, False),) + (
+            (("legal_unproved", 0, True),) if name == "chain_local" else ()
+        )
     assert states(candidate.request.plan) == expected
     _compare_requirements(guarded.artifact, candidate)
+
+
+@pytest.mark.parametrize("where", ("key is None", "key == 1"))
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_nullable_unique_key_keeps_a_column_that_where_tests_for_none(
+    tmp_path, target, where
+):
+    """A nullable unique key says nothing of rows with a NULL: WHERE `key is
+    None` leaves the key (`key`, `id`) of rhs as it is, while `key == 1`
+    leaves `id` its key, in the query-block IR and in the replay alike."""
+    body = (
+        f"query m:\n    from rhs\n    where {where}\n    select:\n        k = id\n"
+        "        n = key\nquery result:\n    from lhs\n    let g = m\n"
+        "    left join g on g.k == lhs.id\n" + _DERIVED_SELECT.format("g.n")
+    )
+    item = emission.join_witness(target, body)
+    source = item["source"].replace(
+        "source lhs:",
+        "shape LaxRow:\n    id: Int\n    key: Int | None\n"
+        "    lax_key = unique(key, id)\nsource lhs:",
+        1,
+    )
+    _, original = emission.build_case(
+        tmp_path,
+        source.replace("source rhs: Row", "source rhs: LaxRow"),
+        item["contract"],
+        item["policy"],
+    )
+    assert original.status == "VERIFIED", original.blockers
+    _compare(original.artifact)
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))

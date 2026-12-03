@@ -16,7 +16,9 @@ from pietto._project.aggregate_grouped_clause_facts import (
     ProjectRelationClauseDependencyKind,
     _effective_field_let_expression,
     group_key_links,
+    where_fixed_fields,
 )
+from pietto._project.let_scope_facts import ProjectRelationLetScopeFacts
 from pietto._project.model import (
     ProjectResolvedTypeKind,
     ProjectRowField,
@@ -1294,6 +1296,11 @@ def build_project_ir_relational_property_stage(
             and limit_at_most_one(operator.evidence.owner)
         ):
             item = with_at_most_one_row(item, operator)
+        if operator.kind is ProjectIRLogicalOperatorKind.ROW_FILTER:
+            evidence = operator.evidence
+            item = with_where_fixed(
+                item, evidence.owner, evidence.let_scope_facts, operator
+            )
         values.append(item)
         built[output.occurrence.ref] = item
     return ProjectIRRelationalPropertyStage(
@@ -1848,6 +1855,64 @@ def with_distinct_row_key(
     ]:
         return properties
     return replace(properties, keys=keys)
+
+
+def with_fixed_classes(
+    properties: ProjectIROutputRelationalProperties,
+    fixed: Mapping[ProjectIROutputValueClass, bool],
+    support: object,
+) -> ProjectIROutputRelationalProperties:
+    """The rows a WHERE keeps whose conjuncts fix the value classes `fixed`,
+    each to one value (True) or only to NULL (False): a key holds without a
+    fixed class, a LAX key only without one fixed to a value, as it says
+    nothing of rows with a NULL."""
+
+    strict = ProjectRowUniquenessStrength.STRICT
+    reduced = tuple(
+        ProjectIROutputCandidateKey(
+            output=properties.output,
+            determinants=rest,
+            strength=key.strength,
+            supports=(*key.supports, support),
+            alternative=key.alternative,
+        )
+        for key in properties.keys
+        if len(
+            rest := tuple(
+                item
+                for item in key.determinants
+                if not (item in fixed and (fixed[item] or key.strength is strict))
+            )
+        )
+        < len(key.determinants)
+    )
+    if not reduced:
+        return properties
+    output, classes = properties.output, properties.value_classes
+    fds = _key_fds(output, classes, reduced, properties.fds)
+    return replace(
+        properties,
+        keys=_frontier((*properties.keys, *reduced)),
+        fds=fds,
+        fd_index=_compile_output_fd_index(output, classes, fds),
+    )
+
+
+def with_where_fixed(
+    properties: ProjectIROutputRelationalProperties,
+    owner: object,
+    let_scope: ProjectRelationLetScopeFacts | None,
+    support: object,
+) -> ProjectIROutputRelationalProperties:
+    """`with_fixed_classes` of the classes holding the input fields that the
+    WHERE of `owner`'s body fixes (`where_fixed_fields`)."""
+
+    marks: dict[ProjectIROutputValueClass, bool] = {}
+    for field_, value_fixed in where_fixed_fields(owner, let_scope):
+        for value in properties.value_classes:
+            if any(member.evidence is field_ for member in value.members):
+                marks[value] = marks.get(value, False) or value_fixed
+    return with_fixed_classes(properties, marks, support)
 
 
 def with_at_most_one_row(

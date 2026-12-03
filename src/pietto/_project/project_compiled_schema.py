@@ -972,6 +972,51 @@ def positive_equalities(records, root):
     return tuple(result)
 
 
+def _compiled_int_literal(records, values, address):
+    """An `Int` literal's value, a negative one (a unary minus) too."""
+    record = records[address]
+    if address.kind == "literal" and record.get("tag") == "Int":
+        return values[address]
+    if address.kind == "operation" and record.get("operator") == ("unary", "-"):
+        value = _compiled_int_literal(records, values, record.get("operands")[0])
+        return None if value is None else -value
+    return None
+
+
+def compiled_equality(records, address):
+    """The operands of a compiled `a == b`, or of the `a != b` of
+    `not (a != b)` (`_equality`), or None."""
+    record = records[address]
+    operator, operands = record.get("operator"), record.get("operands")
+    if operator == ("comparison", "=="):
+        return operands
+    if operator == ("not", "not") and operands[0].kind == "operation":
+        inner = records[operands[0]]
+        if inner.get("operator") == ("comparison", "!="):
+            return inner.get("operands")
+    return None
+
+
+def compiled_fixing_literal(records, values, tag, address):
+    """`_fixing_literal` of compiled records: `x == address` holds for one
+    value of `x`, of type `tag` or ("Float") the `Float` image of an `Int`,
+    at most. ``values`` maps each literal to its value, a binding's where
+    the literal is a slot."""
+    if tag == "Int":
+        return _compiled_int_literal(records, values, address) is not None
+    while address.kind == "operation" and records[address].get("operator") == (
+        "unary",
+        "-",
+    ):
+        address = records[address].get("operands")[0]
+    value = records[address].get("value") if address.kind == "literal" else None
+    if value is None or tag not in ("Text", "Float"):
+        return False
+    if tag == "Text":
+        return value.tag == "Text"
+    return value.tag in ("Int", "Float") and abs(values[address]) < 2**53
+
+
 def compiled_group_key_links(records, aggregate, values):
     """`group_key_links` of a compiled grouped aggregate without JOIN, read
     from its records: for each key, the port of the aggregate's input whose
@@ -1005,16 +1050,6 @@ def compiled_group_key_links(records, aggregate, values):
             else:
                 return address
 
-    def int_literal(address):
-        # An `Int` literal's value, a negative one (a unary minus) too.
-        record = records[address]
-        if address.kind == "literal" and record.get("tag") == "Int":
-            return values[address]
-        if address.kind == "operation" and record.get("operator") == ("unary", "-"):
-            value = int_literal(record.get("operands")[0])
-            return None if value is None else -value
-        return None
-
     def computed(address):
         # The value a port of this query's own `let` computes, or None.
         source = records[address].get("source") if address.kind == "port" else None
@@ -1040,7 +1075,7 @@ def compiled_group_key_links(records, aggregate, values):
             return image(operands[0])
         if operator in (("binary", "+"), ("binary", "-"), ("binary", "*")):
             for value, constant in (operands, operands[::-1]):
-                literal = int_literal(constant)
+                literal = _compiled_int_literal(records, values, constant)
                 if literal is not None and (operator[1] != "*" or literal != 0):
                     return image(value)
         return None
@@ -1092,6 +1127,8 @@ def compiled_group_key_links(records, aggregate, values):
             continue
         record = records[address]
         operator, operands = record.get("operator"), record.get("operands")
+        if (equality := compiled_equality(records, address)) is not None:
+            operator, operands = ("comparison", "=="), equality
         if operator == ("binary", "and"):
             pending.extend(reversed(operands))
         elif operator == ("null_test", "is_null"):
@@ -1105,11 +1142,21 @@ def compiled_group_key_links(records, aggregate, values):
                     low, high = sorted((root(left), root(right)))
                     parent[high] = low
                 continue
-            for found, other in ((left, operands[1]), (right, operands[0])):
-                if (
-                    found is not None
-                    and is_int(found)
-                    and int_literal(other) is not None
+            for found, side, other in (
+                (left, operands[0], operands[1]),
+                (right, operands[1], operands[0]),
+            ):
+                tag = None if found is None else records[keys[found]].get("logical")[0]
+                # A `Float` key is no such key: `f == 0.0` keeps 0.0 and -0.0.
+                tag = tag if tag in ("Int", "Text") else None
+                if side.kind == "operation" and records[side].get("operator") == (
+                    "cast",
+                    "int_to_float",
+                ):
+                    found = index(records[side].get("operands")[0])
+                    tag = "Float" if found is not None and is_int(found) else None
+                if found is not None and compiled_fixing_literal(
+                    records, values, tag, other
                 ):
                     fixed[found] = True
     equal = tuple(root(i) for i in range(len(keys)))
@@ -1148,6 +1195,67 @@ def compiled_group_key_links(records, aggregate, values):
         for i in range(len(keys))
     )
     return tuple(sources), equal, constant
+
+
+def compiled_where_fixed_ports(records, row, facts):
+    """`where_fixed_fields` of a compiled row: for the WHERE of a body
+    without JOIN, the ports of the row's input that a top-level `and`
+    conjunct fixes, to one value (True) or only to NULL (False), under the
+    literal values of `facts`, a binding's where a literal is a slot."""
+    # A capturing let's rows render inline, without a layout position: its
+    # WHERE runs once per outer row and fixes nothing (`where_fixed_fields`).
+    if (
+        row.address.kind != "row"
+        or row.get("stage") != "where"
+        or unit_position(row) is None
+    ):
+        return {}
+    # A JOIN body's WHERE reads the JOIN, past the body's own `let` rows.
+    address = row.get("input")
+    while address.kind == "row" and records[address].get("owner") == row.get("owner"):
+        address = records[address].get("input")
+    if address.kind == "join":
+        return {}
+    values = {f.address: f.value for f in facts}
+
+    def port(address):
+        # The input port a plain read reads, or None.
+        if address.kind != "read" or records[address].get("role") != "value":
+            return None
+        target = records[address].get("port")
+        return target if records[target].get("owner") == row.get("input") else None
+
+    def tag(address):
+        return None if address is None else records[address].get("logical")[0]
+
+    fixed, pending = {}, [row.get("predicate")]
+    while pending:
+        address = pending.pop()
+        if address is None or address.kind != "operation":
+            continue
+        record = records[address]
+        operator, operands = record.get("operator"), record.get("operands")
+        if operator == ("binary", "and"):
+            pending.extend(reversed(operands))
+        elif operator == ("null_test", "is_null"):
+            found = port(operands[0])
+            if found is not None:
+                fixed.setdefault(found, False)
+        elif (equality := compiled_equality(records, address)) is not None:
+            for side, other in (equality, equality[::-1]):
+                found = port(side)
+                kind = tag(found) if tag(found) in ("Int", "Text") else None
+                if side.kind == "operation" and records[side].get("operator") == (
+                    "cast",
+                    "int_to_float",
+                ):
+                    found = port(records[side].get("operands")[0])
+                    kind = "Float" if tag(found) == "Int" else None
+                if found is not None and compiled_fixing_literal(
+                    records, values, kind, other
+                ):
+                    fixed[found] = True
+    return fixed
 
 
 def predicate_equalities(records, owner):

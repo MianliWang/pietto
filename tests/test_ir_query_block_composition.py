@@ -458,6 +458,34 @@ def test_reuse_rebind_and_no_join_chains_consume_exact_active_outputs(
     assert downstream.operators[0].kind is ProjectIRLogicalOperatorKind.RELATION_INPUT
 
 
+def test_a_rebound_reader_keeps_its_input_key_without_a_column_its_where_fixes(
+    tmp_path: Path,
+) -> None:
+    """A reader of a QUALIFY query, rebound over that query's completed rows,
+    keeps its input's key without a column its own WHERE fixes: `id == 2`
+    leaves `id`, the key of `replay_selected`, so its filtered rows are at
+    most one, keyed by no column, which the verifier checks independently."""
+    completed = slice13._build(
+        tmp_path,
+        SLICE14_SOURCE
+        + "query rebound_where:\n    from replay_selected\n    where id == 2\n"
+        "    select:\n        id\n",
+    ).completed
+    built = _Built(
+        completed=completed, snapshot=build_project_query_block_ir(completed)
+    )
+    entry = _entry(built, "rebound_where")
+    assert type(entry) is ProjectIRReboundExistingOutput
+    kinds = tuple(item.kind for item in entry.rebuilt_fragment.logical_stage.operators)
+    assert kinds[1] is ProjectIRLogicalOperatorKind.ROW_FILTER
+    filtered = entry.row_properties[1].relational
+    assert any(not key.determinants for key in filtered.keys)
+    assert (
+        verify_project_query_block_ir(built.snapshot).status
+        is ProjectIRQueryBlockVerificationStatus.VERIFIED
+    )
+
+
 def test_concrete_ledger_entries_retain_explicit_active_row_and_property_roots(
     built: _Built,
     foreign: _Built,

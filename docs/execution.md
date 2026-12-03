@@ -997,6 +997,15 @@ The values:
   non-zero values, does not round to zero, on PostgreSQL and MySQL alike; any
   other pair is `PIE-R1004` `BINDING_INVALID`. A subnormal product or a zero
   factor binds.
+- A top-level `and` conjunct `Float(x) == c` of a project WHERE without a
+  JOIN, `x` an `Int` field, fixes `x` where `c` is below 2**53 in
+  magnitude, as from 2**53 on two `Int` values cast to one double, and the
+  proof that an aggregate reads no row a JOIN repeats may read that (see
+  [Language](language.md)). A binding derives the fix again
+  from the value of `c`'s slot, so where the executed query checks only
+  through that proof, a value of 2**53 or more in magnitude is `PIE-R1004`
+  `BINDING_INVALID`. Every other binding binds as before, such a value
+  included where no such proof reads the fix.
 
 ## Parameters
 

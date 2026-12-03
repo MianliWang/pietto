@@ -11,8 +11,10 @@ three facts about its GROUP BY keys:
   are one value class, as the outputs of one key are. A HAVING name reads
   the output it names, a WHERE name the key that it, or a `let` alias of
   it, names; nothing else of WHERE or HAVING is read, not `or`,
-  `!=`, `not` or another comparison, and a key that `on` matches is still
-  matched only by an `on` equality.
+  `!=` or another comparison, nor `not` but of `!=` (see "A WHERE that
+  fixes a key by a `Text` literal, a `Float` cast or `not (x != c)`, and a
+  reader's own WHERE, leave a project's key"), and a key that `on` matches
+  is still matched only by an `on` equality.
 - A GROUP BY key that is a closed `Int` form of another GROUP BY key's
   field, `x + c`, `c + x`, `x - c`, `c - x`, `x * c` or `c * x` with `c` an
   `Int` literal, not 0 for `*`, or `-x`, nested and through `let` names, is

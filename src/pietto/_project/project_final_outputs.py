@@ -135,6 +135,7 @@ from pietto._project.project_ir_relational_properties import (
     limit_at_most_one,
     with_at_most_one_row,
     with_distinct_row_key,
+    with_where_fixed,
     _singleton_classes,
     _projection_classes_from_sources,
     _image_keys_and_fds,
@@ -2654,6 +2655,8 @@ def _current_input_properties(
             raise ValueError(
                 "Current replay input cannot borrow a stale upstream image."
             )
+        # The input's keys of the rows its own WHERE keeps.
+        incoming = with_where_fixed(incoming, root.owner, root.let_scope, authority)
     fields = _field_occurrences(output)
     domain = entry.row_domain
     distinct = domain.distinct

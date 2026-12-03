@@ -178,6 +178,8 @@ from pietto._project.project_ir_relational_properties import (
     transfer_set_properties,
     with_at_most_one_row,
     with_distinct_row_key,
+    with_fixed_classes,
+    with_where_fixed,
     _field_occurrences,
     _image_keys_and_fds,
     _key_fds,
@@ -4274,6 +4276,14 @@ def _query_relational_properties(
                 operator=operator,
                 origins=origins,
             )
+            if (
+                operator.kind is ProjectIRLogicalOperatorKind.ROW_FILTER
+                and type(operator.evidence) is ProjectConcreteNoJoinReplay
+            ):
+                root = operator.evidence
+                relational = with_where_fixed(
+                    relational, root.owner, root.let_scope, operator
+                )
         if operator.kind is ProjectIRQueryBlockOperatorExtensionKind.DISTINCT:
             comparison = operator.evidence
             if type(comparison) is not ProjectIRDistinctComparison:
@@ -4421,6 +4431,11 @@ def _rebound_relational_properties(
                 limit_at_most_one(operator.evidence.owner)
             ):
                 relational = with_at_most_one_row(relational, operator)
+            if operator.kind is ProjectIRLogicalOperatorKind.ROW_FILTER:
+                evidence = operator.evidence
+                relational = with_where_fixed(
+                    relational, evidence.owner, evidence.let_scope_facts, operator
+                )
         result = _historical_result_properties(
             fragment=pending.fragment,
             relational=relational,
@@ -5533,6 +5548,7 @@ def compiled_relational_properties(
     from pietto._project.project_compiled_schema import (
         CompiledError,
         compiled_group_key_links,
+        compiled_where_fixed_ports,
         reads_inline_limit,
         unit_position,
     )
@@ -5738,6 +5754,15 @@ def compiled_relational_properties(
         operator=record,
         origins=origin,
     )
+    fixed: dict[ProjectIROutputValueClass, bool] = {}
+    for port, value in compiled_where_fixed_ports(
+        records, record, completed.facts
+    ).items():
+        source = class_by_port[port]
+        image = None if source is None else images[source]
+        if image is not None:
+            fixed[image] = fixed.get(image, False) or value
+    result = with_fixed_classes(result, fixed, record)
     if kind == "result" and record.get("distinct"):
         from pietto._project.project_grain import CompiledGrainChange
 

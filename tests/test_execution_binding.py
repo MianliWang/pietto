@@ -1217,3 +1217,68 @@ def test_a_float_literal_product_slot_pair_binds_only_inside_its_fold(tmp_path, 
             bound = bind(t, *pair)
             assert bound.arguments == pair
             assert bound.artifact.rendered.sql == t.artifact.rendered.sql
+
+
+_FLOAT_FIXED = (
+    "query m:\n    from rhs\n    where Float(id) == 2.0\n    group by:\n"
+    "        key\n        id\n    select:\n        k = key\n        n = count()\n"
+)
+_FLOAT_READER = (
+    "query p:\n    from rhs\n    group by:\n        key\n        id\n"
+    "    select:\n        k = key\n        id\n        n = count()\n"
+    "query m:\n    from p\n    where Float(id) == 2.0\n    select:\n        k\n"
+    "        n\n"
+)
+
+
+@pytest.mark.parametrize("program", ("grouped_count", "reader_count", "grouped_plain"))
+def test_a_float_slot_that_fixes_a_key_binds_only_below_2_53(tmp_path, program):
+    """`Float(id) == 2.0`, in m's own WHERE or in that of m, a reader of p,
+    fixes `id`, so lhs counts each row once over a JOIN onto m's key. From
+    2**53 on two `Int` values cast to one double, and a binding derives the
+    fix again from its value: through the live and the compiled template
+    alike a bound value of that magnitude is BINDING_INVALID where the count
+    reads the fix, and binds to the template's SQL where nothing does, as
+    before. A smaller one binds. (MySQL blocks this `Float` cast.)"""
+    from pietto._project.project_compiled_build import build_compiled
+    from pietto._project.project_compiled_loading import load_compiled
+
+    counted = program.endswith("_count")
+    item = probe.join_witness(
+        "postgres",
+        (_FLOAT_READER if program == "reader_count" else _FLOAT_FIXED)
+        + "query result:\n    from lhs\n    let g = m\n    left join g on g.k == lhs.id\n"
+        + (
+            "    group by lhs.id\n    select:\n        k = lhs.id\n"
+            "        n = count(lhs.id)\n"
+            if counted
+            else "    select:\n        k = lhs.id\n        n = g.n\n"
+        ),
+        policy="bind_safe_literals",
+    )
+    _, outcome = probe.build_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    assert outcome.status == "VERIFIED" and outcome.artifact is not None
+    built = build_compiled(outcome.artifact)
+    loaded = load_compiled(
+        built.payload,
+        expected_pin=built.pin,
+        accepted_producer=built.producer,
+        accepted_compatibility=built.compatibility,
+    )
+    for t in (
+        binding.prepare_live_template(outcome.artifact),
+        binding.prepare_compiled_template(loaded),
+    ):
+        assert [slot.tag for slot in t.slots] == ["Float"]
+        for value in (2.0**53, -(2.0**53), 1e300):
+            if counted:
+                with pytest.raises(binding.BindingError, match="^BINDING_INVALID$"):
+                    bind(t, value)
+            else:
+                assert bind(t, value).artifact.rendered.sql == t.artifact.rendered.sql
+        for value in (2.0**53 - 1, -0.0, 0.5):
+            bound = bind(t, value)
+            assert bound.arguments == (value,)
+            assert bound.artifact.rendered.sql == t.artifact.rendered.sql
