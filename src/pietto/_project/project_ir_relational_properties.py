@@ -7,12 +7,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from heapq import heappop, heappush
+from itertools import product
+from math import prod
 from types import MappingProxyType
 from typing import Any, cast
 
 from pietto._project.aggregate_grouped_clause_facts import (
     ProjectRelationClauseDependencyKind,
     _effective_field_let_expression,
+    group_key_links,
 )
 from pietto._project.model import (
     ProjectResolvedTypeKind,
@@ -146,6 +149,10 @@ class ProjectIROutputCandidateKey:
     determinants: tuple[ProjectIROutputValueClass, ...]
     strength: ProjectRowUniquenessStrength
     supports: tuple[object, ...] = field(repr=False, compare=False, hash=False)
+    # True where it stands for no key that `main` gave (`grouped_key_classes`,
+    # `_frontier`): past `JOIN_ALTERNATIVE_PAIRS` a JOIN does not pair it, and
+    # past `GROUPED_KEY_CHOICES` a grouping does not image it.
+    alternative: bool = field(default=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         # No determinant at all is the key of at most one row.
@@ -554,6 +561,8 @@ def grouped_key_classes(
     key_inputs: tuple[ProjectIROutputValueClass | None, ...],
     incoming: ProjectIROutputRelationalProperties,
     supports: tuple[object, ...],
+    links: tuple[tuple[int, ...], tuple[bool, ...]] | None = None,
+    compared: tuple[ProjectIROutputValueClass | None, ...] | None = None,
 ) -> tuple[
     tuple[ProjectIROutputValueClass, ...], tuple[ProjectIROutputCandidateKey, ...]
 ]:
@@ -562,32 +571,55 @@ def grouped_key_classes(
     `members[i]` holds the outputs that select the i-th GROUP BY key, read
     from the GROUP BY items, never from the select list's order; None when
     an output selects no exact key. `key_inputs[i]` is the input value class
-    that key compares, or None (a computed key, or no such input key law).
-    The outputs of one key are one value class. The groups are a key when
-    every GROUP BY key is selected. An input key whose every class one
-    selected GROUP BY key compares is a key too, of its own strength: each
-    of its values (non-NULL ones for a LAX key) lies in one input row, so in
-    one group. Both rest on the same grouping authority, as the groups'
-    dependency on their source rows (by a strict input key) does.
+    that key is a one-to-one image of, or None (no such input key law), and
+    `compared[i]` the one it compares itself, not through a closed form.
+    `links` (`group_key_links`) gives, for each key, the first key that
+    WHERE or HAVING makes it equal to and whether they fix its value.
+    The outputs of equal keys are one value class. Keys that are equal or
+    images of one input class determine each other, and a fixed key needs
+    no output: the groups are keyed by one selected class of each other
+    such set, every choice a key up to 16, and by none when all are fixed,
+    then first by all its GROUP BY keys too, as `()` hides no key. An input
+    key whose every class a selected GROUP BY key images is a key too, of
+    its own strength: each of its values (non-NULL ones for a LAX key) lies
+    in one input row, so in one group. Both rest on the same grouping
+    authority, as the groups' dependency on their source rows (by a strict
+    input key) does. Each key is an alternative but those that stand for the
+    keys `main` gave: every GROUP BY class where each key has an output, and
+    an input key's image by the first key that compares each of its classes,
+    which its choices list first, past 16 too. Past `GROUPED_KEY_CHOICES`
+    choices only the first of the groups' and of each input key that is no
+    alternative are keys, so that a grouping never multiplies its keys.
     """
 
     if members is None or len({id(item) for group in members for item in group}) != sum(
         len(group) for group in members
     ):
         return _singleton_classes(output, fields), ()
-    key_classes = tuple(
-        ProjectIROutputValueClass(output=output, members=group)
+    count = len(members)
+    equal, constant = (
+        (tuple(range(count)), (False,) * count) if links is None else links
+    )
+    merged: dict[int, list[ProjectIROutputFieldOccurrence]] = {}
+    for index, group in enumerate(members):
+        merged.setdefault(equal[index], []).extend(group)
+    component = {
+        index: ProjectIROutputValueClass(
+            output=output,
+            members=tuple(sorted(group, key=lambda item: item.field_position)),
+        )
         if group
         and group[0].evidence.resolved_type.kind
         is not ProjectResolvedTypeKind.NESTED_RELATION
         else None
-        for group in members
-    )
+        for index, group in merged.items()
+    }
+    key_classes = tuple(component[equal[index]] for index in range(count))
     grouped = {id(item) for group in members for item in group}
     classes = tuple(
         sorted(
             (
-                *(item for item in key_classes if item is not None),
+                *(item for item in component.values() if item is not None),
                 *_singleton_classes(
                     output, tuple(item for item in fields if id(item) not in grouped)
                 ),
@@ -595,34 +627,102 @@ def grouped_key_classes(
             key=lambda item: item.members[0].field_position,
         )
     )
-    keys: list[ProjectIROutputCandidateKey] = []
-    if key_classes and all(item is not None for item in key_classes):
-        keys.append(
-            ProjectIROutputCandidateKey(
-                output=output,
-                determinants=tuple(
-                    item for item in classes if any(item is key for key in key_classes)
-                ),
-                strength=ProjectRowUniquenessStrength.STRICT,
-                supports=supports,
+
+    def ordered(chosen):
+        return tuple(item for item in classes if any(item is c for c in chosen))
+
+    # Keys that are equal or images of one input class determine each other.
+    parent = list(range(count))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            index = parent[index]
+        return index
+
+    for index in range(count):
+        for other in range(index):
+            if equal[index] == equal[other] or (
+                key_inputs[index] is not None and key_inputs[index] is key_inputs[other]
+            ):
+                parent[find(index)] = find(other)
+    units: dict[int, list[int]] = {}
+    for index in range(count):
+        units.setdefault(find(index), []).append(index)
+    options = tuple(
+        tuple(
+            dict.fromkeys(
+                key_classes[index]
+                for index in indices
+                if key_classes[index] is not None
             )
         )
+        for indices in units.values()
+        if not any(constant[index] for index in indices)
+    )
+    selected = tuple(key_classes[i] if members[i] else None for i in range(count))
+    compared = compared or (None,) * count
+    required = (
+        [(frozenset(selected), ProjectRowUniquenessStrength.STRICT)]
+        if count and all(selected)
+        else []
+    )
+    groups = tuple(_key_choices(options)) if count and all(options) else ()
+    if groups == ((),) and all(key_classes):
+        # `()` hides no key: `main`'s, by every GROUP BY key, stays first beside it.
+        groups = (key_classes, ())
+    imaged = []
     for key in incoming.keys:
-        chosen: list[ProjectIROutputValueClass] = []
-        for determinant in key.determinants:
-            image = next(
+        # The image `main` gave, by the first selected key comparing each class.
+        image = tuple(
+            next(
                 (
                     item
-                    for item, source in zip(key_classes, key_inputs, strict=True)
+                    for item, source in zip(selected, compared, strict=True)
                     if item is not None and source is determinant
                 ),
                 None,
             )
-            if image is None:
-                break
-            if image not in chosen:
-                chosen.append(image)
-        else:
+            for determinant in key.determinants
+        )
+        if all(image) and not key.alternative:
+            required.append((frozenset(image), key.strength))
+        images = tuple(
+            tuple(
+                dict.fromkeys(
+                    item
+                    for item, source in zip(key_classes, key_inputs, strict=True)
+                    if item is not None and source is determinant
+                )
+            )
+            for determinant in key.determinants
+        )
+        choices = tuple(
+            dict.fromkeys(
+                (
+                    *((image,) if all(image) else ()),
+                    *(_key_choices(images) if all(images) else ()),
+                )
+            )
+        )
+        if choices:
+            imaged.append((key, choices))
+    # Past the budget only the first choices of the keys that stand for `main`'s.
+    if len(groups) + sum(len(choices) for _, choices in imaged) > GROUPED_KEY_CHOICES:
+        groups = groups[:1]
+        imaged = [(key, choices[:1]) for key, choices in imaged if not key.alternative]
+    keys = [
+        ProjectIROutputCandidateKey(
+            output=output,
+            determinants=ordered(choice),
+            strength=ProjectRowUniquenessStrength.STRICT,
+            supports=supports,
+            alternative=True,
+        )
+        for choice in groups
+    ]
+    for key, choices in imaged:
+        for choice in choices:
+            chosen = ordered(choice)
             # Only a key that the groups' own key does not already give.
             if any(
                 set(chosen) == set(item.determinants)
@@ -633,17 +733,53 @@ def grouped_key_classes(
             keys.append(
                 ProjectIROutputCandidateKey(
                     output=output,
-                    determinants=tuple(
-                        item for item in classes if any(item is c for c in chosen)
-                    ),
+                    determinants=chosen,
                     strength=key.strength,
                     supports=supports,
+                    alternative=True,
                 )
             )
-    return classes, _frontier(tuple(keys))
+    return classes, _frontier(tuple(keys), tuple(required))
 
 
-def _frontier(keys: tuple[ProjectIROutputCandidateKey, ...]):
+# A JOIN pairs keys that are alternatives only while its pairs of keys number
+# at most this, so that they never multiply over a chain of JOINs.
+JOIN_ALTERNATIVE_PAIRS = 64
+# A grouping keys its groups by every choice only while the choices of all its
+# keys number at most this, so that they never multiply over nested groupings.
+GROUPED_KEY_CHOICES = 64
+
+
+def _key_choices(options):
+    """Every choice of one item of each option tuple, or, where there would be
+    more than 16, only the choice of each tuple's first item: a key per choice
+    would grow exponentially with the GROUP BY keys."""
+
+    if prod(map(len, options)) > 16:
+        return (tuple(item[0] for item in options),)
+    return product(*options)
+
+
+def _hides(other: ProjectIROutputCandidateKey, fields: frozenset, strength) -> bool:
+    # `_frontier`'s test, which its own loop spells inline for speed.
+    return (
+        (bool(other.determinants) or not fields)
+        and frozenset(other.determinants) <= fields
+        and (
+            other.strength is ProjectRowUniquenessStrength.STRICT
+            or other.strength is strength
+        )
+    )
+
+
+def _frontier(
+    keys: tuple[ProjectIROutputCandidateKey, ...],
+    required: tuple[tuple[frozenset, ProjectRowUniquenessStrength], ...] | None = None,
+):
+    """The keys that no other key hides. For each key that `main` gave,
+    `required` or else each of `keys` that is no alternative, from the
+    smallest, one retained key that hides it is no alternative either."""
+
     merged: list[ProjectIROutputCandidateKey] = []
     for key in keys:
         existing = next(
@@ -665,6 +801,7 @@ def _frontier(keys: tuple[ProjectIROutputCandidateKey, ...]):
                 determinants=existing.determinants,
                 strength=key.strength,
                 supports=supports,
+                alternative=existing.alternative and key.alternative,
             )
     retained: list[ProjectIROutputCandidateKey] = []
     for position, key in enumerate(merged):
@@ -684,6 +821,17 @@ def _frontier(keys: tuple[ProjectIROutputCandidateKey, ...]):
         ):
             continue
         retained.append(key)
+    if required is None:
+        kept = {id(key) for key in retained}
+        required = tuple(
+            (frozenset(key.determinants), key.strength)
+            for key in merged
+            if not key.alternative and id(key) not in kept
+        )
+    for fields, strength in sorted(required, key=lambda item: len(item[0])):
+        hiding = [p for p, key in enumerate(retained) if _hides(key, fields, strength)]
+        if hiding and all(retained[p].alternative for p in hiding):
+            retained[hiding[0]] = replace(retained[hiding[0]], alternative=False)
     return tuple(retained)
 
 
@@ -778,6 +926,7 @@ def _image_keys_and_fds(
                 else key.strength
             ),
             supports=retained_support(key),
+            alternative=key.alternative,
         )
         for key in incoming.keys
         if all(images[item] is not None for item in key.determinants)
@@ -954,7 +1103,8 @@ def _source_seed(origins, output, classes):
 
 
 def _group_key_members(context, fields, incoming):
-    """Each GROUP BY key's selected outputs and compared input class, read
+    """Each GROUP BY key's selected outputs, the input class it is a
+    one-to-one image of, its links and the input class it compares, read
     from the grouped finalization's projections as the query-block IR reads
     them; no members when an output selects no exact key."""
 
@@ -964,17 +1114,22 @@ def _group_key_members(context, fields, incoming):
         for fact in readiness.dependency_facts
         if fact.kind is ProjectRelationClauseDependencyKind.GROUP_KEY_INPUT
     )
-    key_inputs = tuple(
-        next(
+    sources, equal, constant = group_key_links(
+        readiness, context.semantic_facts.let_scope_facts
+    )
+
+    def input_class(evidence):
+        return next(
             (
                 item
                 for item in incoming.value_classes
-                if any(member.evidence is key.key_field for member in item.members)
+                if any(member.evidence is evidence for member in item.members)
             ),
             None,
         )
-        for key in keys
-    )
+
+    key_inputs = tuple(input_class(source) for source in sources)
+    compared = tuple(input_class(key.key_field) for key in keys)
     members: list[list[ProjectIROutputFieldOccurrence]] = [[] for _ in keys]
     for member in fields:
         if member.evidence.result_role is not ProjectRowResultRole.GROUP_KEY:
@@ -997,9 +1152,14 @@ def _group_key_members(context, fields, incoming):
             and key.key_field is projected[0].key_field
         )
         if len(index) != 1:
-            return None, key_inputs
+            return None, key_inputs, (equal, constant), compared
         members[index[0]].append(member)
-    return tuple(tuple(group) for group in members), key_inputs
+    return (
+        tuple(tuple(group) for group in members),
+        key_inputs,
+        (equal, constant),
+        compared,
+    )
 
 
 def build_project_ir_relational_property_stage(
@@ -1070,9 +1230,18 @@ def build_project_ir_relational_property_stage(
                             dependents=incoming.grain.active,
                         )
                     )
-                members, key_inputs = _group_key_members(context, fields, incoming)
+                members, key_inputs, links, compared = _group_key_members(
+                    context, fields, incoming
+                )
                 classes, keys = grouped_key_classes(
-                    output, fields, members, key_inputs, incoming, (context, origin)
+                    output,
+                    fields,
+                    members,
+                    key_inputs,
+                    incoming,
+                    (context, origin),
+                    links,
+                    compared,
                 )
                 state = ProjectGrainBasisState.FACTORIZED
             else:
@@ -1674,7 +1843,11 @@ def with_distinct_row_key(
         supports=(support,),
     )
     keys = _frontier((*properties.keys, key))
-    return properties if keys == properties.keys else replace(properties, keys=keys)
+    if [(k, k.alternative) for k in keys] == [
+        (k, k.alternative) for k in properties.keys
+    ]:
+        return properties
+    return replace(properties, keys=keys)
 
 
 def with_at_most_one_row(

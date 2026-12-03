@@ -972,6 +972,184 @@ def positive_equalities(records, root):
     return tuple(result)
 
 
+def compiled_group_key_links(records, aggregate, values):
+    """`group_key_links` of a compiled grouped aggregate without JOIN, read
+    from its records: for each key, the port of the aggregate's input whose
+    value it is a one-to-one image of (None when no port is), the first key
+    that WHERE or HAVING makes it equal to and whether they fix its value,
+    or the keys its value reads fix it. ``values`` maps each literal to its
+    value, a binding's where the literal is a slot."""
+
+    owner = aggregate.get("owner")
+
+    def local(address):
+        # A port of this query's own stages or aggregate: a chain stops at
+        # its input, whose field is the key's source, as live reads it.
+        relation = records[records[address].get("owner")]
+        return (
+            relation.address.kind in ("row", "aggregate")
+            and relation.get("owner") == owner
+        )
+
+    def origin(address):
+        # The value a plain read chain stands for: a port or an operation.
+        while True:
+            if address.kind == "read" and records[address].get("role") == "value":
+                address = records[address].get("port")
+            elif (
+                address.kind == "port"
+                and local(address)
+                and records[address].get("source").kind == "read"
+            ):
+                address = records[address].get("source")
+            else:
+                return address
+
+    def int_literal(address):
+        # An `Int` literal's value, a negative one (a unary minus) too.
+        record = records[address]
+        if address.kind == "literal" and record.get("tag") == "Int":
+            return values[address]
+        if address.kind == "operation" and record.get("operator") == ("unary", "-"):
+            value = int_literal(record.get("operands")[0])
+            return None if value is None else -value
+        return None
+
+    def computed(address):
+        # The value a port of this query's own `let` computes, or None.
+        source = records[address].get("source") if address.kind == "port" else None
+        if (
+            source is not None
+            and source.kind in ("operation", "literal", "null_literal")
+            and local(address)
+        ):
+            return source
+        return None
+
+    def image(address):
+        # The origin a closed `Int` form maps one to one (`_injective_int_operand`).
+        address = origin(address)
+        address = computed(address) or address
+        if address.kind != "operation":
+            return address
+        record = records[address]
+        operator, operands = record.get("operator"), record.get("operands")
+        if record.get("logical")[0] != "Int":
+            return None
+        if operator == ("unary", "-"):
+            return image(operands[0])
+        if operator in (("binary", "+"), ("binary", "-"), ("binary", "*")):
+            for value, constant in (operands, operands[::-1]):
+                literal = int_literal(constant)
+                if literal is not None and (operator[1] != "*" or literal != 0):
+                    return image(value)
+        return None
+
+    keys = tuple(records[read].get("port") for read in aggregate.get("keys"))
+    origins = tuple(origin(port) for port in keys)
+    ports = tuple(
+        record.address
+        for record in records.values()
+        if record.address.kind == "port"
+        and record.get("owner") == aggregate.get("input")
+    )
+    sources = []
+    for port in keys:
+        target = image(port)
+        matches = tuple(item for item in ports if origin(item) == target)
+        sources.append(matches[0] if target is not None and matches else None)
+    address, predicates = aggregate.get("input"), []
+    while address.kind == "row" and records[address].get("owner") == owner:
+        if records[address].get("stage") == "where":
+            predicates.append(records[address].get("predicate"))
+        address = records[address].get("input")
+    predicates.extend(
+        record.get("predicate")
+        for record in records.values()
+        if record.address.kind == "row"
+        and record.get("stage") == "satisfying"
+        and record.get("input") == aggregate.address
+    )
+
+    def index(address):
+        found = tuple(i for i, item in enumerate(origins) if item == origin(address))
+        return found[0] if len(found) == 1 else None
+
+    def is_int(position):
+        return records[keys[position]].get("logical")[0] == "Int"
+
+    parent, fixed = list(range(len(keys))), [False] * len(keys)
+
+    def root(position):
+        while parent[position] != position:
+            position = parent[position]
+        return position
+
+    pending = list(reversed(predicates))
+    while pending:
+        address = pending.pop()
+        if address is None or address.kind != "operation":
+            continue
+        record = records[address]
+        operator, operands = record.get("operator"), record.get("operands")
+        if operator == ("binary", "and"):
+            pending.extend(reversed(operands))
+        elif operator == ("null_test", "is_null"):
+            found = index(operands[0])
+            if found is not None:
+                fixed[found] = True
+        elif operator == ("comparison", "=="):
+            left, right = (index(item) for item in operands)
+            if left is not None and right is not None:
+                if is_int(left) and is_int(right):
+                    low, high = sorted((root(left), root(right)))
+                    parent[high] = low
+                continue
+            for found, other in ((left, operands[1]), (right, operands[0])):
+                if (
+                    found is not None
+                    and is_int(found)
+                    and int_literal(other) is not None
+                ):
+                    fixed[found] = True
+    equal = tuple(root(i) for i in range(len(keys)))
+    plain = {
+        item
+        for position, item in enumerate(origins)
+        if item.kind == "port" and computed(item) is None and is_int(position)
+    }
+
+    def reads_plain(address, seen):
+        address = origin(address)
+        address = computed(address) or address
+        if address in plain or address.kind in ("literal", "null_literal"):
+            return True
+        if address.kind != "operation" or address in seen:
+            return False
+        operands, pending = [], list(records[address].get("operands"))
+        while pending:
+            item = pending.pop()
+            if type(item) is tuple:
+                pending.extend(item)
+            else:
+                operands.append(item)
+        return all(reads_plain(item, seen | {address}) for item in operands)
+
+    for position, item in enumerate(origins):
+        if (
+            computed(item) is not None
+            and sources[position] is None
+            and equal.count(equal[position]) == 1
+            and reads_plain(item, frozenset())
+        ):
+            fixed[position] = True
+    constant = tuple(
+        any(fixed[j] for j in range(len(keys)) if equal[j] == equal[i])
+        for i in range(len(keys))
+    )
+    return tuple(sources), equal, constant
+
+
 def predicate_equalities(records, owner):
     """A JOIN's positive ON equalities in normalized ON order, once per occurrence,
     written by hand or in a mandatory call's body."""

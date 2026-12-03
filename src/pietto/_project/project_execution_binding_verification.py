@@ -535,6 +535,15 @@ def _compiled_correspondence(template, artifact, values, named=()):
             or a.site.position.literal is b.site.position.literal
         ):
             raise BindingError("BINDING_COMPILED_SITE")
+    # A binding derives a grouped query's key facts from its values, and a
+    # key `x * c` is one to one only where c is not 0: a binding under which
+    # an aggregate may read rows a JOIN repeats, PIE-S2333 at `check`, binds
+    # nothing.
+    if any(
+        b and not a
+        for a, b in zip(_repeating(old.plan), _repeating(new.plan), strict=True)
+    ):
+        raise BindingError("BINDING_INVALID")
     before, after = template.artifact.parameter_uses, artifact.parameter_uses
     if len(before) != len(after):
         raise BindingError("BINDING_USES")
@@ -558,6 +567,16 @@ def _compiled_correspondence(template, artifact, values, named=()):
             raise BindingError("BINDING_USES")
     if template.parameters:
         _discharged(template, artifact, named)
+
+
+def _repeating(plan):
+    """For each aggregate linkage of a compiled plan, whether it requires
+    aggregate algebra, which refuses the aggregate."""
+    return tuple(
+        bool(linkage.requirements)
+        for evidence in plan.aggregate_evidence
+        for linkage in (*evidence.grain_linkages, *evidence.pair_linkages)
+    )
 
 
 def _int_range_discharged(image, family, named):

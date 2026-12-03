@@ -500,6 +500,9 @@ _COMPILED_JOIN_DERIVATIONS = {
         "verify_compiled_grain_comparison",
     },
     "project_sql_plan_verification": {"_verify_compiled_match_inventory"},
+    "project_compiled_schema": {
+        "compiled_group_key_links",
+    },
     "project_single_match": {
         "compiled_boundary_proofs",
         "assess_compiled_requests",

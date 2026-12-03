@@ -6284,8 +6284,42 @@ merges into each read. A merged read runs again each capturing let's
 it reads, and such a `limit` may pick other tied rows each time: an EXCEPT
 of a query that reads one keeps its other keys only, and of any other
 query both reads give the same rows.
-A project never leaves a GROUP BY key out of the key because a WHERE or
-HAVING fixes it, or because it is computed from another GROUP BY key.
+A grouped query without a JOIN leaves out of its key a GROUP BY key that
+it fixes: a top-level `and` conjunct of WHERE or HAVING that is
+`x == c` of an `Int` key `x` and an `Int` literal, `-1` included, or
+`x is None`, fixes `x`, and `x == y` of two `Int` keys makes them one value,
+whose outputs are one value class; a WHERE name reads the key that it, or a
+`let` alias of it, names. A computed key that no such conjunct makes equal
+to another, that is none of the forms below, and whose value reads only
+literals and `Int` fields of the query's input that are GROUP BY keys
+themselves, as `let g = key % 3` or `coalesce(key, 0)` with
+`group by key, g`, is fixed by those keys and leaves the key too; one that
+reads a header parameter stays in the key. A key is determined by another, and
+determines it, where it is that key's own field or one of the closed `Int`
+forms `x + c`, `c + x`,
+`x - c`, `c - x`, `x * c`, `c * x` (`c` an `Int` literal, a negative one
+included, not 0 for `*`) and `-x` of that field, nested and through `let`
+names; such a form of a
+field that holds a key of the grouped query's input keys the groups as the
+field does. While the choices number at most 16, the groups are keyed by
+each choice of one output of every set of keys that determine each other,
+and by each choice of one image of every field of such an input key; with
+more, only by the choice that takes the first GROUP BY key each time, and
+an input key also by the GROUP BY keys that name its fields themselves.
+Where WHERE or HAVING fixes every GROUP BY key, the query keeps at most one
+group, keyed by no column and still by all its GROUP BY keys where its
+outputs select them all, a key that a JOIN that NULL-extends it keeps. A
+grouping keeps all these choices while those of its groups and of its
+input's keys number at most 64 in all, and a JOIN pairs each key of one
+input with each key of the other while the pairs number at most 64; past
+that each keeps only the keys that a query has without these choices, by
+all its GROUP BY keys or by the GROUP BY keys that name the fields of an
+input key, and the keys derived from them, so that the choices never
+multiply over nested groupings or a chain of JOINs. On
+`Int` each form is one to one, NULL only for NULL: an
+overflow fails the statement on PostgreSQL and MySQL, and SQLite writes no
+such arithmetic without a range proof. A project takes nothing else from
+WHERE and HAVING.
 Where a FULL JOIN's `on` already matches the
 key of an earlier input,
 which nothing proves, a refusal names only the last two remedies; where it

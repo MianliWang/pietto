@@ -39,11 +39,14 @@ from pietto._project.project_ir_joins import (
 from dataclasses import dataclass, field
 from enum import StrEnum
 from heapq import heappop, heappush
+from itertools import product
+from math import prod
 from typing import Any, cast
 
 from pietto._project.aggregate_grouped_clause_facts import (
     ProjectRelationClauseDependencyKind,
     _effective_field_let_expression,
+    group_key_links,
 )
 from pietto._project.aggregate_grouped_schema import (
     ProjectComputedGroupKeyFact,
@@ -110,6 +113,9 @@ from pietto._project.project_ir_properties import (
     ProjectIRPropertyAvailability,
 )
 from pietto._project.project_ir_relational_properties import (
+    GROUPED_KEY_CHOICES,
+    JOIN_ALTERNATIVE_PAIRS,
+    ProjectIROutputCandidateKey,
     ProjectIROutputRelationalProperties,
     historical_select_source,
     limit_at_most_one,
@@ -2542,10 +2548,43 @@ def _group_key_positions(
     return tuple(tuple(group) for group in positions)
 
 
-def _group_key_input_positions(context, incoming) -> tuple[int | None, ...] | None:
+def _group_key_input_positions(
+    context, incoming
+) -> (
+    tuple[tuple[int | None, ...], tuple[tuple[int, ...], tuple[bool, ...]] | None]
+    | None
+):
+    """The input position each GROUP BY key of a no-JOIN grouped body is a
+    one-to-one image of, and the keys' WHERE and HAVING links; None
+    positions and no links for a JOIN query. Not independent: the builder
+    reads the same `group_key_links`, and tests compare it with
+    `compiled_group_key_links`."""
+    basis = context.semantic_basis
+    if isinstance(basis, ProjectConcreteJoinedAggregation):
+        return tuple(None for _ in basis.group_keys), None
+    readiness, scope = (
+        (basis.aggregate_readiness, basis.let_scope)
+        if isinstance(basis, ProjectConcreteNoJoinReplay)
+        else (basis.aggregate_grouped_clause_readiness, basis.let_scope_facts)
+    )
+    if readiness is None:
+        return None
+    sources, equal, constant = group_key_links(readiness, scope)
+    values: list[int | None] = []
+    for source in sources:
+        matches = [
+            item.field_position for item in incoming.fields if item.evidence is source
+        ]
+        if len(matches) > 1:
+            return None
+        values.append(matches[0] if matches else None)
+    return tuple(values), (equal, constant)
+
+
+def _group_key_compared_positions(context, incoming) -> tuple[int | None, ...] | None:
     """Independently: the input position each GROUP BY key of a no-JOIN
-    grouped body compares; None for a computed key and for every key of a
-    JOIN query."""
+    grouped body compares itself, not through a closed form; None for a
+    computed key and for every key of a JOIN query."""
     basis = context.semantic_basis
     if isinstance(basis, ProjectConcreteJoinedAggregation):
         return tuple(None for _ in basis.group_keys)
@@ -2571,12 +2610,34 @@ def _group_key_input_positions(context, incoming) -> tuple[int | None, ...] | No
     return tuple(values)
 
 
+def _linked_groups(
+    groups: tuple[tuple[int, ...], ...],
+    links: tuple[tuple[int, ...], tuple[bool, ...]] | None,
+) -> tuple[tuple[int, ...], ...]:
+    """Each GROUP BY key's outputs, with those of every key WHERE or HAVING
+    makes it equal to."""
+    if links is None:
+        return groups
+    equal = links[0]
+    return tuple(
+        tuple(
+            sorted(
+                position
+                for other, group in enumerate(groups)
+                if equal[other] == equal[index]
+                for position in group
+            )
+        )
+        for index in range(len(groups))
+    )
+
+
 def _grouped_class_signatures(
     groups: tuple[tuple[int, ...], ...], count: int, nested: set[int]
 ) -> tuple[tuple[int, ...], ...]:
     """One class per GROUP BY key holding every output that selects it."""
     grouped = {position for group in groups for position in group}
-    values = [group for group in groups if group and group[0] not in nested]
+    values = list(dict.fromkeys(g for g in groups if g and g[0] not in nested))
     values.extend(
         (position,)
         for position in range(count)
@@ -2584,6 +2645,111 @@ def _grouped_class_signatures(
     )
     values.sort(key=min)
     return tuple(values)
+
+
+def _grouped_key_signatures(
+    images: tuple[int | None, ...],
+    classes: tuple[int | None, ...],
+    constant: tuple[bool, ...],
+    equal: tuple[int, ...],
+) -> tuple[_KeySignature, ...]:
+    """Independently: the groups' own keys. Keys that are equal or images of
+    one input class determine each other; each set of them that WHERE or
+    HAVING does not fix needs one selected class, every choice a key up to
+    16 choices; with every set fixed, all the classes and then none."""
+    units: list[list[int]] = []
+    for index in range(len(images)):
+        joined = [
+            unit
+            for unit in units
+            if any(
+                equal[other] == equal[index]
+                or (classes[other] is not None and classes[other] == classes[index])
+                for other in unit
+            )
+        ]
+        for unit in joined:
+            units.remove(unit)
+        units.append(sorted([index, *(i for unit in joined for i in unit)]))
+    units.sort(key=min)
+    options = tuple(
+        tuple(dict.fromkeys(image for i in unit if (image := images[i]) is not None))
+        for unit in units
+        if not any(constant[i] for i in unit)
+    )
+    if not images or not all(options):
+        return ()
+    if not options and None not in images:
+        every = tuple(sorted({image for image in images if image is not None}))
+        strict = ProjectRowUniquenessStrength.STRICT
+        return ((every, strict), ((), strict))
+    return tuple(
+        (tuple(sorted(set(choice))), ProjectRowUniquenessStrength.STRICT)
+        for choice in _choices(options)
+    )
+
+
+def _choices(options):
+    """Independently: each choice of one item per tuple, or only that of each
+    tuple's first item where the choices number more than 16."""
+    if prod(len(items) for items in options) > 16:
+        return (tuple(items[0] for items in options),)
+    return product(*options)
+
+
+def _grouped_choice_signatures(
+    groups: tuple[_KeySignature, ...],
+    images: tuple[int | None, ...],
+    sources: tuple[int | None, ...],
+    compared: tuple[int | None, ...],
+    incoming_keys: tuple[ProjectIROutputCandidateKey, ...],
+) -> tuple[_KeySignature, ...]:
+    """Independently: the groups' keys `groups` and the keys of a no-JOIN
+    body's input keys whose every class a GROUP BY key images, first the
+    image `main` gave, by the first selected key comparing each class itself
+    (`compared`, None where not selected). Past `GROUPED_KEY_CHOICES` choices
+    only the first of the groups' and of each input key that is no
+    alternative: which true keys stay is a choice no proof rests on, so the
+    flags are read from the input's keys."""
+
+    def imaged_by(positions, d):
+        return tuple(
+            image
+            for image, position in zip(images, positions, strict=True)
+            if image is not None
+            and position is not None
+            and any(m.field_position == position for m in d.members)
+        )
+
+    imaged = []
+    for unique in incoming_keys:
+        options = tuple(
+            tuple(dict.fromkeys(imaged_by(sources, d))) for d in unique.determinants
+        )
+        first = tuple(imaged_by(compared, d)[:1] for d in unique.determinants)
+        choices = tuple(
+            dict.fromkeys(
+                (
+                    *((tuple(i for (i,) in first),) if all(first) else ()),
+                    *(_choices(options) if all(options) else ()),
+                )
+            )
+        )
+        if choices:
+            imaged.append((unique, choices))
+    if len(groups) + sum(len(choices) for _, choices in imaged) > GROUPED_KEY_CHOICES:
+        groups = groups[:1]
+        imaged = [(u, choices[:1]) for u, choices in imaged if not u.alternative]
+    return _frontier_key_signatures(
+        (
+            *groups,
+            *(
+                (tuple(sorted(set(choice))), unique.strength)
+                for unique, choices in imaged
+                for choice in choices
+            ),
+        )
+    )
 
 
 def _group_input_has_key(context, incoming, root) -> bool | None:
@@ -2712,53 +2878,52 @@ def _group_properties_valid(
     origin = origin_matches[0]
     if context.mode is ProjectJoinedAggregationMode.GROUPED:
         groups = _group_key_positions(properties, context)
-        sources = _group_key_input_positions(context, incoming)
+        found = _group_key_input_positions(context, incoming)
         if (
             groups is None
-            or sources is None
-            or len(sources) != len(groups)
+            or found is None
+            or len(found[0]) != len(groups)
             or len({p for g in groups for p in g}) != sum(map(len, groups))
         ):
             return False
+        sources, links = found
+        equal, constant = (
+            (tuple(range(len(groups))), (False,) * len(groups))
+            if links is None
+            else links
+        )
         nested = _nested_positions(properties)
-        signatures = _grouped_class_signatures(groups, len(properties.fields), nested)
+        linked = _linked_groups(groups, links)
+        signatures = _grouped_class_signatures(linked, len(properties.fields), nested)
         # A nested GROUP BY key (D73.05) is in no value class, so no
         # candidate key or FD names the groups.
         images = tuple(
             signatures.index(group) if group and group[0] not in nested else None
-            for group in groups
+            for group in linked
         )
-        candidates: list[_KeySignature] = []
-        if images and all(image is not None for image in images):
-            candidates.append(
+        source_classes = tuple(
+            None
+            if source is None
+            else next(
                 (
-                    tuple(sorted({cast(int, image) for image in images})),
-                    ProjectRowUniquenessStrength.STRICT,
-                )
+                    i
+                    for i, value in enumerate(incoming.value_classes)
+                    if any(m.field_position == source for m in value.members)
+                ),
+                None,
             )
-        for input_key in incoming.keys:
-            chosen: list[int] = []
-            for determinant in input_key.determinants:
-                image = next(
-                    (
-                        image
-                        for image, source in zip(images, sources, strict=True)
-                        if image is not None
-                        and source is not None
-                        and any(
-                            member.field_position == source
-                            for member in determinant.members
-                        )
-                    ),
-                    None,
-                )
-                if image is None:
-                    break
-                if image not in chosen:
-                    chosen.append(image)
-            else:
-                candidates.append((tuple(sorted(chosen)), input_key.strength))
-        key = _frontier_key_signatures(tuple(candidates))
+            for source in sources
+        )
+        compared = _group_key_compared_positions(context, incoming)
+        if compared is None or len(compared) != len(groups):
+            return False
+        key = _grouped_choice_signatures(
+            _grouped_key_signatures(images, source_classes, constant, equal),
+            images,
+            sources,
+            tuple(c if g else None for c, g in zip(compared, groups, strict=True)),
+            incoming.keys,
+        )
         expected_fds = tuple(
             dict.fromkeys(
                 (
@@ -2892,10 +3057,17 @@ def _expected_class_signatures(
             or context.mode is not ProjectJoinedAggregationMode.GROUPED
             else _group_key_positions(output, context)
         )
+        found = (
+            None if groups is None else _group_key_input_positions(context, incoming)
+        )
         signatures = (
             tuple((position,) for position in range(len(output.fields)))
             if groups is None
-            else _grouped_class_signatures(groups, len(output.fields), set())
+            else _grouped_class_signatures(
+                _linked_groups(groups, None if found is None else found[1]),
+                len(output.fields),
+                set(),
+            )
         )
     elif kind is ProjectIRLogicalOperatorKind.FINAL_PROJECTION:
         if type(entry) is ProjectIRCompletedQueryBlockOutput:
@@ -5580,8 +5752,11 @@ def verify_compiled_query_block_ir(root: CompiledQueryBlockIR):
 
 
 def verify_compiled_property_laws(root):
-    """Independent signatures from resolved inputs; never call property builders."""
+    """Independent signatures from resolved inputs; never call property
+    builders but `compiled_group_key_links`, a grouped query's key links,
+    which the builder shares and tests compare with the live links."""
     from pietto._project.project_compiled_schema import (
+        compiled_group_key_links,
         reads_inline_limit,
         unit_position,
     )
@@ -5748,46 +5923,50 @@ def verify_compiled_property_laws(root):
             incoming = built[record.get("input")].properties.relational
             count = len(record.get("keys"))
             nested = _nested_positions(actual)
-            need(
-                _class_signatures(actual)
-                == tuple((i,) for i in range(len(actual.fields)) if i not in nested),
-                "PROPERTY_GROUP_CLASSES",
-            )
+            # Only a no-JOIN body's GROUP BY keys have links and input images.
+            ports, links = (None,) * count, None
+            if count and record.get("risk_law") != "current":
+                ports, equal, constant = compiled_group_key_links(
+                    records, record, {f.address: f.value for f in root.completed.facts}
+                )
+                links = (equal, constant)
+            linked = _linked_groups(tuple((i,) for i in range(count)), links)
+            signatures = _grouped_class_signatures(linked, len(actual.fields), nested)
+            need(_class_signatures(actual) == signatures, "PROPERTY_GROUP_CLASSES")
             # A nested GROUP BY key (D73.05) is in no value class, so no
             # candidate key names the groups.
-            keys = (
-                ((tuple(range(count)), ProjectRowUniquenessStrength.STRICT),)
-                if count and not nested
-                else ()
-            )
-            if count and not nested and record.get("risk_law") != "current":
-                # Independently: a no-JOIN body's strict input key whose every
-                # class a GROUP BY key compares is a key of the groups.
+            keys = ()
+            if count and not nested:
+                images = tuple(signatures.index(group) for group in linked)
                 sources = tuple(
-                    records[records[a].get("port")].get("ordinal")
-                    for a in record.get("keys")
+                    None if port is None else records[port].get("ordinal")
+                    for port in ports
                 )
-                for unique in incoming.keys:
-                    chosen = []
-                    for determinant in unique.determinants:
-                        index = next(
-                            (
+                keys = _grouped_choice_signatures(
+                    _grouped_key_signatures(
+                        images,
+                        tuple(
+                            None
+                            if source is None
+                            else next(
                                 i
-                                for i, source in enumerate(sources)
-                                if any(
-                                    m.field_position == source
-                                    for m in determinant.members
-                                )
-                            ),
-                            None,
-                        )
-                        if index is None:
-                            break
-                        if index not in chosen:
-                            chosen.append(index)
-                    else:
-                        keys = (*keys, (tuple(sorted(chosen)), unique.strength))
-                keys = _frontier_key_signatures(keys)
+                                for i, c in enumerate(incoming.value_classes)
+                                if any(m.field_position == source for m in c.members)
+                            )
+                            for source in sources
+                        ),
+                        (False,) * count if links is None else links[1],
+                        tuple(range(count)) if links is None else links[0],
+                    ),
+                    images,
+                    sources,
+                    # The input position each key compares itself.
+                    tuple(
+                        records[records[a].get("port")].get("ordinal")
+                        for a in record.get("keys")
+                    ),
+                    incoming.keys,
+                )
             fds = key_fds(keys, len(actual.value_classes))
             if count:
                 factor = base_grain(
@@ -6085,7 +6264,9 @@ def compiled_join_property_signatures(root, operator, built):
 
     def mapped_keys(parent, shift, weaken):
         result = []
-        for positions, strength in _actual_key_signatures(parent):
+        for key, (positions, strength) in zip(
+            parent.keys, _actual_key_signatures(parent), strict=True
+        ):
             # Independently: a NULL-extended side's key over no column holds
             # for its matched rows only and does not transfer.
             if weaken and not positions:
@@ -6106,17 +6287,26 @@ def compiled_join_property_signatures(root, operator, built):
                     else ProjectRowUniquenessStrength.STRICT
                     if non_null
                     else strength,
+                    key.alternative,
                 )
             )
         return tuple(result)
 
     left_keys = mapped_keys(left, 0, left_null)
     right_keys = () if left_only else mapped_keys(right, offset, right_null)
-    candidates = list(left_keys) if left_only or forward else []
+    candidates = [k[:2] for k in left_keys] if left_only or forward else []
     if not left_only and reverse:
-        candidates.extend(right_keys)
+        candidates.extend(k[:2] for k in right_keys)
     if not left_only:
-        for lhs, rhs in ((a, b) for a in left_keys for b in right_keys):
+        # Which keys are alternatives, a choice among true keys that no proof
+        # rests on, the inputs' keys say; past the budget only the others pair.
+        paired = len(left_keys) * len(right_keys) <= JOIN_ALTERNATIVE_PAIRS
+        for lhs, rhs in (
+            (a, b)
+            for a in left_keys
+            for b in right_keys
+            if paired or not (a[2] or b[2])
+        ):
             determinants = tuple(
                 i for i in range(len(classes)) if i in (*lhs[0], *rhs[0])
             )

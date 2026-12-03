@@ -48,6 +48,7 @@ from pietto._project.project_ir_properties import (
     ProjectIRProvidedPropertySlot,
 )
 from pietto._project.project_ir_relational_properties import (
+    JOIN_ALTERNATIVE_PAIRS,
     ProjectIROutputCandidateKey,
     ProjectIROutputFieldOccurrence,
     ProjectIROutputRelationalProperties,
@@ -642,8 +643,14 @@ def resolved_join_properties(
     keys = list(left_keys) if forward_at_most_one else []
     if reverse_at_most_one:
         keys.extend(right_keys)
+    # Past the budget only keys that `main` pairs pair: alternatives would
+    # multiply over a chain of JOINs.
+    paired = len(left_keys) * len(right_keys) <= JOIN_ALTERNATIVE_PAIRS
     for lhs in left_keys:
         for rhs in right_keys:
+            alternative = lhs.alternative or rhs.alternative
+            if alternative and not paired:
+                continue
             determinants = _ordered_classes(
                 (*lhs.determinants, *rhs.determinants), classes
             )
@@ -659,6 +666,7 @@ def resolved_join_properties(
                     if strict
                     else ProjectRowUniquenessStrength.LAX,
                     supports=(lhs, rhs, witness),
+                    alternative=alternative,
                 )
             )
     frontier = _frontier(tuple(keys))

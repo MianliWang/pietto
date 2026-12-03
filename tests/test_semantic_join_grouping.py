@@ -5212,6 +5212,15 @@ _PER_CHANNEL_LET = (
 )
 
 
+# Payments grouped by order and by a key computed from the order and `paid`,
+# which is no GROUP BY key, selected as `channel`.
+_PER_COMPUTED = (
+    "query per_channel:\n    from payments\n    let c = {}\n    group by:\n"
+    "        order_id\n        c\n    select:\n        oid = order_id\n"
+    "        o2 = order_id\n        channel = c\n        paid_sum = sum(paid)\n"
+)
+
+
 # The first payment by id: at most one row.
 _FIRST_PAYMENT = (
     "query first_payment:\n    from payments\n    select:\n        id\n"
@@ -5529,6 +5538,101 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
             ("let", _PER_CHANNEL_LET.format("order_id"), "        channel\n"),
         )
     },
+    # Only `and` of `==` and `is None` fixes a GROUP BY item, and only a
+    # closed `Int` form is one to one, not `* 0`: each order is still summed
+    # per channel.
+    **{
+        f"grouped_query_key_twice_{name}": (
+            grouped
+            + "query paid_rows:\n    from per_channel\n    select:\n        oid\n"
+            "        o2\n        channel\n        paid_sum\n"
+            "query q:\n    from paid_rows\n    inner join orders on orders.id == "
+            "paid_rows.oid and orders.id == paid_rows.o2\n"
+            "    group by:\n        paid_rows.oid\n"
+            "    select:\n        oid = paid_rows.oid\n"
+            "        revenue = sum(orders.amount)\n",
+            ("sum(orders.amount)",),
+            "JOIN orders; " + _OTHERS_REMEDY,
+        )
+        for name, grouped in (
+            (
+                "or_filter",
+                _PER_CHANNEL.format("        channel\n").replace(
+                    "    from payments\n",
+                    "    from payments\n    where channel == 1 or channel == 2\n",
+                ),
+            ),
+            ("modulo_key", _PER_CHANNEL_LET.format("order_id % 3")),
+            ("times_zero", _PER_CHANNEL_LET.format("id * 0")),
+            # `is not None` holds many values: it fixes nothing.
+            (
+                "not_none_filter",
+                _PER_CHANNEL.format("        channel\n").replace(
+                    "    from payments\n",
+                    "    from payments\n    where channel is not None\n",
+                ),
+            ),
+            (
+                "filtered_by_another_key",
+                _PER_CHANNEL.format("        channel\n").replace(
+                    "    from payments\n",
+                    "    from payments\n    where channel == id\n",
+                ),
+            ),
+            # A computed key that reads, in any operand, a field that is no
+            # GROUP BY key is not fixed by the keys.
+            *(
+                (f"reads_paid_{form}", _PER_COMPUTED.format(value))
+                for form, value in (
+                    ("compared", "order_id < paid"),
+                    ("summed", "order_id + paid"),
+                    ("member", "order_id in (paid, 7)"),
+                    ("conditional", "order_id if paid > 0 else 0"),
+                )
+            ),
+            # Nor is one that WHERE makes equal to another key: each key here
+            # is equal to the other's computed key, and fixes nothing.
+            (
+                "computed_cycle",
+                "query per_channel:\n    from payments\n"
+                "    let g1 = order_id % 3\n    let g2 = channel % 3\n"
+                "    where order_id == g2 and channel == g1\n    group by:\n"
+                "        order_id\n        channel\n        g1\n        g2\n"
+                "    select:\n        oid = order_id\n        o2 = order_id\n"
+                "        channel\n        paid_sum = sum(paid)\n",
+            ),
+        )
+    },
+    # Nor is `+ 1` of a `Float` key one to one: `j` alone keys no row.
+    "grouped_query_key_float_image": (
+        "shape Fee:\n    id: Int\n    order_id: Int\n    rate: Float\n"
+        '    pk = unique(id)\nsource fees: Fee = postgres.table("fees")\n'
+        "query per_rate:\n    from fees\n    let g = rate + 1\n    group by:\n"
+        "        rate\n        g\n    select:\n        j = g\n        n = count()\n"
+        "query q:\n    from fees\n    let r = per_rate\n"
+        "    inner join r on r.j == fees.rate\n    group by:\n"
+        "        fees.order_id\n    select:\n        oid = fees.order_id\n"
+        "        total = sum(fees.id)\n",
+        ("sum(fees.id)",),
+        "JOIN r",
+    ),
+    # Only an `Int` key is fixed by `==`: a `Float` one is not.
+    "grouped_query_key_twice_float_constant": (
+        "shape Fee:\n    id: Int\n    order_id: Int\n    rate: Float\n"
+        '    pk = unique(id)\nsource fees: Fee = postgres.table("fees")\n'
+        "query per_rate:\n    from fees\n    where rate == 1\n    group by:\n"
+        "        order_id\n        rate\n    select:\n        oid = order_id\n"
+        "        o2 = order_id\n        rate\n        n = count()\n"
+        "query paid_rows:\n    from per_rate\n    select:\n        oid\n"
+        "        o2\n        rate\n        n\n"
+        "query q:\n    from paid_rows\n    inner join orders on orders.id == "
+        "paid_rows.oid and orders.id == paid_rows.o2\n"
+        "    group by:\n        paid_rows.oid\n"
+        "    select:\n        oid = paid_rows.oid\n"
+        "        revenue = sum(orders.amount)\n",
+        ("sum(orders.amount)",),
+        "JOIN orders; " + _OTHERS_REMEDY,
+    ),
     # A reader that lists the key of `per_order_channel` in another order
     # keeps it, so the refusal names the JOIN (0.2.2 raised a traceback).
     "grouped_query_reader_reorders_its_key": (
@@ -5769,6 +5873,93 @@ _KEPT_ROWS: dict[str, tuple[str, str]] = {
         + "query paid_rows:\n    except all per_channel, per_channel\n",
         "sum(orders.amount)",
     ),
+    # WHERE or HAVING fixes the other GROUP BY item to a constant, or makes it
+    # equal to the key; or it is computed from the key: the key alone keys
+    # the groups (all accepted by 0.2.2 through the first two outputs).
+    **{
+        f"fixed_{name}": (
+            _PER_CHANNEL.format("        channel\n").replace(
+                "    from payments\n", "    from payments\n" + where
+            )
+            + having
+            + "query paid_rows:\n    from per_channel\n    select:\n"
+            "        oid\n        o2\n        channel\n        paid_sum\n",
+            "sum(orders.amount)",
+        )
+        for name, where, having in (
+            ("where", "    where channel == 1\n", ""),
+            ("where_and", "    where channel == 2 and paid is not None\n", ""),
+            ("equal", "    where channel == order_id\n", ""),
+            ("having", "", "    having:\n        channel == 1\n"),
+        )
+    },
+    "fixed_null": (
+        "query per_paid:\n    from payments\n    where paid is None\n"
+        "    group by:\n        order_id\n        paid\n    select:\n"
+        "        oid = order_id\n        o2 = order_id\n        paid\n"
+        "        n = count()\n"
+        "query paid_rows:\n    from per_paid\n    select:\n        oid\n"
+        "        o2\n        paid\n        n\n",
+        "sum(orders.amount)",
+    ),
+    **{
+        f"computed_from_key{name}": (
+            f"query per_next:\n    from payments\n    let next = {value}\n"
+            "    group by:\n        order_id\n        next\n    select:\n"
+            "        oid = order_id\n        o2 = order_id\n        next\n"
+            "        paid_sum = sum(paid)\n"
+            "query paid_rows:\n    from per_next\n    select:\n        oid\n"
+            "        o2\n        next\n        paid_sum\n",
+            "sum(orders.amount)",
+        )
+        # Any value computed from `Int` keys alone is fixed by them.
+        for name, value in (
+            ("", "order_id + 1"),
+            ("_modulo", "order_id % 3"),
+            ("_square", "order_id * order_id"),
+            ("_coalesced", "coalesce(order_id, 0)"),
+        )
+    },
+    # A negative literal is an `Int` literal; WHERE names a computed key
+    # through a `let` alias of it.
+    "fixed_negative": (
+        _PER_CHANNEL.format("        channel\n").replace(
+            "    from payments\n", "    from payments\n    where channel == -1\n"
+        )
+        + "query paid_rows:\n    from per_channel\n    select:\n"
+        "        oid\n        o2\n        channel\n        paid_sum\n",
+        "sum(orders.amount)",
+    ),
+    "fixed_alias_of_computed": (
+        "query per_next:\n    from payments\n    let next = id + 1\n"
+        "    let named = next\n    where named == 5\n"
+        "    group by:\n        order_id\n        next\n    select:\n"
+        "        oid = order_id\n        o2 = order_id\n        next\n"
+        "        paid_sum = sum(paid)\n"
+        "query paid_rows:\n    from per_next\n    select:\n        oid\n"
+        "        o2\n        next\n        paid_sum\n",
+        "sum(orders.amount)",
+    ),
+    # A key computed one to one from `id`, a key of payments, keys the groups
+    # as `id` does: `+`, `-` or `*` by a nonzero literal, or `-`.
+    **{
+        f"injective_{name}": (
+            f"query per_payment:\n    from payments\n    let k = {value}\n"
+            "    group by:\n        k\n        channel\n    select:\n"
+            "        oid = k\n        o2 = k\n        channel\n"
+            "        paid_sum = sum(paid)\n"
+            "query paid_rows:\n    from per_payment\n    select:\n        oid\n"
+            "        o2\n        channel\n        paid_sum\n",
+            "sum(orders.amount)",
+        )
+        for name, value in (
+            ("plus", "id + 1"),
+            ("zero", "id + 0"),
+            ("times", "2 * id"),
+            ("minus", "-(id - 3)"),
+            ("negative", "id * -1"),
+        )
+    },
     # A nullable unique key inside the GROUP BY items keys the groups whose
     # key is not NULL, which `==` alone matches (0.2.2 took the first two
     # outputs as the key).
@@ -5949,6 +6140,240 @@ def test_rows_that_no_column_keys_stay_refused(tmp_path: Path, name: str) -> Non
             f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause})",
         )
     ]
+
+
+def _wide_group(tmp_path: Path, n: int, column: str):
+    """`q`'s diagnostics, and the key count of `wide` as `q` reads it, where
+    `wide` groups by `x1`..`xn` and `ji = xi + 1`, which determine each
+    other, and `q`'s `on` matches `xi` or `ji` (`column`) of each pair."""
+
+    fields = "".join(f"    x{i}: Int\n" for i in range(1, n + 1))
+    lets = "".join(f"    let j{i} = x{i} + 1\n" for i in range(1, n + 1))
+    keys = "".join(f"        x{i}\n        j{i}\n" for i in range(1, n + 1))
+    on = " and ".join(f"t.x{i} == w.{column}{i}" for i in range(1, n + 1))
+    root = tmp_path / f"{n}_{column}"
+    root.mkdir()
+    (root / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    (root / "main.pietto").write_text(
+        f"shape Row:\n    id: Int\n{fields}    row_key = unique(id)\n"
+        'source t: Row = postgres.table("t")\n'
+        f"query wide:\n    from t\n{lets}    group by:\n{keys}"
+        f"    select:\n{keys}        n = count()\n"
+        f"query q:\n    from t\n    let w = wide\n    inner join w on {on}\n"
+        "    group by t.id\n    select:\n        id = t.id\n"
+        "        total = sum(t.x1)\n",
+        encoding="utf-8",
+    )
+    completed = build_project_completed_semantic_result(
+        build_empty_project_semantic_result(check_project_parse_only(root))
+    )
+    if completed.diagnostics:
+        return [(d.code, d.message) for d in completed.diagnostics], ()
+    assert type(completed) is ProjectConcreteCompletedSemanticResult
+    return [], tuple(
+        len(properties.keys)
+        for region in completed.effective_outputs.current_regions
+        if region.ledger.owner.identity.declared_name == "q"
+        for properties in region.input_properties[1:]
+    )
+
+
+@pytest.mark.parametrize("n", (4, 5, 20))
+def test_keys_that_determine_each_other_key_a_wide_group_boundedly(
+    tmp_path: Path, n: int
+) -> None:
+    """Every choice of `xi` or `ji` keys `wide`'s groups while the choices
+    number at most 16, so an `on` matching the `ji` checks; with more, only
+    the first GROUP BY key of each pair keys them, so `check` stays linear
+    in `n` (before: 2**n keys, 87 s at n = 13)."""
+
+    assert _wide_group(tmp_path, n, "x") == ([], (16 if n == 4 else 1,))
+    assert _wide_group(tmp_path, n, "j")[0] == (
+        []
+        if n == 4
+        else [
+            (
+                "PIE-S2333",
+                f"{_UNAVAILABLE}q (an aggregate may read rows repeated by JOIN w; "
+                + _OTHERS_REMEDY
+                + ")",
+            )
+        ]
+    )
+
+
+_PAIRED_GROUPS = (
+    "".join(
+        f"query w{g}:\n    from t\n    let j1 = y1 + 1\n    let j2 = y2 + 1\n"
+        "    group by:\n        y1\n        j1\n        y2\n        j2\n"
+        "    select:\n        y1\n        j1\n        y2\n        j2\n        n = count()\n"
+        for g in range(1, 9)
+    )
+    + "query q:\n    from t\n"
+    + "".join(
+        f"    let a{g} = w{g}\n    inner join a{g} on a{g}.n == t.key\n"
+        for g in range(1, 9)
+    )
+)
+# `u` keeps `g`'s key `id`, as `main` keys it, or `j`, which `select distinct`
+# keys as `main` does; `q` JOINs it and then `t`, with three keys, three times.
+_KEPT_KEY = (
+    "query u:\n    from g\n    select{}:\n        {}\n        n\n"
+    "query q:\n    from t\n    let x = u\n    inner join x on x.n == t.key\n"
+    + "".join(
+        f"    let {a} = t\n    inner join {a} on {a}.key == t.key\n" for a in "abc"
+    )
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "counts"),
+    (
+        (_PAIRED_GROUPS, (12, 48, 3, 12, 48, 3, 12, 48)),
+        (
+            "query g:\n    from t\n    let j = id + 1\n    group by:\n        j\n"
+            "        id\n    select:\n        j\n        id\n        n = count()\n"
+            + _KEPT_KEY.format("", "id"),
+            (3, 9, 27, 81),
+        ),
+        (
+            "query g:\n    from t\n    let j = x1 + 1\n    group by:\n        x1\n"
+            "        j\n    select:\n        x1\n        j\n        n = count()\n"
+            + _KEPT_KEY.format(" distinct", "j"),
+            (3, 9, 27, 81),
+        ),
+    ),
+    ids=("paired_groups", "input_key_image", "distinct"),
+)
+def test_keys_that_determine_each_other_never_multiply_over_joins(
+    tmp_path: Path, body: str, counts: tuple[int, ...]
+) -> None:
+    """A JOIN pairs every key of one input with every key of the other while
+    the pairs number at most 64, and past that only the keys that `main`
+    gave: eight JOINs of `t`, with three keys, onto groups by two pairs `yi`,
+    `ji = yi + 1` keep a few keys (before: 3 * 4**8 at the last, no check in
+    240 s), while a key that `main` gave, which a projection or DISTINCT
+    keeps, pairs with every key of `t` as before."""
+
+    root = tmp_path / "joins"
+    root.mkdir()
+    (root / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    (root / "main.pietto").write_text(
+        "shape Row:\n    id: Int\n    key: Int | None\n    x1: Int\n    x2: Int\n"
+        "    y1: Int\n    y2: Int\n    row_key = unique(id)\n"
+        "    x1_key = unique(x1)\n    x2_key = unique(x2)\n"
+        'source t: Row = postgres.table("t")\n'
+        + body
+        + "    select:\n        id = t.id\n",
+        encoding="utf-8",
+    )
+    completed = build_project_completed_semantic_result(
+        build_empty_project_semantic_result(check_project_parse_only(root))
+    )
+    assert type(completed) is ProjectConcreteCompletedSemanticResult
+    assert not completed.diagnostics
+    assert (
+        tuple(
+            len(properties.relational.keys)
+            for region in completed.effective_outputs.current_regions
+            if region.ledger.owner.identity.declared_name == "q"
+            for properties in region.join_properties
+        )
+        == counts
+    )
+
+
+@pytest.mark.parametrize("fields", (1, 3))
+def test_an_input_key_keys_wide_groups_by_the_fields_it_names(
+    tmp_path: Path, fields: int
+) -> None:
+    """Where an input key's images number more than 16, the groups are keyed
+    by the first of each field's images and also, as `main` keyed them, by
+    the GROUP BY keys that compare the fields themselves, though closed forms
+    of them come first: `wide` groups by 16 forms of `x1` and then `x1`, or
+    by two forms before each of `x1`..`x3`, and `q`'s `on` matching the
+    fields checks (before: PIE-S2333)."""
+
+    names = tuple(f"x{i}" for i in range(1, fields + 1))
+    forms = tuple(
+        (f"{x}_{k}", f"{x} + {k}")
+        for x in names
+        for k in range(1, 17 if fields == 1 else 3)
+    )
+    keys = "".join(
+        f"        {name}\n"
+        for x in names
+        for name in (*(n for n, _ in forms if n.startswith(x + "_")), x)
+    )
+    assert (
+        _fanout_check(
+            tmp_path,
+            "wide",
+            "shape Row:\n    id: Int\n    key: Int | None\n    x1: Int\n    x2: Int\n"
+            f"    x3: Int\n    row_key = unique(id)\n    x_key = unique({', '.join(names)})\n"
+            'source t: Row = postgres.table("t")\n'
+            "query wide:\n    from t\n"
+            + "".join(f"    let {name} = {form}\n" for name, form in forms)
+            + f"    group by:\n{keys}    select:\n{keys}        n = count()\n"
+            "query q:\n    from t\n    let w = wide\n    inner join w on "
+            + " and ".join(f"w.{x} == t.{x}" for x in names)
+            + "\n    group by t.key\n    select:\n        k = t.key\n"
+            "        c = count(t.id)\n",
+        )
+        == []
+    )
+
+
+def test_keys_that_determine_each_other_never_multiply_over_groupings(
+    tmp_path: Path,
+) -> None:
+    """A grouping keys its groups by every choice only while the choices of
+    all its keys number at most 64, and past that only by the first choice of
+    those that `main` gave: five nested groupings, each by every column `c`
+    of the last after `c + 1`, keep a few keys (before: 4**5), and `q`'s
+    `on` matching the key `main` gave checks."""
+
+    source = (
+        "shape Row:\n    id: Int\n    x1: Int\n    x2: Int\n"
+        "    row_key = unique(id)\n    k = unique(x1, x2)\n"
+        'source t: Row = postgres.table("t")\n'
+    )
+    columns, previous = ("x1", "x2"), "t"
+    for level in range(1, 6):
+        items = tuple(n for c in columns for n in (f"{c}_{level}", c))
+        listed = "".join(f"        {n}\n" for n in items)
+        source += (
+            f"query g{level}:\n    from {previous}\n"
+            + "".join(f"    let {c}_{level} = {c} + 1\n" for c in columns)
+            + f"    group by:\n{listed}    select:\n{listed}        n{level} = count()\n"
+        )
+        columns, previous = items, f"g{level}"
+    source += (
+        "query q:\n    from t\n    let w = g5\n"
+        "    inner join w on w.x1 == t.x1 and w.x2 == t.x2\n"
+        "    group by t.id\n    select:\n        id = t.id\n        total = sum(t.x1)\n"
+    )
+    root = tmp_path / "nested"
+    root.mkdir()
+    (root / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    (root / "main.pietto").write_text(source, encoding="utf-8")
+    completed = build_project_completed_semantic_result(
+        build_empty_project_semantic_result(check_project_parse_only(root))
+    )
+    assert type(completed) is ProjectConcreteCompletedSemanticResult
+    assert not completed.diagnostics
+    assert tuple(
+        len(properties.keys)
+        for region in completed.effective_outputs.current_regions
+        if region.ledger.owner.identity.declared_name == "q"
+        for properties in region.input_properties[1:]
+    ) == (20,)
 
 
 def test_an_outer_match_already_in_on_is_not_asked_for_again(

@@ -17,6 +17,7 @@ from pietto._project.aggregate_grouped_clause_facts import (
     ProjectRelationClauseDependencyKind,
     _effective_field_let_expression,
     build_project_aggregate_grouped_clause_readiness,
+    group_key_links,
     with_single_file_grouping_diagnostics,
 )
 from pietto._project.let_scope_facts import (
@@ -2762,29 +2763,46 @@ def _current_input_properties(
                 )
                 if len(index) == 1:
                     members[index[0]].append(fields[position])
+            # A body without JOIN has the links of its GROUP BY keys
+            # (`group_key_links`); a JOIN query's keys read no input class.
+            sources: tuple[ProjectRowField | None, ...] = (None,) * len(members)
+            links = None
+            if (
+                isinstance(root, ProjectConcreteNoJoinReplay)
+                and root.aggregate_readiness is not None
+            ):
+                sources, equal, constant = group_key_links(
+                    root.aggregate_readiness, root.let_scope
+                )
+                links = (equal, constant)
+
+            def input_class(evidence):
+                return next(
+                    (
+                        value
+                        for value in incoming.value_classes
+                        if any(member.evidence is evidence for member in value.members)
+                    ),
+                    None,
+                )
+
             classes, keys = grouped_key_classes(
                 output,
                 fields,
                 tuple(tuple(group) for group in members),
+                tuple(input_class(source) for source in sources),
+                incoming,
+                (authority, context),
+                links,
+                # The class each key compares itself, not through a
+                # closed form.
                 tuple(
-                    next(
-                        (
-                            value
-                            for value in incoming.value_classes
-                            if any(
-                                member.evidence is item.target_field
-                                for member in value.members
-                            )
-                        ),
-                        None,
-                    )
+                    input_class(item.target_field)
                     if isinstance(root, ProjectConcreteNoJoinReplay)
                     and isinstance(item, ProjectRelationClauseDependencyFact)
                     else None
                     for item in domain.grouped_basis
                 ),
-                incoming,
-                (authority, context),
             )
             state = ProjectGrainBasisState.FACTORIZED
         fds = _key_fds(output, classes, keys)

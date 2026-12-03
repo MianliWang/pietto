@@ -33,6 +33,7 @@ from pietto._project.project_compiled_lowering import emit_compiled
 from pietto._project.project_execution_template import (
     BindingError,
     bind_values,
+    prepare_compiled_template,
     prepare_live_template,
 )
 from pietto._project.project_result_output import prepare_output
@@ -3720,6 +3721,136 @@ query over_limited:
         k
         j
         n
+query per_fixed:
+    from rhs
+    where id == 2
+    group by:
+        key
+        id
+    select:
+        k = key
+        j = key
+        n = count()
+query over_fixed:
+    from per_fixed
+    select:
+        k
+        j
+        n
+query per_equal:
+    from rhs
+    where id == key
+    group by:
+        key
+        id
+    select:
+        k = key
+        j = key
+        id
+        n = count()
+query per_held:
+    from rhs
+    group by:
+        key
+        id
+    select:
+        k = key
+        j = key
+        id
+        n = count()
+    having:
+        id == 2
+query per_next:
+    from rhs
+    let c = key + 1
+    group by:
+        key
+        c
+    select:
+        k = key
+        j = key
+        c
+        n = count()
+query per_determined:
+    from rhs
+    let c = key > 2
+    group by:
+        key
+        c
+    select:
+        k = key
+        j = key
+        c
+        n = count()
+query per_alias_fixed:
+    from rhs
+    let c = id + 1
+    let d = c
+    where d == 3
+    group by:
+        key
+        c
+    select:
+        k = key
+        j = key
+        n = count()
+query per_image:
+    from rhs
+    let k = 3 - -id * 2
+    group by:
+        k
+        key
+    select:
+        k
+        j = k
+        key
+        n = count()
+query per_two_images:
+    from rhs
+    let j = id + 1
+    group by:
+        id
+        j
+        key
+    select:
+        id
+        j
+        key
+        n = count()
+query per_regrouped:
+    from per_image
+    group by:
+        k
+        j
+    select:
+        k
+        j
+        n = count()
+query per_regrouped_fixed:
+    from per_image
+    where k == 1
+    group by:
+        k
+        j
+    select:
+        k
+        j
+        n = count()
+query computed_rows:
+    from rhs
+    select:
+        k = id + 1
+        key
+query per_alias:
+    from computed_rows
+    let a = k * 2
+    group by:
+        k
+        a
+    select:
+        k
+        a
+        n = count()
 """
 )
 # A relationship call over the shape of rhs, which the guarded witness below
@@ -3943,8 +4074,10 @@ DERIVED_JOINS = {
         "    group by except_twice.k\n    select:\n        k = except_twice.k\n"
         "        n = count_distinct(s.id)\n"
     ),
-    # At most one row is keyed by no column: `limit 1`, an EXCEPT of a query
-    # by itself.
+    # At most one row is keyed by no column (`limit 1`, an EXCEPT of a query
+    # by itself); WHERE or HAVING that fixes a GROUP BY item, an item equal to
+    # or computed from the key, and a key computed one to one from an input
+    # key leave the key selected twice a key.
     **{
         f"{name}_counts": (
             f"    from {query}\n    let s = lhs\n"
@@ -3955,6 +4088,14 @@ DERIVED_JOINS = {
         for name, query, kind in (
             ("limited", "over_limited", "inner"),
             ("except_self", "except_twice", "inner"),
+            ("fixed", "per_fixed", "inner"),
+            ("over_fixed", "over_fixed", "inner"),
+            ("equal", "per_equal", "inner"),
+            ("held", "per_held", "inner"),
+            ("computed_next", "per_next", "left"),
+            ("computed_image", "per_image", "left"),
+            ("determined", "per_determined", "left"),
+            ("computed_alias_fixed", "per_alias_fixed", "left"),
         )
     },
     # A NULL-extended relation of at most one row keeps the keys it holds
@@ -3980,6 +4121,38 @@ DERIVED_JOINS = {
     "cross_from_limited": (
         "    from over_limited\n    let s = lhs\n    cross join s\n"
         "    select:\n        a = over_limited.n\n        b = s.id\n"
+    ),
+    # Each image of the input key `id` among the GROUP BY items keys the
+    # groups: `j` alone keys `per_two_images`, as `id` does.
+    "computed_second_image_counts": (
+        "    from per_two_images\n    let s = lhs\n"
+        "    left join s on s.key == per_two_images.j\n"
+        "    group by per_two_images.j\n    select:\n"
+        "        k = per_two_images.j\n        n = count(s.id)\n"
+    ),
+    # A regrouping query's keys read its input's columns, not the computed
+    # key behind them: `j` alone keys `per_regrouped`, as `k` does.
+    "computed_regroup_counts": (
+        "    from per_regrouped\n    let s = lhs\n"
+        "    left join s on s.key == per_regrouped.j\n"
+        "    group by per_regrouped.j\n    select:\n        k = per_regrouped.j\n"
+        "        n = count(s.id)\n"
+    ),
+    # WHERE reads the regrouped columns: `k == 1` fixes `k` and `j` with it,
+    # so `per_regrouped_fixed` keeps at most one row, keyed by no column.
+    "computed_regroup_fixed_counts": (
+        "    from per_regrouped_fixed\n    let s = lhs\n"
+        "    left join s on s.key == per_regrouped_fixed.n\n"
+        "    group by per_regrouped_fixed.n\n    select:\n"
+        "        k = per_regrouped_fixed.n\n        n = count(s.id)\n"
+    ),
+    # A key that reads a computed column of another query reads that column,
+    # and its image `a` alone keys `per_alias`, as `k` does.
+    "computed_alias_counts": (
+        "    from per_alias\n    let s = lhs\n"
+        "    left join s on s.key == per_alias.a\n"
+        "    group by per_alias.a\n    select:\n        k = per_alias.a\n"
+        "        n = count(s.id)\n"
     ),
     "intersect_over_input_key": (
         "    from intersect_id_key\n    let s = lhs\n"
@@ -4162,9 +4335,10 @@ def test_a_proved_grouped_key_keeps_its_sql(tmp_path, name):
         (target, name)
         for target in ("postgres", "mysql")
         for name in DERIVED_JOINS
-        # MySQL has no FULL JOIN and blocks computed_grouped_counts (PIE-B1002).
+        # MySQL has no FULL JOIN and blocks a computed GROUP BY key
+        # (PIE-B1002), which computed_query does not group by.
         if target == "postgres"
-        or not ("full" in name or name == "computed_grouped_counts")
+        or not ("full" in name or ("computed" in name and name != "computed_query"))
     ],
 )
 def test_joins_onto_derived_inputs_replay_their_live_facts(tmp_path, target, name):
@@ -4229,9 +4403,9 @@ def test_joins_onto_derived_inputs_replay_their_live_facts(tmp_path, target, nam
 
 
 def _replayed_keys(directory, item, kind):
-    """The key count of the first compiled `kind` operator of a VERIFIED
-    witness, after its compiled replay and its verifier rebuilt each JOIN's
-    facts as live."""
+    """The key count of each compiled `kind` operator of a VERIFIED witness,
+    after its compiled replay and its verifier rebuilt each JOIN's facts as
+    live."""
     _, original = emission.build_case(
         directory, item["source"], item["contract"], item["policy"]
     )
@@ -4247,7 +4421,7 @@ def _replayed_keys(directory, item, kind):
     )
     assert signatures[: len(live)] == signatures[len(live) :]
     _live(artifact)
-    return next(len(o.properties.relational.keys) for o in operators if o.kind == kind)
+    return tuple(len(o.properties.relational.keys) for o in operators if o.kind == kind)
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
@@ -4269,7 +4443,264 @@ def test_an_except_that_reads_a_capturing_limit_replays_no_key(tmp_path, target)
             "    inner join g on g.k == lhs.key\n" + _DERIVED_SELECT.format("g.m")
         },
     )
-    assert _replayed_keys(tmp_path, item, "set") == 0
+    assert _replayed_keys(tmp_path, item, "set") == (0,)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("clause", ("where", "having"))
+def test_a_null_extended_grouping_that_fixes_every_key_keeps_its_key(
+    tmp_path, target, clause
+):
+    """`one` fixes its only GROUP BY key, so it keeps at most one row, keyed
+    by no column and still by `id`, as `main` keyed it: the LEFT JOIN that
+    NULL-extends it drops the first and keeps the second, which `result`'s
+    `on` matches through `per_side`, live, compiled and verified alike
+    (before: PIE-S2333, as no key stood for `main`'s)."""
+    grouped = "    group by id\n    select:\n        id\n        n = count()\n"
+    fixed = f"    {clause} id == 2\n"
+    item = emission.join_witness(
+        target,
+        {
+            "main.pietto": JOINED_AGGREGATE_HEADER.format(target=target)
+            + "query one:\n    from rhs\n"
+            + (fixed + grouped if clause == "where" else grouped + fixed)
+            + "query side:\n    from lhs\n    left join one on one.id == lhs.id\n"
+            "    select:\n        fid = one.id\n        lid = lhs.id\n"
+            "query per_side:\n    from side\n    group by:\n        fid\n"
+            "        lid\n    select:\n        fid\n        lid\n        n = count()\n"
+            "query result:\n    from lhs\n    let g = per_side\n"
+            "    inner join g on g.fid == lhs.key\n"
+            + _DERIVED_COUNTS.format("id", "id")
+        },
+    )
+    assert _replayed_keys(tmp_path, item, "aggregate") == (2, 2, 1)
+
+
+def test_a_wide_group_of_keys_that_determine_each_other_replays_one_key(tmp_path):
+    """`wide` groups by `xi` and `ji = xi + 1`, which determine each other,
+    for 20 fields: the live and the compiled law, and the compiled verifier,
+    key its groups by the `xi` alone, which `result`'s `on` matches (before:
+    2**20 keys, which no build finished)."""
+    width = 20
+    names = range(1, width + 1)
+    item = emission.join_witness(
+        "postgres",
+        {
+            "main.pietto": "shape Row:\n    id: Int\n    key: Int | None\n"
+            + "".join(f"    x{i}: Int\n" for i in names)
+            + "    row_key = unique(id)\n"
+            'source lhs: Row = postgres.table("lhs")\n'
+            'source rhs: Row = postgres.table("rhs")\n'
+            "query wide:\n    from rhs\n"
+            + "".join(f"    let j{i} = x{i} + 1\n" for i in names)
+            + "    group by:\n"
+            + "".join(f"        x{i}\n        j{i}\n" for i in names)
+            + "    select:\n"
+            + "".join(f"        x{i}\n        j{i}\n" for i in names)
+            + "        n = count()\n"
+            "query result:\n    from lhs\n    let w = wide\n    inner join w on "
+            + " and ".join(f"w.x{i} == lhs.x{i}" for i in names)
+            + "\n    group by lhs.key\n    select:\n        k = lhs.key\n"
+            "        n = count(lhs.id)\n"
+        },
+    )
+    contract = json.loads(item["contract"])
+    for source in contract["sources"]:
+        identity = source["fields"][0]
+        source["fields"].extend(
+            identity | {"ordinal": i + 1, "name": f"x{i}", "column": f"x{i}"}
+            for i in names
+        )
+    item |= {"contract": emission.encoded(contract).decode()}
+    assert _replayed_keys(tmp_path, item, "aggregate")[0] == 1
+
+
+def _nested_groups(levels):
+    """`g1`..`g<levels>`, each grouping by every column `c` of the last after
+    `c + 1`, from `rhs`'s `x1` and `x2`."""
+    text, columns, previous = "", ("x1", "x2"), "rhs"
+    for level in range(1, levels + 1):
+        items = tuple(n for c in columns for n in (f"{c}_{level}", c))
+        listed = "".join(f"        {n}\n" for n in items)
+        text += (
+            f"query g{level}:\n    from {previous}\n"
+            + "".join(f"    let {c}_{level} = {c} + 1\n" for c in columns)
+            + f"    group by:\n{listed}    select:\n{listed}        n = count()\n"
+        )
+        columns, previous = items, f"g{level}"
+    return text
+
+
+@pytest.mark.parametrize(
+    ("key", "body", "counts"),
+    (
+        (
+            "x1",
+            "query w:\n    from rhs\n"
+            + "".join(f"    let f{k} = x1 + {k}\n" for k in range(1, 17))
+            + "    group by:\n"
+            + "".join(f"        f{k}\n" for k in range(1, 17))
+            + "        x1\n    select:\n"
+            + "".join(f"        f{k}\n" for k in range(1, 17))
+            + "        x1\n        n = count()\n",
+            (2,),
+        ),
+        (
+            "x1, x2",
+            _nested_groups(5)
+            + "query w:\n    from g5\n    select:\n        x1\n        x2\n        n\n",
+            (4, 16, 2, 6, 20),
+        ),
+    ),
+    ids=("closed_forms_first", "nested"),
+)
+def test_wide_and_nested_groups_replay_the_keys_main_gave(tmp_path, key, body, counts):
+    """`w` groups by 16 forms of `x1` before `x1`, or reads five nested
+    groupings, each by every column `c` of the last after `c + 1`, and
+    `result` JOINs it: the live and the compiled law, and both verifiers,
+    keep the key that `main` gave, by the field itself, past 16 choices and
+    past 64 choices of a grouping (before: only the key by `x1 + 1`, and
+    4**5 keys)."""
+    names = ("x1", "x2")
+    item = emission.join_witness(
+        "postgres",
+        {
+            "main.pietto": "shape Row:\n    id: Int\n    key: Int | None\n"
+            "    x1: Int\n    x2: Int\n"
+            f"    row_key = unique(id)\n    x_key = unique({key})\n"
+            'source lhs: Row = postgres.table("lhs")\n'
+            'source rhs: Row = postgres.table("rhs")\n'
+            + body
+            + "query result:\n    from lhs\n    let a = w\n"
+            "    inner join a on a.n == lhs.key\n    select:\n        k = lhs.id\n"
+        },
+    )
+    contract = json.loads(item["contract"])
+    for source in contract["sources"]:
+        identity = source["fields"][0]
+        source["fields"].extend(
+            identity | {"ordinal": i, "name": name, "column": name}
+            for i, name in enumerate(names, 2)
+        )
+    item |= {"contract": emission.encoded(contract).decode()}
+    assert _replayed_keys(tmp_path, item, "aggregate") == counts
+
+
+# `w` groups by two pairs `yi`, `ji = yi + 1`, or keeps the key `id` of `g`,
+# which groups by `j = id + 1` first and `id`.
+_PAIRED_GROUP = (
+    "query w:\n    from rhs\n    let j1 = y1 + 1\n    let j2 = y2 + 1\n"
+    "    group by:\n        y1\n        j1\n        y2\n        j2\n"
+    "    select:\n        y1\n        j1\n        y2\n        j2\n        n = count()\n"
+)
+_KEPT_IMAGE = (
+    "query g:\n    from rhs\n    let j = id + 1\n    group by:\n        j\n"
+    "        id\n    select:\n        j\n        id\n        n = count()\n"
+    "query w:\n    from g\n    select:\n        id\n        n\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "counts"),
+    ((_PAIRED_GROUP, (12, 36, 27, 81)), (_KEPT_IMAGE, (3, 9, 27, 81))),
+    ids=("paired_group", "kept_image"),
+)
+def test_joins_onto_keys_that_determine_each_other_replay_a_bounded_product(
+    tmp_path, body, counts
+):
+    """`result` JOINs `w` and then `rhs`, with three keys, three times, on a
+    column that no key holds: the live and the compiled law, and the compiled
+    verifier, pair every key while the pairs number at most 64 and past that
+    only the keys that `main` gave, `w`'s groups by `y1` and `y2` (before:
+    12, 36, 108 and 324 keys) or the key `id` that `w` keeps."""
+    names = ("x1", "x2", "y1", "y2")
+    item = emission.join_witness(
+        "postgres",
+        {
+            "main.pietto": "shape Row:\n    id: Int\n    key: Int | None\n"
+            + "".join(f"    {name}: Int\n" for name in names)
+            + "    row_key = unique(id)\n    x1_key = unique(x1)\n"
+            "    x2_key = unique(x2)\n"
+            'source lhs: Row = postgres.table("lhs")\n'
+            'source rhs: Row = postgres.table("rhs")\n'
+            + body
+            + "query result:\n    from lhs\n    let a = w\n"
+            "    inner join a on a.n == lhs.key\n"
+            + "".join(
+                f"    let {b} = rhs\n    inner join {b} on {b}.key == lhs.key\n"
+                for b in "bcd"
+            )
+            + "    select:\n        k = lhs.id\n        m = a.n\n"
+        },
+    )
+    contract = json.loads(item["contract"])
+    for source in contract["sources"]:
+        identity = source["fields"][0]
+        source["fields"].extend(
+            identity | {"ordinal": i, "name": name, "column": name}
+            for i, name in enumerate(names, 2)
+        )
+    item |= {"contract": emission.encoded(contract).decode()}
+    assert _replayed_keys(tmp_path, item, "join") == counts
+
+
+@pytest.mark.parametrize("reader", ("join", "plain", None))
+def test_a_binding_keeps_the_group_key_its_literal_proves(tmp_path, reader):
+    """Bind-safe makes the `2` of `per_image`'s `3 - -id * 2` a slot, and
+    that `2` proves the GROUP BY key one to one, which proves
+    `computed_image_counts`. A binding derives the key's links again: 0
+    voids the proof, so it is BINDING_INVALID through the live and the
+    compiled template, while another value of the `3`, or another non-zero
+    one of the `2`, binds to the template's SQL. A JOIN onto `per_image`
+    without an aggregate, and such a grouped query executed itself, read no
+    proof of its keys, and 0 binds, as on `main`."""
+    if reader is not None:
+        item = emission.join_witness(
+            "postgres",
+            {
+                "main.pietto": DERIVED_INPUT_HEADER.format(target="postgres")
+                + _RELATED_INPUT
+                + (
+                    _derived_result("computed_image_counts")
+                    if reader == "join"
+                    else "query result:\n    from lhs\n    let g = per_image\n"
+                    "    left join g on g.k == lhs.key\n"
+                    + _DERIVED_SELECT.format("g.n")
+                )
+            },
+            policy="bind_safe_literals",
+        )
+        source = item["source"]
+    else:
+        item = emission.fixture("postgres", "T_row_direct", "query_bind")
+        source = item["source"].split("query result:", 1)[0] + (
+            "query result:\n    from rows\n    let k = 3 - -id * 2\n"
+            "    group by:\n        k\n        flag\n"
+            "    select:\n        k\n        flag\n        n = count()\n"
+        )
+    _, original = emission.build_case(
+        tmp_path, source, item["contract"], item["policy"]
+    )
+    assert original.status == "VERIFIED", original.blockers
+    assert original.artifact is not None
+    assert tuple(v.value for v in original.artifact.fixed_values) == (3, 2)
+    built = build_compiled(original.artifact)
+    loaded = load_compiled(
+        built.payload,
+        expected_pin=built.pin,
+        accepted_producer=built.producer,
+        accepted_compatibility=built.compatibility,
+    )
+    for template in (
+        prepare_live_template(original.artifact),
+        prepare_compiled_template(loaded),
+    ):
+        for values in ((0, -5), (7, 1), *(() if reader == "join" else ((3, 0),))):
+            bound = bind_values(template, tuple(zip(template.slots, values)))
+            assert bound.artifact.rendered.sql == original.artifact.rendered.sql
+        if reader == "join":
+            with pytest.raises(BindingError, match="^BINDING_INVALID$"):
+                bind_values(template, tuple(zip(template.slots, (3, 0))))
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))

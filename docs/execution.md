@@ -981,6 +981,17 @@ The values:
   a divisor slot takes only 2 or more and a dividend slot only 0 or more,
   whatever the contract's domains; any other value is `PIE-R1004`
   `BINDING_INVALID`. PostgreSQL binds it as before.
+- A project's GROUP BY key that is a closed `Int` form of a field with a
+  product `x * c` or `c * x` in it, nested and through `let` names, as
+  `id * 2`, `(id + 1) * 2`, `3 - -id * 2` or `let a = id * 2` and then
+  `let k = a + 1`, in a grouped query without a JOIN, is one to one where
+  `c` is not 0, and the proof that an aggregate reads no row a JOIN
+  repeats may read that (see [Language](language.md)). A binding derives
+  the key's facts again from its values, so where the executed query
+  checks only through that proof, 0 for its `c` is `PIE-R1004`
+  `BINDING_INVALID`, whatever the contract's domains. Every other binding
+  binds as before, 0 included where no such proof reads the key; MySQL
+  emits no such key.
 - The two `Float` literal slots of one `+`, `-` or `*`, as in `1.5 * 2.0`,
   take only a pair whose binary64 result is finite and, for a product of two
   non-zero values, does not round to zero, on PostgreSQL and MySQL alike; any

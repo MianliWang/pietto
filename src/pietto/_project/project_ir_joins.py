@@ -225,6 +225,7 @@ def _image_key(
             )
         ),
         supports=(*key.supports, support),
+        alternative=key.alternative,
     )
 
 

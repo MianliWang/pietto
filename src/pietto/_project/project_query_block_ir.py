@@ -45,6 +45,7 @@ from pietto._project.aggregate_grouped_clause_facts import (
     ProjectRelationClauseDependencyFact,
     ProjectRelationClauseDependencyKind,
     _effective_field_let_expression,
+    group_key_links,
 )
 from pietto._project.model import (
     ProjectRelationRowSchemaStatus,
@@ -3948,6 +3949,11 @@ def _grouped_relational_properties(
         and type(origin.factor) is not ProjectGroupedGrainFactorIdentity
     ):
         raise ValueError("GROUPED output requires one exact factor.")
+    inputs, links, compared = (
+        _group_key_inputs(context, incoming)
+        if context.mode is ProjectJoinedAggregationMode.GROUPED
+        else ((), None, None)
+    )
     return resolved_grouped_relational_properties(
         incoming=incoming,
         output=output,
@@ -3959,9 +3965,9 @@ def _grouped_relational_properties(
         key_positions=_group_output_positions(output, context)
         if context.mode is ProjectJoinedAggregationMode.GROUPED
         else (),
-        key_inputs=_group_key_inputs(context, incoming)
-        if context.mode is ProjectJoinedAggregationMode.GROUPED
-        else (),
+        key_inputs=inputs,
+        key_links=links,
+        key_compared=compared,
         witness=context,
         origin=origin,
         origins=origins,
@@ -3971,34 +3977,49 @@ def _grouped_relational_properties(
 def _group_key_inputs(
     context: ProjectIRQueryBlockAggregateEvaluationContext,
     incoming: ProjectIROutputRelationalProperties,
-) -> tuple[ProjectIROutputValueClass | None, ...]:
-    """The input value class each GROUP BY key of a no-JOIN grouped body
-    compares; None for a computed key and for every key of a JOIN query."""
+) -> tuple[
+    tuple[ProjectIROutputValueClass | None, ...],
+    tuple[tuple[int, ...], tuple[bool, ...]] | None,
+    tuple[ProjectIROutputValueClass | None, ...] | None,
+]:
+    """The input value class each GROUP BY key of a no-JOIN grouped body is a
+    one-to-one image of, its WHERE and HAVING links (`group_key_links`) and
+    the class it compares itself; None for every key of a JOIN query, which
+    has no links."""
 
     basis = context.semantic_basis
     if type(basis) is ProjectConcreteJoinedAggregation:
-        return tuple(None for _ in basis.group_keys)
+        return tuple(None for _ in basis.group_keys), None, None
     assert isinstance(
         basis, (ProjectConcreteNoJoinReplay, ProjectModuleRelationSemanticFacts)
     )
-    readiness = (
-        basis.aggregate_readiness
+    readiness, scope = (
+        (basis.aggregate_readiness, basis.let_scope)
         if isinstance(basis, ProjectConcreteNoJoinReplay)
-        else basis.aggregate_grouped_clause_readiness
+        else (basis.aggregate_grouped_clause_readiness, basis.let_scope_facts)
     )
     if readiness is None:
         raise ValueError("GROUPED projection requires retained clause authority.")
-    return tuple(
-        next(
+    sources, equal, constant = group_key_links(readiness, scope)
+
+    def input_class(evidence):
+        return next(
             (
                 value
                 for value in incoming.value_classes
-                if any(member.evidence is fact.target_field for member in value.members)
+                if any(member.evidence is evidence for member in value.members)
             ),
             None,
         )
-        for fact in readiness.dependency_facts
-        if fact.kind is ProjectRelationClauseDependencyKind.GROUP_KEY_INPUT
+
+    return (
+        tuple(input_class(source) for source in sources),
+        (equal, constant),
+        tuple(
+            input_class(fact.target_field)
+            for fact in readiness.dependency_facts
+            if fact.kind is ProjectRelationClauseDependencyKind.GROUP_KEY_INPUT
+        ),
     )
 
 
@@ -4014,12 +4035,16 @@ def resolved_grouped_relational_properties(
     witness,
     origin,
     origins,
+    key_links=None,
+    key_compared=None,
 ) -> ProjectIROutputRelationalProperties:
     """Original grouped/global property kernel after resolved input admission.
 
     `key_positions[i]` holds the output positions that select the i-th GROUP
-    BY key and `key_inputs[i]` the input class that key compares (None for
-    none), as `grouped_key_classes` reads them."""
+    BY key, `key_inputs[i]` the input class that key is a one-to-one image of
+    (None for none), `key_links` the keys' WHERE and HAVING links and
+    `key_compared` the class each key compares, as `grouped_key_classes`
+    reads them."""
     fields = _field_occurrences(output)
     classes = _singleton_classes(output, fields)
     dependencies = list(incoming.grain.dependencies)
@@ -4057,6 +4082,8 @@ def resolved_grouped_relational_properties(
             key_inputs,
             incoming,
             (witness, origin),
+            key_links,
+            key_compared,
         )
         state = ProjectGrainBasisState.FACTORIZED
     else:
@@ -5505,6 +5532,7 @@ def compiled_relational_properties(
     from pietto._project.model import ProjectResolvedTypeKind
     from pietto._project.project_compiled_schema import (
         CompiledError,
+        compiled_group_key_links,
         reads_inline_limit,
         unit_position,
     )
@@ -5654,6 +5682,12 @@ def compiled_relational_properties(
         class_by_port[port.address] = matches[0] if matches else None
     if kind == "aggregate":
         mode = ProjectJoinedAggregationMode(record.get("mode"))
+        sources, links = (None,) * len(record.get("keys")), None
+        if record.get("risk_law") != "current" and record.get("keys"):
+            sources, equal, constant = compiled_group_key_links(
+                records, record, {f.address: f.value for f in completed.facts}
+            )
+            links = (equal, constant)
         factor = (
             base_factor(ProjectGrainFactorKind.GROUP_DOMAIN)
             if mode is ProjectJoinedAggregationMode.GROUPED
@@ -5670,14 +5704,18 @@ def compiled_relational_properties(
             key_positions=tuple((i,) for i in range(len(record.get("keys")))),
             # Only a no-JOIN body's GROUP BY key reads an input key's class.
             key_inputs=tuple(
-                None
-                if record.get("risk_law") == "current"
-                else class_by_port[records[a].get("port")]
-                for a in record.get("keys")
+                None if port is None else class_by_port[port] for port in sources
             ),
             witness=record,
             origin=record,
             origins=origin,
+            key_links=links,
+            # The class each key compares itself, not through a closed form.
+            key_compared=None
+            if links is None
+            else tuple(
+                class_by_port[records[a].get("port")] for a in record.get("keys")
+            ),
         )
     source_classes = []
     for address in record.get("outputs"):

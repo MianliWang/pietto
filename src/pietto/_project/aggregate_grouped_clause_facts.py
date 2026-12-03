@@ -26,6 +26,7 @@ from pietto._project.let_scope_facts import (
     checked_let_values,
 )
 from pietto._project.model import (
+    ProjectResolvedTypeKind,
     ProjectAnyAggregateResultFact,
     ProjectAggregateCompositionResultFact,
     ProjectRelationRowSchemaStatus,
@@ -45,12 +46,15 @@ from pietto.ast_nodes import (
     BetweenExpr,
     BinaryExpr,
     CallExpr,
+    CastExpr,
     ComparisonExpr,
+    ConditionalExpr,
     DottedNameExpr,
     Expression,
     GroupByItem,
     IsNullExpr,
     LiteralExpr,
+    MembershipExpr,
     ParameterRefExpr,
     NameExpr,
     OrderItem,
@@ -1800,6 +1804,242 @@ def _effective_field_let_expression(
             seen=seen | frozenset((expression.name,)),
         )
     return None
+
+
+def _int_literal(expression: Expression) -> int | None:
+    """An `Int` literal's value, a negative one (`-1`, a unary minus) too."""
+    if type(expression) is UnaryExpr and expression.operator == "-":
+        value = _int_literal(expression.operand)
+        return None if value is None else -value
+    if type(expression) is LiteralExpr and type(expression.value) is int:
+        return expression.value
+    return None
+
+
+def _injective_int_operand(
+    expression: Expression,
+    let_expressions: Mapping[str, Expression],
+    seen: frozenset[str],
+) -> NameExpr | DottedNameExpr | None:
+    """The one name a closed `Int` form maps one to one: the name itself,
+    `-x`, or `x + c`, `c + x`, `x - c`, `c - x`, `x * c`, `c * x` with `c` an
+    `Int` literal, not 0 for `*`, through `let` names. On `Int` each is one to
+    one, NULL only from NULL: an overflow fails the statement on PostgreSQL
+    and MySQL, and SQLite emits no such arithmetic without a range proof."""
+    if type(expression) is NameExpr and expression.name in let_expressions:
+        if expression.name in seen:
+            return None
+        return _injective_int_operand(
+            let_expressions[expression.name],
+            let_expressions,
+            seen | frozenset((expression.name,)),
+        )
+    if type(expression) in {NameExpr, DottedNameExpr}:
+        return expression  # type: ignore[return-value]
+    if type(expression) is UnaryExpr and expression.operator == "-":
+        return _injective_int_operand(expression.operand, let_expressions, seen)
+    if type(expression) is BinaryExpr and expression.operator in {"+", "-", "*"}:
+        for value, constant in (
+            (expression.left, expression.right),
+            (expression.right, expression.left),
+        ):
+            literal = _int_literal(constant)
+            if literal is not None and (expression.operator != "*" or literal != 0):
+                return _injective_int_operand(value, let_expressions, seen)
+    return None
+
+
+def _is_int(field: ProjectRowField) -> bool:
+    kind = field.resolved_type.kind
+    return kind is ProjectResolvedTypeKind.BUILTIN and field.resolved_type.name == "Int"
+
+
+def group_key_links(
+    readiness: ProjectAggregateGroupedClauseReadiness,
+    let_scope: ProjectRelationLetScopeFacts | None,
+) -> tuple[tuple[ProjectRowField | None, ...], tuple[int, ...], tuple[bool, ...]]:
+    """For each GROUP BY key of a body without JOIN, in GROUP BY order: the
+    input field it is a one-to-one image of (its own field, or the `Int`
+    field of a closed `Int` form, `_injective_int_operand`), the first key
+    that WHERE or HAVING makes it equal to (itself when none), and whether
+    they fix its value. A conjunct of `and` gives these facts when it is
+    `a == b` of two `Int` keys, `a == c` of an `Int` key and an `Int`
+    literal, or `a is None`; a HAVING name reads the output it names, a
+    WHERE name the key it names through `let` aliases. A computed key that
+    no fact makes equal to another, that is no image of a field, and whose
+    value reads, of the input, only `Int` fields of keys no expression
+    computes (`let g = key % 3`) is fixed by those keys: it leaves the key."""
+    keys = tuple(
+        fact.target_occurrence
+        for fact in readiness.dependency_facts
+        if fact.kind is ProjectRelationClauseDependencyKind.GROUP_KEY_INPUT
+        and isinstance(fact.target_occurrence, ProjectAnyGroupKeyFact)
+    )
+    lets = {} if let_scope is None else let_scope.binding_expressions
+    schema = None if let_scope is None else let_scope.input_schema
+    fields = {} if schema is None else schema.fields
+    definition = readiness.definition
+    qualifier = (
+        definition.from_clause.binding_name or definition.from_clause.source_name
+    )
+
+    def field_name(expression: Expression | None) -> str | None:
+        if type(expression) is NameExpr:
+            expression = _effective_field_let_expression(
+                expression, let_expressions=lets, seen=frozenset()
+            )
+        if type(expression) is NameExpr:
+            return expression.name
+        if type(expression) is DottedNameExpr and expression.parts[:-1] == (qualifier,):
+            return expression.parts[-1]
+        return None
+
+    def source(key: ProjectAnyGroupKeyFact) -> ProjectRowField | None:
+        if not isinstance(key, ProjectComputedGroupKeyFact):
+            return key.input_field
+        operand = _injective_int_operand(
+            key.binding.expression, lets, frozenset((key.binding.name,))
+        )
+        field = fields.get(field_name(operand) or "")
+        return field if field is not None and _is_int(field) else None
+
+    def let_root(name: str) -> str:
+        # The name a chain of `let` aliases (`let j = k`) ends at.
+        seen = set()
+        while type(alias := lets.get(name)) is NameExpr and name not in seen:
+            seen.add(name)
+            name = alias.name
+        return name
+
+    def where_index(expression: Expression) -> int | None:
+        if type(expression) is NameExpr:
+            named = tuple(
+                i
+                for i, key in enumerate(keys)
+                if isinstance(key, ProjectComputedGroupKeyFact)
+                and let_root(key.binding.name) == let_root(expression.name)
+            )
+            if named:
+                return named[0] if len(named) == 1 else None
+        name = field_name(expression)
+        matches = tuple(
+            i
+            for i, key in enumerate(keys)
+            if not isinstance(key, ProjectComputedGroupKeyFact)
+            and key.field_identity == name
+        )
+        return matches[0] if len(matches) == 1 else None
+
+    def having_index(expression: Expression) -> int | None:
+        items = tuple(
+            fact.target_occurrence
+            for fact in readiness.dependency_facts
+            if fact.kind is ProjectRelationClauseDependencyKind.SATISFYING_OUTPUT
+            and fact.source_occurrence is expression
+        )
+        projected = tuple(
+            key
+            for item, key in readiness.finalization.group_projections
+            if len(items) == 1 and item is items[0]
+        )
+        matches = tuple(
+            i
+            for i, key in enumerate(keys)
+            if len(projected) == 1
+            and key.item is projected[0].item
+            and key.key_field is projected[0].key_field
+        )
+        return matches[0] if len(matches) == 1 else None
+
+    def is_int(index: int) -> bool:
+        key = keys[index]
+        if isinstance(key, ProjectComputedGroupKeyFact):
+            return key.value_type.resolved_type.name == "Int"
+        return _is_int(key.input_field)
+
+    parent = list(range(len(keys)))
+    fixed = [False] * len(keys)
+
+    def root(index: int) -> int:
+        while parent[index] != index:
+            index = parent[index]
+        return index
+
+    for clause, index in (
+        (definition.where_clause, where_index),
+        (getattr(definition, "satisfying_clause", None), having_index),
+    ):
+        pending = [] if clause is None else [clause.expression]
+        while pending:
+            conjunct = pending.pop()
+            if type(conjunct) is BinaryExpr and conjunct.operator == "and":
+                pending.extend((conjunct.right, conjunct.left))
+            elif type(conjunct) is IsNullExpr and not conjunct.negated:
+                found = index(conjunct.value)
+                if found is not None:
+                    fixed[found] = True
+            elif type(conjunct) is ComparisonExpr and conjunct.operator == "==":
+                left, right = index(conjunct.left), index(conjunct.right)
+                if left is not None and right is not None:
+                    if is_int(left) and is_int(right):
+                        low, high = sorted((root(left), root(right)))
+                        parent[high] = low
+                    continue
+                for found, other in ((left, conjunct.right), (right, conjunct.left)):
+                    if (
+                        found is not None
+                        and is_int(found)
+                        and _int_literal(other) is not None
+                    ):
+                        fixed[found] = True
+    equal = tuple(root(i) for i in range(len(keys)))
+    plain = {
+        key.field_identity
+        for key in keys
+        if not isinstance(key, ProjectComputedGroupKeyFact) and _is_int(key.input_field)
+    }
+
+    def reads_plain(expression: Expression, seen: frozenset[str]) -> bool:
+        if type(expression) is NameExpr and expression.name in lets:
+            return expression.name not in seen and reads_plain(
+                lets[expression.name], seen | frozenset((expression.name,))
+            )
+        if type(expression) in {NameExpr, DottedNameExpr}:
+            return field_name(expression) in plain
+        if type(expression) is CallExpr and type(expression.callee) is NameExpr:
+            return all(reads_plain(item, seen) for item in expression.arguments)
+        children = {
+            LiteralExpr: (),
+            UnaryExpr: ("operand",),
+            BinaryExpr: ("left", "right"),
+            ComparisonExpr: ("left", "right"),
+            ConditionalExpr: ("when_true", "condition", "when_false"),
+            CastExpr: ("value",),
+            IsNullExpr: ("value",),
+            BetweenExpr: ("value", "lower", "upper"),
+            MembershipExpr: ("value", "options"),
+        }.get(type(expression))
+        values = () if children is None else (getattr(expression, n) for n in children)
+        return children is not None and all(
+            reads_plain(item, seen)
+            for value in values
+            for item in (value if type(value) is tuple else (value,))
+        )
+
+    sources = tuple(source(key) for key in keys)
+    for i, key in enumerate(keys):
+        if (
+            isinstance(key, ProjectComputedGroupKeyFact)
+            and sources[i] is None
+            and equal.count(equal[i]) == 1
+            and reads_plain(key.binding.expression, frozenset((key.binding.name,)))
+        ):
+            fixed[i] = True
+    constant = tuple(
+        any(fixed[j] for j in range(len(keys)) if equal[j] == equal[i])
+        for i in range(len(keys))
+    )
+    return sources, equal, constant
 
 
 def _dedupe_facts(
