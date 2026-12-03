@@ -6,8 +6,8 @@ what a later `0.2.x` release may change and what stays:
 
 - An input may gain optional keys; an output gains a member only in a
   parallel schema version that a caller chooses.
-- Diagnostic codes and their locked orders stay, and a code is never
-  reused; message and hint texts may change.
+- Diagnostic codes, severities, locations and the locked orders stay, and
+  a code is never reused; the texts of diagnostics may change.
 - The CLI's subcommands, options, option values, defaults, positional
   arguments, mutual exclusions, exit codes and `pietto X.Y.Z` form of
   `--version` stay; its help descriptions may change.

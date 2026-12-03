@@ -71,18 +71,26 @@ def test_the_path_to_emit_postgres_sql_keeps_the_names_it_reads() -> None:
     """Its input is built only through analyze and build_ir, so they, the
     parameters the path passes and the attributes read here freeze with
     emit_postgres_sql; analyze's mode_override, the semantic model and
-    ScriptIR stay internal."""
+    ScriptIR stay internal. build_ir reads the analyzed script, whose def
+    calls are inlined, not the parsed one."""
     assert tuple(inspect.signature(analyze).parameters)[0] == "script"
     assert tuple(inspect.signature(build_ir).parameters) == ("script", "semantic_model")
-    parsed = parse_source(PIPELINE_SOURCE)
+    parsed = parse_source(
+        "def twice(x: Int) -> Int:\n    return x * 2\n"
+        + PIPELINE_SOURCE
+        + "table doubled:\n    from active_users\n    select:\n"
+        + "        d = twice(1)\n"
+    )
     assert parsed.ast is not None and parsed.diagnostics == ()
     analyzed = analyze(parsed.ast)
-    lowered = build_ir(parsed.ast, analyzed.model)
+    assert analyzed.script is not None
+    lowered = build_ir(analyzed.script, analyzed.model)
     assert lowered.ir is not None
     assert (analyzed.diagnostics, lowered.diagnostics) == ((), ())
     assert [artifact.name for artifact in emit_postgres_sql(lowered.ir).artifacts] == [
         "active_users",
         "active_user_emails",
+        "doubled",
     ]
 
 

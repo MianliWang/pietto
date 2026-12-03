@@ -1036,7 +1036,8 @@ Root-level failures without source coordinates remain CLI errors rather than
 fabricated compiler diagnostics.
 
 Diagnostics use the deterministic stage, file, producer, and related-location
-ordering defined by the multi-file semantics contract. Modern parser rewrite
+ordering described under [Ordering](#ordering), which states how far it is
+promised across releases. Modern parser rewrite
 suggestions and relationship/ANY failures use this same object; actual source
 locations refer to the accepted authored text. Query-local row aliases, local
 ANY binders and shape-template identities do not add public fields or collapse
@@ -1189,7 +1190,11 @@ The significant array order is:
 - `diagnostics`: deterministic project stage/file/producer order; in an
   EXPLICIT_MODULES check, a diagnostic equal to an earlier one in code,
   severity, message, location and suggestion is reported once, at its first
-  position;
+  position. From `0.2.3` the order of an EXPLICIT_MODULES check's stages,
+  and so of different relations' errors, the order of different files'
+  diagnostics in its semantic analysis, and within one relation the order
+  of its errors of different checks are promised only as far as the
+  [order of diagnostics](diagnostics.md#order-of-diagnostics) states;
 - `related_locations`: normalized path and source-position order;
 - `cli_errors`: deterministic validation/processing order;
 - `artifacts`: normalized file, source-definition, and backend order.

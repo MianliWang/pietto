@@ -37,21 +37,51 @@ From `0.2.3` these orders of several diagnostics are frozen:
   diagnostic equal to an earlier one once, at its first position, and lists
   related locations in path and source-position order
   ([project JSON v2](project-cli-json-v2.md#ordering)).
+- A single file's diagnostics come stage by stage: its parser diagnostics,
+  PIE-P1009's warnings included, before its semantic ones, and in
+  `emit-sql` every semantic diagnostic before the IR and backend ones.
 - A file's parser diagnostics, and a single file's semantic diagnostics,
-  come in source order.
+  come in source order; a single file's semantic diagnostics at one
+  position come in code order.
 - Each order that a row or paragraph of this page states for a code or a
   group of codes, as it states it: "in source order", "in (path, line,
   column, code) order", "in selected-module order", "in JOIN order", "in
   statement order", "in rule order", "in file order", or before or after
   other diagnostics.
+- In a project check, the diagnostics of its parse stage, those of the
+  checks before semantic analysis included, come file by file in
+  selected-module order, which is the code-point order of their paths.
 - In an EXPLICIT_MODULES project check, a relation's errors of the checks
   that [Semantic Diagnostics](#semantic-diagnostics) says a project reports
   in a single file's order come in source order, with a `first` or `last`
   order proof's error placed as that section states, and the module
-  resolution diagnostics, PIE-S2701 to PIE-S2707, come by code first.
+  resolution diagnostics, PIE-S2701 to PIE-S2707, come by code first, then
+  in selected-module order and in the source order of their import
+  statements and items.
+- A LEGACY_FLAT project check lists its legacy-flat model's diagnostics in
+  the order that `0.2.3` gives them.
 
-Every order of several diagnostics that this section does not list is ruled
-at Phase82's midpoint and stated here before the freeze release.
+These orders are not promised, and a `0.2.x` release may change them:
+
+- two diagnostics of one code at one position, or two that agree in all
+  that an order above reads but their texts;
+- in an EXPLICIT_MODULES project check, the order of its stages beyond what
+  this page states, and so the order of different relations' errors:
+  another relation's projection error can come first, as
+  [Semantic Diagnostics](#semantic-diagnostics) says; and the order of
+  different files' diagnostics in its semantic analysis, which can list
+  an imported module's before those of the module that imports it;
+- within one relation of such a check, its errors of other checks, such as
+  a duplicate projection field (PIE-S2305), against the errors that come in
+  source order above;
+- a project `emit-sql` document's blockers across rules and statements,
+  beyond the orders that this page states;
+- the order in which `pietto lsp` publishes the diagnostics of different
+  documents, beyond the stale-URI clearing that
+  [LSP diagnostics](lsp-diagnostics-v1.md#documents-paths-and-freshness)
+  states, and its notifications against its responses;
+- a `scalar` read's PIE-R3003 against the statement's other run-time
+  errors ([Errors](../execution.md#errors)).
 
 ## Parser Diagnostics
 

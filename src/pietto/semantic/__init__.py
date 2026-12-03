@@ -1,10 +1,11 @@
 """Internal semantic analysis; its names may change in any release.
 
-Within ``0.2.x``, ``analyze(script)`` and the ``model`` and ``diagnostics``
-of its result are frozen as part of the path to
+Within ``0.2.x``, ``analyze(script)`` and the ``script``, ``model`` and
+``diagnostics`` of its result are frozen as part of the path to
 ``pietto.sql.emit_postgres_sql``, but not ``mode_override``, whose
-``CheckMode`` is internal; the model is a value the caller passes on to
-``pietto.ir.build_ir``.
+``CheckMode`` is internal; the analyzed script, with every ``def`` call
+inlined, and the model are values the caller passes on, as
+``pietto.ir.build_ir(result.script, result.model)``.
 """
 
 from pietto.semantic.analyzer import analyze

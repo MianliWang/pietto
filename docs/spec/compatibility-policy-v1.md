@@ -6,11 +6,11 @@ This policy holds from the freeze release `0.2.3`, which first carries it;
 no earlier release makes these promises. It states what a later `0.2.x`
 release may change after that release and what stays. Its rules come from
 the owner's answers that the [decision record](../decisions.md) keeps as
-PL.99–PL.102, PL.105, PL.109, PL.117, PL.120 and PL.127, with the readings
-recorded beside them. The wording of the paragraph on texts and JSON bytes
-under [Diagnostics](#diagnostics), of the refusal under
-[Bundles and saved jobs](#bundles-and-saved-jobs) and of
-[The reference](#the-reference) is the lead's, which PL.126 records.
+PL.99–PL.102, PL.105, PL.109, PL.117, PL.120, PL.127 and PL.130, with the
+readings recorded beside them and the lead's rulings of PL.131. The wording
+of the paragraph on texts and JSON bytes under [Diagnostics](#diagnostics),
+of the refusal under [Bundles and saved jobs](#bundles-and-saved-jobs) and
+of [The reference](#the-reference) is the lead's, which PL.126 records.
 
 ## Scope
 
@@ -59,28 +59,30 @@ changes:
 
 ## Diagnostics
 
-From the freeze release `0.2.3`, diagnostic codes and the locked orders of
-diagnostics freeze, and a code is never reused for another meaning; message
-and hint texts may change. Which orders are locked is stated by the
-[diagnostics reference](diagnostics.md).
+From the freeze release `0.2.3`, diagnostic codes, their severities, the
+rules that place their locations and the locked orders of diagnostics
+freeze, and a code is never reused for another meaning; the texts of
+diagnostics, a message, a hint and a suggestion, may change. The
+[diagnostics reference](diagnostics.md#order-of-diagnostics) states which
+orders are locked and which are not promised.
 
-**Texts and JSON bytes in the parity reference.** The reference of the
-Rust stage (see [The reference](#the-reference)) compares every output byte
-for byte: diagnostic messages and hints, the bytes of CLI JSON v1 and
-project JSON v2 documents, including the member order and whitespace that
-those contracts do not promise, and SQL. That strictness binds the
-reference, not users. A user may rely on what each contract states: codes,
-severities, locations and the locked orders of diagnostics; the structure
-of JSON documents. Message and hint texts may change between `0.2.x`
-releases, and a JSON reader should compare structure, as the
-[golden fixture policy](golden-fixture-policy-v1.md) does for JSON
-fixtures; the conformance corpus is not a golden fixture, and that policy
-is unchanged. A later `0.2.x` release that changes a message or hint text,
-or the member order or insignificant whitespace of a JSON document, after
-the freeze release `0.2.3` stays compatible under this policy; the Rust
-stage registers the difference as a repair of its reference. A change to a
-JSON value or field stays breaking as the
-[CLI JSON v1 contract](cli-json-v1.md) states.
+**Texts and JSON bytes in the parity reference.** The reference of the Rust
+stage (see [The reference](#the-reference)) compares every output byte for
+byte: the texts of diagnostics, the bytes of CLI JSON v1 and project JSON v2
+documents, including the member order and whitespace that those contracts do
+not promise, and SQL. That strictness binds the reference, not users. A user
+may rely on what each contract states: codes, severities, locations and the
+locked orders of diagnostics; the structure of JSON documents. The texts of
+diagnostics may change between `0.2.x` releases, and a JSON reader should
+compare structure, as the [golden fixture
+policy](golden-fixture-policy-v1.md) does for JSON fixtures; the conformance
+corpus is not a golden fixture, and that policy is unchanged. A later
+`0.2.x` release that changes a diagnostic's text, or the order of
+diagnostics where it is not promised, or the member order or insignificant
+whitespace of a JSON document, after the freeze release `0.2.3` stays
+compatible under this policy; the Rust stage registers the difference as a
+repair of its reference. A change to a JSON value or field stays breaking as
+the [CLI JSON v1 contract](cli-json-v1.md) states.
 
 ## The CLI
 
@@ -125,9 +127,9 @@ From the freeze release `0.2.3`, these Python names are public:
   `emit_postgres_sql`: `pietto.semantic.analyze`, `pietto.ir.build_ir`,
   and the `.ast`, `.script`, `.model`, `.ir` and each `.diagnostics` that
   the path reads. `build_ir` takes the analyzed `.script` and the `.model`
-  of `analyze`'s result, not the parsed `.ast`. `ScriptIR`, the analyzed
-  script and the semantic model are values that a caller only passes on;
-  their fields are internal.
+  of `analyze`'s result, not the parsed `.ast`; that result always carries
+  `.script`. `ScriptIR`, the analyzed script and the semantic model are
+  values that a caller only passes on; their fields are internal.
 - `pietto.interop`: `to_pandas`, `to_polars`, `to_numpy`, `to_scipy_csr`,
   `plot_line` and `plot_scatter` ([Python interoperability](../interop.md)).
 - `pietto.execution`, with its names in the groups that the
@@ -156,8 +158,8 @@ have these classes:
 
 | Class | Rule | Identifiers |
 | --- | --- | --- |
-| P, public | Frozen with its contract; it changes only as [compatible changes](#compatible-changes) allow. | `pietto.emission-contract.v1`, `pietto.sql-emission.v1`, `pietto.sql-emission.v2`, `pietto.project-explain.v1`, `pietto.project-relation-columns.v1` |
-| B, bound | Bound to the installed code: an artifact made by other code is refused, as [bundles and saved jobs](#bundles-and-saved-jobs) are, and never misread; its version number may change. | `pietto.binding-vector.v2`, `pietto.compiled-build.v1`, `pietto.compiled-execution.v1`, `pietto.compiled-execution.v2`, `pietto.compiled-result-contract.v1`, `pietto.compiled-result-contract.v2`, `pietto.compiled-semantic-code.v1`, `pietto.coordinate-atoms.v1`, `pietto.extraction-spec.v1`, `pietto.job-workspace.v1` to `pietto.job-workspace.v7`, `pietto.publication.v1`, `pietto.reference-sink.v1`, `pietto.result-chunk.v1`, `pietto.result-contract.v1`, `pietto.result-contract.v2`, `pietto.scalar-meaning.v1`, `pietto.sink-layout.v1`, `pietto.sink-retention.v1` |
+| P, public | Frozen with its contract; it changes only as [compatible changes](#compatible-changes) allow. | `pietto.emission-contract.v1`, `pietto.sql-emission.v1`, `pietto.sql-emission.v2`, `pietto.sql-emission.batch.v1`, `pietto.project-explain.v1`, `pietto.project-relation-columns.v1` |
+| B, bound | Bound to the installed code: an artifact made by other code is refused, as [bundles and saved jobs](#bundles-and-saved-jobs) are, and never misread; its version number may change. | `pietto.binding-vector.v2`, `pietto.compiled-build.v1`, `pietto.compiled-execution.v1`, `pietto.compiled-execution.v2`, `pietto.compiled-execution.content.v1`, `pietto.compiled-result-contract.v1`, `pietto.compiled-result-contract.v2`, `pietto.compiled-semantic-code.v1`, `pietto.coordinate-atoms.v1`, `pietto.extraction-spec.v1`, `pietto.job-workspace.v1` to `pietto.job-workspace.v7`, `pietto.publication.v1`, `pietto.reference-sink.v1`, `pietto.result-chunk.v1`, `pietto.result-contract.v1`, `pietto.result-contract.v2`, `pietto.scalar-meaning.v1`, `pietto.sink-layout.v1`, `pietto.sink-retention.v1` |
 | I, internal | Any `0.2.x` release may change it. `pietto.sql-emission-observation.v1` and `pietto.package-inspection.v1` are conformance aids, not contracts. | `pietto.capability-inspection.v1`, `pietto.capability-profile.v1`, `pietto.extension-catalog.v1`, `pietto.extension-catalog-differential.v1`, `pietto.extension-catalog-inspection.v1`, `pietto.module-inspection.v1`, `pietto.package-inspection.v1`, `pietto.phase62-inspection.v1`, `pietto.phase63-query-block-ir-inspection.v1`, `pietto.phase64-flat-relational-ir-inspection.v1`, `pietto.phase65-sql-plan-observation.v1`, `pietto.project-ir-inspection.v1`, `pietto.sql-emission-observation.v1`, `pietto.target-conformance-receipt.v1` to `pietto.target-conformance-receipt.v3`, `pietto.validation-resource-pressure.v1` |
 
 An identifier that only the repository's tests, scripts or CI name gets no
@@ -183,8 +185,9 @@ target releases. At the freeze each set holds one release: PostgreSQL
 A later `0.2.x` release adds a release to a set only after requalifying
 it, with its receipts, and never replaces one. An emission contract names
 one release; the SQL for a release added later equals the frozen release's
-byte for byte unless the release that adds it states otherwise in its
-notes; and the emitted JSON reports the release that the contract names.
+byte for byte unless an explicit later decision allows a difference, which
+the notes of the release that adds it then state; and the emitted JSON
+reports the release that the contract names.
 The mechanism that accepts several releases comes with the first such
 addition.
 
@@ -197,10 +200,12 @@ changes. The `duckdb` pin moves only with a DuckDB release added as above.
 
 From the freeze release `0.2.3`, every public surface freezes unless its
 page names it kept alpha. A surface kept alpha carries its change clause on
-its own page: [editor support](../editor-lsp.md),
-[LSP editor facts v1](lsp-editor-facts-v1.md), the
-[DuckDB Arrow route](duckdb-arrow-route-v1.md),
-[SQLite project mode](sqlite-project-v1.md) or the
+its own page: [editor support](../editor-lsp.md), partial project analysis
+in [LSP diagnostics v1](lsp-diagnostics-v1.md#stability) with the
+[editor-only messages](diagnostics.md#editor-only-messages),
+[LSP editor facts v1](lsp-editor-facts-v1.md#stability), the
+[DuckDB Arrow route](duckdb-arrow-route-v1.md#status),
+[SQLite project mode](sqlite-project-v1.md#status) or the
 [execution reference](../execution.md). A change outside its clause is
 breaking.
 

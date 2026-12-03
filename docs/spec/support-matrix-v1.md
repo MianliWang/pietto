@@ -149,24 +149,24 @@ not repeat them.
 
 | Form | Targets | Refusal | Documented in |
 | --- | --- | --- | --- |
-| Nested results (`collect`, `unnest`) | MySQL projects | BLOCKED `PIE-B1003` `collect_not_admitted_on_target` | [Nested relations](../language.md#nested-relations-collect-and-unnest) |
+| Nested results (`collect`, `unnest`) | MySQL projects | BLOCKED `PIE-B1003` `collect_not_admitted_on_target` or `unnest_not_admitted_on_target` | [Nested relations](../language.md#nested-relations-collect-and-unnest) |
 | Nested results | single files | check `PIE-S2801` | [Nested relations](../language.md#nested-relations-collect-and-unnest) |
 | Nested results on `postgres_adbc` | PostgreSQL | `PIE-R1003` `COLLECTION_ROUTE` before any connection | [Bounded Collect and Unnest](../execution.md#bounded-collect-and-unnest) |
 | Grouping extensions (ROLLUP, CUBE, GROUPING SETS) | all | *no spelling*: `group by rollup(...)` is `PIE-P1000` | [Aggregates and grouping](../language.md#aggregates-and-grouping) |
-| Automatic fan-out repair or reaggregation | all | an aggregate that may read rows a JOIN repeats is refused: `PIE-S2333` in projects, or `PIE-S2381` after `PIE-S2312` in a project relation that mixes an aggregate with another projection without GROUP BY; `PIE-S2381` in single files; `count()`, `min`, `max` and `count_distinct` are never refused | [Relation blocks](../language.md#relation-blocks-and-relation-references), [diagnostics](diagnostics.md#semantic-diagnostics) |
-| A public aggregate state | all | *no spelling* | [Deferred subjects](../roadmap.md#deferred-subjects) |
+| Automatic fan-out repair or reaggregation | all | an aggregate that may read rows a JOIN repeats is refused: `PIE-S2333` in projects, or `PIE-S2381` after `PIE-S2312` in a project relation that mixes an aggregate with another projection without GROUP BY; `PIE-S2381` in single files; `count()`, `min`, `max` and `count_distinct` are never refused | [Aggregates and grouping](../language.md#aggregates-and-grouping), [diagnostics](diagnostics.md#semantic-diagnostics) |
+| A public aggregate state | all | *no spelling*: an aggregate gives its finished value only, and an aggregate inside another is check `PIE-S2311` | [Aggregates and grouping](../language.md#aggregates-and-grouping), [Deferred subjects](../roadmap.md#deferred-subjects) |
 | A `def` or `relationship` item in a PACKAGE_ROOT module | all | check `PIE-S2707` | [Inline functions](../language.md#inline-functions-def) |
 | A built-in table function other than `generate_series(Int, Int, Int)`, and a user-written table function | all | check `PIE-S2373` in projects; a single file refuses every table function with `PIE-S2352` | [Relation blocks](../language.md#relation-blocks-and-relation-references) |
 | `generate_series(Int, Int, Int)` | MySQL, DuckDB and SQLite projects | MySQL BLOCKED `PIE-B1003` `table_function_not_admitted_on_target`; DuckDB and SQLite BLOCKED `PIE-B1003` `duckdb_relation_shape_not_admitted` or `sqlite_relation_shape_not_admitted`, beside the details that the statement's shape draws, such as `duckdb_source_count_not_admitted` or `sqlite_source_count_not_admitted` when it is the only input | [Relation blocks](../language.md#relation-blocks-and-relation-references), [DuckDB compile refusals](duckdb-arrow-route-v1.md#compile-refusals), [SQLite compile refusals](sqlite-project-v1.md#compile-refusals) |
 | A PostgreSQL extension function, such as `similarity` | all | check `PIE-S2103` `Unknown function` | [diagnostics](diagnostics.md#semantic-diagnostics) |
 | A function or plugin SPI | all | *no spelling* | [Deferred subjects](../roadmap.md#deferred-subjects) |
 | Database-native array and JSON columns | projects | an emission contract has no storage kind for them: INPUT_REJECTED `emission_contract_schema`; Pietto has no array type, and `Json` is a deferred built-in whose single-file surface its [posture page](any-bytes-json-support-posture-v1.md#current-accepted-surfaces) states | [Emission contract values](../project-package.md#emission-contract-values) |
-| `matches(...)` | PostgreSQL and MySQL projects | BLOCKED `PIE-B1003` `scalar_call_signature_not_admitted` | [Expressions](../language.md#expressions) |
-| `Decimal` division | all projects | check `PIE-S2333` at the relation | [Expressions](../language.md#expressions) |
+| `matches(...)` | all projects | BLOCKED `PIE-B1003`: `scalar_call_signature_not_admitted` on PostgreSQL and MySQL, `duckdb_projection_not_admitted` in a SELECT item and `duckdb_filter_not_admitted` in a `where` on DuckDB, `sqlite_expression_not_admitted` on SQLite | [Emission rules](../project-package.md#emission-rules) |
+| `Decimal` division | all projects | a SELECT item that reads the quotient: check `PIE-S2333` at the relation; a quotient elsewhere, as in a `where`, passes check and is BLOCKED `PIE-B1003`: `expression_evidence_unavailable` on PostgreSQL and MySQL, `duckdb_relation_shape_not_admitted` on DuckDB, `sqlite_relation_shape_not_admitted` on SQLite | [Emission rules](../project-package.md#emission-rules) |
 | `avg` of a `Decimal` | PostgreSQL and MySQL projects | BLOCKED `PIE-B1004` `decimal_aggregate_range_proof_missing` | [Aggregates and grouping](../language.md#aggregates-and-grouping) |
 | `round` of a `Float` with digits | all | check `PIE-S2104` | [Expressions](../language.md#expressions) |
 | `right`, `full` and `cross` JOINs, another `on` form, `Decimal` keys, `distinct` and a table that reads another | DuckDB | BLOCKED `PIE-B1003` `duckdb_relation_shape_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
-| `/` and `%` (a `Decimal` division is `check`'s refusal above), `Decimal` arithmetic, nested arithmetic, and arithmetic outside the final projection | DuckDB | BLOCKED `PIE-B1003` `duckdb_projection_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
+| `/` and `%` (a `Decimal` division is refused as above), `Decimal` arithmetic, nested arithmetic, and arithmetic outside the final projection | DuckDB | BLOCKED `PIE-B1003` `duckdb_projection_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
 | `sum` and `avg` of a `Float` or `Decimal`, and `avg` of an `Int` | DuckDB | BLOCKED `PIE-B1003` `duckdb_aggregate_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
 | A `having` over a `Date`, `Timestamp` or `Decimal` output | DuckDB | BLOCKED `PIE-B1003` `duckdb_filter_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
 | `UUID` and nested fields, `--literal-policy bind-safe`, and the other forms that the route's compile refusals list | DuckDB | BLOCKED with the detail that [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) gives | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
@@ -183,11 +183,19 @@ not repeat them.
 | A SQLite capability-facts profile for editors | SQLite | *no spelling* | [Deferred subjects](../roadmap.md#deferred-subjects) |
 | A project `sum` of an `Int` outside the forms of MC's families | MySQL projects | BLOCKED `PIE-B1004` `sum_int_aggregate_range_proof_missing`; of `Int` arithmetic that may leave 64 bits (`sum(qty * 2)`), `PIE-B1002` `arithmetic_outside_physical_range` | [MySQL project sum(Int) forms](../language.md#mysql-project-sumint-forms), [capability page](../capabilities.md) |
 | `Float` arithmetic and signs outside E4's cell and E4B's cells, in a JOIN `on` and beside a header parameter's `*` among them | MySQL projects | BLOCKED `PIE-B1003`: `float_literal_operands_required` for `+`, `-` and `*`; `unary_sign_requires_int_operand` for a sign; `float_division_not_realized` for `/`; `float_remainder_exact_binary64_not_realized` for `%` outside its one cell | [E4B's cells](../language.md#mysql-float-wider-cells), [capability page](../capabilities.md) |
-| A `count` of a `Float` `+`, `-` or `*` in E4B's cells, and any E4B `count` under a WHERE | MySQL projects | BLOCKED `PIE-B1003` `float_literal_operands_required`; of a sign under a WHERE, `unary_sign_requires_int_operand` | [E4B's cells](../language.md#mysql-float-wider-cells) |
 | FULL JOIN | MySQL projects | BLOCKED `PIE-B1003` `mysql_full_join_approved_non_support` | [Aggregates and grouping](../language.md#aggregates-and-grouping) |
 | `stddev` of an `Int` | MySQL | BLOCKED `PIE-B1003` `stddev_int_not_admitted_on_target` in projects; refused `PIE-B1000` in single files | [Emission rules](../project-package.md#emission-rules) |
 | R2 (`save_recoverable`, `recover`) of a form that `0.1.11` refused, of the forms opened since, and of MC's and E4B's forms | MySQL | `PIE-R1004` `PUBLIC_R2_UNQUALIFIED_FORM` before any workspace access or connection | [Known limitations](../execution.md#known-limitations) |
 | R2 of a paired form | MySQL | `PIE-R1004` `PUBLIC_R2_PAIRED_FORM` | [Saved-result API](../execution.md#saved-result-api) |
+
+Not listed above: a MySQL project `count` of a `Float` `+`, `-` or `*` in
+[E4B's cells](../language.md#mysql-float-wider-cells), and any E4B `count`
+under a WHERE, which `main` still refuses with `PIE-B1003`
+`float_literal_operands_required` (`unary_sign_requires_int_operand` for a
+sign under a WHERE). That refusal is an open defect, not a refusal that
+`0.2.3` keeps: the owner ruled at Phase82's midpoint that it is repaired
+before the freeze, as are the other defects that the
+[midpoint record](../phases/phase-82/route.md#midpoint-record) lists.
 
 ### MySQL paired forms
 

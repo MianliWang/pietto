@@ -147,6 +147,37 @@ def test_multiple_check_diagnostics_remain_ordered_and_off_stdout(
     assert "Unknown type: MissingTwo" in lines[1]
 
 
+def test_a_single_file_reports_its_diagnostics_stage_by_stage(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shape = 'shape S:\n    id: Int\n    paid: Bool\nsource s: S = postgres.table("s")\n'
+    checked = _write(
+        tmp_path,
+        "checked.pietto",
+        shape + "query q:\n    from s\n    select missing\n"
+        "query r:\n    from s\n    where id > 1 -- 2\n    select id\n",
+    )
+    emitted = _write(
+        tmp_path,
+        "emitted.pietto",
+        shape + "query q:\n    from s\n    group by id\n"
+        "    select:\n        id\n        n = count(paid)\n",
+    )
+
+    def reported() -> list[tuple[str, int]]:
+        lines = capsys.readouterr().err.splitlines()
+        fields = [line.split() for line in lines]
+        return [(code, int(where.rsplit(":", 2)[1])) for where, code, *_ in fields]
+
+    # A parser warning comes before a semantic error on an earlier line, and
+    # a semantic warning before a backend error on an earlier line.
+    assert cli.main(["check", str(checked)]) == 1
+    assert reported() == [("PIE-P1009", 10), ("PIE-S2102", 7)]
+    assert cli.main(["emit-sql", "--dialect", "mysql", str(emitted)]) == 1
+    assert reported() == [("PIE-S2388", 10), ("PIE-B1000", 5)]
+
+
 def test_check_text_states_the_fix_of_a_retired_spelling_on_one_line(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

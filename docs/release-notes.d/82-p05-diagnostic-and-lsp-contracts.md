@@ -1,14 +1,16 @@
 ### What freezes in diagnostics and `pietto lsp`
 
 From this release, each diagnostic code, its severity and the rule that
-places its location are frozen, and so are the orders of several
-diagnostics that the [diagnostics reference](../spec/diagnostics.md#order-of-diagnostics)
-lists. Message and hint texts and suggestions may change in any `0.2.x`
-release, and a code is never reused for another meaning, so the retired
-PIE-S2316 and PIE-S2322 are not reused either. The PIE-R codes of
-`pietto.execution` freeze with its error classes: `RequestRejected`, which
-also carries the PIE-R2xxx refusals of the checks that `execute()` runs
-itself, `AttemptFailed` and `HandleMisuse`; the PIE-R1004 refusal of a
+places its location are frozen, and so are the orders of several diagnostics
+that the [diagnostics
+reference](../spec/diagnostics.md#order-of-diagnostics) lists; it also names
+the orders that are not promised, such as that of different relations'
+errors in a project check. Message and hint texts and suggestions may change
+in any `0.2.x` release, and a code is never reused for another meaning, so
+the retired PIE-S2316 and PIE-S2322 are not reused either. The PIE-R codes
+of `pietto.execution` freeze with its error classes: `RequestRejected`,
+which also carries the PIE-R2xxx refusals of the checks that `execute()`
+runs itself, `AttemptFailed` and `HandleMisuse`; the PIE-R1004 refusal of a
 result wider than one batch (`LIMIT`) stays on the PostgreSQL and MySQL
 routes only.
 

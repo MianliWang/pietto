@@ -2,17 +2,28 @@
 
 ## Status
 
-This is an **alpha** contract until the Phase82 freeze. It is the first tier
-of Phase78's second vertical, SQLite B2: project-mode SQLite SQL from a
+From the freeze release `0.2.3` the SQLite emission that this page specifies
+is frozen, and its `sqlite_file` route stays alpha (below). It is the first
+tier of Phase78's second vertical, SQLite B2: project-mode SQLite SQL from a
 separate SQLite project adapter, with `having`, `count_distinct`, `avg` of an
 `Int` and a guarded `sum` of an `Int` in project mode, the same aggregates
 except `sum` in single files, and (in tier 1b) the read-only execution of a
 caller's SQLite file. It is qualified only for SQLite `3.53.1` with the
 source id and the 46 compile options of the measured build, under CPython
 3.13.13 and 3.12.13 on Linux x86-64; every other build and platform is not
-qualified, and there the SQL text is the same but nothing runs. Its names,
-fields, detail words and limits may change in any later release, each with a
-release-note line and no deprecation period.
+qualified, and there the SQL text is the same but nothing runs.
+
+From the freeze release `0.2.3`, the emission side changes only as the
+[compatibility policy](compatibility-policy-v1.md) allows: the `sqlite`
+dialect value, the `sqlite.table` source, the contract target, the admitted
+forms, those that open on native cells alone included, the compile
+refusals with their details and order, and the SQL. The `sqlite_file`
+route stays alpha, with `SQLiteFileInput`: a `0.2.x` release may change its
+route limits, its `detail` words and session settings, add a qualified
+build to SQLite's set of accepted releases, and add optional request
+inputs; its route name, its existing request fields and their types, the
+error classes and `PIE-R` codes of its refusals, `ResultBatch` and the
+result contract stay ([execution](../execution.md)).
 
 The rules come from the owner's answer PL.47, which approves the SQLite B2
 Gate 1, and from the decisions it keeps: the third-dialect seam AD78.03,

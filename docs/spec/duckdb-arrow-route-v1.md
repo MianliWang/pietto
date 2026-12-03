@@ -2,8 +2,10 @@
 
 ## Status
 
-This is an **alpha** contract until the Phase82 freeze. It is Phase79's first
-vertical, B1: a read-only executor of one projection over one Arrow table that
+From the freeze release `0.2.3` the DuckDB emission that this page specifies
+is frozen, and its `duckdb_arrow` route stays alpha (below). It is Phase79's
+first vertical, B1: a read-only executor of one projection over one Arrow
+table that
 the caller supplies, compiled for DuckDB `2.0.1` and run in process. It admits
 an explicit-module project only, one `duckdb.arrow` source, a direct
 projection of `Int`, `Text`, `Bool` and finite `Float` fields and at most one
@@ -26,10 +28,19 @@ whose selected columns measure more than 256 MiB together
 `duckdb` `2.0.1` with `pyarrow` `26.0.1` on CPython 3.12 and 3.13, Linux
 x86-64 with glibc 2.28 or later; every other release and platform is not
 qualified. The published `0.2.2` pins `duckdb` `2.0.0`, on which they were
-qualified first (D79.32). Its
-names, fields, detail words and limits may
-change in any later release, each with a release-note line and no deprecation
-period.
+qualified first (D79.32).
+
+From the freeze release `0.2.3`, the emission side changes only as the
+[compatibility policy](compatibility-policy-v1.md) allows: the `duckdb`
+dialect value, the `duckdb.arrow` source, the contract target, the admitted
+forms, the compile refusals with their details and order, and the SQL. The
+`duckdb_arrow` route stays alpha, with `DuckDBArrowInput`: a `0.2.x`
+release may change its route limits, such as the capture limits and
+`memory_limit`, its `detail` words and session settings, add a qualified
+release to DuckDB's set of accepted releases, and add optional request
+inputs; its route name, its existing request fields and their types, the
+error classes and `PIE-R` codes of its refusals, `ResultBatch` and the
+result contract stay ([execution](../execution.md)).
 
 B1 does not complete Phase79, and neither does B2, Phase79's second slice
 (PL.47, [roadmap](../roadmap.md#third-dialect)), which adds `group by` with

@@ -87,8 +87,12 @@ and record formats, which other code already refuses, the group's limits
 and `detail` words, and the defaults of the tuning parameters
 `budget_bytes`, `busy_seconds` and `sink_busy_seconds`. Their existing
 public names, their signatures apart from those defaults, the error classes
-and `PIE-R` codes, and the meaning of R2 records and of the statement time
-that `recover` binds stay.
+and `PIE-R` codes and the meaning of R2 records stay, and so does R2's
+statement time: one UTC statement time for each generation, which
+`save_recoverable` reads once before the first page and records with the
+generation, and which every page of that attempt and of each later
+`recover` binds, whatever snapshot it reads, so that `now()` keeps its
+meaning ([Expressions](language.md#expressions)).
 
 - `Managed operator compliance: NOT_INDEPENDENTLY_VERIFIED`
 - `Native all-definition lifetime exclusion: NOT_DEMONSTRATED / NOT CLAIMED`
@@ -897,8 +901,8 @@ once an attempt opens) ends the attempt and carries its `outcome`;
 `limits` are given and have the right type and that `isolation` is given, in
 this order; right after the route's type it checks that the route is
 the selected route and the query was compiled for its selected dialect
-(`postgres_rows` or `postgres_adbc`/`postgres`, `mysql_rows`/`mysql`, or
-`duckdb_arrow`/`duckdb`, `PIE-R1003`). It
+(`postgres_rows` or `postgres_adbc`/`postgres`, `mysql_rows`/`mysql`,
+`duckdb_arrow`/`duckdb`, or `sqlite_file`/`sqlite`, `PIE-R1003`). It
 then checks that `values` is `None` or a tuple and `parameters` is `None` or a
 dict with string keys (`PIE-R1002`), binds the query to the values and
 parameters (`PIE-R1006`, `PIE-R1004`), reads the installed code identity

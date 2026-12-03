@@ -31,12 +31,20 @@ routes: a `0.2.x` release may change their route limits, `detail` words
 and session settings, add a qualified release or build, and add optional
 request inputs, while the route names, existing request fields and types,
 error classes, `PIE-R` codes, `ResultBatch` and the result contract stay.
+Their emission is frozen as the other targets' is: the `duckdb` and
+`sqlite` dialect values, the `duckdb.arrow` and `sqlite.table` sources,
+the contract targets, the admitted forms, the compile refusals with their
+details and order, and the SQL
+([DuckDB Arrow route](../spec/duckdb-arrow-route-v1.md#status),
+[SQLite project mode](../spec/sqlite-project-v1.md#status)).
 The saved-result, relay, job and R2 names stay alpha: a `0.2.x` release may
 change the workspace and record format versions, limits, `detail` words and
 the defaults of `budget_bytes`, `busy_seconds` and `sink_busy_seconds`,
 while the existing names, the signatures apart from those defaults, error
-classes, `PIE-R` codes and the meaning of R2 records and of the statement
-time that `recover` binds stay.
+classes, `PIE-R` codes, the meaning of R2 records and R2's statement time
+stay: one UTC time per generation, read once by `save_recoverable` before
+the first page and bound by every page of that attempt and of each later
+`recover`.
 
 A [bundle](../execution.md#query-bundles) from other code is still refused
 with `PIE-R1005`, and a saved job from other code with `PIE-R1009`
@@ -49,7 +57,8 @@ supported installation of it.
 `pietto.semantic`, `pietto.ir`, `pietto.parser_api` and the modules
 `pietto.semantic.model`, `pietto.ir.model` and `pietto.sql.model` are now
 documented as internal. Within `0.2.x` these stay: `analyze` and `build_ir`
-with the `model`, `ir` and `diagnostics` of their results, which build the
-input of `pietto.sql.emit_postgres_sql`; `parse_source` with its result's
+with the `script`, `model`, `ir` and `diagnostics` of their results, which
+build the input of `pietto.sql.emit_postgres_sql` as
+`build_ir(analyzed.script, analyzed.model)`; `parse_source` with its result's
 `ast` and `diagnostics`; and `SqlArtifact`, `SqlArtifactKind` and
 `SqlResult` through `pietto.sql`. No name, `__all__` or behaviour changes.

@@ -734,8 +734,8 @@ library later runs it.
 `pietto emit-sql --project ... --dialect sqlite`, with or without `--all`,
 and `compile_sql` and `compile_all_sql` with `dialect="sqlite"` write SQLite
 SQL for a table or query of an explicit-module project that reads one
-`sqlite.table` source ([SQLite project mode](spec/sqlite-project-v1.md),
-alpha). The forms are those of single files, `where`, `select`, `group by`,
+`sqlite.table` source ([SQLite project mode](spec/sqlite-project-v1.md)).
+The forms are those of single files, `where`, `select`, `group by`,
 `having`, `order by`, `limit`, `count`, `count_distinct`, `min`, `max` and
 `avg` over `Int`, `Text`, `Bool` and `Float` fields, with query header
 parameters of those four types too, read in `select`, `where` and `having`.

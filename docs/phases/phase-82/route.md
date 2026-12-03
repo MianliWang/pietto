@@ -157,7 +157,7 @@ it needs) and connected (the path that must run end to end).
 | 82-A1 | A user can tell each promise, refusal and alpha boundary | Every ledger row ruled at γ's seal, the classes that G1 approved, the public-surface inventory | Inventory, source entry, test and document agree; no `PENDING_OWNER_DECISION`, `EVIDENCE_MISSING` or unclassified `PENDING` passes as closed; each `EXPLICITLY_UNSUPPORTED` has a connected refusal test |
 | 82-A2 | A change of public API, syntax, serialization or output is detected | Current owner tests of the public names and signatures, CLI options and exit codes, JSON members, diagnostic codes, SQL goldens, the documentation blocks' `fmt` check and result Arrow schemas; a consumer sample that uses public surfaces only (R10) | The consumer sample runs from the installed wheel, asserts public behaviour and pins no version; the comparison with the last public release is Phase83's |
 | 82-A3 | Support claims cover only verified cells | The support matrix, the refusal list and a qualification index whose cells each name a receipt | Each package's and batch's receipts feed the matrix; a CI skip or candidate code qualifies nothing |
-| 82-A4 | Bundle and job refusals across versions are explained correctly | The policy text of PL.101 (1) and R6, the release notes' upgrade section | An old artifact is refused with PIE-R1005, as `0.2.1` refused `0.2.0`'s bundle (PL.46) |
+| 82-A4 | Bundle and job refusals across versions are explained correctly | The policy text of PL.101 (1) and R6, the release notes' upgrade section | An old bundle is refused with PIE-R1005, as `0.2.1` refused `0.2.0`'s bundle (PL.46), and an old saved job with PIE-R1009 `JOB_COMPATIBILITY` |
 | 82-A5 | Public changes and their history can be traced, and the external review's state is true | The archived release notes, valid links, the release tools on the archived layout, the review's findings and dispositions | The freeze baseline and the last public release can each be compared; each medium or worse finding has a disposition (D77.70, PL.57 (4), PL.120 (9)) |
 | 82-A6 | There is one explicit freeze baseline | The freeze record in the completion audit: contract pages, matrix, alpha clauses, refusal list, the extension's compatibility identity and the breaking queue; the owner's "冻结" | Sealed tree, batch audit, Gate 2, the owner's word, push, green natural CI, the identity recorded; `main` carries no half-done freeze |
 
@@ -222,7 +222,7 @@ repaired in a new child, never rerun.
 
 The owner approved the plan's disposition of each row of the freeze
 ledger as proposed (PL.99 (2)), as the later answers cited below narrow
-it; rows 29–31 came after the plan, and their positions are this route's
+it; rows 29–32 came after the plan, and their positions are this route's
 (lead). The position rules the row, and P10 closes every row.
 
 | # | Row | Disposition | Position |
@@ -241,7 +241,7 @@ it; rows 29–31 came after the plan, and their positions are this route's
 | 12 | Project `matches(...)`; `Decimal` division and `avg`; `round` of a `Float` with digits | `EXPLICITLY_UNSUPPORTED` by target | P03 (β), P06 |
 | 13 | PostgreSQL TLS | `SUPPORT_MATRIX_ROW` on the latest TLS receipt | P07 |
 | 14 | Single files and projects | `FREEZE_CURRENT`, checked | P03 (β) |
-| 15 | Bundles and saved jobs across versions | `FREEZE_CURRENT`: refused with PIE-R1005, never misread, the identity's basis an implementation detail (PL.101 (1), R6) | P02 |
+| 15 | Bundles and saved jobs across versions | `FREEZE_CURRENT`: refused, never misread, a bundle with PIE-R1005 and a saved job with PIE-R1009 `JOB_COMPATIBILITY`, the identity's basis an implementation detail (PL.101 (1), R6, PL.131 (e)) | P02 |
 | 16 | Nullability v2 | v1 `FREEZE_CURRENT`; v2 for the next breaking release after `0.3.0` (PL.117) | P08 |
 | 17 | The CPython matrix and the Windows claim | `SUPPORT_MATRIX_ROW` as Phase81 measured; macOS not verified | P07 |
 | 18 | The release notes' history | `ARCHIVED` | P09 |
@@ -258,6 +258,7 @@ it; rows 29–31 came after the plan, and their positions are this route's
 | 29 | The PostgreSQL side of the `Float` law | `FREEZE_CURRENT`, documented as the `Int` law is (PL.101 (5)) | P06 |
 | 30 | The declared-key field | Not in `0.2.x`: built on Rust after full parity, first released after `0.3.0` (PL.101 (6), PL.109 (8), PL.117) | P01 |
 | 31 | The authored form and order | `FREEZE_CURRENT` for the default compile (PL.102, PL.105) | P02 |
+| 32 | The reference that the Rust stage ports to | `FREEZE_CURRENT`: the compatibility policy's clauses on the reference, R3's standing of diagnostic texts and JSON bytes, which binds the reference and not users, and R12's anchor, interpreter and environment, as PL.109 (5) and (6) decide them; they govern only the `0.2.x` line and the stage's own parity target (PL.100 (ix)); the anchor is the freeze release `0.2.3` (PL.127), whose behaviour the recaptures at γ's push and at `0.2.3` bind, and only a change after it is a registered repair (PL.116 (ii), (iii)) | P02 (R12) and P05 (R3), on the policy page (PL.126 (4), PL.131 (b), (f)) |
 
 The thirteen freeze additions of PL.109 (6) each have a place:
 
@@ -417,6 +418,84 @@ orders, kept or not promised, with those the corpus pins marked (R4); M3,
 the `KEPT_ALPHA` clauses; and M4, the review's material under PL.120 (9).
 C2b, α and the PFX items that M1 rules are what the behaviour freeze
 waits for (PL.116 (i)).
+
+## Midpoint record
+
+On 2026-12-03 the owner answered the midpoint's questions in four dialogs
+whose options the lead wrote, the lead's recommendation first in each
+(PL.130), and the lead ruled the open points of β's batch audit (PL.131).
+The times are those of the answers.
+
+| Question | Answer | What it changes |
+| --- | --- | --- |
+| M1-1: Phase81 P07's F1, a top-level `x is not None` conjunct in a project INNER JOIN `on`, which `check --project` accepts and `emit-sql --project` refuses with PIE-B1002 `join_output_nullability_drift`, while a single file emits it | "冻结前修好" (translated: "fix it before the freeze"), about 07:16:33Z, against the recommendation | A PFX defect batch repairs it; no page states it as unsupported |
+| M1-2: the F5 and F7 residuals: after a failing `where` or `let:`, a project check reports fewer diagnostics than a single file | "冻结前修好", about 07:16:33Z, against the recommendation | A PFX defect batch, with the semantic layer's root fix that the roadmap's project-mode follow-up holds; the known difference that PIE-S2312's row states goes with it |
+| M1-3: P10-L4's sibling: a MySQL `Timestamp` literal or constant without a fraction renders as `DATETIME`, so `max(t)` after `let t = stamp0` is a `DATETIME` column | "冻结前修好", about 07:16:33Z, against the recommendation; it authorizes the change of public MySQL SQL, listed as incompatible | A PFX defect batch; the known limitation of the fragment `82-f01` goes with it |
+| M1-4: E4B's MySQL `count` of a `Float` `+`, `-` or `*`, and any E4B `count` under a WHERE, refused | "冻结前修" (translated: "fix it before the freeze"), about 07:16:33Z, against the recommendation; it authorizes the first complete fix, MySQL SQL that computes the argument whatever the column's nullability, a change of public MySQL SQL listed as incompatible, with one MySQL slot and a chain C witness | A PFX defect batch; the [support matrix](../../spec/support-matrix-v1.md#refusals) names the refusal an open defect, not one that `0.2.3` keeps |
+| C2b's remainder: four correct forms outside C2b's named classes that stay refused, and `0.2.2`'s defect that `having grp == k`, `k` a second name of the key, passes `check` and is INPUT_REJECTED at emission | "两项都在冻结前修（推荐）" (translated: "fix both before the freeze (recommended)"), about 07:31:32Z | PFX defect batches after C2b |
+| M2-1: the orders of several diagnostics that no page locked | "按表逐项建议批（推荐）" (translated: "approve the table's recommendation item by item (recommended)"), about 07:28:25Z | [Order of diagnostics](../../spec/diagnostics.md#order-of-diagnostics) locks U1, U2's code order, U4 for the parse stage, U5 and U8, and names U2's equal codes and ties in all but text, U3, U3a, U4's order across files in semantic analysis, U6, U7 and U9 as not promised (PL.131 (g), (h)); [project JSON v2](../../spec/project-cli-json-v2.md#ordering) narrows its ordering clause for U3, U3a and semantic analysis's order across files; a test that fixes an instance of an order not promised stays as a regression check of the reference's bytes and changes with the repair that moves the order. No order is pinned by R1's corpus yet (R4): P10 registers it |
+| M2-2: `AGENTS.md`'s "diagnostic codes and ordering" | "改成“诊断码与已锁定的顺序”（推荐）" (translated: "change it to 'diagnostic codes and the locked orders' (recommended)"), about 07:28:25Z | The sentence changes with γ (stop point 11); β leaves `AGENTS.md` alone |
+| M3-1: the grouping of `pietto.execution`'s 54 names | "按三组批（推荐）" (translated: "approve the three groups (recommended)"), about 07:28:25Z | 21 names frozen; `DuckDBArrowInput` and `SQLiteFileInput` alpha with their routes; the 31 names of saved results, relay, jobs and R2 alpha ([execution](../../execution.md)) |
+| M3-2: the editor's alpha clause | "按草稿批（推荐）" (translated: "approve it as drafted (recommended)"), about 07:28:25Z | The stability sections of [LSP diagnostics v1](../../spec/lsp-diagnostics-v1.md#stability) and [LSP editor facts v1](../../spec/lsp-editor-facts-v1.md#stability) and the [editor-only messages](../../spec/diagnostics.md#editor-only-messages)' paragraph, as drafted |
+| M3-3: the in-process routes | "按草稿批（推荐）", about 07:30:28Z | Their emission frozen and the routes alpha under the drafted clause, which [execution](../../execution.md) and the [DuckDB Arrow route](../../spec/duckdb-arrow-route-v1.md#status) and [SQLite project mode](../../spec/sqlite-project-v1.md#status) pages state |
+| M3-4: saved results, relay, jobs and R2 | "按草稿批（推荐）", about 07:30:28Z | The drafted clause, whose fixed side now states R2's statement time as the [P08 record](#p08-record) asks: one UTC time per generation, read once and bound by every page |
+| M4: the external review's material | "合同页全文加 β 的 diff（推荐）" (translated: "the contract pages in full plus β's diff (recommended)"), about 07:30:28Z | P09 exports the contract pages in full and β's diff against its `main`, with a reading note |
+
+**PFX.** P10-L4's repair landed with α. The midpoint adds six items, each
+its own PFX defect batch on `main` before the behaviour freeze and γ
+(PL.116 (i)): M1-1, M1-2, M1-3, M1-4 and C2b's two remainders. Each change
+of public SQL carries its owner's item authorization, which M1-3 and M1-4
+give (PL.100 (iii)); M1-4 takes one MySQL slot under PL.14. PFX lies
+outside P82's ceiling ([Budget](#budget)). The behaviour freeze now waits
+for C2b and these six batches.
+
+**The lead's rulings** (PL.131):
+
+- (a) Row 6's path is `build_ir(analyzed.script, analyzed.model)`:
+  `SemanticResult.script`, the analyzed script with every `def` call
+  inlined, is what IR lowering reads, and the parsed `.ast` gives
+  PIE-I1000 for a `def` call. `analyze` always sets it. The policy page
+  names it; the docstrings of `pietto.semantic` and `pietto.ir` and
+  `test_sql_postgres_api.py`, now with a `def` call, follow it.
+- (b) R3, which the policy page states on P05's behalf, is P05's.
+- (c) The date of the roadmap's two E4B deferral rows, "before the
+  Phase82 freeze", is the owner's (PL.58 (4)), so M1-4 was asked (G5).
+- (d) `pietto.sql-emission.batch.v1` is P, the public document of
+  `emit-sql --project --all --format json` and `compile_all_sql`;
+  `pietto.compiled-execution.content.v1` is B, the domain of the content
+  pin that bundles and saved jobs carry and loading recomputes. 48
+  identifiers now have a class: 6 P, 25 B and 17 I.
+- (e) A saved job from other code is refused with PIE-R1009
+  `JOB_COMPATIBILITY`, a bundle with PIE-R1005; the freeze ledger's row
+  15, its row in the [Ledger mapping](#ledger-mapping) and 82-A4 say so.
+- (f) Row 32 is `FREEZE_CURRENT` with its row in the
+  [Ledger mapping](#ledger-mapping).
+- (g) U4 as P05's table described it, each stage's files in code-point
+  path order, holds for the parse stage and the declaration checks but
+  not for semantic analysis, which lists one pass's diagnostics with an
+  imported module before the module that imports it and another pass's
+  in path order. U4 stays locked for the parse stage; semantic analysis's
+  order across files is not promised, as U3 already leaves different
+  relations' errors. The owner kept U4 on the wrong description, so the
+  lead reports this to the owner, who may keep U4 there instead with a
+  change of the stage's order.
+- (h) U2's not-promised part also covers two diagnostics that agree in
+  all that a locked order reads but their texts, since texts may change
+  (PL.100 (ii)); among them two module resolution diagnostics that differ
+  only by message.
+
+β's batch audit also repaired the matrix's `Decimal` division row (a
+quotient in a SELECT item fails `check`, one elsewhere is BLOCKED), its
+aggregate-state row (PIE-S2311) and its fan-out link, the policy page's
+alpha list and its wording of diagnostic texts (PL.100 (ii)), and the R2
+clause above. The audit of β with this record repaired, besides (g) and
+(h), the matrix's `matches(...)` and MySQL nesting rows, the compatibility
+policy's exception for a target release added later, which now needs an
+explicit later decision as PL.120 (4) says, the SQLite and compile API
+"alpha" marks left in `language.md` and `project-package.md`, the
+`sqlite_file` route in `execute()`'s route check, and a release-note line
+for the DuckDB and SQLite emission freeze, and added a test of U1; U2's
+code order is already fixed by two semantic owner tests.
 
 ## P03 refusal checks
 
