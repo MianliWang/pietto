@@ -432,6 +432,11 @@ a `0.2.x`. One switch after full parity releases `0.3.0`, retires the Python
 implementation and ships native wheels for Linux x86-64 and aarch64, macOS
 arm64 and Windows x86-64, qualified only on the frozen matrix.
 
+On 2026-12-04 the owner kept two parts out of that move (PL.138 (2),
+(3)): `pietto.interop`'s checks and refusals move to Rust while its data
+goes through PyArrow and its glue stays Python, and `postgres_adbc` loads
+the C++ driver of the user's PyPI package through ADBC's C interface.
+
 The port is equal byte for byte to the last `0.2.x` release before `0.3.0`,
 anchored to the freeze release with every later repair registered, in every
 output, diagnostic texts and JSON included, with CPython 3.13.13's behaviour
@@ -491,8 +496,8 @@ to the owner under `AGENTS.md`.
 | 90C | The single-file core: semantics, IR and PostgreSQL, MySQL and SQLite SQL | the single-file commands |
 | 90D | Project core I: packages, configuration and trusted loading, modules, capabilities, project semantics and the Project IR stage | project checks (`90-C1`) |
 | 90E | Project core II: query-block IR, plans, SQL for four dialects, compiled bundles and Explain, with their verifiers | project emission (`90-CP`) |
-| 90F-D | Rust drivers and TLS behind the Python orchestration, requalified | the drivers |
-| 90F-R | Execution orchestration, results, jobs and the data path of `pietto.interop` | the runtime |
+| 90F-D | Rust drivers and TLS behind the Python orchestration, `postgres_adbc` through the user's C++ driver (PL.138 (3)), requalified | the drivers |
+| 90F-R | Execution orchestration, results, jobs and `pietto.interop`'s checks and refusals, its data through PyArrow (PL.138 (2)) | the runtime |
 | 90G | The CLI and its argparse-compatible front end, `pietto lsp`, the final shell, the wheels of the four platforms and the final CI | the public surfaces |
 | 90H | The switch: the parity gate, the removal of the Python implementation, the maturin back end and `0.3.0` | `90-PG`, `90-SW` |
 
