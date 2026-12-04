@@ -3134,17 +3134,11 @@ def _region_join(region: ProjectCurrentJoinRegion, join) -> _RegionJoin:
     pins = set()
     equated: dict[int, tuple[Any, list[Any]]] = {}
     target_binding = condition.use.target_binding
-    for conjunct in condition.conjuncts:
-        if type(conjunct) is not ComparisonExpr or conjunct.operator != "==":
-            continue
-        sides = (references.get(id(conjunct.left)), references.get(id(conjunct.right)))
+    # Only an equality that keeps a key's distinctions pins (PL.134).
+    for equality in condition.mandatory_equalities:
+        sides = (equality.left, equality.right)
         for own, other in (sides, sides[::-1]):
-            if (
-                own is not None
-                and other is not None
-                and own.binding is target_binding
-                and other.binding is not target_binding
-            ):
+            if own.binding is target_binding and other.binding is not target_binding:
                 binding = other.binding
                 equated.setdefault(id(binding), (binding, []))[1].append(
                     other.input_field
@@ -5277,7 +5271,10 @@ def compiled_orphan_free_dependencies(ir, region, stage, arguments):
     """`orphan_free_dependencies` over compiled records: a read is followed
     through the region's JOIN outputs to the input that introduced it, and
     WHERE is the predicate of each row stage between the JOINs and ``stage``."""
-    from pietto._project.project_compiled_schema import MAX_RECORDS
+    from pietto._project.project_compiled_schema import (
+        MAX_RECORDS,
+        predicate_equalities,
+    )
 
     records = ir.completed.root.records
     joins = {join.record.address: join for join in region.joins}
@@ -5376,27 +5373,17 @@ def compiled_orphan_free_dependencies(ir, region, stage, arguments):
         reads = [read for read in map(origin, equalities) if read is not None]
         if len(reads) == len(equalities) and len({use for use, _ in reads}) == 1:
             equated[reads[0][0]] = {ordinal for _, ordinal in reads}
-        pending = [] if predicate is None else [predicate]
-        while pending:
-            address = pending.pop()
-            if address.kind != "operation":
-                continue
-            operator, operands = (
-                records[address].get("operator"),
-                records[address].get("operands"),
-            )
-            if tuple(operator) == ("binary", "and"):
-                pending.extend(operands)
-            elif tuple(operator) == ("comparison", "=="):
-                sides = tuple(origin(a) for a in operands)
-                for own, other in (sides, sides[::-1]):
-                    if (
-                        own is not None
-                        and other is not None
-                        and own[0] == right_address
-                        and other[0] != right_address
-                    ):
-                        equated.setdefault(other[0], set()).add(other[1])
+        # Only an equality that keeps a key's distinctions pins (PL.134).
+        for equality in predicate_equalities(records, join.record):
+            sides = tuple(origin(a) for a in equality.get("operands"))
+            for own, other in (sides, sides[::-1]):
+                if (
+                    own is not None
+                    and other is not None
+                    and own[0] == right_address
+                    and other[0] != right_address
+                ):
+                    equated.setdefault(other[0], set()).add(other[1])
         pins = set()
         for use, ordinals in equated.items():
             properties = region.uses[use].producer.properties.relational

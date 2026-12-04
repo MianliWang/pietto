@@ -24,6 +24,8 @@ from pietto.ast_nodes import (
     ShapeDef,
     SourceDef,
     TableDef,
+    TypeDef,
+    TypeExpr,
 )
 from pietto.errors import Diagnostic, Severity, SourceLocation
 from pietto.semantic.aggregates import (
@@ -44,7 +46,9 @@ from pietto.semantic.model import (
     JoinInfo,
     RelationJoinsInfo,
     RelationshipCallInfo,
+    ResolvedType,
     RowSchema,
+    TypeKind,
 )
 
 __all__ = ()
@@ -110,6 +114,7 @@ def join_fanout_diagnostics(
     type_symbols: Mapping[str, Definition],  # shapes of sources (keys)
     source_row_schemas: Mapping[SourceDef, RowSchema],  # NOT NULL of key fields
     let_expressions: Mapping[str, Expression],  # admitted `let:` values
+    type_expansions: Mapping[TypeExpr, ResolvedType],  # alias field types
     relationship_calls: Sequence[RelationshipCallInfo] = (),
 ) -> tuple[Diagnostic, ...]:
     """One PIE-S2381 per refused aggregate call, in select order."""
@@ -120,10 +125,11 @@ def join_fanout_diagnostics(
     )
     keys = tuple(_declared_keys(item.relation, type_symbols) for item in info.inputs)
     on_pairs = _on_pairs(info)
+    types = _field_types(info, type_expansions)
     anti_joins = _anti_join_dependencies(definition, info, source_row_schemas)
     key_dependencies = (
         *_predicate_key_dependencies(
-            definition, info, keys, on_pairs, relationship_calls
+            definition, info, keys, on_pairs, types, relationship_calls
         ),
         *anti_joins,
     )
@@ -162,7 +168,7 @@ def join_fanout_diagnostics(
                 code="PIE-S2381",
                 severity=Severity.ERROR,
                 message=_message(
-                    info, factors, seed, usable, keys, on_pairs, read, nulled
+                    info, factors, seed, usable, keys, on_pairs, types, read, nulled
                 )
                 + TWO_LEVEL_ROUTE,
                 location=SourceLocation(
@@ -263,13 +269,50 @@ def _on_pairs(
     return pairs
 
 
+def keeps_key_distinctions(left: str | None, right: str | None) -> bool:
+    """Whether an `==` of a field of type ``left`` with one of type ``right``
+    can match a unique key of either: they are of the same type, an Int and a
+    Decimal, which every target compares exactly, or a Date and a Timestamp,
+    where a date compares as its midnight. A Float against an Int or a Decimal
+    compares in binary64, where the Float 2**53 equals both keys 2**53 and
+    2**53 + 1, and an `Any`, which may hold such a Float, may do the same
+    against any field, another `Any` too, so neither matches a key (PL.134)."""
+
+    return left not in (None, "Any") and (
+        left == right or {left, right} in ({"Int", "Decimal"}, {"Date", "Timestamp"})
+    )
+
+
+def _field_types(
+    info: RelationJoinsInfo, type_expansions: Mapping[TypeExpr, ResolvedType]
+) -> dict[JoinFieldRef, str]:
+    """The type name of each field read of a visible input, an alias's
+    expanded; a SEMI or ANTI input's fields have none, so match no key."""
+
+    types: dict[JoinFieldRef, str] = {}
+    for ref in info.field_reads.values():
+        binding = info.inputs[ref.input].binding
+        field = info.row_schema.fields.get(f"{binding}.{ref.field}")
+        if field is None:
+            continue
+        resolved: ResolvedType | None = field.resolved_type
+        if resolved.kind is TypeKind.TYPE_ALIAS:
+            assert isinstance(resolved.definition, TypeDef)
+            resolved = type_expansions.get(resolved.definition.base)
+        if resolved is not None:
+            types[ref] = resolved.name
+    return types
+
+
 def _key_determinants(
     pairs: Sequence[tuple[JoinFieldRef, JoinFieldRef]],
     target: int,
     key: tuple[str, ...],
+    types: Mapping[JoinFieldRef, str],
 ) -> tuple[frozenset[int], ...] | None:
     """For each field of ``key`` of input ``target``, the other inputs whose
-    fields ``pairs`` equate with it; None when a field has none."""
+    fields ``pairs`` equate with it in an `==` that keeps the key's
+    distinctions (`keeps_key_distinctions`); None when a field has none."""
 
     determinants: list[frozenset[int]] = []
     for field in key:
@@ -277,7 +320,9 @@ def _key_determinants(
             other.input
             for left, right in pairs
             for own, other in ((left, right), (right, left))
-            if own.input == target and own.field == field
+            if own.input == target
+            and own.field == field
+            and keeps_key_distinctions(types.get(own), types.get(other))
         )
         if not candidates:
             return None
@@ -290,6 +335,7 @@ def _predicate_key_dependencies(
     info: RelationJoinsInfo,
     keys: tuple[tuple[tuple[str, ...], ...], ...],
     on_pairs: Mapping[int, Sequence[tuple[JoinFieldRef, JoinFieldRef]]],
+    types: Mapping[JoinFieldRef, str],
     calls: Sequence[RelationshipCallInfo],
 ) -> tuple[_KeyDependency, ...]:
     """Key proofs from required positive equalities.
@@ -391,7 +437,7 @@ def _predicate_key_dependencies(
                 continue
         for target, nulls in targets:
             for key in keys[target]:
-                determinants = _key_determinants(pairs, target, key)
+                determinants = _key_determinants(pairs, target, key, types)
                 if determinants is not None:
                     dependencies.append(_KeyDependency(determinants, target, nulls))
     for join in info.joins:
@@ -645,6 +691,7 @@ def _message(
     key_dependencies: tuple[_KeyDependency, ...],
     keys: tuple[tuple[tuple[str, ...], ...], ...],
     on_pairs: Mapping[int, Sequence[tuple[JoinFieldRef, JoinFieldRef]]],
+    types: Mapping[JoinFieldRef, str],
     read: JoinFieldRef | None,
     nulled: frozenset[int],
 ) -> str:
@@ -729,7 +776,8 @@ def _message(
             and join.target_input not in nulled
             and position <= join.target_input
             and any(
-                _key_determinants(on_pairs[join.ordinal], position, key) is not None
+                _key_determinants(on_pairs[join.ordinal], position, key, types)
+                is not None
                 for key in keys[position]
             )
         )

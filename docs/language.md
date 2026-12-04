@@ -6314,10 +6314,23 @@ In both single files and projects a mandatory positive equality is a top-level
 `and` conjunct of `on` that compares two fields, bare or qualified, with `==`;
 one written by hand, as in
 `inner join customers on orders.customer_id == customers.id`, proves what the
-same equality in a relationship body proves. A project also matches the
-keys that `check` derives for the query a JOIN reads, whatever that query
-does: a key it carries from its FROM input, the GROUP BY keys of a grouped
-query, and the keys of a query with an `any(...)` filter, a `let`, a window,
+same equality in a relationship body proves. It matches a key, also the key
+of an earlier input that a LEFT JOIN's `on` matches, only where the
+comparison keeps the key side's distinctions: its two fields have the same
+type (a `Decimal` of any precision and scale, an alias as the type it names),
+one is an `Int` and the other a `Decimal`, which every target compares
+exactly, or one is a `Date` and the other a `Timestamp`, where a date
+compares as its midnight. A `Float` compared with an `Int` or a `Decimal`,
+either way round, matches no key: PostgreSQL and MySQL compare it in
+binary64, where the `Float` 2**53 equals both `Int` keys 2**53 and 2**53 + 1.
+An `Any` field matches no key either, whatever the other field's type,
+another `Any` included, since either may hold such a `Float`. An
+aggregate over the other side then gets the refusal of an unmatched key,
+PIE-S2381 in a single file and PIE-S2333 in a project (PL.134). A project
+also matches the keys that `check` derives for the query a JOIN reads,
+whatever that query does: a key it carries from its FROM input, the GROUP
+BY keys of a grouped query, and the keys of a query with an `any(...)`
+filter, a `let`, a window,
 QUALIFY, `select distinct`, a JOIN, a set operation or a FROM over a query
 block. A project reads which GROUP BY key an output selects
 from the GROUP BY items, never from the order of the select list, and a

@@ -49,6 +49,7 @@ class JoinScript:
             type_symbols=self.model.type_symbols,
             source_row_schemas=self.model.source_row_schemas,
             let_expressions=lets,
+            type_expansions=self.model.type_expansions,
             relationship_calls=self.model.relationship_calls,
         )
 

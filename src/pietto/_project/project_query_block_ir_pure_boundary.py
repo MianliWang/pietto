@@ -3427,6 +3427,15 @@ def _validate_requirements(
     return None
 
 
+def _keeps_key_distinctions(left: str | None, right: str | None) -> bool:
+    """`pietto.semantic.join_fanout.keeps_key_distinctions`, restated so this
+    evaluator stays standard-library only: one type but `Any`, Int with
+    Decimal, or Date with Timestamp."""
+    return left not in (None, "Any") and (
+        left == right or {left, right} in ({"Int", "Decimal"}, {"Date", "Timestamp"})
+    )
+
+
 def _validate_predicates(document, declared):
     expressions = _records(document, _K.PREDICATE_EXPRESSION)
     calls = _records(document, _K.PREDICATE_CALL)
@@ -3648,15 +3657,30 @@ def _validate_predicates(document, declared):
             reference = references[positions[0]]
             return None if reference["target"] is None else reference
 
+        def read_type(operand):
+            # The type of the field an exactly resolved operand reads, if any.
+            reference = exact_read(operand)
+            if reference is None:
+                return None
+            found = tuple(
+                candidate["type"]
+                for candidate in reference["candidates"]
+                if candidate["position"] == reference["target"]
+            )
+            need(len(found) == 1)
+            return found[0]
+
         # Every top-level equality of two exactly resolved field reads, written
-        # by hand or in a mandatory call's body, is a match equality.
+        # by hand or in a mandatory call's body, is a match equality where it
+        # keeps a key's distinctions (PL.134).
         required = tuple(
             (i, value)
             for i, value in enumerate(conjuncts(normalized))
             if value.get("node") == "ComparisonExpr"
             and value.get("operator") == "=="
-            and exact_read(value["left"]) is not None
-            and exact_read(value["right"]) is not None
+            and _keeps_key_distinctions(
+                read_type(value["left"]), read_type(value["right"])
+            )
         )
         need(_ref(join, "expression") is not None or bool(required))
         local_equalities = equalities[equality_cursor : equality_cursor + len(required)]

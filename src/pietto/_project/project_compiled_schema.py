@@ -1260,10 +1260,22 @@ def compiled_where_fixed_ports(records, row, facts):
 
 def predicate_equalities(records, owner):
     """A JOIN's positive ON equalities in normalized ON order, once per occurrence,
-    written by hand or in a mandatory call's body."""
+    written by hand or in a mandatory call's body, that keep a key's
+    distinctions (`keeps_key_distinctions`, PL.134)."""
+    from pietto.semantic.join_fanout import keeps_key_distinctions
+
     if owner.address.kind != "join":
         return ()
-    return positive_equalities(records, owner.get("predicate"))
+    return tuple(
+        equality
+        for equality in positive_equalities(records, owner.get("predicate"))
+        if keeps_key_distinctions(
+            *(
+                records[records[read].get("port")].get("logical")[0]
+                for read in equality.get("operands")
+            )
+        )
+    )
 
 
 def predicate_identity(node):

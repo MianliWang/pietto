@@ -75,6 +75,7 @@ from pietto.semantic.expressions import (
     infer_row_expression,
     is_unknown_function_call,
 )
+from pietto.semantic.join_fanout import keeps_key_distinctions
 from pietto.semantic.model import (
     RelationshipCallInfo,
     RowSchema,
@@ -900,7 +901,10 @@ def _equality_fields(
         )
         for operand in (expression.left, expression.right)
     )
-    if any(len(side) != 1 for side in sides):
+    # Only an `==` that keeps a key's distinctions matches a key (PL.134).
+    if any(len(side) != 1 for side in sides) or not keeps_key_distinctions(
+        *(side[0].input_field.evidence.resolved_type.name for side in sides)
+    ):
         return None
     return sides[0][0], sides[1][0]
 

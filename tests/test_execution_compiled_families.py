@@ -5247,6 +5247,136 @@ def test_a_replayed_join_onto_a_grouped_input_refuses_facts_beyond_its_law(
         )
 
 
+@pytest.mark.parametrize(
+    ("tags", "matched"),
+    (
+        (("Int", "Int"), True),
+        (("Decimal", "Int"), True),
+        (("Float", "Int"), False),
+        (("Int", "Float"), False),
+        (("Float", "Decimal"), False),
+        (("Any", "Any"), False),
+    ),
+)
+def test_a_replayed_on_equality_matches_a_key_only_where_it_keeps_distinctions(
+    tmp_path, tags, matched
+):
+    """A compiled JOIN whose `on` matches the GROUP BY key of a grouped
+    query replays that match only while its operands' types keep the key's
+    distinctions (PL.134), as live: a Float against an Int or a Decimal,
+    which makes the Float 2**53 equal both keys 2**53 and 2**53 + 1, or two
+    `Any`, either of which may hold such a Float, gives no positive equality
+    and no forward bound; Int with Decimal keeps both."""
+    from pietto._project.project_compiled_schema import FIELDS, Record
+    from pietto._project.project_current_joins import (
+        compiled_forward_at_most_one,
+        compiled_grouped_key_match,
+    )
+
+    built = build_compiled(_derived_artifact(tmp_path, "postgres", "grouped_unique"))
+    loaded = load_compiled(
+        built.payload,
+        expected_pin=built.pin,
+        accepted_producer=built.producer,
+        accepted_compatibility=built.compatibility,
+    )
+    ir = emit_compiled(loaded, ()).request.plan.ir
+    records = dict(ir.completed.root.records)
+    (operator,) = tuple(o for o in ir.operators if o.kind == "join")
+    join = operator.record
+    right = next(
+        item.properties.relational
+        for item in ir.operators
+        if item.record.address == records[join.get("inputs")[1]].get("producer")
+    )
+    equalities = compiled_schema.predicate_equalities(records, join)
+    assert len(equalities) == 1
+    at = FIELDS["port"].index("logical")
+    for read, tag in zip(equalities[0].get("operands"), tags, strict=True):
+        port = records[read].get("port")
+        values = list(records[port].values)
+        values[at] = (tag, values[at][1])
+        records[port] = Record(port, tuple(values))
+    assert compiled_schema.predicate_equalities(records, join) == (
+        equalities if matched else ()
+    )
+    assert compiled_forward_at_most_one(records, join, right) is matched
+    assert compiled_grouped_key_match(records, join, right) is matched
+
+
+@pytest.mark.parametrize(
+    ("tags", "pinned"),
+    (
+        (("Int", "Int"), True),
+        (("Decimal", "Int"), True),
+        (("Timestamp", "Date"), True),
+        (("Float", "Int"), False),
+        (("Int", "Float"), False),
+        (("Any", "Int"), False),
+    ),
+)
+def test_a_replayed_left_join_pins_an_earlier_key_only_where_it_keeps_distinctions(
+    tmp_path, tags, pinned
+):
+    """A LEFT JOIN whose `on` matches the key of its earlier input pins it,
+    so the aggregate over its right input gets that input's dependency
+    back, live and replayed alike; the replay finds the pin only while the
+    operands' types keep the key's distinctions (PL.134), so a Float tag,
+    which makes the Float 2**53 equal both keys 2**53 and 2**53 + 1, or an
+    `Any` one leaves no dependency."""
+    from types import MappingProxyType
+
+    from pietto._project.project_compiled_schema import FIELDS, Record
+    from pietto._project.project_joined_aggregation import (
+        ProjectConcreteJoinedAggregation,
+        compiled_orphan_free_dependencies,
+        orphan_free_dependencies,
+    )
+
+    item = emission.fixture("postgres", "Y_aggregate_satisfying", "retained")
+    source = emission.AGGREGATE_HEADER.format(target="postgres") + (
+        "query result:\n    from agg\n    let r = agg\n"
+        "    left join r on r.key == agg.rid\n    group by agg.label\n"
+        "    select:\n        n = count(r.rid)\n"
+    )
+    checked, original = emission.build_case(
+        tmp_path, source, item["contract"], item["policy"]
+    )
+    assert checked.verified and original.status == "VERIFIED", original.blockers
+    artifact = original.artifact
+    assert artifact is not None
+    replay = _compare(artifact)
+    (aggregate,) = (
+        a.authority.source
+        for a in artifact.request.plan.aggregations
+        if type(a.authority.source) is ProjectConcreteJoinedAggregation
+    )
+    (occurrence,) = aggregate.aggregates
+    (evidence,) = replay.request.plan.aggregate_evidence
+    (value,) = evidence.stage.record.get("values")
+    root = replay.request.plan.ir.completed.root
+    records = dict(root.records)
+    (join,) = (o.record for o in replay.request.plan.ir.operators if o.kind == "join")
+    equalities = compiled_schema.predicate_equalities(records, join)
+    assert len(equalities) == 1
+    at = FIELDS["port"].index("logical")
+    for read, tag in zip(equalities[0].get("operands"), tags, strict=True):
+        port = records[read].get("port")
+        values = list(records[port].values)
+        values[at] = (tag, values[at][1])
+        records[port] = Record(port, tuple(values))
+    # The replay's own records, retagged; nothing else reads them.
+    object.__setattr__(root, "records", MappingProxyType(records))
+    replayed = compiled_orphan_free_dependencies(
+        replay.request.plan.ir,
+        evidence.region,
+        evidence.stage,
+        records[value].get("arguments"),
+    )
+    assert len(orphan_free_dependencies(occurrence)) == 1
+    assert len(replayed) == (1 if pinned else 0)
+
+
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 def test_joined_single_read_computed_key_replays_as_computed(tmp_path, target):
     """`r.rid + 0` reads one field through an operation: replay keeps it a

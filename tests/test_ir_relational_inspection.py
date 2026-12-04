@@ -808,6 +808,81 @@ query result:
     )
 
 
+@pytest.mark.parametrize(
+    ("on", "positions", "matched"),
+    (
+        ("lhs.f == rhs.id and lhs.id == rhs.id", [1], [0, 1]),
+        ("rhs.id == lhs.f and lhs.d == rhs.id", [1], [1]),
+        ("lhs.f == rhs.id or lhs.id == rhs.id", [], []),
+        ("lhs.f == rhs.id", [], []),
+        ("lhs.x == rhs.id", [], []),
+        ("lhs.x == rhs.x and lhs.id == rhs.id", [1], [0, 1]),
+        ("lhs.ts == rhs.day", [0], [1]),
+    ),
+)
+def test_predicate_equalities_keep_only_comparisons_that_keep_key_distinctions(
+    tmp_path: Path, on: str, positions: list[int], matched: list[int]
+) -> None:
+    """A Float or an `Any` compared with an Int key, or an `Any` with an
+    `Any`, is no match equality (PL.134): a binary64 comparison makes the
+    Float 2**53 equal both keys 2**53 and 2**53 + 1, and an `Any` may hold
+    such a Float. Int with Int or Decimal is one, and so is Timestamp
+    with Date; the pure document derives the same equalities from the field
+    types its references record."""
+    from pietto._project.project_completed_semantics import (
+        with_project_single_match_requests,
+    )
+    from pietto._project.project_single_match import ProjectSingleMatchRequest
+
+    completed = _completed(
+        tmp_path,
+        f"""shape Row:
+    id: Int
+    f: Float
+    d: Decimal(30, 0)
+    x: Any
+    ts: Timestamp
+    day: Date
+    row_key = unique(id)
+    day_key = unique(day)
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+query result:
+    from lhs
+    inner join rhs on {on}
+    select:
+        id = lhs.id
+""",
+    )
+    assert completed.ok, completed.diagnostics
+    condition = completed.roots.join_conditions.entries[0]
+    request = ProjectSingleMatchRequest(owner=condition.use.owner, use=condition.use)
+    completed = with_project_single_match_requests(completed, (request,))
+    checked = verify_project_query_block_ir(build_project_query_block_ir(completed))
+    assert checked.verified, checked.issues
+    product = build_project_query_block_ir_inspection(
+        build_project_query_block_ir_analysis_bundle(checked)
+    )
+    observed = product.inspection
+    assert [
+        proof.conjunct_position for proof in observed.predicate_equalities
+    ] == positions
+    assert (
+        sorted(
+            match.binding.identity.binding_position
+            for match in observed.predicate_key_matches
+        )
+        == matched
+    )
+    (assessment,) = completed.single_matches.entries
+    assert [proof.kind.value for proof in assessment.proofs] == (
+        ["matched_key"] if matched else []
+    )
+    assert evaluate_project_query_block_ir_document(product.document).status is (
+        ProjectQueryBlockIRPureStatus.OK
+    )
+
+
 def test_any_inspection_retains_authored_and_generated_occurrences(
     tmp_path: Path,
 ) -> None:

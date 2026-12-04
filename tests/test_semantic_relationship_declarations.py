@@ -1002,6 +1002,7 @@ def test_predicate_key_proof_rejects_same_bytes_foreign_input_occurrence() -> No
         type_symbols=result.model.type_symbols,
         source_row_schemas=result.model.source_row_schemas,
         let_expressions={},
+        type_expansions=result.model.type_expansions,
         relationship_calls=(foreign,),
     )
     assert [item.code for item in diagnostics] == ["PIE-S2381"]
@@ -1074,6 +1075,7 @@ query result:
         type_symbols=result.model.type_symbols,
         source_row_schemas=result.model.source_row_schemas,
         let_expressions={},
+        type_expansions=result.model.type_expansions,
         relationship_calls=(forged,),
     )
     assert [item.code for item in diagnostics] == ["PIE-S2381"]

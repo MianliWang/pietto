@@ -902,6 +902,7 @@ def _analyze(
                     type_symbols=type_symbols,
                     source_row_schemas=source_row_schemas,
                     let_expressions=relation_let_expressions.get(definition, {}),
+                    type_expansions=type_expansions,
                     relationship_calls=relationship_calls,
                 )
             )

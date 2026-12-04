@@ -748,3 +748,167 @@ def test_an_asof_join_repeats_no_earlier_row_but_may_repeat_a_joined_one() -> No
             "query first" + _ROUTE,
         )
     ]
+
+
+# An `on` equality matches a key only where it keeps the key's distinctions
+# (PL.134): of one type, an alias of it too, Int with Decimal, or Date with
+# Timestamp. A Float with an Int or a Decimal compares in binary64, where one
+# Float value equals both of the adjacent keys 2**53 and 2**53 + 1; an `Any`,
+# with any type, another `Any` too, may hold such a Float.
+_KEY_TYPES_SOURCE = """type Code = Int
+shape Account:
+    id: Int
+    dec: Decimal(30, 0)
+    flt: Float
+    code: Code
+    day: Date
+    wild: Any
+    grp: Text
+    k_id = unique(id)
+    k_dec = unique(dec)
+    k_flt = unique(flt)
+    k_code = unique(code)
+    k_day = unique(day)
+    k_wild = unique(wild)
+shape Txn:
+    id: Int
+    i: Int
+    f: Float
+    d: Decimal(30, 0)
+    ts: Timestamp
+    x: Any
+    v: Int
+    txn_key = unique(id)
+source accounts: Account = postgres.table("accounts")
+source txns: Txn = postgres.table("txns")
+relationship float_account(t: Txn, a: Account): t.f == a.id
+relationship int_account(t: Txn, a: Account): t.i == a.id
+"""
+_KEY_TYPE_ON = {
+    "float_int": ("txns.f == a.id", False),
+    "int_float": ("a.id == txns.f", False),
+    "float_decimal": ("txns.f == a.dec", False),
+    "int_float_key": ("txns.i == a.flt", False),
+    "float_int_call": ("float_account(txns, a)", False),
+    "any_int": ("txns.x == a.id", False),
+    "any_any": ("txns.x == a.wild", False),
+    "int_int": ("txns.i == a.id", True),
+    "decimal_int": ("txns.d == a.id", True),
+    "int_decimal": ("txns.i == a.dec", True),
+    "float_float": ("txns.f == a.flt", True),
+    "int_alias": ("txns.i == a.code", True),
+    "timestamp_date": ("txns.ts == a.day", True),
+}
+
+
+def _key_type_diagnostics(
+    tmp_path: Path, query: str
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """The single-file and the project diagnostics of ``query`` over
+    `_KEY_TYPES_SOURCE`."""
+
+    source = _KEY_TYPES_SOURCE + query
+    parsed = parse_source(source, path="key-types.pietto")
+    assert parsed.ast is not None, parsed.diagnostics
+    root = tmp_path / "key-types"
+    root.mkdir()
+    (root / "pietto.toml").write_text(
+        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    (root / "main.pietto").write_text(source, encoding="utf-8")
+    project = build_project_completed_semantic_result(
+        build_empty_project_semantic_result(
+            project_check.check_project_parse_only(root)
+        )
+    )
+    return (
+        [(item.code, item.message) for item in analyze(parsed.ast).diagnostics],
+        [(item.code, item.message) for item in project.diagnostics],
+    )
+
+
+def _unmatched_key(join: str, binding: str) -> str:
+    """The PIE-S2333 message of query q whose ``join`` matches no key of
+    ``binding``."""
+
+    return (
+        "Project relation semantic completion is unavailable: q "
+        f"(a{_clause(join, _match(binding))[1:]})"
+    )
+
+
+@pytest.mark.parametrize("case", tuple(_KEY_TYPE_ON))
+def test_an_on_equality_matches_a_key_only_where_it_keeps_its_distinctions(
+    tmp_path: Path, case: str
+) -> None:
+    """A Float compared with an Int or a Decimal key, either way round and in
+    a relationship body, or an `Any` with an Int or an `Any` key, matches no
+    key, so an aggregate over txns gets the refusal of an unmatched key:
+    PIE-S2381 in a single file, PIE-S2333 in a project. An `==` of one type
+    but `Any`, an alias, Int with Decimal or Timestamp with Date matches it."""
+
+    assert float(2**53) == float(2**53 + 1)
+    on, admitted = _KEY_TYPE_ON[case]
+    single, project = _key_type_diagnostics(
+        tmp_path,
+        f"query q:\n    from txns\n    let a = accounts\n    inner join a on {on}\n"
+        "    group by a.grp\n    select:\n        grp = a.grp\n"
+        "        n = count(txns.id)\n        total = sum(txns.v)\n",
+    )
+    refused = _repeated("JOIN a", _match("a"))
+    assert single == ([] if admitted else [("PIE-S2381", refused)] * 2)
+    assert project == (
+        [] if admitted else [("PIE-S2333", _unmatched_key("JOIN a", "a"))]
+    )
+
+
+@pytest.mark.parametrize(
+    ("on", "admitted"),
+    (
+        ("txns.f == accounts.id", False),
+        ("accounts.dec == txns.f", False),
+        ("txns.x == accounts.id", False),
+        ("txns.i == accounts.id", True),
+        ("txns.ts == accounts.day", True),
+    ),
+)
+def test_a_left_join_pins_an_earlier_key_only_where_it_keeps_its_distinctions(
+    tmp_path: Path, on: str, admitted: bool
+) -> None:
+    """A LEFT JOIN whose `on` matches a key of the earlier accounts lets an
+    aggregate read each txns row once; a project reads that match by the
+    same rule as an INNER JOIN's (PL.134), so where the Float 2**53 would
+    equal both keys 2**53 and 2**53 + 1 both routes refuse the aggregate."""
+
+    single, project = _key_type_diagnostics(
+        tmp_path,
+        f"query q:\n    from accounts\n    left join txns on {on}\n"
+        "    group by accounts.grp\n    select:\n        grp = accounts.grp\n"
+        "        total = sum(txns.v)\n",
+    )
+    refused = _repeated("JOIN txns", _match("accounts"))
+    assert single == ([] if admitted else [("PIE-S2381", refused)])
+    assert project == (
+        [] if admitted else [("PIE-S2333", _unmatched_key("JOIN txns", "accounts"))]
+    )
+
+
+@pytest.mark.parametrize(
+    ("call", "admitted"), (("float_account", False), ("int_account", True))
+)
+def test_a_where_call_matches_a_key_only_where_it_keeps_its_distinctions(
+    call: str, admitted: bool
+) -> None:
+    """A single file reads a WHERE relationship call's body as an `on` reads
+    it: its `Float` equality matches no key (PL.134), its `Int` one does."""
+
+    source = _KEY_TYPES_SOURCE + (
+        "query q:\n    from txns\n    let a = accounts\n    cross join a\n"
+        f"    where {call}(txns, a)\n    group by a.grp\n    select:\n"
+        "        grp = a.grp\n        total = sum(txns.v)\n"
+    )
+    parsed = parse_source(source, path="key-types-where.pietto")
+    assert parsed.ast is not None, parsed.diagnostics
+    assert [(item.code, item.message) for item in analyze(parsed.ast).diagnostics] == (
+        [] if admitted else [("PIE-S2381", _repeated("JOIN a", _match("a")))]
+    )
