@@ -621,7 +621,7 @@ first column give every rule.
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | also as `date_of(now())`, only in the qualified SELECT position the `now()` paragraph of [Expressions](#expressions) gives; refused elsewhere (PIE-B1003) |
 | Always-null numbers, D-12 ([Expressions](#expressions)) | typed NULL casts | typed NULL casts | `Int` arithmetic with `None`; `Float` and `Decimal` refused | as PostgreSQL |
 | `Float` equality ([Float values](#float-values)) | comparisons and GROUP BY; DISTINCT and set forms are project-only | as PostgreSQL; GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY and UNION ALL; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
-| JOIN aggregates without fan-out ([Aggregates](#aggregates-and-grouping)) | accepted | accepted | accepted | accepted; `sum(Int)` stays PIE-B1004, except the guarded `SUM` of the S03 JOIN and two-level forms ([Aggregates](#aggregates-and-grouping)) |
+| JOIN aggregates without fan-out ([Aggregates](#aggregates-and-grouping)) | accepted | accepted | accepted | accepted; `sum(Int)` stays PIE-B1004 outside the guarded `SUM` of the [MySQL project sum(Int) forms](#mysql-project-sumint-forms), the S03 JOIN and two-level forms and MC's JOIN families among them |
 | Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | refused (PIE-S2392) | refused (PIE-S2392) |
 | Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL, except `count_distinct` of a `Float` (PIE-B1003), `sum`/`avg` of a `Float`, `sum` of a `Decimal`, and `sum` of an `Int` such as `sum(qty * 2)` (PIE-B1004) outside the sum cell of [Aggregates](#aggregates-and-grouping), and over JOIN rows an argument holding a scalar call (PIE-B1003) outside two paired forms ([0.1.12](release-notes.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms)); an `Int` expression not proved to fit BIGINT is PIE-B1002 first |
 | `count_distinct(a, b, ...)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END)` | `COUNT(DISTINCT a, b)` | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project), also over JOIN rows | refused (PIE-B1003 `count_distinct_tuple_not_admitted_on_target`) outside eleven paired forms ([0.1.12](release-notes.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms)) |
@@ -1498,8 +1498,10 @@ itself does not. In a project, the rows of a query that has a JOIN of its
 own bind a parameter only as the FROM row of a query without JOIN: in a
 query with a JOIN, or through `any(...)`, their columns are not known where
 the call is bound, so the call is PIE-S2604 with no reason, also when a
-column does not match; write the test out, as in `on q.id == x.id`. Only a
-grouped query's GROUP BY key proves a key of its rows: the parameter
+column does not match; write the test out, as in `on q.id == x.id`. A
+single file proves a key of a query's rows only from its GROUP BY keys, and
+a project uses the keys that `check` derives for the query
+([Aggregates and grouping](#aggregates-and-grouping)): the parameter
 shape's `unique` says nothing about a table or query.
 Each call binds its actual row occurrences independently, even when several
 rows share a source, table, query or shape. Current JOIN null-extension
@@ -1798,8 +1800,11 @@ facts while retaining every right membership dependency. Set alternatives,
 quotients and subsets retain separate grain origins. UNKNOWN grain alone is
 legal; UNION of GLOBAL inputs does not prove GLOBAL. No source occurrence is
 chosen as a representative. Named set outputs compose through replay, either
-JOIN role, DISTINCT, nested sets and imports/reexports. Sets do not discharge
-single-match obligations. Private combined IR retains every operand occurrence,
+JOIN role, DISTINCT, nested sets and imports/reexports. A private
+single-match request over a set input is proved only by the keys the set
+keeps: those of an EXCEPT or INTERSECT whose left input is keyed, and the
+no-column key of an EXCEPT of a query by itself; a UNION keeps none.
+Private combined IR retains every operand occurrence,
 active producer and value/membership map for independent verification and
 inspection; legacy IR/SQL/Explain retain their negative boundaries.
 
@@ -4644,10 +4649,11 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
 - Expansion: each call becomes one parenthesized expression. An argument that
   the body uses n times is written n times in the SQL, as it would be by hand:
   with `def twice(x: Int | None) -> Int | None: return x + x`, the item
-  `d = twice(id + 1)` emits `("id" + 1) + ("id" + 1) AS "d"`. No Pietto
-  function is volatile (there is no `now`, `random` or UUID generator; such
-  calls are PIE-S2103), and an aggregate argument gives one value per group,
-  so the results do not change. Every inlined node keeps a real location:
+  `d = twice(id + 1)` emits `("id" + 1) + ("id" + 1) AS "d"`. No inlined
+  function is volatile: a `def` body cannot read `now()` (PIE-S2387), a
+  `random` or UUID generator is an unknown function (PIE-S2103), and an
+  aggregate argument gives one value per group, so the results do not
+  change. Every inlined node keeps a real location:
   the body is at the call, and each use of an argument is at the argument's
   own text. An error inside an argument (other than a PIE-S2395 mismatch,
   which is at the call) is therefore reported at the argument, and an error
@@ -6478,11 +6484,13 @@ determines the right input.
 do `min`, `max` and `count_distinct`, which depend only on the set of values
 a group holds. Unsupported cases remain
 PIE-S2333, whose message may identify repeating JOINs and available unique-key
-or group-key remedies. The selected SQL/compiled aggregate path still refuses
-Bool arguments: typed semantic facts for `count(predicate(...))` do not by
-themselves establish emission or source-free execution capability. ANY does not
-widen that domain. Project and single-file PostgreSQL `sum(Int)` follow the
-checked `bigint` rule described above; project MySQL stays PIE-B1004.
+or group-key remedies. A comparison or a relationship-predicate call under
+`count`, such as `count(x > 0)` or `count(Rel(a, b))`, is PIE-S2315 at
+`check`, while `count` of a `Bool` field and of `and` or `or` of fields
+emits. ANY does not widen that domain. Project and single-file PostgreSQL
+`sum(Int)` follow the checked `bigint` rule described above; project MySQL
+emits it only in the [MySQL project sum(Int) forms](#mysql-project-sumint-forms)
+and is PIE-B1004 `sum_int_aggregate_range_proof_missing` elsewhere.
 
 ```pietto
 shape Customer:

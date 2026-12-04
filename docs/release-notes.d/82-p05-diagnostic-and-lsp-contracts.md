@@ -1,8 +1,8 @@
 ### What freezes in diagnostics and `pietto lsp`
 
-From this release, each diagnostic code, its severity and the rule that
-places its location are frozen, and so are the orders of several diagnostics
-that the [diagnostics
+From this release, each diagnostic code, its severity in each check mode
+and context and the rule that places its location are frozen, and so are
+the orders of several diagnostics that the [diagnostics
 reference](../spec/diagnostics.md#order-of-diagnostics) lists; it also names
 the orders that are not promised, such as that of different relations'
 errors in a project check. Message and hint texts and suggestions may change
@@ -35,5 +35,5 @@ indentation and `parse_source` names and the files that the script reads,
 and `0.3.0` retires it
 ([editor support](../editor-lsp.md#the-pietto-extension-for-vs-code)).
 
-- Unchanged: every command's output, every diagnostic and every message of
-  `pietto lsp`; no code is added or removed.
+- This change is to documentation only: it changes no output, diagnostic
+  or message of `pietto lsp`, and no code is added or removed.

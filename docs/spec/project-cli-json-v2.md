@@ -1085,6 +1085,15 @@ These values are v2-only. The stable v1 kinds remain unchanged.
 
 ## Artifact Object
 
+This section, [Output Metadata](#output-metadata) and
+[Partial-Result Policy](#partial-result-policy) keep the first project CLI
+design of Phase 8, which the shipped commands superseded: no command writes
+an `artifacts` array or an `output` object in a JSON v2 document, and
+`check --project`'s document has neither. Project `emit-sql`'s documents,
+outputs and write failures are those of
+[Project Invocation](#project-invocation) and
+[Emit-SQL Result](#emit-sql-result).
+
 Every project artifact uses:
 
 ```json
@@ -1197,7 +1206,8 @@ The significant array order is:
   [order of diagnostics](diagnostics.md#order-of-diagnostics) states;
 - `related_locations`: normalized path and source-position order;
 - `cli_errors`: deterministic validation/processing order;
-- `artifacts`: normalized file, source-definition, and backend order.
+- `artifacts`: normalized file, source-definition, and backend order, in
+  the superseded design of [Artifact Object](#artifact-object) only.
 
 Object member order and insignificant JSON whitespace are not compatibility
 guarantees.

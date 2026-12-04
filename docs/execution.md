@@ -718,7 +718,9 @@ and fresh trust, source, value and deployment inputs.
   `compatibility`. `load_bundle(payload, *, expected_pin, accepted_producer,
   accepted_compatibility) -> CompiledQuery` loads exactly the bytes your
   records name. See [Query bundles](#query-bundles). A query that declares
-  parameters has no bundle yet.
+  parameters has a `pietto.compiled-execution.v2` bundle that carries their
+  names, types and reads but no value; a DuckDB or SQLite query exports
+  none.
 - `PostgresAccess(host, port, database, user, password, sslmode="require",
   ca_file=None)` is the explicit connection input; `repr()` and `str()` show
   `password=<redacted>`, and it cannot be pickled or copied. `ca_file` is the
@@ -1975,9 +1977,16 @@ or a successful semantic check alone establishes none of those premises.
   when compiled (`PIE-B1006`), as with `pietto emit-sql --project`.
 - Only the literals of a `bind-safe` query can take other values (see
   [Values](#values)); a `preserve` query always runs with the literal values of
-  its source. Declared parameters (see [Parameters](#parameters)) take
-  `Bool`, `Int`, `Float` and `Text` values only, and only the entry query and
-  its relation lets read them; queries do not pass parameters to each other.
+  its source. Declared parameters (see [Parameters](#parameters)) take the
+  types that each route admits: on PostgreSQL `Bool`, `Int`, `Float`,
+  `Text`, `Decimal`, `Date`, `Timestamp` and `UUID`; on MySQL each but
+  `UUID`, a `Decimal`, `Date` or `Timestamp` read only in its cells; on
+  DuckDB `Int`, `Text`, `Bool` and `Float`, and in a `where` also `Date`,
+  `Timestamp` and `Decimal` ([predicates](spec/duckdb-arrow-route-v1.md#admission));
+  and on SQLite `Int`, `Text`, `Bool` and `Float`
+  ([admission](spec/sqlite-project-v1.md#admission)); only the entry query
+  and its relation lets read them; queries do not pass parameters to each
+  other.
 - A compiled query is a snapshot of the project files `compile_query` read;
   edits take effect with the next `compile_query`, and a bundle keeps the query
   it was exported from.

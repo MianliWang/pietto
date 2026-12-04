@@ -118,10 +118,12 @@ uses at most five passes. An omitted importer receives the Information
 diagnostic described below. Other schema versions retain the command-line
 all-or-nothing project behavior.
 
-A document that is not selected by exactly one configured root is checked as
-the equivalent of `pietto check FILE` against its whole open text. An isolated
-module can therefore show unresolved-import diagnostics until its root is
-configured.
+A document that no configured root selects is checked as the equivalent of
+`pietto check FILE` against its whole open text. An isolated module can
+therefore show unresolved-import diagnostics until its root is configured.
+A document that one root selects gets that root's project check, with its
+open buffer; one that two or more roots select gets only the roots-conflict
+diagnostic below, and one open under several URIs the URI-alias rule below.
 
 ## Documents, paths, and freshness
 
@@ -171,10 +173,12 @@ under other spellings.
 One logical file may not choose a winner among aliases. If multiple configured
 roots select it, or a file that a root selects or publishes diagnostics for is
 open under multiple URIs, each relevant URI receives only the corresponding
-editor-only conflict diagnostic. Its project check then uses disk content
-rather than any competing buffer. A file without such a root has no project
-check: it is checked as its own file under each URI it is open under, each
-with its own diagnostics. Before a previously owned
+editor-only conflict diagnostic. A root's project check reads a selected
+file's buffer when the file is open under exactly one URI, also when another
+root selects it, and its disk content when it is open under two or more
+URIs. A file without such a root has no project check: it is checked as
+its own file under each URI it is open under, each with its own
+diagnostics. Before a previously owned
 URI is replaced by a diagnostic set for the same path, the server clears the
 unowned stale URI first.
 
@@ -193,14 +197,16 @@ project diagnostic with related locations includes ordered
 `relatedInformation` items. Without that capability the field is omitted.
 
 Project loading/configuration errors are not compiler `PIE-*` diagnostics.
-They are editor-only errors formatted as `project error: <kind>: <message>`.
+They are the CLI's input errors, published as
+`project error: <kind>: <message>`.
 They publish at their named file when present, otherwise at `pietto.toml` when
 it exists, otherwise once through `window/showMessage` as
 `Pietto project root <root>: <messages>`.
 
-The following editor-only diagnostics have no `code`, use `source: "pietto"`,
-LSP Error severity `1`, and a zero-length range at the document start unless
-noted otherwise. They do not reserve a `PIE-*` code.
+The following diagnostics have no `code`, use `source: "pietto"`, LSP Error
+severity `1`, and a zero-length range at the document start unless noted
+otherwise. They do not reserve a `PIE-*` code. The first four are
+editor-only messages; the last publishes a CLI input error and is not one.
 
 | Condition | Message |
 | --- | --- |
