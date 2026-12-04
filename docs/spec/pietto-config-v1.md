@@ -33,7 +33,7 @@ number alone does not convert a project.
 | `schema_version` | Mode | Top-level keys | Read by |
 |---|---|---|---|
 | `1` | legacy-flat | `schema_version`, `[sources]` | `check --project` |
-| `2` | explicit modules | `schema_version`, `[sources]` | `check --project`, `emit-sql --project` |
+| `2` | explicit modules | `schema_version`, `[sources]` | `check --project`, `emit-sql --project`, `explain --project`, `fmt --project` |
 | `3` | package root | `schema_version`, `[package]` | no command; set `4` and add an empty `[capability_environment]` to explain it |
 | `4` | package root with a capability environment | `schema_version`, `[package]`, `[capability_environment]` | `explain --project` |
 

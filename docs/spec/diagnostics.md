@@ -493,7 +493,9 @@ FULL JOIN domain and reports unsupported target rules with PIE-B1003.
 These codes belong to `pietto.execution` (see [Execution](../execution.md)).
 From the freeze release `0.2.3` they freeze with its error classes
 ([Errors](../execution.md#errors)): each code keeps its meaning and the class
-that carries it, and a code is never reused for another meaning.
+that carries it on each route and stage, as listed below (an outcome-only
+code is carried by no exception), and a code is never reused for another
+meaning.
 `RequestRejected` (PIE-R1xxx) means nothing connected; it also carries the
 PIE-R2xxx refusals of the checks that `execute()` runs itself: `PIE-R2003` on
 `mysql_rows` and `postgres_adbc`, `PIE-R2001` and `PIE-R2002` of the loaded

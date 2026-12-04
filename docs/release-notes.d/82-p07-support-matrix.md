@@ -9,5 +9,6 @@ and the SQLite 3.53.1 build, the pins and receipts of each execution route,
 the TLS profiles of the PostgreSQL and MySQL routes, and each refused
 form with its code or detail and the page that documents it. It is the
 authority for support claims; the [capability page](../capabilities.md)
-stays a hand-kept snapshot. The page changes no behaviour, code, detail or
-output.
+stays a hand-kept snapshot, of which the `check`, refused and BLOCKED cells
+that the matrix relies on hold as they stand at `0.2.3`. The page changes no
+behaviour, code, detail or output.
