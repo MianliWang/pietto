@@ -143,7 +143,8 @@ Use the layered policy in
 [Workflow Lifecycle Reader And Validation Efficiency v1](spec/workflow-lifecycle-reader-validation-efficiency-v1.md):
 keep dirty-stage checks focused, run one complete review, then run the
 authoritative Python 3.13 validator exactly once. Run generated, golden, and
-package-smoke audits locally only when their owned risk surfaces change.
+package-smoke audits locally only when their owned risk surfaces change, and
+the [native checks](#native-validation) when their input closure changes.
 Natural CI remains the final independent Python 3.12, 3.13 and 3.14 coverage owner.
 The current runtime shards (six per Python) and completion consumers are
 specified by [CI governance](architecture/ci-workload-governance-v1.md); older monolithic
@@ -273,6 +274,72 @@ which Gate 2's arrow-ready run qualifies on this host
 owner-controlled Teach account/scheduler is an execution trust premise;
 returned JSON and hashes bind bytes but do not independently prove execution.
 Natural CI still owns final Python 3.12, 3.13 and 3.14 coverage.
+
+## Native validation
+
+From Phase90's first landing, `main` holds the Rust workspace `rust/` and a
+second build entry, `[tool.maturin]` in `pyproject.toml` beside the default
+`uv_build`, which builds the native wheel (PL.109 (3) and the
+[Phase90 route](phases/phase-90/route.md)). The native checks are:
+
+- `cargo fmt --manifest-path rust/Cargo.toml --all --check`;
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`, run in
+  `rust/` with the features the native wheel builds;
+- the crate graph and the crate policy, `python3 -I scripts/crate_graph.py rust`
+  after `cargo fetch --locked` in `rust/`;
+- the native wheel, `maturin build --release --locked` with maturin installed
+  by hash from `ci/maturin-requirements.txt`, then installed in a clean
+  environment, where `pietto._dispatch.implementation()` is `native` and
+  `pietto emit-sql` runs;
+- the privacy scan, `python -I scripts/privacy_scan.py --base <rev>`, over the
+  lines a candidate adds over `<rev>` and the messages of the commits it adds:
+  it fails on a home-directory path, the Rust sandbox's directory name, an
+  agent's configuration directory, an e-mail address other than the commit
+  identity's or a GitHub or PyPI token, and on CJK text in code and code
+  comments (`rust/`, `src/`, `scripts/`, and `tests/` except the fixtures that
+  are inputs), never in documentation, which may quote the owner in Chinese.
+  A file it allows is named, never matched by a pattern.
+
+`grammar/Pietto.g4` stays the authority of both parsers through two more
+tools. `scripts/gen_parser_tables.py` writes the generated Rust parser tables,
+`rust/crates/pietto-diag/src/generated/pietto_parser.rs`, from the generated
+Python parser: it is their documented generation beside
+`make generate-parser`, and regenerating them must give the same bytes.
+`scripts/dump_parse.py` dumps the generated Python parser's results as the
+oracle, against which the `oracle_parse` test of `pietto-syntax` checks the
+hand-written parser, in development and in natural CI. Gate 2 runs both with
+the native checks. `scripts/privacy_scan.py`, `scripts/dump_parse.py` and
+`scripts/gen_parser_tables.py` land with L1.
+
+Their input closure is `rust/`; the second build entry, with
+`ci/maturin-requirements.txt` and the root `rust-toolchain.toml`;
+`src/pietto/**/*.py`, which the native build hashes into its code identity;
+and the checks' own tools, `scripts/crate_graph.py`,
+`scripts/privacy_scan.py`, `scripts/dump_parse.py` and
+`scripts/gen_parser_tables.py`. As the generated, golden and package checks
+do, they join the one authoritative validation on the integration host, with
+the Rust toolchain that `rust-toolchain.toml` pins and a C/C++ compiler,
+whenever a candidate changes that closure, whether it is a landing, a Python
+repair or a `0.2.x` release batch; a candidate that changes nothing in it runs
+none of them. Natural CI runs every native check but the privacy scan, plus
+every crate's tests on four platforms and the 3.13 partitions on the Linux
+x86-64 native wheel.
+
+The crate graph layers the crates: base crates depend only on base crates,
+compile crates also on compile crates, runtime crates also on runtime crates,
+nothing depends on the shell `pietto-native`, and only the shell depends on
+pyo3. Pietto's own crates forbid `unsafe` except at reviewed FFI sites:
+`pietto-native`, `pietto-winfs` and `pietto-adbc` deny it instead, and each
+site allows it itself with a `SAFETY:` comment. Third-party `unsafe` and
+bundled C/C++ fall under the crate policy: every registry requirement is
+exact; every locked package is a member, a crates.io package with a checksum
+or a vendored crate at `rust/vendor/<name>` with its reviewed patch; and each
+that is not a member has an allowed licence and was published at least 14
+days earlier. No document claims "100% safe Rust".
+
+Rust tests live in their crates, and the cross-implementation conformance
+corpus in `tests/conformance/`. Output of the Rust sandbox enters `main` only
+through Gate 2 and natural CI.
 
 ## Phase-end acquisition consolidation
 

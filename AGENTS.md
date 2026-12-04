@@ -26,10 +26,14 @@ commands, diagnostics, and commit messages in English.
   source and authority ordering, multiplicity, and availability. Do not choose
   arbitrary winners for collisions, omissions, grafts, or cycles.
 - Preserve public CLI/JSON shapes, diagnostic codes and the locked orders, stable SQL
-  output, and the public PostgreSQL emitter unless explicitly authorized.
+  output, and, until `0.3.0`, the public PostgreSQL emitter, unless explicitly
+  authorized.
 - Treat trusted opened bytes, package/dependency identity, generated artifacts,
   and pinned external actions as trust boundaries. Git detects ordinary edits;
   add a digest only when a real cross-boundary consumer needs content identity.
+- Pietto's own crates forbid `unsafe` except at reviewed FFI sites; third-party
+  `unsafe` and bundled C/C++ fall under the crate policy, and no document
+  claims "100% safe Rust".
 
 ## Working rules
 
@@ -52,15 +56,24 @@ commands, diagnostics, and commit messages in English.
   per-slice version or prose pins. New shared helpers are flat
   `tests/_pietto_<area>_*.py`, and tests do not import test modules; the
   Phase72 whole-tree pass left no phase-named helper or test-to-test import.
+  Rust tests live in their crates, and the conformance corpus in
+  `tests/conformance/`.
 - Do not edit generated parser files by hand. Change the grammar and run the
-  documented generation and reproducibility checks.
+  documented generation and reproducibility checks. For the hand-written Rust
+  parser, `grammar/Pietto.g4` stays the authority: change `.g4` first, then
+  the parser; the generated oracle, used only in development and CI, checks
+  that they agree.
 - Use focused tests and Ruff while implementing. Before a normal Gate 2 seal,
   run the authoritative Python 3.13 validation exactly once, each part on a
   runner whose environment record qualifies for the domains that part executes
   ([validation runner acceptance](docs/development.md#validation-runner-acceptance)).
-  Run generated, golden, and package checks when their actual input closure
-  changes; current CI may own independent auxiliary checks as specified by the
-  active dispatch. Publication/Git infrastructure needs a depth-one validation.
+  Run generated, golden, package, and native checks when their actual input
+  closure changes; the native checks (Rust fmt and clippy, the crate graph and
+  crate policy, the native wheel, the privacy scan) join that one validation
+  whenever `rust/`, the second build entry or the `.py` files the native build
+  hashes change ([native validation](docs/development.md#native-validation)).
+  Current CI may own independent auxiliary checks as specified by the active
+  dispatch. Publication/Git infrastructure needs a depth-one validation.
   Natural CI owns final Python 3.12, 3.13 and 3.14 coverage; no runner report
   stands in for it.
 
@@ -100,9 +113,12 @@ abstraction needs a current caller or invariant.
   result.
 - Continuous integration: every lane starts from the latest integration head
   and is rebased onto it again before delivery; a batch gets one Gate 2 and
-  one natural CI.
+  one natural CI. Output of the Rust sandbox enters `main` only through Gate 2
+  and natural CI.
 - Each slice writes its release notes as a fragment in `docs/release-notes.d/`;
-  the release commit assembles the fragments and deletes them.
+  the release commit assembles the fragments and deletes them. A `0.2.x`
+  release commit assembles only `0.2.x` fragments; native-only ones wait for
+  `0.3.0`.
 - A batch audit is one round focused on cross-slice issues; a second round
   runs only after a medium or worse finding. Each slice keeps its independent
   verification.
