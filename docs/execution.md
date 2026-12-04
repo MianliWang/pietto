@@ -1,18 +1,18 @@
 # Execution
 
-**Version:** This document describes the public API of the `0.2.2`
+**Version:** This document describes the public API of the `0.2.3`
 candidate. Release availability is established only when the exact accepted
-files appear on the versioned GitHub pre-release and PyPI `0.2.2` channels.
+files appear on the versioned GitHub pre-release and PyPI `0.2.3` channels.
 The published `0.1.2` distributions select `pyarrow==25.0.1`; the published
 `0.1.3`, `0.1.4`, `0.1.5`, `0.1.6`, `0.1.7`, `0.1.8`, `0.1.9`
 and `0.1.10` distributions select `pyarrow==26.0.0`, and the published
-`0.1.11`, `0.1.12`, `0.2.0` and `0.2.1` distributions and `0.2.2` select `pyarrow==26.0.1`. The published `0.1.5` distributions select
+`0.1.11`, `0.1.12`, `0.2.0`, `0.2.1` and `0.2.2` distributions and `0.2.3` select `pyarrow==26.0.1`. The published `0.1.5` distributions select
 `mysql-connector-python==26.7.0`, `adbc-driver-postgresql==1.12.0` and
 `adbc-driver-manager==1.12.0`; the published `0.1.6`, `0.1.7`, `0.1.8`,
-`0.1.9`, `0.1.10`, `0.1.11`, `0.1.12`, `0.2.0` and `0.2.1` distributions and `0.2.2` select `mysql-connector-python==26.10.0` and
+`0.1.9`, `0.1.10`, `0.1.11`, `0.1.12`, `0.2.0`, `0.2.1` and `0.2.2` distributions and `0.2.3` select `mysql-connector-python==26.10.0` and
 `1.13.0` of both ADBC packages; `0.2.0` added the `execute-duckdb` extra with
-`duckdb==2.0.0`, which `0.2.1` and `0.2.2` keep. This checkout's DuckDB
-maintenance pins `duckdb==2.0.1` (D79.32). The historical `0.1.1` wheel does
+`duckdb==2.0.0`, which `0.2.1` and `0.2.2` keep; `0.2.3` selects the DuckDB
+maintenance's `duckdb==2.0.1` (D79.32). The historical `0.1.1` wheel does
 not provide this surface.
 
 The dependency maintenance of `0.1.11` pins `pyarrow==26.0.1` and
@@ -27,8 +27,9 @@ lifetime of an exported Arrow batch on `postgres_adbc`. They do not rerun
 nested results or the other column types with the new pins; the published
 `0.1.10` evidence is unchanged.
 
-The dependency maintenance after `0.2.2` pins `psycopg[binary]==3.3.9`;
-the published `0.1.11` to `0.2.2` distributions select `3.3.8`. Fresh native
+The dependency maintenance after `0.2.2` pins `psycopg[binary]==3.3.9`,
+which `0.2.3` selects; the published `0.1.11` to `0.2.2` distributions
+select `3.3.8`. Fresh native
 runs on the integration host (Linux x86-64, CPython 3.13.13, the lock's exact
 artifacts) passed the same PostgreSQL 18.6 cases with `3.3.9`: the 18
 CA-verification cells of `postgres_rows` and `postgres_adbc`, bounded
@@ -150,7 +151,7 @@ database execution or supported Windows execution profile.
 
 ## Install
 
-The `0.2.2` distribution exposes `pietto.execution`. Install the extra of the
+The `0.2.3` distribution exposes `pietto.execution`. Install the extra of the
 route you use from PyPI into a fresh virtual environment:
 
 ```bash
@@ -1995,8 +1996,8 @@ or a successful semantic check alone establishes none of those premises.
   environment that built it); there is no migration between versions. The
   identity is read from the installed files at each call, so restart running
   processes after the installed code changes.
-  A bundle or saved-job record made under `0.2.1` or earlier is refused under
-  `0.2.2` by the changed code identity: `load_bundle` refuses such a bundle's
+  A bundle or saved-job record made under `0.2.2` or earlier is refused under
+  `0.2.3` by the changed code identity: `load_bundle` refuses such a bundle's
   records with `PIE-R1005`, and every call given such a `job` but
   `inspect_job` refuses it with `PIE-R1009` and `detail`
   `JOB_COMPATIBILITY`: `save` or `save_recoverable` with that `job`,
@@ -2005,8 +2006,8 @@ or a successful semantic check alone establishes none of those premises.
   preserved; use their matching old environment. Pietto supplies no
   migration or rewrite.
   `0.1.11` changed compiled marks from `(7, 1, 7, 1)` to `(8, 1, 8, 1)`
-  once, and `0.1.12`, `0.2.0`, `0.2.1` and `0.2.2` keep them. Keep
-  `pietto==0.2.1` for its retained bundles and jobs; a new matching
+  once, and `0.1.12`, `0.2.0`, `0.2.1`, `0.2.2` and `0.2.3` keep them.
+  Keep `pietto==0.2.2` for its retained bundles and jobs; a new matching
   environment requires recompilation from source.
   Recompiling does not convert saved results or rerun a query. Reading old
   results follows their separate format, code-identity and trust contract;

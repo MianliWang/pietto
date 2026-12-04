@@ -588,7 +588,7 @@ Two items are documentation, in the
 The other five change what `check`, `check --project` or `emit-sql
 --project` reports, each by its cause, with a test that fails before the
 change. None adds or removes a PIE code or detail or changes a JSON shape;
-the [release-note fragment](../../release-notes.d/81-p03-diagnostic-review.md)
+the [release-note fragment](../../release-notes.md#diagnostics-of-refused-programs-say-what-stops-them)
 lists each change.
 
 | Item | Entry and case | Before | Cause | Change and test |
@@ -1454,7 +1454,7 @@ release-note fragment.
   `last` when their argument reads a `let` name outside a generator, and
   their argument check then reads the argument with the name's value
   written in place. The [release-note
-  fragment](../../release-notes.d/81-p09-let-names-in-aggregate-arguments.md)
+  fragment](../../release-notes.md#let-names-inside-aggregate-arguments)
   gives the forms whose outcome changes; `min` and `max` of a `let` name
   that is their whole argument are P03's and P10's (H3 (2) and (3)).
 - **Routes.** A single file inlines the value: after `let d = qty * 2`,

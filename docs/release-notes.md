@@ -4,3 +4,2953 @@ The notes of each release from the freeze release `0.2.3` start below,
 the newest first. The notes of `0.1.2` to `0.2.2`, published before the
 Phase82 freeze, are in the [archive](release-notes-archive.md), unchanged,
 with every heading and anchor.
+
+## The 0.2.x freeze public alpha release notes — 0.2.3
+
+**Status:** These notes cover `0.2.3`, the freeze release of the `0.2.x`
+line. It is still a public alpha: the package keeps the
+`Development Status :: 2 - Pre-Alpha` classifier. Its package code is
+that of the `0.2.x` freeze but for its version. From `0.2.3` a later
+`0.2.x` release changes only what the
+[compatibility policy](spec/compatibility-policy-v1.md) allows, and the
+[support matrix](spec/support-matrix-v1.md) states what is supported and
+on which receipt. Publication requires the accepted wheel and sdist on
+GitHub and PyPI and the annotated `v0.2.3` tag. The compiler and CLI are
+qualified on CPython 3.12, 3.13 and 3.14 for Linux x86-64, and they are
+compile-only on Windows x86-64 with CPython 3.12 and 3.13; macOS, Linux
+aarch64 and other platforms are not verified.
+
+### Breaking changes and repairs against 0.2.2
+
+These changes against `0.2.2` can change what a program, a script or an
+environment that worked with `0.2.2` gets. The correctness and fail-open
+repairs among them are listed here, as the compatibility policy lists such
+[repairs](spec/compatibility-policy-v1.md#correctness-and-fail-open-repairs),
+and each change of public SQL among them was authorized as an item of its
+own. To keep the behaviour of `0.2.2`, pin that exact version, for example
+`pip install "pietto==0.2.2"`, or
+`pip install "pietto[execute-postgres]==0.2.2"` with an extra, or
+`pietto==0.2.2` in a requirements file. Recompiling, reading saved results
+and running again stay separate, as the upgrading steps below describe.
+
+- **Compiled bundles and saved jobs** made under `0.2.2` or earlier are
+  refused under `0.2.3`, as with every release: `load_bundle` refuses such
+  a bundle with PIE-R1005, and every call given such a saved job but
+  `inspect_job` refuses it with PIE-R1009 `JOB_COMPATIBILITY`. That
+  refusal, not a misreading, is what the contract promises, provided every
+  process that imported Pietto restarts after the installed code changes.
+  Pietto neither migrates nor rewrites them: keep an exact `pietto==0.2.2`
+  environment for retained `0.2.2` bundles and saved jobs, or recompile
+  from source. See
+  [The Python API contracts leave alpha](#the-python-api-contracts-leave-alpha).
+- **Joined aggregates that could count a row twice are refused.** In an
+  EXPLICIT_MODULES project `0.2.2` keyed the rows of a grouped query by
+  its first outputs, as many as its GROUP BY items. A query that selects
+  one GROUP BY key under two names beside another key, as
+  `select: k = key, j = key, grp` under `group by: key, grp`, was so keyed
+  by `k` and `j`, although it has a row per `key` and `grp`. An aggregate
+  over a JOIN whose `on` matches both names, as `count(l.id)` after
+  `inner join l on l.key == m.k and l.key == m.j` over a reader `m` of
+  that query, checked, and `emit-sql --project` wrote VERIFIED SQL that
+  counts each `l` row once for each `grp` of its key. Such an aggregate is
+  now refused with PIE-S2333, as a single file refuses it with PIE-S2381.
+  A grouped query is now keyed by its GROUP BY items; many forms whose rows
+  do not repeat keep checking through the keys that the subsections after
+  it add, and the SQL of every query that emitted before and still checks
+  is unchanged. A bind-safe query that `0.2.2` accepted so, and that now
+  checks only because a WHERE `Float(x) == c` fixes a key, refuses at
+  `execute(values=...)` a value of `c` from 2**53 in magnitude with
+  PIE-R1004 `BINDING_INVALID` before any connection, where `0.2.2` bound
+  it on PostgreSQL. See
+  [A grouped query is keyed by its GROUP BY items](#a-grouped-query-is-keyed-by-its-group-by-items),
+  whose example this is, and
+  [the WHERE forms that fix a key](#a-where-that-fixes-a-key-by-a-text-literal-a-float-cast-or-not-x--c-and-a-readers-own-where-leave-a-projects-key).
+- **A `Float` `==` an `Int` or `Decimal` key no longer matches the key**,
+  a correctness repair. From 2**53 on one `Float` equals two such keys, so
+  an aggregate over the `Float` side of such an `on` could read a row
+  twice: with customers 2**53 and 2**53 + 1 and one order whose
+  `customer_ref` is 2**53, the SQL that `0.2.2` emits counts that order
+  twice on PostgreSQL 18.6. Such an aggregate, and one with
+  an `Any` field on either side, is now PIE-S2381 at `check` and
+  `emit-sql` of a single file, which wrote SQL for PostgreSQL and MySQL
+  before, and PIE-S2333 at `check --project`; `explain --project` of such
+  a project now fails with exit code 1. See
+  [the `Float` key repair](#a-float--an-int-or-decimal-key-no-longer-matches-the-key).
+- **MySQL source refusals of Pietto's reader.** On `mysql_rows`, a source
+  that Pietto's own reader refuses as the attempt opens, with the cause
+  `ViewSourceError`, now raises `AttemptFailed` with PIE-R2007
+  (`SOURCE_QUALIFICATION`) and the reader's word as the detail, or with
+  PIE-R3004 (`RESOURCE_LIMIT`) for one of six fixed bounds, where `0.2.2`
+  reported PIE-R3003 with no detail; the bounds on the number of tables
+  and views and on the size of their `SHOW CREATE` text are PIE-R3004
+  where they were PIE-R3999. See
+  [MySQL source refusals](#mysql-source-refusals-of-piettos-reader-are-pie-r2007-or-pie-r3004).
+- **DuckDB 2.0.1.** The `execute-duckdb` extra installs `duckdb==2.0.1`,
+  and `execute(route="duckdb_arrow")` refuses an environment that keeps
+  DuckDB `2.0.0` with PIE-R2002 before any statement; reinstall with the
+  extra, for example `pip install -U "pietto[execute-duckdb]"`. A DuckDB
+  emission contract that names release `2.0.0` is BLOCKED with PIE-B1003
+  `target_release_not_reviewed` by `emit-sql --project --dialect duckdb`,
+  `compile_sql` and `compile_query`: write `2.0.1` in the contract. The
+  DuckDB SQL is unchanged. See [DuckDB 2.0.1](#duckdb-arrow-route--duckdb-201).
+- **Single-file MySQL `Timestamp` values are `DATETIME(6)`.** Each
+  `date_trunc` of a `Timestamp` is cast to `DATETIME(6)`, and a read of a
+  `Timestamp` constant or `--set` value whose fractional seconds are zero
+  is written with six fractional digits, as
+  `TIMESTAMP '2024-01-31 08:30:00.000000'`. The column of such a value,
+  or of a value computed from it such as its `min` or `max`, is a
+  `DATETIME(6)` where it was a `DATETIME`, and MySQL prints it with six
+  fractional digits; the values are the same. See
+  [`date_trunc`](#single-file-mysql-date_trunc-of-a-timestamp-is-datetime6)
+  and [constants](#single-file-mysql-timestamp-constants-are-datetime6).
+- **MySQL `nullif` of `Timestamp` values**, a correctness repair, is
+  written `CAST(CAST(NULLIF(a, b) AS CHAR) AS DATETIME(6))` in single
+  files and projects. Its column was a `VARCHAR(26)`, and `hour`,
+  `minute`, `date_of`, `year`, `month`, `day` and `date_trunc` of it, and
+  its comparison with a field, read it rounded to the second, so they
+  could be wrong for a value with fractional seconds; the execution reader
+  refused such a column of a project query. Under a declared
+  `resource_limits.sql_bytes` at least the length of a MySQL project
+  query's `0.2.2` SQL and below that of its new SQL, such a query that
+  `0.2.2` verified is BLOCKED with PIE-B1007 `sql_byte_limit`. See
+  [`Timestamp` `nullif`](#mysql-nullif-of-timestamp-values-keeps-its-type-and-value).
+- **Single-file MySQL `nullif` of `Date` values**, a correctness repair,
+  is written `CAST(CAST(NULLIF(a, b) AS CHAR) AS DATE)`. Its column was a
+  `VARCHAR(10)`, and its `year`, its `date_trunc` by year or month, its
+  `add_months` and its comparison with a field were wrong for a date of
+  the years 1 to 99, and the `date_trunc`s and `add_months` were NULL for
+  the years 100 to 999. See
+  [`Date` `nullif`](#single-file-mysql-nullif-of-date-values-keeps-its-type).
+- **Single-file MySQL `year`** is written `CAST(YEAR(x) AS SIGNED)`, as
+  MySQL project SQL writes it. Its column is a signed `BIGINT` where it
+  was MySQL's `YEAR` or an unsigned integer, so a CREATE TABLE AS keeps a
+  year outside 1901 to 2155 and `year(day) - 3000` returns its negative
+  value where MySQL failed. See
+  [`year`](#single-file-mysql-year-is-a-signed-integer).
+- **MySQL project `count` of a `Float` operation** in E4B's cells is
+  written with its argument under `CASE WHEN TRUE THEN e END`, so the
+  `COUNT((-x))` of a nullable `Float` field is
+  `COUNT(CASE WHEN TRUE THEN (-x) END)`, with the same count. MySQL could
+  count a row without computing an argument that leaves binary64, where
+  PostgreSQL fails the statement; now it fails it too. Project JSON v2
+  gives such an argument the `syntax` roles `aggregate_evaluate_open` and
+  `aggregate_evaluate_close`. Under a declared `resource_limits.sql_bytes`
+  at least the length of its `0.2.2` SQL and below that of its new SQL,
+  such a `count(-x)` that `0.2.2` verified is BLOCKED with PIE-B1003
+  `unary_sign_requires_int_operand`. See
+  [MySQL `count`s](#mysql-project-count-of-a-float-operation-computes-its-argument).
+- **`min` and `max` of a `let` in a `schema_version = 1` project**, a
+  fail-open repair. Its check now types such a call in a relation without
+  GROUP BY as an aggregate, as a single file does: a projection without an
+  aggregate beside it, as `z = amount` beside `m = max(w)`, which passed
+  in `0.2.2`, is PIE-S2312, and an expression over it reports its errors
+  and warnings, as `max(w) + "a"` (PIE-S2105). See
+  [`min` and `max` of a `let`](#min-and-max-of-a-let-name-in-single-files).
+- **CLI stdout on Windows.** The line ends that the CLI writes to stdout
+  are LF on Windows, in text and JSON format alike, where they were CRLF.
+  stderr keeps CRLF there, and `fmt` and `migrate` keep the source's line
+  endings; `--output` files and stdout on other platforms are unchanged.
+  See [Windows support](#windows-support-for-the-cli-and-piettocompiler).
+- **`pietto fmt --check`** may report a file that `0.2.2` accepted as
+  formatted, such as one with `def f(x:Int)`, `a+b` or `Text(max = 255)`,
+  since `fmt` now normalizes the spaces inside a line. Run
+  `pietto fmt --write`, or `pietto fmt --write --project ROOT`, once after
+  upgrading; the program does not change. See
+  [`fmt`](#fmt-normalizes-the-spaces-inside-a-line).
+- **Diagnostics of programs that stay refused.** Some programs that are
+  refused in both releases get other codes, details, locations or a
+  different number of diagnostics, and scripts that compare them must
+  follow. `check --project` reports `min` or `max` of a `let` of a type
+  they refuse with PIE-S2314 at the call instead of PIE-S2333; `round` of
+  an aggregate that is refused, or of a name that is no field, no longer
+  adds PIE-S2104; and a project JOIN relation whose `let:` or WHERE is
+  refused also reports the errors of its later clauses
+  ([refused programs](#diagnostics-of-refused-programs-say-what-stops-them),
+  [`round`](#round-of-a-name-that-is-no-field-reports-that-names-error-alone),
+  [JOIN relations](#a-project-join-relation-is-checked-past-a-refused-where-or-let)).
+  At the start of a file, a line that only looks like a header line gets
+  a PIE-P1000 that names its first word, and a file whose first line
+  starts no declaration may get more or fewer syntax errors after it
+  ([the header rule](#the-header-rule-leaves-the-grammar)). Refused `let`
+  names in aggregate arguments and under GROUP BY report other codes
+  ([aggregate arguments](#let-names-inside-aggregate-arguments),
+  [grouped `let`s](#a-let-that-renames-a-grouped-field-can-be-selected)),
+  and SQLite project refusals have new details and suggestions
+  ([JOINs](#joins-in-sqlite-projects-alpha),
+  [arithmetic](#sqlite-project-mode--range-proved-int-arithmetic-alpha),
+  [windows](#windows-in-sqlite-projects-alpha)). No PIE code is added or
+  retired.
+
+### Highlights
+
+`0.2.3` is the freeze release: the public contracts that `0.2.2` left in
+alpha are frozen within `0.2.x`, and the pages below state what a later
+`0.2.x` release may change. The subsections below give each change from
+`0.2.2` and its limits; the notes of `0.1.2` to `0.2.2` are in the
+[archive](release-notes-archive.md).
+
+- **The freeze.** The [compatibility policy](spec/compatibility-policy-v1.md)
+  states what a later `0.2.x` release may change and what stays, and the
+  [support matrix](spec/support-matrix-v1.md) states each platform,
+  interpreter, target and surface with the receipt it rests on.
+  `pietto.compiler`, the project relation-column document, the compile,
+  bundle, execute and error names of `pietto.execution` with its PIE-R
+  codes, `pietto.interop` with the Arrow result format, the protocol of
+  `pietto lsp` and the SQLite and DuckDB emission leave alpha, and the
+  diagnostic codes freeze with their locked orders. The `duckdb_arrow` and
+  `sqlite_file` routes, the saved-result, relay, job and R2 names and the
+  editor features of `pietto lsp` stay alpha, each under the change clause
+  of its page. See
+  [the Python API contracts](#the-python-api-contracts-leave-alpha),
+  [diagnostics and `pietto lsp`](#what-freezes-in-diagnostics-and-pietto-lsp),
+  [`pietto.interop`](#piettointerop-and-the-result-format-are-frozen) and
+  [the compatibility policy](#the-compatibility-policy).
+- **CPython 3.14.** The compiler and CLI are verified with CPython 3.14 on
+  Linux x86-64, beside 3.12 and 3.13, and the package declares the 3.14
+  classifier; there its extras, the SQLite build, `save` and R2 are stated
+  only as measured. On 3.14 the help, usage and usage errors of `pietto`
+  stay plain text when the environment or a terminal asks argparse for
+  colour, and `compile_sql` and `compile_all_sql` return their documents
+  when stdout is closed. See [CPython 3.14](#cpython-314).
+- **Windows, compile-only.** The CLI and `pietto.compiler` are supported on
+  Windows x86-64 with CPython 3.12 and 3.13; no execution route, saved
+  result, job or extra is claimed there.
+  `emit-sql --project ROOT --all --output DIR` writes its directory there
+  with CPython 3.12.4 or later. See
+  [Windows support](#windows-support-for-the-cli-and-piettocompiler).
+- **SQLite's second tier.** SQLite projects emit INNER and LEFT JOINs of
+  `sqlite.table` sources, which the `sqlite_file` route (alpha) runs,
+  range-proved `Int` arithmetic and windows over one source read without
+  `group by`, each qualified on the measured SQLite 3.53.1 build under
+  CPython 3.13.13 and 3.12.13 on Linux x86-64. See
+  [JOINs](#joins-in-sqlite-projects-alpha),
+  [the route](#joins-on-the-sqlite_file-route-alpha),
+  [arithmetic](#sqlite-project-mode--range-proved-int-arithmetic-alpha) and
+  [windows](#windows-in-sqlite-projects-alpha).
+- **JOIN facts.** In an EXPLICIT_MODULES project, `check` and a compiled
+  bundle's replay derive the keys of the queries that a JOIN reads by one
+  law: a grouped query is keyed by its GROUP BY items, a `let` that renames
+  a key keeps it, a relation of at most one row is keyed by no column, a
+  GROUP BY key that WHERE or HAVING fixes leaves the key, and an `on`
+  matches the keys of every query a JOIN reads. Aggregates over such JOINs
+  that `0.2.2` refused now check, and `compile_query` compiles queries
+  whose replay `0.2.2` refused. See
+  [compiled JOIN facts](#compiled-bundles-rebuild-join-facts-as-check-derives-them)
+  and the subsections from
+  [grouped query keys](#a-grouped-query-is-keyed-by-its-group-by-items) to
+  [a repeated GROUP BY key](#a-having-over-a-repeated-group-by-key-emits-sql).
+- **`let` names.** An aggregate reads a `let` name inside its argument as
+  the name's value, a single file accepts `min` and `max` of a `let` name,
+  and a grouped relation can select a `let` that renames a field it groups
+  by. See [aggregate arguments](#let-names-inside-aggregate-arguments),
+  [`min` and `max`](#min-and-max-of-a-let-name-in-single-files) and
+  [grouped `let`s](#a-let-that-renames-a-grouped-field-can-be-selected).
+- **MySQL `count`s of E4B's operations.** MySQL projects emit a `count` of
+  each `Float` operation of E4B's cells, beside GROUP BY keys that are
+  fields and under a WHERE of one comparison, which `0.2.2` refused. See
+  [MySQL `count`s](#mysql-project-count-of-a-float-operation-computes-its-argument).
+- **Repairs.** `save`, `save_recoverable`, `recover` and `relay_live`
+  return where a failed coordinator made them wait forever
+  ([job coordinator](#a-failed-job-coordinator-ends-its-attempt-instead-of-waiting-forever));
+  `check --project` no longer ends with a traceback for a `string_agg`
+  over JOIN rows of a value that reads no field
+  ([`string_agg`](#string_agg-over-join-rows-of-a-value-that-reads-no-field))
+  or for an aggregate over a JOIN onto a query that reads a grouped query
+  ([grouped readers](#aggregates-over-a-join-onto-a-query-that-reads-a-grouped-query));
+  and project emission writes an INNER JOIN whose `on` null tests prove
+  its fields non-null
+  ([null tests](#an-inner-joins-on-null-tests-narrow-in-projects-as-in-a-single-file))
+  and a `having` over a repeated GROUP BY key
+  ([`having`](#a-having-over-a-repeated-group-by-key-emits-sql)), which
+  `0.2.2` refused.
+- **Editor.** `pietto lsp` continues after an internal error and reports
+  the overlap of project roots nested through a symbolic link. See
+  [internal errors](#editor-sessions-that-outlive-any-internal-error) and
+  [linked roots](#editor-project-roots-nested-through-a-symbolic-link).
+- **Faster `import pietto.execution`.** See
+  [the import](#faster-import-piettoexecution).
+
+### Upgrading from 0.2.2
+
+- **Source.** `0.2.3` retires no spelling, and the retired header words
+  `pietto`, `mode`, `dialect`, `encoding`, `loose`, `checked` and `strict`
+  are now ordinary names. A program that a breaking change above refuses
+  must change as its subsection says, and where `pietto fmt --check` runs,
+  run `pietto fmt --write` once.
+- **Nesting bounds.** Three bounds now hold on every interpreter, where
+  the interpreter decided the depth before: an emission contract nested
+  deeper than 128 levels is refused with the nesting reason, also when it
+  is not valid JSON; a saved-job row nested deeper than 32 levels, which
+  only a damaged or edited `store.sqlite` holds, is refused as a row that
+  is not JSON is; and `pietto lsp` answers a message body nested deeper
+  than 1000 levels with `-32700`. See
+  [contracts and saved-job rows](#emission-contracts-and-saved-job-rows-nested-too-deeply),
+  [other saved-job rows](#other-saved-job-rows-nested-too-deeply) and
+  [editor messages](#editor-messages-nested-more-than-1000-deep).
+- **SQL text changes.** The MySQL changes above are the changes of SQL
+  that `0.2.2` emitted that these notes list; elsewhere a subsection adds
+  SQL only for statements that `0.2.2` refused. None of the golden files
+  changes. In project JSON v2 the MySQL `count`s above gain the `syntax`
+  roles `aggregate_evaluate_open` and `aggregate_evaluate_close`
+  ([project JSON v2](spec/project-cli-json-v2.md)).
+- **Programs refused before.** The subsections list the forms that now
+  check or emit: aggregates over JOINs whose keys the JOIN facts prove,
+  `let` names in aggregate arguments, `min` and `max` of a `let` name and
+  grouped `let` selections, SQLite JOINs, arithmetic and windows, MySQL
+  `count`s of E4B's operations, an INNER JOIN's `on` null tests in
+  projects and a `having` over a repeated GROUP BY key.
+- **Execution.** The `execute-postgres` extra installs
+  `psycopg[binary]==3.3.9`, and `postgres_rows` refuses an environment
+  that keeps `3.3.8` with PIE-R2002 before connecting; `interop-numpy`
+  installs `numpy==2.5.5`, and `to_numpy` with `2.5.4` is expected to run
+  but is no longer qualified; `execute-duckdb` installs `duckdb==2.0.1`,
+  as above. Upgrading `pietto` alone leaves an extra's packages in place,
+  so reinstall with each extra, for example
+  `pip install -U "pietto[execute-postgres]"`. The `sqlite_file` route
+  runs SQLite JOINs and windows, and a statement that joins sources and
+  aggregates first checks each declared `unique(...)` key of each source
+  (PIE-R2007 `SQLITE_SOURCE_UNIQUE`). The DuckDB session reads back the
+  setting `logging_sink`, which DuckDB `2.0.0` named `logging_storage`.
+  See [Psycopg and NumPy](#dependency-maintenance-psycopg-339-and-numpy-255).
+- **Dependencies.** The package's classifiers add CPython 3.14 and name
+  `Operating System :: POSIX :: Linux` and
+  `Operating System :: Microsoft :: Windows` in place of
+  `Operating System :: OS Independent`; `requires-python` stays `>=3.12`,
+  and the core install's requirements are unchanged. The development lock
+  updates `packaging` from 26.3 to 26.4 and `ruff` from 0.17.5 to 0.17.6.
+- **Compiled bundles and saved jobs.** See the breaking changes above:
+  recompile from source, and restart each process that imported Pietto
+  once `0.2.3` is installed. Reading saved results follows their own
+  format, code-identity and trust contract, and running again is a new
+  database execution; recompiling does neither.
+- Tools that compare exact diagnostics or JSON should update their
+  expected diagnostics of the refused programs above, the SQLite details
+  and suggestions, the MySQL SQL above and its new `syntax` roles. From
+  `0.2.3`, diagnostic codes, severities, locations and the locked orders
+  stay within `0.2.x`, while the texts of diagnostics may change.
+- From `0.2.3`, a later `0.2.x` release changes only what the
+  [compatibility policy](spec/compatibility-policy-v1.md) allows; the
+  surfaces it names [alpha](spec/compatibility-policy-v1.md#alpha-surfaces)
+  change under the clauses of their pages.
+
+### MySQL source refusals of Pietto's reader are `PIE-R2007` or `PIE-R3004`
+
+On the `mysql_rows` route, when Pietto's own MySQL source reader refuses
+a source as the attempt opens, entering the handle that `execute()` returns
+now raises `AttemptFailed` with the refusal's word as the detail:
+`PIE-R3004` (`RESOURCE_LIMIT`) with one of the six words of the reader's
+fixed bounds below, as PostgreSQL's and SQLite's source limits are, and
+`PIE-R2007` (`SOURCE_QUALIFICATION`) for every other refusal with the
+cause `ViewSourceError`. Among the latter are:
+
+- a source view, or a view that such a view reads, that MySQL records under
+  another `character_set_client` or `collation_connection` than `utf8mb4`
+  and `utf8mb4_0900_bin` (`MYSQL_VIEW_LEXICAL_CONTEXT`), or whose text lies
+  outside the profile the reader admits (another `MYSQL_VIEW_` word, such as
+  `MYSQL_VIEW_UNQUALIFIED_CALL` for a call of a function other than
+  `current_user()`);
+- a base table among the sources, or read by such a view, with a `VIRTUAL`
+  generated column (`MYSQL_SOURCE_READ_TIME_GENERATED`);
+- parentheses or expressions in a view's text nested deeper than the reader
+  parses, such as more than 48 nested parentheses
+  (`MYSQL_VIEW_NESTING`, which also names an unbalanced parenthesis).
+
+The fixed bounds are more than 128 tables and views among the sources and
+the objects that their views read (`MYSQL_VIEW_OBJECT_LIMIT`), more than
+262,144 bytes of their `SHOW CREATE` text (`MYSQL_VIEW_DEFINITION_SIZE`), a
+view text of more than 32,768 tokens (`MYSQL_VIEW_TOKEN_LIMIT`), more than
+1,024 relation references in one view or in all of them
+(`MYSQL_VIEW_EDGE_LIMIT`), a view's syntax tree beyond the reader's depth or
+size bound (`MYSQL_VIEW_RESOURCE_LIMIT`), and invocation paths through the
+views beyond its depth or count bound (`MYSQL_VIEW_SECURITY_LIMIT`). Two
+other bounds of depth take the code of another refusal that their word also
+names: nesting deeper than the reader parses is `PIE-R2007` with
+`MYSQL_VIEW_NESTING`, as above, and a table or view that the reader
+reaches more than 48 levels below a source is `PIE-R3999` with
+`MYSQL_VIEW_DEPENDENCY_CYCLE`, the word of a cycle among views. The reader
+reads each view once, on the first path that reaches it, so a table or view
+that only a later path puts that deep, under a view already read on a
+shorter path, is bounded only by `MYSQL_VIEW_SECURITY_LIMIT`, `PIE-R3004`.
+
+- Breaking: `0.2.2` reported each refusal with the cause `ViewSourceError`
+  as `PIE-R3003` (`SERVER_ERROR`, the server or the open connection
+  reported an error) with no detail, although the server reported none; it
+  is now `PIE-R2007` with its word, or `PIE-R3004` with one of the six
+  words of a fixed bound.
+- Breaking: `0.2.2` reported the bounds on the number of tables and views
+  and on the size of their `SHOW CREATE` text, which the attempt checks as
+  it reads the definitions, with the cause `ExecutionError`, as `PIE-R3999`
+  (`ATTEMPT_UNCLASSIFIED`) with the words `MYSQL_VIEW_OBJECT_LIMIT` and
+  `MYSQL_VIEW_DEFINITION_SIZE`; they are now `PIE-R3004` with the same
+  words.
+- Unchanged: the attempt fails at the same point, with the phase
+  `admission` and the same cause; only the code, its category and the
+  detail change. When the attempt's deadline has passed, `PIE-R3001` still
+  wins, now with the reader's word as its detail. A source refused with
+  another cause or word keeps its code, such as a MyISAM table, `PIE-R3999`
+  with the detail `MYSQL_SOURCE_ENGINE`, or a table or view that the
+  reader reaches more than 48 levels below a source, `PIE-R3999` with
+  `MYSQL_VIEW_DEPENDENCY_CYCLE`. `save` and `save_recoverable` still end
+  such an attempt with `terminal` `FAILED` and no public code.
+
+Compatibility: these outputs of `execute()` on `mysql_rows` change:
+
+| Code or output | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-R2007 `SOURCE_QUALIFICATION` | a refusal of the reader with the cause `ViewSourceError` and a word other than the six of the fixed bounds, such as `MYSQL_VIEW_LEXICAL_CONTEXT`, `MYSQL_VIEW_UNQUALIFIED_CALL`, `MYSQL_SOURCE_READ_TIME_GENERATED` or `MYSQL_VIEW_NESTING` for nesting deeper than the reader parses | `PIE-R3003`, no detail | `PIE-R2007` with the word |
+| PIE-R3004 `RESOURCE_LIMIT` | a view beyond a fixed bound of the reader, with the cause `ViewSourceError` (`MYSQL_VIEW_TOKEN_LIMIT`, `MYSQL_VIEW_EDGE_LIMIT`, `MYSQL_VIEW_RESOURCE_LIMIT`, `MYSQL_VIEW_SECURITY_LIMIT`) | `PIE-R3003`, no detail | `PIE-R3004` with the word |
+| PIE-R3004 `RESOURCE_LIMIT` | more than 128 tables and views, or more than 262,144 bytes of their `SHOW CREATE` text, with the cause `ExecutionError` (`MYSQL_VIEW_OBJECT_LIMIT`, `MYSQL_VIEW_DEFINITION_SIZE`) | `PIE-R3999` with the word | `PIE-R3004` with the word |
+| PIE-R3001 `DEADLINE` | such a refusal with the cause `ViewSourceError` after the attempt's deadline has passed | no detail | the word as the detail |
+
+No diagnostic code is added and no JSON shape changes.
+
+[MySQL rows](execution.md#mysql-rows) now states the requirements that
+the reader checks and its fixed bounds. A view among a query's sources, or
+read by one, must be created or replaced after
+`SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin`, since MySQL keeps the
+creating session's values with the view; the `mysql` client started with
+`--default-character-set=utf8mb4` creates views under
+`utf8mb4_0900_ai_ci`, also on a server started with
+`--collation-server=utf8mb4_0900_bin`. A table among a query's sources, or
+read by such a view, must not have a `VIRTUAL` generated column; a `STORED`
+one is admitted.
+
+### Native SQLite, storage and R2 cells in natural CI
+
+Natural CI gains one Linux job, `Qualified 3.13`, which needs no other job
+and which no job needs. It runs on the CPython 3.13.13 that uv installs,
+which links the measured SQLite `3.53.1` build, in one locked environment
+with the `arrow` extra. There it runs every test file that applies the
+storage class or the SQLite class with both classes declared `qualified`,
+so a drifted interpreter, SQLite build or filesystem fails the job instead
+of taking the refusal, and it admits only the skips it lists. Its temporary
+roots are on an ext4 filesystem of its own, a sparse image loop-mounted
+read-write, because the hosted runner mounts its root filesystem
+`nobarrier`, which the job store's storage profile refuses. It then runs
+the `param_r2` shape of the joint acceptance on `postgres_rows` and
+`postgres_adbc` against the pinned PostgreSQL 18.6 image. This is CI
+evidence only: no capability, platform or support claim changes
+([CI workload governance](architecture/ci-workload-governance-v1.md)).
+
+### JOINs on the `sqlite_file` route (alpha)
+
+The `sqlite_file` route now runs a SQLite project statement that joins
+`sqlite.table` sources, over one caller's file. See
+[SQLite project mode](spec/sqlite-project-v1.md#attempt).
+
+- Each source table that the statement reads passes every check that one
+  source passes, in the attempt's one read transaction: its object,
+  columns, indexes and integrity, its row limit and the domain of each
+  value. The authorizer allows the reads of each source's contract
+  columns.
+- A statement that joins sources and aggregates first checks each
+  declared `unique(...)` key of each source, as the verified plan keeps it,
+  with one bounded scan that compares as Pietto's `==` does: `Text` by its
+  bytes, also on a `COLLATE NOCASE` column, and `-0.0` equal to `0.0`. A
+  duplicate key fails the attempt with PIE-R2007 `SQLITE_SOURCE_UNIQUE`
+  before the statement runs, since it would make the JOIN repeat rows that
+  the aggregate then counts again. A JOIN that does not aggregate is not
+  scanned.
+- Such a statement reads its result only up to the first batch that crosses
+  `max_rows`, `max_bytes` or `batch_bytes`, which delivery then refuses
+  with PIE-R3004, so a JOIN's fan-out cannot fill memory beyond the limits
+  and one batch. An error that only a later row would raise may then not be
+  seen. Each row read passes the result check as it is read, so a
+  PIE-R3005 `SQLITE_RESULT_CHECK` of such a statement has the phase
+  `query`, not `result`. A statement over one source runs as before.
+
+Compatibility: the route runs a statement over one source as before, and
+`0.2.2` refused every statement that joins sources.
+
+Known limitations:
+
+- The route over a JOIN is qualified by native cells on the measured
+  SQLite library, under CPython 3.13.13 and 3.12.13 on Linux x86-64; it
+  writes no SQL of its own, so no PostgreSQL replay reaches it.
+- A statement that joins sources and aggregates checks every declared
+  `unique(...)` key of each source, so a file that breaks a key the
+  statement does not use is refused too.
+
+### JOINs in SQLite projects (alpha)
+
+`pietto emit-sql --project ... --dialect sqlite`, `compile_sql`,
+`compile_all_sql` and `compile_query(dialect="sqlite")` now write INNER and
+LEFT JOINs of `sqlite.table` sources. See
+[SQLite project mode](spec/sqlite-project-v1.md#admission).
+
+- `inner join x on ...` and `left join x on ...` of a source bound by
+  `let x = source`, a self-join included, one after another. An `on` is
+  one or more equalities joined with `and`, each of a field of the joined
+  source and a field of an earlier input, the two of one type, `Int`,
+  `Text` or `Bool`.
+- After the JOINs, `where`, `select`, `group by`, `having`, `order by` and
+  `limit` read the fields of every input as they read one source's; an
+  aggregate over rows that a JOIN may repeat stays refused by `check`
+  (PIE-S2333), as on every target.
+- Each input has its own alias, `s0`, `s1`, ... in input order, and each
+  `Text` equality writes `COLLATE BINARY`, so a `COLLATE NOCASE` key column
+  still matches by its bytes. A LEFT JOIN's right fields are nullable in
+  the result, and each column that reads a field names the `join_port` of
+  its input.
+
+New refusal: `sqlite_join_not_admitted` (PIE-B1003) for a RIGHT, FULL,
+CROSS or asof JOIN, a JOIN to a table, query or relation `let`, a
+relationship match, or any other `on`.
+
+Compatibility: PostgreSQL, MySQL and DuckDB SQL bytes, contracts and
+diagnostics are unchanged, and so are a statement's bytes over one source.
+Against `0.2.2`, which refused every JOIN of `sqlite.table` sources, these
+outputs change:
+
+- A statement with an INNER or LEFT JOIN of sources, which `0.2.2` refused
+  with `sqlite_relation_shape_not_admitted` and with the other rules that
+  its clauses broke, such as `sqlite_source_count_not_admitted`, is now
+  emitted, or reports only the rules it breaks, such as
+  `sqlite_join_not_admitted` at the JOIN.
+- A RIGHT, FULL or CROSS JOIN of two sources, which `0.2.2` refused with
+  `sqlite_relation_shape_not_admitted` and `sqlite_source_count_not_admitted`,
+  now reports `sqlite_join_not_admitted` alone, at the JOIN.
+- A JOIN to a table or query still reports
+  `sqlite_relation_shape_not_admitted`, now at that JOIN rather than at an
+  earlier JOIN of sources, and also `sqlite_join_not_admitted` there. Such
+  a statement no longer reports `sqlite_source_count_not_admitted` or the
+  rules 9, 9b and 10 to 13 that read fields, such as
+  `sqlite_expression_not_admitted` and `sqlite_order_not_admitted`.
+- The suggestions of `sqlite_relation_shape_not_admitted` and
+  `sqlite_source_count_not_admitted` change for every statement they refuse,
+  and scripts that match their text must follow. They now read `SQLite
+  emission admits one source read, or INNER and LEFT JOINs of sources, with
+  where, group by, having, order by, limit and select, and windows over one
+  source read without group by; qualify, distinct, set operations, relation
+  lets and reads of another table or query are not available on SQLite` and
+  `read one sqlite.table source, or join sqlite.table sources`.
+
+Known limitations:
+
+- These forms are qualified on the measured SQLite library of the first
+  tier, release `3.53.1` with its source id and compile options, under
+  CPython 3.13.13 and 3.12.13 on Linux x86-64, by native cells and a
+  PostgreSQL replay of their bytes; no other build or platform is
+  qualified.
+- An INNER or LEFT JOIN on a `Bool` key has native cells only, since
+  PostgreSQL project emission refuses every `Bool` comparison.
+- A `Float` key and a window over joined rows are not available on SQLite.
+
+### SQLite project mode — range-proved `Int` arithmetic (alpha)
+
+SQLite project mode now admits `Int` arithmetic whose range the contract
+proves. `+`, `-`, `*`, unary `-` and `abs(x)` over `Int` fields and literals
+may appear in `select` and `where`, and all but `abs` also as the argument
+of `avg` and `sum` (`check` refuses `abs` there with PIE-S2315), when the
+contract's `int_range` bounds keep every result inside signed 64 bits.
+SQLite turns an `Int` result outside them into a `REAL` without an error,
+so the proof covers every intermediate result and an aggregate's argument
+row by row. The bounds are computed operation by operation, each field read
+on its own, so `x - x` over the full range is refused although it is 0. See
+[SQLite project mode](spec/sqlite-project-v1.md#compile-refusals).
+
+- A unary `-` before an `Int` literal is written as one signed literal, so
+  `-9223372036854775808` is SQLite's `INTEGER` minimum; `abs` is `ABS(x)`,
+  and `avg` and `sum` of arithmetic are `AVG(CAST(... AS REAL))` and
+  `SUM(...)`.
+- A `sum` of arithmetic needs bounds on one side of zero, as a `sum` of a
+  field does (PIE-B1004 `sum_int_aggregate_range_proof_missing`).
+- New refusal: arithmetic whose bounds leave signed 64 bits, such as `x + 1`
+  over the full `int_range` or `abs(x)` over one that holds the minimum, is
+  BLOCKED with PIE-B1004 `int_arithmetic_range_proof_missing`. Arithmetic on
+  parameters or aggregates, `Float` arithmetic, `/`, `%`, unary `+` and an
+  `Int` literal outside signed 64 bits stay PIE-B1003
+  `sqlite_expression_not_admitted`, and `count` of arithmetic stays
+  `sqlite_aggregate_not_admitted`.
+
+Compatibility: PostgreSQL, MySQL and DuckDB SQL bytes, contracts and
+diagnostics are unchanged, and so is the SQL of every SQLite statement that
+emitted before. Only SQLite programs that were refused change:
+
+| Code or output | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-B1003 | `Int` `+`, `-`, `*`, unary `-` or `abs` over `Int` fields and literals in `select` or `where`, or all but `abs` as the argument of `avg` or `sum` | `sqlite_expression_not_admitted`, and `sqlite_aggregate_not_admitted` for the `avg` or `sum` | neither: the statement emits unless a row below or another rule refuses it |
+| PIE-B1004 | such arithmetic whose bounds leave signed 64 bits at some result | the PIE-B1003 details above | `int_arithmetic_range_proof_missing` at the first such operation |
+| PIE-B1004 | a `sum` of such arithmetic whose bounds, every result inside signed 64 bits, hold values of both signs | the PIE-B1003 details above | `sum_int_aggregate_range_proof_missing` |
+| PIE-B1003 | `count` of such arithmetic | `sqlite_expression_not_admitted` and `sqlite_aggregate_not_admitted` | `sqlite_aggregate_not_admitted`, after `int_arithmetic_range_proof_missing` where the bounds leave signed 64 bits |
+| suggestion (JSON) and `hint:` (text) | `sqlite_expression_not_admitted` | `use fields, literals, parameters, comparisons of two values of one type, and, or, not and is None; arithmetic, signs, in, ranges, conditionals, casts and function calls are not available on SQLite` | `use fields, literals, parameters, comparisons of two values of one type, and, or, not, is None, and Int +, -, *, unary - and abs of fields and Int literals; Float arithmetic, /, %, arithmetic on parameters or aggregates, in, ranges, conditionals, casts and other function calls are not available on SQLite` |
+| suggestion (JSON) and `hint:` (text) | `sqlite_aggregate_not_admitted` | `use count, count_distinct of an Int, Text or Bool field, min or max of an Int or Float field, or avg or sum of an Int field, each over one field of the source` | `use count, count_distinct of an Int, Text or Bool field, min or max of an Int or Float field, or avg or sum of an Int field or of Int arithmetic, each over the fields of the source` |
+
+Known limitations:
+
+- These forms are qualified on the measured SQLite library of the first
+  tier, release `3.53.1` with its source id and compile options, under
+  CPython 3.13.13 and 3.12.13 on Linux x86-64, by native cells and a
+  PostgreSQL replay of their bytes; no other build or platform is
+  qualified.
+- The `Int` minimum written as one signed literal has native cells only,
+  since PostgreSQL project emission does not write it.
+- `check` refuses arithmetic in `having` (PIE-S2327) and as the argument of
+  `min` or `max` (PIE-S2315) on every target.
+
+### Windows in SQLite projects (alpha)
+
+`pietto emit-sql --project ... --dialect sqlite`, `compile_sql`,
+`compile_all_sql` and `compile_query(dialect="sqlite")` now write windows
+over one `sqlite.table` source read without `group by` or an aggregate,
+and the `sqlite_file` route runs them. See
+[SQLite project mode](spec/sqlite-project-v1.md#admission).
+
+- `row_number`, `rank` and `dense_rank`; `count()`; and `count`, `min` and
+  `max` of an `Int` or `Float` field, keyed by fields of the source, in a
+  `rows`, `range` or `groups` frame. `count()` with no partition or order
+  key takes only the default frame, where it counts every row, since
+  another frame counts rows in the order SQLite scans them.
+- `sum` of an `Int` field whose contract `int_range` lies on one side of
+  zero, in a frame from `unbounded preceding` to `current row` or
+  `unbounded following`, the omitted frame included. It fails with
+  SQLite's `integer overflow` exactly where PostgreSQL's exact sum raises
+  SQLSTATE 22003, except that under a `limit` without an `order by` a
+  partial sum that no delivered row needs may overflow with no error.
+- Each window is written inline as `OVER (...)`, with `COLLATE BINARY` at
+  each `Text` key, a NULLS clause at each order key and the frame the plan
+  resolves written out; `exclude no others`, which excludes nothing, is
+  left out.
+
+New refusals, each BLOCKED with PIE-B1003: `sqlite_window_not_admitted` for
+any other window, a named window, a window over grouped rows, a `range`
+offset, `count()` with no key in another frame, or an `exclude` other than
+`exclude no others`, which SQLite computes again for every row; and
+`sqlite_window_sum_frame_not_admitted` for a window `sum` in another frame,
+which SQLite can fail where every frame's sum fits. A window `sum` over a
+mixed-sign `int_range` is PIE-B1004 `sum_int_aggregate_range_proof_missing`.
+
+Compatibility: PostgreSQL, MySQL and DuckDB SQL bytes, contracts and
+diagnostics are unchanged. Against `0.2.2`, which refused every window over
+a `sqlite.table` source, these outputs change:
+
+- A statement with windows that `0.2.2` refused as a whole with
+  `sqlite_relation_shape_not_admitted` is now emitted, or reports only the
+  rules it breaks, such as `sqlite_window_not_admitted` or
+  `sqlite_window_sum_frame_not_admitted` at the window, or
+  `sum_int_aggregate_range_proof_missing` at a window `sum`. A window over
+  grouped rows still reports `sqlite_relation_shape_not_admitted`, now
+  beside `sqlite_window_not_admitted` at the window.
+- The suggestion of `sqlite_relation_shape_not_admitted` changes for every
+  statement it refuses, a JOIN or `distinct` included, and scripts that
+  match its text must follow. It now reads `SQLite emission admits one
+  source read, or INNER and LEFT JOINs of sources, with where, group by,
+  having, order by, limit and select, and windows over one source read
+  without group by; qualify, distinct, set operations, relation lets and
+  reads of another table or query are not available on SQLite`.
+- The `sqlite_file` route's authorizer also allows the functions
+  `row_number`, `rank` and `dense_rank`.
+
+Known limitations:
+
+- These forms are qualified on the measured SQLite library of the first
+  tier, release `3.53.1` with its source id and compile options, under
+  CPython 3.13.13 and 3.12.13 on Linux x86-64, by native cells and a
+  PostgreSQL replay of their bytes; no other build or platform is
+  qualified.
+- A window `count`, `min` or `max` of a `Float` and `count()` over a window
+  with no partition or order key have native cells only, since PostgreSQL
+  project emission does not write them.
+- `qualify`, `lag`, `lead`, `ntile`, `first_value`, `last_value`,
+  `nth_value`, `percent_rank`, `cume_dist`, a window `avg` and windows over
+  joined rows are not available on SQLite.
+
+### DuckDB Arrow route — DuckDB 2.0.1
+
+- The `execute-duckdb` extra now installs `duckdb==2.0.1` instead of
+  `2.0.0`, with `pyarrow==26.0.1` as before. The core install is unchanged
+  and still needs no Arrow.
+- `execute(route="duckdb_arrow")` accepts only `duckdb` `2.0.1`. An
+  environment that keeps `duckdb` `2.0.0` is refused when the attempt opens,
+  before any statement: with `PIE-R2002` (`EXECUTION_DRIVER_VERSION`) for the
+  installed distribution, or with `PIE-R2002` (`DUCKDB_DRIVER_PROFILE`) for
+  an engine that does not report `v2.0.1` with source id `8d78114e90`.
+  Upgrading `pietto` alone leaves the extra's packages in place, so
+  reinstall with the extra, for example
+  `pip install -U "pietto[execute-duckdb]"`.
+- The DuckDB emission contract's target becomes
+  `{"family": "duckdb", "release": "2.0.1"}`. A contract that still names
+  `2.0.0` is BLOCKED with `PIE-B1003` (`target_release_not_reviewed`) by
+  `emit-sql --project --dialect duckdb`, `compile_sql` and `compile_query`,
+  and the suggestion now reads `the reviewed duckdb release is "2.0.1"`;
+  write `2.0.1` in the contract. This is a compatibility change of the
+  emission contract, as D79.05 states for a pin upgrade. PostgreSQL, MySQL
+  and SQLite contracts are unchanged.
+- DuckDB `2.0.1` names the logging setting `logging_sink` where `2.0.0`
+  named it `logging_storage`, with the same value `memory`, so the session
+  reads back `logging_sink`; every other setting that the route sets and
+  reads back has the value it had. SQL output, result values and limits are
+  unchanged. See
+  [Session and attempt](spec/duckdb-arrow-route-v1.md#session-and-attempt).
+- The route is qualified with `duckdb` `2.0.1` and `pyarrow` `26.0.1` on
+  CPython 3.12 and 3.13, Linux x86-64 with glibc 2.28 or later
+  (every unit accepted on its first attempt on 2026-11-27).
+
+### `string_agg` over JOIN rows of a value that reads no field
+
+In an EXPLICIT_MODULES project, `check --project` no longer ends with a
+traceback (`ValueError: Aggregate argument requires exact namespace
+typing.`, exit code 1) when the value of a `string_agg` over JOIN rows reads
+no field of the JOIN's inputs, such as `string_agg(lower(None), ",", order by
+orders.id)`, `string_agg("x", ",", order by orders.id)` or `string_agg(v,
+",", order by orders.id)` after `let v = upper("x")`. It reports PIE-S2315
+(`Aggregate function string_agg requires a direct field argument; expression
+arguments are not supported yet`) at the call, as it reports
+`count(lower(None))` and `sum(1)` over JOIN rows, and `emit-sql --project`
+reports that diagnostic (`BLOCKED`) where it was `INPUT_REJECTED` with
+`Project planning roots are unavailable.`
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-S2315 | a project's `string_agg` over JOIN rows whose value reads no field | `ValueError` from `check --project` | PIE-S2315 at the call |
+
+A `string_agg` value that reads a field, such as `lower(c.name)`, a value
+that reads no field without a JOIN, a single file and `min` or `max` of a
+`let` name that reads no field are unchanged. No PIE code or detail is
+added.
+
+### Aggregates over a JOIN onto a query that reads a grouped query
+
+In an EXPLICIT_MODULES project, `check --project` no longer ends with a
+traceback (`ValueError: Contextual factors require the exact active
+universe.`, exit code 1) for an aggregate over a JOIN of any kind onto a
+query that reads a query grouped by a `unique(...)` key, such as
+`count(r.n)` in `result` below. It accepts `count(r.n)`, `count()` and
+`max(r.n)` there, as over the same JOIN onto `per_id` itself, and
+`count(lhs.id)` stays PIE-S2333: only a JOIN onto a grouped query itself
+matches its GROUP BY keys for an aggregate's fan-out. `emit-sql --project`
+writes the accepted ones, and `compile_query` compiles them, on PostgreSQL
+and on MySQL, except a FULL JOIN on MySQL, which stays PIE-B1003
+`mysql_full_join_approved_non_support`.
+
+```pietto
+shape Row:
+    id: Int
+    key: Int | None
+    row_key = unique(id)
+
+source lhs: Row = postgres.table("lhs")
+
+source rhs: Row = postgres.table("rhs")
+
+query per_id:
+    from rhs
+    group by:
+        id
+    select:
+        id
+        n = count()
+
+query over_id:
+    from per_id
+    select:
+        id
+        n
+
+query result:
+    from lhs
+    let r = over_id
+    inner join r on r.id == lhs.key
+    group by lhs.id
+    select:
+        k = lhs.id
+        m = count(r.n)
+```
+
+`check` already accepted such a query in a project where another query joins
+`per_id` itself, but `compile_query` refused it there.
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-R1999 | `compile_query` of such a query beside a JOIN onto `per_id` | `REQUEST_UNCLASSIFIED` (cause `ValueError`) | compiled |
+
+No PIE code or detail is added, and every other query checks, emits and
+compiles as before.
+
+### A grouped query is keyed by its GROUP BY items
+
+In an EXPLICIT_MODULES project, the rows of a grouped query are now keyed
+by its GROUP BY items. `0.2.2` keyed them by the first outputs of the
+select list, as many as there are GROUP BY items, whatever those outputs
+select. Where a query selects one GROUP BY key under two names before, or
+without, another GROUP BY key, such as `k` and `j` in `p` below, those two
+names were its key though `p` has a row per `key` and `grp`. So an
+aggregate over a JOIN whose `on` matches both names, such as
+`count(l.id)` in `result`, checked, and `emit-sql --project` wrote VERIFIED
+SQL that counts each `lhs` row once for each `grp` of its key. It is now
+refused, as a single file refuses it (PIE-S2381), whether or not another
+query of the project joins `p`:
+
+```pietto
+shape Row:
+    id: Int
+    key: Int | None
+    grp: Int
+    row_key = unique(id)
+
+source lhs: Row = postgres.table("lhs")
+
+source rhs: Row = postgres.table("rhs")
+
+query p:
+    from rhs
+    group by:
+        key
+        grp
+    select:
+        k = key
+        j = key
+        grp
+        v = count()
+
+query m:
+    from p
+    select:
+        k
+        j
+        grp
+        v
+
+query result:
+    from m
+    let l = lhs
+    inner join l on l.key == m.k and l.key == m.j
+    group by m.k
+    select:
+        k = m.k
+        c = count(l.id)
+```
+
+The same holds for a computed or constant key selected twice
+(`let k = 1`, `group by k, grp`, `select k, j = k, grp`), for P11's `let`
+spelling (`let k = key`, new in this release), and for every reader of `p`
+that keeps its rows: a `where`, a `def` call, a window, QUALIFY, `order by`
+and `limit`, `select distinct` of every output, INTERSECT, EXCEPT, a
+`where any(...)`, a `let` and two such readers in a row. `count_distinct`,
+`min` and `max`, which repeated rows cannot change, stay accepted.
+
+A query keeps the keys its rows do have:
+
+- Every output that selects one GROUP BY key is one value of the key,
+  however it is spelled: the field, `x = id`, a `let` that renames the
+  field, or the `let` of a computed key. An `on` that matches either of two
+  outputs that select one key matches it, so `on g.x == lhs.key` over
+  `select id, x = id` and `on g.k == lhs.key` over `let k = id`,
+  `group by k`, `select k` let an aggregate after the JOIN check, where
+  `check --project` and `0.2.2` refused it (P11's `let` key is new). A
+  single file still asks for every name (PIE-S2381).
+- GROUP BY items that hold a key of the grouped query's own input, such as
+  `id` of `group by id, grp` over a source keyed by `id`, key the groups
+  too, so `select k = id, j = id, grp` read through a query and matched on
+  `k` and `j` checks. A nullable unique key, such as `unique(key)` of a
+  `key: Int | None`, keys the groups whose key is not NULL, which alone
+  `==` matches, so `p` above over such a source still checks, and so does
+  `result` reading `p` directly, which was refused.
+- A `select distinct` query's whole row is a key of its rows, so a reader
+  `select distinct: k, j` of `p` above, matched on `k` and `j` with FROM,
+  checks, and so does an aggregate over a JOIN onto such a reader grouped
+  by its whole row, such as `group by r.k` (`k` and `j` select one key) or
+  `group by r.k, r.grp` over `select distinct: k, grp`.
+- An INTERSECT or EXCEPT ALL whose left input has no strict key is its own
+  row domain, as a source's rows are, where its rows had no grain at all.
+  An aggregate over a JOIN onto it, or one that reads it with FROM, gets
+  the ordinary fan-out proof: `count_distinct`, `min` and `max` check, and
+  so does any aggregate of its rows that the JOIN cannot repeat, such as
+  `count(r.id)` or `count()` after `inner join r on r.key == lhs.id`, or
+  `sum(x.amt)` over `from x` after `inner join l on l.id == x.key`, where
+  `lhs` is keyed by `id`; another aggregate's refusal now names the JOIN
+  that repeats its rows.
+- A key's outputs are a set, in any order. A query that lists the outputs
+  of the key of the query it reads in another order, such as
+  `select g, k` over `group by key, grp`, `select k = key, g = grp`, keeps
+  that key, so an aggregate over a JOIN grouped by one of its outputs
+  checks, or reports PIE-S2333, as the same program with the outputs in
+  the key's order does. `check --project` and `emit-sql --project` ended
+  such a program with a traceback, from `0.2.2` on, and a
+  `select distinct` reader so ordered lost its key.
+
+These keys and row domains enter every fan-out proof that reads an input's
+keys, and an `on` matches them wherever a JOIN reads the query (see "An
+`on` matches the keys of every query a JOIN reads").
+
+`emit-sql --project` writes each such query as the same JOIN without the
+aggregate emits, and keeps that JOIN's blocker where it has one: on MySQL a
+`sum` of an `Int` field keeps PIE-B1004
+`sum_int_aggregate_range_proof_missing`, and a computed key keeps PIE-B1002
+after an INNER JOIN and on MySQL. The SQL of every query that emitted
+before and still checks is unchanged.
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-S2333 | an aggregate that repeated rows change, over a JOIN whose `on` matches the two names of one GROUP BY key of a query read as above, its other GROUP BY key selected | none: the query checked, and `emit-sql --project` was VERIFIED | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN l; match a unique key of m in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)`` |
+| PIE-S2333 | the same, the other GROUP BY key not selected | none, as above | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN l)`` |
+| PIE-S2333 | P11's `let k = key`, `group by k, grp`, `select k, j = k, grp`, read and joined as above | ``Project relation semantic completion is unavailable: p`` in `0.2.2` | the first row's PIE-S2333 at `result` |
+| PIE-S2333 | an aggregate over a JOIN whose `on` matches one output of a GROUP BY key selected twice, a `let` that renames the field or a computed key, as in the first item above | ``Project relation semantic completion is unavailable: q (an aggregate may read rows repeated by JOIN g; ...)`` | none: the query checks |
+| PIE-S2333, traceback | a query over `group by id, grp` that selects `id` and is matched on it, and a direct JOIN onto a grouped query matched on a nullable unique key of its input, as in the second item | PIE-S2333, or for a plain reader `ValueError: Contextual factors require the exact active universe.` and exit code 1 | none |
+| PIE-S2333 | a `select distinct` reader matched on its whole row with FROM, or grouped by its whole row after a JOIN onto it, as in the third item | PIE-S2333 | none |
+| PIE-S2333 | an aggregate over a JOIN onto a keyless INTERSECT or EXCEPT ALL, or one that reads it with FROM | ``Project relation semantic completion is unavailable: result``, no reason | none for `count_distinct`, `min`, `max` and an aggregate of rows the JOIN cannot repeat; for another, PIE-S2333 that names the repeating JOIN, as ``... (an aggregate may read rows repeated by JOIN r)``, with the remedy clause where one applies |
+| traceback | an aggregate over a JOIN grouped by an output of a query that lists a key's outputs in another order, as in the last item | `ValueError: Group protection requires complete exact key evidence.` and exit code 1, or PIE-S2333 for a `select distinct` reader | as with the outputs in the key's order: none, or PIE-S2333 |
+| PIE-S2102 | a query whose aggregate these keys now prove and that has another error, such as `row_number() window(order by lhs.id)` after `group by lhs.id` | PIE-S2333 at the relation | that error, as ``Unknown field: lhs.id``, at its field |
+| PIE-S2333 | other refused aggregates over a JOIN onto a grouped query or a query that reads one | the clause with or without ``; use `any(...)` for an input that only filters rows, or aggregate in a separate query first`` | that clause added or dropped where the input's key changed |
+
+No PIE code or detail is added.
+
+### A query's `let` that renames a field keeps the field's key
+
+In an EXPLICIT_MODULES project, a query that selects a `let` that renames
+a field of its FROM input, such as `id = z` after `let z = id` in `m`
+below, now keeps the key and the value of that field for every fan-out
+proof that reads the query's keys. So an aggregate over a JOIN onto `m`
+grouped by `m`'s key, such as `count(lhs.id)` in `result` grouped by
+`r.id`, checks, and so does one over a JOIN that reads `m` with FROM and
+whose `on` matches its key; `emit-sql --project` writes them on PostgreSQL
+and MySQL, where `check --project` and `0.2.2` refused them:
+
+```pietto
+shape Row:
+    id: Int
+    key: Int | None
+    row_key = unique(id)
+
+source lhs: Row = postgres.table("lhs")
+
+source rhs: Row = postgres.table("rhs")
+
+query p:
+    from rhs
+    group by:
+        id
+    select:
+        id
+        n = count()
+
+query m:
+    from p
+    let z = id
+    select:
+        id = z
+        n
+
+query result:
+    from lhs
+    let r = m
+    inner join r on r.id == lhs.key
+    group by r.id
+    select:
+        k = r.id
+        c = count(lhs.id)
+```
+
+The compiled replay already rebuilt that key, so it now matches the facts
+`check` derives.
+
+An `on` matches that key where a JOIN reads `m` too (see "An `on` matches
+the keys of every query a JOIN reads"), so `result` grouped by `lhs.grp`
+instead of `r.id` checks, as over `select id`.
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-S2333 | an aggregate over a JOIN onto such a query grouped by its key, or over a JOIN that reads it with FROM and whose `on` matches its key, as above | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN r)`` | none: the query checks |
+| PIE-S2333 | an aggregate over a JOIN onto such a query whose `on` matches its key, such as `result` grouped by `lhs.grp` | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN r)`` | none: the query checks |
+
+No PIE code or detail is added, and no SQL changes.
+
+### A relation of at most one row is keyed by no column
+
+In an EXPLICIT_MODULES project, a relation whose `limit` is 0 or 1 keeps at
+most one row, and an EXCEPT of a query by itself, such as
+`except all p, p`, keeps none. Such a relation now has the key of at most
+one row, which holds no column, beside the keys it keeps, and an `on`
+equality that reads the relation matches it: an INNER or LEFT JOIN that
+reads such a relation, or that it reads with FROM, repeats no row of the
+other input. So `result` below, an aggregate over a JOIN onto a
+reader of `p` keyed by `k` and `j` alone, checks, as `0.2.2` accepted it
+through the first two outputs of `p` and an earlier step of this release
+refused it (see "A grouped query is keyed by its GROUP BY items"); its LEFT
+JOIN form, which `0.2.2` refused, checks too:
+
+```pietto
+shape Row:
+    id: Int
+    key: Int | None
+    grp: Int
+    row_key = unique(id)
+
+source lhs: Row = postgres.table("lhs")
+
+source rhs: Row = postgres.table("rhs")
+
+query p:
+    from rhs
+    group by:
+        key
+        grp
+    select:
+        k = key
+        j = key
+        grp
+        v = count()
+    order by:
+        k
+        grp
+    limit 1
+
+query m:
+    from p
+    select:
+        k
+        j
+        grp
+        v
+
+query result:
+    from m
+    let l = lhs
+    inner join l on l.key == m.k and l.key == m.j
+    group by m.k
+    select:
+        k = m.k
+        c = count(l.id)
+```
+
+`m` written as `except all p, p` over the same `p` without its `order by`
+and `limit`, whose rows are none, checks as well. The two reads of `p` are
+one CTE, which PostgreSQL computes once and MySQL computes once or merges
+into each read; `p` reads no capturing let with a `limit`, which a merged
+read runs again and which may pick other tied rows, so both reads give the
+same rows. A `limit` of 2 or more keeps the keys of its input only.
+
+The key holds no more than that. A JOIN that NULL-extends such a relation,
+a LEFT JOIN onto it or a FULL JOIN of it, keeps its other keys only: the
+rows it NULL-extends repeat, and a FULL JOIN of two such relations keeps two
+rows where neither matches. An `on` that reads no field of the relation
+matches the key of no input. A capturing let's `limit`, as in a LATERAL
+let that ends in `limit 1`, keeps at most one row for each outer row only,
+which is no key of the let's rows, and an EXCEPT of a query by itself that
+reads such a let, itself or through the relations and blocks it reads,
+keeps its other keys only. An INTERSECT ALL of a query by itself keeps its
+rows. Aggregates that would count rows twice there stay PIE-S2333.
+
+`emit-sql --project` writes such queries as the same JOIN without the
+aggregate emits; the SQL of every query that emitted before is unchanged.
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-S2333 | an aggregate over a JOIN whose `on` has an equality, onto or with FROM over a relation with a `limit` of 0 or 1, or an EXCEPT of a query by itself, as `result` above or `inner join r on r.key == lhs.key` onto `let r = p` with `p` a `limit 1` query | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN l; use `any(...)` for an input that only filters rows, or aggregate in a separate query first)``, or with the JOIN's own name | none: the query checks |
+| PIE-S2333 | an aggregate that stays refused over a JOIN onto or with FROM over such a relation, as `sum(r.grp)` beside `count(lhs.id)` over `inner join r on r.key == lhs.key`, or `count(lhs.id)` over `cross join r` | ``... (an aggregate may read rows repeated by JOIN r; match unique keys of lhs and r in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)``, or ``... (an aggregate may read rows repeated by JOIN r)`` | the remedy names only the inputs whose key the `on` leaves unmatched: ``... (an aggregate may read rows repeated by JOIN r; match a unique key of lhs in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)`` where an `on` equality with the other input reads the relation, and ``match a unique key of r`` or ``match unique keys of lhs and r`` where none does, as under `cross join r`, `on True` or `on r.grp == 1` |
+
+No PIE code or detail is added.
+
+### A GROUP BY key that WHERE or HAVING fixes leaves a grouped query's key
+
+In an EXPLICIT_MODULES project, a grouped query without a JOIN now reads
+three facts about its GROUP BY keys:
+
+- A top-level `and` conjunct of its WHERE or HAVING that is `x == c` of an
+  `Int` GROUP BY key `x` and an `Int` literal `c`, a negative one such as
+  `-1` included, or `x is None`, fixes
+  `x`: its groups hold one value of `x`, so `x` leaves the key. A conjunct
+  `x == y` of two `Int` GROUP BY keys makes them one value: their outputs
+  are one value class, as the outputs of one key are. A HAVING name reads
+  the output it names, a WHERE name the key that it, or a `let` alias of
+  it, names; nothing else of WHERE or HAVING is read, not `or`,
+  `!=` or another comparison, nor `not` but of `!=` (see "A WHERE that
+  fixes a key by a `Text` literal, a `Float` cast or `not (x != c)`, and a
+  reader's own WHERE, leave a project's key"), and a key that `on` matches
+  is still matched only by an `on` equality.
+- A GROUP BY key that is a closed `Int` form of another GROUP BY key's
+  field, `x + c`, `c + x`, `x - c`, `c - x`, `x * c` or `c * x` with `c` an
+  `Int` literal, not 0 for `*`, or `-x`, nested and through `let` names, is
+  determined by that key and determines it: the groups are keyed by
+  either, by each choice of one key of every such set while the choices
+  number at most 16, and with more only by the first GROUP BY key of each
+  set; the same bound holds for the images of an input key below, which
+  past it also key the groups by the GROUP BY keys that name the key's
+  fields themselves. A grouping keeps these other choices only while those
+  of its groups and of its input's keys number at most 64 in all, and a
+  JOIN pairs them only while its pairs of keys number at most 64, so that
+  they never multiply over nested groupings or a chain of JOINs.
+- A computed GROUP BY key that no such conjunct makes equal to another,
+  that is no closed `Int` form of a field, and whose value reads only
+  literals and `Int` fields of the query's input that are GROUP BY keys
+  themselves, such as `let g = key % 3`, `coalesce(key, 0)` or
+  `key * key` with `group by key, g`, is fixed by those keys: it leaves
+  the key, as a key that WHERE fixes does. One that reads a header
+  parameter stays in the key.
+- Such a form of a field that holds a key of the grouped query's input
+  keys the groups as that field does, as `let k = id + 1` with `group by k`
+  over a source keyed by `id`.
+
+On `Int` each form is one to one, and gives NULL only for NULL: an overflow
+fails the statement on PostgreSQL and MySQL, and SQLite writes no such
+arithmetic without a range proof. So the forms below, which `0.2.2`
+accepted through the first two outputs of `p` and an earlier step of this
+release refused (see "A grouped query is keyed by its GROUP BY items"),
+check again: `p` with `where grp == 1`, as below, or `where grp == 2 and key
+is not None`, `where grp == key`, `having grp == 1`, `where amt is None`
+with `group by key, amt`, `let g = key + 1`, `key % 3`, `coalesce(key, 0)`
+or `key * key` with `group by key, g`, and `let k = id + 1`, `id + 0`,
+`id * 2` or `id * -1` with `group by k, grp`,
+`select k, j = k, grp`:
+
+```pietto
+shape Row:
+    id: Int
+    key: Int | None
+    grp: Int
+    row_key = unique(id)
+
+source lhs: Row = postgres.table("lhs")
+
+source rhs: Row = postgres.table("rhs")
+
+query p:
+    from rhs
+    where grp == 1
+    group by:
+        key
+        grp
+    select:
+        k = key
+        j = key
+        grp
+        v = count()
+
+query m:
+    from p
+    select:
+        k
+        j
+        grp
+        v
+
+query result:
+    from m
+    let l = lhs
+    inner join l on l.key == m.k and l.key == m.j
+    group by m.k
+    select:
+        k = m.k
+        c = count(l.id)
+```
+
+These facts also check programs that `0.2.2` refused: the same `result` as
+a LEFT JOIN, `result` reading `p` itself with FROM, and an `on` that
+matches one output alone, such as `g = grp` beside `k = key` under
+`where grp == key`, or `g` under `let g = key * 3` with `group by key, g`.
+A computed key keeps PIE-B1002 after an INNER JOIN and on MySQL, as
+before; the SQL of every query that emitted before is unchanged.
+
+Under the bind-safe literal policy the `c` of such an `x * c` or `c * x`
+is a slot, and `execute(values=...)` derives the key's facts again from
+the bound values: bound to 0, the key is no longer one to one. Where the
+executed query checks only because that key proves that its aggregate
+reads no row a JOIN repeats, as `result` does over `let k = id * 2` with
+`group by k, grp`, the bound SQL would count rows twice, so binding 0 is
+PIE-R1004 `BINDING_INVALID` before any connection, as the MySQL `/` cell
+refuses a divisor below 2. Such a query did not check before. Every other
+binding binds as before: 0 where no such proof reads the key, as in a
+reader without an aggregate or the grouped query executed itself, and
+every value other than 0. A key such
+as `id % 3` of a field that is no GROUP BY key, a filter
+`grp == 1 or grp == 2`, `grp != 1` or `grp is not None`, and an equality
+with a field that is no GROUP BY key, such as `where grp == id`, fix
+nothing: such a program that counts a row twice stays PIE-S2333.
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-S2333 | an aggregate over a JOIN whose `on` matches a grouped query's key once a GROUP BY key fixed by WHERE or HAVING, equal to another, computed from one by a closed `Int` form or computed from `Int` keys alone leaves it, as above | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN l; use `any(...)` for an input that only filters rows, or aggregate in a separate query first)`` | none: the query checks |
+| PIE-R1004 | `execute(values=...)` of a bind-safe query, accepted only through the key of a GROUP BY `x * c` or `c * x` of a field as above, that binds 0 to that `c` | none: the query did not check (PIE-S2333) | `BINDING_INVALID`, before any connection |
+
+No PIE code or detail is added.
+
+### An `on` matches the keys of every query a JOIN reads
+
+In an EXPLICIT_MODULES project, an `on` equality now matches the keys of
+every query a JOIN reads, as `check` derives them. Before, it matched only
+the keys of a query that carries them from its FROM input through
+`select`, `where`, `order by` and `limit`; the keys of a query with a `let`,
+a window, QUALIFY, `select distinct`, an `any(...)` filter or relationship
+call in WHERE, a JOIN, a set operation, a FROM over a query block, or of a
+grouped query or a query that reads one, reached no `on`, and only an
+aggregate's fan-out proof read a grouped query's GROUP BY keys. So an
+aggregate over a JOIN whose `on` matches such a key now checks, such as
+`result` below, where `m` renames its key with a `let`, and which checks
+with `select id` in `m`:
+
+```pietto
+shape Row:
+    id: Int
+    key: Int | None
+    grp: Int
+    row_key = unique(id)
+
+source lhs: Row = postgres.table("lhs")
+
+source rhs: Row = postgres.table("rhs")
+
+query m:
+    from rhs
+    let z = id
+    select:
+        id = z
+
+query result:
+    from lhs
+    let r = m
+    inner join r on r.id == lhs.key
+    group by lhs.grp
+    select:
+        g = lhs.grp
+        c = count(lhs.id)
+```
+
+So do `m` as `select distinct: id`, a window beside `id`, a JOIN of `rhs`
+onto another source that keeps `rhs.id`, and a grouped query read through
+a reader with such a `let`, each matched on its key, and the forms of "A
+relation of at most one row is keyed by no column" and "A GROUP BY key that
+WHERE or HAVING fixes leaves a grouped query's key" joined from the other
+side. A computed `let`, such as `id = z` after `let z = id + 1`, and a
+UNION keep no key, so such a JOIN stays refused, and a single file keeps its
+rules (PIE-S2381).
+
+Such a JOIN's own facts follow: each row of its left input matches at most
+one row of such a query, as of a source keyed by the matched field. A
+refused aggregate's PIE-S2333 now also asks to match the key of such a
+query where matching it would prove the aggregate and the query keeps a
+key among its outputs, as
+``... (an aggregate may read rows repeated by JOIN orders; match a unique
+key of paid_rows in `on`, use `any(...)` for an input that only filters
+rows, or aggregate in a separate query first)``. A capturing let's keys
+are read too: where an `on` matches them, a refusal no longer names that
+JOIN among the JOINs that repeat rows, and its remedy may ask to match a
+unique key of the let or of another input, as ``... (an aggregate may read
+rows repeated by JOIN o; match a unique key of o in `on`, use `any(...)`
+...)`` where it named `JOIN x and JOIN o` before. A query that keeps no
+key among its outputs, as a window query that does not select its
+source's key, is not named. The compiled replay derives the same facts
+from a bundle's records by the same law. `emit-sql --project` writes each such query as the
+same JOIN without the aggregate emits; the SQL of every query that emitted
+before is unchanged.
+
+The compiled replay now orders the keys and FDs of a JOIN's input as the
+JOIN does. So `pietto.execution.compile_query` of a query whose JOIN reads
+a query that lists its value classes out of the order of its input, or a
+key's classes out of the order of its outputs, compiles to the SQL that
+`emit-sql` writes: a projection such as
+`select: i = id, y = grp, x = key` over a keyed source or
+`select: a = lhs.id, b = x.id, k = lhs.key` after
+`inner join x on x.id == lhs.id`, a grouped query that selects its GROUP
+BY keys out of their order, as `select: amt, grp` after
+`group by: grp, amt`, read by a JOIN whose `on` matches it to a key of
+the other input, a grouped query with `where key is None`, and a LATERAL
+let's reader among them. `0.2.2` and this release so far refused it with
+PIE-R1004 QUERY_NOT_EXECUTABLE (detail
+`COMPILED_PROPERTY_KEY_FD_DERIVATION`).
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-S2333 | an aggregate over a JOIN whose `on` matches a key of a query with a `let`, a window, QUALIFY, `select distinct`, an `any(...)` filter, a JOIN, a set operation or a FROM over a query block, or of a grouped query or a reader of one, as above | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN r; use `any(...)` for an input that only filters rows, or aggregate in a separate query first)`` | none: the query checks |
+| PIE-S2333 | a refused aggregate over a JOIN onto such a query, or with FROM over one, that keeps a key among its outputs whose match would prove it | the clause ``; use `any(...)` for an input that only filters rows, or aggregate in a separate query first``, or no clause, as ``... (an aggregate may read rows repeated by JOIN r)`` | ``; match a unique key of <query> in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first`` |
+| PIE-S2333 | a refused aggregate over a JOIN onto such a query, now that its key is read, where matching a unique key of the other input, or keys of both inputs, would prove it, as `sum(r.n)` beside `count(lhs.id)` over `from lhs` with `let r` a reader of a grouped query | the clause ``; use `any(...)` for an input that only filters rows, or aggregate in a separate query first`` | ``; match a unique key of lhs in `on`, use `any(...)` ...``, or ``; match unique keys of lhs and r in `on`, use `any(...)` ...`` |
+| PIE-S2333 | a refused aggregate over a JOIN onto a capturing let whose key the `on` matches, and a later JOIN that repeats rows | ``... repeated by JOIN x and JOIN o; use `any(...)` ...``, or ``... repeated by JOIN o; use `any(...)` ...`` | ``... repeated by JOIN o; match a unique key of o in `on`, use `any(...)` ...``, or with `x` in place of `o`, or naming the rows that JOIN x keeps without a match where it is a LEFT JOIN |
+| PIE-R1004 | `compile_query` of a query whose JOIN reads a query that lists its value classes out of the order of its input, or a key's classes out of the order of its outputs, as above | QUERY_NOT_EXECUTABLE (detail `COMPILED_PROPERTY_KEY_FD_DERIVATION`) | none: it compiles to the SQL `emit-sql` writes |
+
+No PIE code or detail is added.
+
+### Compiled bundles rebuild JOIN facts as `check` derives them
+
+The replay of a compiled bundle now derives each JOIN's keys, grain and
+fan-out facts by the rule that `check` uses: live semantic analysis is the
+only authority for them ([decision record](decisions.md), PL.61). An
+`on` that matches a key of a JOIN input, such as the GROUP BY keys of a
+grouped query, proves in the replay that a row matches at most one row only
+where `check` proves it, and a JOIN onto a grouped query's GROUP BY keys
+proves an aggregate's fan-out in the replay as it does in `check`.
+
+`compile_query` now compiles a query that joins a query grouped by keys
+that cover a declared `unique(...)` key and then aggregates, such as
+`result` below, on PostgreSQL and on MySQL, and `export_bundle` and
+`load_bundle` accept its bundle; `0.2.2` refused it:
+
+```pietto
+shape Row:
+    id: Int
+    key: Int | None
+    row_key = unique(id)
+
+source lhs: Row = postgres.table("lhs")
+
+source rhs: Row = postgres.table("rhs")
+
+query per_id:
+    from rhs
+    group by:
+        id
+    select:
+        id
+        n = count()
+
+query result:
+    from lhs
+    let g = per_id
+    inner join g on g.id == lhs.key
+    group by lhs.id
+    select:
+        k = lhs.id
+        n = count(lhs.id)
+        m = count(g.n)
+```
+
+Changed diagnostics (queries `0.2.2` refused; no other outcome changes):
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-R1999 | `compile_query` of a query described above | `REQUEST_UNCLASSIFIED` | compiled |
+
+No PIE code or detail name is added. What `check` reports and what
+`emit-sql` writes, its SQL bytes included, are unchanged, and each query
+whose bundle loaded and replayed still compiles, and its new bundle loads
+and replays the same SQL.
+
+### Dependency maintenance: Psycopg 3.3.9 and NumPy 2.5.5
+
+- `execute-postgres` now installs `psycopg[binary]==3.3.9` instead of
+  `3.3.8`, and `interop-numpy` installs `numpy==2.5.5` instead of `2.5.4`.
+  The core install and every other extra are unchanged.
+- Only the new Psycopg pin is accepted: `postgres_rows` refuses an
+  environment that keeps `psycopg 3.3.8` with `PIE-R2002` before
+  connecting. Upgrading `pietto` alone leaves an extra's packages in place,
+  so reinstall with the extra, for example
+  `pip install -U "pietto[execute-postgres]"`. Pietto checks no NumPy
+  version: `to_numpy` with `2.5.4` is expected to run but is no longer
+  qualified, and `pip install -U "pietto[arrow,interop-numpy]"` moves to
+  `2.5.5`.
+- SQL output, result values and saved-result formats are unchanged. The
+  `postgres_rows` and `postgres_adbc` routes passed fresh local runs with
+  `3.3.9` against PostgreSQL 18.6, and the NumPy interop cells passed with
+  `2.5.5`.
+
+### Diagnostics of refused programs say what stops them
+
+Five diagnostics of programs that stay refused now name their cause. No
+code or detail is added or removed, and no JSON shape changes.
+
+- `check --project` reports `min` or `max` of a `let` whose known type they
+  refuse, such as `max(l)` after `let l = label` (`Text`), a `Bool`, `UUID`
+  or enum `let`, or a computed one such as `lower(label)`, as a single file
+  does: PIE-S2314 at the call, in place of the bare PIE-S2333 at the
+  relation. A project still accepts `max(l)` after `let l = qty`, with
+  and without GROUP BY.
+- `round` of an aggregate that its position or its own check refuses
+  reports that refusal alone, in single files and projects, without the
+  bare PIE-S2104 `Invalid arguments for function round` at the call, for
+  example `round(avg(x), 2) if True else 0` (PIE-S2310), `round(avg(x), 2)`
+  in `where` (PIE-S2308), `round(avg(avg(x)), 2)` (PIE-S2311),
+  `round(avg(label), 2)` of a `Text` field (PIE-S2314),
+  `round(avg(None), 2)` (PIE-S2315) and `round(quantile(x, 2.0), 2)` (the
+  PIE-S2104 of `quantile` itself). With two arguments, as
+  `round(avg(label), "x")`, the digits are checked once the aggregate is
+  fixed.
+- A null-safe JOIN `on` statement of the emitted forms whose emission
+  contract has no `operator_environment` or `identifier_case`, or another
+  value, reports each such premise after the shape refusals it reported
+  before.
+- A statement refused while its stages are built, on PostgreSQL or MySQL,
+  that reads the source `rows` and whose one inline capturing `let` reads
+  the source `other`, or whose two read `other` and `third`, no longer
+  reports the `identifier_case` premise, which it does not need once
+  emitted as one unit. One whose `let` reads the query `up`, alone or
+  beside one over `other`, keeps it, as that query is a named stage.
+- On MySQL, the suggestion of PIE-B1004
+  `sum_int_aggregate_range_proof_missing` ends with a sentence that names
+  the [summary of the MySQL project `sum(Int)` forms](language.md#mysql-project-sumint-forms).
+
+Changed diagnostics (programs refused before):
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-S2333 | `check --project`, `min` or `max` of a `let` whose known type they refuse | the bare PIE-S2333 at the relation | PIE-S2314 at the call, as in a single file |
+| PIE-S2104 | `round` of an aggregate that its position or its own check refuses, such as by PIE-S2308, PIE-S2310, PIE-S2311, PIE-S2314, PIE-S2315 or the aggregate's own PIE-S2104 | `Invalid arguments for function round` at the call beside that refusal | that refusal alone |
+| PIE-B1004, PIE-B1005 | `emit-sql --project`, a null-safe JOIN `on` statement of the emitted forms, PostgreSQL or MySQL, whose contract has no `operator_environment` or `identifier_case`, or another value | PIE-B1003 `scalar_projection_requires_later_slice` for each SELECT item, `match_condition_not_in_row_domain` and `join_shape_not_admitted_in_slice7` | after those PIE-B1003, `operator_environment_declaration_missing` (PIE-B1004) or `operator_environment_declaration_mismatch` (PIE-B1005), then `identifier_case_declaration_missing` (PIE-B1004) or `identifier_case_declaration_mismatch` (PIE-B1005) |
+| PIE-B1004, PIE-B1005 | `emit-sql --project`, PostgreSQL or MySQL, a statement refused while its stages are built (such as PIE-B1002 `arithmetic_outside_physical_range` on PostgreSQL or PIE-B1003 `float_division_not_realized` on MySQL) that reads a source and whose one or two `let` values capture the selected input and read sources | its refusal, then `identifier_case_declaration_missing` (PIE-B1004) or `identifier_case_declaration_mismatch` (PIE-B1005) | its refusal alone |
+| PIE-B1004 | `emit-sql --project --dialect mysql`, `sum_int_aggregate_range_proof_missing` | the suggestion ``Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract.`` | the same, followed by ``On MySQL, the project sum(Int) forms that emit are listed in docs/language.md#mysql-project-sumint-forms.`` |
+
+### CPython 3.14
+
+The compiler and CLI are now verified with CPython 3.14 on Linux x86-64,
+beside 3.12 and 3.13. On 3.14, as on each of them, CI runs a compiler
+job, a package job, seven runtime partitions, a completion job and three
+Windows shards: 43 jobs in all with the three target jobs and the
+`Qualified 3.13` job, which stay on 3.13. The package
+declares the `Programming Language :: Python :: 3.14` classifier, and
+`requires-python` stays `>=3.12`.
+
+- On CPython 3.14 the extras, the SQLite build, `save` and R2 are stated
+  only as measured, not claimed: uv's CPython 3.14.5 links the qualified
+  SQLite 3.53.1 build, while a CPython 3.14 that links another SQLite, as
+  Ubuntu's does, is refused by `save`, the saved-result calls, R2 and the
+  `sqlite_file` route, as on any other build
+  ([platforms and qualification](capabilities.md#platforms-and-qualification)).
+
+### Windows support for the CLI and `pietto.compiler`
+
+On Windows x86-64 the CLI (`check`, `emit-sql`, `fmt`, `explain` and `lsp`)
+and `pietto.compiler` are now supported with CPython 3.12 and 3.13. CI runs
+their tests there and smoke-tests the installed wheel without any extra on
+CPython 3.12.10 and 3.13.15, and also on 3.14.10, where they are tested but
+not claimed. Execution is not claimed on Windows: no
+route, saved result, job or extra is qualified there. The `sqlite_file`
+route refuses there (PIE-R2002), the workspace and saved-result names need
+`fcntl`, which Windows CPython lacks, and the other routes are not refused,
+so nothing that worked there is newly refused. The package's classifiers now
+name `Operating System :: POSIX :: Linux` and
+`Operating System :: Microsoft :: Windows` in place of
+`Operating System :: OS Independent`; macOS is not claimed. See
+[platforms and qualification](capabilities.md#platforms-and-qualification).
+
+`emit-sql --project ROOT --all --output DIR` now writes its directory on
+Windows with CPython 3.12.4 or later, where it returned
+`batch_output_platform` before. It writes by path: it creates DIR and
+`DIR/artifacts` with access for only their owner, SYSTEM and Administrators,
+holds both open without delete sharing while it writes, refuses either one
+when it is a reparse point such as a junction, checks both against their
+paths before each step, creates each file exclusively under a temporary
+`.pietto-*.tmp` name, checks it again and renames it into place without
+replacing an existing name, checks the installed name, and writes
+`manifest.json` last. DIR's ancestors, and DIR until the command holds it,
+are resolved by path, so someone who can delete entries in DIR's parent can
+move the output elsewhere, though no existing file is replaced; the owner's
+other processes and Administrators can still change files in DIR, and so
+can every local user on a volume that keeps no access lists, such as FAT32
+or exFAT. Its
+failures use the existing `output_path` and `output_write` kinds. See
+[project CLI JSON v2](spec/project-cli-json-v2.md).
+
+On Windows, the line ends that the CLI itself writes to stdout are now LF,
+in text and JSON format alike, as `--output` files already did; the output
+that the CLI wrote there through its text stream ended its lines with CRLF
+before. `fmt` and `migrate` still keep the source's line endings, and stderr
+keeps the platform's newline, CRLF on Windows. See
+[CLI JSON v1](spec/cli-json-v1.md).
+
+Compatibility: on Windows, a reader that expected CRLF on stdout now gets
+LF; the bytes of every `--output` file, batch artifact and manifest are
+unchanged, and so is stdout outside Windows. On other platforms, macOS among
+them, `--output DIR` still returns `batch_output_platform`, as does Windows
+with an earlier CPython; its message now reads `Safe batch directory output
+requires Windows with CPython 3.12.4 or later or a supported Linux
+filesystem; use stdout instead.`
+
+### `let` names inside aggregate arguments
+
+An aggregate reads a `let` name inside its expression argument as the
+name's value, as it already read a `let` name that is its whole argument
+(PL.48 (1)). In a single file and in an EXPLICIT_MODULES project, `s` below
+is accepted, as `sum(qty * 2 + 1)` is, and the single file's SQL on
+PostgreSQL and on MySQL is that of `sum(qty * 2 + 1)`:
+
+```pietto
+query totals:
+    from orders
+    let d = qty * 2
+    select:
+        s = sum(d + 1)
+```
+
+A single file inlines the value. An EXPLICIT_MODULES project reads the `let`
+column of its row stage, also over JOIN rows, and its compiled bundle replays
+and loads as the emitted query does. A `schema_version = 1` project reads
+such a name as its value in a relation without GROUP BY.
+
+- Over a source with a shape, a single file reported PIE-S2102
+  `Unknown field` for `sum(d + 1)`, `avg(d + 1)` and `count(d + 1)` after
+  `let d = qty * 2` and for `count_distinct(lower(l))` after
+  `let l = label`, which it now accepts, and for
+  `first(d + 1, order by id)` after `let d = qty`, `count_distinct(len(l))`
+  after `let l = status` and, after `let d = qty % 2`, `sum(d + 1)`, which
+  are now PIE-S2315, as their values written in place are. `min(d + 1)`,
+  `max(abs(d))` and `median(d * 2.0)` keep PIE-S2315 there.
+- Over a source without a shape, where `sum(d + 1)`, `min(d + 1)` and
+  `median(d * 2.0)` after `let d = x` reported PIE-S2102, the name is read
+  as its value too: `sum(d + 1)` is accepted, and `min(d + 1)` and
+  `median(d * 2.0)` are PIE-S2315, as their values written in place are.
+  `min(d)`, `max(d)`, `median(d)`, `quantile(d, 0.5)` and `stddev(d)` still
+  report PIE-S2102 there.
+- An EXPLICIT_MODULES project without JOIN inputs reported the bare
+  PIE-S2333 for `sum(d + 1)` after `let d = qty * 2`, which it now accepts,
+  and for `min(d + 1)` after `let d = qty`, which is now PIE-S2315, as
+  `min(qty + 1)` is. With the JOIN input
+  `inner join c on c.id == orders.id`, which matches the unique key of
+  `customers`, it reported PIE-S2315 for `sum(d + 1)`, `avg(d + 1)` and
+  `count(d + 1)` after `let d = orders.qty * 2` and for
+  `count_distinct(lower(l))` and
+  `string_agg(lower(l), ",", order by orders.id)` after
+  `let l = orders.label`, which it now accepts, as their values written in
+  place. Read from `customers` with `inner join o on o.qty == customers.id`,
+  which may repeat the rows of `customers`, `sum(d + 1)` after
+  `let d = customers.id` reported PIE-S2315 and now reports PIE-S2333 at
+  the relation, as `sum(customers.id + 1)` does.
+- A SQLite or DuckDB EXPLICIT_MODULES project, which admits no relation
+  `let` stage, reported the bare PIE-S2333 for `n = count(d + 1)` after
+  `let d = id`, and PIE-S2315 for it after `let d = orders.id` over
+  `inner join c on c.id == orders.id`. It now passes
+  `pietto check --project` for both, as for `count(id + 1)` and
+  `count(orders.id + 1)`, and its emission is BLOCKED with PIE-B1003
+  `sqlite_relation_shape_not_admitted` or
+  `duckdb_relation_shape_not_admitted` at the `let`.
+- A MySQL project keeps such a `let` as a column of its row stage: with
+  `x` a nullable `Float` field, `count(-t)` after `let t = x`, which
+  reported the bare PIE-S2333, passes `pietto check --project` and is
+  BLOCKED with PIE-B1003 `unary_sign_requires_int_operand`, as
+  `let t = -x` with `count(t)` is, while `count(-x)` emits.
+- A `let` name passed to a `def` inside the argument must fit its parameter
+  as the value written in place must: for `sum(nn(d) + 1)`, where `d` may be
+  None and `nn` takes an `Int`, an EXPLICIT_MODULES project without JOIN
+  inputs reports the bare PIE-S2333, and one with JOIN inputs or a single
+  file PIE-S2395; a single file's says `got null` for a `let` bound to
+  `None`.
+- `string_agg(lower(d), ",", order by id)` after `let d = None` keeps the
+  bare PIE-S2333 in an EXPLICIT_MODULES project, with and without JOIN
+  inputs, where a single file accepts it; without JOIN inputs such a
+  project accepts `string_agg(lower(None), ",", order by id)`.
+
+In `0.2.2`, `load_bundle` refused with `PIE-R1004`
+(`COMPILED_AGGREGATE_ARGUMENT`) a bundle whose aggregate argument, or
+`string_agg` delimiter, is an operation that reads a `let:` name with a
+computed value. The compiled replay and its independent verifier now read
+such a name as its value and judge the value written in place by the same
+argument law: the bundle that `compile_query` exports for `s` above loads
+and renders its SQL, while one edited to read `let d = qty % 2`, or renamed
+to `min(d + 1)`, is still refused, as `compile_query` refuses those sources
+(`PIE-S2315`). A computed `let:` value read in a generator, as an
+`order by` key or in a window's value, and a query parameter read through a
+`let:` name inside an argument (`PIE-S2355`), are refused as before.
+
+Changed diagnostics (bundles that `0.2.2` refused):
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-R1004 | `load_bundle` of a bundle whose aggregate argument is an operation that reads a computed `let:` value the aggregate admits written in place, such as `sum(d + 1)` with `let d = qty * 2` | `COMPILED_AGGREGATE_ARGUMENT` | loads |
+
+### `min` and `max` of a `let` name in single files
+
+A single file now accepts a `let` name of an `Int`, `Float`, `Decimal`,
+`Date` or `Timestamp` value as the whole argument of `min` or `max`, as an
+EXPLICIT_MODULES project already did (PL.48 (3)), and inlines the value, so
+`hi` below is PostgreSQL's `MAX(("qty" * 2))` and `earliest` is
+`MIN("order_date")`:
+
+```pietto
+query extremes:
+    from orders
+    let doubled = qty * 2
+    let placed = order_date
+    select:
+        hi = max(doubled)
+        earliest = min(placed)
+```
+
+- A single file that reported PIE-S2315 for such a call, with or without
+  GROUP BY, now accepts it, also for a computed value such as `qty * 2`,
+  `qty % 2`, `abs(qty)` or `order_date if paid else None` and for a literal
+  such as `let w = 3`, although `max(qty * 2)` and `max(3)` written in place
+  stay PIE-S2315. On MySQL `max(w)` after `let w = qty * 2` is
+  ``MAX((`qty` * 2))``; PostgreSQL casts a value it may type as `integer`
+  to `bigint` (`MAX(CAST(3 AS bigint))` after `let w = 3`). SQLite writes a
+  `let` that renames a field as that field (``MAX(`orders`.`qty`)``) and
+  refuses a computed or literal value at `emit-sql` (PIE-B1000), which
+  `check` now passes, and it refuses `max(w)` after `let w = day` at
+  `emit-sql`, as it refuses `max(day)`.
+- A `schema_version = 1` project check now types such a call in a relation
+  without GROUP BY as an aggregate, as a single file does: an expression
+  over it there reports its errors and warnings (`max(w) + "a"` is
+  PIE-S2105), a projection without an aggregate beside it is PIE-S2312
+  (`z = amount` beside `m = max(w)`, which passed before), and a relation
+  that reads its output `m` reports its errors and warnings too (`m + "a"`
+  is PIE-S2105), while `lag(m) window(order by m)` there passes instead of
+  PIE-S2103, as in an EXPLICIT_MODULES check.
+- A `let` name bound to `None` keeps PIE-S2315 in a single file, and one of a
+  `Text` or `Bool` value PIE-S2314. `max(w + 1)` after `let w = qty`,
+  `median(w)` after `let w = price` and `max(w) window(order by id)` after
+  `let w = qty` keep PIE-S2315, PIE-S2315 and PIE-S2104 in a single file,
+  and an EXPLICIT_MODULES project checks `max(w)` after `let w = qty * 2`
+  as before.
+
+### A `let` that renames a grouped field can be selected
+
+A relation with `group by` can now select a `let` that renames a field it
+groups by, whether `group by` writes the field (`group by status`) or the
+`let` name (`group by state`): by its name (`state`), as another output's
+whole value (`label = state`), and `order by` and `having` read that
+output, except a project's `order by` of the name itself with JOIN inputs
+(below). It selects that field's key, as selecting the field does. The
+query below checks and emits in a single file on PostgreSQL and MySQL, and
+an explicit-module project and a LEGACY_FLAT project check accept it. Over
+the published `BIGINT` contract, `pietto emit-sql --project`, `compile_sql`
+and `compile_query` accept `k` after `let k = key` and `group by k` on both
+targets. A project keeps such a `let` as a column of its row stage, so on
+MySQL the guarded `sum` of an `Int` field (PIE-B1004
+`sum_int_aggregate_range_proof_missing`), the `count` of the sign of a
+nullable `Float` field (PIE-B1003 `unary_sign_requires_int_operand`) and a
+`Float` group key (PIE-B1003
+`group_key_type_outside_reviewed_comparison_domain`) keep their blockers
+beside it, where the field-spelled query emits.
+A single file emits for the query below the SQL of `state = status` under
+`group by status`, on PostgreSQL and MySQL, and a SQLite single file emits
+`a` after `let a = amount` and `group by a` as `a = amount` under
+`group by amount`. SQLite and DuckDB explicit-module projects now pass
+`pietto check --project` for `a` after `let a = amount` and
+`group by amount`, and refuse it at emission with PIE-B1003
+`sqlite_relation_shape_not_admitted` or `duckdb_relation_shape_not_admitted`
+at the `let`, where `a = amount` emits.
+
+```pietto
+shape Order:
+    id: Int
+    status: Text
+
+source orders: Order = postgres.table("orders")
+
+query by_status:
+    from orders
+    let state = status
+    group by state
+    select:
+        state
+        n = count()
+    order by state
+```
+
+Compatibility: these outputs change, each for a program that was refused
+before:
+
+| Code or output | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-S2329 | a single file selects such a `let` by its name, as `state` above | ``Let binding conflicts with projection output name: state; a query with GROUP BY cannot select a `let` name here yet: write status in place of state`` | none: the query checks and emits |
+| PIE-S2102 | a single file projects it, as `label = state`, or a LEGACY_FLAT check does when `group by` writes the field | ``Unknown field: state; a query with GROUP BY cannot select a `let` name here yet: write status in place of state`` | none |
+| PIE-S2321 | `order by state` beside such a refused selection | `Unsupported grouped ORDER BY item; expected a supported select output name` | none |
+| PIE-S2333 | an explicit-module project relation without JOIN inputs that selects or projects such a `let` | `Project relation semantic completion is unavailable: <relation>` at `check --project`, and `emit-sql --project` BLOCKED with it | none: VERIFIED on PostgreSQL, and on MySQL but beside the three MySQL cells above, which keep their blockers; `n = sum(nope)` reports PIE-S2102, as in a single file |
+| PIE-S2333 | the same relation in a SQLite or DuckDB explicit-module project | as above | `check --project` passes, and the artifact is BLOCKED with PIE-B1003 `sqlite_relation_shape_not_admitted` or `duckdb_relation_shape_not_admitted` |
+| PIE-S2102 | without JOIN inputs, a grouped window beside such a selection orders by the `let`, as `r = row_number() window(order by state)` | `Unknown field: state` at the window, in such a project in place of the PIE-S2333 above and in a single file beside the PIE-S2102 of a projection such as `label = state` | none beside `state`, `label2 = state` or `status = state`; beside `label = state` alone, over a field `label`, a single file and such a project still report `Unknown field: state` at the window |
+| PIE-S2326 | `having` reads such an output, as `having label == "open"`, or, without JOIN inputs, the field selected under `group by state`, as `having status == "open"` | `Having output is not a group-key or direct aggregate projection: <output>` in a single file; for `having status == "open"` also in such a project, where `having label == "open"` reported the bare PIE-S2333 above; with JOIN inputs, in a single file | none |
+| PIE-S2329, PIE-S2102 | a single file over a source without a shape selects such a `let` by its name or projects it | `Let binding conflicts with projection output name: state` without a hint, or the second row's PIE-S2102 with its hint | none: `check` reports only PIE-S2303 and `emit-sql` refuses it with PIE-B1000, as with the field |
+| PIE-S2317 | `group by state, status` with `state` selected | the PIE-S2329 above in a single file, PIE-S2333 in a project | `Duplicate GROUP BY key: status`, as for `group by status, status` |
+| other errors | a single file's other SELECT items beside such a `let` and an aggregate, such as `status` (PIE-S2318) or `next = lower(state)` (PIE-S2319) | reported beside the PIE-S2329 | none: they read the key |
+| PIE-S2329, PIE-S2102 | a single file's query without aggregates that computes an output from such a `let`, as `next = lower(state)` beside `state` or `status`, and a LEGACY_FLAT check of it when `group by` writes the field; also a single file's item without an alias that reads such a `let` beside an aggregate or is one, as `lower(state)` beside `n = count()`, or `sum(m)` after `let m = qty` and `group by m` | PIE-S2319 beside the PIE-S2329 above for `state`, beside `Unknown field: state` for `status` and in the LEGACY_FLAT check; for the item without an alias, its PIE-S2319 or PIE-S2313 beside `Unknown field: state` or `Unknown field: m` | PIE-S2319 alone, with the output's own errors, as for `next = lower(status)`; for the item without an alias, its PIE-S2319 or PIE-S2313 alone |
+
+The hint ``a query with GROUP BY cannot select a `let` name here yet: write
+<field> in place of <name>`` no longer appears; scripts that match it must
+follow. These stay refused, with their codes and texts:
+
+- a `let` that is no GROUP BY key, as `let state = status` beside
+  `group by id`: in a single file PIE-S2329 for `state` and PIE-S2102 for
+  `label = state`, each with the hint `state is not a GROUP BY key`, and in an
+  explicit-module project PIE-S2333;
+- with JOIN inputs, an explicit-module project's `order by` of such a
+  `let` that it selects by its name, as `state` then `order by state`:
+  PIE-S2321 at `pietto check --project`, as before, with the text
+  `Unsupported grouped ORDER BY item; expected a supported select output
+  name`; `label = state` then `order by label` is accepted, and a single
+  file accepts both;
+- a `let` that names a computed `let`, as `let state = trimmed` beside
+  `let trimmed = lower(status)` and `group by state`, with its two-query
+  hint.
+
+### Editor sessions that outlive any internal error
+
+The alpha `pietto lsp` server no longer stops when an error inside Pietto
+occurs outside the analysis of a document or a project root: while it
+stores or publishes an analysis's result, answers a request or handles a
+notification. As for an error in the analysis itself, it writes
+`pietto lsp: internal error; continuing` and the traceback to standard
+error, and the session goes on. A request that the error stopped receives
+JSON-RPC `-32603` `Internal error`, and a notification that it stopped is
+handled no further. When an error stops an analysis, or the storing or
+publishing of its result, the document or root clears every diagnostic set
+it had published and keeps no editor facts, so the diagnostics of an older
+text no longer stay on the new one; the next change analyses it again.
+Closed standard output still ends the session with exit code 1, and an
+interrupt is not caught. A standard error that cannot be written changes
+none of this.
+
+Before (measured at `6fa66291` on Linux with CPython 3.13.13, in a
+`pietto lsp` process whose analysis, publishing and completion were made
+to raise `RuntimeError` for marked texts): after version 1 of a document
+published its diagnostics, an error in the analysis of version 2 left them
+on version 2's text, and an error while publishing version 3's result ended
+the server with exit code 1 and the traceback, so later messages got no
+reply. After: version 2's set is cleared, the completion request whose
+answer fails receives `-32603`, the later versions publish their
+diagnostics, and `shutdown` and `exit` end the session with exit code 0.
+The CLI commands, CLI JSON and PIE codes are unchanged. The surface is
+alpha until the Phase82 freeze.
+
+### Editor project roots nested through a symbolic link
+
+The alpha `pietto lsp` server now reports the overlap of a project root
+nested in another root through a symbolic link. Two roots select one file
+when its path under one root, with that root replaced by its real path, is
+the real-path form of a path that the other root selects, so each root's
+spelling of that file receives only `This file belongs to two project
+roots: <root 1> and <root 2>. Keep one of them in projectRoots.`, as for
+roots nested as written. Either root may be the link. The file's own links
+are still never resolved.
+
+Before (measured at `6fa66291` on Linux with CPython 3.13.13): with
+`"projectRoots": ["/work/port", "/work/link"]`, where `/work/port` selects
+`**/*.pietto` and `/work/link` is a symbolic link to the project
+`/work/port/sub`, the server published the ordinary diagnostics of
+`sub/inner.pietto`, an unresolved import, at both
+`file:///work/port/sub/inner.pietto` and `file:///work/link/inner.pietto`,
+without the overlap diagnostic. After: both URIs show only the overlap
+diagnostic.
+
+This removes the known limitation of `0.2.2` and earlier for such roots. A
+document that the editor opens under a spelling that no root selects as
+written is still checked alone, as before: under a third spelling, under
+the real paths of both roots but under neither as written, or under the
+outer root's spelling of a file that only the inner root selects. A root
+reached through a link checks its own spelling's open buffer while the
+other root reads the file from disk. Roots as written, the other
+conflict diagnostics, the CLI commands, CLI JSON and PIE codes are
+unchanged. The surface is alpha until the Phase82 freeze.
+
+### A keyless `count()` window's project refusal is documented
+
+The language reference and the capability page now say that project
+PostgreSQL SQL refuses a `count()` window with no partition or order key,
+and with no frame, a ROWS frame or a RANGE frame without an offset, with
+PIE-B1004 `window_result_anchor_missing`, as it has since `0.1.10`, while
+a single file emits it, unframed as `COUNT(*) OVER ()`. With no order key
+a RANGE offset is refused first, with PIE-B1003
+`offset_range_requires_exactly_one_order_key`, and a GROUPS frame is
+PIE-S2104 at `check`. Project MySQL refuses each such window with
+PIE-B1003, as every aggregate window outside its eleven paired forms.
+Nothing a program checks or emits changes.
+
+### Faster `import pietto.execution`
+
+`import pietto.execution` now loads only its seven access, input, premise
+and limit classes: `PostgresAccess`, `MySQLAccess`, `DuckDBArrowInput`,
+`SQLiteFileInput`, `PostgresDeploymentPremise`, `MySQLDeploymentPremise` and
+`ExecutionLimits`. Every other name, from `compile_query` and `execute` to
+`R2SourceInput` and the error and result classes, imports its owner, and
+with it the project compiler and `hashlib`, when it is first read, as the
+saved-result names already did.
+`__all__`, the names and the objects they read as are unchanged. See the
+[effects of execution](execution.md#effects).
+
+### Editor messages nested more than 1000 deep
+
+The alpha `pietto lsp` server now reads a message body only when its arrays
+and objects nest at most 1000 deep, counted outside strings before the body
+is decoded. A deeper body receives JSON-RPC `-32700` `Parse error` with a
+null id, as invalid JSON does, and the session goes on. Until now the
+Python interpreter decided: its `json` refused a body only past its own
+recursion limit, so the depth that became a parse error differed between
+interpreters and platforms.
+
+Before (measured at `588d9093` on Linux with uv's CPython 3.12.13, 3.13.13
+and 3.14.5, by the answer of a `pietto lsp` process to one framed body of
+nested arrays, of nested objects or of both): a body was a parse error
+from 9998 levels on 3.12.13, from 9999 on 3.13.13 and from 40124 on
+3.14.5, while natural CI's CPython 3.14.10 on Linux read a body of
+100,000 levels and answered `-32600`. After: on each of the three a body
+of 1000 levels is read and one of 1001 levels is a parse error; the bound,
+not the interpreter, decides. A body that any of the three refused is
+still refused. The CLI commands, CLI JSON and PIE codes are unchanged. The
+surface is alpha until the Phase82 freeze.
+
+### Emission contracts and saved-job rows nested too deeply
+
+`emit-sql --project` and the Python compile API now read an emission
+contract only when its arrays and objects nest at most 128 levels deep,
+counted outside strings before the JSON is decoded, for every dialect.
+Deeper bytes are refused as `emission_contract_schema` with `Emission
+contract nests deeper than 128 levels.`, the reason that a valid contract
+nested that deep already received, also when they are not valid JSON, even
+where their first fault comes before the deep part; bytes that start with
+a byte-order mark or are not UTF-8 keep those reasons. Until now such
+invalid bytes got the `json` module's reason, such as `Invalid JSON
+emission input: Expecting value (line 1, column 130).`, up to the
+interpreter's own recursion limit, so the same bytes got different reasons
+on different interpreters. Before (measured at `90333319` on Linux with
+uv's CPython 3.12.13, 3.13.13 and 3.14.5, for `[` repeated d times then
+`x`, through the PostgreSQL, DuckDB and SQLite readers alike): the nesting
+reason from d = 9997 on 3.12.13, from 9998 on 3.13.13 and from about
+40,100 on 3.14.5, whose limit follows the stack. After: from d = 129 on
+each of the three. A contract nested at most 128 levels reads as before;
+the exit code, the error kind, the CLI JSON shape and the PIE codes are
+unchanged.
+
+Six kinds of saved-result workspace row are now read under a bound of 32
+levels, which no Pietto store exceeds, so only a damaged or edited
+`store.sqlite` holds a deeper one: an operation's request and result, an
+attempt's outcome as a job record or checkpoint snapshot reads it, a job's
+compatibility record, a binding vector and an extraction specification.
+Such a row nested deeper than 32 levels is now refused before it is
+decoded, exactly as a row that is not JSON is: `operation_result` and
+`inspect_job` raise `PIE-R1009` with cause `JSONDecodeError`, and the other
+readers of these rows refuse it as they refuse one that is not JSON. Until
+now the interpreter decided: `operation_result` returned a result row 9998
+levels deep on 3.13.13 and 3.14.5 but refused it on 3.12.13 with cause
+`RecursionError` (measured as above). On all three, `inspect_job` read a
+compatibility row 400 levels deep and refused one of 600 levels with cause
+`RecursionError`. After: such rows are refused from 33 levels on each of
+the three, and a row at most 32 levels deep reads as before.
+
+### Other saved-job rows nested too deeply
+
+The bound of 32 levels that "Emission contracts and saved-job rows nested
+too deeply" puts on six kinds of saved-result workspace row now also holds
+for every other row that is decoded: no saved-job row is now decoded deeper
+than 32 levels. The rows newly bounded are a closing attempt's outcome as a
+publication reads it, the failure and the cleanup that its closing
+observation recorded, a retention's scope, the files that a decided
+collection pinned, and a delivery stream's row layout with the coordinate
+scheme that it records, which the reference sink checks with each effect's
+row. No Pietto store holds one of them deeper than 32 levels either, so
+only a damaged or edited `store.sqlite` does. Such a row nested deeper than
+32 levels is now refused before it is decoded, exactly as a row that is not
+JSON is: `publish_saved_generation` raises `PIE-R1009` with cause
+`JSONDecodeError`; the reference sink's check refuses the effect as
+`SINK_EFFECT` when its layout or row nests that deep, as when either is not
+JSON, and lets `JSONDecodeError` out when the coordinate scheme in the
+layout does, as when that scheme is not JSON; and the other readers of
+these rows refuse it as they refuse one that is not JSON. Until now the
+interpreter and the caller's stack decided (measured as above, by each
+reader over a damaged store): each of these readers read such a row up to
+json's limit, just under 10,000 levels on 3.12.13 and 3.13.13 and about
+40,000 on 3.14.5, where it also moved between identical runs, and failed on
+a deeper one with `RecursionError`, which the sink's check reports as
+`SINK_EFFECT` for a layout or row but lets out for the scheme. So a
+publication refused a closing failure 10,000 levels deep as
+`PUBLICATION_PRIMARY` on 3.14.5 but with cause `RecursionError` on the
+other two, and the reference sink's check accepted an effect whose layout
+nested 10,000 levels on 3.14.5 but refused it on the other two. After: such
+rows are refused from 33 levels on each of the three, and a row at most 32
+levels deep reads as before. The reference sink loads the store's reader
+only when it checks an effect, so `create_reference_sink` and
+`ReferenceSinkDescriptor` still import without the POSIX `fcntl` module,
+which Windows CPython lacks, as
+[the execution guide](execution.md#known-limitations) says. No PIE code
+or public shape changes.
+
+### Single-file MySQL `date_trunc` of a `Timestamp` is `DATETIME(6)`
+
+Single-file MySQL SQL now casts each `date_trunc` of a `Timestamp` to
+`DATETIME(6)`, the MySQL type of a `Timestamp` field, so
+`date_trunc("month", at)` is
+
+``CAST(TIMESTAMP(DATE_SUB(DATE(`at`), INTERVAL (DAYOFMONTH(`at`) - 1) DAY)) AS DATETIME(6))``
+
+and `max(t)` after `let t = date_trunc("month", at)` is the `MAX` of that.
+Before, the value was `TIMESTAMP(...)` alone, a `DATETIME` without
+fractional seconds digits, so its column, or the column of its `min` or
+`max`, was a `DATETIME` where a `Timestamp` field's column is a
+`DATETIME(6)`; the values were the same. A native MySQL 8.4.12 run of each
+unit as a row value and as a `min` and a `max`, a grouped `max` of the
+`month`, a `Timestamp | None` at the `hour` and a `day` around a `minute`
+returns the same rows as before, now in `DATETIME(6)` columns.
+
+- Breaking: each single-file MySQL statement with a `date_trunc` of a
+  `Timestamp` has new SQL, and the column of that value, or of a value
+  computed from it such as its `min` or `max`, a `coalesce` or a
+  conditional, is a `DATETIME(6)`, which MySQL prints with six fractional
+  digits (`2025-01-01 00:00:00.000000`) where the `DATETIME` printed none
+  (`2025-01-01 00:00:00`). The owner authorized this change of the public
+  SQL as an item of its own.
+- Unchanged: a `date_trunc` of a `Date`, PostgreSQL SQL, and MySQL project
+  emission, which still refuses a `date_trunc` (PIE-B1003
+  `scalar_call_signature_not_admitted`).
+
+Compatibility: these outputs of single-file `emit-sql --dialect mysql`
+change:
+
+| Output | Case | Before | After |
+| --- | --- | --- | --- |
+| SQL | `date_trunc(unit, x)` of a `Timestamp` `x`, for each unit | `TIMESTAMP(...)` | `CAST(TIMESTAMP(...) AS DATETIME(6))` |
+| MySQL column type | such a value, or a value computed from it such as its `min` or `max`, a `coalesce` or a conditional | `DATETIME` | `DATETIME(6)` |
+
+No diagnostic code is added and no JSON shape changes.
+
+### A failed job coordinator ends its attempt instead of waiting forever
+
+`save`, `save_recoverable`, `recover` and `relay_live` run their attempt
+through the workspace's private coordinator, whose control lane admits the
+attempt and stops it at its deadline (`limits.seconds`, or the `seconds` of
+`recover`). When that lane failed, nothing admitted or stopped the attempt
+and the call waited forever, past its deadline. Now a failed control lane
+ends each attempt that it has not started with the terminal `REFUSED`,
+stops one that runs as closing the coordinator does (`STOPPED`), and refuses
+any later attempt of that coordinator, so the call returns: with that
+terminal in its reply, or, when the lane failed before the call submitted
+its attempt, with `PIE-R1009` and the detail `RUNTIME_CLOSED`. A `REFUSED`
+attempt that the lane was admitting has the settlement `UNKNOWN`, since its
+admission may be recorded; a later coordinator settles it.
+
+One way the lane could fail was its first open of the workspace.
+Each SQLite connection to `store.sqlite` keeps the files `store.sqlite-wal`
+and `store.sqlite-shm`, and SQLite removes them when the last connection
+closes. An open of the workspace lists its files and then checks each one,
+so when another connection's last close removed a `-wal` or `-shm` file
+between the two, the open refused with `WORKSPACE_OBJECT`. Opening a
+workspace, and opening a reference sink with its `sink.sqlite-wal` and
+`sink.sqlite-shm`, now passes over such a file that is gone, or being
+removed, when it is checked. Every other file, and a `-wal` or `-shm` file
+that is there, is checked as before.
+
+- Fixed: a public call on a workspace (or on a reference sink) that another
+  thread or process closed at the same moment could fail with `PIE-R1009`
+  and the detail `WORKSPACE_OBJECT` (or `SINK_OBJECT`); it now proceeds.
+- Fixed: `save`, `save_recoverable`, `recover` and `relay_live` could hang
+  when the coordinator's control lane failed, for this or any other reason;
+  they now return as above.
+- Unchanged: no diagnostic code, terminal name or JSON shape is added; an
+  attempt that the coordinator admits and runs ends as before.
+
+### An INNER JOIN's `on` null tests narrow in projects as in a single file
+
+`emit-sql --project` and `compile_query` now narrow every field that an
+INNER JOIN's `on` proves non-null, as a single file does: besides a
+comparison's field operand, a nullable `Bool` field that is a top-level
+`and` operand of the `on` (`and r.flag`) and the field of `field is not
+None` as such an operand (`and r.note is not None`), also in the body of a
+relationship the `on` calls and, on PostgreSQL, in the `on` of an INNER
+JOIN over `unnest(...)`. Each such field is a non-null column of the result
+unless an earlier outer JOIN NULL-extended it or a later RIGHT or FULL JOIN
+NULL-extends it, and the emitted `ON` keeps the test that proves it.
+`0.2.2` checked these programs but BLOCKED them at emission with PIE-B1002
+`join_output_nullability_drift` on PostgreSQL and MySQL, the known
+limitation that `0.1.3` lists for the `Bool` field; they now emit, as
+`result` below does with `f` and `x` non-null:
+
+```pietto
+shape Row:
+    id: Int
+    flag: Bool | None
+    note: Text | None
+
+source rows: Row = postgres.table("rows")
+
+query result:
+    from rows
+    let r = rows
+    inner join r on rows.id == r.id and r.flag and r.note is not None
+    select:
+        a = rows.id
+        f = r.flag
+        x = r.note
+```
+
+The SQL of every program that emitted before is unchanged. The same test in
+WHERE still narrows nothing, nor does `is None`, a test inside `or` or `not`,
+or a test of a computed value such as `lower(r.note) is not None`. SQLite and
+DuckDB projects keep refusing an `on` that is not equalities of fields.
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-B1002 | `emit-sql --project` or `compile_query` of an INNER JOIN whose `on`, or the body of a relationship it calls, has a nullable `Bool` field, or `field is not None`, as a top-level `and` operand (an INNER JOIN over `unnest(...)` too, on PostgreSQL) | `join_output_nullability_drift` | none: the query emits |
+
+No PIE code or detail is added.
+
+### A project JOIN relation is checked past a refused `where` or `let:`
+
+In an explicit-module project, a relation with JOIN inputs whose `let:`
+clause or WHERE is refused now reports the errors of its later clauses as a
+single file does, beside that refusal. Before, it stopped there: it
+reported the refusal alone, with the errors of its SELECT items at most, so
+it missed PIE-S2312 and PIE-S2381 of a mixed aggregate projection (the 20
+cases the PIE-S2312 row listed), the errors of its aggregates, windows,
+QUALIFY and ORDER BY keys, and the PIE-S2335 of an ambiguous read after a
+refused `let:`. The relation stays refused: nothing that `check --project`
+accepted changes, and `emit-sql --project` emits no SQL for it.
+
+- Beside `let z = o.nosuch` or `where o.nosuch > 1`,
+  `select: k = items.id, n = sum(items.price)` now also reports PIE-S2312;
+  beside `let z = nosuch` or `where nosuch > 1` also PIE-S2381. As in a
+  single file, PIE-S2381 is not reported when the refused clause reads a
+  name that several inputs have or a dotted name of no field, and a refused
+  WHERE's `o.id is None` still keeps only the unmatched rows of LEFT JOIN
+  `o`.
+- A read of a binding that the `let:` clause refuses for its value reports
+  nothing in a SELECT item, WHERE, QUALIFY, an `any(...)` predicate or the
+  argument of an aggregate or aggregate window, is PIE-S2102 as a grouped
+  output, a GROUP BY key or a window key whose value is a name, and
+  PIE-S2103 as a window key whose value is computed, as in a single file.
+  As an ORDER BY key beside an aggregate it is its written value, as in a
+  single file: an input field (PIE-S2380) when that value reads one, such
+  as `o.nosuch`, and none when it reads no field, such as `nosuch`. A
+  binding that PIE-S2329 refuses by name is reported nowhere, and as such
+  a key reads the field it shadows. One without an error of its own that
+  the clause does not admit, such as `k = None`, is read as its written
+  value where a project reads a `let` value, as in a single file: as a
+  grouped output or GROUP BY key it is PIE-S2102 with the hint of a
+  computed value, as an ORDER BY key beside an aggregate a constant key
+  (PIE-S2380), and as an aggregate's argument PIE-S2315.
+- In any grouped JOIN relation, a computed output that GROUP BY refuses
+  (PIE-S2319) now also reports its own errors, as a single file does: for
+  example `x = abs(o.nosuch, 1)` reports PIE-S2104, PIE-S2319 and
+  PIE-S2102.
+
+Compatibility: only the project diagnostics of programs that already
+report an error change: those of `check --project`, `emit-sql --project`,
+`explain --project`, `compile_sql`, `compile_query`'s `CompileRejected` and
+the project diagnostics that `pietto lsp` publishes:
+
+| Output | Case | Before | After |
+| --- | --- | --- | --- |
+| Diagnostics | JOIN relation whose `let:` or WHERE is refused | the refusal, and the errors of its SELECT items without aggregates or windows | the refusal and the errors of every later clause: those a single file reports, and a project's own refusals of a later clause (below) |
+| Diagnostics | grouped JOIN computed output | PIE-S2319 | its own errors and PIE-S2319, in single-file order |
+
+No diagnostic code is added and no JSON shape changes.
+
+Known limitations: the differences from a single file that do not follow a
+refused clause stay after one too: those the 0.1.8 notes list (the order
+of some diagnostics, PIE-S2333 for an aggregate's fan-out without
+PIE-S2312, ORDER BY keys and PIE-S2321 after a SELECT error, PIE-S2304's
+severity, PIE-S2332 in QUALIFY) and others, such as the ORDER BY of a
+SELECT output, a grouped output that reads a `let` name (PIE-S2333 in a
+project), an aggregate window whose argument is a `let` name of no field,
+the PIE-S2381 of an aggregate whose argument has an error of its own, such
+as `count(None)`, and an asof JOIN that a project does not lower
+(PIE-S2336), which stops the relation before its later clauses, a refused
+`let:` clause or WHERE included. Where a project reads no `let` value, a
+read of a binding without an error of its own that a refused `let:` clause
+does not admit, such as `k = None`, reports nothing, where a single file
+types it as written: in QUALIFY, except beside an aggregate without GROUP
+BY, as an aggregate window's argument and in an `any(...)` predicate
+(`k > 1` is PIE-S2105 and `sum(k) window(...)` PIE-S2315 in a single
+file). An ORDER BY key beside an aggregate that names a binding that
+PIE-S2329 refuses, where several inputs have that field, reports its
+PIE-S2335 alone, as without the binding, where a single file also reports
+PIE-S2380. As a refused clause no longer stops the relation, a project's
+own refusal of a later clause is now reported beside it where a single
+file reports the refusal alone: an ORDER BY key that names a SELECT output
+beside JOIN inputs (PIE-S2102 `...; a project relation with JOIN inputs
+cannot order by a SELECT output yet ...`), and PIE-S2331 for a QUALIFY
+without a window beside an aggregate, which a single file accepts. A
+project still types an `any(...)` whose predicate has an error as unknown,
+where a single file types it Bool, also through a refused binding, so the
+type errors of the expressions that read it are missing; and where a
+single file reads a refused `z = nosuch` inside an `any(...)` predicate,
+it reports `nosuch` once more as an ANY field, at the binding, which a
+project does not.
+
+### Single-file MySQL `Timestamp` constants are `DATETIME(6)`
+
+Incompatible change of the public MySQL SQL: single-file MySQL SQL now
+writes every read of a `Timestamp` constant or `--set` value with six
+fractional digits, also when they are zero, so after
+`stamp0: Timestamp = "2024-01-31 08:30:00"` a read of `stamp0` is
+`TIMESTAMP '2024-01-31 08:30:00.000000'` where it was
+`TIMESTAMP '2024-01-31 08:30:00'`. MySQL types such a literal by its
+fractional digits, so the old spelling was a `DATETIME` without fractional
+seconds digits where a `Timestamp` field's column is a `DATETIME(6)`: the
+column of such a read, or of a value computed only from such reads, such as
+its `min` or `max` (`max(t)` after `let t = stamp0`), a conditional or a
+two-argument `min` or `max` of them, was a `DATETIME`. It is now a
+`DATETIME(6)`, which MySQL prints with six fractional digits
+(`2024-01-31 08:30:00.000000`); the values are the same. The `date_trunc`
+repair of this release made the same change for `date_trunc`, and the
+`nullif` repair below makes it for a `nullif` of such reads.
+
+- Breaking: each single-file MySQL statement that reads a `Timestamp`
+  constant or `--set` value whose fractional seconds are zero (also when
+  written `.000000`) has new SQL, wherever the constant is read: SELECT
+  items, `let` values, WHERE, a GROUP BY or ORDER BY key computed from it,
+  comparisons and function arguments. A column whose `Timestamp` value
+  is computed only from such reads is a `DATETIME(6)` where it was a
+  `DATETIME`. The owner authorized this change of the public SQL as an
+  item of its own.
+- Unchanged: a value with nonzero fractional seconds, which was already
+  written with six digits, PostgreSQL SQL, and MySQL project emission,
+  which refuses constants (PIE-S2392).
+
+A native MySQL 8.4.12 run of such a read as a row value, as a `min` and a
+`max`, as a grouped `max`, in a WHERE comparison and equality, in a GROUP BY
+key and an ORDER BY key, in `coalesce`, a two-argument `max`, a
+conditional, `date_trunc`, `hour` and `date_of`, and of a `--set` value,
+and a review run of a conditional and a two-argument `min` of two such
+reads, return the same rows as before, each `Timestamp` column now a
+`DATETIME(6)`.
+
+Compatibility: these outputs of single-file `emit-sql --dialect mysql`
+change:
+
+| Output | Case | Before | After |
+| --- | --- | --- | --- |
+| SQL | a read of a `Timestamp` constant or `--set` value whose fractional seconds are zero | `TIMESTAMP '2024-01-31 08:30:00'` | `TIMESTAMP '2024-01-31 08:30:00.000000'` |
+| MySQL column type | a column whose `Timestamp` value is computed only from such reads, such as the read, its `min` or `max`, a conditional or a two-argument `min` or `max` of them | `DATETIME` | `DATETIME(6)` |
+
+No diagnostic code is added and no JSON shape changes.
+
+### MySQL `nullif` of `Timestamp` values keeps its type and value
+
+Incompatible change of the public MySQL SQL: single-file MySQL SQL now
+writes a `nullif` of `Timestamp` values as
+``CAST(CAST(NULLIF(`a`, `b`) AS CHAR) AS DATETIME(6))``, where it wrote
+``NULLIF(`a`, `b`)``, and MySQL project SQL writes it the same way. MySQL
+types a `NULLIF` of two `DATETIME` values as a `VARCHAR`, so the column of
+such a `nullif`, or of its `min`, `max` or `coalesce`, was a
+`VARCHAR(26)`, where `nullif(T, T)` is a `T`. Where MySQL needs a
+temporal value from it, as in `hour`, `minute`, `date_of`, `year`,
+`month`, `day` or `date_trunc` of the `nullif` or in its comparison with
+a field, it read it as a number rounded to the second, so such results
+could be wrong for a value with fractional seconds: with a different
+`maybe`, `hour(nullif(at, maybe))` was 11 and `minute(nullif(at, maybe))`
+0 for an `at` of `2024-12-31 10:59:59.999999`;
+`date_of(nullif(at, maybe))` was `2025-01-01`, and `year`, `month` and
+`day` of it 2025, 1 and 1, for an
+`at` of `2024-12-31 23:59:59.999999`, and each was the next day's for any
+`at` from 23:59:59.5 on; and `nullif(at, maybe) == at` was false for an
+`at` of `2024-03-01 10:00:00.123456`. A MySQL project's `hour`, `minute`,
+`date_of`, `year`, `month` and `day` of such a `nullif` and its comparison
+with a field were wrong the same way, and the execution reader refused the
+column of a query returning such a `nullif` (`EXECUTION_METADATA`): its
+compiled column is a `DATETIME(6)` and a `VARCHAR` arrived, or a `NULL`
+column for `nullif(None, x)`. The text of the `NULLIF` is exact, so its
+cast back keeps the value and gives the declared type; a `CAST` of the
+`NULLIF` itself would round it as the functions did.
+
+- Breaking: each MySQL statement with a `nullif` of `Timestamp` values
+  has new SQL, and its column, or the column of a value computed from it
+  such as its `min`, `max` or `coalesce`, is a `DATETIME(6)` where it was
+  a `VARCHAR(26)`. The owner authorized this change of the public MySQL
+  SQL as an item of its own.
+- Fixed: `hour`, `minute`, `date_of`, `year`, `month`, `day` and
+  `date_trunc` of a `Timestamp` `nullif`, and its comparison with a field,
+  read its exact value, single-file and in a MySQL project; the column of a
+  MySQL project query that returns such a `nullif` now arrives as a
+  `DATETIME`, the metadata the execution reader accepts.
+- Unchanged: PostgreSQL SQL; a MySQL project's refusal of a `nullif` of
+  `Date` values (PIE-B1003 `scalar_call_signature_not_admitted`), whose
+  single-file SQL the `Date` `nullif` repair of this release changes; a
+  MySQL `nullif` of any other type, which MySQL already returns with the
+  protocol type of its first argument.
+
+A native MySQL 8.4.12 run of single-file SQL of a `Timestamp` `nullif` as
+a row value, with a constant first, in `hour`, `minute`, `date_of`, `year`,
+`month`, `day` and `date_trunc`, compared with a constant and with a field,
+under WHERE, as a `min` and `max`, as a GROUP BY and an ORDER BY key, in
+`coalesce` and nested, and of MySQL project SQL of a `Timestamp`
+`nullif` as a row value, in `hour`, `minute`, `date_of`, `year`, `month`
+and `day`, compared with a field, in `coalesce`, nested and with `None`
+first, over values with fractional seconds at the end of a minute, an
+hour, a day and a year, returns the values of the Pietto `nullif` in each
+case, each such column a `DATETIME(6)`.
+
+Compatibility: these outputs change:
+
+| Output | Case | Before | After |
+| --- | --- | --- | --- |
+| SQL | single-file MySQL `nullif(a, b)` of `Timestamp` values | ``NULLIF(`a`, `b`)`` | ``CAST(CAST(NULLIF(`a`, `b`) AS CHAR) AS DATETIME(6))`` |
+| SQL | MySQL project `nullif(a, b)` of `Timestamp` values | ``NULLIF(`s0`.`a`, `s0`.`b`)`` | ``CAST(CAST(NULLIF(`s0`.`a`, `s0`.`b`) AS CHAR) AS DATETIME(6))`` |
+| MySQL column type | such a `nullif`, or a value computed from it such as its `min`, `max` or `coalesce` | `VARCHAR(26)` | `DATETIME(6)` |
+| Values | `hour`, `minute`, `date_of`, `year`, `month`, `day` or `date_trunc` of a `Timestamp` `nullif`, or its comparison with a field, for a value with fractional seconds | computed from the value rounded to the second | computed from the value |
+| Execution reader | the column of a MySQL project query that returns a `Timestamp` `nullif` | a `VARCHAR`, or `NULL` for `nullif(None, x)`, refused (`EXECUTION_METADATA`) | a `DATETIME`, accepted |
+| Status | a MySQL project query with such a `nullif`, under a declared `resource_limits.sql_bytes` at least the length of its `0.2.2` SQL and below that of its new SQL | VERIFIED | BLOCKED PIE-B1007 `sql_byte_limit` |
+
+No diagnostic code is added and no JSON shape changes.
+
+### MySQL project `count` of a `Float` operation computes its argument
+
+- Breaking: MySQL project SQL now writes the argument of each `count`
+  of a `Float` operation in [E4B's cells](language.md#mysql-float-wider-cells)
+  as `CASE WHEN TRUE THEN e END`, so the `count(-x)` of a nullable `Float`
+  field that `0.2.2` emitted as ``COUNT((-`s0`.`x`))`` is now
+  ``COUNT(CASE WHEN TRUE THEN (-`s0`.`x`) END)``. Its count is the same.
+  The owner authorized this change of the public SQL as an item of its own
+  (Phase82 M1-4, 2026-12-03).
+- MySQL may count a row without computing an argument that it types
+  non-nullable, as over the `DOUBLE NOT NULL` column of a `Float` field or
+  one that a `Float | None` declaration describes, which the contract
+  allows, where PostgreSQL computes the argument and fails the statement
+  with SQLSTATE 22003 if it leaves binary64. MySQL types the `CASE`
+  nullable and so computes the argument on every row it counts, whatever
+  the column's nullability, and fails the same statements with error 1690
+  (SQLSTATE 22003).
+- MySQL project emission therefore opens the `count`s that `0.2.2`
+  refused for that reason (PL.82) and their neighbours (owner, 2026-12-03):
+  a `count` of any operation of E4B's cells, that is a `+`, `-` or `*` of a
+  `DOUBLE` field and a `Float` literal or of two such fields, the `-` of
+  such a field, or one level of nesting of these (`(x * 2.0) + 1.0`,
+  `-(x * 2.0)`, `x * (w + 1.0)`), whether its value is nullable or not,
+  ungrouped or beside GROUP BY keys that are fields (`n = count(x * 2.0)`,
+  `n = count(-y)`, `group by g`, `n = count(x * w)`), alone or beside
+  other such `count`s (`n = count(x * 2.0)`, `m = count(w + 1.0)`), and
+  such a `count` under a WHERE that is one comparison, or its `not`, of a
+  `Float` literal with an operation of a field and a literal or the `-` of
+  a field (`where x * 2.0 > 1.0`, `n = count(x - w)`). Each `*` keeps E4's
+  underflow guard inside the `CASE`, and the WHERE filters in its own CTE
+  below the count. These programs were BLOCKED with PIE-B1003
+  `float_literal_operands_required` (`unary_sign_requires_int_operand` at
+  a sign) and now emit; PostgreSQL emitted them before and its SQL is
+  unchanged. Under `bind_safe_literals` a literal inside the `count` stays
+  inline, as on PostgreSQL, since an aggregate argument is a specialized
+  position, so such a `count` with no WHERE emits the same SQL under both
+  policies; a WHERE literal becomes a bind-safe `?`, which no E4B cell
+  holds, so a `count` under a WHERE stays refused there.
+- A native run of 49 such statements, 31 of them the neighbours, on
+  PostgreSQL 18.6 and MySQL 8.4.12 over E4B's chain C table, created once
+  with its nullable-declared `DOUBLE` columns `NOT NULL` and once nullable
+  and holding NULLs, its non-null ones `NOT NULL` in both, on 16 seeds of
+  finite, overflowing and underflowing arguments, inner and outer
+  operations, and overflows on rows a WHERE keeps or drops, gave each
+  database's result equal to a float8 oracle in all 784 cells, both
+  failing with 22003 in the same 191; the same MySQL SQL without the
+  `CASE` returned a count in 140 cells where PostgreSQL failed.
+- Kept refused, with the blockers they have without this note: a `count`
+  under any other WHERE, such as one over two fields (`where x + w > 0.0`)
+  or a field (`where id > 1`), beside an aggregate other than such a
+  `count` (`count()`, `max(y)`) or a `let`,
+  ordered, under HAVING, of a `let` name, a `count_distinct` and a
+  composition. R2 `save_recoverable` and `recover` refuse the new forms
+  with PIE-R1004 (`detail` `PUBLIC_R2_UNQUALIFIED_FORM`), as every E4B
+  form.
+
+Compatibility: these outputs of `emit-sql --project` with a MySQL target
+change:
+
+| Output | Case | Before | After |
+| --- | --- | --- | --- |
+| SQL | `count(-x)` of a nullable `Float` field in E4B's cell | `COUNT((-x))` | `COUNT(CASE WHEN TRUE THEN (-x) END)` |
+| Status | a `count` above of a `+`, `-` or `*`, of a nesting or of a non-null value, or under such a WHERE | BLOCKED PIE-B1003 `float_literal_operands_required` (`unary_sign_requires_int_operand` at a sign) | VERIFIED, its argument under the `CASE` |
+| Status | the `count(-x)` above, under a declared `resource_limits.sql_bytes` at least the length of its `0.2.2` SQL and below that of its new SQL | VERIFIED | BLOCKED PIE-B1003 `unary_sign_requires_int_operand`, one for each such `count` |
+| JSON | the emission's `syntax` roles around such an argument | none | `aggregate_evaluate_open` (`CASE WHEN TRUE THEN `) and `aggregate_evaluate_close` (` END`) ([project JSON v2](spec/project-cli-json-v2.md)) |
+
+No diagnostic code is added and no other JSON shape changes.
+
+### A WHERE that fixes a key by a `Text` literal, a `Float` cast or `not (x != c)`, and a reader's own WHERE, leave a project's key
+
+In an EXPLICIT_MODULES project, a query without a JOIN reads four more
+forms of WHERE that fix a value:
+
+- A grouped query also leaves out of its key a GROUP BY key that a
+  top-level `and` conjunct of WHERE or HAVING fixes as `x == c` of a
+  `Text` key `x` and a `Text` literal, such as `where name == "a"`: every
+  target compares it by its bytes (`COLLATE "C"`, `utf8mb4_0900_bin`,
+  `COLLATE BINARY`, and the DuckDB route's empty default collation, which
+  its session reads back), so the rows it keeps hold one string, which
+  any collation groups once.
+- WHERE fixes an `Int` key `x` as `Float(x) == c` with `c` an `Int` or
+  `Float` literal below 2**53 in magnitude, such as
+  `where Float(grp) == 1.0`: each `Int` up to 2**53 is its own double and
+  any larger one casts to 2**53 or beyond, so one `Int` at most casts to
+  `c`.
+- Each of these and `x == c` of an `Int` key may also be written
+  `not (x != c)`, as `where not (grp != 1)`: both keep the same rows, for
+  both are NULL where `x` is.
+- A query without a JOIN, grouped or not, reads its own WHERE the same
+  way: a field of its input that such a conjunct, or `x is None`, fixes
+  leaves each key of the input that holds it, which keeps the rest of
+  that key as a key. A unique key that may hold NULL, whose NULL rows may
+  repeat, leaves out only a field fixed to a value, never one that
+  `x is None` fixes, and a WHERE that leaves every field out of a key, as
+  `where id == 2` over a source keyed by `id`, keeps at most one row,
+  keyed by no column.
+
+So these programs, which `0.2.2` accepted through the first two outputs
+of `p` and an earlier step of this release refused (see "A grouped query
+is keyed by its GROUP BY items"), check again: `m` below, also with
+`where 1 == grp`, `where grp == -1`, `where k > 0 and grp == 2`,
+`where not (grp != 1)`, `where Float(grp) == 2.0`, `let g = grp` with
+`where g == 1`, `where name == "b"` over `p` grouped by `key` and
+`name`, or `where amt is None` over `p` grouped by `key` and `amt`; and
+`p` with `where name == "a"` or `where not (name != "a")` with
+`group by key, name`, with `where Float(grp) == 1.0`, `-1.0`, `-0.0`,
+`1.5` or `where Float(amt) == 5.0`, with `where not (grp != 1)`, or with
+`having name == "a"`:
+
+```pietto
+shape Row:
+    id: Int
+    key: Int | None
+    grp: Int
+    row_key = unique(id)
+
+source lhs: Row = postgres.table("lhs")
+
+source rhs: Row = postgres.table("rhs")
+
+query p:
+    from rhs
+    group by:
+        key
+        grp
+    select:
+        k = key
+        j = key
+        grp
+        v = count()
+
+query m:
+    from p
+    where grp == 1
+    select:
+        k
+        j
+        grp
+        v
+
+query result:
+    from m
+    let l = lhs
+    inner join l on l.key == m.k and l.key == m.j
+    group by m.k
+    select:
+        k = m.k
+        c = count(l.id)
+```
+
+These forms also check the programs that `0.2.2` refused: the same
+`result` as a LEFT JOIN, `result` reading `p` itself with FROM where `p`
+fixes the key, a query over `lhs` that JOINs `m` or `p` on both names of
+its key, and a JOIN onto a query whose own WHERE fixes every column of
+its input's key, such as `from rhs where id == 2`, grouped or not, which
+keeps at most one row. On MySQL a `Float` cast in the input of an
+aggregate over a JOIN stays PIE-B1003, as before; the SQL of every query
+that emitted before is unchanged. `Float(x) == c` from 2**53 on (two
+`Int` values cast to 9007199254740992.0), `Float(x) >= c`,
+`not (x == c)`, `not` of `and` or `or`, `x != c`, `x > c`,
+`x == c or y == d`, `x is not None` and `f == c` of a `Float` key `f`,
+as `0.0 == -0.0`, fix nothing: such a program that counts a
+row twice stays PIE-S2333. HAVING still reads no cast and no `not`
+(PIE-S2327).
+
+The bound of `Float(x) == c` reads the value of `c`. Under the bind-safe
+literal policy `c` is a slot, and `execute(values=...)` derives the fix
+again from the bound value: from 2**53 in magnitude on, `x` is not fixed.
+Where the executed query checks only because that fix proves that its
+aggregate reads no row a JOIN repeats, as `result` above does with `m`'s
+`where Float(grp) == 2.0`, binding such a value, as
+`9007199254740992.0`, is PIE-R1004 `BINDING_INVALID` before any
+connection (see [Execution](execution.md#values)). This refuses a
+binding that `0.2.2` accepted: on PostgreSQL `0.2.2` compiled the
+programs it accepted through the first two outputs of `p`, as `result`
+above, and bound such a value, under which their count could read a row
+twice; it refused the other programs. Every other binding binds as
+before: such a value where no such proof reads the fix, as in a query
+without an aggregate or the grouped query executed itself, and every
+value below 2**53 in magnitude.
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-S2333 | an aggregate over a JOIN whose `on` matches a key that one of these forms leaves, as above | ``Project relation semantic completion is unavailable: result (an aggregate may read rows repeated by JOIN l; match a unique key of m in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)``; `0.2.2` checked the programs it accepted, as above | none: the query checks |
+| PIE-S2333 | a refused aggregate over a JOIN onto a query that one of these forms now keys, as a reader of `from rhs where id == 2`, where matching a unique key of the other input would still prove it | ``; match unique keys of lhs and r in `on`, use `any(...)` ...`` | ``; match a unique key of lhs in `on`, use `any(...)` ...`` |
+| PIE-R1004 | `execute(values=...)` of a bind-safe query, accepted only through a key that `Float(x) == c` leaves as above, that binds `c` to 2**53 or more in magnitude | in a program `0.2.2` accepted, as `result` above, the value bound on PostgreSQL, and the count could read a row twice; in the others none: the query did not check (PIE-S2333) | `BINDING_INVALID`, before any connection |
+
+No PIE code or detail is added.
+
+### A `having` over a repeated GROUP BY key emits SQL
+
+In an EXPLICIT_MODULES project, a grouped query whose `having` reads an
+output that selects a GROUP BY key that another output selects too, such
+as `k` or `j` in `p` below, now emits SQL on PostgreSQL, MySQL, SQLite
+and DuckDB, and so does each query that reads it, unless a blocker of
+the target refuses the query, as it does without the repeated key (the
+table below). The `having` reads that key's one result whichever name
+it uses, as a single file does (`HAVING "grp" = "key"`):
+
+```pietto
+shape Row:
+    id: Int
+    key: Int | None
+    grp: Int
+    row_key = unique(id)
+
+source rhs: Row = postgres.table("rhs")
+
+query p:
+    from rhs
+    group by:
+        key
+        grp
+    select:
+        k = key
+        j = key
+        grp
+        n = count()
+    having grp == k
+```
+
+In `0.2.2` and earlier releases, on each target of their project mode
+(SQLite's came in `0.2.2`), `check --project` passed such a project,
+while `emit-sql --project` refused the query and each query that reads
+it, and `compile_query` raised `CompileRejected` with the same
+document. Other queries of the project were not affected. A query
+that reads such a `p` over a JOIN and checks only through "A GROUP BY
+key that WHERE or HAVING fixes leaves a grouped query's key", such as
+`count(lhs.id)` over `inner join r on r.j == lhs.key` with
+`where grp == 1` and `having k == 2` in `p`, was PIE-S2333 in `0.2.2`;
+it now checks and emits SQL too. Executions of the new SQL on
+PostgreSQL 18.6 and MySQL 8.4.12, in DuckDB and in SQLite return the
+rows of the query's meaning.
+
+| Output | Case | Before | After |
+| --- | --- | --- | --- |
+| `emit-sql --project`, `compile_query` on PostgreSQL, MySQL and SQLite | a grouped query whose `having` reads an output of a GROUP BY key that another output selects too, such as `having grp == k`, `having j == 1` or `having n > j` above, and each query that reads it | `INPUT_REJECTED` with `emission_selector` `Project planning roots are unavailable.` | `VERIFIED`, or the target's own blockers, such as MySQL's PIE-B1004 for a `sum` and SQLite's PIE-B1003 `sqlite_relation_shape_not_admitted` for a query that reads another query |
+| `emit-sql --project`, `compile_query` on DuckDB | the same queries | the same | `VERIFIED` for a `having` that DuckDB admits, such as `having j == 1`; otherwise the target's own blockers, as without the repeated key, such as PIE-B1003 `duckdb_filter_not_admitted` for the comparison of two outputs in `having grp == k` and `duckdb_relation_shape_not_admitted` for a query that reads another query |
+
+No PIE code or detail is added, `check` does not change, and SQL that
+was emitted before does not change.
+
+### Single-file MySQL `nullif` of `Date` values keeps its type
+
+Incompatible change of the public MySQL SQL: single-file MySQL SQL now
+writes a `nullif` of `Date` values as
+``CAST(CAST(NULLIF(`a`, `b`) AS CHAR) AS DATE)``, where it wrote
+``NULLIF(`a`, `b`)``, as it writes one of `Timestamp` values cast back to
+a `DATETIME(6)`. MySQL types a `NULLIF` of two `DATE` values as a
+`VARCHAR`, so the column of such a `nullif`, or of a value computed from
+it such as its `max`, its `coalesce` or a GROUP BY or ORDER BY key of it,
+was a `VARCHAR(10)`, and that of `nullif(None, d)` had MySQL's `NULL`
+type, where `nullif(T, T)` is a `T`. In `year`, a comparison with a
+field, `date_trunc("year", ...)`, `date_trunc("month", ...)` and
+`add_months` of such a `nullif` MySQL read it as a number. It read a date
+of the years 1 to 99, such as `0024-06-06`, as the number 240606 with a
+two-digit year, so without a warning `year` gave 2024, the `date_trunc`s
+and `add_months` gave dates of the year 2024, and `nullif(a, b) == a` was
+false. It read a date of the years 100 to 999, such as `0999-12-31`, as
+no date, so the `date_trunc`s and `add_months` were NULL, with warning
+1292, and a CREATE TABLE AS of them failed. Its other values, such as its
+`month`, its `day` and its comparison with a constant, were the same. The
+text of the `NULLIF` is exact, so its cast back keeps the value and gives
+the declared type.
+
+- Breaking: each single-file MySQL statement with a `nullif` of `Date`
+  values has new SQL, and its column, or the column of a value computed
+  from it such as its `max` or `coalesce`, is a `DATE` where it was a
+  `VARCHAR(10)`. The owner authorized this change of the public MySQL
+  SQL as an item of its own.
+- Fixed: `year`, `date_trunc`, `add_months` and a comparison with a field
+  of a `Date` `nullif` read its exact value, also for a date of the years
+  1 to 999.
+- Unchanged: PostgreSQL SQL, and a MySQL project's refusal of a `nullif`
+  of `Date` values (PIE-B1003 `scalar_call_signature_not_admitted`).
+
+A native MySQL 8.4.12 run of single-file SQL of a `Date` `nullif` as a
+row value, with a constant first and with `None` first, in `year`,
+`month`, `day`, `date_trunc` by year, by month and by day and
+`add_months`, compared with a constant and with a field, under WHERE, as
+a `max`, as a GROUP BY and an ORDER BY key and in `coalesce`, over dates
+from `0001-01-01` to `9999-12-31`, returns the values of the Pietto
+`nullif` in each case, each such `Date` column a `DATE`; before, `year`,
+the `date_trunc`s by year and by month, `add_months` and the comparisons
+with a field were wrong for the dates of the years 1 to 99, and the
+`date_trunc`s and `add_months` were NULL for those of the years 100 to
+999.
+
+Compatibility: these outputs of single-file `emit-sql --dialect mysql`
+change:
+
+| Output | Case | Before | After |
+| --- | --- | --- | --- |
+| SQL | `nullif(a, b)` of `Date` values | ``NULLIF(`a`, `b`)`` | ``CAST(CAST(NULLIF(`a`, `b`) AS CHAR) AS DATE)`` |
+| MySQL column type | such a `nullif`, or a value computed from it such as its `max` or `coalesce` | `VARCHAR(10)`, or `NULL` for `nullif(None, d)` | `DATE` |
+| Values | `year`, `date_trunc` by year or month, `add_months` or a comparison with a field, of a `Date` `nullif` of a date of the years 1 to 99 | those of the date read with a two-digit year, such as 2024 for `year` of `0024-06-06` and false for `nullif(a, b) == a` | those of the date |
+| Values | `date_trunc` by year or month, or `add_months`, of a `Date` `nullif` of a date of the years 100 to 999 | NULL, with warning 1292 | those of the date |
+
+No diagnostic code is added and no JSON shape changes.
+
+### Single-file MySQL `year` is a signed integer
+
+Incompatible change of the public MySQL SQL: single-file MySQL SQL now
+writes `year(x)` as ``CAST(YEAR(`x`) AS SIGNED)``, where it wrote
+``YEAR(`x`)``, the spelling MySQL project SQL already has. MySQL types
+`YEAR(x)` as its `YEAR` type, an unsigned year from 1901 to 2155, where
+`year` gives an `Int`: the column of `year(x)`, or of its `max` or `min`,
+a conditional of it or a GROUP BY or ORDER BY key of it, was such a
+`YEAR` column, or an unsigned integer, and a CREATE TABLE AS of it failed
+(error 1264) for a year outside 1901 to 2155, such as 1000 or 9999.
+Arithmetic on it was unsigned, so `year(day) + 1` was an `INT UNSIGNED`
+column and `year(day) - 3000` failed (error 1690, `BIGINT UNSIGNED value
+is out of range`) where Pietto's value is negative. Each such column is
+now a signed `BIGINT`, the type of an `Int` field, and
+`year(day) - 3000` returns its value; the other values are the same.
+
+- Breaking: each single-file MySQL statement that calls `year` has new
+  SQL, and the column of `year(x)`, or of a value computed from it such
+  as its `max`, `min`, a conditional of it, its `coalesce` or
+  `year(x) + 1`, is a `BIGINT` where it was a `YEAR` or an unsigned
+  integer, or, for its `coalesce` with an `Int`, a signed integer that a
+  CREATE TABLE AS made an `INT`. The owner authorized this change of the
+  public MySQL SQL as an item of its own.
+- Fixed: a CREATE TABLE AS of a `year` outside 1901 to 2155 keeps the
+  year, and arithmetic on `year` that gives a negative value, such as
+  `year(day) - 3000`, returns it where MySQL refused it.
+- Unchanged: PostgreSQL SQL; MySQL project SQL, which already writes
+  `CAST(YEAR(x) AS SIGNED)`; and single-file MySQL `month`, `day`,
+  `hour`, `minute` and `sign`, which MySQL returns as signed integers.
+
+A native MySQL 8.4.12 run of single-file SQL of `year` of a `Timestamp`
+and a `Date` field, of nullable fields, of a constant and a `--set`
+value, of a `Timestamp` and a `Date` `nullif`, in `+ 1` and `- 3000`,
+under WHERE, as a GROUP BY and an ORDER BY key, as a `max` and a `min`,
+in `coalesce` and in a conditional, over years from 999 to 9999, returns
+the values of the Pietto `year` in each case, each such column a signed
+`BIGINT` that a CREATE TABLE AS keeps; before, 11 of these 14 statements
+had a `YEAR` or unsigned column, 7 of them failed in a CREATE TABLE AS
+(error 1264), and `year(day) - 3000` failed (error 1690).
+
+Compatibility: these outputs of single-file `emit-sql --dialect mysql`
+change:
+
+| Output | Case | Before | After |
+| --- | --- | --- | --- |
+| SQL | `year(x)` | ``YEAR(`x`)`` | ``CAST(YEAR(`x`) AS SIGNED)`` |
+| MySQL column type | `year(x)`, or a value computed from it such as its `max`, `min`, a conditional of it, its `coalesce` or `year(x) + 1` | `YEAR`, or an unsigned integer; for its `coalesce` with an `Int`, a signed integer that a CREATE TABLE AS makes an `INT` | `BIGINT` |
+| CREATE TABLE AS | such a column holding a year outside 1901 to 2155 | error 1264 | the year |
+| Values | arithmetic on `year(x)` that gives a negative value, such as `year(day) - 3000` | error 1690 | the value |
+
+No diagnostic code is added and no JSON shape changes.
+
+### A `Float` `==` an `Int` or `Decimal` key no longer matches the key
+
+This is a correctness repair: as the
+[compatibility policy](spec/compatibility-policy-v1.md#correctness-and-fail-open-repairs)
+asks, the release notes list it at the top (PL.134 (1)).
+
+An `on` equality now matches a unique key only where its comparison keeps
+the key side's distinctions: its two fields have the same type, one is an
+`Int` and the other a `Decimal`, which PostgreSQL and MySQL compare
+exactly, or one is a `Date` and the other a `Timestamp`, where a date
+compares as its midnight. They compare a `Float` with an `Int` or a
+`Decimal` in binary64, where from 2**53 on one `Float` equals two keys:
+`9007199254740992.0` equals both `9007199254740992` and
+`9007199254740993`. `0.2.2` read such an equality as a match of the key, so
+a single file checked and emitted an aggregate over the `Float` side that
+could read a row twice. With customers 2**53 and 2**53 + 1 in region `r`
+and one order of `customer_ref` 2**53 and `amount` 10, the SQL that `0.2.2`
+emits for `total_by_region` below returns `r | 2 | 20` on PostgreSQL 18.6,
+where the answer is `r | 1 | 10`; the SQL it emits for the same program
+over `mysql.table` sources returns the same on MySQL 8.4.12 over a
+`customers` table with no index on `id`, and `r 1 10` where MySQL looks
+`id` up in a PRIMARY KEY. An `Any` field may hold such a `Float`, so it
+matches no key either, also against another `Any` field. Now each aggregate
+is PIE-S2381, the refusal of an aggregate whose JOIN matches no key, and
+`emit-sql` writes no SQL:
+
+```pietto
+shape Customer:
+    id: Int
+    region: Text
+    customer_key = unique(id)
+
+shape Order:
+    id: Int
+    customer_ref: Float
+    amount: Int
+    order_key = unique(id)
+
+source customers: Customer = postgres.table("customers")
+
+source orders: Order = postgres.table("orders")
+
+query total_by_region:
+    from orders
+    inner join customers on orders.customer_ref == customers.id
+    group by customers.region
+    select:
+        region = customers.region
+        n = count(orders.id)
+        total = sum(orders.amount)
+```
+
+- Breaking: a program whose aggregate was proved only by an `on` equality
+  of a `Float` and an `Int` or `Decimal` key, either way round, or with an
+  `Any` field on either side, also in the body of a relationship
+  that the `on` or WHERE calls, and also where a LEFT JOIN's `on` matches
+  the key of an earlier input, is refused. In a single file it is
+  PIE-S2381 at `check` and `emit-sql`; it checked before and emitted SQL
+  for PostgreSQL and MySQL, while the `emit-sql` of a `sqlite.table` file
+  was PIE-B1000, as SQLite single-file SQL has no JOIN. In a project it is
+  PIE-S2333 at `check --project`, which checked before;
+  `explain --project`, whose relation column document was `ok` with exit
+  0, fails with exit 1; and the `emit-sql --project` document, BLOCKED
+  with exit 1 before and after, carries the PIE-S2333 diagnostic and no
+  blocker in place of its blockers (PIE-B1003
+  `comparison_type_pair_not_admitted` on PostgreSQL and MySQL). In a
+  project this covers each key that a JOIN matches, a source's, a grouped
+  or filtered query's, the key of a query that keeps at most one row, such
+  as one ending in `limit 1`, and an earlier input's key that a LEFT JOIN's
+  `on` matches.
+- Unchanged: an equality of two fields of one type but `Any` (an alias as
+  the type it names), of an `Int` and a `Decimal`, or of a
+  `Date` and a `Timestamp` matches the key as before, and the SQL of every
+  program that still checks is the same. No project SQL changes: project
+  emission of a comparison of two types was BLOCKED before, and for a
+  program that still checks it stays PIE-B1003
+  `comparison_type_pair_not_admitted`. No example, golden fixture,
+  documentation example or test program outside this repair's own
+  regression rows changes outcome.
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-S2381 | single-file `check` or `emit-sql` of an aggregate over a JOIN whose `on` matches a unique key only by a `Float` `==` an `Int` or `Decimal` key, or one with an `Any` field on either side, as `total_by_region` above | none: the query checks and emits for PostgreSQL and MySQL | ``An aggregate may read rows repeated by JOIN customers; match a unique key of customers in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: ...`` |
+| PIE-S2333 | `check --project` of the same aggregate, of one over a JOIN onto a query that keeps at most one row matched only so, or of one over a LEFT JOIN whose `on` matches an earlier input's key only so | none: the query checks | ``Project relation semantic completion is unavailable: total_by_region (an aggregate may read rows repeated by JOIN customers; match a unique key of customers in `on`, ...)`` |
+| PIE-S2333 | `explain --project` of such a project | none: `ok`, exit 0 | the same diagnostic, `ok` false, exit 1 |
+| PIE-S2333 | `emit-sql --project` of such a query | BLOCKED with PIE-B1003 blockers and no diagnostic, exit 1 | BLOCKED with the same diagnostic and no blocker, exit 1 |
+
+No PIE code or detail is added.
+
+### The Python API contracts leave alpha
+
+From `0.2.3`, three contracts that were alpha are frozen within `0.2.x`
+and change only as the compatibility policy allows:
+
+- [`pietto.compiler`](spec/python-compile-api-v1.md#status): its names
+  `SqlEmission`, `compile_sql` and `compile_all_sql`, their signatures,
+  `SqlEmission`'s fields `status` and `document`, its documents, equal to
+  the project CLI JSON v2 emission documents, and its two exceptions,
+  `TypeError` and `UnicodeEncodeError`. An executable batch,
+  `compile_queries(...)`, is not part of it and may come later as a
+  compatible addition.
+- [`pietto.project-relation-columns.v1`](spec/project-relation-columns-v1.md),
+  with nothing narrowed: its fields, the type kinds `type_alias` and
+  `unknown` and the `module` field of an `enum` or `shape` type. A new
+  member comes only in a parallel new version that a caller chooses.
+- In [`pietto.execution`](execution.md): `compile_query`, `execute`,
+  `load_bundle`, `export_bundle`, `CompiledQuery`, `QueryBundle`,
+  `ResultBatch`, `ResultHandle`, `Outcome`, `Failure`, `ExecutionError`,
+  `CompileRejected`, `RequestRejected`, `AttemptFailed`, `HandleMisuse`,
+  `UnclosedHandleWarning`, `PostgresAccess`, `MySQLAccess`,
+  `PostgresDeploymentPremise`, `MySQLDeploymentPremise` and
+  `ExecutionLimits`, with the error classes and `PIE-R` codes; the
+  [`detail` words](execution.md#errors) may still change. The width
+  refusal, `PIE-R1004` `LIMIT`, covers only the PostgreSQL and MySQL routes.
+
+The rest of `pietto.execution` stays alpha, each group under the change
+clause that [Execution](execution.md) states. `DuckDBArrowInput` and
+`SQLiteFileInput` stay alpha with the `duckdb_arrow` and `sqlite_file`
+routes: a `0.2.x` release may change their route limits, `detail` words
+and session settings, add a qualified release or build, and add optional
+request inputs, while the route names, existing request fields and types,
+error classes, `PIE-R` codes, `ResultBatch` and the result contract stay.
+Their emission is frozen as the other targets' is: the `duckdb` and
+`sqlite` dialect values, the `duckdb.arrow` and `sqlite.table` sources,
+the contract targets, the admitted forms, the compile refusals with their
+details and order, and the SQL
+([DuckDB Arrow route](spec/duckdb-arrow-route-v1.md#status),
+[SQLite project mode](spec/sqlite-project-v1.md#status)).
+The saved-result, relay, job and R2 names stay alpha: a `0.2.x` release may
+change the workspace and record format versions, limits, `detail` words and
+the defaults of `budget_bytes`, `busy_seconds` and `sink_busy_seconds`,
+while the existing names, the signatures apart from those defaults, error
+classes, `PIE-R` codes, the meaning of R2 records and R2's statement time
+stay: one UTC time per generation, read once by `save_recoverable` before
+the first page and bound by every page of that attempt and of each later
+`recover`.
+
+A [bundle](execution.md#query-bundles) from other code is still refused
+with `PIE-R1005`, and a saved job from other code with `PIE-R1009`
+(today with the `detail` `JOB_COMPATIBILITY`) by every call but
+`inspect_job`; that refusal, rather than a misreading, is what the contract
+promises, provided every process that imported Pietto restarts after the
+installed code changes. How the code identity is computed is now stated as
+an implementation detail. There is no
+migration, and no promise that a version's bundle or job loads on every
+supported installation of it.
+
+`pietto.semantic`, `pietto.ir`, `pietto.parser_api` and the modules
+`pietto.semantic.model`, `pietto.ir.model` and `pietto.sql.model` are now
+documented as internal. Within `0.2.x` these stay: `analyze` and `build_ir`
+with the `script`, `model`, `ir` and `diagnostics` of their results, which
+build the input of `pietto.sql.emit_postgres_sql` as
+`build_ir(analyzed.script, analyzed.model)`; `parse_source` with its result's
+`ast` and `diagnostics`; and `SqlArtifact`, `SqlArtifactKind` and
+`SqlResult` through `pietto.sql`. No name, `__all__` or behaviour changes.
+
+### The compatibility policy
+
+The [compatibility policy](spec/compatibility-policy-v1.md) is a new
+public contract, which holds from `0.2.3`, the freeze release. It states
+what a later `0.2.x` release may change and what stays:
+
+- An input may gain optional keys; an output gains a member only in a
+  parallel schema version that a caller chooses.
+- Diagnostic codes, severities, locations and the locked orders stay, and
+  a code is never reused; the texts of diagnostics may change.
+- The CLI's subcommands, options, option values, defaults, positional
+  arguments, mutual exclusions, exit codes and `pietto X.Y.Z` form of
+  `--version` stay; its help descriptions may change. A documented
+  abbreviation such as `--fo` or `--proj`, and every abbreviation unique
+  in `0.2.3`, keeps selecting its option: a new option never makes one
+  ambiguous.
+- The same source, target, option values and inputs give the same SQL
+  bytes, except for a correctness or fail-open repair, listed at the top of
+  its release notes and authorized item by item where it changes public
+  SQL, and a security repair, also listed at the top of its release notes,
+  where an embargo may delay the listing until disclosure. The default
+  compile keeps the authored forms and orders that the page and the
+  language reference state, such as `not in` never an ANTI JOIN, a
+  correlated read never decorrelated, a condition never moved to WHERE
+  and the authored JOIN order.
+- The page names the public Python names and module boundary, the classes
+  of the schema identifiers, the binding of bundles and saved jobs to the
+  installed code, the accepted target releases, which are only added to,
+  how an extra's pin may move, the alpha surfaces, the breaking releases,
+  and the Rust stage's parity reference, which binds that stage only and
+  promises no compatibility across versions before `1.0`.
+
+No output changes.
+
+### The header rule leaves the grammar
+
+The grammar no longer has the retired header lines or their seven words.
+`pietto`, `mode`, `dialect`, `encoding`, `loose`, `checked` and `strict`
+are ordinary names now, so a type, enum or enum member, shape, source,
+query, constant or `def` may take one of them, and so may a reference to
+a type or relation, as in `type mode = Int`, `mode: Int = 1` or
+`from mode`, which the grammar refused before. Fields, `let` names and
+`def` parameters already could.
+
+A header line at the start of a file is still refused with PIE-P1000 in
+every command, check mode, project and dependency package, with the same
+message and suggestion as before, and `pietto migrate` still deletes each
+header line that has no effect and refuses `mode loose` or `mode strict`
+with PIE-P1011, writing the same bytes.
+
+A line that only looks like a header line is still PIE-P1000, and at the
+start of a file its message now names its first word, as any other line's
+that starts no declaration: `mode fast`, `mode` alone, `pietto x`,
+`pietto 1 2`, `dialect mode`, `encoding strict`, `dialect None`,
+`dialect null` and `encoding True` each get ``Unexpected 'mode'; expected
+a declaration, end of file or end of line.`` with its own first word,
+instead of an error at the value; `dialect = 1` also gets ``A top-level
+constant names its type: `name: Type = literal`.``; and `Mode`, `Dialect`
+and `PIETTO` no longer get ``Keywords are lowercase: write `mode`.`` Header
+lines out of order, repeated, indented or after a declaration keep their
+messages.
+
+Without the header rule at its start, the grammar recovers differently
+from a syntax error before the first declaration. Where the first line
+that is not blank or a comment starts no declaration, a later line or
+declaration with an error may now get its own PIE-P1000 where the rest of
+the file was skipped before: three lines `foo` get three errors where they
+got two, and a blank line, `foo`, a valid `shape` and then `baz` get two
+where they got one. In a file without lines that look like header lines,
+every error reported before is still reported. Those lines take part like
+any other line: `mode fast` then `pietto x` gets one error where it got
+two, as `foo bar` then `qux x` always did, and `mode` then
+`dialect postgres` gets two where it got one, the second ``Unexpected
+'dialect'``.
+
+`pietto lsp` completion now offers these words from the open buffer as
+identifiers, like any other name. `pietto.ast_nodes.Header` and the
+`header` field of `Script`, internal names, are gone.
+
+### `fmt` normalizes the spaces inside a line
+
+`pietto fmt` now writes no space before `,`, `)` and `:`, after `(`,
+around `.` and the `=` of a named type argument, or after a unary `+` or
+`-` or the `@` of an annotation; one space after `,` and `:` before
+another token on the line other than `)`; one space on each side of
+`==`, `!=`, `<=`, `>=`, `<`, `>`, any other `=`, `->`, `|`, `*`, `/`,
+`%` and a binary `+` or `-`; and one space for any other gap that holds
+spaces or tabs.
+
+A named type argument is written as a keyword argument is in Python:
+`Decimal(9, scale=2)` stays as it is, and `Text(max = 255)` becomes
+`Text(max=255)`. The gap between two `-` signs, or between a unary sign
+and the sign after it, becomes one space if it holds spaces or tabs and
+stays empty if it holds none, so `a - -b`, `+ +x` and `- +x` stay as
+they are and never become `a --b`, `++x` or `-+x`, and `a--b`, which
+becomes `a --b`, keeps its PIE-P1009 warning.
+
+A blank line written under the comment lines that open a file, such as a
+license, now stays, one at most, instead of that comment joining the
+first declaration.
+
+The formatting edit of `pietto lsp` (alpha) changes the same way, since it
+gives the bytes that `pietto fmt` prints.
+
+- Breaking: `pietto fmt --check` and `pietto fmt --check --project` may
+  report a file that the last release accepted as formatted, such as one with
+  `def f(x:Int)`, `a+b` or `Text(max = 255)`. Run `pietto fmt --write` (or
+  `pietto fmt --write --project ROOT`) once after upgrading.
+- Unchanged: the program stays the same, so `check` reports the same
+  diagnostics apart from their positions and `emit-sql` writes the same
+  SQL.
+
+### What freezes in diagnostics and `pietto lsp`
+
+From this release, each diagnostic code, its severity in each check mode
+and context and the rule that places its location are frozen, and so are
+the orders of several diagnostics that the [diagnostics
+reference](spec/diagnostics.md#order-of-diagnostics) lists; it also names
+the orders that are not promised, such as that of different relations'
+errors in a project check. Message and hint texts and suggestions may change
+in any `0.2.x` release, and a code is never reused for another meaning, so
+the retired PIE-S2316 and PIE-S2322 are not reused either. The PIE-R codes
+of `pietto.execution` freeze with its error classes: `RequestRejected`,
+which also carries the PIE-R2xxx refusals of the checks that `execute()`
+runs itself, `AttemptFailed` and `HandleMisuse`; the PIE-R1004 refusal of a
+result wider than one batch (`LIMIT`) stays on the PostgreSQL and MySQL
+routes only.
+
+The protocol of `pietto lsp` is frozen: the command, the JSON-RPC framing,
+the lifecycle, initialization and project roots, full-document
+synchronization, UTF-16 positions, documents and their freshness, how
+compiler diagnostics are published, and its resource and trust boundaries
+([stability](spec/lsp-diagnostics-v1.md#stability)). Its editor features
+stay alpha: hover, go-to-definition, document and workspace symbols, links
+on import paths, completion and formatting of the open buffer, with partial
+project analysis and the five editor-only messages. A `0.2.x` release may
+change the capabilities that `initialize` advertises for them, what
+completion offers, the text of a hover, the details of a symbol, which
+diagnostics partial analysis publishes and the text of an editor-only
+message; formatting always gives what `pietto fmt` prints.
+
+`pietto.cli.main(argv: Sequence[str] | None = None) -> int`, which runs the
+`pietto` command and which the VS Code extension calls to start the server,
+is a documented entry point. The extension's language sync script gets a
+tool contract that holds only within `0.2.x`: it names the lexer, parser,
+indentation and `parse_source` names and the files that the script reads,
+and `0.3.0` retires it
+([editor support](editor-lsp.md#the-pietto-extension-for-vs-code)).
+
+- This change is to documentation only: it changes no output, diagnostic
+  or message of `pietto lsp`, and no code is added or removed.
+
+### `round` of a name that is no field reports that name's error alone
+
+`round` of a value whose type is unknown because it reads a name that is
+no field, directly or in an aggregate, or because it is a `let` name whose
+binding has an error of its own, outside an aggregate's argument, now
+reports that error alone, in single files, projects of schema version 1
+and 2 and `pietto lsp`, without the bare PIE-S2104 `Invalid arguments for
+function round` at the call. For example, `select cut = round(nosuch, 2)`
+over a row without `nosuch` reported PIE-S2104 `Invalid arguments for
+function round` at `round`, then PIE-S2102 `Unknown field: nosuch` at
+`nosuch`; it now reports the PIE-S2102 alone.
+
+- Unchanged: a value of unknown type without an error of its own, such as
+  a field of a source without a shape, `None` or a `let` bound to `None`,
+  keeps `Invalid arguments for function round`, which is the only refusal
+  there. So does a value with another error of its own, such as
+  `round(lower(1), 2)`; a `let` with an error in an aggregate's argument,
+  such as `sum(round(bad, 2))`, also with a `window`; and, in a schema
+  version 2 project, an aggregate of a `let` with an error, such as
+  `round(sum(bad), 2)`, or a `scalar` read of no column, such as
+  `round(scalar t.nosuch, 2)`. No program that checked before is refused
+  now, and the other diagnostics keep their text and order.
+
+Changed diagnostics (programs refused before):
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-S2104 | `round(nosuch, 2)`, `round(nosuch)`, `round(nosuch + 1, 2)` or `round(values.nosuch, 2)`, also in `where` | the bare PIE-S2104 at the call beside PIE-S2102 | PIE-S2102 alone |
+| PIE-S2104 | `round(sum(nosuch), 2)` or `round(avg(nosuch))`, with or without GROUP BY | the bare PIE-S2104 at the call beside PIE-S2102 | PIE-S2102 alone |
+| PIE-S2104 | `round(bad, 2)` after `let bad = nosuch + 1`, outside an aggregate's argument | the bare PIE-S2104 at the call beside the `let`'s error | the `let`'s error alone |
+
+No diagnostic code is added and no JSON shape changes.
+
+### `pietto.interop` and the result format are frozen
+
+From `0.2.3` the contract of `pietto.interop` is frozen within `0.2.x`: its
+six functions and what each returns, what each admits, the order of its
+errors and its five `interop-*` extras with their pins
+([Python interoperability](interop.md)). A pin moves only after the cells
+that it covers are requalified, with the move in the release notes' upgrade
+section, and a function added later may raise a `ValueError` for a value
+after the order that the six keep. The guide and the module are no longer
+marked alpha. The Arrow result format of `pietto.execution` is frozen the
+same way, a collected field's `list<item: struct<...> not null>` included
+([Results](execution.md#results)).
+
+These stay unsupported, each now stated where its form is documented, with
+the code or detail that refuses it:
+
+- a field nested beyond one level, in each `pietto.interop` function that
+  reads it (a `ValueError` whose fix is `leave it out of the query`); no
+  Pietto query makes one, since collecting a collected field is PIE-S2803;
+- a collection on MySQL (PIE-B1003 `collect_not_admitted_on_target` and
+  `unnest_not_admitted_on_target`), on DuckDB and SQLite (PIE-B1003
+  `duckdb_relation_shape_not_admitted` with `duckdb_projection_not_admitted`,
+  and `sqlite_relation_shape_not_admitted`), on `postgres_adbc` (PIE-R1003
+  `COLLECTION_ROUTE`), in R2's `save_recoverable` and `recover` (PIE-R1004
+  `PUBLIC_R2_COLLECTION`) and in `relay_live` (PIE-R1004 `COLLECTION_ENTRY`)
+  ([Bounded Collect and Unnest](execution.md#bounded-collect-and-unnest));
+- ROLLUP, CUBE and GROUPING SETS (PIE-P1000), a fan-out that Pietto would
+  repair itself (PIE-S2381 in a single file, PIE-S2333 with its cause in a
+  project) and a public aggregate state (an aggregate in another is
+  PIE-S2311) ([Aggregates and grouping](language.md#aggregates-and-grouping));
+- project `matches(...)`, `Decimal` division and `avg`, and `round` of a
+  `Float` with digits, on each target with its code
+  ([emission rules](project-package.md#emission-rules)).
+
+The [`Float` law](language.md#float-values) now states its PostgreSQL
+side as the `Int` law does: whether and when PostgreSQL fails a statement
+over an out-of-range value that the plan may leave uncomputed depends on the
+plan, and no wrong value is returned. The language reference also states
+that Nullability v1 and the exact numeric rules freeze with `0.2.3`.
+
+The project guide no longer says that `check --project` accepts every
+`Decimal` division: a SELECT item that reads a `Decimal` quotient fails it
+with the bare PIE-S2333.
+
+No behavior, SQL, diagnostic or JSON output changes.
+
+### The support matrix
+
+A new page, the [support matrix](spec/support-matrix-v1.md), states for
+each platform, interpreter, target and surface whether Pietto supports it:
+qualified, compile-only, alpha, not verified or unsupported, with the
+receipt that each claim rests on and the release that carries it. It lists
+the accepted target releases, PostgreSQL 18.6, MySQL 8.4.12, DuckDB 2.0.1
+and the SQLite 3.53.1 build, the pins and receipts of each execution route,
+the TLS profiles of the PostgreSQL and MySQL routes, and each refused
+form with its code or detail and the page that documents it. It is the
+authority for support claims; the [capability page](capabilities.md)
+stays a hand-kept snapshot, of which the `check`, refused and BLOCKED cells
+that the matrix relies on hold as they stand at `0.2.3`. The page changes no
+behaviour, code, detail or output.
+
+### The notes before the freeze are archived
+
+The notes of the releases `0.1.2` to `0.2.2` moved, unchanged and with
+every heading and anchor, into the
+[archive of the release notes](release-notes-archive.md); these notes
+start with this release, and the documentation's links to an anchor of an
+earlier release's notes point to the archive. No behaviour, code,
+diagnostic or output changes.
+
+### Known limitations of 0.2.3
+
+- **MySQL beyond the cadence.** MySQL support trails PostgreSQL. A MySQL
+  project `sum` of an `Int` outside the forms of the MySQL catch-up's
+  families, and MySQL project `Float` arithmetic and signs outside E4's
+  and E4B's cells, have no target: they are BLOCKED with the codes that
+  the [support matrix](spec/support-matrix-v1.md#refusals) lists. A MySQL
+  project `count` of an E4B operation stays refused under a WHERE other
+  than one comparison, or its `not`, of a `Float` literal with an
+  operation of a field and a literal or the `-` of a field; beside an
+  aggregate other than such a `count`, or beside a `let`; ordered, under
+  HAVING, of a `let` name, as a `count_distinct` or in a composition; and
+  with a WHERE under `bind_safe_literals`. R2 `save_recoverable` and
+  `recover` refuse every E4B form with PIE-R1004.
+- **MySQL enum values.** On MySQL a key computed from enum values, such as
+  `nullif(status, old_status)`, `coalesce(old_status, status)` or a
+  conditional of them, sorts by label text, also in a window's
+  `order by`, where an enum field sorts by its declaration order as on
+  PostgreSQL; and a comparison of enum values with `<`, `<=`, `>` or `>=`
+  compares label text on MySQL, where PostgreSQL compares declaration
+  order. Both are to be designed after the freeze
+  ([sources and relations](language.md#sources-and-relations)).
+- **Key choices.** A grouped query keeps its other choices of keys while
+  they number at most 16, a grouping keeps them while those of its groups
+  and its input's keys number at most 64, and a JOIN pairs the keys of its
+  inputs while the pairs number at most 64. Past these bounds a project
+  keeps fewer keys, so an aggregate over a JOIN whose rows do not repeat
+  may still be refused with PIE-S2333. See
+  [fixed keys](#a-group-by-key-that-where-or-having-fixes-leaves-a-grouped-querys-key).
+- **Platforms.** Execution routes, saved results, jobs and extras are
+  claimed on Linux x86-64 only, each on the interpreters and builds that
+  the [support matrix](spec/support-matrix-v1.md) names; Windows is
+  compile-only, and macOS and Linux aarch64 are not verified.
+- The [known limitations of 0.2.2](release-notes-archive.md#known-limitations-of-022)
+  that the subsections above do not change still hold, MySQL's refused
+  forms, the project diagnostic order and the scope of the
+  [DuckDB local path](capabilities.md#duckdb-local-path) among them.

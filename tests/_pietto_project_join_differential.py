@@ -23,7 +23,7 @@ SUPPORTED_INTERPRETERS = ((3, 12), (3, 13), (3, 14))
 
 # Reviewed common manifest; full observation bytes remain the comparison authority.
 EXPECTED_COMMON_MANIFEST_SHA256: str | None = (
-    "578bd19b8bb3561277befb930cb1e192cd370b5346801f6fa9bc3079735ebc47"
+    "29876ec397724469322924be4c89cde35a952c674b47c129715ff8e550b91552"
 )
 
 

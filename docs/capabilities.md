@@ -9,12 +9,9 @@ their own ([SQLite single files](#sqlite-single-files),
 [DuckDB local path](#duckdb-local-path)), and
 [Platforms and qualification](#platforms-and-qualification) gathers what the
 other pages claim for each platform.
-It describes `0.2.2`, whose
-[release notes](release-notes-archive.md#sqlite-project-mode-duckdb-joins-and-mysql-catch-up-public-alpha-release-notes--022)
-give each change, and the range-proved `Int` arithmetic, windows and JOINs
-of SQLite projects ([SQLite single files](#sqlite-single-files)) and the
-`duckdb==2.0.1` pin of the [DuckDB local path](#duckdb-local-path) that no
-release carries yet. Each row was recorded by running one
+It describes `0.2.3`, whose
+[release notes](release-notes.md#the-02x-freeze-public-alpha-release-notes--023)
+give each change. Each row was recorded by running one
 plain example of the family through these commands, with a project emission
 contract that declares every premise
 ([project SQL emission](project-package.md#project-sql-emission)). A cell
@@ -24,7 +21,7 @@ every rule and limit, and
 SQL of each function added after 0.1.8. Converting a result batch for pandas,
 Polars, NumPy, SciPy or Matplotlib is no `check` or `emit-sql` feature;
 [Python interoperability](interop.md) gives what each adapter admits. A
-cell marked "not in `0.2.2`" is Phase81's, which no release carries yet.
+cell marked "not in `0.2.2`" is new in `0.2.3`.
 
 - **yes**: `check` accepts it, and `emit-sql` prints SQL (single file, exit 0)
   or a VERIFIED artifact (project, exit 0).
