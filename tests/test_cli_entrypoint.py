@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import tomllib
 from importlib.util import find_spec
 from pathlib import Path
@@ -169,3 +170,79 @@ def test_cli_has_no_runtime_execution_or_convenience_compiler_wrappers() -> None
         "schema introspection",
     ):
         assert forbidden not in source.lower()
+
+
+# Each documented command's options with the shortest prefix that selects each
+# in the freeze release 0.2.3. A later option keeps every one of these and each
+# longer prefix selecting its option (compatibility policy, "The CLI").
+_UNIQUE_PREFIXES = [
+    ("check", "--project", "--p"),
+    ("check", "--format", "--f"),
+    ("check", "--check-mode", "--c"),
+    ("check", "--set", "--s"),
+    ("check", "-h/--help", "--h"),
+    ("emit-sql", "--dialect", "--d"),
+    ("emit-sql", "--output", "--o"),
+    ("emit-sql", "--format", "--f"),
+    ("emit-sql", "--check-mode", "--c"),
+    ("emit-sql", "--set", "--s"),
+    ("emit-sql", "-h/--help", "--h"),
+    ("explain", "--project", "--p"),
+    ("explain", "--format", "--f"),
+    ("explain", "--check-mode", "--c"),
+    ("explain", "--set", "--s"),
+    ("explain", "-h/--help", "--h"),
+    ("migrate", "-h/--help", "--h"),
+    ("fmt", "--project", "--p"),
+    ("fmt", "--check", "--c"),
+    ("fmt", "--write", "--w"),
+    ("fmt", "-h/--help", "--h"),
+    ("lsp", "--stdio", "--s"),
+    ("lsp", "-h/--help", "--h"),
+]
+_FLAGS = frozenset({"-h/--help", "--check", "--write", "--stdio"})
+_PROJECT_DOCUMENTS = {
+    "check": ("mode", "project"),
+    "explain": ("format", "pietto.project-explain.v1"),
+}
+
+
+@pytest.mark.parametrize(("command", "option", "shortest"), _UNIQUE_PREFIXES)
+def test_every_abbreviation_unique_in_the_freeze_release_selects_its_option(
+    command: str,
+    option: str,
+    shortest: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    full = option.rpartition("/")[2]
+    for length in range(len(shortest), len(full) + 1):
+        prefix = full[:length]
+        probe = [f"{prefix}=x"] if option in _FLAGS else [prefix]
+        assert cli.main([command, *probe]) == 2
+        assert f"error: argument {option}: " in capsys.readouterr().err
+        if command in ("check", "emit-sql") and option not in ("--format", "--project"):
+            # The JSON request's own parser reads the same abbreviations.
+            assert cli.main([command, "--format=json", *probe]) == 2
+            message = json.loads(capsys.readouterr().out)["cli_errors"][0]["message"]
+            assert message.startswith(f"argument {option}: ")
+        if option == "--format":
+            # The pre-parse that selects JSON reads them as argparse does.
+            cli.main([command, f"{prefix}=json", str(tmp_path / "missing.pietto")])
+            assert json.loads(capsys.readouterr().out)["command"] == command
+        if command in _PROJECT_DOCUMENTS and option == "--project":
+            key, value = _PROJECT_DOCUMENTS[command]
+            cli.main([command, f"{prefix}={tmp_path / 'missing'}", "--format=json"])
+            assert json.loads(capsys.readouterr().out)[key] == value
+
+
+@pytest.mark.parametrize(
+    ("option", "output"), [("--version", "pietto "), ("--help", "usage: pietto ")]
+)
+def test_every_top_level_abbreviation_unique_in_the_freeze_release_selects_it(
+    option: str, output: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # `--v` and `--h` are the shortest unique top-level prefixes in 0.2.3.
+    for length in range(3, len(option) + 1):
+        assert cli.main([option[:length]]) == 0
+        assert capsys.readouterr().out.startswith(output)

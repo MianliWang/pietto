@@ -6,11 +6,12 @@ This policy holds from the freeze release `0.2.3`, which first carries it;
 no earlier release makes these promises. It states what a later `0.2.x`
 release may change after that release and what stays. Its rules come from
 the owner's answers that the [decision record](../decisions.md) keeps as
-PL.99–PL.102, PL.105, PL.109, PL.117, PL.120, PL.127 and PL.130, with the
-readings recorded beside them and the lead's rulings of PL.131. The wording
-of the paragraph on texts and JSON bytes under [Diagnostics](#diagnostics),
-of the refusal under [Bundles and saved jobs](#bundles-and-saved-jobs) and
-of [The reference](#the-reference) is the lead's, which PL.126 records.
+PL.99–PL.102, PL.105, PL.109, PL.117, PL.120, PL.127, PL.130 and PL.134,
+with the readings recorded beside them and the lead's rulings of PL.131.
+The wording of the paragraph on texts and JSON bytes under
+[Diagnostics](#diagnostics), of the refusal under
+[Bundles and saved jobs](#bundles-and-saved-jobs) and of
+[The reference](#the-reference) is the lead's, which PL.126 records.
 
 ## Scope
 
@@ -52,7 +53,8 @@ changes:
   keeps its diagnostics, SQL, JSON and results.
 - New public names may be added, such as subcommands, options that are off
   by default, API functions and keyword-only arguments with defaults, while
-  existing names keep their behavior.
+  existing names keep their behavior. A new option never makes an
+  abbreviation ambiguous that [the CLI](#the-cli) keeps.
 - A new function of `pietto.interop` may raise `ValueError` for a value,
   after the [shared order of exceptions](../interop.md#errors), which the
   six existing functions keep.
@@ -90,7 +92,11 @@ From the freeze release `0.2.3`, the subcommands, option names, option
 values, defaults, positional arguments and mutual exclusions of the CLI
 freeze, and so do the [exit codes](cli-json-v1.md#exit-codes) `0`, `1` and
 `2` and the `pietto X.Y.Z` form of `pietto --version`. The descriptions in
-its help may change.
+its help may change. An abbreviation of an option that
+[CLI JSON v1](cli-json-v1.md#stream-and-encoding-contract) documents, such
+as `--fo` or `--proj`, and every abbreviation that is unique in the freeze
+release `0.2.3` keep selecting their option: a new option never makes one
+ambiguous.
 
 ## SQL
 
@@ -99,15 +105,23 @@ inputs give the same SQL bytes in every later `0.2.x` release, except for
 a [correctness or fail-open repair](#correctness-and-fail-open-repairs) and
 a security repair.
 
-The default compile keeps the form and order that the program authors:
+The default compile keeps these authored forms and orders:
 `not in` is never an ANTI JOIN and a correlated read is never decorrelated
 ([relation blocks and relation references](../language.md#relation-blocks-and-relation-references)),
 a condition is never moved to WHERE by a rewrite
 ([named inputs](../language.md#named-inputs-and-reusable-relationship-predicates)),
 and the authored JOIN order is kept
 ([the canonical JOIN region](phase62-relationship-join-keys-fd-grain-fanout-multifact-architecture-source-audit-route-lock-v1.md#canonical-join-region-nulling-and-ordering)).
-A compile-time optimizer's rewrite comes only behind an option that a
-caller enables explicitly, and no `0.2.x` release has such an option.
+It keeps as well every other authored form or order that
+[the language reference](../language.md) states the emitted SQL keeps,
+such as a `not in` never rewritten to a literal list or a COALESCE and a
+correlated read never rewritten to a JOIN or deduplicated by key.
+A target's specified lowering, such as the `EXISTS` of a `where any(...)`
+after a LEFT JOIN or MySQL's two branches of a FULL JOIN
+([single-file JOINs](../language.md#single-file-joins)), is not a rewrite.
+A compile-time optimizer's
+rewrite comes only behind an option that a caller enables explicitly, and
+no `0.2.x` release has such an option.
 
 ## Correctness and fail-open repairs
 
@@ -115,6 +129,10 @@ From the freeze release `0.2.3`, a later `0.2.x` release may repair a
 correctness or fail-open defect as an exception to this policy. It lists
 each such repair at the top of its release notes, and each change of public
 SQL or of a carrier is authorized item by item.
+
+A security repair is also an exception, and its release lists it at the top
+of its release notes as it lists a correctness or fail-open repair; an
+embargo may delay the listing until the defect is disclosed (PL.134).
 
 ## Python surface and module boundary
 

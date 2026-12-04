@@ -304,6 +304,7 @@ def test_batch_output_limit_is_a_returned_document(
 
 
 def test_the_frozen_names_signatures_and_fields_are_exact() -> None:
+    # The freeze inventory of 0.2.3: a later compatible addition updates it.
     assert compiler.__all__ == ("SqlEmission", "compile_all_sql", "compile_sql")
     assert [
         str(inspect.signature(call, eval_str=True))

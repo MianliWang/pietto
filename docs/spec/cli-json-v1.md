@@ -167,7 +167,10 @@ and the last one is `json`. When `--` precedes the subcommand, JSON is not
 identified before parsing, so argument errors stay plain text, but a
 successful parse still honors the last `--format` value. `check` reads
 `--project` and its abbreviations, such as `--proj`, the same way, and a
-project request uses the project contract instead of this one.
+project request uses the project contract instead of this one. These
+abbreviations, and every abbreviation that is unique in the freeze release
+`0.2.3`, keep selecting their option: a later option never makes one
+ambiguous ([compatibility policy](compatibility-policy-v1.md#the-cli)).
 
 ## Compatibility Contract
 
