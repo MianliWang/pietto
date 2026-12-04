@@ -118,7 +118,8 @@ emit({"steps": steps, "acknowledged": item.acknowledged, "pid": os.getpid()})
 """
 
 SUBMIT = r"""
-handle = k.open_sink(config["sink"], expected_identity=config["sink_identity"])
+handle = k.open_sink(config["sink"], expected_identity=config["sink_identity"],
+    busy_seconds=config.get("busy", 5.0))
 item = k.SinkEffect(handle.identity, handle.namespace, handle.epoch, handle.retention,
     config["identity"], config["generation"], config["position"], config["layout"],
     config["payload"])
@@ -131,10 +132,13 @@ if config.get("hold"):
         real(connection)
     k.commit = held
 else:
+    # The slow first work (lazy imports, the first check) comes before the barrier.
+    k.check_effect(item.layout, item.payload)
     barrier("submitting")
+mark = time.monotonic()
 reply = handle.submit(item)
 emit({"status": reply.status, "commit": reply.commit, "sequence": reply.sequence,
-    "pid": os.getpid()})
+    "pid": os.getpid(), "waited": time.monotonic() - mark})
 """
 
 CUTS = (
@@ -324,8 +328,10 @@ def test_two_processes_submitting_one_key_insert_it_once(tmp_path, built, varian
     try:
         until(first, "holding")
         payload = probe.synthetic_row(0, 0 if variant == "duplicate" else 1)
+        # The sink's largest busy wait: no host stall of the hand-off reaches it.
         second = probe.child(
-            SUBMIT, {**config, "position": 0, "payload": payload, "hold": False}
+            SUBMIT,
+            {**config, "position": 0, "payload": payload, "hold": False, "busy": 30},
         )
         until(second, "submitting")
         time.sleep(0.5)  # the second writer now waits on the sink's write lock
@@ -336,10 +342,10 @@ def test_two_processes_submitting_one_key_insert_it_once(tmp_path, built, varian
         for process in (first, second):
             if process is not None and process.poll() is None:
                 kill(process)
-    assert one["status"] == "COMMITTED" and one["pid"] != two["pid"]
+    assert one["status"] == "COMMITTED" and one["pid"] != two["pid"], (one, two)
     # The late original and the resubmission converge through the key; a
     # different row for the same key is an explicit conflict, never a write.
-    assert two["status"] == ("DUPLICATE" if variant == "duplicate" else "CONFLICT")
+    assert two["status"] == ("DUPLICATE" if variant == "duplicate" else "CONFLICT"), two
     assert (two["commit"], two["sequence"]) == (one["commit"], one["sequence"])
     handle = k.open_sink(config["sink"], expected_identity=config["sink_identity"])
     try:
