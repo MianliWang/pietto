@@ -190,7 +190,7 @@ def preflight(
         for p in git(
             repo, "ls-tree", "--name-only", f"{commit}:docs/release-notes.d"
         ).split()
-        if p != "README.md"
+        if p not in ("README.md", "native")  # native/ waits for 0.3.0
     ]
     if left:
         problems.append(f"fragments not assembled: {left}")

@@ -117,8 +117,8 @@ abstraction needs a current caller or invariant.
   and natural CI.
 - Each slice writes its release notes as a fragment in `docs/release-notes.d/`;
   the release commit assembles the fragments and deletes them. A `0.2.x`
-  release commit assembles only `0.2.x` fragments; native-only ones wait for
-  `0.3.0`.
+  release commit assembles only `0.2.x` fragments; native-only ones wait in
+  `docs/release-notes.d/native/` for `0.3.0`.
 - A batch audit is one round focused on cross-slice issues; a second round
   runs only after a medium or worse finding. Each slice keeps its independent
   verification.

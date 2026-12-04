@@ -9,6 +9,9 @@ block as ``pietto fmt`` writes it.
 ordered by phase, slice and topic, above the previous release in
 docs/release-notes.md, or after its pointer to the archive of the releases
 before the freeze when it holds none, then deletes the fragments.
+
+The native-only fragments in ``native/`` wait there for 0.3.0: ``check``
+checks them too, and ``assemble`` leaves them.
 """
 
 from __future__ import annotations
@@ -25,6 +28,8 @@ from pietto.source_format import format_source
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FRAGMENTS = Path("docs/release-notes.d")
+# shortcut: assemble never takes native/; at 0.3.0, move its fragments up first.
+NATIVE = "native"
 NOTES = Path("docs/release-notes.md")
 # The notes of 0.1.2 to 0.2.2, moved verbatim before the freeze (P09).
 ARCHIVE = Path("docs/release-notes-archive.md")
@@ -55,11 +60,11 @@ LINE_LINK = re.compile(
 )
 
 
-def fragments(root: Path) -> list[Path]:
-    """The well-named fragments, in assembly order."""
+def fragments(root: Path, directory: Path = FRAGMENTS) -> list[Path]:
+    """The well-named fragments of ``directory``, in assembly order."""
     named = (
         (match, path)
-        for path in (root / FRAGMENTS).glob("*.md")
+        for path in (root / directory).glob("*.md")
         if (match := NAME.fullmatch(path.name)) is not None
     )
     ordered = sorted(named, key=lambda item: (int(item[0][1]), item[0][2], item[0][3]))
@@ -67,16 +72,19 @@ def fragments(root: Path) -> list[Path]:
 
 
 def check(root: Path) -> list[str]:
-    """Every problem of every fragment, by file name."""
+    """Every problem of every fragment, native/ ones included, by its path."""
+    directory = root / FRAGMENTS
+    native = directory / NATIVE
     problems: list[str] = []
-    for path in sorted((root / FRAGMENTS).glob("*")):
-        if path.name == "README.md":
+    for path in sorted(directory.glob("*")) + sorted(native.glob("*")):
+        name = path.relative_to(directory).as_posix()
+        if name == "README.md" or (path == native and path.is_dir()):
             continue
         if NAME.fullmatch(path.name) is None or not path.is_file():
-            problems.append(f"{path.name}: not named <phase>-<slice>-<topic>.md")
+            problems.append(f"{name}: not named <phase>-<slice>-<topic>.md")
             continue
         text = path.read_text(encoding="utf-8")
-        problems.extend(f"{path.name}: {problem}" for problem in _problems(text))
+        problems.extend(f"{name}: {problem}" for problem in _problems(text))
     return problems
 
 
@@ -356,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     count = len(fragments(args.root))
     if args.command == "check":
+        count += len(fragments(args.root, FRAGMENTS / NATIVE))
         problems = check(args.root)
     else:
         problems = assemble(args.root, args.version, args.title)

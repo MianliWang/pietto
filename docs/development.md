@@ -64,7 +64,11 @@ refusals. It has no `#` or `##` heading, every diagnostic code keeps its
 `PIE-` prefix, and every `pietto` block is written as `pietto fmt` writes it;
 `UV_PYTHON=3.13.13 uv run python scripts/release_notes.py check` checks this, and the docs gates
 read the fragments as they read `docs/release-notes.md`. A later slice that
-changes the same notes edits the fragment. The release commit runs
+changes the same notes edits the fragment. Until `0.3.0`, a fragment that
+describes only the native build goes in `docs/release-notes.d/native/` under
+the same name and rules: `check` checks it, and `assemble` and the release
+preflight leave it there, so a `0.2.x` release commit assembles only `0.2.x`
+fragments. The release commit runs
 `UV_PYTHON=3.13.13 uv run python scripts/release_notes.py assemble --version X --title T`, which
 puts `## T — X` above the previous release in `docs/release-notes.md`, follows
 it with the fragments ordered by phase, slice and topic, and deletes them; it

@@ -51,7 +51,9 @@ def _tree(tmp_path: Path, fragments: dict[str, str]) -> Path:
     (tmp_path / "docs/release-notes.d").mkdir(parents=True)
     (tmp_path / "docs/release-notes.md").write_text(NOTES, encoding="utf-8")
     for name, text in {"README.md": "# Fragments\n", **fragments}.items():
-        (tmp_path / "docs/release-notes.d" / name).write_text(text, encoding="utf-8")
+        path = tmp_path / "docs/release-notes.d" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text, encoding="utf-8")
     return tmp_path
 
 
@@ -82,6 +84,9 @@ def test_check_reports_every_malformed_fragment(
             "76-s05-format.md": f"### Format\n\n{FENCE}pietto\nshape User:\n  id: Int\n{FENCE}\n",
             "76-s06-newline.md": "### Newline\n\n- One.\n\n",
             "76-s07-fence.md": f"### Fence\n\n{FENCE}pietto\nshape User:\n",
+            "native/90-l01-good.md": "### Native\n\n- Native only.\n",
+            "native/90-l02-start.md": "Text first.\n",
+            "native/notes.md": "### Misnamed\n",
         },
     )
 
@@ -95,12 +100,14 @@ def test_check_reports_every_malformed_fragment(
         "76-s06-newline.md: does not end with exactly one newline",
         "76-s07-fence.md: a ```pietto fence is not closed",
         "notes.md: not named <phase>-<slice>-<topic>.md",
+        "native/90-l02-start.md: does not start with a ### heading",
+        "native/notes.md: not named <phase>-<slice>-<topic>.md",
     ]
-    for path in (root / "docs/release-notes.d").iterdir():
-        if path.name not in {"README.md", "76-s01-good.md"}:
+    for path in (root / "docs/release-notes.d").rglob("*.md"):
+        if path.name not in {"README.md", "76-s01-good.md", "90-l01-good.md"}:
             path.unlink()
     assert release_notes.main(["--root", str(root), "check"]) == 0
-    assert capsys.readouterr().out == "1 fragment(s) ok\n"
+    assert capsys.readouterr().out == "2 fragment(s) ok\n"
 
 
 def test_assemble_writes_one_section_in_order_and_deletes_the_fragments(
@@ -113,6 +120,7 @@ def test_assemble_writes_one_section_in_order_and_deletes_the_fragments(
             "76-s10-tenth.md": "### Tenth\n\n- Ten.\n",
             "76-s02-zeta.md": "### Zeta\n\n- Z.\n",
             "76-s02-alpha.md": "### Alpha\n\n- A.\n\n#### Detail\n\n- D.\n",
+            "native/90-l01-native.md": "### Native\n\n- Waits for 0.3.0.\n",
         },
     )
     argv = ["--root", str(root), "assemble", "--version", "0.1.11"]
@@ -137,7 +145,8 @@ def test_assemble_writes_one_section_in_order_and_deletes_the_fragments(
         "\n"
         "- Earlier.\n"
     )
-    assert _names(root) == ["README.md"]
+    assert _names(root) == ["README.md", "native"]
+    assert (root / "docs/release-notes.d/native/90-l01-native.md").is_file()
 
 
 def test_assemble_follows_the_archive_pointer_and_refuses_an_archived_version(
@@ -1527,6 +1536,7 @@ def test_publish_release_dry_run_reports_each_preflight_problem(tmp_path: Path) 
         {
             "docs/x.md": b"- LEAD: fill\n",
             "docs/release-notes.d/81-p14-x.md": b"### X\n",
+            "docs/release-notes.d/native/90-l01-x.md": b"### Native\n",
         },
     )
 
