@@ -536,7 +536,7 @@ Phase71 闭合（S24 审计提交 `59b26027`，自然 CI `41543143863` attempt 1
 | 项 | 已选规则 |
 | --- | --- |
 | 范围 | 「main原样发」：把 main 的 `59b26027` 原样发行为 `0.1.7`，只改版本与文档，不修代码。发行说明写入新测得的数字，并为每个未修的旧账（PM27，即十月项目模式计划中留到 `0.1.7` 的一组，台账中对应 PMS-2、PMS-3、PMS-6 与分层 JOIN DAG；以及 F5、F7、EXD-5、PE-09）写明改排期。`0.1.7` 因此包含 Phase71 的 S01–S24、两个项目 emission interlude、批量 emit、JOIN 标量投影 / Timestamp UNION / blocker suggestion、单文件受检 Int SUM、`0.1.6` 审计的小修（含 let 别名限定的拒绝）与依赖维护。 |
-| 旧账 | 「0.1.7后开interlude」：`0.1.7` 之后开一个项目模式质量 interlude，接收 PMS-2 的记录重构、PMS-3 的惰性派生、PMS-6、EXD-5、PE-09、F5 与 F7，可与 `pietto fmt` 并行；分层 JOIN DAG 仍是后续 phase 的 ARCHITECTURE_DECISION；D-11/D-12 的恢复与 F2 成为 Phase72 Gate 1 的候选。[路线图](roadmap.md#project-mode-follow-up)与 [0.1.7 发行说明](release-notes.md#rescheduled)记录各项的去处。 |
+| 旧账 | 「0.1.7后开interlude」：`0.1.7` 之后开一个项目模式质量 interlude，接收 PMS-2 的记录重构、PMS-3 的惰性派生、PMS-6、EXD-5、PE-09、F5 与 F7，可与 `pietto fmt` 并行；分层 JOIN DAG 仍是后续 phase 的 ARCHITECTURE_DECISION；D-11/D-12 的恢复与 F2 成为 Phase72 Gate 1 的候选。[路线图](roadmap.md#project-mode-follow-up)与 [0.1.7 发行说明](release-notes-archive.md#rescheduled)记录各项的去处。 |
 | 发布链 | 「整体预先批准」：对发行提交的树做一次权威验证；通过后以所有者的 git 身份做一个普通提交，不加 AI 署名；仅当 `origin/main` 未变时 fast-forward push；自然 CI 全绿后打 tag `v0.1.7`，建 GitHub pre-release 并附 wheel、sdist 与 `SHA256SUMS`（不签名、不做 attestation）；然后把 wheel、sdist 与 PyPI 上传命令交给所有者，由所有者用自己的 token 上传。 |
 | 停止规则 | 任何失败或意外（验证失败、`origin/main` 已移动、CI 失败、出现新的产品语义或兼容性问题）都停下来问所有者；不重试，不 force push。 |
 | 预算 | 「沿用Codex剩余额度」：沿用 Codex 账本原有的上限与已用额度，范围扩展到 `0.1.7` 发行；历史与 UNKNOWN 保留；不扩大 Teach 或 Docker。 |
@@ -570,7 +570,7 @@ owner chose the lead's recommendation for both:
 
 | Item | Chosen rule |
 | --- | --- |
-| Release (A3) | "A separate `0.1.8` after PMS-2": once PMS-2, the last item of the project-mode quality interlude, is published, `main` is released as `0.1.8` as it is, without waiting for Phase72. Only version owners and documentation change, `0.1.8` keeps the source syntax of `0.1.7`, and it contains no Phase72 work. PMS-2 is published at `d654738f` (natural exact-head CI `41875352347` attempt 1, all 19 jobs successful), so `0.1.8` is `main` at `d654738f`: the interlude's first batch `8cebe779` and PMS-2. The [0.1.8 release notes](release-notes.md#project-mode-quality-public-alpha-release-notes--018) list its changes. |
+| Release (A3) | "A separate `0.1.8` after PMS-2": once PMS-2, the last item of the project-mode quality interlude, is published, `main` is released as `0.1.8` as it is, without waiting for Phase72. Only version owners and documentation change, `0.1.8` keeps the source syntax of `0.1.7`, and it contains no Phase72 work. PMS-2 is published at `d654738f` (natural exact-head CI `41875352347` attempt 1, all 19 jobs successful), so `0.1.8` is `main` at `d654738f`: the interlude's first batch `8cebe779` and PMS-2. The [0.1.8 release notes](release-notes-archive.md#project-mode-quality-public-alpha-release-notes--018) list its changes. |
 | README links (A4) | "Version tag at release": the PyPI long description is built from the README of the release commit, so in the release commit every README link to a repository document points at the tag `v0.1.8`, including the five links that point at `blob/main` on `main` (the logo images stay pinned to commit `fdd93dec`). The next ordinary commit after the release restores those five to `blob/main`, which the README on `main` keeps. |
 
 Later on 2026-11-04 the owner confirmed the separate release and, as for
@@ -657,7 +657,7 @@ the release numbering: after `0.1.9` versions stay on `0.1.x` patches,
 
 | Item | Chosen rule |
 | --- | --- |
-| Version (J23) | Phase72 releases as `0.1.9`, the next patch after `0.1.8`, keeping the `0.1.x` practice. It contains both Phase72 batches, the formatter step `pietto fmt` and the header-line warning PIE-P1012 (J2). Users who pin `pietto~=0.1` or `pietto<0.2` receive it, so the [0.1.9 release notes](release-notes.md#equality-nullability-and-asof-join-public-alpha-release-notes--019) list every new refusal and changed diagnostic. |
+| Version (J23) | Phase72 releases as `0.1.9`, the next patch after `0.1.8`, keeping the `0.1.x` practice. It contains both Phase72 batches, the formatter step `pietto fmt` and the header-line warning PIE-P1012 (J2). Users who pin `pietto~=0.1` or `pietto<0.2` receive it, so the [0.1.9 release notes](release-notes-archive.md#equality-nullability-and-asof-join-public-alpha-release-notes--019) list every new refusal and changed diagnostic. |
 | Release commit | The last commit of Phase72 batch 2, after the closeout documentation commit; it changes only version owners and documentation, and one Gate 2 covers the whole batch. |
 | README links | As for `0.1.8`: in the release commit every README link to a repository document points at the tag `v0.1.9`, including the five links that point at `blob/main` on `main`; the next ordinary commit after the release restores those five to `blob/main`. |
 
@@ -825,7 +825,7 @@ answers are no standing authorization beyond Phase73–75.
 
 | Item | Chosen rule |
 | --- | --- |
-| Version (D73.15) | `0.1.10`, the next patch after `0.1.9`, is one release of Phase73, Phase74 and Phase75. It refuses the header lines that `0.1.9` warned about (PIE-P1000). Users who pin `pietto~=0.1` or `pietto<0.2` receive it, so the [0.1.10 release notes](release-notes.md#aggregates-cross-module-reuse-and-editor-tools-public-alpha-release-notes--0110) list every new refusal and changed diagnostic. |
+| Version (D73.15) | `0.1.10`, the next patch after `0.1.9`, is one release of Phase73, Phase74 and Phase75. It refuses the header lines that `0.1.9` warned about (PIE-P1000). Users who pin `pietto~=0.1` or `pietto<0.2` receive it, so the [0.1.10 release notes](release-notes-archive.md#aggregates-cross-module-reuse-and-editor-tools-public-alpha-release-notes--0110) list every new refusal and changed diagnostic. |
 | Release commit | The last commit of Phase75 batch 2, after the S10 audit commit; it changes only version owners and documentation, and one Gate 2 covers the whole batch. |
 | Title | The release notes are titled `Aggregates, cross-module reuse and editor tools public alpha release notes — 0.1.10`; the GitHub pre-release is "Pietto 0.1.10 public alpha". |
 | Aggregate `function` names | The project JSON v2 aggregate `function` values `filtered_count`, `filtered_sum`, `count_distinct_tuple`, `group_any` and `group_all` keep their names. A later rename is a public format change that the release notes list. |

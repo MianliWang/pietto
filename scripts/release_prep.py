@@ -16,8 +16,9 @@ repository's. The backstops are the repository's _fragment_link_problems, which
   release_prep.py fill ROOT DRAFT VERSION   insert the hand-written head and tail parts;
                                             refuses a part that holds LEAD: (the marker
                                             publish_release.py's preflight refuses)
-  release_prep.py audit BEFORE AFTER        release-notes.md anchors: none missing, none moved;
-                                            covers relative links and README's
+  release_prep.py audit BEFORE AFTER        anchors of release-notes.md and of its archive of
+                                            the releases before the freeze: none missing, none
+                                            moved; covers relative links and README's
                                             github.com/MianliWang/pietto/blob/<ref>/ links
                                             (a 40-hex commit ref is skipped), and reports
                                             each relative link whose file does not exist
@@ -293,6 +294,7 @@ EVERY = (
 )
 HISTORY = (
     ":!docs/release-notes.md",
+    ":!docs/release-notes-archive.md",
     ":!docs/decisions.md",
     ":!docs/phases",
     ":!docs/release-notes.d",
@@ -380,20 +382,19 @@ def fill(root: Path, draft: Path, version: str) -> int:
         )
         return 1
     start = heads[0].end()
-    end = notes.find("\n## ", start) + 1
-    if end == 0 or "\n### Highlights\n" in notes[start:end]:
-        print(
-            "PROBLEM no next ## section, or the section is already filled",
-            file=sys.stderr,
-        )
+    # The first release after the archive (0.2.3) is the last section of its notes.
+    end = notes.find("\n## ", start) + 1 or len(notes)
+    if "\n### Highlights\n" in notes[start:end]:
+        print("PROBLEM the section is already filled", file=sys.stderr)
         return 1
+    last = end == len(notes)
     notes = (
         notes[:start]
         + parts["head"]
         + "\n"
-        + notes[start:end]
+        + (notes[start:end].rstrip("\n") + "\n\n" if last else notes[start:end])
         + parts["tail"]
-        + "\n"
+        + ("" if last else "\n")
         + notes[end:]
     )
     notes_path.write_text(notes, encoding="utf-8")
@@ -420,11 +421,19 @@ def dead(rn, root: Path) -> Counter[tuple[str, str]]:
 
 def audit(before_root: Path, after_root: Path) -> int:
     rn = load_release_notes(after_root)
-    notes = (after_root / "docs/release-notes.md").resolve()
-    before = anchors(
-        (before_root / "docs/release-notes.md").read_text(encoding="utf-8")
-    )
-    after = anchors(notes.read_text(encoding="utf-8"))
+    # An anchor that P09 moved into the archive is kept when its section is: a
+    # link to the archive reads the archive of BEFORE, or its notes before P09.
+    sides = {}
+    for name in ("docs/release-notes.md", "docs/release-notes-archive.md"):
+        path = (after_root / name).resolve()
+        if path.is_file():
+            was = before_root / name
+            if not was.is_file():
+                was = before_root / "docs/release-notes.md"
+            sides[path] = (
+                anchors(path.read_text(encoding="utf-8")),
+                anchors(was.read_text(encoding="utf-8")),
+            )
     problems = checked = 0
     dead_after, dead_before = dead(rn, after_root), dead(rn, before_root)
     for (relative, target), count in sorted((dead_after - dead_before).items()):
@@ -454,20 +463,21 @@ def audit(before_root: Path, after_root: Path) -> int:
                     if location
                     else document.resolve()
                 )
-            if path != notes:
+            if path not in sides:
                 continue
+            after, before = sides[path]
             checked += 1
             got = after.get(anchor)
             was = before.get(anchor) if old_exists else None
             if got is None:
                 problems += 1
-                print(f"MISSING {relative} #{anchor}")
+                print(f"MISSING {relative} {path.name}#{anchor}")
             elif was is not None and was[1] != got[1]:
                 problems += 1
                 print(
                     f"MOVED   {relative} #{anchor}: was in '{was[1]}', now in '{got[1]}'"
                 )
-    print(f"checked {checked} links to release-notes.md anchors; problems {problems}")
+    print(f"checked {checked} links to the release notes' anchors; problems {problems}")
     return 1 if problems else 0
 
 

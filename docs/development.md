@@ -69,13 +69,18 @@ changes the same notes edits the fragment. The release commit runs
 puts `## T — X` above the previous release in `docs/release-notes.md`, follows
 it with the fragments ordered by phase, slice and topic, and deletes them; it
 then writes the section's status, highlights, upgrading and known limitations.
+The notes of `0.1.2` to `0.2.2`, published before the Phase82 freeze, are
+archived verbatim, with every heading and anchor, in
+[`docs/release-notes-archive.md`](release-notes-archive.md), which no release
+changes; `0.2.3`'s section is the first that follows the notes' pointer to it.
 Between releases, README links to repository files stay on `blob/main` and
 `tree/main`; the release commit pins them to `vX.Y.Z`, and the post-release
 documentation commit moves them back to `main`.
 
 **Release scripts.** The release commit also uses `scripts/release_prep.py`
 (link migration, the version bump, the notes' hand-written parts, the anchor
-audit and the join-differential manifest digest). `scripts/publish_release.py`
+audit of the notes and their archive, and the join-differential manifest
+digest). `scripts/publish_release.py`
 binds the wheel and sdist to the Gate 2 tree and by default only does a dry
 run, which reads local Git objects and writes `SHA256SUMS`. Only `--execute`
 tags and publishes; it reads its two tokens from the environment, never prints

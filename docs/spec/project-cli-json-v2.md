@@ -651,7 +651,7 @@ the authored direction. Its R13 `aggregate` requirement carries no evidence.
 
 A MySQL `first` or `last` aggregate column, emitted only in the forms that
 [Aggregates](../language.md#aggregates-and-grouping) lists
-([0.1.12](../release-notes.md#mysql-project-first-and-last)), has the
+([0.1.12](../release-notes-archive.md#mysql-project-first-and-last)), has the
 `spelling` `MAX`, no `argument_cast` or `result_cast`, no `delimiter` and its
 internal order in `order_by` with each authored direction. It is written
 `MAX(CASE WHEN t.r1 = 1 THEN t.x END)` over a derived table `(SELECT t.x, ...,
@@ -711,7 +711,7 @@ roles `aggregate_open`, `aggregate_filter_open`, `aggregate_filter_then`,
 `aggregate_close`. The result is a non-null `pg_bool` (`bool01`); its R13
 `aggregate` requirement carries no evidence. A MySQL conditional count and
 test of a group, emitted only in three paired forms
-([0.1.12](../release-notes.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms)), carry the
+([0.1.12](../release-notes-archive.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms)), carry the
 same function, spelling and roles; the count is a non-null `my_bigint` and
 the test a non-null `my_signed_bool`.
 
@@ -726,7 +726,7 @@ each field read twice. The additive `ranges` roles for this form are the
 existing `aggregate_separator` (`, `) between the fields inside `ROW(`. Its R13
 `aggregate` requirement carries no evidence. A MySQL one, emitted only in
 eleven paired forms
-([0.1.12](../release-notes.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms)), is
+([0.1.12](../release-notes-archive.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms)), is
 written `COUNT(DISTINCT a, b)` with the same `function`, each field read once,
 `aggregate_separator` between the fields and none of the four tuple roles;
 the count is a non-null `my_bigint`.
@@ -742,7 +742,7 @@ without an aggregate window are unchanged; MySQL refuses every aggregate
 window (PIE-B1003 `window_aggregate_approved_non_support_on_mysql`) except
 `count`, `min` and `max` in eleven paired forms, whose documents carry the
 same function and roles
-([0.1.12](../release-notes.md#count-min-and-max-over-a-window-in-eleven-mysql-project-forms)).
+([0.1.12](../release-notes-archive.md#count-min-and-max-over-a-window-in-eleven-mysql-project-forms)).
 
 On MySQL a `row_number`, `rank`, `dense_rank` or `ntile` window is written
 `CAST(ROW_NUMBER() OVER (...) AS SIGNED)` (`RANK`, `DENSE_RANK`,
@@ -786,7 +786,7 @@ v1 reader rejects v2 by its tag. v2 is v1 with these differences:
   `pg_catalog.numeric(p,s)`. On MySQL `tag` is also `Decimal`, `Date` or
   `Timestamp` in the positions that
   [Query header parameters](../language.md#query-header-parameters-in-explicit-module-projects)
-  lists ([0.1.12](../release-notes.md#mysql-project-decimal-date-and-timestamp-parameters)),
+  lists ([0.1.12](../release-notes-archive.md#mysql-project-decimal-date-and-timestamp-parameters)),
   whose `physical_type` is `my_decimal`, `my_date` or `my_datetime` and whose
   read is the anchor cast `CAST(? AS DECIMAL(p,s))`, with the declaration's
   precision and scale, `CAST(? AS DATE)` or `CAST(? AS DATETIME(6))`; MySQL

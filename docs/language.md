@@ -613,7 +613,7 @@ first column give every rule.
 | `variance(x)`, `pvariance(x)`, `pstdev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`VAR_SAMP`, `VAR_POP`, `SQRT` of `VAR_POP`) | `Float` (`VAR_SAMP`, `VAR_POP`, `STDDEV_POP`); `Int` refused (PIE-B1000) | `Int` and `Float` | refused: `Int` PIE-B1003, `Float` PIE-B1004, except `VAR_SAMP`, `VAR_POP`, `STDDEV_POP` in the shape of `stddev` |
 | `median(x)`, `quantile(x, q)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`PERCENTILE_CONT ... WITHIN GROUP`) | refused (PIE-B1000) | `Int`; `Float` refused (PIE-B1004) | refused (PIE-B1003) |
 | `first(x, order by k, id)`, `last(...)` ([Aggregates](#aggregates-and-grouping)) | `(ARRAY_AGG(x ORDER BY k ASC, id ASC))[1]`; `last` flips every direction | refused (PIE-B1000) | as a file; the value keeps its carrier; a key orders as a relation ORDER BY key (R19), else PIE-B1003 `first_last_order_key_outside_reviewed_order_domain` | `MAX(CASE WHEN <rank> = 1 THEN x END)` over a `ROW_NUMBER()` derived table, only in the qualified forms that [Aggregates](#aggregates-and-grouping) lists; otherwise refused (PIE-B1003 `first_last_not_admitted_on_target`) |
-| `sum(1 for o in group if t)`, `sum(o.f for o in group if t)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(CASE WHEN t THEN 1 END)`; `COALESCE(CAST(SUM(CASE WHEN t THEN CAST(f AS pg_catalog.int8) END) AS pg_catalog.int8), 0)` | count `COUNT(CASE WHEN t THEN 1 END)`; sum refused (PIE-B1000) | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project); no JOIN inputs | refused: count PIE-B1003 outside three paired forms ([0.1.12](release-notes.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms)), sum PIE-B1004, except the guarded `SUM` of the S03 conditional sums ([Aggregates](#aggregates-and-grouping)) |
+| `sum(1 for o in group if t)`, `sum(o.f for o in group if t)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(CASE WHEN t THEN 1 END)`; `COALESCE(CAST(SUM(CASE WHEN t THEN CAST(f AS pg_catalog.int8) END) AS pg_catalog.int8), 0)` | count `COUNT(CASE WHEN t THEN 1 END)`; sum refused (PIE-B1000) | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project); no JOIN inputs | refused: count PIE-B1003 outside three paired forms ([0.1.12](release-notes-archive.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms)), sum PIE-B1004, except the guarded `SUM` of the S03 conditional sums ([Aggregates](#aggregates-and-grouping)) |
 | `any(t for o in group)`, `all(t for o in group)` ([Aggregates](#aggregates-and-grouping)) | `(COUNT(CASE WHEN t THEN 1 END) > 0)`; `(COUNT(CASE WHEN t THEN NULL ELSE 1 END) = 0)` | as PostgreSQL, an integer 0/1 | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project); no JOIN inputs | refused (PIE-B1003 `group_test_not_admitted_on_target`) outside the same paired forms |
 | `max(a, b)`, `min(a, b)` ([Expressions](#expressions)) | `CASE WHEN` of `<`/`>` and `IS NOT NULL`; `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID`, `Bool` | as PostgreSQL; a `Bool` result arrives as an integer 0, 1 or NULL, as every computed `Bool` does on MySQL | `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID` as their comparison and conditional are; `Bool` refused (PIE-B1003) | as PostgreSQL project, except `Date`, refused (PIE-B1003) |
 | `lpad(s, width, fill)` ([Expressions](#expressions)) | `CASE WHEN length(s) >= width THEN s ELSE lpad(...) END`; a literal width outside the signed 32-bit range refused (PIE-S2385 at check) | `CASE WHEN CHAR_LENGTH(s) >= width THEN s ELSE LPAD(...) END` | emitted for a width proven in the signed 32-bit range; refused otherwise (PIE-B1002, PIE-B1004) | only in the qualified SELECT position the `lpad` paragraph of [Expressions](#expressions) gives; refused elsewhere (PIE-B1003) |
@@ -623,11 +623,11 @@ first column give every rule.
 | `Float` equality ([Float values](#float-values)) | comparisons and GROUP BY; DISTINCT and set forms are project-only | as PostgreSQL; GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY and UNION ALL; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
 | JOIN aggregates without fan-out ([Aggregates](#aggregates-and-grouping)) | accepted | accepted | accepted | accepted; `sum(Int)` stays PIE-B1004 outside the guarded `SUM` of the [MySQL project sum(Int) forms](#mysql-project-sumint-forms), the S03 JOIN and two-level forms and MC's JOIN families among them |
 | Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | refused (PIE-S2392) | refused (PIE-S2392) |
-| Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL, except `count_distinct` of a `Float` (PIE-B1003), `sum`/`avg` of a `Float`, `sum` of a `Decimal`, and `sum` of an `Int` such as `sum(qty * 2)` (PIE-B1004) outside the sum cell of [Aggregates](#aggregates-and-grouping), and over JOIN rows an argument holding a scalar call (PIE-B1003) outside two paired forms ([0.1.12](release-notes.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms)); an `Int` expression not proved to fit BIGINT is PIE-B1002 first |
-| `count_distinct(a, b, ...)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END)` | `COUNT(DISTINCT a, b)` | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project), also over JOIN rows | refused (PIE-B1003 `count_distinct_tuple_not_admitted_on_target`) outside eleven paired forms ([0.1.12](release-notes.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms)) |
+| Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL, except `count_distinct` of a `Float` (PIE-B1003), `sum`/`avg` of a `Float`, `sum` of a `Decimal`, and `sum` of an `Int` such as `sum(qty * 2)` (PIE-B1004) outside the sum cell of [Aggregates](#aggregates-and-grouping), and over JOIN rows an argument holding a scalar call (PIE-B1003) outside two paired forms ([0.1.12](release-notes-archive.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms)); an `Int` expression not proved to fit BIGINT is PIE-B1002 first |
+| `count_distinct(a, b, ...)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END)` | `COUNT(DISTINCT a, b)` | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project), also over JOIN rows | refused (PIE-B1003 `count_distinct_tuple_not_admitted_on_target`) outside eleven paired forms ([0.1.12](release-notes-archive.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms)) |
 | `len(c.xs)`, `sum(o.f for o in c.xs ...)`, `any(t for o in c.xs)` ([Nested relations](#nested-relations-collect-and-unnest)) | `sum` and `any` refused at check (PIE-S2334; a single file collects no list); `len(c.xs)` has no list to read (PIE-S2102 for an unknown field, or only the Collect's own refusals) | as PostgreSQL | the count column; `sum` and `any` a scalar subquery over `pg_catalog.unnest` of the list's arrays | refused (PIE-B1003 `collect_not_admitted_on_target`) |
-| `min(x)`, `max(x)` of a `Timestamp` or `Date` ([Aggregates](#aggregates-and-grouping)) | emitted (unchanged) | emitted (unchanged) | emitted (unchanged) | emitted as on PostgreSQL: `MIN(x)` and `MAX(x)` keep `DATETIME(6)`, microseconds kept, and `DATE`, NULL for an empty input; over a window refused (PIE-B1003), as every MySQL aggregate window outside the paired forms ([0.1.12](release-notes.md#count-min-and-max-over-a-window-in-eleven-mysql-project-forms)) |
-| `asof left join`, `asof inner join` ([Backward asof JOIN](#backward-asof-join)) | emitted | emitted, except in a relation with a FULL JOIN (PIE-B1000) outside seven qualified files ([0.1.12](release-notes.md#an-asof-join-beside-a-full-join-in-seven-mysql-single-files)) | emitted in a table or query without a relation `let NAME:` block whose FROM is not a table function, elsewhere refused (PIE-S2336); a `let NAME:` block as the joined input is PIE-S2386, where a single file refuses the block itself (PIE-S2345); an aggregate after it only where its `on` keys match a unique key (PIE-S2333) | as PostgreSQL |
+| `min(x)`, `max(x)` of a `Timestamp` or `Date` ([Aggregates](#aggregates-and-grouping)) | emitted (unchanged) | emitted (unchanged) | emitted (unchanged) | emitted as on PostgreSQL: `MIN(x)` and `MAX(x)` keep `DATETIME(6)`, microseconds kept, and `DATE`, NULL for an empty input; over a window refused (PIE-B1003), as every MySQL aggregate window outside the paired forms ([0.1.12](release-notes-archive.md#count-min-and-max-over-a-window-in-eleven-mysql-project-forms)) |
+| `asof left join`, `asof inner join` ([Backward asof JOIN](#backward-asof-join)) | emitted | emitted, except in a relation with a FULL JOIN (PIE-B1000) outside seven qualified files ([0.1.12](release-notes-archive.md#an-asof-join-beside-a-full-join-in-seven-mysql-single-files)) | emitted in a table or query without a relation `let NAME:` block whose FROM is not a table function, elsewhere refused (PIE-S2336); a `let NAME:` block as the joined input is PIE-S2386, where a single file refuses the block itself (PIE-S2345); an aggregate after it only where its `on` keys match a unique key (PIE-S2333) | as PostgreSQL |
 
 ### SQLite single files
 
@@ -2220,7 +2220,7 @@ query order_prices:
   relation with a FULL JOIN, which MySQL emulates with UNION ALL
   (PIE-B1000), except in a file that is one of seven qualified forms with
   only its names changed
-  ([0.1.12](release-notes.md#an-asof-join-beside-a-full-join-in-seven-mysql-single-files)). Each
+  ([0.1.12](release-notes-archive.md#an-asof-join-beside-a-full-join-in-seven-mysql-single-files)). Each
   database finds the latest row fastest with an index
   on the joined table's keys and time, such as `(product_id, valid_from)`.
 - **Projects.** An explicit-module project checks an asof JOIN with the same
@@ -3422,7 +3422,7 @@ carrier rules in the [project guide](project-package.md#emission-rules):
 multiplication produces `Decimal(p + 19, s)` only when `p + 19 <= 65`, and
 a sign preserves `(p, s)`. MySQL projects retain their refusal, except in
 a statement that is one of fourteen paired forms with only its names changed
-([0.1.12](release-notes.md#decimal-and-int-arithmetic-and-signs-in-fourteen-mysql-project-forms)).
+([0.1.12](release-notes-archive.md#decimal-and-int-arithmetic-and-signs-in-fourteen-mysql-project-forms)).
 Decimal/Float arithmetic remains PIE-S2105; this rule does not introduce a
 Decimal literal or a project Decimal division or average. These exact
 numeric rules, with those of `Int` below and in
@@ -3801,7 +3801,7 @@ admits no built-in call yet, so there `same_value` is PIE-B1003, as
 `join_shape_not_admitted_in_slice7`.
 
 In a JOIN `on`, a project emits `same_value` (since `0.1.12`,
-[its note](release-notes.md#null-safe-same_value-in-a-project-join-on)) only in the
+[its note](release-notes-archive.md#null-safe-same_value-in-a-project-join-on)) only in the
 statements the Phase77 null-safe JOIN qualification matched on PostgreSQL
 18.6 and MySQL 8.4.12. The query reads two sources over different tables
 directly in one INNER, LEFT or RIGHT JOIN and holds nothing else: no WHERE,
@@ -5659,7 +5659,7 @@ measured; a MySQL project refuses it with PIE-B1003
 `count_distinct_tuple_not_admitted_on_target`, except in a statement that is
 one of eleven paired forms with only its names changed, where it emits
 `COUNT(DISTINCT a, b)`
-([0.1.12](release-notes.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms)). A
+([0.1.12](release-notes-archive.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms)). A
 `schema_version = 1` project refuses it with PIE-S2334
 (``count_distinct(a, b, ...): a schema_version = 1
 project has no count_distinct of several columns in the current syntax; set
@@ -5696,7 +5696,7 @@ emits an aggregate argument that holds a scalar call such as `lower`
 in a SELECT item. MySQL applies the same rules, except that it keeps such an
 aggregate argument over JOIN rows BLOCKED (`operator_not_implemented_in_slice6`)
 outside two paired forms with only their names changed
-([0.1.12](release-notes.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms));
+([0.1.12](release-notes-archive.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms));
 on MySQL an `Int` expression must first be proved to fit BIGINT
 (`arithmetic_outside_physical_range` otherwise).
 
@@ -6096,7 +6096,7 @@ PIE-B1003 `group_test_reads_no_field` on both targets, and MySQL project SQL
 keeps it BLOCKED with PIE-B1003 `group_test_not_admitted_on_target`. MySQL
 project SQL emits the count and the tests of a group in a statement that is
 one of three paired forms with only its names changed
-([0.1.12](release-notes.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms)).
+([0.1.12](release-notes-archive.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms)).
 
 `count(x)` of a `Bool` field counts every row whose `x` is not None, False
 included; outside a window call a single-file check warns about it
@@ -6648,7 +6648,7 @@ Project MySQL SQL refuses each aggregate window with PIE-B1003
 (`window_aggregate_approved_non_support_on_mysql`) until its real-database
 differential, except `count`, `min` and `max` in a statement that is one of
 eleven paired forms with only its names changed
-([0.1.12](release-notes.md#count-min-and-max-over-a-window-in-eleven-mysql-project-forms)).
+([0.1.12](release-notes-archive.md#count-min-and-max-over-a-window-in-eleven-mysql-project-forms)).
 Aggregate windows do not accept `ignore nulls`, `respect nulls`,
 `from first`, or `from last`; each reports PIE-S2104 rather than being omitted
 from emitted SQL. PostgreSQL and MySQL

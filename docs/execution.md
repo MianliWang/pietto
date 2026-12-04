@@ -431,12 +431,12 @@ block (`exists`, `scalar`, `in` or another `any`)
 let with `capture` lines LATERAL, with or without its ORDER BY and LIMIT
 (`REFINEMENT_LATERAL_JOIN`). Before these five shapes, they refuse a MySQL
 query in one of the paired forms (Wave A
-[S16](release-notes.md#text-literal-defaults-of-lag-and-lead-in-three-mysql-project-forms),
-[S10](release-notes.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms),
-[S08](release-notes.md#count-min-and-max-over-a-window-in-eleven-mysql-project-forms),
-[S11](release-notes.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms),
-[S14](release-notes.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms) and
-[S17](release-notes.md#decimal-and-int-arithmetic-and-signs-in-fourteen-mysql-project-forms)) with
+[S16](release-notes-archive.md#text-literal-defaults-of-lag-and-lead-in-three-mysql-project-forms),
+[S10](release-notes-archive.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms),
+[S08](release-notes-archive.md#count-min-and-max-over-a-window-in-eleven-mysql-project-forms),
+[S11](release-notes-archive.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms),
+[S14](release-notes-archive.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms) and
+[S17](release-notes-archive.md#decimal-and-int-arithmetic-and-signs-in-fourteen-mysql-project-forms)) with
 `PUBLIC_R2_PAIRED_FORM`, since its refined statement is no form. These checks
 read the live query alone, so `recover` makes them in this order also when
 its restated `values` or `parameters` cannot bind. Last, on PostgreSQL, they
@@ -2047,11 +2047,11 @@ or a successful semantic check alone establishes none of those premises.
   of them. It is the last R2 check, so a query that another one refuses
   keeps that refusal: a paired form (`PUBLIC_R2_PAIRED_FORM`), a query that
   reads `now()` (`PUBLIC_R2_STATEMENT_SNAPSHOT`), an
-  [S07](release-notes.md#float-group-by-keys-in-mysql-projects) `Float` GROUP BY key
+  [S07](release-notes-archive.md#float-group-by-keys-in-mysql-projects) `Float` GROUP BY key
   form or an E4B `Float` ORDER BY key (`REFINEMENT_COMPARISON_DOMAIN`) when
   they prepare it, and, when its
   values and parameters bind, an
-  [S09](release-notes.md#mysql-project-decimal-date-and-timestamp-parameters) `Timestamp`
+  [S09](release-notes-archive.md#mysql-project-decimal-date-and-timestamp-parameters) `Timestamp`
   parameter selected as an output (`MEANING_OUTPUT`, as in `save()`).
   `recover` makes the check also when its restated values or parameters
   cannot bind. This check does not apply to ordinary execution, an ordinary

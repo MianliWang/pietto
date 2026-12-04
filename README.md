@@ -34,6 +34,17 @@ contracts are frozen, a release may carry breaking changes: it lists them at
 the top of its
 [release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md),
 and compiled bundles and saved jobs are not migrated between versions.
+From the freeze release `0.2.3`, the
+[compatibility policy](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md)
+states what a later `0.2.x` release may change and the
+[support matrix](https://github.com/MianliWang/pietto/blob/main/docs/spec/support-matrix-v1.md)
+what each platform, target and route supports; a bundle or saved job made
+by other code is still refused and never migrated, a bundle with
+`PIE-R1005` and a saved job with `PIE-R1009` by every call but
+`inspect_job`, provided every process that imported Pietto restarts after
+the installed code changes, as the policy's
+[bundles and saved jobs](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md#bundles-and-saved-jobs)
+states.
 
 ## Install
 

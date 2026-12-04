@@ -7,7 +7,8 @@ block as ``pietto fmt`` writes it.
 
 ``assemble --version X --title T``: puts ``## T — X`` and the fragments,
 ordered by phase, slice and topic, above the previous release in
-docs/release-notes.md, then deletes the fragments.
+docs/release-notes.md, or after its pointer to the archive of the releases
+before the freeze when it holds none, then deletes the fragments.
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ from pietto.source_format import format_source
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FRAGMENTS = Path("docs/release-notes.d")
 NOTES = Path("docs/release-notes.md")
+# The notes of 0.1.2 to 0.2.2, moved verbatim before the freeze (P09).
+ARCHIVE = Path("docs/release-notes-archive.md")
 NAME = re.compile(r"(\d+)-([a-z]\d{2})-([a-z0-9]+(?:-[a-z0-9]+)*)\.md")
 VERSION = re.compile(r"\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?")
 HEADING = re.compile(r"(#+) ")
@@ -253,8 +256,9 @@ def assemble(root: Path, version: str, title: str) -> list[str]:
         problems.append(f"version {version!r} is not X.Y.Z")
     if not title or title != " ".join(title.split()):
         problems.append(f"title {title!r} is not one trimmed line")
-    if re.search(rf"^## .* — {re.escape(version)}$", notes, re.MULTILINE):
-        problems.append(f"{NOTES} already has a {version} section")
+    for path, text in ((NOTES, notes), (ARCHIVE, _text(root / ARCHIVE))):
+        if re.search(rf"^## .* — {re.escape(version)}$", text, re.MULTILINE):
+            problems.append(f"{path} already has a {version} section")
     problems.extend(_fragment_link_problems(root, paths))
     if problems:
         return problems
@@ -305,6 +309,10 @@ def assemble(root: Path, version: str, title: str) -> list[str]:
         # The release section is already durable and fragments are no longer visible.
         pass
     return []
+
+
+def _text(path: Path) -> str:
+    return path.read_text(encoding="utf-8") if path.is_file() else ""
 
 
 def _write_temporary(path: Path, text: str) -> str:

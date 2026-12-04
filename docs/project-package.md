@@ -667,7 +667,7 @@ query whose WHERE calls a def that inlines to a conditional, a capturing
 such a statement BLOCKED (`scalar_projection_requires_later_slice`,
 `operator_not_implemented_in_slice6`, `join_shape_not_admitted_in_slice7`),
 except in a statement that is one of four paired forms with only its names
-changed ([0.1.12](release-notes.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms)).
+changed ([0.1.12](release-notes-archive.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms)).
 Other JOIN expression sites (a joined `let`, WHERE or ON, and the
 QUALIFY of any definition of the statement) and JOIN kinds retain their
 existing limits. Timestamp UNION ALL/DISTINCT uses the existing exact
@@ -913,7 +913,7 @@ Existing Decimal/Decimal multiplication retains its SQL. Project Decimal
 division and project Decimal average remain refused. MySQL project forms
 added by these rules remain refused, except in a statement that is one of
 fourteen paired forms with only its names changed
-([0.1.12](release-notes.md#decimal-and-int-arithmetic-and-signs-in-fourteen-mysql-project-forms)).
+([0.1.12](release-notes-archive.md#decimal-and-int-arithmetic-and-signs-in-fourteen-mysql-project-forms)).
 
 PostgreSQL project `sum(Decimal(p, s))` emits only for a direct qualified
 Decimal field with `p + 19 <= 65` and `s <= 30`. It is
@@ -930,7 +930,7 @@ pre-release `v0.1.2` and PyPI `0.1.2`) and are not part of those
 distributions; the published `0.1.3`, `0.1.4`, `0.1.5`, `0.1.6`, `0.1.7`,
 `0.1.8` and `0.1.9` include them. The Date source, temporal and UUID ordering, checked `bigint`
 and PostgreSQL `sum(Int)` rules are new in `0.1.7`, are listed in its
-[release notes](release-notes.md#nested-results-and-project-emission-public-alpha-release-notes--017) and are included in the published `0.1.7`,
+[release notes](release-notes-archive.md#nested-results-and-project-emission-public-alpha-release-notes--017) and are included in the published `0.1.7`,
 `0.1.8`, `0.1.9` and `0.1.10`. The Phase76 openings are new in `0.1.11`,
 not additions to the `0.1.10` distribution.
 Git publication and natural exact-head CI remain the lifecycle authority.
@@ -1033,7 +1033,7 @@ aggregate argument that holds a scalar call such as `lower`, `trim` or `len`
 `join_shape_not_admitted_in_slice7`: a joined `let` admits such a call only
 directly in a SELECT item. MySQL keeps the aggregate argument BLOCKED too,
 with the same two details, outside two paired forms
-([0.1.12](release-notes.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms)). MySQL
+([0.1.12](release-notes-archive.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms)). MySQL
 emits the same `count`, `count_distinct`, `min` and `max` forms, with a
 non-null `my_bigint` count and the argument's own nullable carrier for an
 extreme, and the same row expression arguments (`count(lower(label))`),
@@ -1137,7 +1137,7 @@ evidence `{"overflow": "target_checked_signed64_narrowing"}` (a sum outside
 signed 64 bits fails with SQLSTATE 22003). MySQL project SQL keeps both
 BLOCKED, except the count in a statement that is one of three paired forms
 with only its names changed
-([0.1.12](release-notes.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms)): the count with
+([0.1.12](release-notes-archive.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms)): the count with
 `PIE-B1003` (`conditional_count_not_admitted_on_target`), the sum with
 `PIE-B1004` (`sum_int_aggregate_range_proof_missing`), outside the `0.1.12`
 (Phase77 S03) conditional sum forms, the conditional sums of the S02 cell
@@ -1170,7 +1170,7 @@ PostgreSQL projects also emit signed-`Int` `/` and `%`, same-type `Float`
 divisor raises the PostgreSQL error 22012; Float arithmetic can also fail
 with checked 22003. MySQL projects keep these forms refused, except the
 `Text` literal default in a statement that is one of three paired forms
-with only its names changed ([0.1.12](release-notes.md#text-literal-defaults-of-lag-and-lead-in-three-mysql-project-forms), qualified),
+with only its names changed ([0.1.12](release-notes-archive.md#text-literal-defaults-of-lag-and-lead-in-three-mysql-project-forms), qualified),
 `Int %` over two `BIGINT` fields and `Float %` over two `DOUBLE` fields
 in the `0.1.12` (Phase77 S15) cell that the [language page](language.md)
 states, where a zero divisor returns NULL, and `Int /` of an `Int` literal

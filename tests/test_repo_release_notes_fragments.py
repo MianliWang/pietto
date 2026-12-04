@@ -140,6 +140,24 @@ def test_assemble_writes_one_section_in_order_and_deletes_the_fragments(
     assert _names(root) == ["README.md"]
 
 
+def test_assemble_follows_the_archive_pointer_and_refuses_an_archived_version(
+    tmp_path: Path,
+) -> None:
+    root = _tree(tmp_path, {"76-s01-alpha.md": "### Alpha\n\n- A.\n"})
+    pointer = "# Pietto release notes\n\nThe earlier notes are archived.\n"
+    (root / "docs/release-notes.md").write_text(pointer, encoding="utf-8")
+    (root / "docs/release-notes-archive.md").write_text(NOTES, encoding="utf-8")
+
+    assert release_notes.assemble(root, "0.1.10", "Again") == [
+        "docs/release-notes-archive.md already has a 0.1.10 section"
+    ]
+    assert release_notes.assemble(root, "0.1.11", "New") == []
+    assert (root / "docs/release-notes.md").read_text(encoding="utf-8") == (
+        f"{pointer}\n## New — 0.1.11\n\n### Alpha\n\n- A.\n"
+    )
+    assert _names(root) == ["README.md"]
+
+
 def test_assemble_relocates_fragment_links_without_touching_code_literals(
     tmp_path: Path,
 ) -> None:
@@ -1597,3 +1615,54 @@ def test_release_prep_fill_refuses_a_part_that_holds_the_preflight_placeholder(
         == "PROBLEM the draft's head part still holds a LEAD: placeholder\n"
     )
     assert (root / "docs/release-notes.md").read_text(encoding="utf-8") == NOTES
+
+
+def test_release_prep_fills_the_last_section_of_the_notes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _tree(tmp_path, {})
+    notes = root / "docs/release-notes.md"
+    notes.write_text(
+        "# Pietto release notes\n\nPointer.\n\n## New — 0.1.11\n\n### A\n\n- A.\n",
+        encoding="utf-8",
+    )
+    draft = tmp_path / "draft.md"
+    draft.write_text(
+        "<!-- BEGIN head -->\n**Status:** S.\n<!-- END head -->\n"
+        "<!-- BEGIN tail -->\n### Highlights\n\n- H.\n<!-- END tail -->\n",
+        encoding="utf-8",
+    )
+
+    assert release_prep.fill(root, draft, "0.1.11") == 0
+    assert notes.read_text(encoding="utf-8") == (
+        "# Pietto release notes\n\nPointer.\n\n## New — 0.1.11\n\n"
+        "**Status:** S.\n\n### A\n\n- A.\n\n### Highlights\n\n- H.\n"
+    )
+    capsys.readouterr()
+    assert release_prep.fill(root, draft, "0.1.11") == 1
+    assert capsys.readouterr().err == "PROBLEM the section is already filled\n"
+
+
+def test_release_prep_audit_reads_an_archived_anchor_in_the_archive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before, after = tmp_path / "before", tmp_path / "after"
+    for root in (before, after):
+        (root / "docs").mkdir(parents=True)
+        (root / "scripts").mkdir()
+        (root / "scripts/release_notes.py").write_bytes(
+            (REPO_ROOT / "scripts/release_notes.py").read_bytes()
+        )
+    (before / "docs/release-notes.md").write_text(NOTES, encoding="utf-8")
+    (before / "docs/x.md").write_text("[e](release-notes.md#earlier)\n")
+    (after / "docs/release-notes.md").write_text("# Pietto release notes\n")
+    (after / "docs/release-notes-archive.md").write_text(NOTES, encoding="utf-8")
+    (after / "docs/x.md").write_text(
+        "[e](release-notes-archive.md#earlier) and [f](release-notes.md#earlier)\n"
+    )
+
+    assert release_prep.audit(before, after) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "MISSING docs/x.md release-notes.md#earlier",
+        "checked 2 links to the release notes' anchors; problems 1",
+    ]

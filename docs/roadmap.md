@@ -652,12 +652,12 @@ editor latency budget:
   the JOIN count; on 2026-11-04 the owner did not adopt the proposed sharing.
 
 The differences from a single file that the
-[0.1.8 release notes](release-notes.md#project-mode-quality-public-alpha-release-notes--018)
+[0.1.8 release notes](release-notes-archive.md#project-mode-quality-public-alpha-release-notes--018)
 list without a refused or failing `where` or `let:`, such as the order of some
 diagnostics, the severity of PIE-S2304 and ORDER BY keys after a SELECT error,
 have no scheduled home.
 
-The other [known limitations of 0.1.7](release-notes.md#known-limitations)
+The other [known limitations of 0.1.7](release-notes-archive.md#known-limitations)
 have no scheduled home yet.
 
 ## Follow-up after the single-file JOIN demo
