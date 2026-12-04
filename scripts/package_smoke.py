@@ -101,6 +101,8 @@ PROJECT_EMIT_ARGUMENTS = (
     "contract.json",
 )
 
+# The consumer sample (R10): public surfaces only, run by each installed cell.
+CONSUMER_SAMPLE = REPO_ROOT / "tests/_pietto_release_consumer.py"
 # The arrow-ready cell's real `duckdb_arrow` queries, so natural CI holds
 # DuckDB native evidence on CPython 3.12 and 3.13 (D79.07): B1's filter;
 # B2's grouped aggregate with `having`, `order by` with `limit`, and a filter
@@ -1921,6 +1923,14 @@ def _check_installed_cell(
         env=_clean_environment(),
     )
     print(result.stdout.decode(), end="", flush=True)
+    sample = _run_command(
+        f"installed {extra} consumer sample",
+        (str(_venv_python(venv_dir)), "-I", str(CONSUMER_SAMPLE)),
+        cwd=scratch_dir,
+        capture_output=True,
+        env=_clean_environment(),
+    )
+    print(sample.stdout.decode(), end="", flush=True)
 
 
 def _pins(text: str, source: str) -> dict[str, str]:

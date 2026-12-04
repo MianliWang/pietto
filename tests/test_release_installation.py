@@ -11,6 +11,7 @@ native handoff come from scripts/phase68_slice18_probe.py.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.metadata
 import os
@@ -26,6 +27,7 @@ from types import SimpleNamespace
 import pytest
 
 import _pietto_execution_capture_probe as s12
+import _pietto_release_consumer as consumer
 import _pietto_execution_runtime_probe as s17
 from _pietto_execution_jobs_probe import compiled_template, qualified
 from _pietto_repo_package import REPO_ROOT, metadata_bytes as _metadata_bytes, smoke
@@ -832,3 +834,23 @@ assert loaded == [], loaded
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_the_consumer_sample_reads_public_names_and_passes_on_the_checkout(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """R10: the sample that scripts/package_smoke.py runs with `python -I` in
+    each installed cell imports only public Pietto modules and passes here."""
+    tree = ast.parse(Path(consumer.__file__).read_text(encoding="utf-8"))
+    modules = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    } | {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    pietto = sorted(m for m in modules if m and m.split(".")[0] == "pietto")
+    assert pietto and all(
+        not part.startswith("_") for m in pietto for part in m.split(".")
+    ), pietto
+    assert consumer.main() == 0
+    assert capsys.readouterr().out.startswith("[consumer-sample] {")
