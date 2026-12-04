@@ -167,6 +167,7 @@ COALESCE = (
 TO_FRAME = "; to_pandas and to_polars admit it"
 TO_PANDAS = "; to_pandas admits it"
 LEAVE = "; leave it out of the query"
+NO_FUNCTION = "; no pietto.interop function admits it" + LEAVE
 # The finite batch's first refused field: to_pandas still refuses a UUID
 # requested as binary16, and to_polars the decimal256 field that to_pandas admits.
 FINITE_REFUSED = {
@@ -857,15 +858,23 @@ def common_cases(cell, fx):
     observations["kinds"] = [[str(t), common.kind(pa, t)] for t in kind_types(pa)]
 
     # No query yields a field nested beyond one level (PIE-S2803), so the one
-    # read returns a batch of one: both frame functions refuse it before their
-    # target import.
+    # read returns a mocked batch: every function refuses that field in each
+    # parameter, before its target import.
     deeper = pa.array([], kind_types(pa)[KINDS.index([DEEPER, None])])
-    with mock.patch.object(
-        common, "read", lambda item: (pa, pa.record_batch([deeper], names=["c"]))
-    ):
+    count = pa.array([], pa.int64())
+    fields = [pa.field("c", deeper.type)]
+    fields += [pa.field(label, pa.int64(), nullable=False) for label in ("i", "j")]
+    deep = pa.record_batch([deeper, count, count], schema=pa.schema(fields))
+    with mock.patch.object(common, "read", lambda item: (pa, deep)):
         observations["deeper"] = [
             refusal(lambda: interop.to_pandas(numeric), numeric),
             refusal(lambda: interop.to_polars(numeric), numeric),
+            refusal(lambda: interop.to_numpy(numeric, 0), numeric),
+            refusal(lambda: interop.to_scipy_csr(numeric, 0, 1, 2, (1, 1)), numeric),
+            refusal(lambda: interop.to_scipy_csr(numeric, 1, 0, 2, (1, 1)), numeric),
+            refusal(lambda: interop.to_scipy_csr(numeric, 1, 2, 0, (1, 1)), numeric),
+            refusal(lambda: interop.plot_line(numeric, 0, 1, ax=ax), numeric),
+            refusal(lambda: interop.plot_scatter(numeric, 1, 0, ax=ax), numeric),
         ]
 
     # A null is skipped and keeps its record's number: field 3 is nullable.
@@ -1311,6 +1320,29 @@ def expected_common(cell):
             _value_error(
                 f"to_polars: field 0 ('c') has Arrow type {DEEPER};"
                 f" to_polars {POLARS_ADMITS}{LEAVE}"
+            ),
+            _value_error(
+                f"to_numpy: column field 0 ('c') has Arrow type {DEEPER};"
+                f" {NUMPY_ADMITS}{NO_FUNCTION}"
+            ),
+            *(
+                _value_error(
+                    f"to_scipy_csr: {parameter} field 0 ('c') has Arrow type"
+                    f" {DEEPER}; {rule}{NO_FUNCTION}"
+                )
+                for parameter, rule in (
+                    ("row", scipy_ints),
+                    ("column", scipy_ints),
+                    ("value", "to_scipy_csr admits only Int or Float fields"),
+                )
+            ),
+            _value_error(
+                f"plot_line: x field 0 ('c') has Arrow type {DEEPER};"
+                f" plot_line {plot}{NO_FUNCTION}"
+            ),
+            _value_error(
+                f"plot_scatter: y field 0 ('c') has Arrow type {DEEPER};"
+                f" plot_scatter {plot}{NO_FUNCTION}"
             ),
         ],
         "envelope_nulls": [
