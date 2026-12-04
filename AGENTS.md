@@ -4,7 +4,7 @@
 
 Pietto is a gradual, semantic SQL authoring DSL and compiler. It turns Pietto
 source into a parsed AST, semantic facts, immutable IR, and explicitly selected
-PostgreSQL or MySQL SQL, with CLI text or JSON output.
+PostgreSQL, MySQL, DuckDB or SQLite SQL, with CLI text or JSON output.
 
 Pietto is not a database, runtime language, job scheduler, concurrency
 framework, transaction manager, runtime query optimizer, web UI, DML executor,
@@ -25,7 +25,7 @@ commands, diagnostics, and commit messages in English.
 - Preserve parser/AST source locations, semantic identity, complete collections,
   source and authority ordering, multiplicity, and availability. Do not choose
   arbitrary winners for collisions, omissions, grafts, or cycles.
-- Preserve public CLI/JSON shapes, diagnostic codes and ordering, stable SQL
+- Preserve public CLI/JSON shapes, diagnostic codes and the locked orders, stable SQL
   output, and the public PostgreSQL emitter unless explicitly authorized.
 - Treat trusted opened bytes, package/dependency identity, generated artifacts,
   and pinned external actions as trust boundaries. Git detects ordinary edits;
@@ -154,16 +154,30 @@ paths, formatting, and ordinary hashes do not require new authority.
 - [Roadmap](docs/roadmap.md): authorized future work.
 - [Status](docs/status.md): current lifecycle state; live Git and CI are the
   publication authority.
-- Current public contracts: [CLI JSON v1](docs/spec/cli-json-v1.md),
+- Current public contracts, from the freeze release `0.2.3`:
+  [CLI JSON v1](docs/spec/cli-json-v1.md),
   [diagnostics](docs/spec/diagnostics.md), [project JSON v2](docs/spec/project-cli-json-v2.md),
   [semantic metadata artifact v1](docs/spec/semantic-metadata-artifact-v1.md),
-  [configuration](docs/spec/pietto-config-v1.md), and
-  [golden fixtures](docs/spec/golden-fixture-policy-v1.md). Alpha until the
-  Phase82 freeze: the [relation column view](docs/spec/project-relation-columns-v1.md),
-  the [Python compile API](docs/spec/python-compile-api-v1.md),
+  [configuration](docs/spec/pietto-config-v1.md),
+  [golden fixtures](docs/spec/golden-fixture-policy-v1.md), the
+  [relation column view](docs/spec/project-relation-columns-v1.md), the
+  [Python compile API](docs/spec/python-compile-api-v1.md),
   [`pietto lsp`](docs/editor-lsp.md), [`pietto.interop`](docs/interop.md),
-  the [DuckDB Arrow route](docs/spec/duckdb-arrow-route-v1.md) and
-  [SQLite project mode](docs/spec/sqlite-project-v1.md).
+  the [DuckDB Arrow route](docs/spec/duckdb-arrow-route-v1.md),
+  [SQLite project mode](docs/spec/sqlite-project-v1.md),
+  [execution](docs/execution.md), [LSP diagnostics v1](docs/spec/lsp-diagnostics-v1.md),
+  [LSP editor facts v1](docs/spec/lsp-editor-facts-v1.md),
+  [the language](docs/language.md), [projects and packages](docs/project-package.md),
+  the [compatibility policy](docs/spec/compatibility-policy-v1.md) and the
+  [support matrix](docs/spec/support-matrix-v1.md); every other page is a
+  historical record, but for the sections that the policy's
+  [Scope](docs/spec/compatibility-policy-v1.md#scope) names and the sentences
+  that the [freeze ledger](docs/roadmap.md#phase82-freeze-ledger) names. Kept
+  alpha, each under the change clause on its page
+  ([alpha surfaces](docs/spec/compatibility-policy-v1.md#alpha-surfaces)):
+  the editor features of `pietto lsp`, its partial project analysis with the
+  editor-only messages, the `duckdb_arrow` and `sqlite_file` routes, and
+  saved results, relay, jobs and R2.
 
 ## CI workloads and phase planning
 

@@ -241,7 +241,7 @@ it; rows 29–32 came after the plan, and their positions are this route's
 | 12 | Project `matches(...)`; `Decimal` division and `avg`; `round` of a `Float` with digits | `EXPLICITLY_UNSUPPORTED` by target | P03 (β), P06 |
 | 13 | PostgreSQL TLS | `SUPPORT_MATRIX_ROW` on the latest TLS receipt | P07 |
 | 14 | Single files and projects | `FREEZE_CURRENT`, checked | P03 (β) |
-| 15 | Bundles and saved jobs across versions | `FREEZE_CURRENT`: refused, never misread, a bundle with PIE-R1005 and a saved job with PIE-R1009 `JOB_COMPATIBILITY`, the identity's basis an implementation detail (PL.101 (1), R6, PL.131 (e)) | P02 |
+| 15 | Bundles and saved jobs across versions | `FREEZE_CURRENT`: refused, never misread, a bundle with PIE-R1005 and a saved job with PIE-R1009 `JOB_COMPATIBILITY` by every call but `inspect_job`, provided every process that imported Pietto restarts after the installed code changes, the identity's basis an implementation detail (PL.101 (1), R6, PL.131 (e)) | P02 |
 | 16 | Nullability v2 | v1 `FREEZE_CURRENT`; v2 for the next breaking release after `0.3.0` (PL.117) | P08 |
 | 17 | The CPython matrix and the Windows claim | `SUPPORT_MATRIX_ROW` as Phase81 measured; macOS not verified | P07 |
 | 18 | The release notes' history | `ARCHIVED` | P09 |
@@ -467,8 +467,11 @@ for C2b and these six batches, which land with β in one batch
   pin that bundles and saved jobs carry and loading recomputes. 48
   identifiers now have a class: 6 P, 25 B and 17 I.
 - (e) A saved job from other code is refused with PIE-R1009
-  `JOB_COMPATIBILITY`, a bundle with PIE-R1005; the freeze ledger's row
-  15, its row in the [Ledger mapping](#ledger-mapping) and 82-A4 say so.
+  `JOB_COMPATIBILITY` by every call but `inspect_job`, a bundle with
+  PIE-R1005, provided every process that imported Pietto restarts after
+  the installed code changes; the freeze ledger's row 15, its row in the
+  [Ledger mapping](#ledger-mapping) and the completion audit's 82-A4
+  say so.
 - (f) Row 32 is `FREEZE_CURRENT` with its row in the
   [Ledger mapping](#ledger-mapping).
 - (g) U4 as P05's table described it, each stage's files in code-point
@@ -985,6 +988,70 @@ promise had none.
   `recover`, whatever snapshot it reads, so that `now()` keeps the
   meaning above. What the clause lets change must not include that
   value, when it is read or how a page binds it.
+
+## P09 record
+
+P09 ran in γ, on the batch that carries C2b, PFX and β, as docs, tests
+and the release tools, and changed no product behaviour.
+
+**The release notes' history** (ledger row 18, `ARCHIVED`; PL.40 D10).
+The notes of `0.1.2` to `0.2.2`, every section of `docs/release-notes.md`
+before the freeze, moved verbatim, with every heading and anchor, into
+[the archive](../../release-notes-archive.md); all 287 of their anchors
+keep their section. `docs/release-notes.md` keeps its title and a pointer,
+so `0.2.3`'s section is its first. A script that the lane's evidence keeps
+outside Git, and that can run again after a rebase, pointed each of the
+150 links of the documentation to an archived anchor at the archive. The
+release tools follow the layout: `release_notes.py assemble` refuses a
+version that the archive holds, `release_prep.py fill` fills a section
+that is the last of the notes and `audit` checks a link to the archive
+against the archive, an anchor moved there kept when its section is, each
+with a test of `tests/test_repo_release_notes_fragments.py`; `bump` leaves
+the archive, like the notes, out of the lines it lists for review, and
+`publish_release.py` reads only the new section and needs no change. A dry
+run of `0.2.3`'s `migrate`, `assemble`, `fill` and `audit` on a copy of the
+tree, offline and with no token, found no problem.
+
+**Upgrade differences** (82-A4). The fragments that `0.2.3`'s notes
+assemble state that a bundle from other code is refused with PIE-R1005 and
+a saved job with PIE-R1009 by every call but `inspect_job`, with no
+migration, provided every process that imported Pietto restarts after the
+installed code changes (`82-p02-api-contracts`), and the README's status
+says so beside the policy and the matrix.
+
+**The external review** (PL.120 (9), M4, PL.130 (12)). The export held the
+19 contract pages in full and the batch's diff against `bae16d65`, with a
+reading note, scrubbed of local paths and CI run numbers; the owner's
+answer to sending it was "确认发送（推荐）" (translated: "confirm sending
+(recommended)"), at 15:56Z on 2026-12-03. Codex read it with read-only
+access, with an addendum for the reference sink's `fcntl` repair, and
+returned 37 findings, 24 high, 12 medium and 1 low. The lead's verifiers
+reproduced each from the public behaviour it names, and all 37 are real
+(stop point 8):
+
+| Findings | Disposition |
+| --- | --- |
+| CX-01, CX-03, CX-05, CX-07, CX-08, CX-09, CX-23, CX-36 | Repaired in the batch's commits, each reviewed again by its skeptics before the batch was composed |
+| CX-02 | Repaired in the batch: one grouped query's key choices are bounded at 16, past which the keys are a subset of the true ones and fail closed, and each input key's choices list first the image `main` gave it, by the first GROUP BY key that compares each of its fields, so that past 16 too the groups keep that key. A key that stands for none of the keys `main` gave is flagged an alternative: a grouping keeps every choice while those of its groups and of its input's keys number at most 64 (`GROUPED_KEY_CHOICES`), and a JOIN pairs every key of its two inputs while the pairs number at most 64 (`JOIN_ALTERNATIVE_PAIRS`); past either budget it drops the alternatives, which both verifiers read from their inputs' keys, so that every key `main` gives still holds and the choices never multiply over nested groupings or a chain of JOINs (RC-01, which the batch's review found). When WHERE or HAVING fixes every GROUP BY key, `main`'s key of all GROUP BY keys stays beside the empty key where the outputs select them all, so that a JOIN that NULL-extends the query, which drops the empty key, keeps it (R1-R1-1, which a recheck of the batch found) |
+| CX-04 | Repaired before the freeze on the owner's answer (PL.134), outside γ: an `on` equality matches a key only where its comparison keeps the key side's distinctions, between two fields of one type but `Any`, an `Int` and a `Decimal`, or a `Date` and a `Timestamp`, which PL.134 (4) reads as keeping them; a `Float` against an `Int` or `Decimal` key, or an `Any` field against any field, another `Any` included, matches no key and fails closed (fragment `82-f10`) |
+| CX-18, CX-21 | The owner's answers (PL.134 (2), (3)): a security repair is listed at the top of its release notes, an embargo delaying the listing until disclosure; a new option never makes ambiguous an abbreviation that CLI JSON v1 documents or that is unique in `0.2.3`, which a CLI contract test pins |
+| CX-13, CX-14, CX-17, CX-19, CX-20, CX-22, CX-26, CX-27, CX-28 | The policy and the pages it governs, bounded to what the code does |
+| CX-16, CX-25, CX-30 to CX-35 | The support matrix, restated from the pages it cites |
+| CX-06, CX-10, CX-11, CX-12, CX-15, CX-24, CX-29 | Older contract text, rewritten from the behaviour the verifiers reproduced |
+| CX-37 | A test: every interop function refuses a field nested beyond the admitted level |
+
+Each repair of a real bug is reviewed once more (stop point 8): the
+batch's code repairs by their skeptics, and γ's text and test repairs by
+γ's batch audit. No finding is open at γ's seal.
+
+CX-17's incorporation is the lead's ruling (IMPLEMENTATION_FREEDOM) on
+PL.120 (6), taken as one sentence of the policy's
+[Scope](../../spec/compatibility-policy-v1.md#scope) rather than a
+freeze-ledger row: the contract pages incorporate, at `0.2.3`, the
+sections of historical pages that they cite for a frozen surface and the
+capability page's `check`, refused and BLOCKED cells that the support
+matrix's refusals rely on, and the contract page governs where they
+differ.
 
 ## Budget
 

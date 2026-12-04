@@ -644,3 +644,29 @@ evidence behind these lessons.
   the single-file SQL as a project promise. A refusal of a form that the
   pages describe goes into those pages, with a test that names its detail,
   in the commit that decides it.
+
+## Phase82
+
+The [completion audit](../phases/phase-82/completion-audit.md) and the
+route's [P09 record](../phases/phase-82/route.md#p09-record) keep the
+evidence behind these lessons.
+
+- **82-1 — Bound each universal sentence of a contract by the code.** The
+  external review of the freeze's contract pages returned 37 findings, all
+  real, though each page had passed its own review rounds; most were
+  sentences that said "only", "every" or "never" about a surface whose code
+  had exceptions, such as a JSON freedom that a promised encoding
+  overrode, a restart that the code identity needs and refusals that the
+  matrix gave one detail where the route gives several. Before a page
+  freezes, check each universal sentence against the code that would break
+  it, and narrow the sentence to what the code does.
+- **82-2 — Keep a parallel lane's anchors.** γ's first build renamed the
+  policy's heading on correctness and fail-open repairs to name security
+  repairs too, while a parallel lane's fragment linked the old anchor; the
+  rebase would have broken that link. A lane that edits a page that other
+  lanes write keeps its headings, and adds text under them.
+- **82-3 — Script an edit that a rebase must repeat.** Archiving the
+  release notes moved 15 sections and retargeted 150 links in 11 files,
+  which any rebase onto new documentation must redo. Such an edit is a
+  script, kept beside the record, that is idempotent and runs again after
+  the rebase, not a hand-made diff to resolve.
