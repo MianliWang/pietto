@@ -49,7 +49,7 @@ two batches are pushed after
 the `0.2.2` release commit (PL.64 (3)), and the route's
 [second tier](../phases/phase-78/route.md#b2-second-tier) holds its slices.
 
-Construction state: FIRST TIER PUBLISHED, SECOND TIER QUALIFIED (JOINs,
+Construction state: FIRST TIER PUBLISHED, SECOND TIER PUBLISHED (JOINs,
 arithmetic and windows). S06 wrote this page before any B2 code.
 S07 added the shared connector entry and the three family mappings, so a
 project's `check` accepts a `sqlite.table` source and PostgreSQL, MySQL and

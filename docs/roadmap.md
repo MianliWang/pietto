@@ -116,13 +116,15 @@ The first tiers of SQLite B2 and DuckDB B2 and the interop relief are in
 `0.2.2` (PL.47, PL.55), and so are DuckDB B2's second tier and JF's
 J1, and E4B, the part of C04's E4 that MC.04 left to the owner's plan,
 whose lists had all qualified when `0.2.2`'s final assembly started (PL.85
-(2)); SQLite B2's second tier publishes after `0.2.2` (PL.61, PL.64), and
-no release comes before the freeze release, which is `0.2.3`. Phase83
-publishes it under the owner's conditional authorization, PL.124 (3) as
-PL.127 reads it, after Phase82's freeze. The release
+(2)); SQLite B2's second tier reached `main` after `0.2.2` and is in
+`0.2.3` (PL.61, PL.64), and no release came before the freeze release,
+which is `0.2.3`. Phase83 published it on 2026-12-04 under the owner's
+conditional authorization, PL.124 (3) as PL.127 reads it, after Phase82's
+freeze (PL.137); its wheel and sdist, identified by its `SHA256SUMS`, are
+the anchor of the Rust stage's reference. The release
 ledger REL covers every `0.2.x` release after the freeze release and
 before `0.3.0` (PL.98 (4), PL.127).
-Phase82 and Phase83 also use `0.2.x`, and no release is called `1.0`:
+Phase82 and Phase83 also used `0.2.x`, and no release is called `1.0`:
 every release before Phase90 is a `0.2.x`, and Phase90, the Rust rewrite,
 releases as `0.3.0` (PL.51). The extension follows its own version line.
 
@@ -312,8 +314,8 @@ read and the replay R2 in the first, and S13a's INNER and LEFT JOINs of
 sources, S13b's route over them, the replay R3 and the closeout in the
 second. Both replays passed on 2026-11-18, on the batches' heads before
 their rebase, and count for a rebased tree only while its replay binding
-tests pass; the batches publish after the `0.2.2` release commit, which
-carries no commit of the tier (PL.64,
+tests pass; the batches were published after the `0.2.2` release commit,
+which carries no commit of the tier, and `0.2.3` carries them (PL.64,
 [second tier record](phases/phase-78/route.md#b2-second-tier-record)).
 SQLite B2 also makes single-file SQLite SQL write `Bool`
 literals as `1` and `0`, a change to the bytes that `0.2.0` and `0.2.1`
@@ -460,7 +462,7 @@ preparation before the freeze (PL.111, PL.112). Stage 2, the port, opened
 on 2026-12-02 in the sandbox, from `main` at `191f0eed`, before the
 behaviour freeze, for full parity within two weeks, execution,
 `pietto.interop`, `pietto lsp` and the four platforms' wheels included,
-while `0.3.0` still waits for `0.2.3` (PL.119, PL.127). The port yields
+while `0.3.0` waited for `0.2.3` (PL.119, PL.127). The port yields
 first near the weekly usage limit and stops entirely during a release's
 drain; a later change of behaviour on `main` gets its Rust twin and
 enters the baseline, which is recaptured at the freeze push and at

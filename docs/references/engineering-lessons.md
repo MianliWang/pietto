@@ -670,3 +670,27 @@ evidence behind these lessons.
   which any rebase onto new documentation must redo. Such an edit is a
   script, kept beside the record, that is idempotent and runs again after
   the rebase, not a hand-made diff to resolve.
+
+## Phase83
+
+The [completion audit](../phases/phase-83/completion-audit.md) and
+[PL.137](../decisions.md) keep the evidence behind these lessons.
+
+- **83-1 — Place each disposition at its line before the release.**
+  Phase82's record of the external review listed CX-01 as repaired in the
+  batch's commits, and it passed the freeze's reviews; only the release
+  audit's check, which placed each of the 37 dispositions at a path and
+  line in the release commit, found that no commit had repaired it, and
+  the erratum then went to the owner at a stop point. A record that a
+  finding is repaired names the commit and the line, and a release checks
+  each one there, not in the record's own words.
+- **83-2 — Settle a release's trust questions at its Gate 1.** `0.2.2`
+  waited about four hours at its publication for the owner's word on idle
+  editor processes. Phase83 asked the credentials and the quiet host at
+  its Gate 1 (PL.135 (4)), so the publication ended within about two
+  minutes of its natural CI turning green, with the process list recorded.
+- **83-3 — Finish the audit and its repairs before the one Gate 2.**
+  `0.2.2`'s release trees took four Gate 2 runs around a typing failure
+  and the batch audit's repairs. Phase83 ran its audit, its fix round and
+  CX-01's erratum on focused checks first, so its one Gate 2 sealed the
+  final tree and built the files that were published.
