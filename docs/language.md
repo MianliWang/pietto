@@ -4283,15 +4283,19 @@ two digits. It assumes a Date is a valid calendar date, without
 MySQL's zero day or month. Each unit but `day` writes `x` more than once, so
 MySQL refuses (PIE-B1000) such a `date_trunc` whose value holds another
 `date_trunc`, whose SQL would grow exponentially with nesting.
-MySQL types `NULLIF` of two `DATETIME` values as a `VARCHAR` and, where it
-needs a temporal value, such as in `HOUR(...)`, `DATE(...)` or a comparison
-with a field, reads it as a number rounded to the second, so MySQL SQL, in a
-single file and in a project, writes a `nullif` of `Timestamp` values as
-`CAST(CAST(NULLIF(a, b) AS CHAR) AS DATETIME(6))`: the text is exact, while
-a `CAST` of the `NULLIF` itself would round it too. A single file writes a
-`nullif` of `Date` values as `NULLIF(a, b)`, which MySQL types as a
-`VARCHAR(10)` of the same dates, and a MySQL project refuses it
-(PIE-B1003).
+MySQL types `NULLIF` of two `DATETIME` or two `DATE` values as a `VARCHAR`
+and, in some places where it needs a temporal value, reads it as a number:
+a `DATETIME` rounded to the second in `HOUR(...)`, `DATE(...)` or a
+comparison with a field, and a `DATE` of the years 1 to 99, such as
+`0024-06-06`, as the number 240606, a date of the year 2024, in `YEAR(...)`,
+a comparison with a field and the parts of a `date_trunc` or an
+`add_months`, and one of the years 100 to 999 as no date in the last two.
+So MySQL SQL, in a single file and in a project, writes a `nullif` of
+`Timestamp` values as `CAST(CAST(NULLIF(a, b) AS CHAR) AS DATETIME(6))`,
+and a single file writes one of `Date` values as
+`CAST(CAST(NULLIF(a, b) AS CHAR) AS DATE)`: the text is exact, while a
+`CAST` of the `NULLIF` itself would read it as a number too. A MySQL
+project refuses a `nullif` of `Date` values (PIE-B1003).
 `in`/`not in`, `not`,
 conditional expressions, `like`/`not like` with `ESCAPE '!'`, and inclusive comparison chains
 retain their ordinary SQL NULL behavior. In a single file, a nonempty `not in` list

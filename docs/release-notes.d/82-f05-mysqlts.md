@@ -84,12 +84,11 @@ cast back keeps the value and gives the declared type; a `CAST` of the
   read its exact value, single-file and in a MySQL project; the column of a
   MySQL project query that returns such a `nullif` now arrives as a
   `DATETIME`, the metadata the execution reader accepts.
-- Unchanged: PostgreSQL SQL; a single-file MySQL `nullif` of `Date`
-  values, still ``NULLIF(`a`, `b`)``, which MySQL types as a
-  `VARCHAR(10)` of the same dates, and a MySQL project's refusal of one
-  (PIE-B1003 `scalar_call_signature_not_admitted`); a MySQL `nullif` of
-  any other type, which MySQL already returns with the protocol type of
-  its first argument.
+- Unchanged: PostgreSQL SQL; a MySQL project's refusal of a `nullif` of
+  `Date` values (PIE-B1003 `scalar_call_signature_not_admitted`), whose
+  single-file SQL the `Date` `nullif` repair of this release changes; a
+  MySQL `nullif` of any other type, which MySQL already returns with the
+  protocol type of its first argument.
 
 A native MySQL 8.4.12 run of single-file SQL of a `Timestamp` `nullif` as
 a row value, with a constant first, in `hour`, `minute`, `date_of`, `year`,

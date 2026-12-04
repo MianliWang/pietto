@@ -565,24 +565,24 @@ def test_q1_closed_function_rendering(expression: ExpressionIR, expected: str) -
 
 
 @pytest.mark.parametrize(
-    ("type_name", "expected"),
-    [
-        ("Timestamp", "CAST(CAST(NULLIF(`a`, `b`) AS CHAR) AS DATETIME(6))"),
-        # No owner item names a Date NULLIF, a VARCHAR(10) of the same dates.
-        ("Date", "NULLIF(`a`, `b`)"),
-    ],
+    ("type_name", "target"), [("Timestamp", "DATETIME(6)"), ("Date", "DATE")]
 )
-def test_a_timestamp_nullif_casts_its_text_back_to_datetime6(
-    type_name: str, expected: str
+def test_a_temporal_nullif_casts_its_text_back_to_its_type(
+    type_name: str, target: str
 ) -> None:
-    """MySQL types a NULLIF of DATETIME values as VARCHAR, and reads it as a
-    number rounded to the second where a temporal is needed (`hour`, a
-    comparison with a field); the text it returns is exact."""
+    """MySQL types a NULLIF of DATETIME or DATE values as VARCHAR, and reads
+    it as a number in some places that need a temporal: a DATETIME rounded to
+    the second in `hour` or a comparison with a field; a DATE of the years
+    1-99 with a two-digit year in `year`, `date_trunc`, `add_months` or a
+    comparison with a field, and one of the years 100-999 as no date in
+    `date_trunc` or `add_months`. The text it returns is exact."""
     call = _typed_call(
         "nullif", type_name, _typed_field("a", type_name), _typed_field("b", type_name)
     )
 
-    assert render_mysql_expression(call) == expected
+    assert render_mysql_expression(call) == (
+        f"CAST(CAST(NULLIF(`a`, `b`) AS CHAR) AS {target})"
+    )
     text = _typed_call("nullif", "Text", _typed_field("a", "Text"), _text("x"))
     assert render_mysql_expression(text) == "NULLIF(`a`, 'x')"
 
