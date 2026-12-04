@@ -1354,8 +1354,8 @@ The public selector `pietto[arrow]` adds exactly `pyarrow==26.0.1` (the
 published `0.1.10` adds `26.0.0`); it changes
 available dependencies, not the public Python API or CLI. Phase67 result
 modules remain private under `pietto._project`; Phase69 exposes the three
-execution routes and saved-result APIs as public alpha under
-`pietto.execution`. Package/CLI version is `0.2.2` and `requires-python`
+execution routes and saved-result APIs under `pietto.execution`, whose
+[guide](execution.md) states which of its names stay alpha. Package/CLI version is `0.2.2` and `requires-python`
 stays `>=3.12`. Its versioned GitHub pre-release and PyPI listing determine
 distribution availability once the accepted files are available.
 The extra matrix is CPython3.12/3.13 on Linux x86-64: the published `0.1.10`
@@ -1371,7 +1371,7 @@ and `0.1.11` to `0.2.2` select `3.3.8`), `execute-mysql`
 (`adbc-driver-postgresql==1.13.0`, `adbc-driver-manager==1.13.0`; the published `0.1.5` selects `1.12.0`); see the
 [execution install](execution.md#install). Installation never chooses
 a route, grants execution or qualifies storage; all three routes are
-[public alpha interfaces](execution.md). The
+[public interfaces](execution.md). The
 [S18 contract](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-18.md) records the verified domain.
 
 The [Phase67 audit and handoff](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/completion-audit.md) identifies

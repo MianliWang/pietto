@@ -7,7 +7,7 @@ source -> parse -> analyze -> immutable IR -> selected SQL dialect -> CLI text/J
 ```
 
 Pietto compiles SQL; its compiler and CLI do not connect to a database or
-execute SQL ([Execution](execution.md) describes the separate execution alpha).
+execute SQL ([Execution](execution.md) describes the separate execution API).
 Syntax may be broader than the currently supported semantic and backend subsets.
 Unsupported combinations fail closed with deterministic diagnostics.
 

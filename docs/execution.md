@@ -1,6 +1,6 @@
 # Execution
 
-**Version:** This document describes the public alpha API of the `0.2.2`
+**Version:** This document describes the public API of the `0.2.2`
 candidate. Release availability is established only when the exact accepted
 files appear on the versioned GitHub pre-release and PyPI `0.2.2` channels.
 The published `0.1.2` distributions select `pyarrow==25.0.1`; the published
@@ -13,7 +13,7 @@ and `0.1.10` distributions select `pyarrow==26.0.0`, and the published
 `1.13.0` of both ADBC packages; `0.2.0` added the `execute-duckdb` extra with
 `duckdb==2.0.0`, which `0.2.1` and `0.2.2` keep. This checkout's DuckDB
 maintenance pins `duckdb==2.0.1` (D79.32). The historical `0.1.1` wheel does
-not provide this alpha surface.
+not provide this surface.
 
 The dependency maintenance of `0.1.11` pins `pyarrow==26.0.1` and
 `psycopg[binary]==3.3.8`; the published `0.1.10` distributions select `26.0.0`
@@ -330,8 +330,8 @@ except RequestRejected as error:
 
 ### Saved-result API
 
-These APIs are public alpha in `0.2.2`. They do not add a CLI database
-command. Existing `check`, `emit-sql`, text output and JSON output keep their
+These APIs stay alpha under the clause of saved results, relay, jobs and
+R2 above. They do not add a CLI database command. Existing `check`, `emit-sql`, text output and JSON output keep their
 contracts: JSON uses `ensure_ascii=True` and one trailing newline, while
 `--output` reports its clear output error through the established CLI result
 rather than opening a database or workspace.
@@ -845,7 +845,7 @@ claim.
 
 When PostgreSQL reports an error inside the transaction (a failing statement,
 the 10 second statement limit, or the cancel a deadline sends), the transaction
-is aborted. This alpha then does not send `ROLLBACK`: it reports `transaction`
+is aborted. Pietto then does not send `ROLLBACK`: it reports `transaction`
 `UNKNOWN` and closes the connection, which ends the transaction on the server.
 On `postgres_rows`, `cleanup` is then `FAILED` with one `PIE-R5001` cleanup
 failure in phase `transaction`. `postgres_adbc` sends no further command on
@@ -2068,9 +2068,9 @@ or a successful semantic check alone establishes none of those premises.
   returns `None`; its `Outcome` keeps the observed cancellation, transaction and
   cleanup facts. A deadline and server-side statement limit remain separate, and
   neither bounds a server or network that stops responding.
-- The real-database witness of this alpha uses CPython 3.13.13 on Linux x86-64
-  and PostgreSQL 18.6 with TLS, channel binding and SCRAM-SHA-256, with and
-  without `ca_file` on both PostgreSQL routes, and the loopback
+- The real-database witness of the PostgreSQL routes uses CPython 3.13.13 on
+  Linux x86-64 and PostgreSQL 18.6 with TLS, channel binding and
+  SCRAM-SHA-256, with and without `ca_file` on both routes, and the loopback
   `sslmode="disable"` case; other interpreters, platforms, server
   versions and setups are not covered by it.
 - The workspace and saved-result names of `pietto.execution` are Linux-only:

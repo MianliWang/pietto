@@ -25,7 +25,7 @@ your deployment.
 The compiler has no runtime evaluation, database connection, transaction
 management, scheduler, or arbitrary I/O language features. The compiler and
 the `pietto` command never connect to a database; database access is
-available only from the explicit alpha Python API described below.
+available only from the explicit Python API described below.
 
 ## Status
 
@@ -67,7 +67,7 @@ same wheel and sdist with `SHA256SUMS`
 ([checking them](https://github.com/MianliWang/pietto/blob/main/docs/project-package.md#installing-a-release)).
 
 The compiler and CLI need only the core package. The optional extras serve the
-alpha Python APIs, and several combine in one install, for example typed Arrow
+Python APIs, and several combine in one install, for example typed Arrow
 results with pandas and NumPy output:
 
 ```bash
@@ -216,12 +216,12 @@ gives every rule and limit.
   fan-out.
 - `pietto fmt` formats a file; `pietto explain FILE` prints the semantic
   metadata of a file whose relations have no JOINs.
-- SQLite (alpha): `emit-sql FILE --dialect sqlite` writes SQLite SQL for a
+- SQLite: `emit-sql FILE --dialect sqlite` writes SQLite SQL for a
   flat subset of one-table files, as text or CLI JSON v1, qualified on one
   measured SQLite build, and `emit-sql --project ... --dialect sqlite`
   writes the same forms, with query parameters, for a project table or query
   that reads one `sqlite.table` source or joins such sources, which the
-  read-only `sqlite_file` execution route runs over a caller's file on
+  read-only `sqlite_file` execution route, alpha, runs over a caller's file on
   Linux x86-64 with the measured build
   ([SQLite single files](https://github.com/MianliWang/pietto/blob/main/docs/capabilities.md#sqlite-single-files),
   [SQLite file route](https://github.com/MianliWang/pietto/blob/main/docs/execution.md#sqlite-file-route)).
@@ -245,8 +245,7 @@ gives every rule and limit.
   in `0.2.2`, on Windows with CPython 3.12.4 or later; elsewhere, macOS
   included, use batch stdout, a single `--output FILE` or
   `pietto.compiler.compile_all_sql(...)`.
-- `explain --project` lists the output columns of every table and query
-  (alpha).
+- `explain --project` lists the output columns of every table and query.
 
 **PostgreSQL first, MySQL behind.** New forms reach PostgreSQL first; until a
 form reaches MySQL, it fails closed with a deterministic diagnostic.
@@ -267,8 +266,11 @@ form reaches MySQL, it fails closed with a deterministic diagnostic.
   `Float` arithmetic on a field, aggregate windows and several other forms
   emit only in the shapes that the capabilities page lists.
 
-**Editors and Python (alpha).** These interfaces may change in a later alpha
-release.
+**Editors and Python.** From the freeze release `0.2.3` these interfaces
+change only as the
+[compatibility policy](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md)
+allows, except the editor features, the DuckDB and SQLite routes and saved
+results, relay, jobs and R2, which stay alpha, each under its own clause.
 
 - `pietto lsp` gives editors diagnostics, hover, go-to-definition, document
   and workspace symbols, links on import paths, formatting of the open buffer
@@ -284,7 +286,7 @@ release.
   `mysql_rows` route (MySQL 8.4.12), with explicit access and a deployment
   premise, and returns typed Arrow batches with the attempt's factual terminal
   state. It never accepts SQL text. It also offers local saved-result
-  workflows; for these routes its qualified native profile is CPython
+  workflows (alpha); for these routes its qualified native profile is CPython
   3.13.13 on Linux x86-64
   ([execution](https://github.com/MianliWang/pietto/blob/main/docs/execution.md)).
 - A local analysis path on DuckDB (alpha): `execute(route="duckdb_arrow")`
@@ -310,7 +312,7 @@ release.
   comparison, over at most 65,536 rows and 16 MiB; the rest is Phase79's
   second slice, its first tier and its second tier, which `0.2.2` adds
   ([roadmap](https://github.com/MianliWang/pietto/blob/main/docs/roadmap.md#third-dialect)).
-- `pietto.interop` (alpha) turns one open `ResultBatch` into a pandas or
+- `pietto.interop` turns one open `ResultBatch` into a pandas or
   Polars DataFrame, a NumPy array, a SciPy CSR array or a Matplotlib line or
   scatter on the caller's Axes, keeping values exactly in the types and null
   forms that the guide maps; every other field is refused
@@ -443,26 +445,31 @@ still ahead.
 - [A worked example](https://github.com/MianliWang/pietto/blob/main/docs/worked-example.md)
 - [Capabilities by mode and target](https://github.com/MianliWang/pietto/blob/main/docs/capabilities.md)
 - [Project and package](https://github.com/MianliWang/pietto/blob/main/docs/project-package.md)
-- [Execution (alpha)](https://github.com/MianliWang/pietto/blob/main/docs/execution.md)
-- [Python interoperability (alpha)](https://github.com/MianliWang/pietto/blob/main/docs/interop.md)
-- [Editor support (alpha)](https://github.com/MianliWang/pietto/blob/main/docs/editor-lsp.md)
+- [Execution](https://github.com/MianliWang/pietto/blob/main/docs/execution.md)
+- [Python interoperability](https://github.com/MianliWang/pietto/blob/main/docs/interop.md)
+- [Editor support](https://github.com/MianliWang/pietto/blob/main/docs/editor-lsp.md)
 - [Release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md)
 - [Roadmap](https://github.com/MianliWang/pietto/blob/main/docs/roadmap.md)
 - [Development](https://github.com/MianliWang/pietto/blob/main/docs/development.md)
 
-Public contracts:
+Public contracts, from the freeze release `0.2.3`, beside the language,
+project and package, execution, interoperability and editor guides above:
+[compatibility policy](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md),
+[support matrix](https://github.com/MianliWang/pietto/blob/main/docs/spec/support-matrix-v1.md),
 [CLI JSON v1](https://github.com/MianliWang/pietto/blob/main/docs/spec/cli-json-v1.md),
 [diagnostics](https://github.com/MianliWang/pietto/blob/main/docs/spec/diagnostics.md),
 [project JSON v2](https://github.com/MianliWang/pietto/blob/main/docs/spec/project-cli-json-v2.md),
 [semantic metadata artifact v1](https://github.com/MianliWang/pietto/blob/main/docs/spec/semantic-metadata-artifact-v1.md),
-[configuration](https://github.com/MianliWang/pietto/blob/main/docs/spec/pietto-config-v1.md)
-and [golden fixtures](https://github.com/MianliWang/pietto/blob/main/docs/spec/golden-fixture-policy-v1.md).
-Alpha contracts:
+[configuration](https://github.com/MianliWang/pietto/blob/main/docs/spec/pietto-config-v1.md),
+[golden fixtures](https://github.com/MianliWang/pietto/blob/main/docs/spec/golden-fixture-policy-v1.md),
 [relation column view](https://github.com/MianliWang/pietto/blob/main/docs/spec/project-relation-columns-v1.md),
 [Python compile API](https://github.com/MianliWang/pietto/blob/main/docs/spec/python-compile-api-v1.md),
 [DuckDB Arrow route](https://github.com/MianliWang/pietto/blob/main/docs/spec/duckdb-arrow-route-v1.md),
+[SQLite project mode](https://github.com/MianliWang/pietto/blob/main/docs/spec/sqlite-project-v1.md),
 [LSP diagnostics v1](https://github.com/MianliWang/pietto/blob/main/docs/spec/lsp-diagnostics-v1.md)
-and [LSP editor facts v1](https://github.com/MianliWang/pietto/blob/main/docs/spec/lsp-editor-facts-v1.md).
+and [LSP editor facts v1](https://github.com/MianliWang/pietto/blob/main/docs/spec/lsp-editor-facts-v1.md);
+the compatibility policy lists the
+[surfaces that stay alpha](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md#alpha-surfaces).
 
 ## Install from a checkout
 
