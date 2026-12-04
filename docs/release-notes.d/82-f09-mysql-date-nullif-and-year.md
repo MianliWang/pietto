@@ -55,3 +55,55 @@ change:
 | Values | `date_trunc` by year or month, or `add_months`, of a `Date` `nullif` of a date of the years 100 to 999 | NULL, with warning 1292 | those of the date |
 
 No diagnostic code is added and no JSON shape changes.
+
+### Single-file MySQL `year` is a signed integer
+
+Incompatible change of the public MySQL SQL: single-file MySQL SQL now
+writes `year(x)` as ``CAST(YEAR(`x`) AS SIGNED)``, where it wrote
+``YEAR(`x`)``, the spelling MySQL project SQL already has. MySQL types
+`YEAR(x)` as its `YEAR` type, an unsigned year from 1901 to 2155, where
+`year` gives an `Int`: the column of `year(x)`, or of its `max` or `min`,
+a conditional of it or a GROUP BY or ORDER BY key of it, was such a
+`YEAR` column, or an unsigned integer, and a CREATE TABLE AS of it failed
+(error 1264) for a year outside 1901 to 2155, such as 1000 or 9999.
+Arithmetic on it was unsigned, so `year(day) + 1` was an `INT UNSIGNED`
+column and `year(day) - 3000` failed (error 1690, `BIGINT UNSIGNED value
+is out of range`) where Pietto's value is negative. Each such column is
+now a signed `BIGINT`, the type of an `Int` field, and
+`year(day) - 3000` returns its value; the other values are the same.
+
+- Breaking: each single-file MySQL statement that calls `year` has new
+  SQL, and the column of `year(x)`, or of a value computed from it such
+  as its `max`, `min`, a conditional of it, its `coalesce` or
+  `year(x) + 1`, is a `BIGINT` where it was a `YEAR` or an unsigned
+  integer, or, for its `coalesce` with an `Int`, a signed integer that a
+  CREATE TABLE AS made an `INT`. The owner authorized this change of the
+  public MySQL SQL as an item of its own.
+- Fixed: a CREATE TABLE AS of a `year` outside 1901 to 2155 keeps the
+  year, and arithmetic on `year` that gives a negative value, such as
+  `year(day) - 3000`, returns it where MySQL refused it.
+- Unchanged: PostgreSQL SQL; MySQL project SQL, which already writes
+  `CAST(YEAR(x) AS SIGNED)`; and single-file MySQL `month`, `day`,
+  `hour`, `minute` and `sign`, which MySQL returns as signed integers.
+
+A native MySQL 8.4.12 run of single-file SQL of `year` of a `Timestamp`
+and a `Date` field, of nullable fields, of a constant and a `--set`
+value, of a `Timestamp` and a `Date` `nullif`, in `+ 1` and `- 3000`,
+under WHERE, as a GROUP BY and an ORDER BY key, as a `max` and a `min`,
+in `coalesce` and in a conditional, over years from 999 to 9999, returns
+the values of the Pietto `year` in each case, each such column a signed
+`BIGINT` that a CREATE TABLE AS keeps; before, 11 of these 14 statements
+had a `YEAR` or unsigned column, 7 of them failed in a CREATE TABLE AS
+(error 1264), and `year(day) - 3000` failed (error 1690).
+
+Compatibility: these outputs of single-file `emit-sql --dialect mysql`
+change:
+
+| Output | Case | Before | After |
+| --- | --- | --- | --- |
+| SQL | `year(x)` | ``YEAR(`x`)`` | ``CAST(YEAR(`x`) AS SIGNED)`` |
+| MySQL column type | `year(x)`, or a value computed from it such as its `max`, `min`, a conditional of it, its `coalesce` or `year(x) + 1` | `YEAR`, or an unsigned integer; for its `coalesce` with an `Int`, a signed integer that a CREATE TABLE AS makes an `INT` | `BIGINT` |
+| CREATE TABLE AS | such a column holding a year outside 1901 to 2155 | error 1264 | the year |
+| Values | arithmetic on `year(x)` that gives a negative value, such as `year(day) - 3000` | error 1690 | the value |
+
+No diagnostic code is added and no JSON shape changes.

@@ -557,7 +557,9 @@ def test_q1_empty_membership_is_a_checked_boolean_constant(
         (_call("abs", _field("amount")), "ABS(`amount`)"),
         (_call("sign", _field("amount")), "SIGN(`amount`)"),
         (_call("date_of", _field("happened_at")), "DATE(`happened_at`)"),
-        (_call("year", _field("happened_at")), "YEAR(`happened_at`)"),
+        # MySQL types YEAR(x) as YEAR, 1901-2155; project SQL casts it alike.
+        (_call("year", _field("happened_at")), "CAST(YEAR(`happened_at`) AS SIGNED)"),
+        (_call("month", _field("happened_at")), "MONTH(`happened_at`)"),
     ],
 )
 def test_q1_closed_function_rendering(expression: ExpressionIR, expected: str) -> None:

@@ -1147,6 +1147,10 @@ def _render_call(expression: CallIR) -> str:
     if expression.callee == "add_months":
         # MySQL clamps the day to the end of a shorter month.
         return f"DATE_ADD({arguments[0]}, INTERVAL {arguments[1]} MONTH)"
+    if expression.callee == "year":
+        # MySQL types YEAR(x) as its unsigned YEAR (1901-2155), which a table
+        # cannot store for other years; project SQL casts it the same way.
+        return f"CAST(YEAR({arguments[0]}) AS SIGNED)"
     if expression.callee in _DATE_PARTS:
         return f"{expression.callee.upper()}({arguments[0]})"
     return f"{_FUNCTION_NAMES[expression.callee]}({arguments[0]})"

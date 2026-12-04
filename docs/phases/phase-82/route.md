@@ -558,6 +558,29 @@ record lists and the texts `81-e03`, `81-e04` and `language.md` are those
 of PL.129, and row 19 holds. The matrix's fan-out and `Decimal` division
 rows hold on this batch, whose owner tests of them pass.
 
+## MT2 record
+
+The owner's answers of PL.133 to the three neighbours that the
+[PFX record](#pfx-record)'s M1-3 row left for answers of their own: two
+defect batches of one commit each on the PFX batch's head, and one known
+limitation. Each change of public SQL carries its item authorization
+(PL.133 (1), (2)), is listed as incompatible in fragment `82-f09` and gets
+its Rust twin (PL.119 (ii)); like PFX, MT2 lies outside P82's ceiling.
+
+| Item | Commit | Outcome | Fragment | What stays |
+| --- | --- | --- | --- | --- |
+| PL.133 (1) | `fix: cast a MySQL Date nullif back to DATE` | A single file's MySQL `nullif` of `Date` values renders `CAST(CAST(NULLIF(a, b) AS CHAR) AS DATE)`, a `DATE` column where it was a `VARCHAR(10)`, which also ends MySQL's reading of it as a number: a date of the years 1 to 99 with a two-digit year in `year`, `date_trunc`, `add_months` and a comparison with a field, and one of the years 100 to 999 as NULL in `date_trunc` and `add_months`; native MySQL 8.4.12: 14 cells over dates from `0001-01-01` to `9999-12-31` equal to the Pietto values, each `Date` column a `DATE` | `82-f09` | A MySQL project's refusal of a `Date` `nullif` (PIE-B1003) |
+| PL.133 (2) | `fix: cast a MySQL single-file year to SIGNED`, with this record | Single-file MySQL `year(x)` renders `CAST(YEAR(x) AS SIGNED)`, project SQL's spelling, a signed `BIGINT` where it was MySQL's `YEAR` or an unsigned integer, which ends the CREATE TABLE AS refusal of a year outside 1901 to 2155 and the error 1690 of arithmetic on it that gives a negative value; native MySQL 8.4.12: 14 cells equal to the Pietto values, each year column a `BIGINT` | `82-f09` | Single-file MySQL `month`, `day`, `hour`, `minute` and `sign`, which MySQL returns as signed integers |
+| PL.133 (3) | none | Single-file MySQL ordering by a key computed from enum values, a `nullif`, a `coalesce` or a conditional, sorts by label text where an enum field over an `ENUM` column sorts by declaration order; [Sources and relations](../../language.md#sources-and-relations) states it as a known limitation | none | Its design after the freeze, a [deferred subject](../../roadmap.md#deferred-subjects) |
+| PL.133 (5) | none | Single-file MySQL comparison of enum values with `<`, `<=`, `>` or `>=` compares label text where PostgreSQL compares declaration order; [Sources and relations](../../language.md#sources-and-relations) states it beside (3) | none | Its design with (3)'s, a [deferred subject](../../roadmap.md#deferred-subjects) |
+
+Nothing else's SQL changes. A recorder that rendered each single-file
+MySQL call of the whole suite with the batch head's renderer beside the new
+one, in every test process and the subprocesses it starts, found 4 changed
+renders in 4 tests, each a `year` call or a `Date` `nullif`, and the
+single-file SQL of the goldens, examples and documentation blocks is
+byte-equal on PostgreSQL and MySQL.
+
 ## P03 refusal checks
 
 β's refusal checks of ledger rows 10, 12, 14 and 24 (PL.126 (1) (g)) ran

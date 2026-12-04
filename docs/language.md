@@ -1346,7 +1346,17 @@ looks every ORDER BY name up among the SELECT output names first, so on MySQL
 such an input field inside a key's expression is qualified the same way:
 `order by later` with `let later = amount + 1` and `select amount = id` emits
 ``ORDER BY `orders`.`amount` + 1``, while PostgreSQL, which reads an input
-field inside an expression, emits `ORDER BY "amount" + 1`. Single-file
+field inside an expression, emits `ORDER BY "amount" + 1`. On MySQL, a key
+that is an enum field over a MySQL `ENUM` column sorts by the column's
+declaration order, as a PostgreSQL enum sorts, but a key computed from enum
+values, such as `nullif(status, old_status)`, `coalesce(old_status, status)`
+or a conditional of them, sorts by label text, also in a window's
+`order by`, as MySQL returns such a value as a string: a known limitation,
+to be designed after the freeze (PL.133). A comparison of enum values with
+`<`, `<=`, `>` or `>=` compares label text on MySQL too, where PostgreSQL
+compares declaration order, so its result can differ between the two
+dialects: the same known limitation (PL.133 (5)).
+Single-file
 lowering inlines a `let` binding wherever a relation expression reads it, so an
 expression that reads bindings and would exceed 768 nested levels or 100,000
 expression nodes once they are inlined fails `check` with PIE-S2328. A
@@ -4358,8 +4368,12 @@ the target's NULL/collation behavior, and rejects hidden-input reuse or an
 arbitrary alias fallback.
 
 Single-file `emit-sql` renders `year(x)` as PostgreSQL
-`CAST(EXTRACT(YEAR FROM x) AS bigint)` and MySQL `YEAR(x)`, and `month`,
-`day`, `hour` and `minute` alike. PostgreSQL resolves no `EXTRACT` of an
+`CAST(EXTRACT(YEAR FROM x) AS bigint)` and MySQL `CAST(YEAR(x) AS SIGNED)`,
+as project SQL does: MySQL types `YEAR(x)` as its unsigned `YEAR` type, from
+1901 to 2155, which a `CREATE TABLE AS` of another year refuses and whose
+arithmetic is unsigned. `month`, `day`, `hour` and `minute` render alike on
+PostgreSQL and as `MONTH(x)`, `DAY(x)`, `HOUR(x)` and `MINUTE(x)` on MySQL,
+which returns them as signed integers. PostgreSQL resolves no `EXTRACT` of an
 untyped NULL, so for a `None` argument, also a `let` name bound to `None` or
 a `def` argument that is `None`, the PostgreSQL SQL is `CAST(NULL AS bigint)`.
 
