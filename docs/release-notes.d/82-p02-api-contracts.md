@@ -48,9 +48,11 @@ the first page and bound by every page of that attempt and of each later
 
 A [bundle](../execution.md#query-bundles) from other code is still refused
 with `PIE-R1005`, and a saved job from other code with `PIE-R1009`
-(`JOB_COMPATIBILITY`) by every call but `inspect_job`; that refusal, rather
-than a misreading, is what the contract promises. How the code identity
-is computed is now stated as an implementation detail. There is no
+(today with the `detail` `JOB_COMPATIBILITY`) by every call but
+`inspect_job`; that refusal, rather than a misreading, is what the contract
+promises, provided every process that imported Pietto restarts after the
+installed code changes. How the code identity is computed is now stated as
+an implementation detail. There is no
 migration, and no promise that a version's bundle or job loads on every
 supported installation of it.
 

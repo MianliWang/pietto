@@ -19,8 +19,9 @@ PIE-<PHASE><NUMBER>
 `NUMBER` is a four-digit identifier within the phase. Diagnostic severity is
 stored separately and is never encoded in the code.
 
-From the freeze release `0.2.3`, each code, its severity and the rule that
-places its location are frozen, and so are the orders that
+From the freeze release `0.2.3`, each code, its severity in each check mode
+and context, as its row states, and the rule that places its location are
+frozen, and so are the orders that
 [Order of diagnostics](#order-of-diagnostics) lists. A message, a hint and a
 suggestion may change in any `0.2.x` release. A code is never reused for
 another meaning: a code that no source reports any more stays on this page

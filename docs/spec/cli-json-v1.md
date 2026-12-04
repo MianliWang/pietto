@@ -186,8 +186,10 @@ For schema version 1:
 - changing a field's JSON type, nullability, meaning, or allowed values is
   breaking;
 - changing stable severity strings or CLI error kinds is breaking;
-- adding top-level or nested fields must be treated conservatively and must
-  not happen silently;
+- a new top-level or nested field comes only in a parallel new schema
+  version that a caller chooses
+  ([compatibility policy](compatibility-policy-v1.md#compatible-changes));
+  schema version 1 gains none;
 - incompatible changes require a future `"schema_version": 2`;
 - JSON object member order and insignificant whitespace are not compatibility
   guarantees;

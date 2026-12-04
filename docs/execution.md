@@ -1293,7 +1293,11 @@ A bundle never vouches for itself. Each entry has its own trust basis:
   `JOB_COMPATIBILITY`) by every call but `inspect_job`, which reads only its
   recorded metadata (see [Known limitations](#known-limitations)); neither is
   read as if the code were the same: that refusal, rather than a misreading,
-  is what this contract promises. How the identity is computed is an
+  is what this contract promises, provided every process that imported
+  Pietto restarts after the installed code changes
+  ([Repeated calls and invalidation](#repeated-calls-and-invalidation)); a
+  process that keeps running can label what it builds afterwards with the
+  new identity. How the identity is computed is an
   implementation detail; this implementation computes it from the bytes of
   every installed Pietto `.py` file and of the ANTLR runtime, so a change of
   any of them, which includes every Pietto release, refuses earlier records.

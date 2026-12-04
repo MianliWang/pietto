@@ -11,7 +11,8 @@ with the readings recorded beside them and the lead's rulings of PL.131.
 The wording of the paragraph on texts and JSON bytes under
 [Diagnostics](#diagnostics), of the refusal under
 [Bundles and saved jobs](#bundles-and-saved-jobs) and of
-[The reference](#the-reference) is the lead's, which PL.126 records.
+[The reference](#the-reference) is the lead's, which PL.126 records, and
+the incorporation under [Scope](#scope) is the lead's reading of PL.120 (6).
 
 ## Scope
 
@@ -35,7 +36,16 @@ From the freeze release `0.2.3`, these pages are Pietto's public contracts:
 
 Every other page is a historical record and promises nothing beyond the
 sentences that the [freeze ledger](../roadmap.md#phase82-freeze-ledger)
-names. Where such a page and a contract page conflict, the contract page
+names. The contract pages incorporate, as they stand at the freeze release
+`0.2.3`, the sections of such pages that they cite for a frozen surface:
+the [Phase66 Slice13 contract](phase66-slice13-project-emit-sql-cli-explicit-contract-atomic-output-v1.md)'s
+sections behind `pietto.sql-emission.v1`, the
+[Phase58 Slice8](phase58-slice8-project-explain-json-v1.md) and
+[Slice14](phase58-slice14-project-explain-cli-text-json-v1.md) sections
+behind `pietto.project-explain.v1`, and the
+[capability page](../capabilities.md)'s `check`, refused and BLOCKED cells
+that the [support matrix](support-matrix-v1.md#refusals) relies on. Where
+such a page or section and a contract page conflict, the contract page
 governs.
 
 ## Compatible changes
@@ -45,8 +55,9 @@ changes:
 
 - An input, such as a configuration, an emission contract or a request,
   may gain optional keys.
-- An output gains no member in its existing version. A new member comes
-  only in a parallel new schema version that a caller chooses.
+- An output gains no member in its existing version. A new top-level or
+  nested member comes only in a parallel new schema version that a caller
+  chooses.
 - A reserved word or built-in name may be added only where no existing
   program fails.
 - A documented refusal may be opened when every program that succeeded
@@ -61,10 +72,11 @@ changes:
 
 ## Diagnostics
 
-From the freeze release `0.2.3`, diagnostic codes, their severities, the
-rules that place their locations and the locked orders of diagnostics
-freeze, and a code is never reused for another meaning; the texts of
-diagnostics, a message, a hint and a suggestion, may change. The
+From the freeze release `0.2.3`, diagnostic codes, their severities by
+check mode and context, the rules that place their locations and the
+locked orders of diagnostics freeze, and a code is never reused for
+another meaning; the texts of diagnostics, a message, a hint and a
+suggestion, may change. The
 [diagnostics reference](diagnostics.md#order-of-diagnostics) states which
 orders are locked and which are not promised.
 
@@ -74,17 +86,23 @@ byte: the texts of diagnostics, the bytes of CLI JSON v1 and project JSON v2
 documents, including the member order and whitespace that those contracts do
 not promise, and SQL. That strictness binds the reference, not users. A user
 may rely on what each contract states: codes, severities, locations and the
-locked orders of diagnostics; the structure of JSON documents. The texts of
+locked orders of diagnostics; the structure of JSON documents and the
+encoding that their contracts promise. The texts of
 diagnostics may change between `0.2.x` releases, and a JSON reader should
 compare structure, as the [golden fixture
 policy](golden-fixture-policy-v1.md) does for JSON fixtures; the conformance
 corpus is not a golden fixture, and that policy is unchanged. A later
 `0.2.x` release that changes a diagnostic's text, or the order of
 diagnostics where it is not promised, or the member order or insignificant
-whitespace of a JSON document, after the freeze release `0.2.3` stays
-compatible under this policy; the Rust stage registers the difference as a
-repair of its reference. A change to a JSON value or field stays breaking as
-the [CLI JSON v1 contract](cli-json-v1.md) states.
+whitespace of a JSON document whose contract promises neither, after the
+freeze release `0.2.3` stays compatible under this policy; the Rust stage
+registers the difference as a repair of its reference. A promised encoding
+stays: the final newline that a contract promises, CLI JSON v1's
+`ensure_ascii=True` and the canonical JSON of the
+[relation column view](project-relation-columns-v1.md). A change to a JSON
+value or field other than a diagnostic's text, or to an array order other
+than an order of diagnostics that is not promised, stays breaking, as the
+[CLI JSON v1 contract](cli-json-v1.md) states.
 
 ## The CLI
 
@@ -142,12 +160,14 @@ From the freeze release `0.2.3`, these Python names are public:
   (the [Python compile API](python-compile-api-v1.md)).
 - `pietto.sql`: `emit_postgres_sql`, `SqlArtifact`, `SqlArtifactKind` and
   `SqlResult`, with the names along the path that builds the input of
-  `emit_postgres_sql`: `pietto.semantic.analyze`, `pietto.ir.build_ir`,
-  and the `.ast`, `.script`, `.model`, `.ir` and each `.diagnostics` that
-  the path reads. `build_ir` takes the analyzed `.script` and the `.model`
-  of `analyze`'s result, not the parsed `.ast`; that result always carries
-  `.script`. `ScriptIR`, the analyzed script and the semantic model are
-  values that a caller only passes on; their fields are internal.
+  `emit_postgres_sql`: `pietto.parser_api.parse_source(source)` with the
+  `.ast` and `.diagnostics` of its result, `pietto.semantic.analyze`,
+  `pietto.ir.build_ir`, and the `.script`, `.model`, `.ir` and each
+  `.diagnostics` that the path reads. `build_ir` takes the analyzed
+  `.script` and the `.model` of `analyze`'s result, not the parsed
+  `.ast`; that result always carries `.script`. `ScriptIR`, the parsed
+  script, the analyzed script and the semantic model are values that a
+  caller only passes on; their fields are internal.
 - `pietto.interop`: `to_pandas`, `to_polars`, `to_numpy`, `to_scipy_csr`,
   `plot_line` and `plot_scatter` ([Python interoperability](../interop.md)).
 - `pietto.execution`, with its names in the groups that the
@@ -177,7 +197,7 @@ have these classes:
 | Class | Rule | Identifiers |
 | --- | --- | --- |
 | P, public | Frozen with its contract; it changes only as [compatible changes](#compatible-changes) allow. | `pietto.emission-contract.v1`, `pietto.sql-emission.v1`, `pietto.sql-emission.v2`, `pietto.sql-emission.batch.v1`, `pietto.project-explain.v1`, `pietto.project-relation-columns.v1` |
-| B, bound | Bound to the installed code: an artifact made by other code is refused, as [bundles and saved jobs](#bundles-and-saved-jobs) are, and never misread; its version number may change. | `pietto.binding-vector.v2`, `pietto.compiled-build.v1`, `pietto.compiled-execution.v1`, `pietto.compiled-execution.v2`, `pietto.compiled-execution.content.v1`, `pietto.compiled-result-contract.v1`, `pietto.compiled-result-contract.v2`, `pietto.compiled-semantic-code.v1`, `pietto.coordinate-atoms.v1`, `pietto.extraction-spec.v1`, `pietto.job-workspace.v1` to `pietto.job-workspace.v7`, `pietto.publication.v1`, `pietto.reference-sink.v1`, `pietto.result-chunk.v1`, `pietto.result-contract.v1`, `pietto.result-contract.v2`, `pietto.scalar-meaning.v1`, `pietto.sink-layout.v1`, `pietto.sink-retention.v1` |
+| B, bound | Bound to the installed code and never misread: an artifact is refused when its format version differs or, for bundles and saved jobs, when the code that made it differs, as [bundles and saved jobs](#bundles-and-saved-jobs) states with its restart condition; a record embedded in a bundle or saved job is checked through the bundle or job that carries it; its version number may change. | `pietto.binding-vector.v2`, `pietto.compiled-build.v1`, `pietto.compiled-execution.v1`, `pietto.compiled-execution.v2`, `pietto.compiled-execution.content.v1`, `pietto.compiled-result-contract.v1`, `pietto.compiled-result-contract.v2`, `pietto.compiled-semantic-code.v1`, `pietto.coordinate-atoms.v1`, `pietto.extraction-spec.v1`, `pietto.job-workspace.v1` to `pietto.job-workspace.v7`, `pietto.publication.v1`, `pietto.reference-sink.v1`, `pietto.result-chunk.v1`, `pietto.result-contract.v1`, `pietto.result-contract.v2`, `pietto.scalar-meaning.v1`, `pietto.sink-layout.v1`, `pietto.sink-retention.v1` |
 | I, internal | Any `0.2.x` release may change it. `pietto.sql-emission-observation.v1` and `pietto.package-inspection.v1` are conformance aids, not contracts. | `pietto.capability-inspection.v1`, `pietto.capability-profile.v1`, `pietto.extension-catalog.v1`, `pietto.extension-catalog-differential.v1`, `pietto.extension-catalog-inspection.v1`, `pietto.module-inspection.v1`, `pietto.package-inspection.v1`, `pietto.phase62-inspection.v1`, `pietto.phase63-query-block-ir-inspection.v1`, `pietto.phase64-flat-relational-ir-inspection.v1`, `pietto.phase65-sql-plan-observation.v1`, `pietto.project-ir-inspection.v1`, `pietto.sql-emission-observation.v1`, `pietto.target-conformance-receipt.v1` to `pietto.target-conformance-receipt.v3`, `pietto.validation-resource-pressure.v1` |
 
 An identifier that only the repository's tests, scripts or CI name gets no
@@ -187,9 +207,15 @@ class.
 
 From the freeze release `0.2.3`, query bundles and saved jobs are bound to
 the exact installed code. One made by other code is refused rather than
-misread: a bundle with `PIE-R1005`, a saved job with `PIE-R1009`
-(`JOB_COMPATIBILITY`). There is no migration and no upgrade-impact tool,
-and no promise that a version's bundle or job loads on every supported
+misread: a bundle with `PIE-R1005`, a saved job with `PIE-R1009` by every
+call but `inspect_job`, which reads only its recorded metadata; today the
+saved job's refusal carries the `detail` `JOB_COMPATIBILITY`, which may
+change as a `detail` may. This holds provided every process that imported
+Pietto restarts after the installed code changes
+([repeated calls and invalidation](../execution.md#repeated-calls-and-invalidation)):
+a process that keeps running can label what it builds afterwards with the
+new identity. There is no migration and no upgrade-impact tool, and no
+promise that a version's bundle or job loads on every supported
 installation of that version. How the code's identity is computed is an
 implementation detail; [query bundles](../execution.md#query-bundles)
 states the whole rule.
@@ -256,9 +282,14 @@ target. It promises no compatibility across versions before `1.0`.
 - **Interpreter.** The reference interpreter is CPython 3.13.13. Naming it
   changes no cell of the [support matrix](support-matrix-v1.md).
 - **Environment.** Each cell of the conformance corpus, which records argv,
-  exit codes, output bytes and written files by dialect, runs with
-  `LANG=C.UTF-8`, `TZ=UTC` and `COLUMNS=80`, with no `PG*`, `SSL*` or
-  `OPENSSL_*` variable, in a fixed relative working directory.
+  exit codes, output bytes and written files by dialect, runs on Linux
+  x86-64 with `LANG=C.UTF-8`, `TZ=UTC` and `COLUMNS=80`, with no `PG*`,
+  `SSL*`, `OPENSSL_*`, `PYTHON*`, `LC_*` or `LANGUAGE` variable, with
+  stdout and stderr as pipes or regular files, in a fixed relative working
+  directory, and records its OS and stream kinds. Bytes that depend on a
+  platform outside it, such as stderr's CRLF on Windows or a console's
+  encoding, follow the [CLI JSON v1](cli-json-v1.md) and
+  [project JSON v2](project-cli-json-v2.md) pages.
 - **Daily reference and anchor.** The implementation in the repository is
   the daily reference, and the freeze release `0.2.3` is the anchor. Each
   difference between them is a registered repair, a compatible addition or

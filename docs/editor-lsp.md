@@ -145,9 +145,17 @@ of these modules is internal.
   `STRING`, `UNTERMINATED_STRING` and `NUMBER`;
   `pietto.generated.PiettoParser.PiettoParser`, with its token types `INDENT`,
   `DEDENT` and `CONSTANT_NAME`, its `script()` rule and its rule contexts
-  `IdentifierContext`, `SoftKeywordContext` and `TypeArgumentNameContext`;
-  and the ANTLR runtime members that the script uses through these two
-  classes.
+  `IdentifierContext`, `SoftKeywordContext` and `TypeArgumentNameContext`.
+- From the ANTLR runtime that Pietto depends on: `CommonTokenStream`,
+  `InputStream`, `ListTokenSource`, `PredictionContextCache`, `Token` with
+  `Token.EOF`, `TerminalNode`, and `LexerATNSimulator`, which the script
+  subclasses (its constructor, `consume`, `line` and `column`, and its
+  input's `LA` and `consume`) and sets as a `PiettoLexer`'s `_interp`; a
+  lexer's `atn`, `decisionsToDFA`, `removeErrorListeners()` and
+  `nextToken()`; a token's `type`, `line`, `column`, `text` and
+  `tokenIndex`; a parser's `removeErrorListeners()` and
+  `getNumberOfSyntaxErrors()`; and a tree node's `symbol`, `parentCtx` and
+  `getChildren()`.
 - `pietto.indentation.join_parenthesized_lines(tokens, *, newline_type,
   open_type, close_type, window_type, colon_type, path)` and
   `pietto.indentation.inject_indentation(tokens, *, newline_type, indent_type,

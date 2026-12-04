@@ -384,9 +384,10 @@ changing nullability, changing allowed values, changing field meaning, changing
 fail-closed metadata absence, or exposing excluded fields is breaking and
 requires a future Artifact schema version.
 
-Additive fields may remain in `schema_version: 1` only when the field is
-documented in this contract, covered by static audit, optional for consumers,
-and does not change existing field meaning or fail-closed behavior.
+A new top-level or nested field comes only in a parallel new Artifact schema
+version that a caller chooses
+([compatibility policy](compatibility-policy-v1.md#compatible-changes));
+`schema_version: 1` gains none.
 
 Existing CLI JSON v1 remains unchanged. Future project-level JSON v2 remains
 separate Phase 33 work and must not inherit Artifact v1 fields implicitly.

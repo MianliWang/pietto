@@ -101,10 +101,34 @@ Schema 4 also requires an exact `[capability_environment]` root table, which
 may be empty. Its optional arrays are `[[capability_environment.profiles]]`,
 each with optional `[[capability_environment.profiles.facts]]`, and
 `[[capability_environment.targets]]`, each with optional
-`[[capability_environment.targets.overlays]]`. There is no implicit or default
-profile or target. The
-[capability environment contract](phase58-slice11-project-capability-environment-authority-v1.md)
-defines every key.
+`[[capability_environment.targets.overlays]]`, each written with exactly that
+array-of-tables header. There is no implicit or default profile or target.
+These are all the keys; an unknown key, a missing required key, a blank
+string or a value outside the listed ones is `config_schema`:
+
+- A profile: `namespace`, `name`, `release`, `kind` (`base` or `overlay`),
+  `database_family` and `database_release`, each a required nonblank
+  string, and its optional `facts`. An `overlay` profile also requires
+  `extension_identity`, `extension_release`, `base_namespace`, `base_name`
+  and `base_release`, nonblank strings that a `base` profile must not have.
+- A fact: `support` (`supported` or `explicitly_unsupported`), `domain`
+  (`logical_type`, `literal`, `parameter`, `scalar_function`,
+  `unary_operator`, `binary_operator`, `comparison`, `null_test`, `clause`,
+  `aggregate`, `window_function`, `expression_stage`, `conversion`,
+  `dialect_lowering` or `extension_signature`) and `operands`, an array of
+  nonblank strings, are required; `subject`, `operation`, `context`,
+  `dialect` and `extension` are optional nonblank strings. A fact names
+  `subject` or `operation`, `extension` only beside `dialect`, and no two
+  facts of one profile have the same `support` and key.
+- A target: `database_family`, `database_release`,
+  `base_profile_namespace`, `base_profile_name` and
+  `base_profile_release`, each a required nonblank string, and its optional
+  `overlays`.
+- A target overlay: `namespace`, `name` and `release`, each a required
+  nonblank string.
+
+What a profile and a target mean is the
+[capability environment contract](phase58-slice11-project-capability-environment-authority-v1.md)'s.
 
 ## Non-Executable Contract
 

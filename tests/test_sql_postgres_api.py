@@ -68,11 +68,12 @@ def test_public_sql_api_is_complete_and_internal_helpers_stay_private() -> None:
 
 
 def test_the_path_to_emit_postgres_sql_keeps_the_names_it_reads() -> None:
-    """Its input is built only through analyze and build_ir, so they, the
-    parameters the path passes and the attributes read here freeze with
-    emit_postgres_sql; analyze's mode_override, the semantic model and
+    """Its input is built only through parse_source, analyze and build_ir, so
+    they, the parameters the path passes and the attributes read here freeze
+    with emit_postgres_sql; analyze's mode_override, the semantic model and
     ScriptIR stay internal. build_ir reads the analyzed script, whose def
     calls are inlined, not the parsed one."""
+    assert tuple(inspect.signature(parse_source).parameters)[0] == "source"
     assert tuple(inspect.signature(analyze).parameters)[0] == "script"
     assert tuple(inspect.signature(build_ir).parameters) == ("script", "semantic_model")
     parsed = parse_source(

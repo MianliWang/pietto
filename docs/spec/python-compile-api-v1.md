@@ -32,7 +32,8 @@ document as `bytes`, final newline included.
 ## Equality Law
 
 For arguments of the right Python types, `compile_sql` returns as `document`
-exactly the stdout bytes of
+exactly the stdout bytes that the CLI writes when it runs in the same process
+with the argv of
 
 ```text
 pietto emit-sql --project PROJECT --module MODULE --kind KIND --name NAME
@@ -40,8 +41,13 @@ pietto emit-sql --project PROJECT --module MODULE --kind KIND --name NAME
 ```
 
 and `compile_all_sql` those of the same command with `--all`, where only the
-selectors that are not `None` are given. The command runs on the same files
-with the same interpreter. `status` is the document's top-level `status`, and
+selectors that are not `None` are given: the same parsing and serialization,
+on the same files with the same interpreter. A child process that runs the
+command gives the same bytes when every argument can be a process argument
+and its stdout accepts the output. An argument that contains NUL or a
+surrogate that cannot be encoded can be no process argument; the call
+returns the `INPUT_REJECTED` document that the in-process CLI prints for
+it. `status` is the document's top-level `status`, and
 the command's exit code is 0, 1 or 2 for `VERIFIED`, `BLOCKED` and
 `INPUT_REJECTED`. `compile_sql` gives `pietto.sql-emission.v1`, or
 `pietto.sql-emission.v2` for a VERIFIED query with header parameters, and
