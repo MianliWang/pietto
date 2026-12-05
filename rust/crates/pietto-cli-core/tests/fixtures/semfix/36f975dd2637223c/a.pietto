@@ -1,0 +1,26 @@
+shape Row:
+    id: Int
+    n: Int | None
+    text: Text
+    row_key = unique(id)
+shape Other:
+    id: Int
+    row_id: Int
+    label: Text | None
+source rows: Row = postgres.table("rows")
+source others: Other = postgres.table("others")
+def pos(x: Int) -> Bool | None: return x > 0
+def idi(x: Int) -> Int: return x
+def idt(x: Text) -> Text: return x
+def fl(x: Int) -> Float | None: return Float(x)
+query q:
+    from rows
+    let k = None
+    let k2 = k
+    let k3 = k2
+    select:
+        id
+        a = idi(k)
+        b = idt(k2)
+        c = idi(k3)
+        d = fl(k)

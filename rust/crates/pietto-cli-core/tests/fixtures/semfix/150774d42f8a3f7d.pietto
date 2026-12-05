@@ -1,0 +1,10 @@
+shape Row:
+    id: Int
+    value: Int
+source rows: Row = postgres.table("rows")
+query q:
+    from rows
+    select:
+        result = lag(value, 9223372036854775808) window(
+            order by
+                id)

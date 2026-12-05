@@ -1,0 +1,44 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+relationship Same(left: Row, right: Row):
+    left.id == right.id
+table ranked:
+    from rhs
+    where any(Same(local_row, local_row) for local_row in rhs)
+    select:
+        id = rhs.id
+        key = rhs.key
+    limit 1
+query result:
+    from lhs
+    let candidate = rhs
+    inner join candidate on lhs.id == candidate.id
+    let bounded = ranked
+    inner join bounded on candidate.id == bounded.id
+    where lhs.key is None or candidate.id > 1
+    select:
+        id = lhs.id
+        matched = candidate.id
+query unused_a:
+    from lhs
+    let candidate = rhs
+    inner join candidate on lhs.id == candidate.id
+    let bounded = ranked
+    inner join bounded on candidate.id == bounded.id
+    where lhs.key is None or candidate.id > 1
+    select:
+        id = lhs.id
+        matched = candidate.id
+query unused_b:
+    from lhs
+    let candidate = rhs
+    inner join candidate on lhs.id == candidate.id
+    let bounded = ranked
+    inner join bounded on candidate.id == bounded.id
+    where lhs.key is None or candidate.id > 1
+    select:
+        id = lhs.id
+        matched = candidate.id

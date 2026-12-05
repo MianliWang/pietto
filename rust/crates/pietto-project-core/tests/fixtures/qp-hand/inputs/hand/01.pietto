@@ -1,0 +1,20 @@
+query q(a: Int, b: Text, c: Decimal(10, 2), d: Decimal(70, 2), e: Decimal(5, 6), f: Decimal(p=5, s=2), g: Money, h: Int(3), c: Int):
+    from rows
+    let k = id + a
+    let m = id
+    group by:
+        k
+        m
+        a
+    select:
+        k
+        total = sum(id)
+        mx = max(k)
+        cnt = count(m)
+        bad = lower(b)
+        a
+    order by:
+        k
+        a
+        total
+    limit a

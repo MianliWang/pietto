@@ -1,0 +1,2806 @@
+//! Mirror of `pietto._project.project_ir_relational_properties` (`src/pietto/_project/project_ir_relational_properties.py`, 1468 lines; Pietto 191f0eed).
+//!
+//! Python's `sum(1 << position ...)` masks are [`Mask`] sums (`Mask::add`). `supports` items
+//! are [`ProjectIRSupport`]; the grain `witness` is a [`Witness`].
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::new_without_default
+)] // Python signatures kept (RS-6)
+#![allow(
+    clippy::should_implement_trait,
+    clippy::wrong_self_convention,
+    clippy::upper_case_acronyms,
+    clippy::enum_variant_names
+)] // Python names kept (RS-6)
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use pietto_ast::ast_nodes::{Ast, Expr, SetOperationKind};
+
+use crate::_project::model::{
+    ProjectResolvedTypeKind, ProjectRowField, ProjectRowFieldNullability,
+};
+use crate::_project::module_catalog::ProjectDeclarationOccurrence;
+use crate::_project::project_grain::{
+    ProjectGrainBasisState, ProjectGrainDependencyFact, ProjectGrainDomainFactor,
+    ProjectGrainFactorIdentity, ProjectGrainOriginAuthority, ProjectGrainOriginSet,
+    ProjectSetGrainOrigin,
+};
+use crate::_project::project_ir::{
+    ProjectIROutputValueOccurrence, ProjectIRPlanNodeOccurrence, ProjectIRRelationAnchor,
+    ProjectIRStructuralUseOccurrence,
+};
+use crate::_project::project_ir_evaluation_context::ProjectIREvaluationContextStage;
+use crate::_project::project_ir_evaluation_context::ProjectIRGroupedEvaluationContext;
+use crate::_project::project_ir_operators::{
+    ProjectIRLogicalOperatorKind, ProjectIRLogicalOperatorOccurrence,
+};
+use crate::_project::project_ir_properties::{
+    ProjectIRCurrentOutput, ProjectIRCurrentRowShape, ProjectIRJoinRowOutput,
+    ProjectIRRelationRowOutput,
+};
+use crate::_project::project_ir_verification::{
+    ProjectIRVerificationResult, derive_project_ir_topological_order,
+};
+use crate::_project::project_row_keys::ProjectCandidateKeyFact;
+use crate::_project::project_row_keys::ProjectRowUniquenessStrength;
+use crate::_project::project_value_fds::Mask;
+use crate::py::Witness;
+
+/// One item of a key's or FD's `supports` (Python keeps the supporting objects). The kinds a
+/// reader inspects are typed: `_key_shape` walks keys, FDs and key facts to a UNIQUE's shape,
+/// `current_grouped_key_match` looks for a grouped context, compiled builds read key facts.
+/// Other supports (JOIN witnesses, grain origins, authorities) are `Opaque`.
+#[derive(Clone)]
+pub enum ProjectIRSupport {
+    Key(Arc<ProjectIROutputCandidateKey>),
+    Fd(Arc<ProjectIROutputValueFD>),
+    CandidateKeyFact(Arc<ProjectCandidateKeyFact>),
+    GroupedContext(Arc<dyn ProjectIRGroupedEvaluationContext>),
+    Opaque(Witness),
+}
+impl ProjectIRSupport {
+    /// The supporting object as a [`Witness`].
+    pub fn witness(&self) -> Witness {
+        match self {
+            Self::Key(item) => Witness::of(item),
+            Self::Fd(item) => Witness::of(item),
+            Self::CandidateKeyFact(item) => Witness::of(item),
+            Self::GroupedContext(item) => Witness::Record(item.clone()),
+            Self::Opaque(item) => item.clone(),
+        }
+    }
+}
+/// py: `_project/project_ir_relational_properties.py:54`. An additive private row output
+/// (a materialized JOIN input, a query-block or compiled row output) gives the algebra its
+/// occurrence and row fields.
+pub trait ProjectIRRelationalRowOutputExtension: std::any::Any + Send + Sync {
+    /// `output.occurrence`.
+    fn occurrence(&self) -> Arc<ProjectIROutputValueOccurrence> {
+        panic!("NotImplementedError: ProjectIRRelationalRowOutputExtension.occurrence")
+    }
+    /// `(field.evidence, field.effective_nullability)` of `output.row_shape.fields`.
+    fn row_fields(&self) -> Vec<(Arc<ProjectRowField>, ProjectRowFieldNullability)> {
+        panic!("NotImplementedError: ProjectIRRelationalRowOutputExtension.row_shape")
+    }
+    /// `output.row_shape.relation`.
+    fn relation(&self) -> Arc<ProjectIRRelationAnchor> {
+        panic!("NotImplementedError: ProjectIRRelationalRowOutputExtension.row_shape")
+    }
+    /// `output.node.kind` of a `CompiledIRRowOutput`; `None` for every other extension
+    /// (py: `project_multifact._localized_input_factors`).
+    fn compiled_node_kind(&self) -> Option<String> {
+        None
+    }
+}
+
+/// py: `_project/project_ir_relational_properties.py:63`
+#[derive(Clone)]
+pub enum ProjectIRRelationalRowOutput {
+    ProjectIRRelationRowOutput(Arc<ProjectIRRelationRowOutput>),
+    ProjectIRJoinRowOutput(Arc<ProjectIRJoinRowOutput>),
+    ProjectIRRelationalRowOutputExtension(Arc<dyn ProjectIRRelationalRowOutputExtension>),
+}
+impl PartialEq for ProjectIRRelationalRowOutput {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::ProjectIRRelationRowOutput(a), Self::ProjectIRRelationRowOutput(b)) => a == b,
+            (Self::ProjectIRJoinRowOutput(a), Self::ProjectIRJoinRowOutput(b)) => a == b,
+            _ => self.is(other),
+        }
+    }
+}
+impl Eq for ProjectIRRelationalRowOutput {}
+impl ProjectIRRelationalRowOutput {
+    /// Python `self is other`.
+    pub fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::ProjectIRRelationRowOutput(a), Self::ProjectIRRelationRowOutput(b)) => {
+                Arc::ptr_eq(a, b)
+            }
+            (Self::ProjectIRJoinRowOutput(a), Self::ProjectIRJoinRowOutput(b)) => Arc::ptr_eq(a, b),
+            (
+                Self::ProjectIRRelationalRowOutputExtension(a),
+                Self::ProjectIRRelationalRowOutputExtension(b),
+            ) => std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
+            _ => false,
+        }
+    }
+    /// `output.occurrence`.
+    pub fn occurrence(&self) -> Arc<ProjectIROutputValueOccurrence> {
+        match self {
+            Self::ProjectIRRelationRowOutput(output) => output.occurrence.clone(),
+            Self::ProjectIRJoinRowOutput(output) => output.occurrence.clone(),
+            Self::ProjectIRRelationalRowOutputExtension(output) => output.occurrence(),
+        }
+    }
+    /// `(evidence, effective nullability)` of each `output.row_shape.fields` member
+    /// (py: `ProjectIROutputFieldOccurrence.__post_init__`).
+    pub fn row_fields(&self) -> Vec<(Arc<ProjectRowField>, ProjectRowFieldNullability)> {
+        match self {
+            Self::ProjectIRRelationRowOutput(output) => {
+                let evidence: Vec<_> = match &output.row_shape {
+                    ProjectIRCurrentRowShape::ProjectIRRowShape(shape) => shape
+                        .fields
+                        .iter()
+                        .map(|field| field.evidence.clone())
+                        .collect(),
+                    ProjectIRCurrentRowShape::ProjectIRStageRowShape(shape) => shape
+                        .fields
+                        .iter()
+                        .map(|field| field.evidence.clone())
+                        .collect(),
+                };
+                evidence
+                    .into_iter()
+                    .map(|field| (field.clone(), field.nullability))
+                    .collect()
+            }
+            Self::ProjectIRJoinRowOutput(output) => output
+                .row_shape
+                .fields
+                .iter()
+                .map(|field| (field.evidence.clone(), field.effective_nullability))
+                .collect(),
+            Self::ProjectIRRelationalRowOutputExtension(output) => output.row_fields(),
+        }
+    }
+    /// `output.row_shape.relation`.
+    pub fn relation(&self) -> Arc<ProjectIRRelationAnchor> {
+        match self {
+            Self::ProjectIRRelationRowOutput(output) => output.row_shape.relation(),
+            Self::ProjectIRJoinRowOutput(output) => output.row_shape.relation.clone(),
+            Self::ProjectIRRelationalRowOutputExtension(output) => output.relation(),
+        }
+    }
+}
+
+/// py: `_project/project_ir_relational_properties.py:78`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectIRGrainComparisonStatus {
+    /// `EQUAL`
+    Equal,
+    /// `LEFT_FINER`
+    LeftFiner,
+    /// `RIGHT_FINER`
+    RightFiner,
+    /// `INCOMPARABLE`
+    Incomparable,
+    /// `UNKNOWN`
+    Unknown,
+    /// `CONFLICT`
+    Conflict,
+}
+impl ProjectIRGrainComparisonStatus {
+    pub const ALL: &'static [Self] = &[
+        Self::Equal,
+        Self::LeftFiner,
+        Self::RightFiner,
+        Self::Incomparable,
+        Self::Unknown,
+        Self::Conflict,
+    ];
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::Equal => "equal",
+            Self::LeftFiner => "left_finer",
+            Self::RightFiner => "right_finer",
+            Self::Incomparable => "incomparable",
+            Self::Unknown => "unknown",
+            Self::Conflict => "conflict",
+        }
+    }
+}
+impl PartialOrd for ProjectIRGrainComparisonStatus {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ProjectIRGrainComparisonStatus {
+    /// A StrEnum orders as its str value.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.value().cmp(other.value())
+    }
+}
+
+/// py: `_project/project_ir_relational_properties.py:87`
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProjectIROutputFieldOccurrence {
+    pub output: ProjectIRRelationalRowOutput,
+    pub field_position: i64,
+    pub evidence: Arc<ProjectRowField>,
+    pub effective_nullability: ProjectRowFieldNullability,
+}
+
+/// py: `_project/project_ir_relational_properties.py:117` (`eq=False`: identity)
+pub struct ProjectIROutputValueClass {
+    pub output: ProjectIRRelationalRowOutput,
+    pub members: Vec<Arc<ProjectIROutputFieldOccurrence>>,
+}
+impl PartialEq for ProjectIROutputValueClass {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for ProjectIROutputValueClass {}
+impl std::hash::Hash for ProjectIROutputValueClass {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self, state)
+    }
+}
+impl ProjectIROutputValueClass {
+    pub fn new(
+        output: &ProjectIRRelationalRowOutput,
+        members: Vec<Arc<ProjectIROutputFieldOccurrence>>,
+    ) -> Arc<Self> {
+        let value = Self {
+            output: output.clone(),
+            members,
+        };
+        value.__post_init__();
+        Arc::new(value)
+    }
+    /// py: line 122
+    pub fn __post_init__(&self) {
+        if self.members.is_empty() {
+            panic!("ValueError: Value class requires one exact output and members.");
+        }
+        if self
+            .members
+            .iter()
+            .any(|member| !member.output.is(&self.output))
+        {
+            panic!("ValueError: Value-class members must share one output occurrence.");
+        }
+    }
+    fn first_position(&self) -> i64 {
+        self.members
+            .iter()
+            .map(|member| member.field_position)
+            .min()
+            .unwrap_or(i64::MAX)
+    }
+}
+
+type ValueClass = Arc<ProjectIROutputValueClass>;
+
+/// py: `_project/project_ir_relational_properties.py:130`
+#[derive(Clone)]
+pub struct ProjectIROutputCandidateKey {
+    pub output: ProjectIRRelationalRowOutput,
+    pub determinants: Vec<ValueClass>,
+    pub strength: ProjectRowUniquenessStrength,
+    pub supports: Vec<ProjectIRSupport>,
+    /// True where it stands for no key that `main` gave (`grouped_key_classes`,
+    /// `_frontier`): past `JOIN_ALTERNATIVE_PAIRS` a JOIN does not pair it, and
+    /// past `GROUPED_KEY_CHOICES` a grouping does not image it. Not compared.
+    pub alternative: bool,
+}
+crate::_project::project_ir::py_eq!(ProjectIROutputCandidateKey; output, determinants, strength);
+impl ProjectIROutputCandidateKey {
+    /// py: line 137
+    pub fn __post_init__(&self) {
+        // No determinant at all is the key of at most one row.
+        if self
+            .determinants
+            .iter()
+            .any(|item| !item.output.is(&self.output))
+            || self.supports.is_empty()
+        {
+            panic!("ValueError: Output key requires exact determinants and support.");
+        }
+    }
+    pub(crate) fn make(
+        output: &ProjectIRRelationalRowOutput,
+        determinants: Vec<ValueClass>,
+        strength: ProjectRowUniquenessStrength,
+        supports: Vec<ProjectIRSupport>,
+    ) -> Arc<Self> {
+        Self::make_alt(output, determinants, strength, supports, false)
+    }
+    pub(crate) fn make_alt(
+        output: &ProjectIRRelationalRowOutput,
+        determinants: Vec<ValueClass>,
+        strength: ProjectRowUniquenessStrength,
+        supports: Vec<ProjectIRSupport>,
+        alternative: bool,
+    ) -> Arc<Self> {
+        let value = Self {
+            output: output.clone(),
+            determinants,
+            strength,
+            supports,
+            alternative,
+        };
+        value.__post_init__();
+        Arc::new(value)
+    }
+}
+
+/// py: `_project/project_ir_relational_properties.py:148`
+#[derive(Clone)]
+pub struct ProjectIROutputValueFD {
+    pub output: ProjectIRRelationalRowOutput,
+    pub determinants: Vec<ValueClass>,
+    pub dependents: Vec<ValueClass>,
+    pub strength: ProjectRowUniquenessStrength,
+    pub supports: Vec<ProjectIRSupport>,
+}
+crate::_project::project_ir::py_eq!(
+    ProjectIROutputValueFD; output, determinants, dependents, strength
+);
+impl ProjectIROutputValueFD {
+    /// py: line 156
+    pub fn __post_init__(&self) {
+        #[allow(clippy::mutable_key_type)] // value classes hash by identity; no lock is read
+        let determinants: HashSet<_> = self.determinants.iter().collect();
+        if self.dependents.is_empty()
+            || self
+                .determinants
+                .iter()
+                .chain(&self.dependents)
+                .any(|item| !item.output.is(&self.output))
+            || self
+                .dependents
+                .iter()
+                .any(|item| determinants.contains(item))
+            || self.supports.is_empty()
+        {
+            panic!("ValueError: Output FD requires exact non-trivial local classes.");
+        }
+    }
+    pub(crate) fn make(
+        output: &ProjectIRRelationalRowOutput,
+        determinants: Vec<ValueClass>,
+        dependents: Vec<ValueClass>,
+        strength: ProjectRowUniquenessStrength,
+        supports: Vec<ProjectIRSupport>,
+    ) -> Arc<Self> {
+        let value = Self {
+            output: output.clone(),
+            determinants,
+            dependents,
+            strength,
+            supports,
+        };
+        value.__post_init__();
+        Arc::new(value)
+    }
+}
+
+/// py: `_project/project_ir_relational_properties.py:172`
+#[derive(Clone)]
+pub struct ProjectIRCompiledOutputFDRule {
+    pub fact: Arc<ProjectIROutputValueFD>,
+    pub lhs_mask: Mask,
+    pub rhs_mask: Mask,
+}
+crate::_project::project_ir::py_eq!(ProjectIRCompiledOutputFDRule; lhs_mask, rhs_mask);
+
+/// py: `_project/project_ir_relational_properties.py:179`
+#[derive(Clone)]
+pub struct ProjectIROutputFDIndex {
+    pub output: ProjectIRRelationalRowOutput,
+    pub universe: Vec<ValueClass>,
+    pub facts: Vec<Arc<ProjectIROutputValueFD>>,
+    pub positions: IndexMap<ValueClass, i64>,
+    pub strict_rules: Vec<Arc<ProjectIRCompiledOutputFDRule>>,
+    pub lax_rules: Vec<Arc<ProjectIRCompiledOutputFDRule>>,
+    pub incidents: Vec<Vec<i64>>,
+}
+crate::_project::project_ir::py_eq!(
+    ProjectIROutputFDIndex; output, universe, facts, strict_rules, lax_rules, incidents
+);
+
+/// `sum(1 << positions[item] for item in items)`.
+fn _sum_mask(positions: &IndexMap<ValueClass, i64>, items: &[ValueClass]) -> Mask {
+    items.iter().fold(Mask::default(), |mask, item| {
+        mask.add(&Mask::bit(positions[item] as usize))
+    })
+}
+
+/// py: `_project/project_ir_relational_properties.py:199`
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProjectIROutputValueClassSet {
+    pub index: Arc<ProjectIROutputFDIndex>,
+    pub classes: Vec<ValueClass>,
+    pub mask: Mask,
+}
+impl ProjectIROutputValueClassSet {
+    /// py: line 205 (`mask` is derived, `init=False`)
+    pub fn new(index: &Arc<ProjectIROutputFDIndex>, classes: Vec<ValueClass>) -> Arc<Self> {
+        if classes
+            .iter()
+            .any(|item| !index.positions.contains_key(item))
+        {
+            panic!("ValueError: Value-class set requires the exact FD universe.");
+        }
+        let mask = _sum_mask(&index.positions, &classes);
+        if !_selected(&index.universe, &mask).eq(classes.iter()) {
+            panic!("ValueError: Value-class set must retain exact universe order.");
+        }
+        Arc::new(Self {
+            index: index.clone(),
+            classes,
+            mask,
+        })
+    }
+}
+
+fn _selected<'a, T>(universe: &'a [T], mask: &'a Mask) -> impl Iterator<Item = &'a T> {
+    universe
+        .iter()
+        .enumerate()
+        .filter(|(position, _)| mask.has(*position))
+        .map(|(_, item)| item)
+}
+
+/// py: `_project/project_ir_relational_properties.py:222`
+#[derive(Clone)]
+pub struct ProjectIROutputFDProofStep {
+    pub fact: Arc<ProjectIROutputValueFD>,
+    pub derived: Vec<ValueClass>,
+}
+crate::_project::project_ir::py_eq!(ProjectIROutputFDProofStep; derived);
+
+/// py: `_project/project_ir_relational_properties.py:228`
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProjectIROutputStrictClosure {
+    pub seed: Arc<ProjectIROutputValueClassSet>,
+    pub classes: Arc<ProjectIROutputValueClassSet>,
+    pub witness: Vec<Arc<ProjectIROutputFDProofStep>>,
+}
+
+/// py: `_project/project_ir_relational_properties.py:232`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectIROutputDeterminationStatus {
+    /// `PROVEN`
+    Proven,
+    /// `NOT_PROVEN`
+    NotProven,
+}
+impl ProjectIROutputDeterminationStatus {
+    pub const ALL: &'static [Self] = &[Self::Proven, Self::NotProven];
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::Proven => "proven",
+            Self::NotProven => "not_proven",
+        }
+    }
+}
+impl PartialOrd for ProjectIROutputDeterminationStatus {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ProjectIROutputDeterminationStatus {
+    /// A StrEnum orders as its str value.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.value().cmp(other.value())
+    }
+}
+
+/// py: `_project/project_ir_relational_properties.py:241`
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProjectIROutputDeterminationResult {
+    pub seed: Arc<ProjectIROutputValueClassSet>,
+    pub requested: Arc<ProjectIROutputValueClassSet>,
+    pub closure: Arc<ProjectIROutputStrictClosure>,
+    pub status: ProjectIROutputDeterminationStatus,
+}
+
+/// py: `_project/project_ir_relational_properties.py:249`
+#[derive(Clone)]
+pub struct ProjectIRProvidedIntrinsicGrain {
+    pub output: ProjectIRRelationalRowOutput,
+    pub state: ProjectGrainBasisState,
+    pub factors: Vec<Arc<ProjectGrainDomainFactor>>,
+    pub active: Vec<ProjectGrainFactorIdentity>,
+    pub dependencies: Vec<Arc<ProjectGrainDependencyFact>>,
+    pub origin_set: Arc<dyn ProjectGrainOriginAuthority>,
+    pub witness: Witness,
+}
+crate::_project::project_ir::py_eq!(
+    ProjectIRProvidedIntrinsicGrain; output, state, factors, active, dependencies
+);
+impl ProjectIRProvidedIntrinsicGrain {
+    /// py: line 263
+    pub fn __post_init__(&self) {
+        if !matches!(
+            self.state,
+            ProjectGrainBasisState::Factorized
+                | ProjectGrainBasisState::Global
+                | ProjectGrainBasisState::Unknown
+        ) {
+            panic!("ValueError: Provided grain requires one exact output state.");
+        }
+        #[allow(clippy::mutable_key_type)]
+        // identities hash by value; the lint sees an inner lock it never reads
+        let identities: HashSet<_> = self.factors.iter().map(|factor| &factor.identity).collect();
+        if self.active.iter().any(|item| !identities.contains(item)) {
+            panic!("ValueError: Active grain factors require the exact local universe.");
+        }
+        if self.state == ProjectGrainBasisState::Global && !self.active.is_empty() {
+            panic!("ValueError: GLOBAL provided grain has no active factors.");
+        }
+    }
+    pub(crate) fn make(
+        output: &ProjectIRRelationalRowOutput,
+        state: ProjectGrainBasisState,
+        factors: Vec<Arc<ProjectGrainDomainFactor>>,
+        active: Vec<ProjectGrainFactorIdentity>,
+        dependencies: Vec<Arc<ProjectGrainDependencyFact>>,
+        origin_set: Arc<dyn ProjectGrainOriginAuthority>,
+        witness: Witness,
+    ) -> Arc<Self> {
+        let value = Self {
+            output: output.clone(),
+            state,
+            factors,
+            active,
+            dependencies,
+            origin_set,
+            witness,
+        };
+        value.__post_init__();
+        Arc::new(value)
+    }
+}
+
+/// py: `_project/project_ir_relational_properties.py:285`
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProjectIROutputRelationalProperties {
+    pub output: ProjectIRRelationalRowOutput,
+    pub fields: Vec<Arc<ProjectIROutputFieldOccurrence>>,
+    pub value_classes: Vec<ValueClass>,
+    pub keys: Vec<Arc<ProjectIROutputCandidateKey>>,
+    pub fds: Vec<Arc<ProjectIROutputValueFD>>,
+    pub fd_index: Arc<ProjectIROutputFDIndex>,
+    pub grain: Arc<ProjectIRProvidedIntrinsicGrain>,
+}
+impl ProjectIROutputRelationalProperties {
+    /// py: line 294
+    pub fn __post_init__(&self) {
+        if !self.grain.output.is(&self.output)
+            || !self.fd_index.output.is(&self.output)
+            || self.fields.iter().any(|item| !item.output.is(&self.output))
+            || self
+                .value_classes
+                .iter()
+                .any(|item| !item.output.is(&self.output))
+            || self.keys.iter().any(|item| !item.output.is(&self.output))
+            || self.fds.iter().any(|item| !item.output.is(&self.output))
+        {
+            panic!("ValueError: Relational properties require one output occurrence.");
+        }
+    }
+    pub(crate) fn make(
+        output: &ProjectIRRelationalRowOutput,
+        fields: Vec<Arc<ProjectIROutputFieldOccurrence>>,
+        value_classes: Vec<ValueClass>,
+        keys: Vec<Arc<ProjectIROutputCandidateKey>>,
+        fds: Vec<Arc<ProjectIROutputValueFD>>,
+        grain: Arc<ProjectIRProvidedIntrinsicGrain>,
+    ) -> Arc<Self> {
+        let fd_index = _compile_output_fd_index(output, &value_classes, &fds);
+        let value = Self {
+            output: output.clone(),
+            fields,
+            value_classes,
+            keys,
+            fds,
+            fd_index,
+            grain,
+        };
+        value.__post_init__();
+        Arc::new(value)
+    }
+}
+
+/// py: `_project/project_ir_relational_properties.py:307`
+#[derive(Clone)]
+pub struct ProjectIRRelationalPropertyStage {
+    pub origins: Arc<ProjectGrainOriginSet>,
+    pub verification: Arc<ProjectIRVerificationResult>,
+    pub outputs: Vec<Arc<ProjectIROutputRelationalProperties>>,
+}
+crate::_project::project_ir::py_eq!(ProjectIRRelationalPropertyStage; outputs);
+impl ProjectIRRelationalPropertyStage {
+    // py: line 314. `build_project_ir_relational_property_stage` is the only constructor; the
+    // re-derived topological output order is the order it builds in.
+
+    /// py: line 330
+    pub fn stage(&self) -> Arc<ProjectIREvaluationContextStage> {
+        self.verification.stage.clone()
+    }
+}
+
+/// py: `_project/project_ir_relational_properties.py:335`
+pub fn _row_output(
+    verification: &ProjectIRVerificationResult,
+    node: &Arc<ProjectIRPlanNodeOccurrence>,
+) -> Arc<ProjectIRRelationRowOutput> {
+    let matches: Vec<_> = verification
+        .stage
+        .project_plan
+        .concrete_fragments()
+        .iter()
+        .flat_map(|fragment| fragment.property_stage.outputs.clone())
+        .filter_map(|output| match output {
+            ProjectIRCurrentOutput::ProjectIRRelationRowOutput(output)
+                if Arc::ptr_eq(&output.occurrence.producer, node) =>
+            {
+                Some(output)
+            }
+            _ => None,
+        })
+        .collect();
+    if matches.len() != 1 {
+        panic!("ValueError: Concrete operator requires one exact row output.");
+    }
+    matches[0].clone()
+}
+
+/// py: `_project/project_ir_relational_properties.py:350`
+pub fn _operator(
+    verification: &ProjectIRVerificationResult,
+    node: &Arc<ProjectIRPlanNodeOccurrence>,
+) -> Arc<ProjectIRLogicalOperatorOccurrence> {
+    let matches: Vec<_> = verification
+        .stage
+        .project_plan
+        .concrete_fragments()
+        .iter()
+        .flat_map(|fragment| fragment.logical_stage.operators.clone())
+        .filter(|operator| Arc::ptr_eq(&operator.node, node))
+        .collect();
+    if matches.len() != 1 {
+        panic!("ValueError: Concrete output requires one exact logical operator.");
+    }
+    matches[0].clone()
+}
+
+/// py: `_project/project_ir_relational_properties.py:364` (`built` is keyed by output ref)
+pub fn _incoming(
+    verification: &ProjectIRVerificationResult,
+    node: &Arc<ProjectIRPlanNodeOccurrence>,
+    built: &HashMap<
+        Arc<crate::_project::project_ir::ProjectIROutputValueRef>,
+        Arc<ProjectIROutputRelationalProperties>,
+    >,
+) -> Option<Arc<ProjectIROutputRelationalProperties>> {
+    let plan = &verification.stage.project_plan;
+    let flows: Vec<_> = plan
+        .structural_stage
+        .uses
+        .iter()
+        .filter_map(|use_| match use_ {
+            ProjectIRStructuralUseOccurrence::ProjectIROperatorFlowUseOccurrence(flow)
+                if Arc::ptr_eq(&flow.slot.consumer, node) =>
+            {
+                Some(flow)
+            }
+            _ => None,
+        })
+        .collect();
+    if !flows.is_empty() {
+        if flows.len() != 1 {
+            panic!("ValueError: Unary operator requires one exact incoming flow.");
+        }
+        return built.get(&flows[0].output.r#ref).cloned();
+    }
+    let edges: Vec<_> = plan
+        .cross_relation_edges
+        .iter()
+        .filter(|edge| Arc::ptr_eq(&edge.input_slot.consumer, node))
+        .collect();
+    if !edges.is_empty() {
+        if edges.len() != 1 {
+            panic!("ValueError: Derived input requires one exact cross edge.");
+        }
+        return built.get(&edges[0].r#use.output.r#ref).cloned();
+    }
+    None
+}
+
+/// py: `_project/project_ir_relational_properties.py:394`
+pub fn _field_occurrences(
+    output: &ProjectIRRelationalRowOutput,
+) -> Vec<Arc<ProjectIROutputFieldOccurrence>> {
+    output
+        .row_fields()
+        .into_iter()
+        .enumerate()
+        .map(|(position, (evidence, effective_nullability))| {
+            Arc::new(ProjectIROutputFieldOccurrence {
+                output: output.clone(),
+                field_position: position as i64,
+                evidence,
+                effective_nullability,
+            })
+        })
+        .collect()
+}
+
+/// py: `_project/project_ir_relational_properties.py:405`. A nested relation has no
+/// equality, so it is in no value class and no key or FD names it (D-S04-3, AC-10).
+pub fn _singleton_classes(
+    output: &ProjectIRRelationalRowOutput,
+    fields: &[Arc<ProjectIROutputFieldOccurrence>],
+) -> Vec<ValueClass> {
+    fields
+        .iter()
+        .filter(|item| item.evidence.resolved_type.kind != ProjectResolvedTypeKind::NestedRelation)
+        .map(|item| ProjectIROutputValueClass::new(output, vec![item.clone()]))
+        .collect()
+}
+
+type Images = IndexMap<ValueClass, Option<ValueClass>>;
+
+/// py: `_project/project_ir_relational_properties.py:415`
+pub fn _preserving_classes(
+    incoming: &ProjectIROutputRelationalProperties,
+    output: &ProjectIRRelationalRowOutput,
+    fields: &[Arc<ProjectIROutputFieldOccurrence>],
+) -> (Vec<ValueClass>, Images) {
+    let mut classes = Vec::new();
+    let mut images = IndexMap::new();
+    let mut used = HashSet::new();
+    for old in &incoming.value_classes {
+        let members: Vec<_> = old
+            .members
+            .iter()
+            .filter_map(|member| fields.get(member.field_position as usize).cloned())
+            .collect();
+        if members.is_empty() {
+            images.insert(old.clone(), None);
+            continue;
+        }
+        used.extend(members.iter().map(|item| item.field_position));
+        let image = ProjectIROutputValueClass::new(output, members);
+        classes.push(image.clone());
+        images.insert(old.clone(), Some(image));
+    }
+    let rest: Vec<_> = fields
+        .iter()
+        .filter(|item| !used.contains(&item.field_position))
+        .cloned()
+        .collect();
+    classes.extend(_singleton_classes(output, &rest));
+    classes.sort_by_key(|item| item.first_position());
+    (classes, images)
+}
+
+/// py: `_project/project_ir_relational_properties.py:449`
+///
+/// The incoming field evidence a historical select item reads unchanged: its
+/// own field when the input already carries it (a grouped output), the field a
+/// name or dotted name reads, or the field a `let` name renames, as the
+/// current-input image reads it.
+pub fn historical_select_source(
+    ast: &Ast,
+    fact: &crate::_project::module_semantic_fact_preservation::ProjectModuleSelectFact,
+    semantic_facts: &crate::_project::module_semantic_fact_preservation::ProjectModuleRelationSemanticFacts,
+) -> Vec<Arc<ProjectRowField>> {
+    use crate::py::NameExprOrDottedNameExpr as Effective;
+    let mut sources: Vec<Arc<ProjectRowField>> = fact.field.iter().cloned().collect();
+    let expression = ast.get(fact.item).expression;
+    if !matches!(expression, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
+        || fact.references.len() != 1
+    {
+        return sources;
+    }
+    if let Some(input_field) = &fact.references[0].input_field {
+        sources.push(input_field.clone());
+        return sources;
+    }
+    let (Expr::NameExpr(name), Some(scope)) = (expression, &semantic_facts.let_scope_facts) else {
+        return sources;
+    };
+    let Some(schema) = &scope.input_schema else {
+        return sources;
+    };
+    let effective =
+        crate::_project::aggregate_grouped_clause_facts::_effective_field_let_expression(
+            ast,
+            name,
+            &scope.binding_expressions,
+            &Default::default(),
+        );
+    let target = match effective {
+        None => return sources,
+        Some(Effective::NameExpr(id)) if id == name => return sources,
+        Some(Effective::NameExpr(id)) => ast.get(id).name.clone(),
+        Some(Effective::DottedNameExpr(id)) => {
+            ast.get(id).parts.last().cloned().unwrap_or_default()
+        }
+    };
+    if let Some(target) = schema.fields.get(&target) {
+        sources.push(target.clone());
+    }
+    sources
+}
+
+/// py: `_project/project_ir_relational_properties.py:463`
+pub fn _projection_images(
+    ast: &Ast,
+    incoming: &ProjectIROutputRelationalProperties,
+    operator: &ProjectIRLogicalOperatorOccurrence,
+    output: &ProjectIRRelationalRowOutput,
+    fields: &[Arc<ProjectIROutputFieldOccurrence>],
+) -> (Vec<ValueClass>, Images) {
+    let mut source_classes: Vec<Option<ValueClass>> = vec![None; fields.len()];
+    for fact in &operator.evidence.select_facts {
+        let ordinal = fact.selected_output_ordinal as usize;
+        if ordinal >= fields.len() {
+            continue;
+        }
+        let sources = historical_select_source(ast, fact, &operator.evidence);
+        let matches: Vec<_> = incoming
+            .value_classes
+            .iter()
+            .filter(|old| {
+                old.members.iter().any(|member| {
+                    sources
+                        .iter()
+                        .any(|source| Arc::ptr_eq(source, &member.evidence))
+                })
+            })
+            .collect();
+        if matches.len() == 1 {
+            source_classes[ordinal] = Some(matches[0].clone());
+        }
+    }
+    _projection_classes_from_sources(incoming, output, fields, &source_classes)
+}
+
+/// py: `_project/project_ir_relational_properties.py:476`. Image exact direct sources;
+/// unassigned outputs remain singleton classes.
+pub fn _projection_classes_from_sources(
+    incoming: &ProjectIROutputRelationalProperties,
+    output: &ProjectIRRelationalRowOutput,
+    fields: &[Arc<ProjectIROutputFieldOccurrence>],
+    source_classes: &[Option<ValueClass>],
+) -> (Vec<ValueClass>, Images) {
+    if source_classes.len() != fields.len()
+        || source_classes
+            .iter()
+            .flatten()
+            .any(|source| !incoming.value_classes.contains(source))
+    {
+        panic!("ValueError: Projection sources require exact incoming value classes.");
+    }
+    let mut members_by_old: IndexMap<ValueClass, Vec<Arc<ProjectIROutputFieldOccurrence>>> =
+        incoming
+            .value_classes
+            .iter()
+            .map(|item| (item.clone(), Vec::new()))
+            .collect();
+    let mut assigned = HashSet::new();
+    for (member, source) in fields.iter().zip(source_classes) {
+        if let Some(source) = source {
+            members_by_old[source].push(member.clone());
+            assigned.insert(member.field_position);
+        }
+    }
+    let mut classes = Vec::new();
+    let mut images = IndexMap::new();
+    for old in &incoming.value_classes {
+        let members = members_by_old[old].clone();
+        if members.is_empty() {
+            images.insert(old.clone(), None);
+        } else {
+            let image = ProjectIROutputValueClass::new(output, members);
+            classes.push(image.clone());
+            images.insert(old.clone(), Some(image));
+        }
+    }
+    let rest: Vec<_> = fields
+        .iter()
+        .filter(|item| !assigned.contains(&item.field_position))
+        .cloned()
+        .collect();
+    classes.extend(_singleton_classes(output, &rest));
+    classes.sort_by_key(|item| item.first_position());
+    (classes, images)
+}
+
+/// py: `_project/project_ir_relational_properties.py:557`
+///
+/// The value classes and candidate keys of one grouped output. `members[i]`
+/// holds the outputs that select the i-th GROUP BY key, read from the GROUP BY
+/// items, never from the select list's order; None when an output selects no
+/// exact key. `key_inputs[i]` is the input value class that key is a
+/// one-to-one image of, or None, and `compared[i]` the one it compares itself,
+/// not through a closed form. `links` (`group_key_links`) gives, for each key,
+/// the first key that WHERE or HAVING makes it equal to and whether they fix
+/// its value. The outputs of equal keys are one value class; keys that are
+/// equal or images of one input class determine each other, and a fixed key
+/// needs no output: the groups are keyed by one selected class of each other
+/// such set, every choice a key up to 16, and by none when all are fixed, then
+/// first by all its GROUP BY keys too. An input key whose every class a
+/// selected GROUP BY key images is a key too, of its own strength. Each key is
+/// an alternative but those that stand for the keys `main` gave; past
+/// `GROUPED_KEY_CHOICES` choices only the first of the groups' and of each
+/// input key that is no alternative are keys.
+pub fn grouped_key_classes(
+    output: &ProjectIRRelationalRowOutput,
+    fields: &[Arc<ProjectIROutputFieldOccurrence>],
+    members: Option<&[Vec<Arc<ProjectIROutputFieldOccurrence>>]>,
+    key_inputs: &[Option<ValueClass>],
+    incoming: &ProjectIROutputRelationalProperties,
+    supports: &[ProjectIRSupport],
+    links: Option<(&[usize], &[bool])>,
+    compared: Option<&[Option<ValueClass>]>,
+) -> (Vec<ValueClass>, Vec<Arc<ProjectIROutputCandidateKey>>) {
+    let Some(members) = members else {
+        return (_singleton_classes(output, fields), Vec::new());
+    };
+    let all: Vec<_> = members.iter().flatten().collect();
+    let distinct: HashSet<*const ProjectIROutputFieldOccurrence> =
+        all.iter().map(|item| Arc::as_ptr(item)).collect();
+    if distinct.len() != all.len() {
+        return (_singleton_classes(output, fields), Vec::new());
+    }
+    let count = members.len();
+    let identity: Vec<usize> = (0..count).collect();
+    let unfixed = vec![false; count];
+    let (equal, constant) = links.unwrap_or((&identity, &unfixed));
+    let mut merged: IndexMap<usize, Vec<Arc<ProjectIROutputFieldOccurrence>>> = IndexMap::new();
+    for (index, group) in members.iter().enumerate() {
+        merged
+            .entry(equal[index])
+            .or_default()
+            .extend(group.iter().cloned());
+    }
+    let component: IndexMap<usize, Option<ValueClass>> = merged
+        .into_iter()
+        .map(|(index, group)| {
+            let class = (!group.is_empty()
+                && group[0].evidence.resolved_type.kind != ProjectResolvedTypeKind::NestedRelation)
+                .then(|| {
+                    let mut sorted = group.clone();
+                    sorted.sort_by_key(|item| item.field_position);
+                    ProjectIROutputValueClass::new(output, sorted)
+                });
+            (index, class)
+        })
+        .collect();
+    let key_classes: Vec<Option<ValueClass>> = (0..count)
+        .map(|index| component[&equal[index]].clone())
+        .collect();
+    let rest: Vec<_> = fields
+        .iter()
+        .filter(|item| !distinct.contains(&Arc::as_ptr(item)))
+        .cloned()
+        .collect();
+    let mut classes: Vec<ValueClass> = component.values().flatten().cloned().collect();
+    classes.extend(_singleton_classes(output, &rest));
+    classes.sort_by_key(|item| item.members[0].field_position);
+    let ordered = |chosen: &[ValueClass]| -> Vec<ValueClass> {
+        classes
+            .iter()
+            .filter(|item| chosen.iter().any(|c| Arc::ptr_eq(item, c)))
+            .cloned()
+            .collect()
+    };
+    let same = |left: &Option<ValueClass>, right: &Option<ValueClass>| match (left, right) {
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+        _ => false,
+    };
+    // Keys that are equal or images of one input class determine each other.
+    let mut parent: Vec<usize> = (0..count).collect();
+    let find = |parent: &[usize], mut index: usize| {
+        while parent[index] != index {
+            index = parent[index];
+        }
+        index
+    };
+    for index in 0..count {
+        for other in 0..index {
+            if equal[index] == equal[other] || same(&key_inputs[index], &key_inputs[other]) {
+                let (a, b) = (find(&parent, index), find(&parent, other));
+                parent[a] = b;
+            }
+        }
+    }
+    let mut units: IndexMap<usize, Vec<usize>> = IndexMap::new();
+    for index in 0..count {
+        units.entry(find(&parent, index)).or_default().push(index);
+    }
+    let options: Vec<Vec<ValueClass>> = units
+        .values()
+        .filter(|indices| !indices.iter().any(|index| constant[*index]))
+        .map(|indices| _distinct_classes(indices.iter().filter_map(|i| key_classes[*i].clone())))
+        .collect();
+    let selected: Vec<Option<ValueClass>> = (0..count)
+        .map(|i| {
+            if members[i].is_empty() {
+                None
+            } else {
+                key_classes[i].clone()
+            }
+        })
+        .collect();
+    let none = vec![None; count];
+    let compared = compared.filter(|items| !items.is_empty()).unwrap_or(&none);
+    let mut required: Vec<(Vec<ValueClass>, ProjectRowUniquenessStrength)> = Vec::new();
+    if count > 0 && selected.iter().all(Option::is_some) {
+        required.push((
+            _distinct_classes(selected.iter().flatten().cloned()),
+            ProjectRowUniquenessStrength::Strict,
+        ));
+    }
+    let mut groups: Vec<Vec<ValueClass>> =
+        if count > 0 && options.iter().all(|option| !option.is_empty()) {
+            _key_choices(&options)
+        } else {
+            Vec::new()
+        };
+    if groups.len() == 1 && groups[0].is_empty() && key_classes.iter().all(Option::is_some) {
+        // `()` hides no key: `main`'s, by every GROUP BY key, stays first beside it.
+        groups = vec![key_classes.iter().flatten().cloned().collect(), Vec::new()];
+    }
+    let mut imaged: Vec<(Arc<ProjectIROutputCandidateKey>, Vec<Vec<ValueClass>>)> = Vec::new();
+    for key in &incoming.keys {
+        // The image `main` gave, by the first selected key comparing each class.
+        let image: Vec<Option<ValueClass>> = key
+            .determinants
+            .iter()
+            .map(|determinant| {
+                selected
+                    .iter()
+                    .zip(compared)
+                    .find_map(|(item, source)| match (item, source) {
+                        (Some(item), Some(source)) if Arc::ptr_eq(source, determinant) => {
+                            Some(item.clone())
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        let image: Option<Vec<ValueClass>> = image.into_iter().collect();
+        if let Some(image) = &image
+            && !key.alternative
+        {
+            required.push((_distinct_classes(image.iter().cloned()), key.strength));
+        }
+        let images: Vec<Vec<ValueClass>> = key
+            .determinants
+            .iter()
+            .map(|determinant| {
+                _distinct_classes(key_classes.iter().zip(key_inputs).filter_map(
+                    |(item, source)| match (item, source) {
+                        (Some(item), Some(source)) if Arc::ptr_eq(source, determinant) => {
+                            Some(item.clone())
+                        }
+                        _ => None,
+                    },
+                ))
+            })
+            .collect();
+        let mut choices: Vec<Vec<ValueClass>> = Vec::new();
+        let candidates = image
+            .into_iter()
+            .chain(if images.iter().all(|item| !item.is_empty()) {
+                _key_choices(&images)
+            } else {
+                Vec::new()
+            });
+        for choice in candidates {
+            if !choices
+                .iter()
+                .any(|item| _same_class_sequence(item, &choice))
+            {
+                choices.push(choice);
+            }
+        }
+        if !choices.is_empty() {
+            imaged.push((key.clone(), choices));
+        }
+    }
+    // Past the budget only the first choices of the keys that stand for `main`'s.
+    if groups.len()
+        + imaged
+            .iter()
+            .map(|(_, choices)| choices.len())
+            .sum::<usize>()
+        > GROUPED_KEY_CHOICES
+    {
+        groups.truncate(1);
+        imaged = imaged
+            .into_iter()
+            .filter(|(key, _)| !key.alternative)
+            .map(|(key, mut choices)| {
+                choices.truncate(1);
+                (key, choices)
+            })
+            .collect();
+    }
+    let mut keys: Vec<Arc<ProjectIROutputCandidateKey>> = groups
+        .iter()
+        .map(|choice| {
+            ProjectIROutputCandidateKey::make_alt(
+                output,
+                ordered(choice),
+                ProjectRowUniquenessStrength::Strict,
+                supports.to_vec(),
+                true,
+            )
+        })
+        .collect();
+    for (key, choices) in &imaged {
+        for choice in choices {
+            let chosen = ordered(choice);
+            // Only a key that the groups' own key does not already give.
+            if keys.iter().any(|item| {
+                _same_class_set(&chosen, &item.determinants)
+                    && (item.strength == ProjectRowUniquenessStrength::Strict
+                        || item.strength == key.strength)
+            }) {
+                continue;
+            }
+            keys.push(ProjectIROutputCandidateKey::make_alt(
+                output,
+                chosen,
+                key.strength,
+                supports.to_vec(),
+                true,
+            ));
+        }
+    }
+    (classes, _frontier_with(&keys, Some(required)))
+}
+
+/// py: `_project/project_ir_relational_properties.py:746`: a JOIN pairs keys that are
+/// alternatives only while its pairs of keys number at most this.
+pub const JOIN_ALTERNATIVE_PAIRS: usize = 64;
+/// py: `_project/project_ir_relational_properties.py:749`: a grouping keys its groups by
+/// every choice only while the choices of all its keys number at most this.
+pub const GROUPED_KEY_CHOICES: usize = 64;
+
+/// `tuple(dict.fromkeys(items))` over value classes (each is equal only to itself).
+fn _distinct_classes(items: impl IntoIterator<Item = ValueClass>) -> Vec<ValueClass> {
+    let mut result: Vec<ValueClass> = Vec::new();
+    for item in items {
+        if !result.iter().any(|other| Arc::ptr_eq(other, &item)) {
+            result.push(item);
+        }
+    }
+    result
+}
+
+/// `left == right` over tuples of value classes.
+fn _same_class_sequence(left: &[ValueClass], right: &[ValueClass]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(a, b)| Arc::ptr_eq(a, b))
+}
+
+/// py: `_project/project_ir_relational_properties.py:753`
+///
+/// Every choice of one item of each option tuple, or, where there would be
+/// more than 16, only the choice of each tuple's first item: a key per choice
+/// would grow exponentially with the GROUP BY keys.
+pub fn _key_choices<T: Clone>(options: &[Vec<T>]) -> Vec<Vec<T>> {
+    // `prod` saturates: past 16 its exact value is never read.
+    if options
+        .iter()
+        .fold(1usize, |total, items| total.saturating_mul(items.len()))
+        > 16
+    {
+        return vec![options.iter().map(|items| items[0].clone()).collect()];
+    }
+    let mut result: Vec<Vec<T>> = vec![Vec::new()];
+    for items in options {
+        result = result
+            .into_iter()
+            .flat_map(|prefix| {
+                items.iter().map(move |item| {
+                    let mut choice = prefix.clone();
+                    choice.push(item.clone());
+                    choice
+                })
+            })
+            .collect();
+    }
+    result
+}
+
+/// py: `_project/project_ir_relational_properties.py:763`: `_frontier`'s test.
+pub fn _hides(
+    other: &ProjectIROutputCandidateKey,
+    fields: &[ValueClass],
+    strength: ProjectRowUniquenessStrength,
+) -> bool {
+    (!other.determinants.is_empty() || fields.is_empty())
+        && other
+            .determinants
+            .iter()
+            .all(|item| fields.iter().any(|field| Arc::ptr_eq(item, field)))
+        && (other.strength == ProjectRowUniquenessStrength::Strict || other.strength == strength)
+}
+
+/// `set(left) == set(right)` over value classes (identity).
+fn _same_class_set(left: &[ValueClass], right: &[ValueClass]) -> bool {
+    left.iter()
+        .all(|item| right.iter().any(|other| Arc::ptr_eq(item, other)))
+        && right
+            .iter()
+            .all(|item| left.iter().any(|other| Arc::ptr_eq(item, other)))
+}
+
+/// py: `_project/project_ir_relational_properties.py:775` with `required=None`.
+pub fn _frontier(
+    keys: &[Arc<ProjectIROutputCandidateKey>],
+) -> Vec<Arc<ProjectIROutputCandidateKey>> {
+    _frontier_with(keys, None)
+}
+
+/// py: `_project/project_ir_relational_properties.py:775`
+///
+/// The keys that no other key hides. For each key that `main` gave,
+/// `required` or else each of `keys` that is no alternative, from the
+/// smallest, one retained key that hides it is no alternative either.
+pub fn _frontier_with(
+    keys: &[Arc<ProjectIROutputCandidateKey>],
+    required: Option<Vec<(Vec<ValueClass>, ProjectRowUniquenessStrength)>>,
+) -> Vec<Arc<ProjectIROutputCandidateKey>> {
+    let mut merged: Vec<Arc<ProjectIROutputCandidateKey>> = Vec::new();
+    for key in keys {
+        let existing = merged.iter().position(|item| {
+            item.output.is(&key.output)
+                && _same_class_set(&item.determinants, &key.determinants)
+                && item.strength == key.strength
+        });
+        match existing {
+            None => merged.push(key.clone()),
+            Some(position) => {
+                let supports = merged[position]
+                    .supports
+                    .iter()
+                    .chain(&key.supports)
+                    .cloned()
+                    .collect();
+                merged[position] = ProjectIROutputCandidateKey::make_alt(
+                    &key.output,
+                    merged[position].determinants.clone(),
+                    key.strength,
+                    supports,
+                    merged[position].alternative && key.alternative,
+                );
+            }
+        }
+    }
+    let mut retained: Vec<Arc<ProjectIROutputCandidateKey>> = merged
+        .iter()
+        .enumerate()
+        .filter(|(position, key)| {
+            #[allow(clippy::mutable_key_type)] // value classes hash by identity; no lock is read
+            let fields: HashSet<_> = key.determinants.iter().collect();
+            !merged.iter().enumerate().any(|(other_position, other)| {
+                other_position != *position
+                    && other.output.is(&key.output)
+                    // The key of at most one row hides no other key: a
+                    // NULL-extending JOIN drops it and keeps the others.
+                    && (!other.determinants.is_empty() || fields.is_empty())
+                    && other.determinants.iter().all(|item| fields.contains(item))
+                    && (other.strength == ProjectRowUniquenessStrength::Strict
+                        || other.strength == key.strength)
+            })
+        })
+        .map(|(_, key)| key.clone())
+        .collect();
+    let mut required = required.unwrap_or_else(|| {
+        merged
+            .iter()
+            .filter(|key| !key.alternative && !retained.iter().any(|kept| Arc::ptr_eq(kept, key)))
+            .map(|key| {
+                (
+                    _distinct_classes(key.determinants.iter().cloned()),
+                    key.strength,
+                )
+            })
+            .collect()
+    });
+    required.sort_by_key(|(fields, _)| fields.len());
+    for (fields, strength) in &required {
+        let hiding: Vec<usize> = (0..retained.len())
+            .filter(|p| _hides(&retained[*p], fields, *strength))
+            .collect();
+        if !hiding.is_empty() && hiding.iter().all(|p| retained[*p].alternative) {
+            let mut key = (*retained[hiding[0]]).clone();
+            key.alternative = false;
+            retained[hiding[0]] = Arc::new(key);
+        }
+    }
+    retained
+}
+
+/// py: `_project/project_ir_relational_properties.py:550`
+pub fn _key_fds(
+    output: &ProjectIRRelationalRowOutput,
+    classes: &[ValueClass],
+    keys: &[Arc<ProjectIROutputCandidateKey>],
+    inherited: Vec<Arc<ProjectIROutputValueFD>>,
+) -> Vec<Arc<ProjectIROutputValueFD>> {
+    let mut facts = inherited;
+    for key in keys {
+        let dependents: Vec<_> = classes
+            .iter()
+            .filter(|item| !key.determinants.contains(item))
+            .cloned()
+            .collect();
+        if !dependents.is_empty() {
+            facts.push(ProjectIROutputValueFD::make(
+                output,
+                key.determinants.clone(),
+                dependents,
+                key.strength,
+                vec![ProjectIRSupport::Key(key.clone())],
+            ));
+        }
+    }
+    // Index by the exact merge identity; a merge keeps its first position.
+    let mut merged: IndexMap<
+        (
+            Vec<ValueClass>,
+            Vec<ValueClass>,
+            ProjectRowUniquenessStrength,
+        ),
+        Arc<ProjectIROutputValueFD>,
+    > = IndexMap::new();
+    for fact in facts {
+        let identity = (
+            fact.determinants.clone(),
+            fact.dependents.clone(),
+            fact.strength,
+        );
+        let value = match merged.get(&identity) {
+            None => fact,
+            Some(existing) => ProjectIROutputValueFD::make(
+                output,
+                fact.determinants.clone(),
+                fact.dependents.clone(),
+                fact.strength,
+                existing
+                    .supports
+                    .iter()
+                    .chain(&fact.supports)
+                    .cloned()
+                    .collect(),
+            ),
+        };
+        merged.insert(identity, value);
+    }
+    merged.into_values().collect()
+}
+
+/// py: `_project/project_ir_relational_properties.py:590`. Transfer keys and FDs once
+/// through an exact output-local class image.
+pub fn _image_keys_and_fds(
+    incoming: &ProjectIROutputRelationalProperties,
+    output: &ProjectIRRelationalRowOutput,
+    classes: &[ValueClass],
+    images: &Images,
+    support: Option<Witness>,
+    coalesced: bool,
+) -> (
+    Vec<Arc<ProjectIROutputCandidateKey>>,
+    Vec<Arc<ProjectIROutputValueFD>>,
+) {
+    if images.len() != incoming.value_classes.len()
+        || incoming
+            .value_classes
+            .iter()
+            .any(|item| !images.contains_key(item))
+        || images
+            .values()
+            .flatten()
+            .any(|image| !classes.contains(image))
+    {
+        panic!("ValueError: Relational property image requires exact class authority.");
+    }
+    let retained_support = |item: ProjectIRSupport| match &support {
+        Some(support) => vec![item, ProjectIRSupport::Opaque(support.clone())],
+        None => vec![item],
+    };
+    let mapped = |values: &[ValueClass]| -> Vec<ValueClass> {
+        let values: Vec<_> = values
+            .iter()
+            .filter_map(|value| images[value].clone())
+            .collect();
+        if coalesced {
+            classes
+                .iter()
+                .filter(|value| values.contains(value))
+                .cloned()
+                .collect()
+        } else {
+            values
+        }
+    };
+    let transferred: Vec<_> = incoming
+        .keys
+        .iter()
+        .filter(|key| key.determinants.iter().all(|item| images[item].is_some()))
+        .map(|key| {
+            let strict = key.determinants.iter().all(|item| {
+                images[item]
+                    .as_ref()
+                    .expect("filtered above")
+                    .members
+                    .iter()
+                    .all(|member| {
+                        member.effective_nullability == ProjectRowFieldNullability::NonNull
+                    })
+            });
+            ProjectIROutputCandidateKey::make_alt(
+                output,
+                mapped(&key.determinants),
+                if strict {
+                    ProjectRowUniquenessStrength::Strict
+                } else {
+                    key.strength
+                },
+                retained_support(ProjectIRSupport::Key(key.clone())),
+                key.alternative,
+            )
+        })
+        .collect();
+    let keys = _frontier(&transferred);
+    let mapped_fds: Vec<_> = incoming
+        .fds
+        .iter()
+        .filter(|fact| {
+            let determinants = mapped(&fact.determinants);
+            fact.determinants.iter().all(|item| images[item].is_some())
+                && mapped(&fact.dependents)
+                    .iter()
+                    .any(|item| !determinants.contains(item))
+        })
+        .map(|fact| {
+            let determinants = mapped(&fact.determinants);
+            let dependents = mapped(&fact.dependents)
+                .into_iter()
+                .filter(|item| !coalesced || !determinants.contains(item))
+                .collect();
+            ProjectIROutputValueFD::make(
+                output,
+                determinants,
+                dependents,
+                fact.strength,
+                retained_support(ProjectIRSupport::Fd(fact.clone())),
+            )
+        })
+        .collect();
+    let fds = _key_fds(output, classes, &keys, mapped_fds);
+    (keys, fds)
+}
+
+/// py: `_project/project_ir_relational_properties.py:668`
+pub fn _compile_output_fd_index(
+    output: &ProjectIRRelationalRowOutput,
+    universe: &[ValueClass],
+    facts: &[Arc<ProjectIROutputValueFD>],
+) -> Arc<ProjectIROutputFDIndex> {
+    let positions: IndexMap<ValueClass, i64> = universe
+        .iter()
+        .enumerate()
+        .map(|(position, item)| (item.clone(), position as i64))
+        .collect();
+    let rules = |strength| -> Vec<_> {
+        facts
+            .iter()
+            .filter(|fact| fact.strength == strength)
+            .map(|fact| {
+                Arc::new(ProjectIRCompiledOutputFDRule {
+                    fact: fact.clone(),
+                    lhs_mask: _sum_mask(&positions, &fact.determinants),
+                    rhs_mask: _sum_mask(&positions, &fact.dependents),
+                })
+            })
+            .collect()
+    };
+    let strict_rules = rules(ProjectRowUniquenessStrength::Strict);
+    let lax_rules = rules(ProjectRowUniquenessStrength::Lax);
+    // A carried bit past the universe (a repeated determinant) is skipped, as in Python.
+    let incidents = (0..universe.len())
+        .map(|position| {
+            strict_rules
+                .iter()
+                .enumerate()
+                .filter(|(_, rule)| rule.lhs_mask.has(position))
+                .map(|(rule_position, _)| rule_position as i64)
+                .collect()
+        })
+        .collect();
+    Arc::new(ProjectIROutputFDIndex {
+        output: output.clone(),
+        universe: universe.to_vec(),
+        facts: facts.to_vec(),
+        positions,
+        strict_rules,
+        lax_rules,
+        incidents,
+    })
+}
+
+/// The STRICT/indexed worklist shared by output-FD and grain closures (py: lines 732 and
+/// 1053): `(closure mask, [(rule position, derived positions)])`.
+fn _indexed_closure(
+    seed_positions: impl IntoIterator<Item = usize>,
+    seed_mask: &Mask,
+    rules: &[(&Mask, &Mask)],
+    incidents: &[Vec<i64>],
+    size: usize,
+    fire_empty: bool,
+) -> (Mask, Vec<(usize, Vec<usize>)>) {
+    let mut closure_mask = seed_mask.clone();
+    let mut unsatisfied: Vec<u32> = rules.iter().map(|(lhs, _)| lhs.count()).collect();
+    let mut pending: VecDeque<usize> = seed_positions.into_iter().collect();
+    // A rule with no determinant (the key of at most one row) always fires
+    // (the FD closure only).
+    let mut ready: BinaryHeap<Reverse<usize>> = (0..rules.len())
+        .filter(|position| fire_empty && unsatisfied[*position] == 0)
+        .map(Reverse)
+        .collect();
+    let mut fired = vec![false; rules.len()];
+    let mut witness = Vec::new();
+    loop {
+        while let Some(position) = pending.pop_front() {
+            for rule_position in &incidents[position] {
+                let rule_position = *rule_position as usize;
+                if fired[rule_position] {
+                    continue;
+                }
+                unsatisfied[rule_position] -= 1;
+                if unsatisfied[rule_position] == 0 {
+                    ready.push(Reverse(rule_position));
+                }
+            }
+        }
+        let Some(Reverse(rule_position)) = ready.pop() else {
+            break;
+        };
+        fired[rule_position] = true;
+        let new_mask = rules[rule_position].1.and_not(&closure_mask);
+        if new_mask.is_zero() {
+            continue;
+        }
+        closure_mask = closure_mask.or(&new_mask);
+        let derived: Vec<usize> = (0..size)
+            .filter(|position| new_mask.has(*position))
+            .collect();
+        pending.extend(derived.iter().copied());
+        witness.push((rule_position, derived));
+    }
+    (closure_mask, witness)
+}
+
+/// py: `_project/project_ir_relational_properties.py:732`
+pub fn strict_output_fd_closure(
+    index: &Arc<ProjectIROutputFDIndex>,
+    seed: &Arc<ProjectIROutputValueClassSet>,
+) -> Arc<ProjectIROutputStrictClosure> {
+    if !Arc::ptr_eq(&seed.index, index) {
+        panic!("ValueError: STRICT closure requires one exact output-local universe.");
+    }
+    let rules: Vec<_> = index
+        .strict_rules
+        .iter()
+        .map(|rule| (&rule.lhs_mask, &rule.rhs_mask))
+        .collect();
+    let (closure_mask, steps) = _indexed_closure(
+        seed.classes
+            .iter()
+            .map(|item| index.positions[item] as usize),
+        &seed.mask,
+        &rules,
+        &index.incidents,
+        index.universe.len(),
+        true,
+    );
+    let witness = steps
+        .into_iter()
+        .map(|(rule_position, derived)| {
+            Arc::new(ProjectIROutputFDProofStep {
+                fact: index.strict_rules[rule_position].fact.clone(),
+                derived: derived
+                    .into_iter()
+                    .map(|position| index.universe[position].clone())
+                    .collect(),
+            })
+        })
+        .collect();
+    let classes = ProjectIROutputValueClassSet::new(
+        index,
+        _selected(&index.universe, &closure_mask).cloned().collect(),
+    );
+    Arc::new(ProjectIROutputStrictClosure {
+        seed: seed.clone(),
+        classes,
+        witness,
+    })
+}
+
+/// py: `_project/project_ir_relational_properties.py:772`
+pub fn strictly_determines_output(
+    index: &Arc<ProjectIROutputFDIndex>,
+    seed: &Arc<ProjectIROutputValueClassSet>,
+    requested: &Arc<ProjectIROutputValueClassSet>,
+) -> Arc<ProjectIROutputDeterminationResult> {
+    if !Arc::ptr_eq(&seed.index, index) || !Arc::ptr_eq(&requested.index, index) {
+        panic!("ValueError: Determination requires one exact output-local universe.");
+    }
+    let closure = strict_output_fd_closure(index, seed);
+    let status = if closure.classes.mask.covers(&requested.mask) {
+        ProjectIROutputDeterminationStatus::Proven
+    } else {
+        ProjectIROutputDeterminationStatus::NotProven
+    };
+    Arc::new(ProjectIROutputDeterminationResult {
+        seed: seed.clone(),
+        requested: requested.clone(),
+        closure,
+        status,
+    })
+}
+
+/// py: `_project/project_ir_relational_properties.py:789`
+pub fn _source_seed(
+    origins: &Arc<ProjectGrainOriginSet>,
+    output: &ProjectIRRelationalRowOutput,
+    classes: &[ValueClass],
+) -> (
+    Vec<Arc<ProjectIROutputCandidateKey>>,
+    Arc<ProjectIRProvidedIntrinsicGrain>,
+) {
+    let owner = output.relation().identity.clone();
+    let matches: Vec<_> = origins
+        .source_origins
+        .iter()
+        .filter(|origin| origin.identity.owner == owner)
+        .collect();
+    if matches.len() != 1 {
+        panic!("ValueError: Source output requires one exact grain origin.");
+    }
+    let origin = matches[0];
+    let keys = origins
+        .value_fds
+        .row_keys
+        .candidate_keys
+        .iter()
+        .filter(|key| key.identity.owner == owner)
+        .map(|key| {
+            ProjectIROutputCandidateKey::make(
+                output,
+                key.identity
+                    .determinants
+                    .iter()
+                    .map(|item| classes[item.field_position as usize].clone())
+                    .collect(),
+                key.identity.strength,
+                vec![ProjectIRSupport::CandidateKeyFact(key.clone())],
+            )
+        })
+        .collect();
+    let factors = origin.basis.universe.factors.clone();
+    let grain = ProjectIRProvidedIntrinsicGrain::make(
+        output,
+        origin.basis.state,
+        factors.clone(),
+        factors.iter().map(|item| item.identity.clone()).collect(),
+        origin.basis.dependencies.clone(),
+        origins.clone(),
+        Witness::of(origin),
+    );
+    (keys, grain)
+}
+
+/// py: `_project/project_ir_relational_properties.py:825`
+/// `key.item` of one GROUP BY key fact.
+pub fn group_key_item(
+    key: &crate::_project::aggregate_grouped_schema::ProjectAnyGroupKeyFact,
+) -> pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::GroupByItem> {
+    use crate::_project::aggregate_grouped_schema::ProjectAnyGroupKeyFact as Key;
+    match key {
+        Key::ProjectGroupKeyFact(fact) => fact.item,
+        Key::ProjectComputedGroupKeyFact(fact) => fact.item,
+    }
+}
+
+/// py: `_project/project_ir_relational_properties.py:935`
+///
+/// Each GROUP BY key's selected outputs, the input class it is a one-to-one
+/// image of, its links and the input class it compares, read from the grouped
+/// finalization's projections as the query-block IR reads them; no members
+/// when an output selects no exact key.
+pub fn _group_key_members(
+    ast: &Ast,
+    context: &crate::_project::project_ir_evaluation_context::ProjectIRAggregateEvaluationContext,
+    fields: &[Arc<ProjectIROutputFieldOccurrence>],
+    incoming: &ProjectIROutputRelationalProperties,
+) -> (
+    Option<Vec<Vec<Arc<ProjectIROutputFieldOccurrence>>>>,
+    Vec<Option<ValueClass>>,
+    (Vec<usize>, Vec<bool>),
+    Vec<Option<ValueClass>>,
+) {
+    use crate::_project::aggregate_grouped_clause_facts::ProjectRelationClauseDependencyKind as Kind;
+    use crate::py::ProjectAnyGroupKeyFactOrSelectItem as Target;
+    let readiness = &context.readiness;
+    let keys: Vec<_> = readiness
+        .dependency_facts
+        .iter()
+        .filter(|fact| fact.kind == Kind::GroupKeyInput)
+        .map(|fact| match &fact.target_occurrence {
+            Target::ProjectAnyGroupKeyFact(key) => key.clone(),
+            Target::SelectItem(_) => {
+                panic!("AttributeError: 'SelectItem' object has no attribute 'key_field'")
+            }
+        })
+        .collect();
+    let (sources, equal, constant) =
+        crate::_project::aggregate_grouped_clause_facts::group_key_links(
+            ast,
+            readiness,
+            context.semantic_facts.let_scope_facts.as_deref(),
+        );
+    let input_class = |evidence: &Arc<crate::_project::model::ProjectRowField>| {
+        incoming
+            .value_classes
+            .iter()
+            .find(|item| {
+                item.members
+                    .iter()
+                    .any(|member| Arc::ptr_eq(&member.evidence, evidence))
+            })
+            .cloned()
+    };
+    let key_inputs: Vec<Option<ValueClass>> = sources
+        .iter()
+        .map(|source| source.as_ref().and_then(input_class))
+        .collect();
+    let compared: Vec<Option<ValueClass>> = keys
+        .iter()
+        .map(|key| input_class(&key.key_field()))
+        .collect();
+    let mut members: Vec<Vec<Arc<ProjectIROutputFieldOccurrence>>> = vec![Vec::new(); keys.len()];
+    for member in fields {
+        if member.evidence.result_role != crate::_project::model::ProjectRowResultRole::GroupKey {
+            continue;
+        }
+        let items: Vec<_> = context
+            .semantic_facts
+            .select_facts
+            .iter()
+            .filter(|fact| {
+                fact.field
+                    .as_ref()
+                    .is_some_and(|field| Arc::ptr_eq(field, &member.evidence))
+            })
+            .map(|fact| fact.item)
+            .collect();
+        let projected: Vec<_> = readiness
+            .finalization
+            .group_projections
+            .iter()
+            .filter(|(item, _)| items.len() == 1 && *item == items[0])
+            .map(|(_, key)| key)
+            .collect();
+        let index: Vec<usize> = keys
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| {
+                projected.len() == 1
+                    && group_key_item(key) == group_key_item(projected[0])
+                    && Arc::ptr_eq(&key.key_field(), &projected[0].key_field())
+            })
+            .map(|(position, _)| position)
+            .collect();
+        if index.len() != 1 {
+            return (None, key_inputs, (equal, constant), compared);
+        }
+        members[index[0]].push(member.clone());
+    }
+    (Some(members), key_inputs, (equal, constant), compared)
+}
+
+pub fn build_project_ir_relational_property_stage(
+    ast: &Ast,
+    origins: &Arc<ProjectGrainOriginSet>,
+    verification: &Arc<ProjectIRVerificationResult>,
+) -> Arc<ProjectIRRelationalPropertyStage> {
+    let order = derive_project_ir_topological_order(verification);
+    if !Arc::ptr_eq(&origins.evaluation, &verification.stage) {
+        panic!("ValueError: Relational construction requires exact shared roots.");
+    }
+    let origin_set: Arc<dyn ProjectGrainOriginAuthority> = origins.clone();
+    let mut built = HashMap::new();
+    let mut values = Vec::new();
+    for node in &order {
+        let row_output = _row_output(verification, node);
+        let output = ProjectIRRelationalRowOutput::ProjectIRRelationRowOutput(row_output.clone());
+        let operator = _operator(verification, node);
+        let fields = _field_occurrences(&output);
+        let incoming = _incoming(verification, node, &built);
+        let (classes, keys, fds, grain) = match &incoming {
+            None => {
+                let classes = _singleton_classes(&output, &fields);
+                let (keys, grain) = _source_seed(origins, &output, &classes);
+                let fds = _key_fds(&output, &classes, &keys, Vec::new());
+                (classes, keys, fds, grain)
+            }
+            Some(incoming) if operator.kind == ProjectIRLogicalOperatorKind::GroupAggregate => {
+                let context = verification
+                    .stage
+                    .aggregate_contexts
+                    .iter()
+                    .find(|item| Arc::ptr_eq(&item.operator, &operator))
+                    .expect("StopIteration");
+                let origin = origins
+                    .aggregate_origins
+                    .iter()
+                    .find(|item| item.identity.operator.as_ref() == Some(&operator.node.r#ref))
+                    .expect("StopIteration");
+                let mut dependencies = incoming.grain.dependencies.clone();
+                let factors: Vec<_> = incoming
+                    .grain
+                    .factors
+                    .iter()
+                    .chain(&origin.basis.universe.factors)
+                    .cloned()
+                    .collect();
+                let (classes, active, keys, state) = if context.group_keys.is_empty() {
+                    (
+                        _singleton_classes(&output, &fields),
+                        Vec::new(),
+                        Vec::new(),
+                        ProjectGrainBasisState::Global,
+                    )
+                } else {
+                    let active: Vec<_> = origin
+                        .basis
+                        .universe
+                        .factors
+                        .iter()
+                        .map(|item| item.identity.clone())
+                        .collect();
+                    // An input with no active grain factors, such as one global aggregate row,
+                    // gives no dependency either way.
+                    if !incoming.grain.active.is_empty() {
+                        dependencies.push(_dependency(&incoming.grain.active, &active));
+                    }
+                    let group_fields: Vec<_> = context
+                        .semantic_facts
+                        .clause_dependencies
+                        .iter()
+                        .filter(|fact| fact.role.value() == "group_key")
+                        .flat_map(|fact| fact.target_fields.iter())
+                        .collect();
+                    if !incoming.grain.active.is_empty()
+                        && incoming.keys.iter().any(|key| {
+                            key.strength == ProjectRowUniquenessStrength::Strict
+                                && key.determinants.iter().all(|determinant| {
+                                    group_fields.iter().any(|target| {
+                                        determinant
+                                            .members
+                                            .iter()
+                                            .any(|member| Arc::ptr_eq(target, &member.evidence))
+                                    })
+                                })
+                        })
+                    {
+                        dependencies.push(_dependency(&active, &incoming.grain.active));
+                    }
+                    let (members, key_inputs, links, compared) =
+                        _group_key_members(ast, context, &fields, incoming);
+                    let (classes, keys) = grouped_key_classes(
+                        &output,
+                        &fields,
+                        members.as_deref(),
+                        &key_inputs,
+                        incoming,
+                        &[
+                            ProjectIRSupport::GroupedContext(context.clone()),
+                            ProjectIRSupport::Opaque(Witness::of(origin)),
+                        ],
+                        Some((&links.0, &links.1)),
+                        Some(&compared),
+                    );
+                    (classes, active, keys, ProjectGrainBasisState::Factorized)
+                };
+                let grain = ProjectIRProvidedIntrinsicGrain::make(
+                    &output,
+                    state,
+                    factors,
+                    active,
+                    dependencies,
+                    origin_set.clone(),
+                    Witness::Tuple(vec![
+                        Witness::of(&incoming.grain),
+                        Witness::Record(context.clone()),
+                        Witness::of(origin),
+                    ]),
+                );
+                let fds = _key_fds(&output, &classes, &keys, Vec::new());
+                (classes, keys, fds, grain)
+            }
+            Some(incoming) => {
+                let (classes, images) =
+                    if operator.kind == ProjectIRLogicalOperatorKind::FinalProjection {
+                        _projection_images(ast, incoming, &operator, &output, &fields)
+                    } else {
+                        _preserving_classes(incoming, &output, &fields)
+                    };
+                let (keys, fds) =
+                    _image_keys_and_fds(incoming, &output, &classes, &images, None, false);
+                let grain = ProjectIRProvidedIntrinsicGrain::make(
+                    &output,
+                    incoming.grain.state,
+                    incoming.grain.factors.clone(),
+                    incoming.grain.active.clone(),
+                    incoming.grain.dependencies.clone(),
+                    origin_set.clone(),
+                    Witness::Tuple(vec![Witness::of(&incoming.grain), Witness::of(&operator)]),
+                );
+                (classes, keys, fds, grain)
+            }
+        };
+        let mut item =
+            ProjectIROutputRelationalProperties::make(&output, fields, classes, keys, fds, grain);
+        if incoming.is_some()
+            && operator.kind == ProjectIRLogicalOperatorKind::Limit
+            && limit_at_most_one(ast, &operator.evidence.owner)
+        {
+            item = with_at_most_one_row(&item, ProjectIRSupport::Opaque(Witness::of(&operator)));
+        }
+        if operator.kind == ProjectIRLogicalOperatorKind::RowFilter {
+            let evidence = &operator.evidence;
+            item = with_where_fixed(
+                ast,
+                &item,
+                &evidence.owner,
+                evidence.let_scope_facts.as_deref(),
+                ProjectIRSupport::Opaque(Witness::of(&operator)),
+            );
+        }
+        built.insert(row_output.occurrence.r#ref.clone(), item.clone());
+        values.push(item);
+    }
+    Arc::new(ProjectIRRelationalPropertyStage {
+        origins: origins.clone(),
+        verification: verification.clone(),
+        outputs: values,
+    })
+}
+
+fn _dependency(
+    determinants: &[ProjectGrainFactorIdentity],
+    dependents: &[ProjectGrainFactorIdentity],
+) -> Arc<ProjectGrainDependencyFact> {
+    let fact = ProjectGrainDependencyFact {
+        determinants: determinants.to_vec(),
+        dependents: dependents.to_vec(),
+    };
+    fact.__post_init__();
+    Arc::new(fact)
+}
+/// py: `_project/project_ir_relational_properties.py:964`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectIRGrainDirectionStatus {
+    /// `PROVEN`
+    Proven,
+    /// `NOT_PROVEN`
+    NotProven,
+}
+impl ProjectIRGrainDirectionStatus {
+    pub const ALL: &'static [Self] = &[Self::Proven, Self::NotProven];
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::Proven => "proven",
+            Self::NotProven => "not_proven",
+        }
+    }
+}
+impl PartialOrd for ProjectIRGrainDirectionStatus {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ProjectIRGrainDirectionStatus {
+    /// A StrEnum orders as its str value.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.value().cmp(other.value())
+    }
+}
+
+/// py: `_project/project_ir_relational_properties.py:1011`
+#[derive(Clone)]
+pub struct ProjectIRCompiledGrainComparisonRule {
+    pub fact: Arc<ProjectGrainDependencyFact>,
+    pub lhs_mask: Mask,
+    pub rhs_mask: Mask,
+}
+crate::_project::project_ir::py_eq!(ProjectIRCompiledGrainComparisonRule; lhs_mask, rhs_mask);
+
+/// py: `_project/project_ir_relational_properties.py:1018`
+#[derive(Clone)]
+pub struct ProjectIRGrainComparisonDomain {
+    pub factors: Vec<ProjectGrainFactorIdentity>,
+    pub facts: Vec<Arc<ProjectGrainDependencyFact>>,
+    pub positions: IndexMap<ProjectGrainFactorIdentity, i64>,
+    pub rules: Vec<Arc<ProjectIRCompiledGrainComparisonRule>>,
+    pub incidents: Vec<Vec<i64>>,
+}
+crate::_project::project_ir::py_eq!(ProjectIRGrainComparisonDomain; factors, facts, rules, incidents);
+
+fn _factor_sum(
+    positions: &IndexMap<ProjectGrainFactorIdentity, i64>,
+    items: &[ProjectGrainFactorIdentity],
+) -> Mask {
+    items.iter().fold(Mask::default(), |mask, item| {
+        let Some(position) = positions.get(item) else {
+            panic!("ValueError: Comparison factor set requires its exact domain.");
+        };
+        mask.add(&Mask::bit(*position as usize))
+    })
+}
+
+/// py: `_project/project_ir_relational_properties.py:1068`
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProjectIRGrainComparisonFactorSet {
+    pub domain: Arc<ProjectIRGrainComparisonDomain>,
+    pub factors: Vec<ProjectGrainFactorIdentity>,
+    pub mask: Mask,
+}
+impl ProjectIRGrainComparisonFactorSet {
+    /// py: line 1074 (`mask` is derived, `init=False`)
+    pub fn new(
+        domain: &Arc<ProjectIRGrainComparisonDomain>,
+        factors: Vec<ProjectGrainFactorIdentity>,
+    ) -> Arc<Self> {
+        let mask = _factor_sum(&domain.positions, &factors);
+        if !_selected(&domain.factors, &mask).eq(factors.iter()) {
+            panic!("ValueError: Comparison factor set must follow domain order.");
+        }
+        Arc::new(Self {
+            domain: domain.clone(),
+            factors,
+            mask,
+        })
+    }
+}
+
+/// py: `_project/project_ir_relational_properties.py:1088`
+#[derive(Clone)]
+pub struct ProjectIRGrainProofStep {
+    pub fact: Arc<ProjectGrainDependencyFact>,
+    pub derived: Vec<ProjectGrainFactorIdentity>,
+}
+crate::_project::project_ir::py_eq!(ProjectIRGrainProofStep; derived);
+
+/// py: `_project/project_ir_relational_properties.py:1094`
+pub fn _indexed_grain_closure(
+    domain: &ProjectIRGrainComparisonDomain,
+    seed_mask: &Mask,
+) -> (Mask, Vec<Arc<ProjectIRGrainProofStep>>) {
+    let rules: Vec<_> = domain
+        .rules
+        .iter()
+        .map(|rule| (&rule.lhs_mask, &rule.rhs_mask))
+        .collect();
+    let size = domain.factors.len();
+    let (closure_mask, steps) = _indexed_closure(
+        (0..size).filter(|position| seed_mask.has(*position)),
+        seed_mask,
+        &rules,
+        &domain.incidents,
+        size,
+        false,
+    );
+    let witness = steps
+        .into_iter()
+        .map(|(rule_position, derived)| {
+            Arc::new(ProjectIRGrainProofStep {
+                fact: domain.rules[rule_position].fact.clone(),
+                derived: derived
+                    .into_iter()
+                    .map(|position| domain.factors[position].clone())
+                    .collect(),
+            })
+        })
+        .collect();
+    (closure_mask, witness)
+}
+
+/// py: `_project/project_ir_relational_properties.py:1130`
+#[derive(Clone)]
+pub struct ProjectIRGrainDirectionalDetermination {
+    pub source: Arc<ProjectIRProvidedIntrinsicGrain>,
+    pub target: Arc<ProjectIRProvidedIntrinsicGrain>,
+    pub seed: Arc<ProjectIRGrainComparisonFactorSet>,
+    pub requested: Arc<ProjectIRGrainComparisonFactorSet>,
+    pub closure: Arc<ProjectIRGrainComparisonFactorSet>,
+    pub witness: Vec<Arc<ProjectIRGrainProofStep>>,
+    pub status: ProjectIRGrainDirectionStatus,
+}
+crate::_project::project_ir::py_eq!(
+    ProjectIRGrainDirectionalDetermination; seed, requested, closure, witness, status
+);
+
+/// py: `_project/project_ir_relational_properties.py:1164`
+pub fn _comparison_domain(
+    left: &ProjectIRProvidedIntrinsicGrain,
+    right: &ProjectIRProvidedIntrinsicGrain,
+) -> Arc<ProjectIRGrainComparisonDomain> {
+    let mut factors: Vec<ProjectGrainFactorIdentity> = Vec::new();
+    for factor in left.factors.iter().chain(&right.factors) {
+        if !factors.contains(&factor.identity) {
+            factors.push(factor.identity.clone());
+        }
+    }
+    let mut facts: Vec<Arc<ProjectGrainDependencyFact>> = Vec::new();
+    for fact in left.dependencies.iter().chain(&right.dependencies) {
+        if !facts.iter().any(|retained| Arc::ptr_eq(retained, fact)) {
+            facts.push(fact.clone());
+        }
+        for factor in fact.determinants.iter().chain(&fact.dependents) {
+            if !factors.contains(factor) {
+                factors.push(factor.clone());
+            }
+        }
+    }
+    let positions: IndexMap<_, _> = factors
+        .iter()
+        .enumerate()
+        .map(|(position, factor)| (factor.clone(), position as i64))
+        .collect();
+    let rules: Vec<_> = facts
+        .iter()
+        .map(|fact| {
+            Arc::new(ProjectIRCompiledGrainComparisonRule {
+                fact: fact.clone(),
+                lhs_mask: _factor_sum(&positions, &fact.determinants),
+                rhs_mask: _factor_sum(&positions, &fact.dependents),
+            })
+        })
+        .collect();
+    let incidents = (0..factors.len())
+        .map(|position| {
+            rules
+                .iter()
+                .enumerate()
+                .filter(|(_, rule)| rule.lhs_mask.has(position))
+                .map(|(rule_position, _)| rule_position as i64)
+                .collect()
+        })
+        .collect();
+    Arc::new(ProjectIRGrainComparisonDomain {
+        factors,
+        facts,
+        positions,
+        rules,
+        incidents,
+    })
+}
+
+/// py: `_project/project_ir_relational_properties.py:1203`
+pub fn _direction(
+    domain: &Arc<ProjectIRGrainComparisonDomain>,
+    source: &Arc<ProjectIRProvidedIntrinsicGrain>,
+    target: &Arc<ProjectIRProvidedIntrinsicGrain>,
+) -> Arc<ProjectIRGrainDirectionalDetermination> {
+    let within = |active: &[ProjectGrainFactorIdentity]| -> Vec<_> {
+        domain
+            .factors
+            .iter()
+            .filter(|factor| active.contains(factor))
+            .cloned()
+            .collect()
+    };
+    let seed = ProjectIRGrainComparisonFactorSet::new(domain, within(&source.active));
+    let requested = ProjectIRGrainComparisonFactorSet::new(domain, within(&target.active));
+    let (closure_mask, witness) = if requested.mask.is_zero() {
+        (seed.mask.clone(), Vec::new())
+    } else {
+        _indexed_grain_closure(domain, &seed.mask)
+    };
+    let closure = ProjectIRGrainComparisonFactorSet::new(
+        domain,
+        _selected(&domain.factors, &closure_mask).cloned().collect(),
+    );
+    let status = if closure.mask.covers(&requested.mask) {
+        ProjectIRGrainDirectionStatus::Proven
+    } else {
+        ProjectIRGrainDirectionStatus::NotProven
+    };
+    Arc::new(ProjectIRGrainDirectionalDetermination {
+        source: source.clone(),
+        target: target.clone(),
+        seed,
+        requested,
+        closure,
+        witness,
+        status,
+    })
+}
+
+/// py: `_project/project_ir_relational_properties.py:1243`
+#[derive(Clone)]
+pub struct ProjectIRGrainComparison {
+    pub left: Arc<ProjectIRProvidedIntrinsicGrain>,
+    pub right: Arc<ProjectIRProvidedIntrinsicGrain>,
+    pub domain: Arc<ProjectIRGrainComparisonDomain>,
+    pub left_to_right: Arc<ProjectIRGrainDirectionalDetermination>,
+    pub right_to_left: Arc<ProjectIRGrainDirectionalDetermination>,
+    pub status: ProjectIRGrainComparisonStatus,
+}
+crate::_project::project_ir::py_eq!(
+    ProjectIRGrainComparison; left, right, domain, left_to_right, right_to_left, status
+);
+
+/// py: `_project/project_ir_relational_properties.py:1284`
+pub fn compare_project_ir_grain(
+    left: &Arc<ProjectIRProvidedIntrinsicGrain>,
+    right: &Arc<ProjectIRProvidedIntrinsicGrain>,
+) -> Arc<ProjectIRGrainComparison> {
+    use ProjectIRGrainDirectionStatus::{NotProven, Proven};
+    let domain = _comparison_domain(left, right);
+    let left_to_right = _direction(&domain, left, right);
+    let right_to_left = _direction(&domain, right, left);
+    let status = match (left_to_right.status, right_to_left.status) {
+        (Proven, Proven) => ProjectIRGrainComparisonStatus::Equal,
+        (Proven, NotProven) => ProjectIRGrainComparisonStatus::LeftFiner,
+        (NotProven, Proven) => ProjectIRGrainComparisonStatus::RightFiner,
+        (NotProven, NotProven) => ProjectIRGrainComparisonStatus::Incomparable,
+    };
+    Arc::new(ProjectIRGrainComparison {
+        left: left.clone(),
+        right: right.clone(),
+        domain,
+        left_to_right,
+        right_to_left,
+        status,
+    })
+}
+
+/// py: `_project/project_ir_relational_properties.py:1307`. Exact positional subset images in
+/// the existing property kernel.
+pub fn transfer_set_properties(
+    ast: &Ast,
+    output: &ProjectIRRelationalRowOutput,
+    inputs: &[Arc<ProjectIROutputRelationalProperties>],
+    origin: &Arc<ProjectSetGrainOrigin>,
+) -> Arc<ProjectIROutputRelationalProperties> {
+    let fields = _field_occurrences(output);
+    let operation = &origin.witness;
+    let pietto_ast::ast_nodes::Definition::SetRelationDef(definition) = (match &operation
+        .owner
+        .definition
+    {
+        crate::py::DefinitionOrValuesRelationDefEtcab6652::Definition(definition) => *definition,
+        _ => panic!("ValueError: Set property transfer requires every exact positional input."),
+    }) else {
+        panic!("ValueError: Set property transfer requires every exact positional input.");
+    };
+    if inputs.len() != operation.uses.len()
+        || inputs.iter().any(|item| item.fields.len() != fields.len())
+    {
+        panic!("ValueError: Set property transfer requires every exact positional input.");
+    }
+    let kind = ast.get(ast.get(definition).body).kind;
+    transfer_resolved_set_properties(
+        output,
+        inputs,
+        origin.clone(),
+        origin
+            .factor
+            .clone()
+            .map(ProjectGrainFactorIdentity::ProjectSetGrainFactorIdentity),
+        kind,
+        Witness::of(operation),
+        operation.uses.iter().map(Witness::of).collect(),
+        Some(fields),
+        origin.factor.is_none().then(|| {
+            ProjectGrainFactorIdentity::ProjectSetGrainFactorIdentity(Arc::new(
+                crate::_project::project_grain::ProjectSetGrainFactorIdentity {
+                    origin: Arc::downgrade(origin),
+                    owner: crate::_project::module_attribution::_declaration_identity(
+                        &operation.owner,
+                    ),
+                    kind: crate::_project::project_grain::ProjectGrainFactorKind::SetDomain,
+                },
+            ))
+        }),
+        kind != SetOperationKind::Except
+            || !reads_capturing_limit(
+                ast,
+                &operation.uses[0].authority.owner,
+                &operation.uses[0].authority.completion,
+            ),
+    )
+}
+
+/// py: `_project/project_ir_relational_properties.py:1490`. The same positional key/FD/grain
+/// kernel after resolved SET admission; `origin` is the origin authority, `factor` its
+/// `origin.factor`. An INTERSECT or EXCEPT ALL keeps its left input's grain when a strict key
+/// identifies each left row. Without one, which of two equal left rows survives is no fact, so
+/// its rows are their own domain (`subset_factor`), as a UNION ALL's are. `repeatable` says
+/// whether two reads of the left input give the same rows.
+#[allow(clippy::too_many_arguments)] // Python's keyword arguments
+pub fn transfer_resolved_set_properties(
+    output: &ProjectIRRelationalRowOutput,
+    inputs: &[Arc<ProjectIROutputRelationalProperties>],
+    origin: Arc<dyn ProjectGrainOriginAuthority>,
+    factor: Option<ProjectGrainFactorIdentity>,
+    kind: SetOperationKind,
+    operation: Witness,
+    uses: Vec<Witness>,
+    fields: Option<Vec<Arc<ProjectIROutputFieldOccurrence>>>,
+    subset_factor: Option<ProjectGrainFactorIdentity>,
+    repeatable: bool,
+) -> Arc<ProjectIROutputRelationalProperties> {
+    let fields = fields.unwrap_or_else(|| _field_occurrences(output));
+    if inputs.len() != uses.len() || inputs.iter().any(|item| item.fields.len() != fields.len()) {
+        panic!("ValueError: Set property transfer requires every exact positional input.");
+    }
+    let subsets: &[Arc<ProjectIROutputRelationalProperties>] = match kind {
+        SetOperationKind::Union => &[],
+        SetOperationKind::Intersect => inputs,
+        _ => &inputs[..1],
+    };
+    // Merge only value-class images guaranteed by the retained subset inputs.
+    let mut groups: Vec<HashSet<i64>> = (0..fields.len() as i64)
+        .map(|i| HashSet::from([i]))
+        .collect();
+    for incoming in subsets {
+        for value in &incoming.value_classes {
+            let positions: HashSet<i64> = value
+                .members
+                .iter()
+                .map(|member| member.field_position)
+                .collect();
+            let (overlaps, rest): (Vec<_>, Vec<_>) = groups
+                .into_iter()
+                .partition(|group| !group.is_disjoint(&positions));
+            groups = rest;
+            groups.push(overlaps.into_iter().flatten().collect());
+        }
+    }
+    groups.sort_by_key(|group| group.iter().min().copied());
+    let classes: Vec<ValueClass> = groups
+        .iter()
+        .map(|group| {
+            ProjectIROutputValueClass::new(
+                output,
+                fields
+                    .iter()
+                    .filter(|field| group.contains(&field.field_position))
+                    .cloned()
+                    .collect(),
+            )
+        })
+        .collect();
+    let mut keys = Vec::new();
+    let mut fds = Vec::new();
+    for (ordinal, incoming) in subsets.iter().enumerate() {
+        let images: Images = incoming
+            .value_classes
+            .iter()
+            .map(|old| {
+                let position = old.members[0].field_position;
+                let image = classes
+                    .iter()
+                    .find(|group| {
+                        group
+                            .members
+                            .iter()
+                            .any(|member| member.field_position == position)
+                    })
+                    .expect("StopIteration")
+                    .clone();
+                (old.clone(), Some(image))
+            })
+            .collect();
+        // One anchor, which a portable plan encodes; the use names its operation.
+        let support = uses[ordinal].clone();
+        let (mapped_keys, mapped_fds) =
+            _image_keys_and_fds(incoming, output, &classes, &images, Some(support), true);
+        keys.extend(mapped_keys);
+        fds.extend(mapped_fds);
+    }
+    let retained_keys = _frontier(&keys);
+    let retained_fds = _key_fds(output, &classes, &retained_keys, fds);
+    let left = &inputs[0].grain;
+    let grain = if let Some(factor) = factor {
+        ProjectIRProvidedIntrinsicGrain::make(
+            output,
+            ProjectGrainBasisState::Factorized,
+            vec![Arc::new(ProjectGrainDomainFactor {
+                identity: factor.clone(),
+            })],
+            vec![factor],
+            Vec::new(),
+            origin,
+            operation.clone(),
+        )
+    } else if left.state == ProjectGrainBasisState::Global
+        || (kind == SetOperationKind::Intersect
+            && inputs
+                .iter()
+                .any(|item| item.grain.state == ProjectGrainBasisState::Global))
+    {
+        ProjectIRProvidedIntrinsicGrain::make(
+            output,
+            ProjectGrainBasisState::Global,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            origin,
+            operation.clone(),
+        )
+    } else if left.state == ProjectGrainBasisState::Factorized
+        && inputs[0]
+            .keys
+            .iter()
+            .any(|key| key.strength == ProjectRowUniquenessStrength::Strict)
+    {
+        // A strict key identifies each left row class uniquely; no duplicate winner.
+        ProjectIRProvidedIntrinsicGrain::make(
+            output,
+            left.state,
+            left.factors.clone(),
+            left.active.clone(),
+            left.dependencies.clone(),
+            origin,
+            Witness::Tuple(vec![operation.clone(), Witness::of(&inputs[0])]),
+        )
+    } else if left.state == ProjectGrainBasisState::Factorized
+        && let Some(subset_factor) = subset_factor
+    {
+        ProjectIRProvidedIntrinsicGrain::make(
+            output,
+            ProjectGrainBasisState::Factorized,
+            vec![Arc::new(ProjectGrainDomainFactor {
+                identity: subset_factor.clone(),
+            })],
+            vec![subset_factor],
+            Vec::new(),
+            origin,
+            operation.clone(),
+        )
+    } else {
+        ProjectIRProvidedIntrinsicGrain::make(
+            output,
+            ProjectGrainBasisState::Unknown,
+            left.factors.clone(),
+            Vec::new(),
+            left.dependencies.clone(),
+            origin,
+            operation.clone(),
+        )
+    };
+    let result = ProjectIROutputRelationalProperties::make(
+        output,
+        fields,
+        classes,
+        retained_keys,
+        retained_fds,
+        grain,
+    );
+    // An EXCEPT that removes the rows of its own left input keeps none where
+    // both reads of that one CTE give the same rows.
+    if kind == SetOperationKind::Except
+        && repeatable
+        && inputs[1..].iter().any(|item| Arc::ptr_eq(item, &inputs[0]))
+    {
+        return with_at_most_one_row(&result, ProjectIRSupport::Opaque(operation));
+    }
+    result
+}
+
+/// py: `_project/project_ir_relational_properties.py:1615`
+///
+/// A SELECT DISTINCT output keeps no two equal rows, so its complete row is a
+/// key; a nested field has no equality, so it leaves no such key.
+pub fn with_distinct_row_key(
+    properties: &Arc<ProjectIROutputRelationalProperties>,
+    support: ProjectIRSupport,
+) -> Arc<ProjectIROutputRelationalProperties> {
+    if properties.value_classes.is_empty()
+        || properties
+            .fields
+            .iter()
+            .any(|item| item.evidence.resolved_type.kind == ProjectResolvedTypeKind::NestedRelation)
+    {
+        return properties.clone();
+    }
+    let key = ProjectIROutputCandidateKey::make(
+        &properties.output,
+        properties.value_classes.clone(),
+        ProjectRowUniquenessStrength::Strict,
+        vec![support],
+    );
+    let mut keys = properties.keys.clone();
+    keys.push(key);
+    let keys = _frontier(&keys);
+    if keys.len() == properties.keys.len()
+        && keys
+            .iter()
+            .zip(&properties.keys)
+            .all(|(left, right)| **left == **right && left.alternative == right.alternative)
+    {
+        return properties.clone();
+    }
+    let replaced = ProjectIROutputRelationalProperties {
+        keys,
+        ..(**properties).clone()
+    };
+    replaced.__post_init__();
+    Arc::new(replaced)
+}
+
+/// py: `with_fixed_classes`. The rows a WHERE keeps whose conjuncts fix the value classes
+/// `fixed`, each to one value (true) or only to NULL (false): a key holds without a fixed
+/// class, a LAX key only without one fixed to a value, as it says nothing of rows with a NULL.
+pub fn with_fixed_classes(
+    properties: &Arc<ProjectIROutputRelationalProperties>,
+    fixed: &IndexMap<ValueClass, bool>,
+    support: ProjectIRSupport,
+) -> Arc<ProjectIROutputRelationalProperties> {
+    let reduced: Vec<Arc<ProjectIROutputCandidateKey>> = properties
+        .keys
+        .iter()
+        .filter_map(|key| {
+            let rest: Vec<ValueClass> = key
+                .determinants
+                .iter()
+                .filter(|item| {
+                    !fixed.get(*item).is_some_and(|value| {
+                        *value || key.strength == ProjectRowUniquenessStrength::Strict
+                    })
+                })
+                .cloned()
+                .collect();
+            (rest.len() < key.determinants.len()).then(|| {
+                let mut supports = key.supports.clone();
+                supports.push(support.clone());
+                ProjectIROutputCandidateKey::make_alt(
+                    &properties.output,
+                    rest,
+                    key.strength,
+                    supports,
+                    key.alternative,
+                )
+            })
+        })
+        .collect();
+    if reduced.is_empty() {
+        return properties.clone();
+    }
+    let (output, classes) = (&properties.output, &properties.value_classes);
+    let fds = _key_fds(output, classes, &reduced, properties.fds.clone());
+    let mut keys = properties.keys.clone();
+    keys.extend(reduced);
+    let replaced = ProjectIROutputRelationalProperties {
+        keys: _frontier(&keys),
+        fd_index: _compile_output_fd_index(output, classes, &fds),
+        fds,
+        ..(**properties).clone()
+    };
+    replaced.__post_init__();
+    Arc::new(replaced)
+}
+
+/// py: `with_where_fixed`. `with_fixed_classes` of the classes holding the input fields that
+/// the WHERE of `owner`'s body fixes (`where_fixed_fields`).
+pub fn with_where_fixed(
+    ast: &Ast,
+    properties: &Arc<ProjectIROutputRelationalProperties>,
+    owner: &ProjectDeclarationOccurrence,
+    let_scope: Option<&crate::_project::let_scope_facts::ProjectRelationLetScopeFacts>,
+    support: ProjectIRSupport,
+) -> Arc<ProjectIROutputRelationalProperties> {
+    let mut marks: IndexMap<ValueClass, bool> = IndexMap::new();
+    for (field, value_fixed) in
+        crate::_project::aggregate_grouped_clause_facts::where_fixed_fields(ast, owner, let_scope)
+    {
+        for value in &properties.value_classes {
+            if value
+                .members
+                .iter()
+                .any(|member| Arc::ptr_eq(&member.evidence, &field))
+            {
+                let mark = marks.entry(value.clone()).or_insert(false);
+                *mark = *mark || value_fixed;
+            }
+        }
+    }
+    with_fixed_classes(properties, &marks, support)
+}
+
+/// py: `with_at_most_one_row`. An output of at most one row: the empty column set is its key,
+/// and it determines every value class.
+pub fn with_at_most_one_row(
+    properties: &Arc<ProjectIROutputRelationalProperties>,
+    support: ProjectIRSupport,
+) -> Arc<ProjectIROutputRelationalProperties> {
+    let output = &properties.output;
+    let classes = &properties.value_classes;
+    let key = ProjectIROutputCandidateKey::make(
+        output,
+        Vec::new(),
+        ProjectRowUniquenessStrength::Strict,
+        vec![support],
+    );
+    let fds = _key_fds(
+        output,
+        classes,
+        std::slice::from_ref(&key),
+        properties.fds.clone(),
+    );
+    let mut keys = properties.keys.clone();
+    keys.push(key);
+    let replaced = ProjectIROutputRelationalProperties {
+        keys: _frontier(&keys),
+        fd_index: _compile_output_fd_index(output, classes, &fds),
+        fds,
+        ..(**properties).clone()
+    };
+    replaced.__post_init__();
+    Arc::new(replaced)
+}
+
+/// The `limit_clause` of a TABLE or QUERY definition (Python's `getattr(definition,
+/// "limit_clause", None)`).
+fn definition_limit_clause(
+    ast: &Ast,
+    definition: &crate::py::DefinitionOrValuesRelationDefEtcab6652,
+) -> Option<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LimitClause>> {
+    use pietto_ast::ast_nodes::Definition as D;
+    match definition {
+        crate::py::DefinitionOrValuesRelationDefEtcab6652::Definition(D::TableDef(id)) => {
+            ast.get(*id).limit_clause
+        }
+        crate::py::DefinitionOrValuesRelationDefEtcab6652::Definition(D::QueryDef(id)) => {
+            ast.get(*id).limit_clause
+        }
+        _ => None,
+    }
+}
+
+/// Whether an occurrence is a capturing let.
+fn capturing_let(ast: &Ast, owner: &ProjectDeclarationOccurrence) -> bool {
+    matches!(&owner.authored_block, Some(crate::py::BlockRelationDefOrLetRelationDef::LetRelationDef(id))
+        if !ast.get(*id).captures.is_empty())
+}
+
+/// py: `limit_at_most_one`. Whether a relation's `limit` literal keeps at most one row of it. A
+/// capturing let runs once per outer row, so its `limit` bounds the rows of one outer row only.
+pub fn limit_at_most_one(ast: &Ast, owner: &ProjectDeclarationOccurrence) -> bool {
+    if capturing_let(ast, owner) {
+        return false;
+    }
+    let Some(clause) = definition_limit_clause(ast, &owner.definition) else {
+        return false;
+    };
+    let Expr::LiteralExpr(literal) = ast.get(clause).expression else {
+        return false;
+    };
+    let pietto_ast::ast_nodes::LiteralValue::Int(value) = &ast.get(literal).value else {
+        return false;
+    };
+    let text = value.decimal_unlimited();
+    text.starts_with('-') || text.parse::<i64>().is_ok_and(|value| value <= 1)
+}
+
+/// py: `reads_capturing_limit`. Whether a relation reads a capturing let with a `limit`, itself
+/// or through the relations and blocks it reads. MySQL may merge a CTE into each of its reads,
+/// each of which then runs that `limit` again, and the `limit` may pick other tied rows each time.
+pub fn reads_capturing_limit(
+    ast: &Ast,
+    owner: &Arc<ProjectDeclarationOccurrence>,
+    completion: &crate::_project::project_completion::ProjectCompletion,
+) -> bool {
+    let uses = completion.expression_uses();
+    let edges: Vec<_> = completion
+        .dependencies
+        .iter()
+        .map(|edge| (&edge.consumer, &edge.target))
+        .chain(uses.iter().map(|edge| (&edge.consumer, &edge.target)))
+        .collect();
+    let mut pending = vec![owner.clone()];
+    let mut seen: HashSet<*const ProjectDeclarationOccurrence> = HashSet::new();
+    while let Some(current) = pending.pop() {
+        if !seen.insert(Arc::as_ptr(&current)) {
+            continue;
+        }
+        if capturing_let(ast, &current)
+            && definition_limit_clause(ast, &current.definition).is_some()
+        {
+            return true;
+        }
+        pending.extend(
+            edges
+                .iter()
+                .filter(|(consumer, _)| Arc::ptr_eq(consumer, &current))
+                .map(|(_, target)| (*target).clone()),
+        );
+    }
+    false
+}
+
+/// py: `_project/project_ir_relational_properties.py:1450`. The existing DISTINCT quotient
+/// posture for semantic and combined outputs.
+pub fn distinct_output_grain(
+    output: &ProjectIRRelationalRowOutput,
+    origin: &crate::py::ProjectDistinctGrainOriginOrCompiledGrainChange,
+    witness: Witness,
+) -> Arc<ProjectIRProvidedIntrinsicGrain> {
+    use crate::py::ProjectDistinctGrainOriginOrCompiledGrainChange as Origin;
+    let (factor, origin_set): (
+        Option<ProjectGrainFactorIdentity>,
+        Arc<dyn ProjectGrainOriginAuthority>,
+    ) = match origin {
+        Origin::ProjectDistinctGrainOrigin(origin) => (
+            origin
+                .factor
+                .clone()
+                .map(ProjectGrainFactorIdentity::ProjectDistinctGrainFactorIdentity),
+            origin.clone(),
+        ),
+        Origin::CompiledGrainChange(origin) => (
+            origin
+                .factor
+                .clone()
+                .map(ProjectGrainFactorIdentity::CompiledGrainFactorIdentity),
+            origin.clone(),
+        ),
+    };
+    match factor {
+        None => ProjectIRProvidedIntrinsicGrain::make(
+            output,
+            ProjectGrainBasisState::Global,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            origin_set,
+            witness,
+        ),
+        Some(factor) => ProjectIRProvidedIntrinsicGrain::make(
+            output,
+            ProjectGrainBasisState::Factorized,
+            vec![Arc::new(ProjectGrainDomainFactor {
+                identity: factor.clone(),
+            })],
+            vec![factor],
+            Vec::new(),
+            origin_set,
+            witness,
+        ),
+    }
+}

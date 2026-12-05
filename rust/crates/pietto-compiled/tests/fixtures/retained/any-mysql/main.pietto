@@ -1,0 +1,47 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = mysql.table("lhs")
+source rhs: Row = mysql.table("rhs")
+relationship Same(left: Row, right: Row):
+    left.id == right.id
+table ranked:
+    from rhs
+    where any(Same(local_row, local_row) for local_row in rhs)
+    select:
+        id = rhs.id
+        key = rhs.key
+    limit 1
+query result:
+    from lhs
+    where any(Same(lhs, candidate) for candidate in rhs)
+    let candidate = rhs
+    inner join candidate on Same(lhs, candidate)
+    let bounded = ranked
+    inner join bounded on candidate.id == bounded.id
+    where not any(Same(candidate, candidate) for candidate in rhs)
+    select:
+        id = lhs.id
+        matched = candidate.id
+query unused_a:
+    from lhs
+    where any(Same(lhs, candidate) for candidate in rhs)
+    let candidate = rhs
+    inner join candidate on Same(lhs, candidate)
+    let bounded = ranked
+    inner join bounded on candidate.id == bounded.id
+    where not any(Same(candidate, candidate) for candidate in rhs)
+    select:
+        id = lhs.id
+        matched = candidate.id
+query unused_b:
+    from lhs
+    where any(Same(lhs, candidate) for candidate in rhs)
+    let candidate = rhs
+    inner join candidate on Same(lhs, candidate)
+    let bounded = ranked
+    inner join bounded on candidate.id == bounded.id
+    where not any(Same(candidate, candidate) for candidate in rhs)
+    select:
+        id = lhs.id
+        matched = candidate.id

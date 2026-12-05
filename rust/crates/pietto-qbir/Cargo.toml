@@ -1,0 +1,19 @@
+[package]
+name = "pietto-qbir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = "=2.14.2"
+pietto-ast = { path = "../pietto-ast" }
+pietto-semantic = { path = "../pietto-semantic" }
+pietto-project-base = { path = "../pietto-project-base" }
+pietto-project-core = { path = "../pietto-project-core" }
+pietto-diag = { path = "../pietto-diag" }
+pietto-observe = { path = "../pietto-observe" }
+pyvalue = { path = "../pyvalue" }

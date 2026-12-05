@@ -1,0 +1,10 @@
+# License header
+
+shape  User :
+    id :Int
+    name: Text(max = 255)
+    price: Decimal(9, scale=2)
+
+def f( x:Int )->Int: return x+1 * - -x
+
+def g(x: Int) -> Int: return x--x

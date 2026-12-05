@@ -1,0 +1,2714 @@
+//! Mirror of `pietto._project.project_sql_emission_windows` (`src/pietto/_project/project_sql_emission_windows.py`, 1795 lines; Pietto 191f0eed).
+#![allow(clippy::mutable_key_type)] // plan objects hash by identity (their address), not by interior state
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::new_without_default
+)] // Python signatures kept (RS-6)
+#![allow(
+    clippy::should_implement_trait,
+    clippy::wrong_self_convention,
+    clippy::upper_case_acronyms,
+    clippy::enum_variant_names
+)] // Python names kept (RS-6)
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use pietto_ast::ast_nodes::{Ast, Expr, Id, NamedWindowDeclaration, NodeId};
+use pietto_plan::_project::project_sql_emission_parameters::{
+    self as parameters, Original, OriginalRef, Parameter, PyValue, Uses,
+};
+use pietto_plan::_project::project_sql_plan::{
+    ProjectSQLPlan, ProjectSQLPlanRef as Ref, ProjectSQLPort, ProjectSQLSelectBlock,
+};
+use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLStagePort;
+use pietto_plan::_project::project_sql_plan_windows::{
+    self as plan_windows, ProjectSQLWindow, ProjectSQLWindowArgument, ProjectSQLWindowPolicy,
+    ProjectSQLWindowProjection, ProjectSQLWindowUse,
+};
+use pietto_project_core::_project::window_semantics::WindowDependencyRole;
+use pietto_semantic::py::{
+    LiteralExprOrParameterRefExpr, NameExprOrDottedNameExprOrLiteralExprOrParameterRefExpr,
+};
+use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueTypeKind};
+use pietto_semantic::semantic::window_semantics::{
+    NavigationOffsetFact, NthValuePositionFact, ResolvedNamedWindowUse,
+    ResolvedWindowFunctionModifiers, WindowFrameExclusion, WindowNthDirection, WindowNullTreatment,
+    WindowOrderFieldBinding, WindowPartitionFieldBinding,
+};
+
+use crate::_project::project_sql_emission_ast::{OrCompiled, SQLSymbol, problem as blocker};
+use crate::_project::project_sql_emission_contract::{Blocker, PreparedEmission};
+use crate::_project::project_sql_emission_paired as pairing;
+use crate::_project::project_sqlite_emission::_window_site;
+use pietto_plan::_project::project_sql_plan_windows::CompiledWindowPolicy;
+use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
+
+use crate::_project::project_sql_emission_aggregation as grouping;
+use crate::_project::project_sql_emission_rows::{self as rows, Realization};
+use crate::py::BoolOrStr;
+use pietto_plan::_project::project_sql_plan::CompiledSQLPlan;
+use pietto_project_base::_project::project_compiled_schema::{Address, SchemaError, Value};
+use pietto_project_core::_project::project_completed_semantics::{_Compiled, _CompiledRecords};
+use pietto_project_core::ports::WindowStatic;
+
+/// py: `_project/project_sql_emission_windows.py:36`
+pub const SPELLING: &[(&str, &str)] = &[
+    ("row_number", "ROW_NUMBER"),
+    ("rank", "RANK"),
+    ("dense_rank", "DENSE_RANK"),
+    ("percent_rank", "PERCENT_RANK"),
+    ("cume_dist", "CUME_DIST"),
+    ("ntile", "NTILE"),
+    ("lag", "LAG"),
+    ("lead", "LEAD"),
+    ("first_value", "FIRST_VALUE"),
+    ("last_value", "LAST_VALUE"),
+    ("nth_value", "NTH_VALUE"),
+    ("sum", "SUM"),
+    ("count", "COUNT"),
+    ("avg", "AVG"),
+    ("min", "MIN"),
+    ("max", "MAX"),
+];
+
+/// py: `_project/project_sql_emission_windows.py:54`
+pub const RANKING: &[&str] = &["row_number", "rank", "dense_rank"];
+
+/// py: `_project/project_sql_emission_windows.py:55`
+pub const DISTRIBUTION: &[&str] = &["percent_rank", "cume_dist", "ntile"];
+
+/// py: `_project/project_sql_emission_windows.py:56`
+pub const NAVIGATION: &[&str] = &["lag", "lead"];
+
+/// py: `_project/project_sql_emission_windows.py:59`
+pub const FRAME_VALUE: &[&str] = &["first_value", "last_value", "nth_value"];
+
+/// py: `_project/project_sql_emission_windows.py:60`
+pub const FRAME_INSENSITIVE: &[&str] = &[
+    "row_number",
+    "rank",
+    "dense_rank",
+    "percent_rank",
+    "cume_dist",
+    "ntile",
+    "lag",
+    "lead",
+];
+
+/// py: `_project/project_sql_emission_windows.py:63`
+pub const AGGREGATE: &[&str] = &["sum", "count", "avg", "min", "max"];
+
+/// py: `_project/project_sql_emission_windows.py:67`
+pub const ARITY: &[(&str, &[i64])] = &[
+    ("row_number", &[0, 0]),
+    ("rank", &[0, 0]),
+    ("dense_rank", &[0, 0]),
+    ("percent_rank", &[0, 0]),
+    ("cume_dist", &[0, 0]),
+    ("ntile", &[1, 1]),
+    ("lag", &[1, 3]),
+    ("lead", &[1, 3]),
+    ("first_value", &[1, 1]),
+    ("last_value", &[1, 1]),
+    ("nth_value", &[2, 2]),
+    ("sum", &[1, 1]),
+    ("count", &[0, 1]),
+    ("avg", &[1, 1]),
+    ("min", &[1, 1]),
+    ("max", &[1, 1]),
+];
+
+/// py: `_project/project_sql_emission_windows.py:91`
+pub const DEMAND_RULES: &[(&str, &str)] = &[
+    ("window", "R14"),
+    ("window_use", "R14"),
+    ("window_argument", "R14"),
+    ("window_policy", "R15"),
+    ("window_projection", "R17"),
+];
+
+/// py: `_project/project_sql_emission_windows.py:101`
+pub const FRAME_UNIT_TARGETS: &[(&str, &[&str])] = &[
+    ("rows", &["postgres", "mysql"]),
+    ("range", &["postgres", "mysql"]),
+    ("groups", &["postgres"]),
+];
+
+/// py: `_project/project_sql_emission_windows.py:106`
+#[allow(non_snake_case)] // Python's table name (RS-6)
+pub fn EXCLUSION_TARGETS(exclusion: WindowFrameExclusion) -> &'static [&'static str] {
+    match exclusion {
+        WindowFrameExclusion::NoOthers => &["postgres", "mysql"],
+        WindowFrameExclusion::CurrentRow
+        | WindowFrameExclusion::Group
+        | WindowFrameExclusion::Ties => &["postgres"],
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:112`
+pub const BOUND_SPELLING: &[(&str, &str)] = &[
+    ("unbounded_preceding", "UNBOUNDED PRECEDING"),
+    ("current_row", "CURRENT ROW"),
+    ("unbounded_following", "UNBOUNDED FOLLOWING"),
+];
+
+/// py: `_project/project_sql_emission_windows.py:117`
+pub const OFFSET_BOUNDS: &[(&str, &str)] = &[
+    ("offset_preceding", "PRECEDING"),
+    ("offset_following", "FOLLOWING"),
+];
+
+/// py: `_project/project_sql_emission_windows.py:118`
+pub const UNIT_SPELLING: &[(&str, &str)] =
+    &[("rows", "ROWS"), ("range", "RANGE"), ("groups", "GROUPS")];
+
+/// py: `_project/project_sql_emission_windows.py:119`
+#[allow(non_snake_case)] // Python's table name (RS-6)
+pub fn EXCLUSION_SPELLING(exclusion: WindowFrameExclusion) -> Option<&'static str> {
+    match exclusion {
+        WindowFrameExclusion::NoOthers => None,
+        WindowFrameExclusion::CurrentRow => Some("EXCLUDE CURRENT ROW"),
+        WindowFrameExclusion::Group => Some("EXCLUDE GROUP"),
+        WindowFrameExclusion::Ties => Some("EXCLUDE TIES"),
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:127`
+pub const MYSQL_WINDOW_LIMIT: i64 = 127;
+
+/// py: `_project/project_sql_emission_windows.py:131`
+pub const ORDER_TAGS: &[&str] = &["Int", "Bool", "Text", "Decimal", "Timestamp", "Date"];
+
+/// py: `_project/project_sql_emission_windows.py:134`
+pub fn order_key_admitted(realization: &Realization, family: &str) -> bool {
+    if realization.tag == "Float" {
+        return family == "postgres" && rows::float_carrier(realization, Some(family), true);
+    }
+    if realization.tag == "UUID" {
+        return grouping::grouping_problem(realization).is_none();
+    }
+    ORDER_TAGS.contains(&realization.tag.as_str())
+        && (!rows::TEMPORAL.contains(&realization.tag.as_str())
+            || grouping::grouping_problem(realization).is_none())
+}
+
+/// py: `_project/project_sql_emission_windows.py:150`
+pub fn partition_key_admitted(realization: &Realization, family: &str) -> bool {
+    if realization.tag == "Float" {
+        return family == "postgres" && rows::float_carrier(realization, Some(family), true);
+    }
+    ORDER_TAGS.contains(&realization.tag.as_str())
+        && !rows::TEMPORAL.contains(&realization.tag.as_str())
+        || grouping::grouping_problem(realization).is_none()
+}
+
+/// py: `_project/project_sql_emission_windows.py:168`
+pub const RANK_STORAGE: &[(&str, &str)] = &[("postgres", "pg_int8"), ("mysql", "my_bigint")];
+
+/// py: `_project/project_sql_emission_windows.py:169`
+pub const RANK_MAX: i64 = i64::MAX;
+
+/// py: `_project/project_sql_emission_windows.py:172`
+pub const I64_MIN: i64 = i64::MIN;
+
+/// py: `_project/project_sql_emission_windows.py:173`
+pub const I64_MAX: i64 = i64::MAX;
+
+/// py: `_project/project_sql_emission_windows.py:174`
+pub const BUCKET_REALIZATION: &[(&str, (&str, i64))] = &[
+    ("postgres", ("pg_int4", (1 << 31) - 1)),
+    ("mysql", ("my_bigint", i64::MAX)),
+];
+
+/// py: `_project/project_sql_emission_windows.py:178`
+pub const FLOAT_STORAGE: &[(&str, &str)] = &[("postgres", "pg_float8"), ("mysql", "my_double")];
+
+/// py: `_project/project_sql_emission_windows.py:182`
+pub const PG_INT_ORDER: &[&str] = &["pg_int2", "pg_int4", "pg_int8"];
+
+/// py: `_project/project_sql_emission_windows.py:183`
+pub const I32_MIN: i64 = -(1 << 31);
+
+/// py: `_project/project_sql_emission_windows.py:184`
+pub const I32_MAX: i64 = (1 << 31) - 1;
+
+/// py: `_project/project_sql_emission_windows.py:189`
+pub const MYSQL_DISPLAY: &[(&str, i64)] = &[("my_smallint", 6), ("my_int", 11), ("my_bigint", 20)];
+
+/// py: `_project/project_sql_emission_windows.py:190`
+pub const MYSQL_BIGINT_DISPLAY: i64 = 10;
+
+/// py: `_project/project_sql_emission_windows.py:202`
+pub const COUNT_ROLES: &[&str] = &["offset", "bucket", "position"];
+
+/// py: `_project/project_sql_emission_windows.py:203`
+pub const STRUCTURAL_COUNT_OBLIGATION: &str = "structural_count_interval";
+
+/// py: `_project/project_sql_emission_windows.py:204`
+pub const STRUCTURAL_COUNT_INTERVAL: &[((&str, &str), (i64, i64))] = &[
+    (("postgres", "offset"), (0, I32_MAX)),
+    (("postgres", "bucket"), (1, I32_MAX)),
+    (("postgres", "position"), (1, I32_MAX)),
+    (("mysql", "offset"), (0, I64_MAX)),
+    (("mysql", "bucket"), (1, I64_MAX)),
+    (("mysql", "position"), (1, I64_MAX)),
+];
+
+/// py: `_project/project_sql_emission_windows.py:212`
+pub const STRUCTURAL_COUNT_STORAGE: &[(&str, &str)] =
+    &[("postgres", "pg_int4"), ("mysql", "my_signed_int")];
+
+/// py: `_project/project_sql_emission_windows.py:214`
+pub const BINDING_DEFAULT: &str = "binding";
+
+/// py: `_project/project_sql_emission_windows.py:218`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ParameterStatic {
+    pub nullable: bool,
+}
+
+/// py: `_project/project_sql_emission_windows.py:225`
+/// `value`: the one bound value when `bound` (None where Python's is not an int).
+pub fn count_realization(
+    family: &str,
+    role: &str,
+    bound: bool,
+    value: Option<i64>,
+) -> Option<Arc<Realization>> {
+    let (low, high) = STRUCTURAL_COUNT_INTERVAL
+        .iter()
+        .find(|(key, _)| *key == (family, role))
+        .expect("STRUCTURAL_COUNT_INTERVAL[family, role]")
+        .1;
+    let kind = STRUCTURAL_COUNT_STORAGE
+        .iter()
+        .find(|(f, _)| *f == family)
+        .expect("STRUCTURAL_COUNT_STORAGE")
+        .1;
+    let storage = rows::dict(&[("kind", kind)]);
+    let range = |a: i64, b: i64| {
+        let mut domain = rows::dict(&[("kind", "int_range")]);
+        domain.insert("min".to_owned(), rows::str_value(&a.to_string()));
+        domain.insert("max".to_owned(), rows::str_value(&b.to_string()));
+        domain
+    };
+    if !bound {
+        let mut result = Realization::new(
+            "Int",
+            storage,
+            BoolOrStr::Bool(false),
+            range(low, high),
+            Some((low, high)),
+        );
+        result.binding = true;
+        result.obligation = Some(STRUCTURAL_COUNT_OBLIGATION.to_owned());
+        return Some(Arc::new(result));
+    }
+    let value = value.filter(|v| low <= *v && *v <= high)?;
+    Some(Arc::new(Realization::new(
+        "Int",
+        storage,
+        BoolOrStr::Bool(false),
+        range(value, value),
+        Some((value, value)),
+    )))
+}
+
+/// py: `_project/project_sql_emission_windows.py:254`
+/// (the same table as aggregation's)
+pub use crate::_project::project_sql_emission_aggregation::VALUE_NULLABILITY;
+
+/// py: `_project/project_sql_emission_windows.py:261`: one bounded scalar image for a debug
+/// repr (`str`, `int`, `bool` or None print as themselves).
+pub fn _scalar(value: Option<&str>) -> String {
+    value.unwrap_or("None").to_owned()
+}
+
+/// py: `_project/project_sql_emission_windows.py:267`: the length of an exact tuple.
+pub fn _count<T>(value: &[T]) -> usize {
+    value.len()
+}
+
+/// py: `_project/project_sql_emission_windows.py:271`
+pub fn _present<T>(value: Option<&T>) -> &'static str {
+    if value.is_none() { "None" } else { "..." }
+}
+
+fn _bool(value: bool) -> &'static str {
+    if value { "True" } else { "False" }
+}
+
+/// Python identity (`eq=False`) for the stage nodes.
+macro_rules! identity {
+    ($($t:ident),*) => {$(
+        impl PartialEq for $t {
+            fn eq(&self, other: &Self) -> bool {
+                std::ptr::eq(self, other)
+            }
+        }
+        impl Eq for $t {}
+        impl std::hash::Hash for $t {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                std::ptr::hash(self, state)
+            }
+        }
+    )*};
+}
+
+/// A column's plan window, or on the compiled path its `CompiledWindowSubject`.
+pub type WindowObject = OrCompiled<ProjectSQLWindow, CompiledWindowSubject>;
+
+/// py: `_project/project_sql_emission_windows.py:276`
+/// One transported value's retained window provenance.
+pub struct WindowOrigin {
+    pub kind: String,
+    pub window: WindowObject,
+    pub result: rows::PlanRef,
+    pub inputs: Vec<rows::PlanRef>,
+    pub function: Option<String>,
+    pub selected: bool,
+    /// Never set by a builder (Python's default None).
+    pub definition: Option<Arc<WindowDefinition>>,
+    pub policy: Option<OrCompiled<ProjectSQLWindowPolicy, CompiledWindowPolicy>>,
+}
+impl WindowOrigin {
+    /// py: line 294
+    pub fn __repr__(&self) -> String {
+        format!(
+            "WindowOrigin(kind={}, function={}, selected={}, inputs=<{}>, window=..., result=..., \
+             definition={}, policy={})",
+            _scalar(Some(&self.kind)),
+            _scalar(self.function.as_deref()),
+            _bool(self.selected),
+            _count(&self.inputs),
+            _present(self.definition.as_ref()),
+            _present(self.policy.as_ref()),
+        )
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:306`
+/// One realized argument: a pre-window read, an exact literal, or a header-parameter read.
+pub struct WindowArgument {
+    pub position: i64,
+    pub role: String,
+    pub read: Option<Arc<rows::StageColumn>>,
+    pub literal: Option<String>,
+    pub parameter: Option<Arc<rows::SQLParameterRead>>,
+}
+impl WindowArgument {
+    /// py: line 316
+    pub fn __repr__(&self) -> String {
+        format!(
+            "WindowArgument(position={}, role={}, literal={}, read={}, parameter={})",
+            self.position,
+            _scalar(Some(&self.role)),
+            _scalar(self.literal.as_deref()),
+            _present(self.read.as_ref()),
+            _present(self.parameter.as_ref()),
+        )
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:325`
+/// One realized frame: its unit, its `(kind, SQL text)` bounds and its exclusion.
+pub struct WindowFrameSpec {
+    pub unit: String,
+    pub start: (String, String),
+    pub end: (String, String),
+    pub exclusion: Option<WindowFrameExclusion>,
+}
+impl WindowFrameSpec {
+    /// py: line 333
+    pub fn __repr__(&self) -> String {
+        format!(
+            "WindowFrameSpec(unit={}, start={}, end={}, exclusion={})",
+            _scalar(Some(&self.unit)),
+            _scalar(Some(&self.start.0)),
+            _scalar(Some(&self.end.0)),
+            _present(self.exclusion.as_ref()),
+        )
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:342`
+pub struct WindowOrderItem {
+    pub position: i64,
+    pub read: Arc<rows::StageColumn>,
+    pub direction: String,
+    pub nulls: Option<String>,
+    pub binding: OrCompiled<WindowOrderFieldBinding, CompiledWindowSubject>,
+}
+impl WindowOrderItem {
+    /// py: line 351
+    pub fn __repr__(&self) -> String {
+        format!(
+            "WindowOrderItem(position={}, direction={}, nulls={}, read=..., binding=...)",
+            self.position,
+            _scalar(Some(&self.direction)),
+            _scalar(self.nulls.as_deref()),
+        )
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:360`
+/// One realized OVER specification; `symbol` names its generated WINDOW definition.
+#[derive(Clone)]
+pub struct WindowSpecification {
+    pub partitions: Vec<(
+        OrCompiled<WindowPartitionFieldBinding, CompiledWindowSubject>,
+        Arc<rows::StageColumn>,
+    )>,
+    pub orders: Vec<Arc<WindowOrderItem>>,
+    pub frame: Option<Arc<WindowFrameSpec>>,
+    pub symbol: Option<Arc<SQLSymbol>>,
+    /// Never set by a builder (Python's default None).
+    pub parent: Option<Arc<WindowSpecification>>,
+}
+impl WindowSpecification {
+    /// py: line 369
+    pub fn __repr__(&self) -> String {
+        format!(
+            "WindowSpecification(partitions=<{}>, orders=<{}>, frame={}, symbol={}, parent={})",
+            _count(&self.partitions),
+            _count(&self.orders),
+            _present(self.frame.as_ref()),
+            _present(self.symbol.as_ref()),
+            _present(self.parent.as_ref()),
+        )
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:379`
+/// One generated WINDOW definition of a retained named declaration.
+pub struct WindowDefinition {
+    pub index: i64,
+    pub symbol: Arc<SQLSymbol>,
+    pub label: String,
+    pub specification: Arc<WindowSpecification>,
+    pub named_use: OrCompiled<ResolvedNamedWindowUse, CompiledWindowSubject>,
+}
+impl WindowDefinition {
+    /// py: line 388
+    pub fn __repr__(&self) -> String {
+        format!(
+            "WindowDefinition(index={}, label={}, specification=..., named_use=...)",
+            self.index,
+            _scalar(Some(&self.label)),
+        )
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:396`
+/// One window occurrence: its own result column over its exact specification.
+pub struct WindowColumn {
+    pub ordinal: i64,
+    pub export: grouping::StagePortObject,
+    pub window: WindowObject,
+    pub function: String,
+    pub arguments: Vec<Arc<WindowArgument>>,
+    pub specification: Arc<WindowSpecification>,
+    pub inputs: Vec<rows::PlanRef>,
+    pub symbol: Arc<SQLSymbol>,
+    pub label: String,
+    pub column: Arc<rows::StageColumn>,
+    pub selected: bool,
+    pub argument_cast: Option<String>,
+    pub result_cast: Option<String>,
+}
+impl WindowColumn {
+    /// py: line 415
+    pub fn __repr__(&self) -> String {
+        format!(
+            "WindowColumn(ordinal={}, function={}, selected={}, arguments=<{}>, inputs=<{}>, \
+             specification=..., window=...)",
+            self.ordinal,
+            _scalar(Some(&self.function)),
+            _bool(self.selected),
+            _count(&self.arguments),
+            _count(&self.inputs),
+        )
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:426`
+/// One realized window stage: its generated definitions and its result columns.
+pub struct WindowStage {
+    pub r#ref: rows::PlanRef,
+    pub definitions: Vec<Arc<WindowDefinition>>,
+    pub columns: Vec<Arc<WindowColumn>>,
+}
+impl WindowStage {
+    /// py: line 433
+    pub fn __repr__(&self) -> String {
+        format!(
+            "WindowStage(definitions=<{}>, columns=<{}>, ref=...)",
+            _count(&self.definitions),
+            _count(&self.columns),
+        )
+    }
+}
+
+identity!(
+    WindowOrigin,
+    WindowArgument,
+    WindowFrameSpec,
+    WindowOrderItem,
+    WindowSpecification,
+    WindowDefinition,
+    WindowColumn,
+    WindowStage,
+    WindowProjectionColumn
+);
+name_debug!(
+    WindowOrigin,
+    WindowArgument,
+    WindowFrameSpec,
+    WindowOrderItem,
+    WindowSpecification,
+    WindowDefinition,
+    WindowColumn,
+    WindowStage,
+    WindowProjectionColumn
+);
+
+/// py: `_project/project_sql_emission_windows.py:440`
+/// The retained identity name, never the authored spelling. (Python lets `effective`'s
+/// exception escape: a panic here; a verified plan never raises it.)
+pub fn function_identity(ast: &Ast, window: &ProjectSQLWindow) -> Option<String> {
+    let effective = plan_windows::effective(&window.source)
+        .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
+    Some(ast.get(effective).identity.name.clone())
+}
+
+/// py: `_project/project_sql_emission_windows.py:448`: the exact typed blocker one
+/// non-promised window identity keeps.
+pub fn unsupported_function(function: Option<&str>) -> (&'static str, &'static str) {
+    let _ = function;
+    ("PIE-B1003", "window_function_not_promised_in_phase66")
+}
+
+/// py: `_project/project_sql_emission_windows.py:454`: R16: IGNORE NULLS and FROM LAST stay
+/// explicit non-support, never erased.
+pub fn unsupported_modifier(
+    modifiers: Option<&ResolvedWindowFunctionModifiers>,
+) -> Option<(String, String)> {
+    let modifiers = modifiers?;
+    if modifiers.null_treatment == Some(WindowNullTreatment::IgnoreNulls) {
+        return problem(
+            "PIE-B1003",
+            "window_ignore_nulls_approved_non_support_in_phase66",
+        );
+    }
+    if modifiers.nth_direction == Some(WindowNthDirection::FromLast) {
+        return problem(
+            "PIE-B1003",
+            "window_from_last_approved_non_support_in_phase66",
+        );
+    }
+    None
+}
+
+fn problem(code: &str, detail: &str) -> Option<(String, String)> {
+    Some((code.to_owned(), detail.to_owned()))
+}
+
+/// py: `_project/project_sql_emission_windows.py:466`: R15: the exact target boundary for one
+/// realized frame unit and exclusion.
+pub fn frame_problem(frame: Option<&WindowFrameSpec>, target: &str) -> Option<(String, String)> {
+    let frame = frame?;
+    let unit = frame.unit.as_str();
+    let Some((_, targets)) = FRAME_UNIT_TARGETS.iter().find(|(u, _)| *u == unit) else {
+        return problem("PIE-B1003", "window_frame_unit_not_promised_in_phase66");
+    };
+    if !targets.contains(&target) {
+        return problem(
+            "PIE-B1003",
+            &format!("window_frame_{unit}_approved_non_support_on_{target}"),
+        );
+    }
+    match frame.exclusion {
+        None | Some(WindowFrameExclusion::NoOthers) => None,
+        Some(exclusion) if !EXCLUSION_TARGETS(exclusion).contains(&target) => problem(
+            "PIE-B1003",
+            &format!("window_frame_exclusion_approved_non_support_on_{target}"),
+        ),
+        Some(_) => None,
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:484`: R15: an offset RANGE frame needs its
+/// exact single-key arithmetic premise (one non-null signed Int ORDER key).
+pub fn offset_range_problem(
+    frame: Option<&WindowFrameSpec>,
+    orders: &[Arc<WindowOrderItem>],
+) -> Option<(String, String)> {
+    let frame = frame.filter(|frame| frame.unit == "range")?;
+    let offset = |kind: &str| OFFSET_BOUNDS.iter().any(|(k, _)| *k == kind);
+    if !offset(&frame.start.0) && !offset(&frame.end.0) {
+        return None;
+    }
+    let [order] = orders else {
+        return problem("PIE-B1003", "offset_range_requires_exactly_one_order_key");
+    };
+    let realization = order.read.realization();
+    if realization.tag != "Int" {
+        return problem("PIE-B1003", "offset_range_requires_a_signed_int_order_key");
+    }
+    if !matches!(realization.nullable, BoolOrStr::Bool(false)) {
+        return problem("PIE-B1003", "offset_range_requires_a_non_null_order_key");
+    }
+    None
+}
+
+/// py: `_project/project_sql_emission_windows.py:506`: R15-INT-OFFSET-V1: each finite RANGE
+/// threshold stays an exact signed64 value over the key's whole retained domain.
+pub fn range_arithmetic_problem(
+    frame: Option<&WindowFrameSpec>,
+    offsets: &[(String, i128)],
+    orders: &[Arc<WindowOrderItem>],
+) -> Option<(String, String)> {
+    if frame.is_none_or(|frame| frame.unit != "range") || offsets.is_empty() {
+        return None;
+    }
+    let key = &orders[0];
+    let realization = key.read.realization();
+    let storage = rows::signed_range(&realization.storage);
+    let proof = rows::proven_int_bounds(realization);
+    let (Some(storage), Some((low, high))) = (storage, proof) else {
+        return problem("PIE-B1004", "window_range_arithmetic_evidence_missing");
+    };
+    if low < storage.0 || high > storage.1 {
+        return problem("PIE-B1002", "window_range_key_domain_out_of_storage_range");
+    }
+    for (kind, offset) in offsets {
+        // ASC PRECEDING and DESC FOLLOWING look below the key; the other two above.
+        let sign: i128 = if (kind == "offset_preceding") == (key.direction == "asc") {
+            -1
+        } else {
+            1
+        };
+        if i128::from(low) + sign * offset < i128::from(I64_MIN)
+            || i128::from(high) + sign * offset > i128::from(I64_MAX)
+        {
+            return problem("PIE-B1002", "window_range_boundary_out_of_signed64_range");
+        }
+    }
+    None
+}
+
+/// py: `_project/project_sql_emission_windows.py:533`: whether two realized specifications are
+/// one complete OVER clause (reads by identity, directions, NULL posture and frames by value).
+pub fn same_specification(left: &WindowSpecification, right: &WindowSpecification) -> bool {
+    left.partitions.len() == right.partitions.len()
+        && left
+            .partitions
+            .iter()
+            .zip(&right.partitions)
+            .all(|(a, b)| Arc::ptr_eq(&a.1, &b.1))
+        && left.orders.len() == right.orders.len()
+        && left.orders.iter().zip(&right.orders).all(|(a, b)| {
+            Arc::ptr_eq(&a.read, &b.read) && a.direction == b.direction && a.nulls == b.nulls
+        })
+        && _frame_identity(left.frame.as_deref()) == _frame_identity(right.frame.as_deref())
+}
+
+/// py: `_project/project_sql_emission_windows.py:554`
+pub fn _frame_identity(
+    frame: Option<&WindowFrameSpec>,
+) -> Option<(
+    &str,
+    &(String, String),
+    &(String, String),
+    Option<WindowFrameExclusion>,
+)> {
+    frame.map(|frame| {
+        (
+            frame.unit.as_str(),
+            &frame.start,
+            &frame.end,
+            frame.exclusion,
+        )
+    })
+}
+
+/// py: `_project/project_sql_emission_windows.py:560`: R15: MySQL refuses more than 127
+/// windows in one SELECT.
+pub fn resource_problem(target: &str, count: i64) -> Option<(String, String)> {
+    if target == "mysql" && count > MYSQL_WINDOW_LIMIT {
+        return problem(
+            "PIE-B1005",
+            "mysql_window_count_exceeds_target_resource_limit",
+        );
+    }
+    None
+}
+
+/// py: `_project/project_sql_emission_windows.py:568`
+/// The published rule one retained window demand belongs to (`entry.family.value`,
+/// `entry.subject.kind.value`).
+pub fn demand_rule(family: &str, subject_kind: &str) -> Option<&'static str> {
+    if family != "window" {
+        return None;
+    }
+    Some(
+        DEMAND_RULES
+            .iter()
+            .find(|(kind, _)| *kind == subject_kind)
+            .map_or("R14", |(_, rule)| *rule),
+    )
+}
+
+/// py: `_project/project_sql_emission_windows.py:576`: the node contribution of one window
+/// column (the builder and the verifier both call this).
+pub fn column_nodes(column: &WindowColumn) -> i64 {
+    let specification = &column.specification;
+    let count = 1
+        + column.arguments.len()
+        + specification.partitions.len()
+        + specification.orders.len()
+        + usize::from(specification.frame.is_some());
+    i64::try_from(count).expect("a node count fits i64")
+}
+
+/// py: `_project/project_sql_emission_windows.py:594`: the bounded node contribution of one
+/// realized window stage (`value_nodes` is unread).
+pub fn node_count(stage: &WindowStage) -> i64 {
+    i64::try_from(stage.definitions.len()).expect("a definition count fits i64")
+        + stage.columns.iter().map(|c| column_nodes(c)).sum::<i64>()
+}
+
+/// py: `_project/project_sql_emission_windows.py:600`: every window occurrence, grouped by
+/// the block whose stage computes it.
+pub fn windowed_blocks(plan: &ProjectSQLPlan) -> IndexMap<Arc<Ref>, Vec<Arc<ProjectSQLWindow>>> {
+    let mut owners: IndexMap<Arc<Ref>, Vec<Arc<ProjectSQLWindow>>> = IndexMap::new();
+    for window in &plan.windows {
+        owners
+            .entry(window.block.clone())
+            .or_default()
+            .push(window.clone());
+    }
+    owners
+}
+
+/// py: `_project/project_sql_emission_windows.py:609`: each window's single retained policy,
+/// keyed by the window ref (empty when one window has two).
+pub fn window_policies(plan: &ProjectSQLPlan) -> IndexMap<Arc<Ref>, Arc<ProjectSQLWindowPolicy>> {
+    let mut result = IndexMap::new();
+    for policy in &plan.window_policies {
+        if result.contains_key(&policy.window) {
+            return IndexMap::new();
+        }
+        result.insert(policy.window.clone(), policy.clone());
+    }
+    result
+}
+
+/// py: `_project/project_sql_emission_windows.py:620`: each window's arguments by position,
+/// keyed by the window ref.
+pub fn window_arguments(
+    plan: &ProjectSQLPlan,
+) -> IndexMap<Arc<Ref>, Vec<Arc<plan_windows::ProjectSQLWindowArgument>>> {
+    let mut result: IndexMap<Arc<Ref>, Vec<Arc<plan_windows::ProjectSQLWindowArgument>>> =
+        IndexMap::new();
+    for argument in &plan.window_arguments {
+        result
+            .entry(argument.window.clone())
+            .or_default()
+            .push(argument.clone());
+    }
+    for items in result.values_mut() {
+        items.sort_by_key(|item| item.position);
+    }
+    result
+}
+
+/// py: `_project/project_sql_emission_windows.py:631`: each window's input uses by position,
+/// keyed by the window ref.
+pub fn window_uses(
+    plan: &ProjectSQLPlan,
+) -> IndexMap<Arc<Ref>, Vec<Arc<plan_windows::ProjectSQLWindowUse>>> {
+    let mut result: IndexMap<Arc<Ref>, Vec<Arc<plan_windows::ProjectSQLWindowUse>>> =
+        IndexMap::new();
+    for item in &plan.window_uses {
+        result
+            .entry(item.window.clone())
+            .or_default()
+            .push(item.clone());
+    }
+    for items in result.values_mut() {
+        items.sort_by_key(|item| item.position);
+    }
+    result
+}
+
+/// py: `_project/project_sql_emission_windows.py:642`: one exact structural integer literal
+/// (`str(value)` of an int that is not a bool), or None.
+pub fn _integer_literal(value: Option<&PyValue>) -> Option<String> {
+    match value {
+        Some(PyValue::Int(value)) => Some(value.decimal_unlimited()),
+        _ => None,
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:648`: one static Text default, escaped by the
+/// literal owner (a str without NUL, on PostgreSQL or MySQL).
+pub fn _text_literal(value: Option<&PyValue>, family: Option<&str>) -> Option<String> {
+    let family = family.filter(|family| matches!(*family, "postgres" | "mysql"))?;
+    match value {
+        // A str holding a lone surrogate cannot encode: Python's caught UnicodeError.
+        Some(text @ PyValue::Str(s)) if s.as_str().is_some_and(|t| !t.contains('\0')) => {
+            Some(parameters::scalar_token("Text", text, family))
+        }
+        _ => None,
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:660`
+pub fn text_default_width(default: Option<&str>, family: &str) -> Option<i64> {
+    let default = default.filter(|d| *d != "NULL")?;
+    let count = |octets: &[u8]| {
+        std::str::from_utf8(octets)
+            .ok()
+            .map(|text| text.chars().count() as i64)
+    };
+    if family == "mysql" {
+        let hex = default.strip_prefix("X'")?.strip_suffix('\'')?;
+        if hex.len() % 2 != 0
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        let octets: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex digits"))
+            .collect();
+        return if octets.contains(&0) {
+            None
+        } else {
+            count(&octets)
+        };
+    }
+    if !(default.starts_with("E'") && default.ends_with('\'')) {
+        return None;
+    }
+    let chars: Vec<char> = default.chars().collect();
+    // `default[2:-1]`: empty for the two-character `E'`.
+    let mut encoded = &chars[2..(chars.len() - 1).max(2)];
+    let mut octets = Vec::new();
+    while !encoded.is_empty() {
+        if encoded.len() < 4
+            || encoded[0] != '\\'
+            || encoded[1..4].iter().any(|c| !('0'..='7').contains(c))
+        {
+            return None;
+        }
+        let octet = encoded[1..4]
+            .iter()
+            .fold(0u32, |n, c| n * 8 + (*c as u32 - '0' as u32));
+        if octet == 0 || octet > 255 {
+            return None;
+        }
+        octets.push(octet as u8);
+        encoded = &encoded[4..];
+    }
+    count(&octets)
+}
+
+/// A builder's `(code, detail)` refusal.
+pub type Refusal = (String, String);
+
+fn refuse<T>(code: &str, detail: &str) -> Result<T, Refusal> {
+    Err((code.to_owned(), detail.to_owned()))
+}
+
+/// `policy.navigation.offset_fact`.
+fn offset_fact(navigation: &plan_windows::Navigation) -> &Arc<NavigationOffsetFact> {
+    match navigation {
+        plan_windows::Navigation::NavigationWindowSemanticFact(n) => &n.offset_fact,
+        plan_windows::Navigation::NavigationWindowComputation(n) => &n.offset_fact,
+    }
+}
+
+/// `policy.frame_value.position_fact`.
+fn position_fact(frame_value: &plan_windows::FrameValue) -> Option<&Arc<NthValuePositionFact>> {
+    match frame_value {
+        plan_windows::FrameValue::FrameValueWindowSemanticFact(f) => f.position_fact.as_ref(),
+        plan_windows::FrameValue::FrameValueWindowComputation(f) => f.position_fact.as_ref(),
+    }
+}
+
+/// The node identity of a count fact's expression (`is` compares AST nodes).
+fn fact_node(expression: &LiteralExprOrParameterRefExpr) -> NodeId {
+    match expression {
+        LiteralExprOrParameterRefExpr::LiteralExpr(id) => id.raw(),
+        LiteralExprOrParameterRefExpr::ParameterRefExpr(id) => id.raw(),
+    }
+}
+
+/// `int(literal)` of an exact integer literal's text; beyond i128 it saturates (every caller
+/// only compares it with a signed64 bound or zero).
+fn literal_int(literal: &str) -> i128 {
+    literal.parse().unwrap_or(if literal.starts_with('-') {
+        i128::MIN
+    } else {
+        i128::MAX
+    })
+}
+
+/// py: `_project/project_sql_emission_windows.py:696`: one header-parameter window argument as
+/// its native placeholder leaf.
+pub fn parameter_argument(
+    family: Option<&str>,
+    policy: &ProjectSQLWindowPolicy,
+    item: &Arc<ProjectSQLWindowArgument>,
+    native: Option<&mut Uses>,
+) -> Result<Arc<rows::SQLParameterRead>, Refusal> {
+    let role = item.role.value();
+    let r#use = native
+        .and_then(|native| parameters::take_use(native, &OriginalRef::Project(item.r#ref.clone())));
+    let family = family.filter(|f| STRUCTURAL_COUNT_STORAGE.iter().any(|(k, _)| k == f));
+    let (Some(family), Some(parameter), Some(r#use)) = (family, item.parameter.as_ref(), r#use)
+    else {
+        return refuse("PIE-B1008", "native_occurrence_allocation");
+    };
+    if !matches!(&r#use.parameter, Some(Parameter::Project(p)) if Arc::ptr_eq(p, parameter)) {
+        return refuse("PIE-B1008", "native_occurrence_allocation");
+    }
+    let tag = parameter.tag.as_str();
+    let nullable = parameter.value_type.nullability == EffectiveNullability::Nullable;
+    let realization = if COUNT_ROLES.contains(&role) {
+        let fact = match (role, &policy.navigation, &policy.frame_value) {
+            ("offset", Some(navigation), _) => {
+                offset_fact(navigation).expression.as_ref().map(fact_node)
+            }
+            ("position", _, Some(frame_value)) => Some(fact_node(
+                &position_fact(frame_value)
+                    .expect("AttributeError: 'NoneType' object has no attribute 'expression'")
+                    .expression,
+            )),
+            ("bucket", _, _) if policy.bucket_count.is_none() => Some(item.expression.raw()),
+            _ => None,
+        };
+        if fact != Some(item.expression.raw()) || tag != "Int" || nullable {
+            return refuse("PIE-B1004", "window_count_parameter_evidence_missing");
+        }
+        count_realization(family, role, false, None).expect("the unbound interval always exists")
+    } else if role == "default" && tag != "Int" {
+        return refuse("PIE-B1003", "window_default_literal_kind_not_realized_yet");
+    } else if role == "value" && !matches!(tag, "Int" | "Float") {
+        return refuse("PIE-B1003", "window_parameter_value_kind_not_realized_yet");
+    } else if !matches!(role, "value" | "default") {
+        return refuse("PIE-B1003", "window_argument_role_not_realized_yet");
+    } else {
+        rows::parameter_realization(family, tag, nullable, false, &PyValue::None, None)
+            .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message))
+    };
+    Ok(Arc::new(rows::SQLParameterRead {
+        original: Original::WindowArgument(item.clone()),
+        physical_type: r#use.physical_type.clone(),
+        r#use,
+        realization,
+    }))
+}
+
+/// py: `_project/project_sql_emission_windows.py:736`: realize this occurrence's arguments from
+/// their retained authority (a value is an established pre-window port; an offset, default,
+/// bucket or position is an exact literal; a header-parameter read is a native placeholder
+/// taken from `native`; a MySQL Text default is a literal only in a `paired` statement).
+pub fn independent_arguments(
+    ast: &Ast,
+    policy: &ProjectSQLWindowPolicy,
+    items: &[Arc<ProjectSQLWindowArgument>],
+    uses: &[Arc<ProjectSQLWindowUse>],
+    available: &rows::StageColumns,
+    family: Option<&str>,
+    mut native: Option<&mut Uses>,
+    paired: bool,
+) -> Result<Vec<Arc<WindowArgument>>, Refusal> {
+    let mut ports = std::collections::HashMap::new();
+    for r#use in uses {
+        if r#use.role == WindowDependencyRole::WindowArgument {
+            ports.insert(r#use.role_position, r#use);
+        }
+    }
+    let navigation = policy.navigation.as_ref();
+    let mut realized = Vec::new();
+    let argument = |position, role: &str| WindowArgument {
+        position,
+        role: role.to_owned(),
+        read: None,
+        literal: None,
+        parameter: None,
+    };
+    for item in items {
+        let role = item.role.value();
+        if matches!(item.expression, Expr::ParameterRefExpr(_)) {
+            let leaf = parameter_argument(family, policy, item, native.as_deref_mut())?;
+            realized.push(Arc::new(WindowArgument {
+                parameter: Some(leaf),
+                ..argument(item.position, role)
+            }));
+            continue;
+        }
+        let literal = match role {
+            "value" => {
+                let read = ports.get(&0).and_then(|r#use| {
+                    r#use
+                        .input
+                        .as_ref()
+                        .and_then(|input| available.get(&rows::PlanRef::Project(input.clone())))
+                });
+                let Some(read) = read else {
+                    return refuse("PIE-B1001", "window_value_outside_pre_window_input");
+                };
+                realized.push(Arc::new(WindowArgument {
+                    read: Some(read.clone()),
+                    ..argument(item.position, role)
+                }));
+                continue;
+            }
+            "offset" => {
+                let fact = navigation.map(offset_fact);
+                match fact.and_then(|f| f.effective_value) {
+                    Some(value) if fact.is_some_and(|f| f.expression.is_some()) && value >= 0 => {
+                        value.to_string()
+                    }
+                    _ => return refuse("PIE-B1004", "window_offset_static_evidence_missing"),
+                }
+            }
+            "default" => {
+                let fact = navigation.map(|n| n.default_fact());
+                let Some(fact) = fact.filter(|f| f.expression.is_some()) else {
+                    return refuse("PIE-B1004", "window_default_static_evidence_missing");
+                };
+                if fact.always_null {
+                    "NULL".to_owned()
+                } else {
+                    let raw: Option<PyValue> = match fact.expression {
+                        Some(
+                            NameExprOrDottedNameExprOrLiteralExprOrParameterRefExpr::LiteralExpr(
+                                id,
+                            ),
+                        ) => Some((&ast.get(id).value).into()),
+                        _ => None,
+                    };
+                    let literal = _integer_literal(raw.as_ref()).or_else(|| {
+                        if family != Some("mysql") || paired {
+                            _text_literal(raw.as_ref(), family)
+                        } else {
+                            None
+                        }
+                    });
+                    let Some(literal) = literal else {
+                        return refuse("PIE-B1003", "window_default_literal_kind_not_realized_yet");
+                    };
+                    literal
+                }
+            }
+            "bucket" => match policy.bucket_count {
+                Some(count) if count > 0 => count.to_string(),
+                _ => return refuse("PIE-B1004", "window_bucket_static_evidence_missing"),
+            },
+            "position" => {
+                let fact = policy.frame_value.as_ref().and_then(position_fact);
+                match fact.and_then(|f| f.effective_value) {
+                    Some(value) if value > 0 => value.to_string(),
+                    _ => return refuse("PIE-B1004", "window_position_static_evidence_missing"),
+                }
+            }
+            _ => return refuse("PIE-B1003", "window_argument_role_not_realized_yet"),
+        };
+        realized.push(Arc::new(WindowArgument {
+            literal: Some(literal),
+            ..argument(item.position, role)
+        }));
+    }
+    Ok(realized)
+}
+
+/// The partition and ORDER reads one occurrence's policy names (Python's `reads` dict).
+pub struct SpecificationReads {
+    pub partition: Vec<(
+        Arc<WindowPartitionFieldBinding>,
+        Option<Arc<rows::StageColumn>>,
+    )>,
+    pub order: Vec<(Arc<WindowOrderFieldBinding>, Option<Arc<rows::StageColumn>>)>,
+}
+
+/// py: `_project/project_sql_emission_windows.py:811`: one realized OVER specification from
+/// its exact retained policy.
+pub fn _specification(
+    ast: &Ast,
+    policy: &ProjectSQLWindowPolicy,
+    reads: &SpecificationReads,
+    target: &str,
+) -> Result<WindowSpecification, Refusal> {
+    let mut partitions = Vec::new();
+    for (binding, read) in &reads.partition {
+        let Some(read) = read else {
+            return refuse("PIE-B1001", "window_partition_outside_pre_window_input");
+        };
+        if !partition_key_admitted(read.realization(), target) {
+            return refuse(
+                "PIE-B1002",
+                "window_partition_comparison_domain_unsupported",
+            );
+        }
+        partitions.push((binding.clone().into(), read.clone()));
+    }
+    let mut orders = Vec::new();
+    for (position, (binding, read)) in reads.order.iter().enumerate() {
+        let Some(read) = read else {
+            return refuse("PIE-B1001", "window_order_outside_pre_window_input");
+        };
+        if !order_key_admitted(read.realization(), target) {
+            return refuse("PIE-B1002", "window_order_comparison_domain_unsupported");
+        }
+        let direction = binding.effective_direction.as_str();
+        if !matches!(direction, "asc" | "desc") {
+            return refuse("PIE-B1004", "window_order_direction_evidence_missing");
+        }
+        orders.push(Arc::new(WindowOrderItem {
+            position: i64::try_from(position).expect("an ORDER position fits i64"),
+            read: read.clone(),
+            direction: direction.to_owned(),
+            nulls: None,
+            binding: binding.clone().into(),
+        }));
+    }
+    let (frame, offsets) = _frame(ast, policy, target)?;
+    if let Some(problem) = offset_range_problem(frame.as_deref(), &orders)
+        .or_else(|| range_arithmetic_problem(frame.as_deref(), &offsets, &orders))
+    {
+        return Err(problem);
+    }
+    Ok(WindowSpecification {
+        partitions,
+        orders,
+        frame,
+        symbol: None,
+        parent: None,
+    })
+}
+
+/// py: `_project/project_sql_emission_windows.py:845`: one realized frame and its finite
+/// offsets (exact non-negative counts or distances inside signed64), or None without a frame.
+pub fn _frame(
+    ast: &Ast,
+    policy: &ProjectSQLWindowPolicy,
+    target: &str,
+) -> Result<(Option<Arc<WindowFrameSpec>>, Vec<(String, i128)>), Refusal> {
+    use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as V;
+    let resolved = match &policy.specification.frame {
+        V::ValidatedFrame(frame) => &frame.resolved,
+        V::ValidatedFrameNotApplicable(frame) => &frame.resolved,
+    };
+    let Some(unit) = resolved.unit else {
+        return Ok((None, Vec::new()));
+    };
+    let (Some(start), Some(end)) = (resolved.start, resolved.end) else {
+        return refuse("PIE-B1004", "window_frame_bound_evidence_missing");
+    };
+    let mut bounds = Vec::new();
+    let mut offsets = Vec::new();
+    for bound in [start, end] {
+        let bound = ast.get(bound);
+        let kind = bound.kind.value();
+        if let Some((_, spelling)) = BOUND_SPELLING.iter().find(|(k, _)| *k == kind) {
+            bounds.push((kind.to_owned(), (*spelling).to_owned()));
+            continue;
+        }
+        let suffix = OFFSET_BOUNDS
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, s)| *s);
+        // `getattr(bound.offset, "value", None)`: only a literal offset has a value.
+        let value: Option<PyValue> = match bound.offset {
+            Some(Expr::LiteralExpr(id)) => Some((&ast.get(id).value).into()),
+            _ => None,
+        };
+        let literal = _integer_literal(value.as_ref());
+        let (Some(suffix), Some(literal)) = (suffix, literal) else {
+            return refuse("PIE-B1004", "window_frame_offset_evidence_missing");
+        };
+        let offset = literal_int(&literal);
+        if offset < 0 {
+            return refuse("PIE-B1004", "window_frame_offset_evidence_missing");
+        }
+        bounds.push((kind.to_owned(), format!("{literal} {suffix}")));
+        offsets.push((kind.to_owned(), offset));
+    }
+    let [start, end]: [(String, String); 2] = bounds.try_into().expect("two bounds");
+    let frame = WindowFrameSpec {
+        unit: unit.value().to_owned(),
+        start,
+        end,
+        exclusion: resolved.exclusion,
+    };
+    let mut refused = frame_problem(Some(&frame), target);
+    if refused.is_none()
+        && offsets
+            .iter()
+            .any(|(_, offset)| *offset > i128::from(I64_MAX))
+    {
+        refused = problem("PIE-B1002", "window_frame_offset_out_of_signed64_range");
+    }
+    match refused {
+        Some(refused) => Err(refused),
+        None => Ok((Some(Arc::new(frame)), offsets)),
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:880`: realize one window stage; every
+/// occurrence keeps its own result column (Python's `symbol` is always `SQLSymbol`, dropped;
+/// `native` is the statement's parameter uses).
+pub fn build_stage(
+    ast: &Ast,
+    request: &PreparedEmission,
+    block: &ProjectSQLSelectBlock,
+    exports: &[Arc<ProjectSQLStagePort>],
+    available: &rows::StageColumns,
+    occurrences: &[Arc<ProjectSQLWindow>],
+    policies: &IndexMap<Arc<Ref>, Arc<ProjectSQLWindowPolicy>>,
+    arguments: &IndexMap<Arc<Ref>, Vec<Arc<ProjectSQLWindowArgument>>>,
+    uses: &IndexMap<Arc<Ref>, Vec<Arc<ProjectSQLWindowUse>>>,
+    position_base: i64,
+    mut native: Option<&mut Uses>,
+) -> Result<(Vec<Arc<WindowColumn>>, Arc<WindowStage>), Arc<Blocker>> {
+    let target = request.family.as_str();
+    let paired = pairing::project_form(request).is_some();
+    let mut columns: Vec<Arc<WindowColumn>> = Vec::new();
+    let mut definitions: Vec<Arc<WindowDefinition>> = Vec::new();
+    // One generated definition per retained named declaration and complete realized
+    // specification, in first-use order (see the Python comment).
+    let mut declared: Vec<(Id<NamedWindowDeclaration>, Arc<WindowDefinition>)> = Vec::new();
+    if occurrences.len() != exports.len() {
+        return Err(blocker(
+            "PIE-B1001",
+            "window_export_denominator",
+            &block.r#ref,
+            None,
+        ));
+    }
+    let count = i64::try_from(occurrences.len()).expect("a window count fits i64");
+    if let Some((code, detail)) = resource_problem(target, count) {
+        return Err(blocker(&code, &detail, &block.r#ref, None));
+    }
+    let (no_uses, no_arguments) = (Vec::new(), Vec::new());
+    for (offset, window) in occurrences.iter().enumerate() {
+        let export = &exports[offset];
+        if !Arc::ptr_eq(&export.source, &window.r#ref) {
+            return Err(blocker(
+                "PIE-B1001",
+                "window_result_port_drift",
+                &window.r#ref,
+                None,
+            ));
+        }
+        let function = function_identity(ast, window).expect("a retained identity");
+        let location = _window_site(ast, window);
+        let fail =
+            |(code, detail): Refusal| blocker(&code, &detail, &window.r#ref, location.clone());
+        if !SPELLING.iter().any(|(k, _)| *k == function) {
+            let (code, detail) = unsupported_function(Some(&function));
+            return Err(fail((code.to_owned(), detail.to_owned())));
+        }
+        if AGGREGATE.contains(&function.as_str()) && target != "postgres" && !paired {
+            return Err(fail(aggregate_target_problem(target)));
+        }
+        let Some(policy) = policies.get(&window.r#ref) else {
+            return Err(fail(owned("PIE-B1004", "window_policy_evidence_missing")));
+        };
+        if let Some(modifier) = unsupported_modifier(policy.modifiers.as_deref()) {
+            return Err(fail(modifier));
+        }
+        let window_uses = uses.get(&window.r#ref).unwrap_or(&no_uses);
+        let mut reads = SpecificationReads {
+            partition: Vec::new(),
+            order: Vec::new(),
+        };
+        let read_of = |r#use: &ProjectSQLWindowUse| {
+            r#use
+                .input
+                .as_ref()
+                .and_then(|input| available.get(&rows::PlanRef::Project(input.clone())))
+                .cloned()
+        };
+        let at = |position: i64| usize::try_from(position).expect("IndexError: a role position");
+        for r#use in window_uses {
+            if r#use.role == WindowDependencyRole::WindowPartition {
+                let binding = policy.partitions[at(r#use.role_position)].clone();
+                reads.partition.push((binding, read_of(r#use)));
+            } else if r#use.role == WindowDependencyRole::WindowOrder {
+                let binding = policy.orders[at(r#use.role_position)].clone();
+                reads.order.push((binding, read_of(r#use)));
+            }
+        }
+        let mut specification = _specification(ast, policy, &reads, target).map_err(fail)?;
+        if let Some(named) = &policy.named_use {
+            let declaration = named.composed.base.target_declaration;
+            let found = declared.iter().find(|(owner, item)| {
+                *owner == declaration && same_specification(&item.specification, &specification)
+            });
+            let existing = match found {
+                Some((_, item)) => item.clone(),
+                None => {
+                    let index = i64::try_from(definitions.len()).expect("fits i64");
+                    let label = format!("w{index}");
+                    let existing = Arc::new(WindowDefinition {
+                        index,
+                        symbol: SQLSymbol::new(index + 1, window.policy.clone(), label.clone()),
+                        label,
+                        specification: Arc::new(specification.clone()),
+                        named_use: named.clone().into(),
+                    });
+                    definitions.push(existing.clone());
+                    declared.push((declaration, existing.clone()));
+                    existing
+                }
+            };
+            specification.symbol = Some(existing.symbol.clone());
+        }
+        let items = arguments.get(&window.r#ref).unwrap_or(&no_arguments);
+        let (_, arity) = ARITY.iter().find(|(k, _)| *k == function).expect("ARITY");
+        let length = i64::try_from(items.len()).expect("fits i64");
+        if !(arity[0] <= length && length <= arity[1]) || items.len() != window.arguments.len() {
+            return Err(fail(owned(
+                "PIE-B1003",
+                "window_argument_signature_not_admitted",
+            )));
+        }
+        let realized = independent_arguments(
+            ast,
+            policy,
+            items,
+            window_uses,
+            available,
+            Some(target),
+            native.as_deref_mut(),
+            paired,
+        )
+        .map_err(fail)?;
+        // PostgreSQL's structural function parameters are int4. This is not the
+        // value/default/result domain or R15's signed64 frame-offset law.
+        let role = match function.as_str() {
+            "ntile" => Some("bucket"),
+            "nth_value" => Some("position"),
+            "lag" | "lead" => Some("offset"),
+            _ => None,
+        };
+        // A parameter count is checked per binding (STRUCTURAL_COUNT_INTERVAL).
+        if target == "postgres"
+            && let Some(role) = role
+            && realized
+                .iter()
+                .any(|item| item.role == role && item.parameter.is_none())
+        {
+            let number = match role {
+                "bucket" => policy.bucket_count,
+                "position" => policy
+                    .frame_value
+                    .as_ref()
+                    .and_then(position_fact)
+                    .and_then(|f| f.effective_value),
+                _ => policy
+                    .navigation
+                    .as_ref()
+                    .and_then(|n| offset_fact(n).effective_value),
+            }
+            .expect("TypeError: an int structural count");
+            if number > I32_MAX {
+                return Err(fail(owned(
+                    "PIE-B1002",
+                    "postgres_window_structural_argument_out_of_int32_range",
+                )));
+            }
+        }
+        let position = position_base + i64::try_from(offset).expect("fits i64");
+        let label = format!("c{position}");
+        let Some(anchor) = result_anchor(&specification, &realized) else {
+            return Err(fail(owned("PIE-B1004", "window_result_anchor_missing")));
+        };
+        let Some(retained) = result_value(window) else {
+            return Err(fail(owned(
+                "PIE-B1004",
+                "window_result_logical_type_evidence_missing",
+            )));
+        };
+        if AGGREGATE.contains(&function.as_str())
+            && let Some(problem) = aggregate_argument_problem(target, &function, &realized)
+        {
+            return Err(fail(problem));
+        }
+        let (realization, problem) = result_realization(target, &function, &realized, &retained);
+        let Some(realization) = realization else {
+            return Err(fail(problem.expect("a refusal")));
+        };
+        let (argument_cast, result_cast) = aggregate_casts(target, &function, &realized);
+        let selected = window.selected.is_some();
+        let origin = Arc::new(WindowOrigin {
+            kind: "window_result".to_owned(),
+            window: window.clone().into(),
+            result: export.r#ref.clone().into(),
+            inputs: window.inputs.iter().cloned().map(Into::into).collect(),
+            function: Some(function.clone()),
+            selected,
+            definition: None,
+            policy: Some(policy.clone().into()),
+        });
+        columns.push(Arc::new(WindowColumn {
+            ordinal: position,
+            export: export.clone().into(),
+            window: window.clone().into(),
+            function,
+            arguments: realized,
+            specification: Arc::new(specification),
+            inputs: window.inputs.iter().cloned().map(Into::into).collect(),
+            symbol: SQLSymbol::new(position + 1, export.r#ref.clone(), label.clone()),
+            column: stage_column(
+                &anchor,
+                position,
+                &label,
+                export.r#ref.clone().into(),
+                origin,
+                realization,
+            ),
+            label,
+            selected,
+            argument_cast,
+            result_cast,
+        }));
+    }
+    let stage = Arc::new(WindowStage {
+        r#ref: block.r#ref.clone().into(),
+        definitions,
+        columns: columns.clone(),
+    });
+    Ok((columns, stage))
+}
+
+fn owned(code: &str, detail: &str) -> Refusal {
+    (code.to_owned(), detail.to_owned())
+}
+
+/// py: `_project/project_sql_emission_windows.py:1103`
+pub fn aggregate_target_problem(target: &str) -> (String, String) {
+    (
+        "PIE-B1003".to_owned(),
+        format!("window_aggregate_approved_non_support_on_{target}"),
+    )
+}
+
+/// py: `_project/project_sql_emission_windows.py:1109`: the read a result column is built from:
+/// the first ORDER key, else the first PARTITION key or column argument.
+pub fn result_anchor(
+    specification: &WindowSpecification,
+    arguments: &[Arc<WindowArgument>],
+) -> Option<Arc<rows::StageColumn>> {
+    if let Some(order) = specification.orders.first() {
+        return Some(order.read.clone());
+    }
+    if let Some((_, read)) = specification.partitions.first() {
+        return Some(read.clone());
+    }
+    arguments.iter().find_map(|item| item.read.clone())
+}
+
+/// py: `_project/project_sql_emission_windows.py:1120`: R13's argument law over the window's
+/// one column argument (ARITY admits none only for count()).
+pub fn aggregate_argument_problem(
+    family: &str,
+    function: &str,
+    arguments: &[Arc<WindowArgument>],
+) -> grouping::Problem {
+    let first = arguments.first()?;
+    argument_read_problem(
+        family,
+        function,
+        first.read.as_ref().map(|read| read.realization.as_deref()),
+    )
+}
+
+/// `aggregate_argument_problem` over its one argument: `read` is None when that argument is not
+/// a read, `Some(None)` for a read without a scalar realization.
+pub fn argument_read_problem(
+    family: &str,
+    function: &str,
+    read: Option<Option<&Realization>>,
+) -> grouping::Problem {
+    let Some(realization) = read else {
+        return problem(
+            "PIE-B1003",
+            "aggregate_argument_not_a_direct_established_field",
+        );
+    };
+    // The grouped PostgreSQL parity has no window witness; an aggregate over a window keeps
+    // the Int domain it was reviewed with.
+    let tag = realization.map(|r| r.tag.as_str());
+    if matches!(function, "sum" | "avg") && tag == Some("Decimal") {
+        return problem("PIE-B1004", "decimal_aggregate_range_proof_missing");
+    }
+    if matches!(function, "sum" | "avg") && tag == Some("Float") {
+        return problem("PIE-B1004", "float_aggregate_finite_result_proof_missing");
+    }
+    if (function == "count" && matches!(tag, Some("Text" | "Bool" | "Float" | "Decimal")))
+        || (matches!(function, "min" | "max") && matches!(tag, Some("Float" | "Decimal")))
+    {
+        return problem(
+            "PIE-B1003",
+            &format!("{function}_argument_outside_reviewed_int_domain"),
+        );
+    }
+    grouping::resolved_argument_problem(
+        function,
+        true,
+        realization,
+        family,
+        false,
+        false,
+        false,
+        false,
+        false,
+    )
+}
+
+/// py: `_project/project_sql_emission_windows.py:1145`: an aggregate's argument and result
+/// casts; a MySQL rank or bucket (BIGINT UNSIGNED) is cast to SIGNED.
+pub fn aggregate_casts(
+    family: &str,
+    function: &str,
+    arguments: &[Arc<WindowArgument>],
+) -> (Option<String>, Option<String>) {
+    if family == "mysql" && (RANKING.contains(&function) || function == "ntile") {
+        return (None, Some("SIGNED".to_owned()));
+    }
+    let Some(first) = arguments.first().filter(|_| AGGREGATE.contains(&function)) else {
+        return (None, None);
+    };
+    let read = first
+        .read
+        .as_ref()
+        .and_then(|read| read.realization.as_deref());
+    (
+        if matches!(function, "sum" | "avg") {
+            grouping::argument_cast(family, function, read)
+        } else {
+            None
+        },
+        grouping::result_cast(family, function, read, true),
+    )
+}
+
+/// py: `_project/project_sql_emission_windows.py:1164`: R13's evidence of an aggregate over a
+/// window, as of a grouped one.
+pub fn aggregate_evidence(function: &str, arguments: &[Arc<WindowArgument>]) -> Vec<String> {
+    let Some(first) = arguments.first().filter(|_| AGGREGATE.contains(&function)) else {
+        return Vec::new();
+    };
+    let read = first
+        .read
+        .as_ref()
+        .expect("AttributeError: 'NoneType' object has no attribute 'realization'");
+    grouping::aggregate_evidence(function, Some(&read.realization().tag))
+}
+
+/// py: `_project/project_sql_emission_windows.py:1173`
+/// Whether every window block in this plan is inside the admitted domain.
+pub fn blocks_admitted(ast: &Ast, plan: &ProjectSQLPlan, single_input_use: bool) -> bool {
+    let _ = single_input_use;
+    let projections: HashSet<&Arc<Ref>> =
+        plan.window_projections.iter().map(|p| &p.window).collect();
+    plan.windows.iter().all(|window| {
+        function_identity(ast, window).is_some_and(|name| SPELLING.iter().any(|(k, _)| *k == name))
+            && (window.selected.is_none() || projections.contains(&window.r#ref))
+    })
+}
+
+/// py: `_project/project_sql_emission_windows.py:1187`: one window result column carrying its
+/// own realization and provenance.
+pub fn stage_column(
+    read: &rows::StageColumn,
+    index: i64,
+    label: &str,
+    terminal: rows::PlanRef,
+    origin: Arc<WindowOrigin>,
+    realization: Arc<Realization>,
+) -> Arc<rows::StageColumn> {
+    let _ = read; // every field of the read is replaced
+    Arc::new(rows::StageColumn {
+        position: index,
+        name: label.to_owned(),
+        terminal,
+        scope: None,
+        window: Some(origin),
+        realization: Some(realization),
+        field: None,
+        source_port: None,
+        literal: None,
+        aggregate: None,
+    })
+}
+
+/// py: `_project/project_sql_emission_windows.py:1205`: this window result's own retained
+/// logical tag and nullability.
+pub fn result_value(window: &ProjectSQLWindow) -> Option<(String, BoolOrStr)> {
+    let value_type = plan_windows::result_type(&window.source)
+        .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
+    if value_type.kind != ValueTypeKind::Known || value_type.resolved_type.kind != TypeKind::Builtin
+    {
+        return None;
+    }
+    Some((
+        value_type.resolved_type.name.clone(),
+        VALUE_NULLABILITY(value_type.nullability),
+    ))
+}
+
+/// py: `_project/project_sql_emission_windows.py:1218`: one window result's independently
+/// established physical realization (see the Python docstring).
+pub fn result_realization(
+    family: &str,
+    function: &str,
+    arguments: &[Arc<WindowArgument>],
+    retained: &(String, BoolOrStr),
+) -> (Option<Arc<Realization>>, grouping::Problem) {
+    let (tag, nullable) = (retained.0.as_str(), &retained.1);
+    let missing = || {
+        (
+            None,
+            problem("PIE-B1004", "window_value_argument_evidence_missing"),
+        )
+    };
+    if AGGREGATE.contains(&function) {
+        let reads: Vec<&Arc<rows::StageColumn>> = arguments
+            .iter()
+            .filter_map(|item| item.read.as_ref())
+            .collect();
+        if reads.len() != arguments.len() || reads.len() > 1 {
+            return missing();
+        }
+        let argument = reads.first().and_then(|read| read.realization.as_deref());
+        return grouping::result_realization(family, function, argument, retained, true);
+    }
+    if RANKING.contains(&function) || function == "ntile" {
+        if tag != "Int" || !matches!(nullable, BoolOrStr::Bool(false)) {
+            return (
+                None,
+                problem("PIE-B1002", "window_rank_result_not_non_null_int"),
+            );
+        }
+        let (storage, bound) = if function == "ntile" {
+            BUCKET_REALIZATION
+                .iter()
+                .find(|(f, _)| *f == family)
+                .expect("KeyError: BUCKET_REALIZATION[family]")
+                .1
+        } else {
+            let storage = RANK_STORAGE
+                .iter()
+                .find(|(f, _)| *f == family)
+                .expect("KeyError: RANK_STORAGE[family]")
+                .1;
+            (storage, RANK_MAX)
+        };
+        let mut domain = rows::dict(&[("kind", "int_range"), ("min", "0")]);
+        domain.insert("max".to_owned(), rows::str_value(&bound.to_string()));
+        return (
+            Some(Arc::new(Realization::new(
+                "Int",
+                rows::dict(&[("kind", storage)]),
+                BoolOrStr::Bool(false),
+                domain,
+                Some((0, bound)),
+            ))),
+            None,
+        );
+    }
+    if DISTRIBUTION.contains(&function) {
+        if tag != "Float" {
+            return (
+                None,
+                problem("PIE-B1002", "window_distribution_result_not_float"),
+            );
+        }
+        let storage = FLOAT_STORAGE
+            .iter()
+            .find(|(f, _)| *f == family)
+            .expect("KeyError: FLOAT_STORAGE[family]")
+            .1;
+        return (
+            Some(Arc::new(Realization::new(
+                "Float",
+                rows::dict(&[("kind", storage)]),
+                BoolOrStr::Bool(truthy(nullable)),
+                rows::dict(&[("kind", "float64")]),
+                None,
+            ))),
+            None,
+        );
+    }
+    let values: Vec<&Arc<WindowArgument>> = arguments
+        .iter()
+        .filter(|item| item.role == "value")
+        .collect();
+    let [value] = values.as_slice() else {
+        return missing();
+    };
+    if value.read.is_none() == value.parameter.is_none() {
+        return missing();
+    }
+    let default = arguments
+        .iter()
+        .find(|item| item.role == "default")
+        .and_then(|item| {
+            if item.parameter.is_some() {
+                Some(BINDING_DEFAULT.to_owned())
+            } else {
+                item.literal.clone()
+            }
+        });
+    if let Some(leaf) = &value.parameter {
+        // A parameter value is its SIGNED (or float) anchor, never a column.
+        let origin = if leaf.physical_type == "my_signed_int" {
+            "literal"
+        } else {
+            "unsupported"
+        };
+        return resolved_value_result(
+            family,
+            &leaf.realization,
+            origin,
+            default.as_deref(),
+            retained,
+        );
+    }
+    let read = value.read.as_ref().expect("a value read");
+    resolved_value_result(
+        family,
+        read.realization(),
+        integer_origin(read),
+        default.as_deref(),
+        retained,
+    )
+}
+
+/// py: `_project/project_sql_emission_windows.py:1292`
+/// `int(default)`: the default is an exact integer literal's text here.
+pub fn default_interval(default: Option<&str>) -> Option<(i128, i128)> {
+    let default = default.filter(|d| *d != "NULL")?;
+    if default == BINDING_DEFAULT {
+        return Some((I64_MIN.into(), I64_MAX.into()));
+    }
+    let number: i128 = default.parse().expect("int(default)");
+    Some((number, number))
+}
+
+/// py: `_project/project_sql_emission_windows.py:1302`
+pub fn resolved_value_result(
+    family: &str,
+    carrier: &Realization,
+    origin: &str,
+    default: Option<&str>,
+    retained: &(String, BoolOrStr),
+) -> (Option<Arc<Realization>>, grouping::Problem) {
+    let (tag, nullable) = (retained.0.as_str(), truthy(&retained.1));
+    let refuse = |code: &str, detail: &str| (None, Some((code.to_owned(), detail.to_owned())));
+    if tag != carrier.tag {
+        return refuse("PIE-B1002", "window_result_logical_type_drift");
+    }
+    if family == "mysql" && tag == "Bool" {
+        return refuse(
+            "PIE-B1002",
+            "mysql_bool_window_result_representation_not_supported_in_phase66",
+        );
+    }
+    if tag == "Text" {
+        let width = text_default_width(default, family);
+        if default.is_some_and(|d| d != "NULL") && width.is_none() {
+            return refuse("PIE-B1003", "window_default_literal_kind_not_realized_yet");
+        }
+        let mut domain = carrier.domain.clone();
+        if let Some(width) = width {
+            let current = domain
+                .get("max_characters")
+                .and_then(rows::int_of)
+                .expect("int max_characters");
+            domain.insert(
+                "max_characters".to_owned(),
+                rows::int_value(current.max(width)),
+            );
+        }
+        return (
+            Some(Arc::new(Realization::new(
+                tag,
+                carrier.storage.clone(),
+                BoolOrStr::Bool(nullable),
+                domain,
+                None,
+            ))),
+            None,
+        );
+    }
+    if tag != "Int" {
+        return (
+            Some(Arc::new(Realization::new(
+                tag,
+                carrier.storage.clone(),
+                BoolOrStr::Bool(nullable),
+                carrier.domain.clone(),
+                None,
+            ))),
+            None,
+        );
+    }
+    let (representation, problem) = resolved_integer_value_result(family, carrier, origin, default);
+    let Some((storage, domain)) = representation else {
+        return (None, problem);
+    };
+    let mut proof = rows::proven_int_bounds(carrier).expect("a proven Int value");
+    if let Some((low, high)) = default_interval(default) {
+        // resolved_integer_value_result refused a default outside signed 64 bits.
+        proof = (proof.0.min(low as i64), proof.1.max(high as i64));
+    }
+    (
+        Some(Arc::new(Realization::new(
+            "Int",
+            storage,
+            BoolOrStr::Bool(nullable),
+            domain,
+            Some(proof),
+        ))),
+        None,
+    )
+}
+
+/// py: `_project/project_sql_emission_windows.py:1341`: one Int navigation or frame-value
+/// result's storage and interval enclosure.
+pub fn integer_value_result(
+    family: &str,
+    read: &rows::StageColumn,
+    default: Option<&str>,
+) -> (Option<(rows::Dict, rows::Dict)>, grouping::Problem) {
+    resolved_integer_value_result(family, read.realization(), integer_origin(read), default)
+}
+
+/// py: `_project/project_sql_emission_windows.py:1356`: the existing materialization classes
+/// used by MySQL's width law.
+pub fn integer_origin(read: &rows::StageColumn) -> &'static str {
+    use pietto_plan::py::{SQLAnchorOrSQLUnary as AU, SQLNullOrSQLAnchorOrSQLUnary as C};
+    if let Some(aggregate) = &read.aggregate {
+        return if matches!(aggregate.kind.as_str(), "group_key" | "aggregate_result") {
+            "aggregate"
+        } else {
+            "unsupported"
+        };
+    }
+    if let Some(literal) = &read.literal {
+        let mut value = match &literal.value {
+            C::SQLNull(_) => return "unsupported",
+            C::SQLAnchor(anchor) => AU::SQLAnchor(anchor.clone()),
+            C::SQLUnary(unary) => AU::SQLUnary(unary.clone()),
+        };
+        while let AU::SQLUnary(unary) = value {
+            value = unary.operand.clone();
+        }
+        let AU::SQLAnchor(anchor) = value else {
+            unreachable!()
+        };
+        return if anchor.physical_type == "my_signed_int" {
+            "literal"
+        } else {
+            "unsupported"
+        };
+    }
+    match (&read.field, &read.window) {
+        (Some(_), None) => "field",
+        (None, Some(_)) => "window",
+        _ => "unsupported",
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:1380`
+pub fn resolved_integer_value_result(
+    family: &str,
+    realization: &Realization,
+    origin: &str,
+    default: Option<&str>,
+) -> (Option<(rows::Dict, rows::Dict)>, grouping::Problem) {
+    let refuse = |code: &str, detail: &str| (None, Some((code.to_owned(), detail.to_owned())));
+    let bounds = rows::int_bounds(realization);
+    let proof = rows::proven_int_bounds(realization);
+    let kind = realization.storage.get("kind");
+    let kind_is = |k: &str| kind.is_some_and(|v| rows::str_is(v, k));
+    let extra = default_interval(default);
+    let bound = default == Some(BINDING_DEFAULT);
+    let number = if bound { None } else { extra.map(|e| e.0) };
+    let (Some(bounds), Some(proof)) = (bounds, proof) else {
+        return refuse("PIE-B1004", "window_value_argument_evidence_missing");
+    };
+    if number.is_some_and(|n| !(i128::from(I64_MIN) <= n && n <= i128::from(I64_MAX))) {
+        return refuse("PIE-B1002", "window_default_integer_out_of_signed64_range");
+    }
+    let (mut low, mut high) = (i128::from(bounds.0), i128::from(bounds.1));
+    let (mut proof_low, mut proof_high) = (i128::from(proof.0), i128::from(proof.1));
+    if let Some((a, b)) = extra {
+        (low, high) = (low.min(a), high.max(b));
+        (proof_low, proof_high) = (proof_low.min(a), proof_high.max(b));
+    }
+    let storage = if family == "postgres" {
+        let Some(mut rank) = PG_INT_ORDER.iter().position(|k| kind_is(k)) else {
+            return refuse("PIE-B1004", "window_value_argument_evidence_missing");
+        };
+        if bound {
+            rank = 2;
+        } else if let Some(number) = number {
+            rank = rank.max(
+                if i128::from(I32_MIN) <= number && number <= i128::from(I32_MAX) {
+                    1
+                } else {
+                    2
+                },
+            );
+        }
+        PG_INT_ORDER[rank]
+    } else {
+        let display_of =
+            |table: &[(&str, i64)]| table.iter().find(|(k, _)| kind_is(k)).map(|(_, d)| *d);
+        let mut display = match origin {
+            "aggregate" => {
+                display_of(MYSQL_DISPLAY).or_else(|| kind_is("my_signed_int").then_some(20))
+            }
+            "literal" => kind_is("my_signed_int").then_some(21),
+            "field" | "window" => display_of(MYSQL_DISPLAY),
+            _ => None,
+        };
+        let Some(mut shown) = display.take() else {
+            return refuse(
+                "PIE-B1002",
+                "mysql_window_integer_result_origin_not_supported_in_phase66",
+            );
+        };
+        if bound {
+            shown = shown.max(21);
+        } else if let Some(number) = number {
+            if number < 0 {
+                return refuse("PIE-B1003", "window_default_literal_kind_not_realized_yet");
+            }
+            shown = shown.max(number.to_string().len() as i64 + 1);
+        }
+        if shown < MYSQL_BIGINT_DISPLAY {
+            "my_int"
+        } else {
+            "my_bigint"
+        }
+    };
+    let storage = rows::dict(&[("kind", storage)]);
+    let limits = rows::signed_range(&storage).expect("an Int storage");
+    if proof_low < i128::from(limits.0) || proof_high > i128::from(limits.1) {
+        return refuse("PIE-B1002", "window_value_domain_out_of_storage_range");
+    }
+    let mut domain = rows::dict(&[("kind", "int_range")]);
+    domain.insert("min".to_owned(), rows::str_value(&low.to_string()));
+    domain.insert("max".to_owned(), rows::str_value(&high.to_string()));
+    (Some((storage, domain)), None)
+}
+
+// py lines 1438-1449 (`plan_projection_type`, `plan_argument_type`): Python's dispatch by class
+// identity is a match on the plan record's variant at the caller.
+
+/// py: `_project/project_sql_emission_windows.py:1451`
+/// One visible output reading one established window result port.
+pub struct WindowProjectionColumn {
+    pub ordinal: i64,
+    pub export: Arc<ProjectSQLPort>,
+    pub projection: Arc<ProjectSQLWindowProjection>,
+    pub input_port: Arc<Ref>,
+    pub read: Arc<rows::StageColumn>,
+    pub symbol: Arc<SQLSymbol>,
+    pub label: String,
+    pub column: Arc<rows::StageColumn>,
+}
+impl WindowProjectionColumn {
+    /// py: line 1463
+    pub fn __repr__(&self) -> String {
+        format!(
+            "WindowProjectionColumn(ordinal={}, label={}, read=..., projection=...)",
+            self.ordinal,
+            _scalar(Some(&self.label)),
+        )
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:1470`: realize one visible output that reads an
+/// established window result (`terminal` is the caller's `terminal.ref`; `symbol` dropped).
+pub fn build_projection(
+    block: &ProjectSQLSelectBlock,
+    projection: &Arc<ProjectSQLWindowProjection>,
+    export: &Arc<ProjectSQLPort>,
+    terminal: &Arc<Ref>,
+    available: &rows::StageColumns,
+    position: i64,
+    label: &str,
+) -> Result<Arc<WindowProjectionColumn>, Arc<Blocker>> {
+    let fail = |detail: &str| Err(blocker("PIE-B1001", detail, &projection.r#ref, None));
+    if !Arc::ptr_eq(&projection.block, &block.r#ref)
+        || !Arc::ptr_eq(&projection.export, &export.r#ref)
+    {
+        return fail("window_projection_drift");
+    }
+    let Some(read) = available.get(&rows::PlanRef::Project(projection.input.clone())) else {
+        return fail("window_projection_outside_result_scope");
+    };
+    if read.window.is_none() {
+        return fail("window_projection_reads_non_window_port");
+    }
+    Ok(Arc::new(WindowProjectionColumn {
+        ordinal: position,
+        export: export.clone(),
+        projection: projection.clone(),
+        input_port: projection.input.clone(),
+        read: read.clone(),
+        symbol: SQLSymbol::new(position + 1, export.r#ref.clone(), label),
+        label: label.to_owned(),
+        column: Arc::new(rows::StageColumn {
+            position,
+            name: label.to_owned(),
+            terminal: terminal.clone().into(),
+            ..(**read).clone()
+        }),
+    }))
+}
+
+/// py: `_project/project_sql_emission_windows.py:1507`
+/// Validate the existing fixed window roles, without classifying new slots.
+pub fn resolved_arguments(
+    function: &str,
+    arguments: &Value,
+    records: &_CompiledRecords,
+    family: &str,
+) -> _Compiled<Vec<(String, WindowStatic)>> {
+    use pietto_ast::ast_nodes::LiteralValue as L;
+    use pietto_project_base::_project::project_compiled_schema::{CompiledError, ScalarValue};
+    let fail = |category: &str| SchemaError::Compiled(CompiledError::new(category));
+    let python = |class| SchemaError::Python(class);
+    let Some((_, arity)) = ARITY.iter().find(|(name, _)| *name == function) else {
+        return Err(fail("COMPILED_WINDOW_ARITY"));
+    };
+    let count = grouping::_py_len(arguments)? as i64;
+    if !(arity[0] <= count && count <= arity[1]) {
+        return Err(fail("COMPILED_WINDOW_ARITY"));
+    }
+    // `for role, address in arguments`: each item unpacks into two.
+    let mut pairs: Vec<(&Value, &Value)> = Vec::new();
+    match arguments {
+        Value::Tuple(items) => {
+            for item in items {
+                match item {
+                    Value::Tuple(pair) if pair.len() == 2 => pairs.push((&pair[0], &pair[1])),
+                    Value::Tuple(_) => return Err(python("ValueError")),
+                    _ => return Err(python("TypeError")),
+                }
+            }
+        }
+        // A str argument list unpacks one-character strs into two: ValueError.
+        _ => return Err(python("ValueError")),
+    }
+    let all: &[&str] = &["value", "offset", "default"];
+    let expected: &[&str] = if function == "ntile" {
+        &["bucket"]
+    } else if RANKING.contains(&function) || DISTRIBUTION.contains(&function) {
+        &[]
+    } else if NAVIGATION.contains(&function) {
+        &all[..pairs.len().min(3)]
+    } else if AGGREGATE.contains(&function) {
+        &all[..pairs.len().min(1)]
+    } else {
+        &["value", "position"][..pairs.len().min(2)]
+    };
+    let roles_hold = pairs.len() == expected.len()
+        && pairs
+            .iter()
+            .zip(expected)
+            .all(|((role, _), want)| matches!(role, Value::Str(r) if r == want));
+    if !roles_hold {
+        return Err(fail("COMPILED_WINDOW_ROLES"));
+    }
+    let form = || {
+        pairing::compiled_form(
+            &pietto_project_core::_project::project_completed_semantics::_plain_records(records),
+        )
+    };
+    let aggregate = AGGREGATE.contains(&function);
+    if aggregate && family != "postgres" && form().is_none() {
+        return Err(fail("COMPILED_WINDOW_FUNCTION"));
+    }
+    let truthy = |value: &Value| match value {
+        Value::None => false,
+        Value::Bool(flag) => *flag,
+        Value::Int(number) => *number != 0,
+        Value::Str(text) => !text.is_empty(),
+        Value::Tuple(items) => !items.is_empty(),
+        Value::Address(_) | Value::Scalar(_) => true,
+    };
+    let mut result = Vec::new();
+    for (role, address) in pairs {
+        let Value::Str(role) = role else {
+            unreachable!("the roles matched the expected strs")
+        };
+        let record = grouping::_py_at(records, address)?;
+        let kind = grouping::_py_kind(address)?;
+        if kind == "parameter_read" && aggregate {
+            // An aggregate over a window reads only a direct field.
+            return Err(fail("COMPILED_WINDOW_PARAMETER"));
+        }
+        if kind == "parameter_read" {
+            // The same roles and tags emission admits for a header parameter.
+            let declared = grouping::_py_at(records, record.get("parameter")?)?;
+            let (tag, nullable) = (declared.get("tag")?, declared.get("nullable")?);
+            let is = |text: &str| matches!(tag, Value::Str(t) if t == text);
+            let refused = if role == "value" {
+                !is("Int") && !is("Float")
+            } else {
+                !is("Int") || (truthy(nullable) && role != "default")
+            };
+            if refused {
+                return Err(fail("COMPILED_WINDOW_PARAMETER"));
+            }
+            if role != "value" {
+                // shortcut: `ParameterStatic(nullable)` keeps the raw value; its readers test
+                // its truthiness only.
+                result.push((
+                    role.clone(),
+                    WindowStatic::Parameter {
+                        nullable: truthy(nullable),
+                    },
+                ));
+            }
+            continue;
+        }
+        if role == "value" {
+            if kind != "read" {
+                return Err(fail("COMPILED_WINDOW_VALUE"));
+            }
+            continue;
+        }
+        let scalar = || match record.get("value")? {
+            Value::Scalar(scalar) => Ok(&scalar.value),
+            _ => Err(python("AttributeError")),
+        };
+        let tag = || record.get("tag");
+        // None is the default's NULL literal.
+        let value: Option<&ScalarValue> = if kind == "null_literal" && role == "default" {
+            None
+        } else if kind == "literal"
+            && (matches!(tag()?, Value::Str(t) if t == "Int")
+                || role == "default"
+                    && matches!(tag()?, Value::Str(t) if t == "Text")
+                    && (family == "postgres" || form().is_some()))
+        {
+            Some(scalar()?)
+        } else {
+            return Err(fail("COMPILED_WINDOW_STATIC"));
+        };
+        if role != "default" {
+            let floor = if role == "offset" { 0 } else { 1 };
+            let Some(&ScalarValue::Int(number)) = value else {
+                return Err(fail("COMPILED_WINDOW_STATIC"));
+            };
+            if number < floor {
+                return Err(fail("COMPILED_WINDOW_STATIC"));
+            }
+            if family == "postgres" && number > I32_MAX {
+                return Err(fail("COMPILED_WINDOW_INT32"));
+            }
+        }
+        // A default int is a record Int, an i64: always within I64_MIN..=I64_MAX.
+        let site = grouping::_py_at(records, record.get("site")?)?;
+        if !matches!(site.get("disposition")?, Value::Str(d) if d == "preserved_with_reason") {
+            return Err(fail("COMPILED_WINDOW_STATIC_SLOT"));
+        }
+        let value = match value {
+            None => L::None,
+            Some(ScalarValue::Bool(flag)) => L::Bool(*flag),
+            Some(ScalarValue::Int(number)) => L::Int(pyvalue::PyInt::from(*number)),
+            Some(ScalarValue::Float(number)) => L::Float(*number),
+            Some(ScalarValue::Str(text)) => L::Str(text.clone()),
+        };
+        result.push((role.clone(), WindowStatic::Literal(value)));
+    }
+    Ok(result)
+}
+
+/// py: `_project/project_sql_emission_windows.py:1587`
+#[derive(Debug)]
+pub struct CompiledWindowSubject {
+    pub r#ref: Arc<CompiledIRReference>,
+    pub policy: Option<Arc<CompiledIRReference>>,
+}
+impl PartialEq for CompiledWindowSubject {
+    /// Python identity (`eq=False` or a plain class).
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for CompiledWindowSubject {}
+impl std::hash::Hash for CompiledWindowSubject {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self, state)
+    }
+}
+
+/// The lowering's pre-window reads, by read record address.
+pub type CompiledReads = IndexMap<Address, Arc<rows::StageColumn>>;
+
+/// py: `_project/project_sql_emission_windows.py:1592`
+/// Construct one effective OVER clause from closed resolved references.
+pub fn compiled_specification(
+    plan: &CompiledSQLPlan,
+    address: &Value,
+    reads: &CompiledReads,
+    definitions: &IndexMap<Address, Arc<WindowDefinition>>,
+) -> _Compiled<Arc<WindowSpecification>> {
+    use pietto_project_base::_project::project_compiled_schema::{CompiledError, ScalarValue};
+    use pietto_semantic::semantic::window_semantics::_WINDOW_FRAME_BOUND_CATEGORY_ORDER;
+    let fail = |category: &str| Err(SchemaError::Compiled(CompiledError::new(category)));
+    let key_error = || SchemaError::Python("KeyError");
+    let records = &plan.ir.completed.root.records;
+    let record = grouping::_py_at(records, address)?;
+    let target = match records
+        .get(&Address::new("target", 0))
+        .ok_or_else(key_error)?
+        .get("family")?
+    {
+        Value::Str(target) => target.clone(),
+        _ => return Err(SchemaError::Python("TypeError")),
+    };
+    let target = target.as_str();
+    let subject = |a: &Value| -> _Compiled<Arc<CompiledWindowSubject>> {
+        let a = a.address().ok_or_else(key_error)?;
+        Ok(Arc::new(CompiledWindowSubject {
+            r#ref: plan.references.get(a).cloned().ok_or_else(key_error)?,
+            policy: None,
+        }))
+    };
+    let read = |a: &Value| {
+        a.address()
+            .and_then(|a| reads.get(a))
+            .cloned()
+            .ok_or_else(key_error)
+    };
+    let mut partitions = Vec::new();
+    for a in grouping::_py_iter(record.get("partition")?)? {
+        partitions.push((OrCompiled::Compiled(subject(&a)?), read(&a)?));
+    }
+    let mut orders = Vec::new();
+    // A non-str direction or a NULLS placement fails the comparison law below.
+    let mut comparable = true;
+    for (i, item) in grouping::_py_iter(record.get("ordering")?)?
+        .iter()
+        .enumerate()
+    {
+        let [a, direction, nulls] = <[Value; 3]>::try_from(grouping::_py_iter(item)?)
+            .map_err(|_| SchemaError::Python("ValueError"))?;
+        let direction = match direction {
+            Value::Str(direction) => direction,
+            _ => {
+                comparable = false;
+                String::new()
+            }
+        };
+        comparable &= nulls == Value::None;
+        orders.push(Arc::new(WindowOrderItem {
+            position: i as i64,
+            read: read(&a)?,
+            direction,
+            nulls: None,
+            binding: OrCompiled::Compiled(subject(&a)?),
+        }));
+    }
+    // Only an aggregate over a window may have no ORDER BY (compiled schema).
+    if partitions
+        .iter()
+        .any(|(_, read)| !partition_key_admitted(read.realization(), target))
+        || !comparable
+        || orders.iter().any(|i| {
+            !matches!(i.direction.as_str(), "asc" | "desc")
+                || !order_key_admitted(i.read.realization(), target)
+        })
+    {
+        return fail("COMPILED_WINDOW_COMPARISON");
+    }
+    let mut frame = None;
+    let mut offsets = Vec::new();
+    let described = record.get("frame")?;
+    if *described != Value::None {
+        let [unit, start, end, exclusion] = <[Value; 4]>::try_from(grouping::_py_iter(described)?)
+            .map_err(|_| SchemaError::Python("ValueError"))?;
+        let order: Vec<&str> = _WINDOW_FRAME_BOUND_CATEGORY_ORDER
+            .iter()
+            .map(|k| k.value())
+            .collect();
+        let rank = |bound: &Value| -> _Compiled<Option<usize>> {
+            Ok(match grouping::_py_first(bound)? {
+                Value::Str(kind) => order.iter().position(|k| *k == kind),
+                _ => None,
+            })
+        };
+        let (first, last) = (rank(&start)?, rank(&end)?);
+        let (Some(first), Some(last)) = (first, last) else {
+            return fail("COMPILED_WINDOW_FRAME_ORDER");
+        };
+        if first == order.len() - 1 || last == 0 || first > last {
+            return fail("COMPILED_WINDOW_FRAME_ORDER");
+        }
+        let mut bounds = Vec::new();
+        for bound in [&start, &end] {
+            let [kind, literal] = <[Value; 2]>::try_from(grouping::_py_iter(bound)?)
+                .map_err(|_| SchemaError::Python("ValueError"))?;
+            let Value::Str(kind) = kind else {
+                unreachable!("ranked above")
+            };
+            if let Some((_, spelling)) = BOUND_SPELLING.iter().find(|(k, _)| *k == kind) {
+                if literal != Value::None {
+                    return fail("COMPILED_WINDOW_FRAME_VALUE");
+                }
+                bounds.push((kind, (*spelling).to_owned()));
+                continue;
+            }
+            let atom = grouping::_py_at(records, &literal)?;
+            let number = match atom.get("value")? {
+                Value::Scalar(scalar) => &scalar.value,
+                _ => return Err(SchemaError::Python("AttributeError")),
+            };
+            let number = match number {
+                ScalarValue::Int(number)
+                    if literal.address().is_some_and(|a| a.kind == "literal")
+                        && matches!(atom.get("tag")?, Value::Str(tag) if tag == "Int")
+                        && *number >= 0
+                        && matches!(
+                            grouping::_py_at(records, atom.get("site")?)?.get("disposition")?,
+                            Value::Str(d) if d == "preserved_with_reason"
+                        ) =>
+                {
+                    *number
+                }
+                _ => return fail("COMPILED_WINDOW_FRAME_OFFSET"),
+            };
+            let suffix = OFFSET_BOUNDS
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map(|(_, s)| *s)
+                .ok_or_else(key_error)?;
+            bounds.push((kind.clone(), format!("{number} {suffix}")));
+            offsets.push((kind, i128::from(number)));
+        }
+        let exclusion = match exclusion {
+            Value::None => None,
+            Value::Str(text) => Some(
+                [
+                    WindowFrameExclusion::NoOthers,
+                    WindowFrameExclusion::CurrentRow,
+                    WindowFrameExclusion::Group,
+                    WindowFrameExclusion::Ties,
+                ]
+                .into_iter()
+                .find(|e| e.value() == text)
+                .ok_or(SchemaError::Python("ValueError"))?,
+            ),
+            _ => return Err(SchemaError::Python("ValueError")),
+        };
+        let [start, end]: [(String, String); 2] = bounds.try_into().expect("two bounds");
+        let built = Arc::new(WindowFrameSpec {
+            unit: match unit {
+                Value::Str(unit) => unit,
+                _ => return Err(SchemaError::Python("TypeError")),
+            },
+            start,
+            end,
+            exclusion,
+        });
+        if frame_problem(Some(&built), target).is_some()
+            || offset_range_problem(Some(&built), &orders).is_some()
+            || range_arithmetic_problem(Some(&built), &offsets, &orders).is_some()
+        {
+            return fail("COMPILED_WINDOW_FRAME_DOMAIN");
+        }
+        frame = Some(built);
+    }
+    let named = record.get("named")?;
+    let definition = match named {
+        Value::None => None,
+        named => Some(
+            named
+                .address()
+                .and_then(|a| definitions.get(a))
+                .ok_or_else(key_error)?,
+        ),
+    };
+    let specification = WindowSpecification {
+        partitions,
+        orders,
+        frame,
+        symbol: definition.map(|d| d.symbol.clone()),
+        parent: None,
+    };
+    if let Some(definition) = definition
+        && !same_specification(&specification, &definition.specification)
+    {
+        return fail("COMPILED_WINDOW_NAMED_SPECIFICATION");
+    }
+    Ok(Arc::new(specification))
+}
+
+/// `str(value)` of a static window argument (a record scalar).
+pub fn static_text(value: &pietto_ast::ast_nodes::LiteralValue) -> String {
+    use pietto_ast::ast_nodes::LiteralValue as L;
+    match value {
+        L::None => "None".to_owned(),
+        L::Bool(flag) => if *flag { "True" } else { "False" }.to_owned(),
+        L::Int(number) => number.decimal_unlimited(),
+        L::Float(number) => pyvalue::float::repr(*number),
+        L::Str(text) => text.clone(),
+        L::Date(_) | L::DateTime(_) => unreachable!("a record scalar is never a date"),
+    }
+}
+
+/// py: `_project/project_sql_emission_windows.py:1675`
+/// Build fresh window occurrences with original arguments and target laws; `leaves` gives each
+/// header-parameter argument its placeholder leaf.
+pub fn build_compiled_stage(
+    plan: &CompiledSQLPlan,
+    record: &pietto_project_base::_project::project_compiled_schema::Record,
+    reads: &CompiledReads,
+    leaves: &mut dyn FnMut(&Address) -> _Compiled<Arc<rows::SQLParameterRead>>,
+) -> _Compiled<(IndexMap<Address, Arc<WindowColumn>>, Arc<WindowStage>)> {
+    use pietto_project_base::_project::project_compiled_schema::CompiledError;
+    let fail = |category: &str| Err(SchemaError::Compiled(CompiledError::new(category)));
+    let key_error = || SchemaError::Python("KeyError");
+    let (records, refs) = (&plan.ir.completed.root.records, &plan.references);
+    let reference = |a: &Address| refs.get(a).cloned().ok_or_else(key_error);
+    let family = match records
+        .get(&Address::new("target", 0))
+        .ok_or_else(key_error)?
+        .get("family")?
+    {
+        Value::Str(family) => family.clone(),
+        _ => return Err(SchemaError::Python("TypeError")),
+    };
+    let family = family.as_str();
+    let facts: std::collections::HashMap<&Address, _> = (plan.ir.completed.facts.iter())
+        .map(|f| (&*f.address, f))
+        .collect();
+    let mut definitions: IndexMap<Address, Arc<WindowDefinition>> = IndexMap::new();
+    for address in grouping::_py_iter(record.get("definitions")?)? {
+        let described = grouping::_py_at(records, &address)?;
+        let specification =
+            compiled_specification(plan, described.get("specification")?, reads, &definitions)?;
+        let (Value::Int(index), Value::Str(label)) =
+            (described.get("ordinal")?, described.get("label")?)
+        else {
+            return Err(SchemaError::Python("TypeError"));
+        };
+        let address = address.address().ok_or_else(key_error)?;
+        let symbol = SQLSymbol::new(*index, reference(address)?, label.clone());
+        definitions.insert(
+            address.clone(),
+            Arc::new(WindowDefinition {
+                index: *index,
+                symbol,
+                label: label.clone(),
+                specification,
+                named_use: OrCompiled::Compiled(Arc::new(CompiledWindowSubject {
+                    r#ref: reference(address)?,
+                    policy: None,
+                })),
+            }),
+        );
+    }
+    let mut columns: IndexMap<Address, Arc<WindowColumn>> = IndexMap::new();
+    for (position, address) in grouping::_py_iter(record.get("outputs")?)?
+        .iter()
+        .enumerate()
+    {
+        let position = position as i64;
+        let value = grouping::_py_at(records, grouping::_py_at(records, address)?.get("source")?)?;
+        if value.address.kind != "window_value" {
+            continue;
+        }
+        let address = address.address().ok_or_else(key_error)?;
+        let function = match value.get("function")? {
+            Value::Str(function) => function.clone(),
+            _ => return Err(SchemaError::Python("TypeError")),
+        };
+        let function = function.as_str();
+        let pairs = value.get("arguments")?;
+        let fixed = resolved_arguments(function, pairs, records, family)?;
+        let fact = facts.get(address).ok_or_else(key_error)?;
+        let text = fact.value_type.resolved_type.name == "Text";
+        let mut arguments = Vec::new();
+        for (i, pair) in grouping::_py_iter(pairs)?.iter().enumerate() {
+            let [role, a] = <[Value; 2]>::try_from(grouping::_py_iter(pair)?)
+                .map_err(|_| SchemaError::Python("ValueError"))?;
+            let Value::Str(role) = role else {
+                return Err(SchemaError::Python("TypeError"));
+            };
+            let a = a.address().ok_or(SchemaError::Python("AttributeError"))?;
+            let mut argument = WindowArgument {
+                position: i as i64,
+                role: role.clone(),
+                read: None,
+                literal: None,
+                parameter: None,
+            };
+            if a.kind == "parameter_read" {
+                argument.parameter = Some(leaves(a)?);
+            } else if role == "value" {
+                argument.read = Some(reads.get(a).cloned().ok_or_else(key_error)?);
+            } else {
+                // `static[role]`: the last value of the role.
+                let fixed = fixed
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| *r == role)
+                    .map(|(_, v)| v)
+                    .ok_or_else(key_error)?;
+                let WindowStatic::Literal(fixed) = fixed else {
+                    return Err(SchemaError::Python("TypeError"));
+                };
+                argument.literal = if matches!(fixed, pietto_ast::ast_nodes::LiteralValue::None) {
+                    Some("NULL".to_owned())
+                } else if role == "default" && text {
+                    _text_literal(Some(&PyValue::from(fixed)), Some(family))
+                } else {
+                    Some(static_text(fixed))
+                };
+            }
+            arguments.push(Arc::new(argument));
+        }
+        let specification =
+            compiled_specification(plan, value.get("specification")?, reads, &definitions)?;
+        if FRAME_INSENSITIVE.contains(&function) && specification.frame.is_some()
+            || FRAME_VALUE.contains(&function) && specification.frame.is_none()
+        {
+            return fail("COMPILED_WINDOW_FRAME_POLICY");
+        }
+        if AGGREGATE.contains(&function)
+            && aggregate_argument_problem(family, function, &arguments).is_some()
+        {
+            return fail("COMPILED_WINDOW_ARGUMENT");
+        }
+        let retained = (
+            fact.value_type.resolved_type.name.clone(),
+            VALUE_NULLABILITY(fact.value_type.nullability),
+        );
+        let (expected, problem) = result_realization(family, function, &arguments, &retained);
+        let realization = match (problem, expected) {
+            (None, Some(expected)) => {
+                let realization = fact
+                    .realization
+                    .clone()
+                    .ok_or(SchemaError::Python("AttributeError"))?;
+                ((
+                    &expected.tag,
+                    &expected.storage,
+                    &expected.nullable,
+                    &expected.domain,
+                ) == (
+                    &realization.tag,
+                    &realization.storage,
+                    &realization.nullable,
+                    &realization.domain,
+                ))
+                    .then_some(realization)
+            }
+            _ => None,
+        };
+        let Some(realization) = realization else {
+            return fail("COMPILED_WINDOW_RESULT");
+        };
+        let port = plan.ports.get(address).ok_or_else(key_error)?;
+        let window = reference(&value.address)?;
+        // `next(...)`: a window without its policy is Python's uncaught StopIteration.
+        let policy = plan
+            .window_policies
+            .iter()
+            .find(|p| Arc::ptr_eq(&p.window, &window))
+            .unwrap_or_else(|| panic!("StopIteration"));
+        let subject: WindowObject = OrCompiled::Compiled(Arc::new(CompiledWindowSubject {
+            r#ref: window,
+            policy: Some(policy.r#ref.clone()),
+        }));
+        let inputs = grouping::_py_iter(value.get("inputs")?)?
+            .iter()
+            .map(|p| Ok(reference(p.address().ok_or_else(key_error)?)?.into()))
+            .collect::<_Compiled<Vec<rows::PlanRef>>>()?;
+        let selected = match value.get("selected")? {
+            Value::Bool(selected) => *selected,
+            _ => return Err(SchemaError::Python("TypeError")),
+        };
+        let name = port.identity.name.clone();
+        let origin = Arc::new(WindowOrigin {
+            kind: "window_result".to_owned(),
+            window: subject.clone(),
+            result: port.r#ref.clone().into(),
+            inputs: inputs.clone(),
+            function: Some(function.to_owned()),
+            selected,
+            definition: None,
+            policy: Some(OrCompiled::Compiled(policy.clone())),
+        });
+        let Some(anchor) = result_anchor(&specification, &arguments) else {
+            return fail("COMPILED_WINDOW_ANCHOR");
+        };
+        let terminal = stage_column(
+            &anchor,
+            position,
+            &name,
+            port.r#ref.clone().into(),
+            origin,
+            realization,
+        );
+        let (argument_cast, result_cast) = aggregate_casts(family, function, &arguments);
+        columns.insert(
+            address.clone(),
+            Arc::new(WindowColumn {
+                ordinal: position,
+                export: OrCompiled::Compiled(port.clone()),
+                window: subject,
+                function: function.to_owned(),
+                arguments,
+                specification,
+                inputs,
+                symbol: SQLSymbol::new(position, port.r#ref.clone(), name.clone()),
+                label: name,
+                column: terminal,
+                selected,
+                argument_cast,
+                result_cast,
+            }),
+        );
+    }
+    if resource_problem(family, columns.len() as i64).is_some() {
+        return fail("COMPILED_WINDOW_RESOURCE");
+    }
+    let stage = Arc::new(WindowStage {
+        r#ref: reference(&record.address)?.into(),
+        definitions: definitions.into_values().collect(),
+        columns: columns.values().cloned().collect(),
+    });
+    Ok((columns, stage))
+}
+
+/// `bool(nullable)`: a str nullability is truthy unless empty.
+fn truthy(nullable: &BoolOrStr) -> bool {
+    match nullable {
+        BoolOrStr::Bool(b) => *b,
+        BoolOrStr::Str(s) => !s.is_empty(),
+    }
+}

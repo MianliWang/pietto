@@ -1,0 +1,916 @@
+//! Mirror of `pietto._project.project_sqlite_sql` (`src/pietto/_project/project_sqlite_sql.py`, 696 lines; Pietto 191f0eed).
+//!
+//! The SQLite adapter's own SQL AST and renderer (AD78.03, PL.47). Python's `type(x) is C`
+//! checks of the validators hold by construction here (the fields are typed); the value checks
+//! remain. A node's `subject`, the plan object it renders, is a [`Subject`]: an index into the
+//! emitter's own table of those objects, so the AST and its tokens stay plain data.
+#![allow(clippy::upper_case_acronyms)] // Python names kept (RS-6)
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use pietto_ast::ast_nodes::LiteralValue;
+
+/// The plan object a node renders, as the emitter numbers them.
+pub type Subject = usize;
+
+/// py: `_project/project_sqlite_sql.py:19`
+pub const OPERATORS: &[(&str, &str)] = &[
+    ("==", "="),
+    ("!=", "<>"),
+    ("<", "<"),
+    ("<=", "<="),
+    (">", ">"),
+    (">=", ">="),
+];
+
+/// py: `_project/project_sqlite_sql.py:20`
+pub const LOGICAL: &[(&str, &str)] = &[("and", "AND"), ("or", "OR")];
+
+/// py: `_project/project_sqlite_sql.py:21`
+pub const ARITHMETIC: &[&str] = &["+", "-", "*"];
+
+/// py: `_project/project_sqlite_sql.py:23`
+pub const FUNCTIONS: &[(&str, &str)] = &[
+    ("count", "COUNT"),
+    ("count_distinct", "COUNT"),
+    ("min", "MIN"),
+    ("max", "MAX"),
+    ("avg", "AVG"),
+    ("sum", "SUM"),
+];
+
+/// py: `_project/project_sqlite_sql.py:31`
+pub const MAX_INT: i64 = i64::MAX;
+
+/// py: `_project/project_sqlite_sql.py:34`
+pub const WINDOWS: &[(&str, &str)] = &[
+    ("row_number", "ROW_NUMBER"),
+    ("rank", "RANK"),
+    ("dense_rank", "DENSE_RANK"),
+    ("count", "COUNT"),
+    ("min", "MIN"),
+    ("max", "MAX"),
+    ("sum", "SUM"),
+];
+
+/// py: `_project/project_sqlite_sql.py:43`
+pub const RANKING: &[&str] = &["row_number", "rank", "dense_rank"];
+
+/// py: `_project/project_sqlite_sql.py:44`
+pub const UNITS: &[(&str, &str)] = &[("rows", "ROWS"), ("range", "RANGE"), ("groups", "GROUPS")];
+
+/// py: `_project/project_sqlite_sql.py:45`
+pub const BOUNDS: &[(&str, &str)] = &[
+    ("unbounded_preceding", "UNBOUNDED PRECEDING"),
+    ("offset_preceding", "PRECEDING"),
+    ("current_row", "CURRENT ROW"),
+    ("offset_following", "FOLLOWING"),
+    ("unbounded_following", "UNBOUNDED FOLLOWING"),
+];
+
+/// A frame bound: a key of [`BOUNDS`] and its offset.
+pub type Bound = (String, Option<i64>);
+
+/// A frame bound as a constant: its kind and offset.
+pub type ConstBound = (&'static str, Option<i64>);
+
+/// py: `_project/project_sqlite_sql.py:55`
+pub const WHOLE: (&str, ConstBound, ConstBound) = (
+    "range",
+    ("unbounded_preceding", None),
+    ("current_row", None),
+);
+
+fn lookup(table: &[(&str, &'static str)], key: &str) -> Option<&'static str> {
+    table
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, sql)| *sql)
+}
+
+fn has_value(table: &[(&str, &str)], value: &str) -> bool {
+    table.iter().any(|(_, sql)| *sql == value)
+}
+
+/// py: `_project/project_sqlite_sql.py:58`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteColumn {
+    pub field: i64,
+    pub subject: Subject,
+    pub input: i64,
+}
+
+/// py: `_project/project_sqlite_sql.py:68`
+#[derive(Debug, Clone)]
+pub struct SQLiteLiteral {
+    pub value: LiteralValue,
+    pub subject: Subject,
+}
+
+impl PartialEq for SQLiteLiteral {
+    /// The dataclass `==`; literal values compare as their written form (`Debug`), which two
+    /// builds of one plan share.
+    fn eq(&self, other: &Self) -> bool {
+        self.subject == other.subject && format!("{:?}", self.value) == format!("{:?}", other.value)
+    }
+}
+
+/// py: `_project/project_sqlite_sql.py:74`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteParameter {
+    pub number: i64,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:82`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteComparison {
+    pub operator: String,
+    pub left: SQLiteExpression,
+    pub right: SQLiteExpression,
+    pub collate: bool,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:93`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteLogical {
+    pub operator: String,
+    pub left: SQLiteExpression,
+    pub right: SQLiteExpression,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:101`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteNot {
+    pub operand: SQLiteExpression,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:107`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteIsNull {
+    pub operand: SQLiteExpression,
+    pub negated: bool,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:114`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteArithmetic {
+    pub operator: String,
+    pub left: SQLiteExpression,
+    pub right: SQLiteExpression,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:124`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteNegative {
+    pub operand: SQLiteExpression,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:132`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteAbs {
+    pub operand: SQLiteExpression,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:138`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteAggregate {
+    pub function: String,
+    pub argument: Option<SQLiteExpression>,
+    pub collate: bool,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:151`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteFrame {
+    pub unit: String,
+    pub start: Bound,
+    pub end: Bound,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:162`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteWindow {
+    pub function: String,
+    pub argument: Option<Arc<SQLiteColumn>>,
+    pub partition_by: Vec<Arc<SQLiteKey>>,
+    pub order_by: Vec<Arc<SQLiteKey>>,
+    pub frame: Option<Arc<SQLiteFrame>>,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:176`
+#[derive(Debug, Clone, PartialEq)]
+pub enum SQLiteExpression {
+    SQLiteColumn(Arc<SQLiteColumn>),
+    SQLiteLiteral(Arc<SQLiteLiteral>),
+    SQLiteParameter(Arc<SQLiteParameter>),
+    SQLiteComparison(Arc<SQLiteComparison>),
+    SQLiteLogical(Arc<SQLiteLogical>),
+    SQLiteNot(Arc<SQLiteNot>),
+    SQLiteIsNull(Arc<SQLiteIsNull>),
+    SQLiteArithmetic(Arc<SQLiteArithmetic>),
+    SQLiteNegative(Arc<SQLiteNegative>),
+    SQLiteAbs(Arc<SQLiteAbs>),
+    SQLiteAggregate(Arc<SQLiteAggregate>),
+    SQLiteWindow(Arc<SQLiteWindow>),
+}
+
+use SQLiteExpression as E;
+
+impl SQLiteExpression {
+    /// The node's `subject`.
+    #[must_use]
+    pub fn subject(&self) -> Subject {
+        match self {
+            E::SQLiteColumn(n) => n.subject,
+            E::SQLiteLiteral(n) => n.subject,
+            E::SQLiteParameter(n) => n.subject,
+            E::SQLiteComparison(n) => n.subject,
+            E::SQLiteLogical(n) => n.subject,
+            E::SQLiteNot(n) => n.subject,
+            E::SQLiteIsNull(n) => n.subject,
+            E::SQLiteArithmetic(n) => n.subject,
+            E::SQLiteNegative(n) => n.subject,
+            E::SQLiteAbs(n) => n.subject,
+            E::SQLiteAggregate(n) => n.subject,
+            E::SQLiteWindow(n) => n.subject,
+        }
+    }
+
+    /// py: `_ATOMS` (`_project/project_sqlite_sql.py:190`): written without parentheses.
+    #[must_use]
+    pub fn atom(&self) -> bool {
+        matches!(
+            self,
+            E::SQLiteColumn(_)
+                | E::SQLiteLiteral(_)
+                | E::SQLiteParameter(_)
+                | E::SQLiteAbs(_)
+                | E::SQLiteAggregate(_)
+                | E::SQLiteWindow(_)
+        )
+    }
+}
+
+/// py: `_project/project_sqlite_sql.py:201`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteResult {
+    pub value: SQLiteExpression,
+    pub label: String,
+    pub subject: Subject,
+    pub export: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:211`; the value is a column or an aggregate as the
+/// emitter builds it, any expression as a validator meets it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteKey {
+    pub value: SQLiteExpression,
+    pub collate: bool,
+    pub descending: Option<bool>,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:221`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteLimit {
+    pub value: i64,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:227`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteJoin {
+    pub kind: String,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub on: SQLiteExpression,
+    pub subject: Subject,
+    pub source: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:243`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteSelect {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub results: Vec<Arc<SQLiteResult>>,
+    pub r#where: Option<SQLiteExpression>,
+    pub group_by: Vec<Arc<SQLiteKey>>,
+    pub having: Option<SQLiteExpression>,
+    pub order_by: Vec<Arc<SQLiteKey>>,
+    pub limit: Option<Arc<SQLiteLimit>>,
+    pub subject: Subject,
+    pub source: Subject,
+    pub joins: Vec<Arc<SQLiteJoin>>,
+}
+
+impl SQLiteSelect {
+    /// py: `_project/project_sqlite_sql.py:259`
+    #[must_use]
+    pub fn inputs(&self) -> Vec<&[String]> {
+        std::iter::once(&self.columns[..])
+            .chain(self.joins.iter().map(|join| &join.columns[..]))
+            .collect()
+    }
+
+    /// The expression roots in rendering order: results, ONs, WHERE, HAVING, keys.
+    fn roots(&self) -> Vec<SQLiteExpression> {
+        let keys = self
+            .group_by
+            .iter()
+            .chain(&self.order_by)
+            .map(|key| key.value.clone());
+        self.results
+            .iter()
+            .map(|result| result.value.clone())
+            .chain(self.joins.iter().map(|join| join.on.clone()))
+            .chain(self.r#where.clone())
+            .chain(self.having.clone())
+            .chain(keys)
+            .collect()
+    }
+}
+
+/// py: `_project/project_sqlite_sql.py:264`
+#[must_use]
+pub fn _children(node: &SQLiteExpression) -> Vec<SQLiteExpression> {
+    match node {
+        E::SQLiteComparison(n) => vec![n.left.clone(), n.right.clone()],
+        E::SQLiteLogical(n) => vec![n.left.clone(), n.right.clone()],
+        E::SQLiteArithmetic(n) => vec![n.left.clone(), n.right.clone()],
+        E::SQLiteNot(n) => vec![n.operand.clone()],
+        E::SQLiteIsNull(n) => vec![n.operand.clone()],
+        E::SQLiteNegative(n) => vec![n.operand.clone()],
+        E::SQLiteAbs(n) => vec![n.operand.clone()],
+        E::SQLiteAggregate(n) => n.argument.iter().cloned().collect(),
+        E::SQLiteWindow(n) => n
+            .argument
+            .iter()
+            .map(|column| E::SQLiteColumn(column.clone()))
+            .chain(
+                n.partition_by
+                    .iter()
+                    .chain(&n.order_by)
+                    .map(|key| key.value.clone()),
+            )
+            .collect(),
+        _ => vec![],
+    }
+}
+
+/// py: `_project/project_sqlite_sql.py:277`
+#[must_use]
+pub fn size(ast: &SQLiteSelect) -> (i64, i64) {
+    let count = |n: usize| i64::try_from(n).expect("a node count");
+    let mut nodes = 2 + count(ast.joins.len() + ast.results.len() + ast.group_by.len());
+    nodes += count(ast.order_by.len()) + i64::from(ast.limit.is_some());
+    let mut depth = 0;
+    let mut pending: Vec<(SQLiteExpression, i64)> =
+        ast.roots().into_iter().map(|root| (root, 1)).collect();
+    while let Some((node, level)) = pending.pop() {
+        nodes += 1;
+        depth = depth.max(level);
+        pending.extend(_children(&node).into_iter().map(|child| (child, level + 1)));
+    }
+    (nodes, depth)
+}
+
+/// py: `_project/project_sqlite_sql.py:302`
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Token {
+    pub start: i64,
+    pub end: i64,
+    pub kind: &'static str,
+    pub role: &'static str,
+    pub subject: Subject,
+}
+
+/// py: `_project/project_sqlite_sql.py:312`
+#[must_use]
+pub fn quoted(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+/// py: `_project/project_sqlite_sql.py:316`
+#[must_use]
+pub fn literal_text(value: &LiteralValue, negated: bool) -> Option<String> {
+    match value {
+        // SQLite reads TRUE and FALSE as a column or result alias so named.
+        LiteralValue::Bool(flag) => Some(if *flag { "1" } else { "0" }.to_owned()),
+        LiteralValue::Int(int) => {
+            // Only right after a `-` does SQLite read 9223372036854775808 as the
+            // INTEGER minimum; anywhere else it reads a REAL.
+            let text = int.decimal_unlimited();
+            let magnitude: u128 = text.parse().ok()?; // a sign or 40 digits: out of range
+            (magnitude <= MAX_INT as u128 + u128::from(negated)).then_some(text)
+        }
+        LiteralValue::Float(float) => {
+            (float.is_finite() && float.is_sign_positive()).then(|| pyvalue::float::repr(*float))
+        }
+        // A Rust `String` always encodes to UTF-8.
+        LiteralValue::Str(text) if !text.contains('\0') => {
+            Some(format!("'{}'", text.replace('\'', "''")))
+        }
+        _ => None,
+    }
+}
+
+struct Renderer<'a> {
+    inputs: Vec<&'a [String]>,
+    chunks: Vec<u8>,
+    tokens: Vec<Token>,
+}
+
+impl Renderer<'_> {
+    fn emit(&mut self, text: &str, kind: &'static str, role: &'static str, subject: Subject) {
+        let start = self.chunks.len();
+        self.chunks.extend_from_slice(text.as_bytes());
+        let offset = |n: usize| i64::try_from(n).expect("an offset");
+        self.tokens.push(Token {
+            start: offset(start),
+            end: offset(self.chunks.len()),
+            kind,
+            role,
+            subject,
+        });
+    }
+
+    fn column(&mut self, node: &SQLiteColumn) {
+        self.emit(
+            &(quoted(&format!("s{}", node.input)) + "."),
+            "identifier",
+            "alias",
+            node.subject,
+        );
+        let columns = self.inputs[index(node.input, self.inputs.len())];
+        let name = &columns[index(node.field, columns.len())];
+        self.emit(&quoted(name), "identifier", "column", node.subject);
+    }
+
+    fn value(&mut self, node: &SQLiteExpression, nested: bool) {
+        if nested && !node.atom() {
+            self.emit("(", "syntax", "open", node.subject());
+            self.value(node, false);
+            self.emit(")", "syntax", "close", node.subject());
+            return;
+        }
+        match node {
+            E::SQLiteColumn(n) => self.column(n),
+            E::SQLiteLiteral(n) => {
+                let text = literal_text(&n.value, false).expect("AssertionError");
+                self.emit(&text, "literal", "literal", n.subject);
+            }
+            E::SQLiteParameter(n) => {
+                self.emit(
+                    &format!("?{}", n.number),
+                    "parameter",
+                    "parameter",
+                    n.subject,
+                );
+            }
+            E::SQLiteComparison(n) => {
+                self.value(&n.left, true);
+                if n.collate {
+                    self.emit(" COLLATE BINARY", "syntax", "collate", n.subject);
+                }
+                self.emit(
+                    &format!(" {} ", n.operator),
+                    "syntax",
+                    "operator",
+                    n.subject,
+                );
+                self.value(&n.right, true);
+            }
+            E::SQLiteLogical(n) => self.binary(&n.left, &n.operator, &n.right, n.subject),
+            E::SQLiteArithmetic(n) => self.binary(&n.left, &n.operator, &n.right, n.subject),
+            E::SQLiteNot(n) => {
+                self.emit("NOT ", "syntax", "operator", n.subject);
+                self.value(&n.operand, true);
+            }
+            E::SQLiteIsNull(n) => {
+                self.value(&n.operand, true);
+                let text = if n.negated {
+                    " IS NOT NULL"
+                } else {
+                    " IS NULL"
+                };
+                self.emit(text, "syntax", "operator", n.subject);
+            }
+            E::SQLiteNegative(n) => {
+                self.emit("-", "syntax", "operator", n.subject);
+                if let E::SQLiteLiteral(operand) = &n.operand {
+                    // One signed literal; any other operand that is no column or
+                    // call is in parentheses, so no `--` starts a comment.
+                    let text = literal_text(&operand.value, true).expect("AssertionError");
+                    self.emit(&text, "literal", "literal", operand.subject);
+                } else {
+                    self.value(&n.operand, true);
+                }
+            }
+            E::SQLiteAbs(n) => {
+                self.emit("ABS(", "syntax", "function", n.subject);
+                self.value(&n.operand, false);
+                self.emit(")", "syntax", "close", n.subject);
+            }
+            E::SQLiteAggregate(n) => self.aggregate(n),
+            E::SQLiteWindow(n) => self.window(n),
+        }
+    }
+
+    fn binary(
+        &mut self,
+        left: &SQLiteExpression,
+        operator: &str,
+        right: &SQLiteExpression,
+        subject: Subject,
+    ) {
+        self.value(left, true);
+        self.emit(&format!(" {operator} "), "syntax", "operator", subject);
+        self.value(right, true);
+    }
+
+    fn aggregate(&mut self, n: &SQLiteAggregate) {
+        let function = n.function.as_str();
+        let sql = lookup(FUNCTIONS, function).unwrap_or_else(|| panic!("KeyError: {function:?}"));
+        self.emit(&format!("{sql}("), "syntax", "function", n.subject);
+        match &n.argument {
+            None => self.emit("*", "syntax", "star", n.subject),
+            Some(argument) => {
+                if function == "count_distinct" {
+                    self.emit("DISTINCT ", "syntax", "distinct", n.subject);
+                } else if function == "avg" {
+                    // The language casts an Int to the target's binary64 first.
+                    self.emit("CAST(", "syntax", "cast", n.subject);
+                }
+                self.value(argument, false);
+                if n.collate {
+                    self.emit(" COLLATE BINARY", "syntax", "collate", n.subject);
+                }
+                if function == "avg" {
+                    self.emit(" AS REAL)", "syntax", "cast", n.subject);
+                }
+            }
+        }
+        self.emit(")", "syntax", "close", n.subject);
+    }
+
+    fn window(&mut self, n: &SQLiteWindow) {
+        let function = n.function.as_str();
+        let sql = lookup(WINDOWS, function).unwrap_or_else(|| panic!("KeyError: {function:?}"));
+        self.emit(&format!("{sql}("), "syntax", "function", n.subject);
+        match &n.argument {
+            None if !RANKING.contains(&function) => self.emit("*", "syntax", "star", n.subject),
+            None => {}
+            Some(argument) => self.column(argument),
+        }
+        self.emit(") OVER (", "syntax", "over", n.subject);
+        self.keys("PARTITION BY", &n.partition_by, n.subject, "");
+        let lead = if n.partition_by.is_empty() { "" } else { " " };
+        self.keys("ORDER BY", &n.order_by, n.subject, lead);
+        let lead = if n.partition_by.is_empty() && n.order_by.is_empty() {
+            ""
+        } else {
+            " "
+        };
+        if let Some(frame) = &n.frame {
+            let bound = |(kind, offset): &Bound| {
+                let sql = lookup(BOUNDS, kind).unwrap_or_else(|| panic!("KeyError: {kind:?}"));
+                offset.map_or_else(|| sql.to_owned(), |offset| format!("{offset} {sql}"))
+            };
+            let unit =
+                lookup(UNITS, &frame.unit).unwrap_or_else(|| panic!("KeyError: {:?}", frame.unit));
+            let text = format!(
+                "{lead}{unit} BETWEEN {} AND {}",
+                bound(&frame.start),
+                bound(&frame.end)
+            );
+            self.emit(&text, "syntax", "frame", frame.subject);
+        }
+        self.emit(")", "syntax", "close", n.subject);
+    }
+
+    fn keys(&mut self, clause: &str, items: &[Arc<SQLiteKey>], owner: Subject, lead: &str) {
+        for (position, key) in items.iter().enumerate() {
+            if position == 0 {
+                self.emit(&format!("{lead}{clause} "), "syntax", "clause", owner);
+            } else {
+                self.emit(", ", "syntax", "separator", key.subject);
+            }
+            self.value(&key.value, false);
+            if key.collate {
+                self.emit(" COLLATE BINARY", "syntax", "collate", key.subject);
+            }
+            if let Some(descending) = key.descending {
+                let text = if descending {
+                    " DESC NULLS FIRST"
+                } else {
+                    " ASC NULLS LAST"
+                };
+                self.emit(text, "syntax", "direction", key.subject);
+            }
+        }
+    }
+
+    fn table(&mut self, name: &str, alias: usize, source: Subject) {
+        self.emit(&(quoted("main") + "."), "identifier", "schema", source);
+        self.emit(&quoted(name), "identifier", "table", source);
+        self.emit(" AS ", "syntax", "alias", source);
+        self.emit(&quoted(&format!("s{alias}")), "identifier", "alias", source);
+    }
+}
+
+/// A Python index into a sequence of `len` items: a negative one counts from the end.
+fn index(position: i64, len: usize) -> usize {
+    let len = i64::try_from(len).expect("a length");
+    let found = if position < 0 {
+        position + len
+    } else {
+        position
+    };
+    assert!((0..len).contains(&found), "IndexError: {position}");
+    usize::try_from(found).expect("in range")
+}
+
+/// py: `_project/project_sqlite_sql.py:340`
+#[must_use]
+pub fn render(ast: &SQLiteSelect) -> (Vec<u8>, Vec<Token>) {
+    let mut r = Renderer {
+        inputs: ast.inputs(),
+        chunks: Vec::new(),
+        tokens: Vec::new(),
+    };
+    r.emit("SELECT ", "syntax", "clause", ast.subject);
+    for (position, result) in ast.results.iter().enumerate() {
+        if position > 0 {
+            r.emit(", ", "syntax", "separator", ast.subject);
+        }
+        r.value(&result.value, false);
+        r.emit(" AS ", "syntax", "alias", result.subject);
+        r.emit(&quoted(&result.label), "identifier", "label", result.export);
+    }
+    r.emit(" FROM ", "syntax", "clause", ast.subject);
+    r.table(&ast.table, 0, ast.source);
+    for (alias, join) in ast.joins.iter().enumerate() {
+        r.emit(
+            &format!(" {} JOIN ", join.kind),
+            "syntax",
+            "join",
+            join.subject,
+        );
+        r.table(&join.table, alias + 1, join.source);
+        r.emit(" ON ", "syntax", "clause", join.subject);
+        r.value(&join.on, false);
+    }
+    if let Some(r#where) = &ast.r#where {
+        r.emit(" WHERE ", "syntax", "clause", ast.subject);
+        r.value(r#where, false);
+    }
+    r.keys("GROUP BY", &ast.group_by, ast.subject, " ");
+    if let Some(having) = &ast.having {
+        r.emit(" HAVING ", "syntax", "clause", ast.subject);
+        r.value(having, false);
+    }
+    r.keys("ORDER BY", &ast.order_by, ast.subject, " ");
+    if let Some(limit) = &ast.limit {
+        r.emit(" LIMIT ", "syntax", "clause", limit.subject);
+        r.emit(&limit.value.to_string(), "literal", "limit", limit.subject);
+    }
+    (r.chunks, r.tokens)
+}
+
+/// py: `_project/project_sqlite_sql.py:509`
+#[must_use]
+pub fn _on_holds(on: &SQLiteExpression, alias: i64) -> bool {
+    match on {
+        E::SQLiteLogical(n) => {
+            n.operator == "AND" && _on_holds(&n.left, alias) && _on_holds(&n.right, alias)
+        }
+        E::SQLiteComparison(n) if n.operator == "=" => match (&n.left, &n.right) {
+            (E::SQLiteColumn(left), E::SQLiteColumn(right)) => {
+                (left.input == alias) != (right.input == alias)
+                    && left.input.min(right.input) < alias
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// py: `_project/project_sqlite_sql.py:528`
+#[must_use]
+pub fn ast_rules_hold(
+    ast: &SQLiteSelect,
+    labels: &[String],
+    text_fields: &BTreeSet<(i64, i64)>,
+    text_parameters: &BTreeSet<i64>,
+) -> bool {
+    if !ast.joins.iter().zip(1..).all(|(join, alias)| {
+        matches!(join.kind.as_str(), "INNER" | "LEFT") && _on_holds(&join.on, alias)
+    }) {
+        return false;
+    }
+    if ast.results.is_empty()
+        || ast.results.len() != labels.len()
+        || ast
+            .results
+            .iter()
+            .zip(labels)
+            .any(|(result, label)| result.label != *label)
+    {
+        return false;
+    }
+    if ast.group_by.iter().any(|k| k.descending.is_some())
+        || ast.order_by.iter().any(|k| k.descending.is_none())
+    {
+        return false;
+    }
+    if ast.having.is_some() && ast.group_by.is_empty() {
+        return false; // SQLite runs a HAVING with no GROUP BY; Pietto has none
+    }
+    if ast.limit.as_ref().is_some_and(|limit| limit.value < 0) {
+        return false;
+    }
+    let text = |node: &SQLiteExpression| match node {
+        E::SQLiteColumn(n) => text_fields.contains(&(n.input, n.field)),
+        E::SQLiteParameter(n) => text_parameters.contains(&n.number),
+        E::SQLiteLiteral(n) => matches!(n.value, LiteralValue::Str(_)),
+        _ => false,
+    };
+    // HAVING reads only GROUP BY keys and aggregates, never an output alias or
+    // a column outside the keys, which SQLite would read from any row, and no
+    // NOT or null test, which `check` refuses there.
+    let grouped: BTreeSet<(i64, i64)> = ast
+        .group_by
+        .iter()
+        .filter_map(|k| match &k.value {
+            E::SQLiteColumn(n) => Some((n.input, n.field)),
+            _ => None,
+        })
+        .collect();
+    let mut having: Vec<SQLiteExpression> = ast.having.iter().cloned().collect();
+    while let Some(node) = having.pop() {
+        match &node {
+            E::SQLiteColumn(n) if !grouped.contains(&(n.input, n.field)) => return false,
+            E::SQLiteNot(_) | E::SQLiteIsNull(_) => return false,
+            E::SQLiteAggregate(_) => {}
+            _ => having.extend(_children(&node)),
+        }
+    }
+    // A window is a whole result field of a statement with no GROUP BY,
+    // HAVING, aggregate or JOIN (S15: over one source read).
+    let windows: Vec<*const SQLiteWindow> = ast
+        .results
+        .iter()
+        .filter_map(|r| match &r.value {
+            E::SQLiteWindow(n) => Some(Arc::as_ptr(n)),
+            _ => None,
+        })
+        .collect();
+    let mut aggregated = !ast.group_by.is_empty() || ast.having.is_some();
+    let inputs = ast.inputs();
+    let mut numbers: Vec<i64> = Vec::new();
+    let mut pending = ast.roots();
+    pending.reverse();
+    while let Some(node) = pending.pop() {
+        // in rendering order
+        match &node {
+            E::SQLiteColumn(n) => {
+                let fits = |value: i64, len: usize| usize::try_from(value).is_ok_and(|v| v < len);
+                if !(fits(n.input, inputs.len())
+                    && fits(n.field, inputs[index(n.input, inputs.len())].len()))
+                {
+                    return false;
+                }
+            }
+            E::SQLiteLiteral(n) => {
+                if literal_text(&n.value, false).is_none() {
+                    return false;
+                }
+            }
+            E::SQLiteParameter(n) => numbers.push(n.number),
+            E::SQLiteComparison(n) => {
+                if !has_value(OPERATORS, &n.operator) || n.collate != text(&n.left) {
+                    return false;
+                }
+            }
+            E::SQLiteLogical(n) => {
+                if !has_value(LOGICAL, &n.operator) {
+                    return false;
+                }
+            }
+            E::SQLiteArithmetic(n) => {
+                if !ARITHMETIC.contains(&n.operator.as_str()) {
+                    return false;
+                }
+            }
+            E::SQLiteNegative(n) if matches!(n.operand, E::SQLiteLiteral(_)) => {
+                let E::SQLiteLiteral(operand) = &n.operand else {
+                    unreachable!()
+                };
+                if literal_text(&operand.value, true).is_none() {
+                    return false;
+                }
+                continue;
+            }
+            E::SQLiteWindow(n) => {
+                if !windows.contains(&Arc::as_ptr(n)) || aggregated || !_window_holds(n, &text) {
+                    return false;
+                }
+            }
+            E::SQLiteAggregate(n) => {
+                aggregated = true;
+                let function = n.function.as_str();
+                if lookup(FUNCTIONS, function).is_none()
+                    || (n.argument.is_none() && function != "count")
+                    || n.argument.as_ref().is_some_and(|argument| {
+                        !matches!(function, "avg" | "sum")
+                            && !matches!(argument, E::SQLiteColumn(_))
+                    })
+                    || n.collate
+                        != (function == "count_distinct" && n.argument.as_ref().is_some_and(text))
+                {
+                    return false;
+                }
+            }
+            E::SQLiteIsNull(_) | E::SQLiteNot(_) | E::SQLiteNegative(_) | E::SQLiteAbs(_) => {}
+        }
+        pending.extend(_children(&node).into_iter().rev());
+    }
+    let mut first: Vec<i64> = Vec::new();
+    for number in numbers {
+        if !first.contains(&number) {
+            first.push(number);
+        }
+    }
+    if first
+        .iter()
+        .zip(1..)
+        .any(|(number, expected)| *number != expected)
+        || (!windows.is_empty() && (aggregated || !ast.joins.is_empty()))
+    {
+        return false;
+    }
+    ast.group_by
+        .iter()
+        .chain(&ast.order_by)
+        .all(|k| k.collate == text(&k.value))
+}
+
+/// py: `_project/project_sqlite_sql.py:658`
+#[must_use]
+pub fn _window_holds(node: &SQLiteWindow, text: &dyn Fn(&SQLiteExpression) -> bool) -> bool {
+    let (function, frame) = (node.function.as_str(), &node.frame);
+    let ranking = RANKING.contains(&function);
+    if lookup(WINDOWS, function).is_none()
+        || (ranking && node.argument.is_some())
+        || (!ranking && function != "count" && node.argument.is_none())
+    {
+        return false;
+    }
+    for key in node.partition_by.iter().chain(&node.order_by) {
+        if !matches!(key.value, E::SQLiteColumn(_)) || key.collate != text(&key.value) {
+            return false;
+        }
+    }
+    if node.partition_by.iter().any(|k| k.descending.is_some())
+        || node.order_by.iter().any(|k| k.descending.is_none())
+    {
+        return false;
+    }
+    if ranking {
+        return frame.is_none();
+    }
+    let Some(frame) = frame else { return false };
+    if lookup(UNITS, &frame.unit).is_none() {
+        return false;
+    }
+    for (kind, offset) in [&frame.start, &frame.end] {
+        if lookup(BOUNDS, kind).is_none() || offset.is_none() == kind.starts_with("offset_") {
+            return false;
+        }
+        if offset.is_some_and(|offset| offset < 0 || frame.unit == "range") {
+            return false;
+        }
+    }
+    if node.argument.is_none() && node.partition_by.is_empty() && node.order_by.is_empty() {
+        let (unit, (start, start_offset), (end, end_offset)) = WHOLE;
+        return frame.unit == unit
+            && frame.start == (start.to_owned(), start_offset)
+            && frame.end == (end.to_owned(), end_offset);
+    }
+    function != "sum"
+        || (frame.start.0 == "unbounded_preceding"
+            && matches!(frame.end.0.as_str(), "current_row" | "unbounded_following"))
+}

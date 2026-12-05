@@ -1,0 +1,13 @@
+{"tree": [["d", "p/pkg/sub"], ["f", "p/file", "x"], ["l", "p/link_pkg", "pkg"], ["d", "p/noperm/x"], ["l", "p/pkg/up", ".."], ["chmod", "p/noperm", 0]]}
+{"path": ".", "out": {"ok": true, "canonical": "/p", "type": 16384, "errors": []}}
+{"path": "pkg", "out": {"ok": true, "canonical": "/p/pkg", "type": 16384, "errors": []}}
+{"path": "pkg/sub", "out": {"ok": true, "canonical": "/p/pkg/sub", "type": 16384, "errors": []}}
+{"path": "missing", "out": {"ok": false, "canonical": null, "type": null, "errors": [["project_resource", "Project package root must be an accessible existing directory and remain unchanged during location.", "missing"]]}}
+{"path": "file", "out": {"ok": false, "canonical": null, "type": null, "errors": [["project_resource", "Project package root must be an accessible existing directory and remain unchanged during location.", "file"]]}}
+{"path": "link_pkg", "out": {"ok": false, "canonical": null, "type": null, "errors": [["project_path", "Project package root path must not traverse symbolic links.", "link_pkg"]]}}
+{"path": "link_pkg/sub", "out": {"ok": false, "canonical": null, "type": null, "errors": [["project_path", "Project package root path must not traverse symbolic links.", "link_pkg/sub"]]}}
+{"path": "noperm", "out": {"ok": false, "canonical": null, "type": null, "errors": [["project_resource", "Project package root must be an accessible existing directory and remain unchanged during location.", "noperm"]]}}
+{"path": "noperm/x", "out": {"ok": false, "canonical": null, "type": null, "errors": [["project_resource", "Project package root must be an accessible existing directory and remain unchanged during location.", "noperm/x"]]}}
+{"path": "pkg/up", "out": {"ok": false, "canonical": null, "type": null, "errors": [["project_path", "Project package root path must not traverse symbolic links.", "pkg/up"]]}}
+{"path": "pkg/up/pkg", "out": {"ok": false, "canonical": null, "type": null, "errors": [["project_path", "Project package root path must not traverse symbolic links.", "pkg/up/pkg"]]}}
+{"path": "file/x", "out": {"ok": false, "canonical": null, "type": null, "errors": [["project_resource", "Project package root must be an accessible existing directory and remain unchanged during location.", "file/x"]]}}

@@ -1,0 +1,14 @@
+query q(a: Int, b: Int):
+    from rows
+    let p = a
+    group by:
+        p
+    select:
+        p
+        n = count(p)
+    having:
+        n > b
+    order by:
+        p
+        n
+    limit 2

@@ -1,0 +1,29 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_match = unique(key)
+    agg_row = unique(rid)
+source agg: Agg = postgres.table("aggregate.locator.not.sql")
+query per_key:
+    from agg
+    group by:
+        key
+        value
+    select:
+        k = key
+        j = key
+        value
+        n = count()
+query result:
+    from per_key
+    let a = agg
+    inner join a on a.key == per_key.k and a.key == per_key.j
+    group by per_key.k
+    select:
+        k = per_key.k
+        n = count(a.rid)

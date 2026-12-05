@@ -1,0 +1,18 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+query ranked:
+    from rows
+    let whole = window()
+    let recent = window(
+        order by
+            id)
+    let alias = window recent
+    let rolling = window recent(
+        partition by
+            id)
+    select:
+        direct = row_number() window alias
+        extended = row_number() window recent(
+            partition by
+                id)

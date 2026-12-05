@@ -1,0 +1,16 @@
+shape Order:
+    seen: Timestamp
+    day: Date
+source orders: Order = mysql.table("orders")
+table order_extremes:
+    from orders
+    let start = date_trunc("month", seen)
+    select:
+        last = max(start)
+table order_units:
+    from orders
+    select:
+        y = date_trunc("year", seen)
+        h = date_trunc("hour", seen)
+        m = date_trunc("minute", seen)
+        d = date_trunc("day", day)

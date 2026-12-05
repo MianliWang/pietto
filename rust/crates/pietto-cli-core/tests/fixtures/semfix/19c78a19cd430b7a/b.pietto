@@ -1,0 +1,8 @@
+from "a.pietto" import def label, shape Row, source lhs, source rhs
+def concat(x: Text) -> Text:
+    return lower(x)
+query q:
+    from lhs
+    where label(name) + name == "a!"
+    select:
+        id

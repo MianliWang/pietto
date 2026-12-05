@@ -1,0 +1,6 @@
+from "drv.pietto" import source rows2
+query output:
+    from rows2
+    select:
+        v = concat(a, b)
+        w = a + b

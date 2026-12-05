@@ -1,0 +1,7 @@
+from "a.pietto" import def label, shape Row, source lhs, source rhs
+relationship concat(a: Row, b: Row): a.id == b.id
+query q:
+    from lhs
+    where label(name) == "a!"
+    select:
+        id

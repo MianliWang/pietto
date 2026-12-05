@@ -1,0 +1,10 @@
+shape Row:
+    id: Int
+    value: Int | None
+    flag: Bool | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    let alias = value
+    select:
+        w = lag(alias, 1, id) window(partition by id order by id)

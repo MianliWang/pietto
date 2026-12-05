@@ -1,0 +1,14 @@
+shape Sale:
+    id: Int
+    shop_id: Int
+    plant: Text
+    pot_size: Text | None
+
+source sales: Sale = postgres.table("nursery.sales")
+
+query shop_summary:
+    from sales
+    group by shop_id
+    select:
+        shop_id
+        plant_pots = count_distinct(plant, pot_size)

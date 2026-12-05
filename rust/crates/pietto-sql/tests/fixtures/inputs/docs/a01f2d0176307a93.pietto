@@ -1,0 +1,34 @@
+shape Visit:
+    id: Int
+    first_name: Text
+    last_name: Text | None
+    badge: Text | None
+    guest_badge: Text | None
+    seen_at: Timestamp
+    minutes: Float
+    late_minutes: Float | None
+
+source visits: Visit = postgres.table("visits")
+
+query march_visits:
+    from visits
+    where "2026-03-01 00:00:00" <= seen_at < "2026-04-01 00:00:00"
+    select:
+        id
+        full_name = concat(first_name, " ", last_name)
+        same_badge = same_value(badge, guest_badge)
+        longest = max(minutes, late_minutes)
+
+query visit_spread:
+    from visits
+    group by first_name
+    select:
+        first_name
+        minutes_spread = stddev(minutes)
+        minutes_variance = variance(minutes)
+        everyone_spread = pstdev(minutes)
+
+query visit_minutes:
+    from visits
+    group by first_name
+    select first_name, typical = median(minutes), slow = quantile(minutes, 0.9)

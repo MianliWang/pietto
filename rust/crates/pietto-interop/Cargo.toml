@@ -1,0 +1,13 @@
+[package]
+name = "pietto-interop"
+description = "pietto.interop: the admission, ordering and refusal logic of the pandas, Polars, NumPy, SciPy and Matplotlib adapters; the PyO3 shell does the library calls."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pyvalue = { path = "../pyvalue" }

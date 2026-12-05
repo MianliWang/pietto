@@ -9,24 +9,52 @@ publish.workspace = true
 # The extension module pietto._native (maturin module-name); the PyO3 shell and composition root.
 name = "_native"
 crate-type = ["cdylib"]
-# Python tests drive the shell from an installed wheel. Its one unit test, identity.rs's (a copy of
-# pietto-execution's until L3), runs with `cargo test -p pietto-native --lib`, which CI's Rust
-# checks run on Linux.
+# The shell holds no logic of its own; Python tests drive it from an installed wheel.
 test = false
 doctest = false
+
+[features]
+# duckdb_arrow's attempt over the bundled engine (a long C++ build, so off for workspace checks);
+# the wheel turns it on ([tool.maturin] features, landing patch 0009).
+duckdb = ["pietto-execution/duckdb"]
 
 [dependencies]
 # The only crate that depends on PyO3 (blueprint 2.2); exact pin per the crate policy.
 # extension-module: never link libpython (maturin sets the same through PYO3_BUILD_EXTENSION_MODULE),
-# so `cargo test --workspace --all-targets` links this lib's test harness without libpython.
+# so `cargo test --workspace --all-targets` links this lib's empty test harness on any host Python.
 pyo3 = { version = "=0.30.1", default-features = false, features = ["macros", "abi3-py312", "extension-module"] }
-# The code identity's RECORD checks hash with pyvalue's sha256.
+# Seam S-C2 (route keys project.emit.<dialect> and api.compiler).
+pietto-emit = { path = "../pietto-emit" }
+# The running interpreter's version picks seam S-C2's argparse text (lead ruling R-W9-45).
+pietto-argparse = { path = "../pietto-argparse" }
+# Seam S-1 (route keys file.check, file.explain, file.emit-sql.<dialect>, file.fmt, file.migrate)
+# and cli.py's project entries (project.check.check, .fmt, .relation-columns, project.emit.explain).
+pietto-cli-core = { path = "../pietto-cli-core" }
 pyvalue = { path = "../pyvalue" }
+# Route key api.lsp (`pietto lsp`): the editor session.
+pietto-lsp = { path = "../pietto-lsp" }
+# Route key project.emit.bundle: pietto.execution compile_query, export_bundle, load_bundle.
+pietto-execution = { path = "../pietto-execution" }
+pietto-project-base = { path = "../pietto-project-base" }
+# execute (pietto.execution, lead ruling R-W9-30): bound values' PyValue, and the Arrow C data
+# interface (the ffi features: the caller's tables in, the result batches out).
+pietto-project-core = { path = "../pietto-project-core" }
+pietto-exec = { path = "../pietto-exec" }
+# The shell's answer to pinned_modules (R-W9-36) is an exec `Raised`.
+pietto-plan = { path = "../pietto-plan" }
+arrow-array = { version = "=60.1.0", default-features = false, features = ["ffi"] }
+arrow-schema = { version = "=60.1.0", default-features = false, features = ["ffi"] }
 
 [build-dependencies]
 # build.rs: the code identity's digest (pyvalue's sha256) over the manifests' dependency closure.
 pietto-toml = { path = "../pietto-toml" }
 pyvalue = { path = "../pyvalue" }
 
-[lints]
-workspace = true
+# The workspace's lints, except unsafe_code: deny, not forbid, so that the Arrow PyCapsule import
+# (src/arrow_ffi.rs) can allow it block by block (blueprint 2.4; WORKER.md: only this crate).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"

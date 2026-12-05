@@ -1,0 +1,47 @@
+shape Item:
+    id: Int
+    label: Text
+    qty: Int
+    price: Float
+    amount: Decimal(10, 2)
+    item_key = unique(id)
+
+source items: Item = postgres.table("fixture.items")
+
+query aggregates:
+    from items
+    group by qty
+    select:
+        qty
+        a = sum(amount)
+        b = count_distinct(price)
+        c = max(amount)
+        d = avg(amount)
+
+query ratio_group:
+    from ranked
+    group by pr
+    select:
+        pr
+        n = count()
+
+query renamed:
+    from items
+    select:
+        item = label
+    order by item
+
+query arithmetic:
+    from items
+    select:
+        d = qty * 0 + 9223372036854775807 + 1
+
+query plain:
+    from items
+    select:
+        id
+
+table ranked:
+    from items
+    select:
+        pr = percent_rank() window(order by qty)

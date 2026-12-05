@@ -1,0 +1,20 @@
+shape Order:
+    id: Int
+    email: Text | None
+    coupon_code: Text | None
+    ordered_at: Timestamp
+
+source orders: Order = postgres.table("shop.orders")
+
+def reachable(email: Text | None, coupon: Text | None) -> Bool | None: return email like "%@%" and coupon is None
+
+def in_2026(ts: Timestamp) -> Bool | None:
+    return "2026-01-01 00:00:00" <= ts <= "2026-12-31 23:59:59"
+
+table reachable_2026:
+    from orders
+    where:
+        in_2026(ordered_at)
+        reachable(email, coupon_code)
+    select:
+        id

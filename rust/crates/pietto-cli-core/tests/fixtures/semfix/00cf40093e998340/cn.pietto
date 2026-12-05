@@ -1,0 +1,12 @@
+shape Row4:
+    id: Int
+    a: Text
+    b: Text
+source rows4: Row4 = postgres.table("rows4")
+constraint concat(x: Text, y: Text) -> Bool:
+    return x == y
+query q4:
+    from rows4
+    select:
+        v = concat(a, b)
+        w = a + b

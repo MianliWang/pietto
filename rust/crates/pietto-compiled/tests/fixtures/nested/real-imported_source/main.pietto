@@ -1,0 +1,21 @@
+from "lib.pietto" import (
+    source orders,
+)
+shape Row:
+    id: Int
+    other: Int | None
+source rows: Row = postgres.table("rows")
+query result:
+    let recent:
+        capture rows
+        from orders
+        where orders.customer_id == rows.id
+        select:
+            id
+        order by:
+            id desc
+        limit 3
+    from rows
+    select:
+        id
+        recent_orders = collect recent

@@ -1,0 +1,229 @@
+{"law": "frame_problem", "unit": "rows", "exclusion": null, "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "rows", "exclusion": null, "target": "mysql", "result": null}
+{"law": "frame_problem", "unit": "rows", "exclusion": null, "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": null, "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "NO_OTHERS", "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "rows", "exclusion": "NO_OTHERS", "target": "mysql", "result": null}
+{"law": "frame_problem", "unit": "rows", "exclusion": "NO_OTHERS", "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "NO_OTHERS", "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "CURRENT_ROW", "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "rows", "exclusion": "CURRENT_ROW", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_approved_non_support_on_mysql"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "CURRENT_ROW", "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "CURRENT_ROW", "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "GROUP", "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "rows", "exclusion": "GROUP", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_approved_non_support_on_mysql"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "GROUP", "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "GROUP", "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "TIES", "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "rows", "exclusion": "TIES", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_approved_non_support_on_mysql"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "TIES", "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "TIES", "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "range", "exclusion": null, "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "range", "exclusion": null, "target": "mysql", "result": null}
+{"law": "frame_problem", "unit": "range", "exclusion": null, "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "range", "exclusion": null, "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "NO_OTHERS", "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "range", "exclusion": "NO_OTHERS", "target": "mysql", "result": null}
+{"law": "frame_problem", "unit": "range", "exclusion": "NO_OTHERS", "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "NO_OTHERS", "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "CURRENT_ROW", "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "range", "exclusion": "CURRENT_ROW", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_approved_non_support_on_mysql"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "CURRENT_ROW", "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "CURRENT_ROW", "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "GROUP", "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "range", "exclusion": "GROUP", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_approved_non_support_on_mysql"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "GROUP", "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "GROUP", "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "TIES", "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "range", "exclusion": "TIES", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_approved_non_support_on_mysql"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "TIES", "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "TIES", "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": null, "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "groups", "exclusion": null, "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_mysql"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": null, "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": null, "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "NO_OTHERS", "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "groups", "exclusion": "NO_OTHERS", "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_mysql"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "NO_OTHERS", "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "NO_OTHERS", "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "CURRENT_ROW", "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "groups", "exclusion": "CURRENT_ROW", "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_mysql"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "CURRENT_ROW", "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "CURRENT_ROW", "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "GROUP", "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "groups", "exclusion": "GROUP", "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_mysql"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "GROUP", "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "GROUP", "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "TIES", "target": "postgres", "result": null}
+{"law": "frame_problem", "unit": "groups", "exclusion": "TIES", "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_mysql"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "TIES", "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_sqlite"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "TIES", "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": null, "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": null, "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": null, "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": null, "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "NO_OTHERS", "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "NO_OTHERS", "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "NO_OTHERS", "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "NO_OTHERS", "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "CURRENT_ROW", "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "CURRENT_ROW", "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "CURRENT_ROW", "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "CURRENT_ROW", "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "GROUP", "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "GROUP", "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "GROUP", "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "GROUP", "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "TIES", "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "TIES", "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "TIES", "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "TIES", "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem_none", "result": null}
+{"law": "resource_problem", "target": "postgres", "count": 0, "result": null}
+{"law": "resource_problem", "target": "postgres", "count": 1, "result": null}
+{"law": "resource_problem", "target": "postgres", "count": 126, "result": null}
+{"law": "resource_problem", "target": "postgres", "count": 127, "result": null}
+{"law": "resource_problem", "target": "postgres", "count": 128, "result": null}
+{"law": "resource_problem", "target": "postgres", "count": 1000, "result": null}
+{"law": "resource_problem", "target": "mysql", "count": 0, "result": null}
+{"law": "resource_problem", "target": "mysql", "count": 1, "result": null}
+{"law": "resource_problem", "target": "mysql", "count": 126, "result": null}
+{"law": "resource_problem", "target": "mysql", "count": 127, "result": null}
+{"law": "resource_problem", "target": "mysql", "count": 128, "result": ["PIE-B1005", "mysql_window_count_exceeds_target_resource_limit"]}
+{"law": "resource_problem", "target": "mysql", "count": 1000, "result": ["PIE-B1005", "mysql_window_count_exceeds_target_resource_limit"]}
+{"law": "resource_problem", "target": "sqlite", "count": 0, "result": null}
+{"law": "resource_problem", "target": "sqlite", "count": 1, "result": null}
+{"law": "resource_problem", "target": "sqlite", "count": 126, "result": null}
+{"law": "resource_problem", "target": "sqlite", "count": 127, "result": null}
+{"law": "resource_problem", "target": "sqlite", "count": 128, "result": null}
+{"law": "resource_problem", "target": "sqlite", "count": 1000, "result": null}
+{"law": "resource_problem", "target": "duckdb", "count": 0, "result": null}
+{"law": "resource_problem", "target": "duckdb", "count": 1, "result": null}
+{"law": "resource_problem", "target": "duckdb", "count": 126, "result": null}
+{"law": "resource_problem", "target": "duckdb", "count": 127, "result": null}
+{"law": "resource_problem", "target": "duckdb", "count": 128, "result": null}
+{"law": "resource_problem", "target": "duckdb", "count": 1000, "result": null}
+{"law": "exclusion_spelling", "exclusion": "NO_OTHERS", "result": null}
+{"law": "exclusion_spelling", "exclusion": "CURRENT_ROW", "result": "EXCLUDE CURRENT ROW"}
+{"law": "exclusion_spelling", "exclusion": "GROUP", "result": "EXCLUDE GROUP"}
+{"law": "exclusion_spelling", "exclusion": "TIES", "result": "EXCLUDE TIES"}
+{"law": "integer_literal", "kind": "int", "value": "0", "result": "0"}
+{"law": "text_literal", "kind": "int", "value": "0", "family": "postgres", "result": null}
+{"law": "text_literal", "kind": "int", "value": "0", "family": "mysql", "result": null}
+{"law": "text_literal", "kind": "int", "value": "0", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "int", "value": "0", "family": null, "result": null}
+{"law": "integer_literal", "kind": "int", "value": "1", "result": "1"}
+{"law": "text_literal", "kind": "int", "value": "1", "family": "postgres", "result": null}
+{"law": "text_literal", "kind": "int", "value": "1", "family": "mysql", "result": null}
+{"law": "text_literal", "kind": "int", "value": "1", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "int", "value": "1", "family": null, "result": null}
+{"law": "integer_literal", "kind": "int", "value": "-1", "result": "-1"}
+{"law": "text_literal", "kind": "int", "value": "-1", "family": "postgres", "result": null}
+{"law": "text_literal", "kind": "int", "value": "-1", "family": "mysql", "result": null}
+{"law": "text_literal", "kind": "int", "value": "-1", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "int", "value": "-1", "family": null, "result": null}
+{"law": "integer_literal", "kind": "int", "value": "7", "result": "7"}
+{"law": "text_literal", "kind": "int", "value": "7", "family": "postgres", "result": null}
+{"law": "text_literal", "kind": "int", "value": "7", "family": "mysql", "result": null}
+{"law": "text_literal", "kind": "int", "value": "7", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "int", "value": "7", "family": null, "result": null}
+{"law": "integer_literal", "kind": "int", "value": "9223372036854775808", "result": "9223372036854775808"}
+{"law": "text_literal", "kind": "int", "value": "9223372036854775808", "family": "postgres", "result": null}
+{"law": "text_literal", "kind": "int", "value": "9223372036854775808", "family": "mysql", "result": null}
+{"law": "text_literal", "kind": "int", "value": "9223372036854775808", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "int", "value": "9223372036854775808", "family": null, "result": null}
+{"law": "integer_literal", "kind": "int", "value": "-9223372036854775809", "result": "-9223372036854775809"}
+{"law": "text_literal", "kind": "int", "value": "-9223372036854775809", "family": "postgres", "result": null}
+{"law": "text_literal", "kind": "int", "value": "-9223372036854775809", "family": "mysql", "result": null}
+{"law": "text_literal", "kind": "int", "value": "-9223372036854775809", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "int", "value": "-9223372036854775809", "family": null, "result": null}
+{"law": "integer_literal", "kind": "int", "value": "1000000000000000000000000000000", "result": "1000000000000000000000000000000"}
+{"law": "text_literal", "kind": "int", "value": "1000000000000000000000000000000", "family": "postgres", "result": null}
+{"law": "text_literal", "kind": "int", "value": "1000000000000000000000000000000", "family": "mysql", "result": null}
+{"law": "text_literal", "kind": "int", "value": "1000000000000000000000000000000", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "int", "value": "1000000000000000000000000000000", "family": null, "result": null}
+{"law": "integer_literal", "kind": "bool", "value": true, "result": null}
+{"law": "text_literal", "kind": "bool", "value": true, "family": "postgres", "result": null}
+{"law": "text_literal", "kind": "bool", "value": true, "family": "mysql", "result": null}
+{"law": "text_literal", "kind": "bool", "value": true, "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "bool", "value": true, "family": null, "result": null}
+{"law": "integer_literal", "kind": "bool", "value": false, "result": null}
+{"law": "text_literal", "kind": "bool", "value": false, "family": "postgres", "result": null}
+{"law": "text_literal", "kind": "bool", "value": false, "family": "mysql", "result": null}
+{"law": "text_literal", "kind": "bool", "value": false, "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "bool", "value": false, "family": null, "result": null}
+{"law": "integer_literal", "kind": "float", "value": 1.5, "result": null}
+{"law": "text_literal", "kind": "float", "value": 1.5, "family": "postgres", "result": null}
+{"law": "text_literal", "kind": "float", "value": 1.5, "family": "mysql", "result": null}
+{"law": "text_literal", "kind": "float", "value": 1.5, "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "float", "value": 1.5, "family": null, "result": null}
+{"law": "integer_literal", "kind": "str", "value": "1", "result": null}
+{"law": "text_literal", "kind": "str", "value": "1", "family": "postgres", "result": "E'\\061'"}
+{"law": "text_literal", "kind": "str", "value": "1", "family": "mysql", "result": "X'31'"}
+{"law": "text_literal", "kind": "str", "value": "1", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "str", "value": "1", "family": null, "result": null}
+{"law": "integer_literal", "kind": "none", "value": null, "result": null}
+{"law": "text_literal", "kind": "none", "value": null, "family": "postgres", "result": null}
+{"law": "text_literal", "kind": "none", "value": null, "family": "mysql", "result": null}
+{"law": "text_literal", "kind": "none", "value": null, "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "none", "value": null, "family": null, "result": null}
+{"law": "integer_literal", "kind": "str", "value": "", "result": null}
+{"law": "text_literal", "kind": "str", "value": "", "family": "postgres", "result": "E''"}
+{"law": "text_literal", "kind": "str", "value": "", "family": "mysql", "result": "X''"}
+{"law": "text_literal", "kind": "str", "value": "", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "str", "value": "", "family": null, "result": null}
+{"law": "integer_literal", "kind": "str", "value": "a", "result": null}
+{"law": "text_literal", "kind": "str", "value": "a", "family": "postgres", "result": "E'\\141'"}
+{"law": "text_literal", "kind": "str", "value": "a", "family": "mysql", "result": "X'61'"}
+{"law": "text_literal", "kind": "str", "value": "a", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "str", "value": "a", "family": null, "result": null}
+{"law": "integer_literal", "kind": "str", "value": "it's", "result": null}
+{"law": "text_literal", "kind": "str", "value": "it's", "family": "postgres", "result": "E'\\151\\164\\047\\163'"}
+{"law": "text_literal", "kind": "str", "value": "it's", "family": "mysql", "result": "X'69742773'"}
+{"law": "text_literal", "kind": "str", "value": "it's", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "str", "value": "it's", "family": null, "result": null}
+{"law": "integer_literal", "kind": "str", "value": "back\\slash", "result": null}
+{"law": "text_literal", "kind": "str", "value": "back\\slash", "family": "postgres", "result": "E'\\142\\141\\143\\153\\134\\163\\154\\141\\163\\150'"}
+{"law": "text_literal", "kind": "str", "value": "back\\slash", "family": "mysql", "result": "X'6261636b5c736c617368'"}
+{"law": "text_literal", "kind": "str", "value": "back\\slash", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "str", "value": "back\\slash", "family": null, "result": null}
+{"law": "integer_literal", "kind": "str", "value": "nul\u0000x", "result": null}
+{"law": "text_literal", "kind": "str", "value": "nul\u0000x", "family": "postgres", "result": null}
+{"law": "text_literal", "kind": "str", "value": "nul\u0000x", "family": "mysql", "result": null}
+{"law": "text_literal", "kind": "str", "value": "nul\u0000x", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "str", "value": "nul\u0000x", "family": null, "result": null}
+{"law": "integer_literal", "kind": "str", "value": "\u00e9", "result": null}
+{"law": "text_literal", "kind": "str", "value": "\u00e9", "family": "postgres", "result": "E'\\303\\251'"}
+{"law": "text_literal", "kind": "str", "value": "\u00e9", "family": "mysql", "result": "X'c3a9'"}
+{"law": "text_literal", "kind": "str", "value": "\u00e9", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "str", "value": "\u00e9", "family": null, "result": null}
+{"law": "integer_literal", "kind": "str", "value": "\u65e5\u672c", "result": null}
+{"law": "text_literal", "kind": "str", "value": "\u65e5\u672c", "family": "postgres", "result": "E'\\346\\227\\245\\346\\234\\254'"}
+{"law": "text_literal", "kind": "str", "value": "\u65e5\u672c", "family": "mysql", "result": "X'e697a5e69cac'"}
+{"law": "text_literal", "kind": "str", "value": "\u65e5\u672c", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "str", "value": "\u65e5\u672c", "family": null, "result": null}
+{"law": "integer_literal", "kind": "str", "value": "\ud83d\ude00", "result": null}
+{"law": "text_literal", "kind": "str", "value": "\ud83d\ude00", "family": "postgres", "result": "E'\\360\\237\\230\\200'"}
+{"law": "text_literal", "kind": "str", "value": "\ud83d\ude00", "family": "mysql", "result": "X'f09f9880'"}
+{"law": "text_literal", "kind": "str", "value": "\ud83d\ude00", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "str", "value": "\ud83d\ude00", "family": null, "result": null}
+{"law": "integer_literal", "kind": "str", "value": "'\"'", "result": null}
+{"law": "text_literal", "kind": "str", "value": "'\"'", "family": "postgres", "result": "E'\\047\\042\\047'"}
+{"law": "text_literal", "kind": "str", "value": "'\"'", "family": "mysql", "result": "X'272227'"}
+{"law": "text_literal", "kind": "str", "value": "'\"'", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "str", "value": "'\"'", "family": null, "result": null}
+{"law": "integer_literal", "kind": "str", "value": "line\nbreak", "result": null}
+{"law": "text_literal", "kind": "str", "value": "line\nbreak", "family": "postgres", "result": "E'\\154\\151\\156\\145\\012\\142\\162\\145\\141\\153'"}
+{"law": "text_literal", "kind": "str", "value": "line\nbreak", "family": "mysql", "result": "X'6c696e650a627265616b'"}
+{"law": "text_literal", "kind": "str", "value": "line\nbreak", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "str", "value": "line\nbreak", "family": null, "result": null}
+{"law": "integer_literal", "kind": "str", "value": "tab\t", "result": null}
+{"law": "text_literal", "kind": "str", "value": "tab\t", "family": "postgres", "result": "E'\\164\\141\\142\\011'"}
+{"law": "text_literal", "kind": "str", "value": "tab\t", "family": "mysql", "result": "X'74616209'"}
+{"law": "text_literal", "kind": "str", "value": "tab\t", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "str", "value": "tab\t", "family": null, "result": null}
+{"law": "integer_literal", "kind": "str", "value": "\u007f", "result": null}
+{"law": "text_literal", "kind": "str", "value": "\u007f", "family": "postgres", "result": "E'\\177'"}
+{"law": "text_literal", "kind": "str", "value": "\u007f", "family": "mysql", "result": "X'7f'"}
+{"law": "text_literal", "kind": "str", "value": "\u007f", "family": "sqlite", "result": null}
+{"law": "text_literal", "kind": "str", "value": "\u007f", "family": null, "result": null}

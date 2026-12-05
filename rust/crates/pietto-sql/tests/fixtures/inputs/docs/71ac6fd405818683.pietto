@@ -1,0 +1,13 @@
+shape User:
+    id: Int
+    name: Text
+    active: Bool
+
+source users: User = sqlite.table("users")
+
+query active_users:
+    from users
+    where active
+    select id, name
+    order by name
+    limit 10

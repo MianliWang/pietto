@@ -1,0 +1,20 @@
+query q(a: Int):
+    let inner:
+        from rows
+        let k = a + id
+        group by:
+            k
+        select:
+            k
+            n = count()
+            m = max(k)
+    let other:
+        from rows
+        select:
+            id
+            v = lag(id, a) window(order by id)
+            w = id + a
+    from inner
+    select:
+        k
+        n

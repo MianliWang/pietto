@@ -1,0 +1,21 @@
+[package]
+name = "pietto-metadata"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = "=2.14.2"
+pietto-ast = { path = "../pietto-ast" }
+pietto-semantic = { path = "../pietto-semantic" }
+pietto-ir = { path = "../pietto-ir" }
+pietto-diag = { path = "../pietto-diag" }
+pietto-cli-text = { path = "../pietto-cli-text" }
+pyvalue = { path = "../pyvalue" }
+
+[dev-dependencies]
+pietto-ir = { path = "../pietto-ir", features = ["oracle-codec"] }

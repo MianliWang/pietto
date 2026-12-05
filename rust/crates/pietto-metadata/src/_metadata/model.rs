@@ -1,0 +1,192 @@
+//! Mirror of `pietto._metadata.model` (`src/pietto/_metadata/model.py`, 212 lines; Pietto 191f0eed).
+//! Private immutable models for Semantic Metadata Artifact v1 success data.
+
+/// py: `_metadata/model.py:9`
+pub const SEMANTIC_METADATA_ARTIFACT_NAME: &str = "Semantic Metadata Artifact v1";
+
+/// py: `_metadata/model.py:10`
+pub const SEMANTIC_METADATA_SCHEMA_VERSION: i64 = 1;
+
+/// py: `_metadata/model.py:11`
+pub const SEMANTIC_METADATA_COMMAND: &str = "explain";
+
+/// py: `_metadata/model.py:15`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataLocation {
+    pub path: Option<String>,
+    pub line: i64,
+    pub column: i64,
+    pub end_line: Option<i64>,
+    pub end_column: Option<i64>,
+}
+
+/// py: `_metadata/model.py:26`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataType {
+    pub status: String,
+    pub name: Option<String>,
+    pub kind: String,
+    pub canonical_name: Option<String>,
+    pub canonical_kind: String,
+    pub nullability: String,
+    pub support_posture: String,
+}
+
+/// py: `_metadata/model.py:39`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataField {
+    pub name: String,
+    pub r#type: std::sync::Arc<crate::_metadata::model::SemanticMetadataType>,
+    pub nullability: String,
+    pub location: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLocation>>,
+}
+
+/// py: `_metadata/model.py:49`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataSchema {
+    pub fields: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataField>>,
+}
+
+/// py: `_metadata/model.py:56`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataSourceIdentity {
+    pub path: Option<String>,
+}
+
+/// py: `_metadata/model.py:63`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataDefinition {
+    pub name: String,
+    pub kind: String,
+    pub location: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLocation>>,
+}
+
+/// py: `_metadata/model.py:72`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataSource {
+    pub name: String,
+    pub schema: std::sync::Arc<crate::_metadata::model::SemanticMetadataSchema>,
+    pub location: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLocation>>,
+}
+
+/// py: `_metadata/model.py:81`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataRelationInput {
+    pub name: String,
+    pub kind: String,
+}
+
+/// py: `_metadata/model.py:89`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataFieldLeaf {
+    pub relation: String,
+    pub field: String,
+    pub qualifier: Vec<String>,
+    pub location: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLocation>>,
+}
+
+/// py: `_metadata/model.py:99`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataExpressionSummary {
+    pub expression_kind: String,
+    pub r#type: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataType>>,
+    pub field_leaves: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataFieldLeaf>>,
+    pub location: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLocation>>,
+}
+
+/// py: `_metadata/model.py:109`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataClausePresence {
+    pub present: bool,
+}
+
+/// py: `_metadata/model.py:116`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataOrderBy {
+    pub scope: String,
+    pub direction: String,
+    pub expression_kind: String,
+    pub field_leaves: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataFieldLeaf>>,
+    pub location: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLocation>>,
+}
+
+/// py: `_metadata/model.py:127`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataLimit {
+    pub value: i64,
+    pub location: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLocation>>,
+}
+
+/// py: `_metadata/model.py:135`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataProjection {
+    pub name: Option<String>,
+    pub expression_kind: String,
+    pub r#type: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataType>>,
+    pub field_leaves: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataFieldLeaf>>,
+    pub location: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLocation>>,
+}
+
+/// py: `_metadata/model.py:146`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataAggregate {
+    pub function: String,
+    pub arguments: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataExpressionSummary>>,
+    pub result_type: std::sync::Arc<crate::_metadata::model::SemanticMetadataType>,
+    pub projection_name: Option<String>,
+    pub location: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLocation>>,
+}
+
+/// py: `_metadata/model.py:157`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataLineage {
+    pub output: Option<String>,
+    pub field_leaves: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataFieldLeaf>>,
+}
+
+/// py: `_metadata/model.py:165`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataQuery {
+    pub r#where: std::sync::Arc<crate::_metadata::model::SemanticMetadataClausePresence>,
+    pub group_keys: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataFieldLeaf>>,
+    pub satisfying: std::sync::Arc<crate::_metadata::model::SemanticMetadataClausePresence>,
+    pub order_by: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataOrderBy>>,
+    pub limit: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLimit>>,
+}
+
+/// py: `_metadata/model.py:176`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataRelation {
+    pub name: String,
+    pub kind: String,
+    pub input: std::sync::Arc<crate::_metadata::model::SemanticMetadataRelationInput>,
+    pub input_schema: std::sync::Arc<crate::_metadata::model::SemanticMetadataSchema>,
+    pub output_schema: std::sync::Arc<crate::_metadata::model::SemanticMetadataSchema>,
+    pub projections: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataProjection>>,
+    pub query: std::sync::Arc<crate::_metadata::model::SemanticMetadataQuery>,
+    pub aggregates: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataAggregate>>,
+    pub lineage: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataLineage>>,
+    pub location: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLocation>>,
+}
+
+/// py: `_metadata/model.py:192`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataPayload {
+    pub source: std::sync::Arc<crate::_metadata::model::SemanticMetadataSourceIdentity>,
+    pub definitions: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataDefinition>>,
+    pub sources: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataSource>>,
+    pub relations: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataRelation>>,
+    pub types: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataType>>,
+}
+
+/// py: `_metadata/model.py:203`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataArtifact {
+    pub artifact: String,
+    pub schema_version: i64,
+    pub command: String,
+    pub ok: bool,
+    pub path: Option<String>,
+    pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
+    pub metadata: std::sync::Arc<crate::_metadata::model::SemanticMetadataPayload>,
+}

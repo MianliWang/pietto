@@ -1,0 +1,43 @@
+shape S:
+    n: Int | None
+    b: Bool | None
+source src: S = postgres.table("app.src")
+table cases:
+    from src
+    select:
+        v = None if b else None
+table coalesced:
+    from src
+    select:
+        c = coalesce(None, None)
+table nested:
+    from src
+    let k = nullif(None, None)
+    select:
+        d = k if b else coalesce(None, None)
+table typed:
+    from src
+    select:
+        e = None if b else n
+        f = nullif(None, n)
+        g = coalesce(None, n)
+query later:
+    from cases
+    select:
+        w = v + 1
+query again:
+    from coalesced
+    select:
+        c
+query deeper:
+    from nested
+    select:
+        d
+query fine:
+    from typed
+    select:
+        e
+query unread:
+    from src
+    select:
+        h = None if b else None

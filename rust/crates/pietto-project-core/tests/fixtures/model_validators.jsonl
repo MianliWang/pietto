@@ -1,0 +1,257 @@
+{"fn": "root_path", "args": [""], "out": false}
+{"fn": "nonblank", "args": [""], "out": "ValueError: Label requires exact nonblank text."}
+{"fn": "package", "args": ["", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": [" "], "out": true}
+{"fn": "nonblank", "args": [" "], "out": "ValueError: Label requires exact nonblank text."}
+{"fn": "package", "args": [" ", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": ["\t\n"], "out": true}
+{"fn": "nonblank", "args": ["\t\n"], "out": "ValueError: Label requires exact nonblank text."}
+{"fn": "package", "args": ["\t\n", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": ["\u3000"], "out": true}
+{"fn": "nonblank", "args": ["\u3000"], "out": "ValueError: Label requires exact nonblank text."}
+{"fn": "package", "args": ["\u3000", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": ["\u001c"], "out": true}
+{"fn": "nonblank", "args": ["\u001c"], "out": "ValueError: Label requires exact nonblank text."}
+{"fn": "package", "args": ["\u001c", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": ["\u0085"], "out": true}
+{"fn": "nonblank", "args": ["\u0085"], "out": "ValueError: Label requires exact nonblank text."}
+{"fn": "package", "args": ["\u0085", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": ["\u200b"], "out": true}
+{"fn": "nonblank", "args": ["\u200b"], "out": null}
+{"fn": "package", "args": ["\u200b", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": ["a"], "out": true}
+{"fn": "nonblank", "args": ["a"], "out": null}
+{"fn": "package", "args": ["a", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": [" a "], "out": true}
+{"fn": "nonblank", "args": [" a "], "out": null}
+{"fn": "package", "args": [" a ", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": ["."], "out": true}
+{"fn": "nonblank", "args": ["."], "out": null}
+{"fn": "package", "args": [".", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": [".."], "out": false}
+{"fn": "nonblank", "args": [".."], "out": null}
+{"fn": "package", "args": ["..", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["/"], "out": false}
+{"fn": "nonblank", "args": ["/"], "out": null}
+{"fn": "package", "args": ["/", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["//x"], "out": false}
+{"fn": "nonblank", "args": ["//x"], "out": null}
+{"fn": "package", "args": ["//x", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["/x"], "out": false}
+{"fn": "nonblank", "args": ["/x"], "out": null}
+{"fn": "package", "args": ["/x", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["x/"], "out": false}
+{"fn": "nonblank", "args": ["x/"], "out": null}
+{"fn": "package", "args": ["x/", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["a/b"], "out": true}
+{"fn": "nonblank", "args": ["a/b"], "out": null}
+{"fn": "package", "args": ["a/b", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": ["a//b"], "out": false}
+{"fn": "nonblank", "args": ["a//b"], "out": null}
+{"fn": "package", "args": ["a//b", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["a/./b"], "out": false}
+{"fn": "nonblank", "args": ["a/./b"], "out": null}
+{"fn": "package", "args": ["a/./b", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["a/../b"], "out": false}
+{"fn": "nonblank", "args": ["a/../b"], "out": null}
+{"fn": "package", "args": ["a/../b", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["C:"], "out": false}
+{"fn": "nonblank", "args": ["C:"], "out": null}
+{"fn": "package", "args": ["C:", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["C:x"], "out": false}
+{"fn": "nonblank", "args": ["C:x"], "out": null}
+{"fn": "package", "args": ["C:x", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["\u00e9:x"], "out": false}
+{"fn": "nonblank", "args": ["\u00e9:x"], "out": null}
+{"fn": "package", "args": ["\u00e9:x", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["1:x"], "out": true}
+{"fn": "nonblank", "args": ["1:x"], "out": null}
+{"fn": "package", "args": ["1:x", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": ["\u0663:x"], "out": true}
+{"fn": "nonblank", "args": ["\u0663:x"], "out": null}
+{"fn": "package", "args": ["\u0663:x", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": ["a\\b"], "out": false}
+{"fn": "nonblank", "args": ["a\\b"], "out": null}
+{"fn": "package", "args": ["a\\b", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["a\u0000b"], "out": false}
+{"fn": "nonblank", "args": ["a\u0000b"], "out": null}
+{"fn": "package", "args": ["a\u0000b", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["ab"], "out": true}
+{"fn": "nonblank", "args": ["ab"], "out": null}
+{"fn": "package", "args": ["ab", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": ["pkg"], "out": true}
+{"fn": "nonblank", "args": ["pkg"], "out": null}
+{"fn": "package", "args": ["pkg", "n", "n", "1", "x"], "out": null}
+{"fn": "root_path", "args": ["./a"], "out": false}
+{"fn": "nonblank", "args": ["./a"], "out": null}
+{"fn": "package", "args": ["./a", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["a/."], "out": false}
+{"fn": "nonblank", "args": ["a/."], "out": null}
+{"fn": "package", "args": ["a/.", "n", "n", "1", "x"], "out": "ValueError: Project root package path must be a normalized project-relative directory."}
+{"fn": "root_path", "args": ["\u00e9/\u00fc"], "out": true}
+{"fn": "nonblank", "args": ["\u00e9/\u00fc"], "out": null}
+{"fn": "package", "args": ["\u00e9/\u00fc", "n", "n", "1", "x"], "out": null}
+{"fn": "position", "args": [-2], "out": "ValueError: Label requires an exact non-negative position."}
+{"fn": "position", "args": [-1], "out": "ValueError: Label requires an exact non-negative position."}
+{"fn": "position", "args": [0], "out": null}
+{"fn": "position", "args": [7], "out": null}
+{"fn": "package", "args": [".", "", "", "", ""], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "", "", "", "n"], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "", "", "n", ""], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "", "", "n", "n"], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "", "n", "", ""], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "", "n", "", "n"], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "", "n", "n", ""], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "", "n", "n", "n"], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "n", "", "", ""], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "n", "", "", "n"], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "n", "", "n", ""], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "n", "", "n", "n"], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "n", "n", "", ""], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "n", "n", "", "n"], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "n", "n", "n", ""], "out": "ValueError: Project root package fields must be non-empty strings."}
+{"fn": "package", "args": [".", "n", "n", "n", "n"], "out": null}
+{"fn": "config", "args": [0, "legacy_flat", false, false, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "legacy_flat", false, false, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "legacy_flat", false, true, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "legacy_flat", false, true, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "legacy_flat", true, false, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "legacy_flat", true, false, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "legacy_flat", true, true, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "legacy_flat", true, true, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "explicit_modules", false, false, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "explicit_modules", false, false, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "explicit_modules", false, true, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "explicit_modules", false, true, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "explicit_modules", true, false, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "explicit_modules", true, false, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "explicit_modules", true, true, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "explicit_modules", true, true, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "package_root", false, false, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "package_root", false, false, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "package_root", false, true, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "package_root", false, true, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "package_root", true, false, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "package_root", true, false, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "package_root", true, true, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [0, "package_root", true, true, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [1, "legacy_flat", false, false, false], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [1, "legacy_flat", false, false, true], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [1, "legacy_flat", false, true, false], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [1, "legacy_flat", false, true, true], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [1, "legacy_flat", true, false, false], "out": null}
+{"fn": "config", "args": [1, "legacy_flat", true, false, true], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [1, "legacy_flat", true, true, false], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [1, "legacy_flat", true, true, true], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [1, "explicit_modules", false, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "explicit_modules", false, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "explicit_modules", false, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "explicit_modules", false, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "explicit_modules", true, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "explicit_modules", true, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "explicit_modules", true, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "explicit_modules", true, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "package_root", false, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "package_root", false, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "package_root", false, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "package_root", false, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "package_root", true, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "package_root", true, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "package_root", true, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [1, "package_root", true, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "legacy_flat", false, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "legacy_flat", false, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "legacy_flat", false, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "legacy_flat", false, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "legacy_flat", true, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "legacy_flat", true, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "legacy_flat", true, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "legacy_flat", true, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "explicit_modules", false, false, false], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [2, "explicit_modules", false, false, true], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [2, "explicit_modules", false, true, false], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [2, "explicit_modules", false, true, true], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [2, "explicit_modules", true, false, false], "out": null}
+{"fn": "config", "args": [2, "explicit_modules", true, false, true], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [2, "explicit_modules", true, true, false], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [2, "explicit_modules", true, true, true], "out": "ValueError: Schema-v1/v2 project configuration requires only source selection."}
+{"fn": "config", "args": [2, "package_root", false, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "package_root", false, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "package_root", false, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "package_root", false, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "package_root", true, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "package_root", true, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "package_root", true, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [2, "package_root", true, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "legacy_flat", false, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "legacy_flat", false, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "legacy_flat", false, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "legacy_flat", false, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "legacy_flat", true, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "legacy_flat", true, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "legacy_flat", true, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "legacy_flat", true, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "explicit_modules", false, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "explicit_modules", false, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "explicit_modules", false, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "explicit_modules", false, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "explicit_modules", true, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "explicit_modules", true, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "explicit_modules", true, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "explicit_modules", true, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [3, "package_root", false, false, false], "out": "ValueError: Schema-v3 project configuration requires only a root package activation."}
+{"fn": "config", "args": [3, "package_root", false, false, true], "out": "ValueError: Schema-v3 project configuration requires only a root package activation."}
+{"fn": "config", "args": [3, "package_root", false, true, false], "out": null}
+{"fn": "config", "args": [3, "package_root", false, true, true], "out": "ValueError: Schema-v3 project configuration requires only a root package activation."}
+{"fn": "config", "args": [3, "package_root", true, false, false], "out": "ValueError: Schema-v3 project configuration requires only a root package activation."}
+{"fn": "config", "args": [3, "package_root", true, false, true], "out": "ValueError: Schema-v3 project configuration requires only a root package activation."}
+{"fn": "config", "args": [3, "package_root", true, true, false], "out": "ValueError: Schema-v3 project configuration requires only a root package activation."}
+{"fn": "config", "args": [3, "package_root", true, true, true], "out": "ValueError: Schema-v3 project configuration requires only a root package activation."}
+{"fn": "config", "args": [4, "legacy_flat", false, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "legacy_flat", false, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "legacy_flat", false, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "legacy_flat", false, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "legacy_flat", true, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "legacy_flat", true, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "legacy_flat", true, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "legacy_flat", true, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "explicit_modules", false, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "explicit_modules", false, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "explicit_modules", false, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "explicit_modules", false, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "explicit_modules", true, false, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "explicit_modules", true, false, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "explicit_modules", true, true, false], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "explicit_modules", true, true, true], "out": "ValueError: Project configuration schema and compilation mode mismatch."}
+{"fn": "config", "args": [4, "package_root", false, false, false], "out": "ValueError: Schema-v4 project configuration requires a root package and capability environment."}
+{"fn": "config", "args": [4, "package_root", false, false, true], "out": "ValueError: Schema-v4 project configuration requires a root package and capability environment."}
+{"fn": "config", "args": [4, "package_root", false, true, false], "out": "ValueError: Schema-v4 project configuration requires a root package and capability environment."}
+{"fn": "config", "args": [4, "package_root", false, true, true], "out": null}
+{"fn": "config", "args": [4, "package_root", true, false, false], "out": "ValueError: Schema-v4 project configuration requires a root package and capability environment."}
+{"fn": "config", "args": [4, "package_root", true, false, true], "out": "ValueError: Schema-v4 project configuration requires a root package and capability environment."}
+{"fn": "config", "args": [4, "package_root", true, true, false], "out": "ValueError: Schema-v4 project configuration requires a root package and capability environment."}
+{"fn": "config", "args": [4, "package_root", true, true, true], "out": "ValueError: Schema-v4 project configuration requires a root package and capability environment."}
+{"fn": "config", "args": [5, "legacy_flat", false, false, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "legacy_flat", false, false, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "legacy_flat", false, true, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "legacy_flat", false, true, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "legacy_flat", true, false, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "legacy_flat", true, false, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "legacy_flat", true, true, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "legacy_flat", true, true, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "explicit_modules", false, false, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "explicit_modules", false, false, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "explicit_modules", false, true, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "explicit_modules", false, true, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "explicit_modules", true, false, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "explicit_modules", true, false, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "explicit_modules", true, true, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "explicit_modules", true, true, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "package_root", false, false, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "package_root", false, false, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "package_root", false, true, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "package_root", false, true, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "package_root", true, false, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "package_root", true, false, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "package_root", true, true, false], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}
+{"fn": "config", "args": [5, "package_root", true, true, true], "out": "ValueError: Project configuration requires schema version 1, 2, 3, or 4."}

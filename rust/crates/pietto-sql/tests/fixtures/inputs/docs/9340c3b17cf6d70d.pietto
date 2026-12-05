@@ -1,0 +1,13 @@
+shape Order:
+    id: Int
+    customer_id: Int
+    amount_cents: Int
+
+source orders: Order = postgres.table("orders")
+
+query frequent_customers:
+    from orders
+    group by customer_id
+    select customer_id, orders_count = count(), spent_cents = sum(amount_cents)
+    having orders_count >= 3
+    order by spent_cents desc

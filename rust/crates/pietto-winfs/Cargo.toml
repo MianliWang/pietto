@@ -1,0 +1,24 @@
+[package]
+name = "pietto-winfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Not `[lints] workspace = true`: the workspace forbids unsafe_code, under which a per-site
+# allow is E0453; this crate denies it and allows each reviewed site (lead ruling R-W9-31, the
+# pietto-arrow-ffi rule of the blueprint).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+] }

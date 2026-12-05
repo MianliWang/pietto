@@ -1,0 +1,9 @@
+export def label, shape Row, source lhs, source rhs
+shape Row:
+    id: Int
+    name: Text
+    row_key = unique(id)
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+def label(x: Text) -> Text:
+    return concat(x, "!")

@@ -1,0 +1,19 @@
+shape Row6:
+    id: Int
+    a: Text
+    b: Text
+source rows6: Row6 = postgres.table("rows6")
+shape Row7:
+    id: Int
+    a: Text
+    b: Text
+source rows7: Row7 = postgres.table("rows7")
+def concat(x: Text, y: Text) -> Int: return len(x) + len(y)
+query q6:
+    from rows6
+    let c = rows7
+    inner join c on rows6.id == c.id
+    select:
+        n = concat(rows6.a, c.b) + 1
+        w = rows6.a + c.b
+        u = CONCAT(rows6.a, c.b)

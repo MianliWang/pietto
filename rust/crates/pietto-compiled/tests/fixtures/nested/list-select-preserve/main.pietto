@@ -1,0 +1,30 @@
+shape Row:
+    id: Int
+    other: Int | None
+shape Order:
+    id: Int
+    customer_id: Int
+    total: Int
+    created_at: Int
+source rows: Row = postgres.table("rows")
+source orders: Order = postgres.table("orders")
+query parent:
+    let recent:
+        from orders
+        select:
+            id
+            total
+        order by id
+    from rows
+    select:
+        id
+        nested = collect recent
+query result:
+    from parent
+    select:
+        id
+        n = len(parent.nested)
+        total = sum(o.total for o in parent.nested if o.total > 1)
+        big = any(o.total > 10 for o in parent.nested)
+        c = sum(1 for o in parent.nested if o.id > 2)
+        plain = sum(o.total for o in parent.nested)

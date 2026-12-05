@@ -1,0 +1,35 @@
+[package]
+name = "pietto-results"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Arrow (lead ruling R-W9-27): official arrow-rs crates, one pinned version, default features off.
+arrow-array = { version = "=60.1.0", default-features = false }
+arrow-buffer = { version = "=60.1.0", default-features = false }
+arrow-data = { version = "=60.1.0", default-features = false }
+arrow-ipc = { version = "=60.1.0", default-features = false }
+arrow-schema = { version = "=60.1.0", default-features = false }
+flatbuffers = { version = "=25.12.19", default-features = false }
+indexmap = "=2.14.2"
+pietto-ast = { path = "../pietto-ast" }
+pietto-observe = { path = "../pietto-observe" }
+pietto-project-core = { path = "../pietto-project-core" }
+pietto-qbir = { path = "../pietto-qbir" }
+pietto-plan = { path = "../pietto-plan" }
+pietto-emit = { path = "../pietto-emit" }
+pietto-compiled = { path = "../pietto-compiled" }
+pietto-diag = { path = "../pietto-diag" }
+pietto-semantic = { path = "../pietto-semantic" }
+pietto-project-base = { path = "../pietto-project-base" }
+pyvalue = { path = "../pyvalue" }
+
+
+[dev-dependencies]
+# `_rebatch`'s concatenation in the interop test (already in the lock through arrow-ipc).
+arrow-select = { version = "=60.1.0", default-features = false }

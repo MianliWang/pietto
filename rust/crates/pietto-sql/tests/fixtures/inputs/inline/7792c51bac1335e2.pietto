@@ -1,0 +1,12 @@
+shape Row:
+    id: Int
+    value: Int | None
+    flag: Bool | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    let named = window(order by id)
+    select:
+        id
+        w = rank() window named
+        w2 = dense_rank() window named

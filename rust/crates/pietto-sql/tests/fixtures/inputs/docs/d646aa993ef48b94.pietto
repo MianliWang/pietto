@@ -1,0 +1,14 @@
+shape Account:
+    id: Int
+    account_id: Int
+
+source accounts: Account = postgres.table("accounts")
+
+query ranked:
+    from accounts
+    let ordered = window(order by id)
+    let per_account = window ordered(partition by account_id)
+    select:
+        id
+        position = row_number() window ordered
+        account_position = row_number() window per_account

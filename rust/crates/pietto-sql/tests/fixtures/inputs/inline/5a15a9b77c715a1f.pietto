@@ -1,0 +1,5 @@
+source raw = postgres.table("raw")
+query q:
+    from raw
+    where status not in ("closed",)
+    select id

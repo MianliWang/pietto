@@ -1,0 +1,17 @@
+shape Values:
+    id: Int
+    amount: Decimal
+    ratio: Float
+    opened_on: Date | None
+    opened_at: Timestamp
+source values: Values = postgres.table("values")
+table projected:
+    from values
+    let scale = 2
+    let unit = "month"
+    select:
+        decimal = round(amount, scale)
+        float = round(ratio)
+        day = date_trunc(unit, opened_on)
+        minute = date_trunc("minute", opened_at)
+        id_text = Text(id)

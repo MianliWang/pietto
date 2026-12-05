@@ -1,0 +1,9 @@
+query q(a: Int):
+    from rows
+    let k = a + id
+    inner join r on rows.id == r.id
+    group by:
+        k
+    select:
+        k
+        n = count()

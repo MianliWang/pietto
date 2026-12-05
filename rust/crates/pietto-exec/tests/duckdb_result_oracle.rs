@@ -1,0 +1,517 @@
+//! `_project.project_duckdb_result` (`arrow_type`, `result_schema`, `DuckDBBatches`) and
+//! `project_execution_reader.bind_duckdb_result` against the oracle: the cases of
+//! `tools/exec1/dump_duckdb_result.py` (oracle 191f0eed, PyArrow 26.0.1).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::{
+    Date32Type, Decimal128Type, Float64Type, Int64Type, TimestampMicrosecondType,
+};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array,
+    Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use pietto_emit::_project::project_duckdb_emission::DuckDBExecutionFacts;
+use pietto_exec::_project::project_duckdb_result::{
+    DuckDBBatches, Table, arrow_type, nbytes, result_schema,
+};
+use pietto_exec::_project::project_execution::ExecutionLimits;
+use pietto_exec::_project::project_execution_reader::bind_duckdb_result;
+use pietto_results::_project::project_result_contract::Raise;
+use pyvalue::PyStr;
+use pyvalue::json::{Key, Value};
+use pyvalue::json_read::{Hooks, loads};
+
+fn get<'a>(value: &'a Value, name: &str) -> &'a Value {
+    let Value::Object(pairs) = value else {
+        panic!("not an object")
+    };
+    pairs
+        .iter()
+        .find(|(key, _)| *key == Key::Str(PyStr::from(name)))
+        .map(|(_, value)| value)
+        .unwrap_or_else(|| panic!("no {name}"))
+}
+
+fn arr(value: &Value) -> &[Value] {
+    let Value::Array(items) = value else {
+        panic!("not an array: {value:?}")
+    };
+    items
+}
+
+fn s(value: &Value) -> String {
+    let Value::Str(text) = value else {
+        panic!("not a string: {value:?}")
+    };
+    text.as_str().expect("UTF-8").to_owned()
+}
+
+fn int(value: &Value) -> i128 {
+    let Value::Int(n) = value else {
+        panic!("not an int: {value:?}")
+    };
+    n.decimal_unlimited().parse().expect("i128")
+}
+
+/// A cell as the record spells it (`None`, an int, `True`/`False`, a string, a float's hex).
+fn spell(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_owned(),
+        Value::Bool(b) => (if *b { "True" } else { "False" }).to_owned(),
+        Value::Int(_) => int(value).to_string(),
+        Value::Str(_) => s(value),
+        other => panic!("unexpected cell {other:?}"),
+    }
+}
+
+type Column = (String, String, bool, Option<(i64, i64)>);
+
+fn result(value: &Value) -> Vec<Column> {
+    arr(value)
+        .iter()
+        .map(|c| {
+            let c = arr(c);
+            let decimal = match &c[3] {
+                Value::Null => None,
+                d => Some((int(&arr(d)[0]) as i64, int(&arr(d)[1]) as i64)),
+            };
+            (
+                s(&c[0]),
+                s(&c[1]),
+                matches!(c[2], Value::Bool(true)),
+                decimal,
+            )
+        })
+        .collect()
+}
+
+fn facts(result: Vec<Column>) -> DuckDBExecutionFacts {
+    DuckDBExecutionFacts {
+        sources: Vec::new(),
+        sql: String::new(),
+        result,
+        parameters: Vec::new(),
+        placeholders: Vec::new(),
+    }
+}
+
+/// PyArrow's `str(type)`.
+fn pa_str(data_type: &DataType) -> String {
+    match data_type {
+        DataType::Int64 => "int64".to_owned(),
+        DataType::Int32 => "int32".to_owned(),
+        DataType::Utf8 => "string".to_owned(),
+        DataType::LargeUtf8 => "large_string".to_owned(),
+        DataType::Boolean => "bool".to_owned(),
+        DataType::Float64 => "double".to_owned(),
+        DataType::Date32 => "date32[day]".to_owned(),
+        DataType::Timestamp(TimeUnit::Microsecond, None) => "timestamp[us]".to_owned(),
+        DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) => format!("timestamp[us, tz={tz}]"),
+        DataType::Decimal128(p, s) => format!("decimal128({p}, {s})"),
+        other => panic!("no PyArrow spelling for {other:?}"),
+    }
+}
+
+fn opt<T>(value: &Value, f: impl Fn(&Value) -> T) -> Option<T> {
+    (!matches!(value, Value::Null)).then(|| f(value))
+}
+
+/// One column of `pa.array(values, type=...)`: no validity bitmap without a NULL.
+fn array(column: &Column, cells: &[&Value]) -> ArrayRef {
+    let (_, tag, _, decimal) = column;
+    match tag.as_str() {
+        "Int" => Arc::new(Int64Array::from(
+            cells
+                .iter()
+                .map(|v| opt(v, |v| int(v) as i64))
+                .collect::<Vec<_>>(),
+        )),
+        "Bool" => Arc::new(BooleanArray::from(
+            cells
+                .iter()
+                .map(|v| opt(v, |v| matches!(v, Value::Bool(true))))
+                .collect::<Vec<_>>(),
+        )),
+        "Float" => Arc::new(Float64Array::from(
+            (cells.iter())
+                .map(|v| {
+                    opt(v, |v| {
+                        pyvalue::float::fromhex(&PyStr::from(s(v).as_str())).expect("hex")
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )),
+        "Text" => Arc::new(StringArray::from(
+            cells.iter().map(|v| opt(v, s)).collect::<Vec<_>>(),
+        )),
+        "Decimal" => {
+            let (p, sc) = decimal.expect("decimal");
+            Arc::new(
+                Decimal128Array::from(cells.iter().map(|v| opt(v, int)).collect::<Vec<_>>())
+                    .with_precision_and_scale(p as u8, sc as i8)
+                    .expect("precision"),
+            )
+        }
+        "Date" => Arc::new(Date32Array::from(
+            cells
+                .iter()
+                .map(|v| opt(v, |v| int(v) as i32))
+                .collect::<Vec<_>>(),
+        )),
+        "Timestamp" => Arc::new(TimestampMicrosecondArray::from(
+            cells
+                .iter()
+                .map(|v| opt(v, |v| int(v) as i64))
+                .collect::<Vec<_>>(),
+        )),
+        other => panic!("tag {other}"),
+    }
+}
+
+/// Each cell of a delivered column, spelled as the record spells it.
+fn cells(array: &ArrayRef) -> Vec<String> {
+    let f = |valid: bool, text: String| if valid { text } else { "None".to_owned() };
+    (0..array.len())
+        .map(|i| {
+            let valid = array.is_valid(i);
+            match array.data_type() {
+                DataType::Int64 => f(
+                    valid,
+                    array.as_primitive::<Int64Type>().value(i).to_string(),
+                ),
+                DataType::Boolean => f(
+                    valid,
+                    (if array.as_boolean().value(i) {
+                        "True"
+                    } else {
+                        "False"
+                    })
+                    .to_owned(),
+                ),
+                DataType::Float64 => f(
+                    valid,
+                    pyvalue::float::hex(array.as_primitive::<Float64Type>().value(i)),
+                ),
+                DataType::Utf8 => f(valid, array.as_string::<i32>().value(i).to_owned()),
+                DataType::Decimal128(_, _) => f(
+                    valid,
+                    array.as_primitive::<Decimal128Type>().value(i).to_string(),
+                ),
+                DataType::Date32 => f(
+                    valid,
+                    array.as_primitive::<Date32Type>().value(i).to_string(),
+                ),
+                DataType::Timestamp(_, _) => f(
+                    valid,
+                    array
+                        .as_primitive::<TimestampMicrosecondType>()
+                        .value(i)
+                        .to_string(),
+                ),
+                other => panic!("{other:?}"),
+            }
+        })
+        .collect()
+}
+
+fn limits(value: &Value) -> ExecutionLimits {
+    ExecutionLimits {
+        batch_rows: int(get(value, "batch_rows")) as i64,
+        batch_bytes: int(get(value, "batch_bytes")) as i64,
+        max_rows: int(get(value, "max_rows")) as i64,
+        max_bytes: int(get(value, "max_bytes")) as i64,
+        ..ExecutionLimits::default()
+    }
+}
+
+fn raised(error: &Raise) -> String {
+    match error {
+        Raise::Result(e) => format!("ResultError {}", e.category),
+        Raise::Meaning(_) => "ScalarMeaningError".to_owned(),
+        Raise::Other(r) => format!("{} {}", r.class, r.message),
+    }
+}
+
+fn expected_error(value: &Value) -> String {
+    let v = arr(value);
+    format!("{} {}", s(&v[0]), s(&v[1]))
+}
+
+/// The record's rows, as cells per column.
+fn rows(record: &Value) -> Vec<&[Value]> {
+    arr(get(record, "rows")).iter().map(arr).collect()
+}
+
+fn batch_of(columns: &[Column], rows: &[&[Value]], schema: &Arc<Schema>) -> RecordBatch {
+    let arrays = (columns.iter().enumerate())
+        .map(|(k, c)| array(c, &rows.iter().map(|r| &r[k]).collect::<Vec<_>>()))
+        .collect();
+    RecordBatch::try_new(schema.clone(), arrays).expect("batch")
+}
+
+#[test]
+fn duckdb_result_matches_the_oracle() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/duckdb_result.jsonl");
+    let data = std::fs::read_to_string(path).expect("fixture");
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for line in data.lines() {
+        let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");
+        let case = s(get(&record, "case"));
+        match case.as_str() {
+            "type" => {
+                let decimal = opt(get(&record, "decimal"), |d| {
+                    (int(&arr(d)[0]) as i64, int(&arr(d)[1]) as i64)
+                });
+                let found = match arrow_type(&s(get(&record, "tag")), decimal) {
+                    Ok(t) => pa_str(&t),
+                    Err(r) => r.class.to_owned(),
+                };
+                let got = get(&record, "got");
+                let expected = match got {
+                    Value::Str(_) => s(got),
+                    _ => s(&arr(got)[0]),
+                };
+                assert_eq!(found, expected, "{line}");
+            }
+            "schema" => {
+                let schema = result_schema(&facts(result(get(&record, "result")))).expect("schema");
+                let found: Vec<String> = (schema.fields().iter())
+                    .map(|f| format!("{} {} {}", f.name(), pa_str(f.data_type()), f.is_nullable()))
+                    .collect();
+                let expected: Vec<String> = (arr(get(&record, "got")).iter())
+                    .map(|f| {
+                        let f = arr(f);
+                        format!(
+                            "{} {} {}",
+                            s(&f[0]),
+                            s(&f[1]),
+                            matches!(f[2], Value::Bool(true))
+                        )
+                    })
+                    .collect();
+                assert_eq!(found, expected, "{line}");
+            }
+            "table" => {
+                let columns = result(get(&record, "result"));
+                let schema = result_schema(&facts(columns.clone())).expect("schema");
+                let all = rows(&record);
+                let mut start = 0;
+                let mut batches = Vec::new();
+                for size in arr(get(&record, "chunks")) {
+                    let size = int(size) as usize;
+                    batches.push(batch_of(&columns, &all[start..start + size], &schema));
+                    start += size;
+                }
+                let table = Table { schema, batches };
+                let mut owner = DuckDBBatches::new(Some(table), limits(get(&record, "limits")));
+                let mut found = Vec::new();
+                let end = loop {
+                    match owner.next() {
+                        Ok(Some(batch)) => {
+                            let batch = batch.batch();
+                            let validity: Vec<bool> = batch
+                                .columns()
+                                .iter()
+                                .map(|c| c.nulls().is_some())
+                                .collect();
+                            let offsets: Vec<usize> = batch
+                                .columns()
+                                .iter()
+                                .map(|c| c.to_data().offset())
+                                .collect();
+                            found.push(format!(
+                                "{} {} {validity:?} {offsets:?} {:?}",
+                                batch.num_rows(),
+                                nbytes(batch),
+                                batch.columns().iter().map(cells).collect::<Vec<_>>()
+                            ));
+                        }
+                        Ok(None) => break "None".to_owned(),
+                        Err(error) => break raised(&error),
+                    }
+                };
+                let expected: Vec<String> = (arr(get(&record, "batches")).iter())
+                    .map(|b| {
+                        let bools = |name| {
+                            arr(get(b, name))
+                                .iter()
+                                .map(|v| matches!(v, Value::Bool(true)))
+                                .collect::<Vec<_>>()
+                        };
+                        let offsets: Vec<usize> = arr(get(b, "offsets"))
+                            .iter()
+                            .map(|v| int(v) as usize)
+                            .collect();
+                        let values: Vec<Vec<String>> = (arr(get(b, "values")).iter())
+                            .map(|c| arr(c).iter().map(spell).collect())
+                            .collect();
+                        format!(
+                            "{} {} {:?} {offsets:?} {values:?}",
+                            int(get(b, "rows")),
+                            int(get(b, "nbytes")),
+                            bools("validity")
+                        )
+                    })
+                    .collect();
+                assert_eq!(found, expected, "{line}");
+                let end_expected = match get(&record, "end") {
+                    Value::Null => "None".to_owned(),
+                    e => expected_error(e),
+                };
+                assert_eq!(end, end_expected, "{line}");
+                let counters: Vec<i128> = arr(get(&record, "counters")).iter().map(int).collect();
+                assert_eq!(
+                    vec![
+                        owner.rows as i128,
+                        owner.batches as i128,
+                        owner.bytes as i128
+                    ],
+                    counters,
+                    "{line}"
+                );
+            }
+            "deliver" => {
+                let columns = result(get(&record, "result"));
+                let schema = result_schema(&facts(columns.clone())).expect("schema");
+                let whole = batch_of(&columns, &rows(&record), &schema);
+                let part = whole.slice(
+                    int(get(&record, "offset")) as usize,
+                    int(get(&record, "length")) as usize,
+                );
+                assert_eq!(nbytes(&part) as i128, int(get(&record, "nbytes")), "{line}");
+                let mut owner = DuckDBBatches::new(None, limits(get(&record, "limits")));
+                let found = match owner.deliver(part) {
+                    Ok(_) => "None".to_owned(),
+                    Err(error) => raised(&error),
+                };
+                let expected = match get(&record, "got") {
+                    Value::Null => "None".to_owned(),
+                    e => expected_error(e),
+                };
+                assert_eq!(found, expected, "{line}");
+                let counters: Vec<i128> = arr(get(&record, "counters")).iter().map(int).collect();
+                assert_eq!(
+                    vec![
+                        owner.rows as i128,
+                        owner.batches as i128,
+                        owner.bytes as i128
+                    ],
+                    counters,
+                    "{line}"
+                );
+            }
+            "bind" => {
+                let columns = result(get(&record, "result"));
+                let facts = facts(columns.clone());
+                let schema = result_schema(&facts).expect("schema");
+                let all = rows(&record);
+                let count = all.len();
+                let mut arrays: Vec<ArrayRef> = (columns.iter().enumerate())
+                    .map(|(k, c)| array(c, &all.iter().map(|r| &r[k]).collect::<Vec<_>>()))
+                    .collect();
+                let mut names: Vec<String> =
+                    schema.fields().iter().map(|f| f.name().clone()).collect();
+                let first = |tag: &str| columns.iter().position(|c| c.1 == tag).expect("column");
+                match s(get(&record, "mutant")).as_str() {
+                    "honest" => {}
+                    "rename" => names[0].push('x'),
+                    "swap" => names.swap(0, 1),
+                    "int32" => {
+                        let k = first("Int");
+                        let values = arrays[k].as_primitive::<Int64Type>();
+                        arrays[k] = Arc::new(
+                            (0..count)
+                                .map(|i| {
+                                    values.is_valid(i).then(|| {
+                                        values.value(i).clamp(i32::MIN.into(), i32::MAX.into())
+                                            as i32
+                                    })
+                                })
+                                .collect::<Int32Array>(),
+                        );
+                    }
+                    "large_string" => {
+                        let k = first("Text");
+                        arrays[k] = Arc::new(arrow_array::LargeStringArray::from(
+                            arrays[k].as_string::<i32>().iter().collect::<Vec<_>>(),
+                        ));
+                    }
+                    "tz" => {
+                        let k = first("Timestamp");
+                        arrays[k] = Arc::new(
+                            arrays[k]
+                                .as_primitive::<TimestampMicrosecondType>()
+                                .clone()
+                                .with_timezone("UTC"),
+                        );
+                    }
+                    "scale" => {
+                        let k = first("Decimal");
+                        let (p, sc) = columns[k].3.expect("decimal");
+                        arrays[k] = Arc::new(
+                            arrays[k]
+                                .as_primitive::<Decimal128Type>()
+                                .clone()
+                                .with_precision_and_scale(p as u8, (sc - 1) as i8)
+                                .expect("scale"),
+                        );
+                    }
+                    "precision" => {
+                        let k = first("Decimal");
+                        let (p, sc) = columns[k].3.expect("decimal");
+                        let big = 10i128.pow(p as u32) + 7;
+                        arrays[k] = Arc::new(
+                            Decimal128Array::from(vec![big; count])
+                                .with_precision_and_scale(p as u8, sc as i8)
+                                .expect("precision"),
+                        );
+                    }
+                    "null" => {
+                        let k = columns.iter().position(|c| !c.2).expect("non-null column");
+                        arrays[k] = arrow_array::new_null_array(arrays[k].data_type(), count);
+                    }
+                    other => panic!("mutant {other}"),
+                }
+                let fields: Vec<Field> = (names.iter().zip(&arrays))
+                    .map(|(n, a)| Field::new(n, a.data_type().clone(), true))
+                    .collect();
+                let batch =
+                    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).expect("batch");
+                let found = match bind_duckdb_result(&batch, &facts) {
+                    Ok(bound) => (bound.schema().fields().iter())
+                        .map(|f| {
+                            format!("{} {} {}", f.name(), pa_str(f.data_type()), f.is_nullable())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    Err(error) => raised(&error),
+                };
+                let got = get(&record, "got");
+                let expected = match arr(got).first() {
+                    Some(Value::Str(_)) => expected_error(got),
+                    _ => (arr(got).iter())
+                        .map(|f| {
+                            let f = arr(f);
+                            format!(
+                                "{} {} {}",
+                                s(&f[0]),
+                                s(&f[1]),
+                                matches!(f[2], Value::Bool(true))
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                };
+                assert_eq!(found, expected, "{line}");
+            }
+            other => panic!("case {other}"),
+        }
+        *counts.entry(case).or_default() += 1;
+    }
+    eprintln!("duckdb_result: {counts:?} equal");
+    assert!(counts.values().sum::<usize>() > 1000);
+}

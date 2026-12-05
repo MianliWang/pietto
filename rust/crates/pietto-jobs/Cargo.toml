@@ -1,0 +1,40 @@
+[package]
+name = "pietto-jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = "=2.14.2"
+# SQLite 3.53.1, the bundled build QUALIFIED_SQLITE names (options set in rust/.cargo/config.toml)
+rusqlite = { version = "=0.40.0", default-features = false, features = ["bundled", "limits"] }
+libsqlite3-sys = { version = "=0.38.0", default-features = false, features = ["bundled"] }
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process", "std", "time"] }
+pyvalue = { path = "../pyvalue" }
+pietto-project-base = { path = "../pietto-project-base" }
+pietto-plan = { path = "../pietto-plan" }
+# The in-process admission of a database file (lead ruling R-W9-39); no driver feature.
+pietto-drivers = { path = "../pietto-drivers", default-features = false }
+
+# Only the job store (`fcntl`, POSIX only) uses them.
+[target.'cfg(unix)'.dependencies]
+pietto-project-core = { path = "../pietto-project-core" }
+pietto-compiled = { path = "../pietto-compiled" }
+pietto-exec = { path = "../pietto-exec" }
+pietto-results = { path = "../pietto-results" }
+pietto-ast = { path = "../pietto-ast" }
+pietto-emit = { path = "../pietto-emit" }
+# Arrow (lead ruling R-W9-27): delivery's `_payloads` reads a checked batch.
+arrow-array = { version = "=60.1.0", default-features = false }
+arrow-schema = { version = "=60.1.0", default-features = false }
+arrow-buffer = { version = "=60.1.0", default-features = false }
+# replay's `_rebatch`: `concat_batches` (already in the lock).
+arrow-select = { version = "=60.1.0", default-features = false }
+
+[dev-dependencies]
+# Only payloads_match_the_oracle: the oracle's batches arrive as IPC stream bytes.
+arrow-ipc = { version = "=60.1.0", default-features = false }

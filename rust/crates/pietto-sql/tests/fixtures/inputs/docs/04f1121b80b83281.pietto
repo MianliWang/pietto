@@ -1,0 +1,17 @@
+shape Member:
+    id: Int
+    group_id: Int
+    review_year: Int
+    level: Int
+
+source members: Member = postgres.table("members")
+
+def size_band(level: Int) -> Int: return 1 if level <= 2 else 2
+
+query review_order:
+    from members
+    let off_year = review_year != 2024
+    let band = size_band(level)
+    select:
+        id
+        sheet_no = row_number() window(partition by group_id order by off_year, band, id)

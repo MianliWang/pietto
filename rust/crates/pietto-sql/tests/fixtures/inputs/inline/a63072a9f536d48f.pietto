@@ -1,0 +1,16 @@
+shape User:
+    name: Text | None
+    amount: Decimal | None
+    count: Int | None
+    happened_at: Timestamp | None
+source users: User = postgres.table("users")
+table projected:
+    from users
+    select:
+        normalized = replace(upper(name), "A", "a")
+        fragment = substr(name, 1, 2)
+        present = contains(name, "a")
+        magnitude = abs(amount)
+        direction = sign(count)
+        day_number = day(happened_at)
+        civil_date = date_of(happened_at)

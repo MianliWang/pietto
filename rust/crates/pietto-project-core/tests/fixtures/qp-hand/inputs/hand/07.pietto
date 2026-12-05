@@ -1,0 +1,15 @@
+query q(a: Int, b: Text):
+    from rows
+    let x = a + 1
+    let y = x * 2
+    let z = id
+    select:
+        z
+        y
+        x
+        a
+        out = y + z
+        named = b
+    order by:
+        out
+        named

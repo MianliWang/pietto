@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The vendored crates are path dependencies, not members (no workspace lints, fmt or tests).
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2024"
@@ -21,3 +23,8 @@ strip = "symbols"
 
 [profile.dev]
 panic = "unwind"
+
+# duckdb with DuckDB's pending result (R-W9-51): the crates.io crate plus
+# vendor/patches/duckdb-<version>-pending.patch, rebuilt by tools/native/vendor_duckdb.py.
+[patch.crates-io]
+duckdb = { path = "vendor/duckdb" }

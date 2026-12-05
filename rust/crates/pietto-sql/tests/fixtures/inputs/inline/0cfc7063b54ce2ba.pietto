@@ -1,0 +1,24 @@
+shape Row:
+    id: Int
+    price: Int
+source items: Row = mysql.table("items")
+table pair:
+    from items
+    select:
+        a = id
+        A = price
+query reader:
+    from pair
+    select:
+        a
+query q_case:
+    from items
+    select:
+        a = id
+        A = price
+    qualify:
+        row_number() window(order by id) <= 2
+query q_reader:
+    from q_case
+    select:
+        a

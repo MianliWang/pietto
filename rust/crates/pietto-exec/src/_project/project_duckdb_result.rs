@@ -1,0 +1,306 @@
+//! Mirror of `pietto._project.project_duckdb_result` (`src/pietto/_project/project_duckdb_result.py`, 113 lines; Pietto 191f0eed).
+//!
+//! The DuckDB storage kind of a `duckdb_arrow` result (D79.04). Python passes the PyArrow module
+//! the route verified (`pa`); here the Arrow types are arrow-rs's (lead ruling R-W9-27), so that
+//! argument is gone. A `pyarrow.Table` is [`Table`]: its schema and its chunks, in order.
+#![allow(
+    clippy::should_implement_trait,
+    clippy::wrong_self_convention,
+    clippy::upper_case_acronyms,
+    clippy::enum_variant_names
+)] // Python names kept (RS-6)
+
+use std::sync::Arc;
+
+use arrow_array::{Array, ArrayRef, RecordBatch, make_array};
+use arrow_data::ArrayData;
+use arrow_data::transform::MutableArrayData;
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
+use pietto_emit::_project::project_duckdb_emission::DuckDBExecutionFacts;
+use pietto_plan::_project::project_sql_plan::Raised;
+use pietto_results::_project::project_result_binding::_storages;
+use pietto_results::_project::project_result_contract::{Raise, fail};
+
+use crate::_project::project_execution::ExecutionLimits;
+
+/// py: `project_duckdb_contract.FAMILY`
+const FAMILY: &str = "duckdb";
+
+/// py: `_project/project_duckdb_result.py:25`
+pub const ARROW: &[(&str, &[&str])] = &[
+    ("arrow_int64", &["int64"]),
+    ("arrow_string", &["string"]),
+    ("arrow_bool", &["bool_"]),
+    ("arrow_float64", &["float64"]),
+    ("arrow_date32", &["date32"]),
+    ("arrow_timestamp_us", &["timestamp", "us"]),
+    ("arrow_decimal128", &["decimal128"]),
+];
+
+/// py: `_project/project_duckdb_result.py:36`
+/// The Arrow type of one admitted logical type's DuckDB storage kind; a `Decimal` has its
+/// (precision, scale), a `Timestamp` no time zone.
+///
+/// # Errors
+/// Python's class for a tag outside the family (`KeyError`), arguments the type constructor does
+/// not take (`TypeError`) or a precision outside 1..=38 (`ValueError`).
+pub fn arrow_type(tag: &str, decimal: Option<(i64, i64)>) -> Result<DataType, Raised> {
+    let storages = _storages(FAMILY, false);
+    let Some((_, kinds)) = storages.iter().find(|(t, _)| *t == tag) else {
+        return Err(Raised::new("KeyError", &format!("'{tag}'")));
+    };
+    let [kind] = kinds[..] else {
+        return Err(Raised::value_error(
+            "too many values to unpack (expected 1)",
+        ));
+    };
+    Ok(match (kind, decimal) {
+        ("arrow_int64", None) => DataType::Int64,
+        ("arrow_string", None) => DataType::Utf8,
+        ("arrow_bool", None) => DataType::Boolean,
+        ("arrow_float64", None) => DataType::Float64,
+        ("arrow_date32", None) => DataType::Date32,
+        ("arrow_timestamp_us", None) => DataType::Timestamp(TimeUnit::Microsecond, None),
+        ("arrow_decimal128", Some((precision, scale))) => {
+            let Ok(p @ 1..=38) = u8::try_from(precision) else {
+                return Err(Raised::value_error("precision should be between 1 and 38"));
+            };
+            // shortcut: arrow-rs keeps an i8 scale (PyArrow an int32); a compiled Decimal's
+            // scale is within 0..=precision, so a wider one is refused as a ValueError here.
+            let Ok(s) = i8::try_from(scale) else {
+                return Err(Raised::value_error("scale out of range"));
+            };
+            DataType::Decimal128(p, s)
+        }
+        _ => {
+            return Err(Raised::new(
+                "TypeError",
+                &format!("{kind}: wrong arguments"),
+            ));
+        }
+    })
+}
+
+/// py: `_project/project_duckdb_result.py:44`
+/// The compiled result: its labels in result order, each with its logical type's Arrow type and
+/// its nullability.
+///
+/// # Errors
+/// [`arrow_type`]'s.
+pub fn result_schema(facts: &DuckDBExecutionFacts) -> Result<SchemaRef, Raised> {
+    let fields = (facts.result.iter())
+        .map(|(label, tag, nullable, decimal)| {
+            Ok(Field::new(label, arrow_type(tag, *decimal)?, *nullable))
+        })
+        .collect::<Result<Vec<_>, Raised>>()?;
+    Ok(Arc::new(Schema::new(fields)))
+}
+
+/// A `pyarrow.Table`: one schema and its chunks (record batches of that schema), in order.
+#[derive(Debug, Clone)]
+pub struct Table {
+    pub schema: SchemaRef,
+    pub batches: Vec<RecordBatch>,
+}
+impl Table {
+    pub fn num_rows(&self) -> usize {
+        self.batches.iter().map(RecordBatch::num_rows).sum()
+    }
+
+    /// `table.slice(offset, length)` with each column's `combine_chunks()`: one batch whose
+    /// arrays are fresh copies at offset 0, with a validity bitmap only when the slice holds a
+    /// NULL (Arrow C++ `Concatenate`; arrow-rs `concat` would keep a single input as it is).
+    fn combined(&self, offset: usize, length: usize) -> Result<RecordBatch, Raise> {
+        let mut parts: Vec<Vec<ArrayData>> = vec![Vec::new(); self.schema.fields().len()];
+        let (mut start, mut left) = (offset, length);
+        for batch in &self.batches {
+            if left == 0 {
+                break;
+            }
+            if start >= batch.num_rows() {
+                start -= batch.num_rows();
+                continue;
+            }
+            let take = left.min(batch.num_rows() - start);
+            for (part, column) in parts.iter_mut().zip(batch.columns()) {
+                part.push(column.to_data().slice(start, take));
+            }
+            left -= take;
+            start = 0;
+        }
+        let invalid =
+            |error: ArrowError| Raise::Other(Raised::new("ArrowInvalid", &error.to_string()));
+        let columns = (parts.iter())
+            .map(|chunks| {
+                // arrow-rs needs a bitmap when an input carries one, even with no NULL in it.
+                let bitmap = chunks.iter().any(|c| c.nulls().is_some());
+                let mut out = MutableArrayData::new(chunks.iter().collect(), bitmap, length);
+                for (i, chunk) in chunks.iter().enumerate() {
+                    out.try_extend(i, 0, chunk.len())?;
+                }
+                let data = out.freeze();
+                let data = if data.null_count() == 0 && data.nulls().is_some() {
+                    data.into_builder().nulls(None).build()?
+                } else {
+                    data
+                };
+                Ok(make_array(data))
+            })
+            .collect::<Result<Vec<_>, ArrowError>>()
+            .map_err(invalid)?;
+        RecordBatch::try_new(self.schema.clone(), columns).map_err(invalid)
+    }
+}
+
+/// `RecordBatch.nbytes`: Arrow C++ `ReferencedBufferSize`, the bytes of the buffer ranges this
+/// slice references (a bitmap's covering bytes of its bit offset and length, an offsets buffer as
+/// `length` entries plus the value bytes those offsets span, a fixed-width buffer
+/// `length * width`).
+pub fn nbytes(batch: &RecordBatch) -> usize {
+    batch.columns().iter().map(referenced).sum()
+}
+
+fn covering(offset: usize, length: usize) -> usize {
+    (offset + length).div_ceil(8) - offset / 8
+}
+
+fn referenced(array: &ArrayRef) -> usize {
+    let data = array.to_data();
+    let length = data.len();
+    // The array's own bitmap: `ArrayData` drops one that holds no NULL in its range, which
+    // Arrow C++ still counts.
+    let validity = array.nulls().map_or(0, |n| covering(n.offset(), length));
+    let values = match data.data_type() {
+        DataType::Null => 0,
+        DataType::Boolean => covering(data.offset(), length),
+        DataType::Utf8 | DataType::Binary => {
+            let offsets = data.buffer::<i32>(0);
+            4 * length + (offsets[length] - offsets[0]) as usize
+        }
+        DataType::LargeUtf8 | DataType::LargeBinary => {
+            let offsets = data.buffer::<i64>(0);
+            8 * length + (offsets[length] - offsets[0]) as usize
+        }
+        // shortcut: flat fixed-width types only (all result_schema and the SQLite route build);
+        // a nested type needs its children's ranges, add them when a route delivers one.
+        other => other.primitive_width().unwrap_or(0) * length,
+    };
+    validity + values
+}
+
+/// py: `_project/project_duckdb_result.py:55`
+/// One delivered record batch; the caller imports it through the Arrow C data interface (the
+/// PyCapsule methods are the native shell's export of [`DuckDBBatch::batch`]).
+#[derive(Debug)]
+pub struct DuckDBBatch {
+    pub _batch: RecordBatch,
+}
+impl PartialEq for DuckDBBatch {
+    /// Python identity (`eq=False` or a plain class).
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for DuckDBBatch {}
+impl std::hash::Hash for DuckDBBatch {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self, state)
+    }
+}
+impl DuckDBBatch {
+    /// py: line 61
+    pub fn new(batch: RecordBatch) -> Self {
+        Self { _batch: batch }
+    }
+    /// py: lines 64, 67 (`__arrow_c_schema__`, `__arrow_c_array__`)
+    pub fn batch(&self) -> &RecordBatch {
+        &self._batch
+    }
+    /// py: line 70
+    /// The batch holds no resource of the attempt; nothing to release.
+    pub fn close(&self) {}
+}
+
+/// py: `_project/project_duckdb_result.py:74`
+/// The batches delivered so far: the `duckdb_arrow` route delivers each batch it reads and binds
+/// (no table), and the `sqlite_file` route cuts its checked `table` into batches of at most
+/// `batch_rows` rows. A batch whose `nbytes` exceeds `batch_bytes`, or that would take the
+/// delivered rows or bytes past `max_rows` or `max_bytes`, is refused whole
+/// (EXECUTION_RESOURCE_LIMIT), never truncated.
+#[derive(Debug)]
+pub struct DuckDBBatches {
+    pub _table: Option<Table>,
+    pub _limits: ExecutionLimits,
+    pub _offset: usize,
+    pub rows: i64,
+    pub batches: i64,
+    pub bytes: i64,
+}
+impl PartialEq for DuckDBBatches {
+    /// Python identity (`eq=False` or a plain class).
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for DuckDBBatches {}
+impl std::hash::Hash for DuckDBBatches {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self, state)
+    }
+}
+impl DuckDBBatches {
+    /// py: line 82
+    pub fn new(table: Option<Table>, limits: ExecutionLimits) -> Self {
+        Self {
+            _table: table,
+            _limits: limits,
+            _offset: 0,
+            rows: 0,
+            batches: 0,
+            bytes: 0,
+        }
+    }
+    /// py: line 89
+    /// The next batch of the table, or None at its end.
+    ///
+    /// # Errors
+    /// [`DuckDBBatches::deliver`]'s; Python's `AttributeError` without a table.
+    pub fn next(&mut self) -> Result<Option<DuckDBBatch>, Raise> {
+        let Some(table) = &self._table else {
+            return Err(Raise::Other(Raised::new(
+                "AttributeError",
+                "'NoneType' object has no attribute 'num_rows'",
+            )));
+        };
+        let total = table.num_rows();
+        if self._offset >= total {
+            return Ok(None);
+        }
+        // `verify_execution_limits` admits only a positive `batch_rows`.
+        let size = usize::try_from(self._limits.batch_rows).unwrap_or(0);
+        let batch = table.combined(self._offset, size.min(total - self._offset))?;
+        let rows = batch.num_rows();
+        let delivered = self.deliver(batch)?;
+        self._offset += rows;
+        Ok(Some(delivered))
+    }
+    /// py: line 101
+    /// Charge one batch of at most `batch_rows` rows, then wrap it.
+    ///
+    /// # Errors
+    /// EXECUTION_RESOURCE_LIMIT.
+    pub fn deliver(&mut self, batch: RecordBatch) -> Result<DuckDBBatch, Raise> {
+        let charge = nbytes(&batch) as i64;
+        let rows = batch.num_rows() as i64;
+        if charge > self._limits.batch_bytes
+            || self.rows + rows > self._limits.max_rows
+            || self.bytes + charge > self._limits.max_bytes
+        {
+            return fail("EXECUTION_RESOURCE_LIMIT");
+        }
+        self.rows += rows;
+        self.batches += 1;
+        self.bytes += charge;
+        Ok(DuckDBBatch::new(batch))
+    }
+}

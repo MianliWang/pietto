@@ -1,0 +1,14 @@
+shape Offer:
+    id: Int
+    starts_at: Timestamp
+    ends_at: Timestamp | None
+
+source offers: Offer = postgres.table("offers")
+
+query current_offers:
+    from offers
+    where starts_at <= now() < ends_at
+    select:
+        id
+        checked_at = now()
+        checked_on = date_of(now())

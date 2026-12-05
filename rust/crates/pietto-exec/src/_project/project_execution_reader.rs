@@ -1,0 +1,971 @@
+//! Mirror of `pietto._project.project_execution_reader` (`src/pietto/_project/project_execution_reader.py`, 608 lines; Pietto 191f0eed).
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::new_without_default
+)] // Python signatures kept (RS-6)
+#![allow(
+    clippy::should_implement_trait,
+    clippy::wrong_self_convention,
+    clippy::upper_case_acronyms,
+    clippy::enum_variant_names
+)] // Python names kept (RS-6)
+
+use std::sync::Arc;
+
+use pietto_emit::_project::project_sql_emission_contract::BoundField;
+use pietto_emit::_project::project_sql_emission_inspection::InspectionArtifact;
+use pietto_emit::_project::project_sql_emission_rows::{
+    Dict, Realization, field_realization, str_is,
+};
+use pietto_plan::_project::project_sql_plan::Raised;
+use pietto_results::_project::project_arrow_result::{_value, Value};
+use pietto_results::_project::project_result_binding::{
+    _columns, Bound, DecimalObservation, MAX_CHILD_ROWS, Observed, ProducerObservation,
+    ProducerResultBinding, TextObservation, bind_producer, law_of,
+};
+use pietto_results::_project::project_result_contract::{Raise, fail};
+use pietto_results::_project::project_result_output::{
+    Column, GeneralOutput, NestedOutputColumn, OutputColumn, Upward, verify_output,
+};
+
+use pietto_plan::_project::project_sql_emission_parameters::DecimalValue;
+use pyvalue::PyStr;
+
+use crate::_project::project_execution::ExecutionRequest;
+
+/// py: `_project/project_execution_reader.py:21`
+pub const PG_INTS: &[(i64, &str)] = &[(20, "pg_int8"), (21, "pg_int2"), (23, "pg_int4")];
+
+/// py: `_project/project_execution_reader.py:24`
+pub const PG_ARRAYS: &[(&str, i64)] = &[
+    ("pg_int2", 1005),
+    ("pg_int4", 1007),
+    ("pg_int8", 1016),
+    ("pg_bool", 1000),
+    ("pg_float8", 1022),
+    ("pg_text", 1009),
+    ("pg_numeric", 1231),
+    ("pg_date", 1182),
+    ("pg_timestamp", 1115),
+    ("pg_uuid", 2951),
+];
+
+/// psycopg's `Column` as the postgres_rows route reads it (`null_ok` is None in psycopg).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgColumnMeta {
+    pub name: String,
+    pub type_code: i64,
+    pub null_ok: Option<bool>,
+    pub precision: Option<i64>,
+    pub scale: Option<i64>,
+    /// `display_size` and `internal_size`: carried only into an admission's schema (its
+    /// 7-tuple, which `compiled_source_description` writes).
+    pub display_size: Option<i64>,
+    pub internal_size: Option<i64>,
+}
+
+/// The MySQL driver's 9-tuple `(name, type_code, _, _, _, _, null_ok, flags, charset)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MySQLColumnMeta {
+    pub name: String,
+    pub type_code: i64,
+    pub null_ok: Option<i64>,
+    pub flags: i64,
+    pub charset: i64,
+}
+
+/// The postgres_adbc route's schema dict of one column (`metadata`: hex key, hex value).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdbcColumnMeta {
+    pub ordinal: i64,
+    pub name: String,
+    pub r#type: String,
+    pub metadata: Vec<(String, String)>,
+    pub nullable: Option<bool>,
+}
+
+/// One column of a route's native description (Python's `meta`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeMeta {
+    Postgres(PgColumnMeta),
+    MySQL(MySQLColumnMeta),
+    Adbc(AdbcColumnMeta),
+}
+
+fn metadata_error<T>() -> Result<T, Raise> {
+    fail("EXECUTION_METADATA")
+}
+
+/// Python's `meta.name` on another route's description object.
+fn attribute<T>(name: &str) -> Result<T, Raise> {
+    Err(Raise::Other(Raised::new("AttributeError", name)))
+}
+
+/// `int(value)` of a realization dict entry (an int or its decimal text).
+fn int_of(value: Option<&pyvalue::json::Value>) -> Result<i64, Raise> {
+    use pyvalue::json::Value;
+    let text = match value {
+        Some(Value::Int(n)) => n.decimal_unlimited(),
+        Some(Value::Str(text)) => text.as_str().unwrap_or_default().trim().to_owned(),
+        Some(Value::Bool(b)) => i64::from(*b).to_string(),
+        _ => return Err(Raise::Other(Raised::new("KeyError", "domain"))),
+    };
+    text.parse()
+        .map_err(|_| Raise::Other(Raised::new("ValueError", "invalid literal for int()")))
+}
+
+/// `dict[key]` as a str.
+fn str_of(dict: &Dict, key: &str) -> Result<String, Raise> {
+    match dict.get(key) {
+        Some(pyvalue::json::Value::Str(text)) => Ok(text.as_str().unwrap_or_default().to_owned()),
+        Some(_) => Err(Raise::Other(Raised::new("TypeError", key))),
+        None => Err(Raise::Other(Raised::new("KeyError", key))),
+    }
+}
+
+/// The family of a results-held artifact (`artifact.request.family`).
+fn family_of(artifact: &InspectionArtifact) -> String {
+    match artifact {
+        InspectionArtifact::Project(a) => match a.fields() {
+            Some(base) => base.request.family.clone(),
+            None => panic!("AttributeError: an artifact without the base fields"),
+        },
+        InspectionArtifact::Compiled(a) => a.request.family.clone(),
+    }
+}
+
+/// py: `_project/project_execution_reader.py:38`
+pub fn bind_native_projection(
+    request: &ExecutionRequest,
+    description: Option<&[NativeMeta]>,
+) -> Result<Arc<ProducerResultBinding>, Raise> {
+    if let Some(output) = &request.output {
+        return bind_postgres_output(output, description);
+    }
+    let held = request.artifact.held();
+    let projection = request.projection.clone().map(|p| p as Upward);
+    let columns = _columns(&request.contract, &held, projection.as_ref(), None)?;
+    let Some(description) = description.filter(|d| d.len() == columns.len()) else {
+        return metadata_error();
+    };
+    let mut observations = Vec::new();
+    for (ordinal, (column, meta)) in columns.iter().zip(description).enumerate() {
+        let Some(source_field) = column.source_field() else {
+            return attribute("source_field");
+        };
+        let NativeMeta::Postgres(meta) = meta else {
+            return attribute("type_code");
+        };
+        let real = field_realization(source_field);
+        let storage = PG_INTS
+            .iter()
+            .find(|(code, _)| *code == meta.type_code)
+            .map(|(_, storage)| *storage);
+        let (Some(real), Some(storage)) = (real, storage) else {
+            return metadata_error();
+        };
+        if meta.name != column.label()
+            || !real.storage.get("kind").is_some_and(|k| str_is(k, storage))
+        {
+            return metadata_error();
+        }
+        let mut observation =
+            ProducerObservation::new(ordinal as i64, &meta.name, "postgres", storage);
+        observation.lower = Some(int_of(real.domain.get("min"))?);
+        observation.upper = Some(int_of(real.domain.get("max"))?);
+        observation.protocol_nullable = meta.null_ok;
+        observations.push(Observed::Scalar(observation));
+    }
+    bind_producer(&request.contract, &held, &observations, projection, None)
+}
+
+/// py: `_project/project_execution_reader.py:76`
+pub fn bind_postgres_output(
+    output: &Arc<GeneralOutput>,
+    description: Option<&[NativeMeta]>,
+) -> Result<Arc<ProducerResultBinding>, Raise> {
+    bind_native_output(output, "postgres_rows", description)
+}
+
+/// The physical ABI code of each storage on postgres_rows and mysql_rows.
+const CODES: &[(&str, i64)] = &[
+    ("pg_int2", 21),
+    ("pg_int4", 23),
+    ("pg_int8", 20),
+    ("pg_bool", 16),
+    ("pg_float8", 701),
+    ("pg_text", 25),
+    ("pg_numeric", 1700),
+    ("pg_date", 1082),
+    ("pg_timestamp", 1114),
+    ("pg_uuid", 2950),
+    ("my_smallint", 2),
+    ("my_int", 3),
+    ("my_bigint", 8),
+    ("my_signed_int", 8),
+    ("my_bool01", 1),
+    ("my_signed_bool", 8),
+    ("my_double", 5),
+    ("my_varchar", 253),
+    ("my_utf8mb4_text", 253),
+    ("my_decimal", 246),
+    ("my_date", 10),
+    ("my_datetime", 12),
+    ("my_uuid_bytes", 254),
+];
+
+/// The Arrow type of each storage on postgres_adbc.
+const ARROW_TYPES: &[(&str, &str)] = &[
+    ("pg_int2", "int16"),
+    ("pg_int4", "int32"),
+    ("pg_int8", "int64"),
+    ("pg_bool", "bool"),
+    ("pg_float8", "double"),
+    ("pg_text", "string"),
+    (
+        "pg_numeric",
+        "extension<arrow.opaque[storage_type=string, type_name=numeric, vendor_name=PostgreSQL]>",
+    ),
+    ("pg_date", "date32[day]"),
+    ("pg_timestamp", "timestamp[us]"),
+    ("pg_uuid", "extension<arrow.uuid>"),
+];
+
+fn lookup<V: Copy>(table: &[(&str, V)], key: &str) -> Option<V> {
+    table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
+/// py: `_project/project_execution_reader.py:80`
+/// Physical ABI observations only; configured value bounds remain requirements. Returns the
+/// protocol nullability.
+pub fn check_native_column(
+    real: &Realization,
+    route: &str,
+    meta: &NativeMeta,
+    label: &str,
+    ordinal: i64,
+    source_field: Option<&Arc<BoundField>>,
+    _guarded_output: Option<&Arc<GeneralOutput>>,
+) -> Result<Option<bool>, Raise> {
+    if !["postgres_rows", "postgres_adbc", "mysql_rows"].contains(&route) {
+        return fail("EXECUTION_METADATA_ROUTE");
+    }
+    let storage = str_of(&real.storage, "kind")?;
+    let nullable = match route {
+        "postgres_rows" => {
+            let NativeMeta::Postgres(meta) = meta else {
+                return attribute("name");
+            };
+            if meta.name != label || Some(meta.type_code) != lookup(CODES, &storage) {
+                return metadata_error();
+            }
+            if real.tag == "Decimal" {
+                for (observed, name) in [(meta.precision, "precision"), (meta.scale, "scale")] {
+                    if let Some(observed) = observed
+                        && observed != int_of(real.domain.get(name))?
+                    {
+                        return metadata_error();
+                    }
+                }
+            }
+            meta.null_ok
+        }
+        "mysql_rows" => {
+            let NativeMeta::MySQL(meta) = meta else {
+                return metadata_error();
+            };
+            let mut expected = lookup(CODES, &storage);
+            if let Some(output) = _guarded_output
+                && real.tag == "Text"
+                && ["my_varchar", "my_utf8mb4_text"].contains(&storage.as_str())
+                && meta.type_code == 252
+            {
+                if output.guarded.is_none() {
+                    return metadata_error();
+                }
+                let columns = verify_output(
+                    output,
+                    &output.artifact,
+                    &output.contract,
+                    output.binding.as_ref(),
+                )?;
+                let found = columns.iter().any(|c| match c {
+                    Column::Output(c) => {
+                        c.realization
+                            .as_ref()
+                            .is_some_and(|r| std::ptr::eq(&**r, real))
+                            && c.ordinal == ordinal
+                            && c.label == label
+                            && match (&c.source_field, source_field) {
+                                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                                (None, None) => true,
+                                _ => false,
+                            }
+                    }
+                    Column::Nested(_) => false,
+                });
+                if !found || meta.flags & 16 == 0 {
+                    return metadata_error();
+                }
+                // Shared MySQL materialization can report projected UTF8 text as BLOB.
+                // Preserve the real metadata; collation and every scalar requirement below
+                // still apply. Source and unguarded ABI contracts stay exact.
+                expected = Some(252);
+            }
+            let narrow = || -> Result<bool, Raise> {
+                Ok(storage == "my_signed_bool"
+                    || (storage == "my_signed_int"
+                        && real
+                            .domain
+                            .get("kind")
+                            .is_some_and(|k| str_is(k, "int_range"))
+                        && {
+                            let (low, high) = (
+                                int_of(real.domain.get("min"))?,
+                                int_of(real.domain.get("max"))?,
+                            );
+                            -(1i64 << 31) <= low && low <= high && high < (1i64 << 31)
+                        }))
+            };
+            if source_field.is_none() && meta.type_code == 3 && narrow()? {
+                // MySQL materializes a computed signed value below ten display characters as
+                // INT (LONG): a GROUP BY over a computed Bool key reports 3, not the
+                // expression's BIGINT. Its verified domain fits and every value is still
+                // checked against it; source storage contracts stay exact.
+                expected = Some(3);
+            }
+            if meta.name != label
+                || Some(meta.type_code) != expected
+                || !(0..=65535).contains(&meta.flags)
+            {
+                return metadata_error();
+            }
+            if real.tag == "Int" && meta.flags & 32 != 0 {
+                // MySQL sends a rank as UNSIGNED BIGINT, but project SQL and R2 cast every rank
+                // to SIGNED, so no known result carries this flag. Any computed one whose
+                // independently verified domain is within signed64's nonnegative half is still
+                // losslessly consumed as Int64. Source storage contracts remain exact; this
+                // never widens the semantic value domain.
+                let low = int_of(real.domain.get("min"));
+                let high = int_of(real.domain.get("max"));
+                let fits = |low: i64, high: i64| 0 <= low && low <= high;
+                if source_field.is_some()
+                    || !["my_bigint", "my_signed_int"].contains(&storage.as_str())
+                    || !fits(low?, high?)
+                {
+                    return metadata_error();
+                }
+            }
+            if (real.tag == "Text" && meta.charset != 309)
+                || (real.tag == "UUID" && meta.charset != 63)
+            {
+                return metadata_error();
+            }
+            match meta.null_ok {
+                None => None,
+                Some(0) => Some(false),
+                Some(1) => Some(true),
+                Some(_) => return metadata_error(),
+            }
+        }
+        _ => {
+            let NativeMeta::Adbc(meta) = meta else {
+                return metadata_error();
+            };
+            if meta.ordinal != ordinal
+                || meta.name != label
+                || Some(meta.r#type.as_str()) != lookup(ARROW_TYPES, &storage)
+            {
+                return metadata_error();
+            }
+            let typename = match real.tag.as_str() {
+                "Decimal" => Some("numeric"),
+                "UUID" => Some("uuid"),
+                "Date" => Some("date"),
+                _ => None,
+            };
+            if let Some(typename) = typename {
+                // The pinned driver names each column's type as POSTGRESQL:type; only an opaque
+                // column (numeric) also has ADBC:postgresql:typname.
+                let key = hex(b"POSTGRESQL:type");
+                let found = meta
+                    .metadata
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v);
+                if found != Some(&hex(typename.as_bytes())) {
+                    return metadata_error();
+                }
+            }
+            meta.nullable
+        }
+    };
+    Ok(nullable)
+}
+
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// py: `_project/project_execution_reader.py:262`
+/// Check actual protocol types separately from configured scalar requirements (see the Python
+/// docstring).
+pub fn bind_native_output(
+    output: &Arc<GeneralOutput>,
+    route: &str,
+    metadata: Option<&[NativeMeta]>,
+) -> Result<Arc<ProducerResultBinding>, Raise> {
+    _bind_output(output, route, metadata, false)
+}
+
+/// py: `_project/project_execution_reader.py:272`
+/// Stored-chunk purpose: original requirements only, no native metadata.
+pub fn bind_stored_output(
+    output: &Arc<GeneralOutput>,
+    route: &str,
+) -> Result<Arc<ProducerResultBinding>, Raise> {
+    _bind_output(output, route, None, true)
+}
+
+/// py: `_project/project_execution_reader.py:282`
+/// One record batch of the `duckdb_arrow` route's result under its compiled schema (D79.04),
+/// else DUCKDB_RESULT_CHECK.
+///
+/// The reader marks every field nullable, so the labels and their order, each column's Arrow type
+/// of its field's DuckDB storage kind, no NULL in a non-null field and full validation are checked
+/// before the compiled nullability is restored. Python's `pa` is the route's verified PyArrow;
+/// here the batch is arrow-rs's.
+///
+/// # Errors
+/// DUCKDB_RESULT_CHECK; `result_schema`'s raise for facts outside the family.
+pub fn bind_duckdb_result(
+    batch: &arrow_array::RecordBatch,
+    facts: &pietto_emit::_project::project_duckdb_emission::DuckDBExecutionFacts,
+) -> Result<arrow_array::RecordBatch, Raise> {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+
+    let schema =
+        crate::_project::project_duckdb_result::result_schema(facts).map_err(Raise::Other)?;
+    let names = |s: &arrow_schema::Schema| {
+        s.fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect::<Vec<_>>()
+    };
+    if names(&batch.schema()) != names(&schema) {
+        return fail("DUCKDB_RESULT_CHECK");
+    }
+    for (column, field) in batch.columns().iter().zip(schema.fields()) {
+        if column.data_type() != field.data_type()
+            || (!field.is_nullable() && column.null_count() != 0)
+            || column.to_data().validate_full().is_err()
+        {
+            return fail("DUCKDB_RESULT_CHECK");
+        }
+        // Arrow C++ full validation also checks each decimal against its precision.
+        if let arrow_schema::DataType::Decimal128(precision, _) = field.data_type() {
+            let bound = 10i128.pow(u32::from(*precision));
+            let values = column.as_primitive::<arrow_array::types::Decimal128Type>();
+            if values.iter().flatten().any(|v| v <= -bound || v >= bound) {
+                return fail("DUCKDB_RESULT_CHECK");
+            }
+        }
+    }
+    arrow_array::RecordBatch::try_new(schema, batch.columns().to_vec())
+        .map_err(|error| Raise::Other(Raised::new("ArrowInvalid", &error.to_string())))
+}
+
+/// py: `_project/project_execution_reader.py:310`
+pub fn _bind_output(
+    output: &Arc<GeneralOutput>,
+    route: &str,
+    metadata: Option<&[NativeMeta]>,
+    stored: bool,
+) -> Result<Arc<ProducerResultBinding>, Raise> {
+    let columns = verify_output(
+        output,
+        &output.artifact,
+        &output.contract,
+        output.binding.as_ref(),
+    )?;
+    let family = family_of(&output.artifact);
+    let expected = if route == "mysql_rows" {
+        "mysql"
+    } else {
+        "postgres"
+    };
+    if !["postgres_rows", "postgres_adbc", "mysql_rows"].contains(&route) || family != expected {
+        return fail("EXECUTION_METADATA_ROUTE");
+    }
+    // pg_column_arrays_v1 is a postgres_rows carrier; ADBC's pre-connection refusal is S12's
+    // (D71.05). This is the binder's own backstop.
+    let nested = columns.iter().any(|c| matches!(c, Column::Nested(_)));
+    if nested && route != "postgres_rows" {
+        return fail("NESTED_UNAVAILABLE");
+    }
+    // A collected field spans 1+F physical columns: its count, then its arrays.
+    let width: usize = columns
+        .iter()
+        .map(|c| match c {
+            Column::Nested(c) => 1 + c.children.len(),
+            Column::Output(_) => 1,
+        })
+        .sum();
+    let metadata: Vec<Option<&NativeMeta>> = match metadata {
+        _ if stored => vec![None; width],
+        Some(metadata) if metadata.len() == width => metadata.iter().map(Some).collect(),
+        _ => return metadata_error(),
+    };
+    let guarded = output.guarded.is_some().then_some(output);
+    let mut observations = Vec::new();
+    let mut position = 0;
+    for column in &columns {
+        match column {
+            Column::Nested(column) => {
+                let span = &metadata[position..position + 1 + column.children.len()];
+                position += span.len();
+                let (count, children) = _nested_observation(column, &family, span, stored)?;
+                observations.push(Observed::Nested(count, children));
+            }
+            Column::Output(column) => {
+                let meta = metadata[position];
+                position += 1;
+                let real = column.realization.as_ref().expect("verified output");
+                let nullable = match meta {
+                    None => None,
+                    Some(meta) => check_native_column(
+                        real,
+                        route,
+                        meta,
+                        &column.label,
+                        column.ordinal,
+                        column.source_field.as_ref(),
+                        guarded,
+                    )?,
+                };
+                observations.push(Observed::Scalar(_observation(
+                    column, route, &family, meta, nullable,
+                )?));
+            }
+        }
+    }
+    bind_producer(
+        &output.contract,
+        &output.artifact,
+        &observations,
+        None,
+        Some(output.clone()),
+    )
+}
+
+/// py: `_project/project_execution_reader.py:366`
+/// One collected field's count and child observations (pg_column_arrays_v1): each physical
+/// column is checked by position against its exact alias, the count's int8 and its child's
+/// array OID.
+pub fn _nested_observation(
+    column: &NestedOutputColumn,
+    family: &str,
+    metadata: &[Option<&NativeMeta>],
+    stored: bool,
+) -> Result<(ProducerObservation, Vec<ProducerObservation>), Raise> {
+    let protocol =
+        |meta: Option<&NativeMeta>, alias: &str, oid: i64| -> Result<Option<bool>, Raise> {
+            if stored {
+                return Ok(None);
+            }
+            let Some(NativeMeta::Postgres(meta)) = meta else {
+                return attribute("name");
+            };
+            if meta.name != alias || meta.type_code != oid {
+                return metadata_error();
+            }
+            Ok(meta.null_ok)
+        };
+    let mut arrays = Vec::new();
+    for child in &column.children {
+        let real = child.realization.as_ref().expect("verified output");
+        match lookup(PG_ARRAYS, &str_of(&real.storage, "kind")?) {
+            Some(oid) => arrays.push(oid),
+            None => return fail("PRODUCER_UNSUPPORTED"),
+        }
+    }
+    let mut count = ProducerObservation::new(column.ordinal, &column.label, family, "pg_int8");
+    count.lower = Some(0);
+    count.upper = Some(MAX_CHILD_ROWS);
+    count.protocol_nullable = protocol(metadata[0], &column.aliases[0], 20)?;
+    count.domain = "child_count".to_owned();
+    let mut children = Vec::new();
+    for (((child, meta), alias), oid) in column
+        .children
+        .iter()
+        .zip(&metadata[1..])
+        .zip(&column.aliases[1..])
+        .zip(&arrays)
+    {
+        let nullable = protocol(*meta, alias, *oid)?;
+        children.push(_observation(
+            child,
+            "postgres_rows",
+            family,
+            None,
+            nullable,
+        )?);
+    }
+    Ok((count, children))
+}
+
+/// py: `_project/project_execution_reader.py:409`
+/// Configured requirements of one scalar output; `meta` is its native description (None when
+/// stored) and `nullable` the adapter's protocol evidence, never logical NULL authority.
+pub fn _observation(
+    column: &OutputColumn,
+    route: &str,
+    family: &str,
+    meta: Option<&NativeMeta>,
+    nullable: Option<bool>,
+) -> Result<ProducerObservation, Raise> {
+    let real = column.realization.as_ref().expect("verified output");
+    let storage = str_of(&real.storage, "kind")?;
+    let mut domain = str_of(&real.domain, "kind")?;
+    let carrier = match (real.tag.as_str(), family) {
+        ("Int", _) => "int",
+        ("Bool", "postgres") => "bool",
+        ("Bool", _) => "int01",
+        ("Float", _) => "float",
+        ("Text", _) => "str",
+        ("Decimal", _) => "decimal",
+        ("Date", _) => "date",
+        ("Timestamp", _) => "datetime",
+        ("UUID", "postgres") => "uuid",
+        ("UUID", _) => "bytes16",
+        (tag, _) => return Err(Raise::Other(Raised::new("KeyError", tag))),
+    };
+    let mut observation = ProducerObservation::new(column.ordinal, &column.label, family, &storage);
+    match real.tag.as_str() {
+        "Int" => {
+            observation.lower = Some(int_of(real.domain.get("min"))?);
+            observation.upper = Some(int_of(real.domain.get("max"))?);
+        }
+        "Text" => {
+            // shortcut: Python carries the domain's raw entries into the observation (a None
+            // `max_characters` included); results' `_verify_leaf` refuses any such realization
+            // (PRODUCER_DOMAIN) before it compares the observation, so a non-int reads as -1 and a
+            // non-str as "" here. Upgrade if an observation is ever read before that check.
+            observation.text = Some(TextObservation {
+                max_characters: int_of(real.domain.get("max_characters")).unwrap_or(-1),
+                encoding: str_of(&real.domain, "encoding").unwrap_or_default(),
+                collation: str_of(&real.domain, "collation").unwrap_or_default(),
+                padding: str_of(&real.domain, "padding").unwrap_or_default(),
+                storage_length: (real.storage.get("length")).and_then(|v| int_of(Some(v)).ok()),
+            });
+        }
+        "Decimal" => {
+            let precision = int_of(real.domain.get("precision"))?;
+            let scale = int_of(real.domain.get("scale"))?;
+            if route == "postgres_rows"
+                && let Some(NativeMeta::Postgres(meta)) = meta
+            {
+                for (observed, expected) in [(meta.precision, precision), (meta.scale, scale)] {
+                    if observed.is_some_and(|observed| observed != expected) {
+                        return metadata_error();
+                    }
+                }
+            }
+            observation.decimal = Some(DecimalObservation { precision, scale });
+        }
+        "Timestamp" | "UUID" => {
+            let Some(meaning) = &column.field.meaning else {
+                return attribute("law");
+            };
+            observation.meaning = Some(law_of(meaning));
+            if real.tag == "Timestamp" {
+                observation.fractional_seconds = Some(6);
+            }
+        }
+        // Verified native window ratios have the original float64 law. Their consumer retains
+        // finite binary64 and rejects NaN/Inf.
+        "Float" => domain = "finite_float".to_owned(),
+        _ => {}
+    }
+    observation.protocol_nullable = nullable;
+    observation.domain = domain;
+    observation.carrier = carrier.to_owned();
+    Ok(observation)
+}
+
+/// `re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", value)` (ASCII digits only, as Python's `[0-9]`).
+fn plain_decimal(value: &PyStr) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    match unsigned.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(unsigned),
+    }
+}
+
+/// py: `_project/project_execution_reader.py:469`
+/// Closed lossless transport conversions, never inferred from result labels: the producer and
+/// each row's values (a MySQL Text's bytes as text, an ADBC Decimal's text as a Decimal).
+pub fn decode_native_rows(
+    output: &Arc<GeneralOutput>,
+    route: &str,
+    metadata: Option<&[NativeMeta]>,
+    rows: &[Vec<Value>],
+) -> Result<(Arc<ProducerResultBinding>, Vec<Vec<Value>>), Raise> {
+    let carrier = || fail("EXECUTION_CARRIER");
+    let producer = bind_native_output(output, route, metadata)?;
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.len() != producer.fields.len() {
+            return fail("EXECUTION_METADATA");
+        }
+        let mut values = Vec::with_capacity(row.len());
+        for (value, bound) in row.iter().zip(&producer.fields) {
+            // ADBC and MySQL rows never carry a nested field (pg_column_arrays_v1).
+            let Bound::Field(bound) = bound else {
+                return fail("NESTED_UNAVAILABLE");
+            };
+            let leaf = bound.leaf();
+            let value = match (route, leaf.kind, value) {
+                ("postgres_adbc", "Decimal", Value::Str(text))
+                    if text.len() <= 256 && plain_decimal(text) =>
+                {
+                    match pyvalue::decimal::DecimalValue::parse(text) {
+                        Ok(pyvalue::decimal::DecimalValue::Finite(decimal)) => {
+                            Value::Decimal(DecimalValue::Finite(decimal))
+                        }
+                        _ => return carrier(),
+                    }
+                }
+                ("postgres_adbc", "Decimal", value) if !matches!(value, Value::None) => {
+                    return carrier();
+                }
+                ("mysql_rows", "Text", Value::Bytes(bytes)) => match std::str::from_utf8(bytes) {
+                    Ok(text) => Value::Str(PyStr::from(text)),
+                    Err(_) => return carrier(),
+                },
+                _ => value.clone(),
+            };
+            // The original scalar validator owns meaning, precision and range.
+            _value(&value, &leaf, false)?;
+            values.push(value);
+        }
+        result.push(values);
+    }
+    Ok((producer, result))
+}
+
+/// py: `_project/project_execution_reader.py:509`
+/// Strict `pg_column_arrays_v1` rows: each collected field's count and child arrays become one
+/// logical nested value (a tuple of the child arrays, or None), before any Arrow allocation.
+/// `children` is what is left of the execution's child-row budget; returns the logical rows and
+/// the child rows they reference. Every element is checked by the scalar validator here.
+pub fn decode_carrier_rows(
+    producer: &ProducerResultBinding,
+    rows: &[Value],
+    children: i64,
+) -> Result<(Vec<Vec<Value>>, i64), Raise> {
+    let carrier = || fail("EXECUTION_CARRIER");
+    let width: usize = (producer.fields.iter())
+        .map(|bound| match bound {
+            Bound::Nested(nested) => 1 + nested.children.len(),
+            Bound::Field(_) => 1,
+        })
+        .sum();
+    let mut referenced = 0;
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        let row = match row {
+            Value::Tuple(row) | Value::List(row) if row.len() == width => row,
+            _ => return fail("EXECUTION_METADATA"),
+        };
+        let mut values = Vec::with_capacity(producer.fields.len());
+        let mut position = 0;
+        for bound in &producer.fields {
+            let Bound::Nested(bound) = bound else {
+                values.push(row[position].clone());
+                position += 1;
+                continue;
+            };
+            let count = &row[position];
+            let arrays = &row[position + 1..position + 1 + bound.children.len()];
+            position += 1 + bound.children.len();
+            let count = match count {
+                Value::None => {
+                    // An absent container (S16): every array is NULL with it.
+                    if !bound.nullable {
+                        return fail("NULL");
+                    }
+                    if arrays.iter().any(|array| !matches!(array, Value::None)) {
+                        return carrier();
+                    }
+                    values.push(Value::None);
+                    continue;
+                }
+                Value::Int(count) => match count.decimal_unlimited().parse::<i64>() {
+                    Ok(count) if (0..=MAX_CHILD_ROWS).contains(&count) => count,
+                    _ => return carrier(),
+                },
+                _ => return carrier(),
+            };
+            if count == 0 {
+                // The canonical empty collection has NULL arrays, never '{}'.
+                if arrays.iter().any(|array| !matches!(array, Value::None)) {
+                    return carrier();
+                }
+            } else if (arrays.iter())
+                .any(|array| !matches!(array, Value::List(items) if items.len() as i64 == count))
+            {
+                return carrier();
+            }
+            referenced += count;
+            if referenced > children {
+                return fail("EXECUTION_RESOURCE_LIMIT");
+            }
+            for (array, child) in arrays.iter().zip(&bound.children) {
+                if let Value::List(items) = array {
+                    for element in items {
+                        _value(element, &child.leaf(), false)?;
+                    }
+                }
+            }
+            // `tuple(array or () for array in arrays)`: the lists themselves, or empty tuples.
+            values.push(Value::Tuple(
+                (arrays.iter())
+                    .map(|array| match array {
+                        Value::None => Value::Tuple(Vec::new()),
+                        array => array.clone(),
+                    })
+                    .collect(),
+            ));
+        }
+        result.push(values);
+    }
+    Ok((result, referenced))
+}
+
+/// py: `_project/project_execution_reader.py:564`
+/// Each returned batch is owned/checked; EOF must come from the adapter.
+pub struct ExecutionPayloads {
+    pub request: Arc<ExecutionRequest>,
+    pub producer: Arc<ProducerResultBinding>,
+    pub binding: Arc<pietto_results::_project::project_arrow_result::ArrowResultBinding>,
+    pub nested: bool,
+    pub rows: i64,
+    pub batches: i64,
+    pub bytes: i64,
+    pub children: i64,
+}
+impl PartialEq for ExecutionPayloads {
+    /// Python identity (`eq=False` or a plain class).
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for ExecutionPayloads {}
+impl std::hash::Hash for ExecutionPayloads {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self, state)
+    }
+}
+impl ExecutionPayloads {
+    /// py: line 567
+    ///
+    /// # Errors
+    /// The binding's refusals; EXECUTION_OUTPUT_ROOT for a producer of another output.
+    pub fn new(
+        request: &Arc<ExecutionRequest>,
+        description: Option<&[NativeMeta]>,
+        producer: Option<Arc<ProducerResultBinding>>,
+    ) -> Result<Self, Raise> {
+        let producer = match producer {
+            None => bind_native_projection(request, description)?,
+            Some(producer) => {
+                let held = request.artifact.held();
+                pietto_results::_project::project_result_binding::verify_producer_binding(
+                    &producer,
+                    &request.contract,
+                    &held,
+                )?;
+                let same = match (&producer.output, &request.output) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    return fail("EXECUTION_OUTPUT_ROOT");
+                }
+                producer
+            }
+        };
+        let binding = pietto_results::_project::project_arrow_result::bind_arrow(
+            &producer, None, None, None, None, None,
+        )?;
+        let nested = (producer.fields.iter()).any(|bound| matches!(bound, Bound::Nested(_)));
+        Ok(Self {
+            request: request.clone(),
+            producer,
+            binding,
+            nested,
+            rows: 0,
+            batches: 0,
+            bytes: 0,
+            children: 0,
+        })
+    }
+    /// py: line 584
+    /// One fetched chunk as an owned, checked batch, charged to the request's limits.
+    ///
+    /// # Errors
+    /// EXECUTION_RESOURCE_LIMIT; the carrier's and the batch builder's refusals.
+    pub fn accept(
+        &mut self,
+        rows: &[Value],
+    ) -> Result<pietto_results::_project::project_arrow_interop::ManagedBatch, Raise> {
+        let limits = &self.request.limits;
+        if self.rows + rows.len() as i64 > limits.max_rows {
+            return fail("EXECUTION_RESOURCE_LIMIT");
+        }
+        let (rows, children) = if self.nested {
+            // Parents stay the only row unit; child rows have their own per-execution cap
+            // (D71.07), checked before any allocation.
+            let (decoded, children) =
+                decode_carrier_rows(&self.producer, rows, MAX_CHILD_ROWS - self.children)?;
+            (
+                Value::List(decoded.into_iter().map(Value::Tuple).collect()),
+                children,
+            )
+        } else {
+            (Value::List(rows.to_vec()), 0)
+        };
+        let count = match &rows {
+            Value::List(rows) => rows.len() as i64,
+            _ => 0,
+        };
+        let batch_limits = pietto_results::_project::project_arrow_result::BatchLimits {
+            rows: limits.batch_rows,
+            bytes: limits.batch_bytes,
+            ..Default::default()
+        };
+        let mut managed = pietto_results::_project::project_arrow_interop::build_managed_batch(
+            &self.binding,
+            &rows,
+            &batch_limits,
+        )?;
+        let charge = managed.usage.0.max(managed.usage.1);
+        if self.bytes + charge > limits.max_bytes {
+            managed.close();
+            return fail("EXECUTION_RESOURCE_LIMIT");
+        }
+        self.rows += count;
+        self.batches += 1;
+        self.bytes += charge;
+        self.children += children;
+        Ok(managed)
+    }
+}

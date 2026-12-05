@@ -1,2 +1,17 @@
 # Build-time route table of pietto._native (r19 2.2, G1): one claimed route key per line, sorted.
 # A key goes live only when its corpus family is 100% equal on the native build.
+api.compiler
+api.lsp
+file.check
+file.emit-sql.mysql
+file.emit-sql.postgres
+file.emit-sql.sqlite
+file.explain
+file.fmt
+file.migrate
+project.check.check
+project.check.fmt
+project.check.relation-columns
+project.emit.explain
+project.emit.mysql
+project.emit.postgres

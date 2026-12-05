@@ -1,0 +1,15 @@
+query q(a: Int):
+    from rows
+    let w = window(partition by a order by id rows between a preceding and current row)
+    select:
+        id
+        s = sum(a) window w
+        t = row_number() window(order by a)
+        c = Float(a)
+        d = a if id > 0 else 0
+        e = a in (1, 2, id)
+        f = 1 <= a <= id
+        g = a is None
+        h = -a
+        i = any(x > a for x in tags)
+        j = sum(x for x in rows.tags)

@@ -1,0 +1,8 @@
+from "a.pietto" import def label, shape Row, source lhs, source rhs
+constraint concat(x: Text) -> Bool:
+    return x == ""
+query q:
+    from lhs
+    where label(name) == "a!" and concat(name, name) == "x"
+    select:
+        id

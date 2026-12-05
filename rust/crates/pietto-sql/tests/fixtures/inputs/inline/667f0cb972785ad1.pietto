@@ -1,0 +1,28 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    amount: Int
+    row_key = unique(id)
+source s: Row = postgres.table("s")
+table picked:
+    from s
+    select:
+        id
+        amount_copy = amount
+        flag_copy = flag
+query semi_reader:
+    from picked
+    let other = s
+    where any(picked.amount_copy == other.id for other in other)
+    let more = s
+    inner join more on picked.id == more.id
+    select:
+        n = count()
+query anti_reader:
+    from picked
+    let other = s
+    where not any(picked.amount_copy == other.id for other in other)
+    let more = s
+    inner join more on picked.id == more.id
+    select:
+        id = picked.id

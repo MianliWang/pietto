@@ -1,0 +1,8 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+table totals:
+    from rows
+    select:
+        all_rows = count() window()
+        average_id = avg(id) window(order by id)

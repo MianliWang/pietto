@@ -1,0 +1,29 @@
+shape Row:
+    id: Int
+    ratio: Float
+source items: Row = mysql.table("items")
+table k:
+    from items
+    select:
+        id
+        v = 0.5 - 0.00000000000000001
+        w = ratio * 2
+        a = avg(id) window(order by id)
+query exact:
+    from k
+    select:
+        r = round(v)
+query double:
+    from k
+    select:
+        id
+        x = w
+    qualify:
+        round(x) > row_number() window(order by id)
+query full:
+    from items
+    let kk = k
+    full join kk on kk.id == items.id
+    select:
+        id = items.id
+        r = round(kk.w + kk.a - 0.5)

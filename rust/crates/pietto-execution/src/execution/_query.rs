@@ -1,0 +1,445 @@
+//! Mirror of `pietto.execution._query` (`src/pietto/execution/_query.py`, 346 lines; Pietto 191f0eed).
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::new_without_default
+)] // Python signatures kept (RS-6)
+#![allow(
+    clippy::should_implement_trait,
+    clippy::wrong_self_convention,
+    clippy::upper_case_acronyms,
+    clippy::enum_variant_names
+)] // Python names kept (RS-6)
+
+use crate::execution::_errors::{
+    CompileRejected, Raised, RequestRejected, bundle_failure, failure, request_failure,
+};
+use crate::execution::_sqlite::prepare_sqlite_live_template;
+use crate::py::{Instance, Value};
+use pietto_emit::_project::project_duckdb_emission::prepare_duckdb_live_template;
+use pietto_emit::_project::project_sql_emission_cli::{_render_failure, serialize_emission};
+use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
+use pietto_exec::_project::project_public_execution as composition;
+use pietto_plan::_project::project_sql_plan::Raised as PlanRaised;
+use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
+
+/// py: `execution/_query.py:38`
+pub const _CHOICES: &[(&str, &[&str])] = &[
+    ("kind", &["table", "query"]),
+    ("dialect", &["postgres", "mysql", "duckdb", "sqlite"]),
+    ("literal_policy", &["preserve", "bind-safe"]),
+];
+
+/// What compile_query raises.
+#[derive(Debug, Clone)]
+pub enum CompileQueryError {
+    CompileRejected(crate::execution::_errors::CompileRejected),
+    RequestRejected(RequestRejected),
+}
+impl From<RequestRejected> for CompileQueryError {
+    fn from(error: RequestRejected) -> Self {
+        Self::RequestRejected(error)
+    }
+}
+
+/// `CompiledQuery._template`: the execution template a query runs from.
+#[derive(Clone)]
+pub enum Template {
+    /// `composition.live_template` / `composition.bundle_template` (pietto-exec).
+    Live(std::sync::Arc<pietto_exec::_project::project_execution_template::ExecutionTemplate>),
+    /// `DuckDBTemplate`, with the arena its artifact's nodes live in.
+    DuckDB(
+        std::sync::Arc<pietto_emit::_project::project_duckdb_emission::DuckDBTemplate>,
+        std::sync::Arc<pietto_ast::ast_nodes::Ast>,
+    ),
+    /// `SQLiteTemplate`.
+    SQLite(std::sync::Arc<crate::execution::_sqlite::SQLiteTemplate>),
+}
+
+impl std::fmt::Debug for Template {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Live(_) => "Template::Live",
+            Self::DuckDB(..) => "Template::DuckDB",
+            Self::SQLite(_) => "Template::SQLite",
+        })
+    }
+}
+
+/// py: `execution/_query.py:44`. Only `_query` builds one; the fields are read-only.
+#[derive(Debug)]
+pub struct CompiledQuery {
+    pub _template: Template,
+    pub _origin: String,
+    pub _emission: Option<Vec<u8>>,
+    pub _main_emits: Option<bool>,
+    pub _module: String,
+    pub _kind: String,
+    pub _name: String,
+    pub _dialect: String,
+    pub _release: String,
+    pub _literal_policy: String,
+    pub _slots: Vec<String>,
+    pub _parameters: Vec<(String, String, bool)>,
+}
+impl PartialEq for CompiledQuery {
+    /// Python identity (`eq=False` or a plain class).
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for CompiledQuery {}
+impl std::hash::Hash for CompiledQuery {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self, state)
+    }
+}
+impl CompiledQuery {
+    /// py: line 80: `CompiledQuery(...)` always raises this `TypeError`.
+    pub const NEW_REFUSAL: &str =
+        "CompiledQuery objects are created by compile_query() or load_bundle()";
+    /// py: lines 85 and 88: `__setattr__`/`__delattr__` always raise this `AttributeError`.
+    pub const IMMUTABLE: &str = "CompiledQuery is immutable";
+    /// py: line 91: the `TypeError` text.
+    pub fn __reduce_ex__(
+        &self,
+        _protocol: &crate::py::Value,
+    ) -> Result<std::convert::Infallible, String> {
+        Err(
+            "CompiledQuery cannot be pickled or copied; compile again or export a bundle"
+                .to_owned(),
+        )
+    }
+    /// py: line 98
+    pub fn origin(&self) -> String {
+        self._origin.clone()
+    }
+    /// py: line 102
+    pub fn module(&self) -> String {
+        self._module.clone()
+    }
+    /// py: line 106
+    pub fn kind(&self) -> String {
+        self._kind.clone()
+    }
+    /// py: line 110
+    pub fn name(&self) -> String {
+        self._name.clone()
+    }
+    /// py: line 114
+    pub fn dialect(&self) -> String {
+        self._dialect.clone()
+    }
+    /// py: line 118
+    pub fn release(&self) -> String {
+        self._release.clone()
+    }
+    /// py: line 122
+    pub fn literal_policy(&self) -> String {
+        self._literal_policy.clone()
+    }
+    /// py: line 126
+    pub fn slots(&self) -> Vec<String> {
+        self._slots.clone()
+    }
+    /// py: line 130
+    pub fn parameters(&self) -> Vec<(String, String, bool)> {
+        self._parameters.clone()
+    }
+    /// py: line 134
+    pub fn emission(&self) -> Option<Vec<u8>> {
+        self._emission.clone()
+    }
+    /// py: line 137
+    ///
+    /// # Errors
+    /// None in practice (every field is a `str`); typed for `Value::repr`.
+    pub fn __repr__(&self) -> Result<String, pyvalue::PyError> {
+        let r = |s: &str| pyvalue::repr::repr_str(&pyvalue::PyStr::from(s));
+        Ok(format!(
+            "CompiledQuery(module={}, kind={}, name={}, dialect={}, release={}, literal_policy={}, origin={})",
+            r(&self._module),
+            r(&self._kind),
+            r(&self._name),
+            r(&self._dialect),
+            r(&self._release),
+            r(&self._literal_policy),
+            r(&self._origin),
+        ))
+    }
+}
+
+/// py: `execution/_query.py:147`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct QueryBundle {
+    pub payload: Vec<u8>,
+    pub pin: String,
+    pub producer: String,
+    pub compatibility: String,
+}
+impl QueryBundle {
+    /// py: line 167
+    pub fn __repr__(&self) -> String {
+        let r = |s: &str| pyvalue::repr::repr_str(&pyvalue::PyStr::from(s));
+        format!(
+            "QueryBundle(payload=<{} bytes>, pin={}, producer={}, compatibility={})",
+            self.payload.len(),
+            r(&self.pin),
+            r(&self.producer),
+            r(&self.compatibility)
+        )
+    }
+}
+
+/// `_RECORD.fullmatch(text)` (py 42): `[0-9a-f]{64}`.
+pub(crate) fn _record(text: &pyvalue::PyStr) -> bool {
+    text.len() == 64
+        && text
+            .code_points()
+            .all(|c| matches!(c, 0x30..=0x39 | 0x61..=0x66))
+}
+
+fn refuse(code: &str, detail: &str) -> RequestRejected {
+    RequestRejected::new(failure(code, Some(detail), None, None, None))
+}
+
+/// py: `execution/_query.py:174`: `values` are compile_query's named arguments, in its order.
+pub fn _checked_arguments(
+    project: &Value,
+    values: &[(&str, &Value)],
+) -> Result<(), RequestRejected> {
+    if *project == Value::None {
+        return Err(refuse("PIE-R1001", "PUBLIC_COMPILE_ARGUMENT"));
+    }
+    if !project.is_path() {
+        return Err(refuse("PIE-R1002", "PUBLIC_COMPILE_ARGUMENT"));
+    }
+    for (name, value) in values {
+        let text = match value {
+            Value::None => return Err(refuse("PIE-R1001", "PUBLIC_COMPILE_ARGUMENT")),
+            Value::Str(text) => text,
+            _ => return Err(refuse("PIE-R1002", "PUBLIC_COMPILE_ARGUMENT")),
+        };
+        let allowed = _CHOICES
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, choices)| choices.iter().any(|choice| text.as_str() == Some(choice)));
+        if allowed == Some(false) {
+            return Err(refuse("PIE-R1002", "PUBLIC_COMPILE_ARGUMENT"));
+        }
+    }
+    Ok(())
+}
+
+/// py: `execution/_query.py:186`. `supported` is the composition root's
+/// `supported_compatibility()` (crate-dag 4.2, context value).
+///
+/// # Errors
+/// `CompileRejected` with the command's failure document, or `RequestRejected`.
+pub fn compile_query(
+    project: &Value,
+    module: &Value,
+    kind: &Value,
+    name: &Value,
+    dialect: &Value,
+    emission_contract: &Value,
+    literal_policy: &Value,
+    supported: &[CompiledValue],
+) -> Result<std::sync::Arc<crate::execution::_query::CompiledQuery>, CompileQueryError> {
+    _checked_arguments(
+        project,
+        &[
+            ("module", module),
+            ("kind", kind),
+            ("name", name),
+            ("dialect", dialect),
+            ("emission_contract", emission_contract),
+            ("literal_policy", literal_policy),
+        ],
+    )?;
+    let text = |v: &Value| v.text().unwrap_or_default().to_owned();
+    let root = match project {
+        Value::PathLike { fspath, .. } => text(fspath),
+        project => text(project),
+    };
+    let dialect = text(dialect);
+    let emitted = composition::emit_live(
+        std::path::Path::new(&root),
+        &text(module),
+        &text(kind),
+        &text(name),
+        &dialect,
+        &text(emission_contract),
+        &text(literal_policy),
+    );
+    let refused = |error: &PlanRaised, preparing| {
+        CompileQueryError::RequestRejected(RequestRejected::new(request_failure(
+            &Raised::from(error),
+            preparing,
+        )))
+    };
+    let (outcome, main_emits) = emitted.map_err(|e| refused(&e, false))?;
+    // AD78.03: a DuckDB or SQLite query becomes its adapter's live template.
+    let template = match (dialect.as_str(), &outcome) {
+        ("duckdb", Outcome::DuckDBEmission(emission, ast)) => {
+            let compatibility: Vec<pyvalue::json::Value> = supported.iter().map(json).collect();
+            prepare_duckdb_live_template(ast, emission, &compatibility)
+                .map(|t| t.map(|t| Template::DuckDB(t, ast.clone())))
+        }
+        // prepare_duckdb_live_template reads the status before the outcome's type.
+        ("duckdb", _) if !verified(&outcome) => Ok(None),
+        ("duckdb", _) => Err(PlanRaised::value_error("BINDING_ARTIFACT")),
+        ("sqlite", _) => {
+            prepare_sqlite_live_template(&outcome, supported).map(|t| t.map(Template::SQLite))
+        }
+        _ => composition::live_template(&outcome, supported).map(|t| t.map(Template::Live)),
+    }
+    .map_err(|e| refused(&e, true))?;
+    _compiled(&outcome, template, &dialect, main_emits)
+}
+
+/// `outcome.status == "VERIFIED" and outcome.artifact is not None`.
+fn verified(outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::EmissionOutcome(o) => o.status == "VERIFIED" && o.artifact.is_some(),
+        Outcome::DuckDBEmission(o, _) => o.status == "VERIFIED" && o.artifact.is_some(),
+        Outcome::SQLiteEmission(o) => o.status == "VERIFIED" && o.artifact.is_some(),
+    }
+}
+
+/// `supported_compatibility()` as the DuckDB template keeps it.
+pub(crate) fn json(value: &CompiledValue) -> pyvalue::json::Value {
+    use pyvalue::json::Value as Json;
+    match value {
+        CompiledValue::Int(n) => Json::Int(pyvalue::PyInt::from(*n)),
+        CompiledValue::Str(text) => Json::Str(pyvalue::PyStr::from(text.as_str())),
+        CompiledValue::Bool(b) => Json::Bool(*b),
+        CompiledValue::Tuple(items) => Json::Array(items.iter().map(json).collect()),
+        _ => Json::Null,
+    }
+}
+
+/// py: `execution/_query.py:246`
+fn _compiled(
+    outcome: &Outcome,
+    template: Option<Template>,
+    dialect: &str,
+    main_emits: Option<bool>,
+) -> Result<std::sync::Arc<CompiledQuery>, CompileQueryError> {
+    let emission = serialize_emission(outcome);
+    let Some(template) = template else {
+        let document = pyvalue::json_read::loads_bytes(&emission, &mut Default::default())
+            .expect("the serialized emission is JSON");
+        let text = _render_failure(&document, Some(dialect));
+        let status = match outcome {
+            Outcome::EmissionOutcome(o) => &o.status,
+            Outcome::DuckDBEmission(o, _) => &o.status,
+            Outcome::SQLiteEmission(o) => &o.status,
+        };
+        return Err(CompileQueryError::CompileRejected(CompileRejected::new(
+            status,
+            &emission,
+            text.trim_end_matches('\n'),
+        )));
+    };
+    // shortcut: Python lets an exception of the template's facts escape raw; it is a refusal here
+    // (a verified template's facts do not raise; add a raw variant when one does).
+    _query(template, "live", Some(emission), main_emits).map_err(|e| {
+        CompileQueryError::RequestRejected(RequestRejected::new(request_failure(
+            &Raised::from(&e),
+            false,
+        )))
+    })
+}
+
+/// py: `execution/_query.py:254`
+///
+/// # Errors
+/// What the template's facts raise.
+pub fn _query(
+    template: Template,
+    origin: &str,
+    emission: Option<Vec<u8>>,
+    main_emits: Option<bool>,
+) -> Result<std::sync::Arc<CompiledQuery>, PlanRaised> {
+    let (module, kind, name, dialect, release, literal_policy, slots, parameters) = match &template
+    {
+        Template::DuckDB(template, ast) => template.facts(ast)?,
+        Template::SQLite(template) => template.facts()?,
+        Template::Live(template) => composition::query_facts(template)?,
+    };
+    Ok(std::sync::Arc::new(CompiledQuery {
+        _template: template,
+        _origin: origin.to_owned(),
+        _emission: emission,
+        _main_emits: main_emits,
+        _module: module,
+        _kind: kind,
+        _name: name,
+        _dialect: dialect,
+        _release: release,
+        _literal_policy: literal_policy,
+        _slots: slots,
+        _parameters: parameters,
+    }))
+}
+
+/// py: `execution/_query.py:270`
+pub fn export_bundle(
+    query: &Value,
+) -> Result<std::sync::Arc<crate::execution::_query::QueryBundle>, RequestRejected> {
+    let query = match query {
+        Value::None => return Err(refuse("PIE-R1001", "PUBLIC_QUERY_REQUIRED")),
+        Value::Object(Instance::CompiledQuery(query)) => query,
+        _ => return Err(refuse("PIE-R1002", "PUBLIC_QUERY_TYPE")),
+    };
+    match &query._template {
+        Template::DuckDB(..) => Err(refuse("PIE-R1004", "DUCKDB_BUNDLE_ENTRY")),
+        Template::SQLite(_) => Err(refuse("PIE-R1004", "SQLITE_BUNDLE_ENTRY")),
+        Template::Live(template) => composition::export_facts(template)
+            .map(|(payload, pin, producer, compatibility)| {
+                std::sync::Arc::new(QueryBundle {
+                    payload,
+                    pin,
+                    producer,
+                    compatibility,
+                })
+            })
+            .map_err(|e| RequestRejected::new(request_failure(&Raised::from(&e), false))),
+    }
+}
+
+/// py: `execution/_query.py:300`. `supported` is the composition root's
+/// `supported_compatibility()` (as compile_query's).
+pub fn load_bundle(
+    payload: &Value,
+    expected_pin: &Value,
+    accepted_producer: &Value,
+    accepted_compatibility: &Value,
+    supported: &[CompiledValue],
+) -> Result<std::sync::Arc<crate::execution::_query::CompiledQuery>, RequestRejected> {
+    let payload = match payload {
+        Value::None => return Err(refuse("PIE-R1001", "PUBLIC_PAYLOAD_REQUIRED")),
+        Value::Bytes(payload) => payload,
+        _ => return Err(refuse("PIE-R1002", "PUBLIC_PAYLOAD_TYPE")),
+    };
+    for record in [expected_pin, accepted_producer, accepted_compatibility] {
+        match record {
+            Value::None => return Err(refuse("PIE-R1001", "PUBLIC_TRUST_INPUT_REQUIRED")),
+            Value::Str(text) if _record(text) => {}
+            _ => return Err(refuse("PIE-R1002", "PUBLIC_TRUST_INPUT_TYPE")),
+        }
+    }
+    let text = |v: &Value| v.text().unwrap_or_default().to_owned();
+    let root = composition::accept_bundle(
+        payload,
+        &text(expected_pin),
+        &text(accepted_producer),
+        &text(accepted_compatibility),
+        supported,
+    )
+    .map_err(|e| RequestRejected::new(bundle_failure(&Raised::from(&e))))?;
+    composition::bundle_template(&root, supported)
+        .and_then(|template| _query(Template::Live(template), "bundle", None, None))
+        .map_err(|e| RequestRejected::new(request_failure(&Raised::from(&e), true)))
+}

@@ -1,0 +1,3961 @@
+//! Mirror of `pietto._project.project_sql_emission_aggregation` (`src/pietto/_project/project_sql_emission_aggregation.py`, 2974 lines; Pietto 191f0eed).
+#![allow(clippy::mutable_key_type)] // plan objects hash by identity (their address), not by interior state
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::new_without_default
+)] // Python signatures kept (RS-6)
+#![allow(
+    clippy::should_implement_trait,
+    clippy::wrong_self_convention,
+    clippy::upper_case_acronyms,
+    clippy::enum_variant_names
+)] // Python names kept (RS-6)
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use pietto_ast::ast_nodes::Ast;
+use pietto_plan::_project::project_sql_plan::{
+    ProjectSQLDefinition, ProjectSQLPlan, ProjectSQLPlanRef as Ref, ProjectSQLPort,
+    ProjectSQLSelectBlock, entry_owner,
+};
+use pietto_plan::_project::project_sql_plan_aggregation::{
+    self as plan_aggregation, Aggregate, ProjectSQLAggregate, ProjectSQLAggregateProjection,
+    ProjectSQLAggregation, ProjectSQLGroupKey,
+};
+use pietto_plan::py::ProjectIRLogicalOperatorOccurrenceOrProjectIRQueryBlockOperatorOccurrenceEtcacc49c as OperatorOccurrence;
+use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OwnerDefinition;
+
+use pietto_plan::_project::project_sql_plan_expressions::{
+    self as plan_expressions, ProjectSQLStagePort,
+};
+
+use crate::_project::project_sql_emission_ast::{OrCompiled, SQLSymbol};
+use crate::_project::project_sql_emission_rows::{self as rows, Realization};
+use crate::py::BoolOrStr;
+use pietto_plan::_project::project_sql_plan::CompiledSQLPort;
+use pietto_project_base::_project::project_compiled_schema::{Address, Record, SchemaError, Value};
+use pietto_project_core::_project::project_completed_semantics::{_Compiled, _CompiledRecords};
+use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
+
+/// py: `_project/project_sql_emission_aggregation.py:29`
+pub const SPELLING: &[(&str, &str)] = &[
+    ("count", "COUNT"),
+    ("count_distinct", "COUNT"),
+    ("sum", "SUM"),
+    ("avg", "AVG"),
+    ("min", "MIN"),
+    ("max", "MAX"),
+    ("string_agg", "string_agg"),
+    ("stddev", "VAR_SAMP"),
+    ("variance", "VAR_SAMP"),
+    ("pvariance", "VAR_POP"),
+    ("pstdev", "VAR_POP"),
+    ("median", "PERCENTILE_CONT"),
+    ("quantile", "PERCENTILE_CONT"),
+    ("filtered_count", "COUNT"),
+    ("filtered_sum", "SUM"),
+    ("count_distinct_tuple", "COUNT"),
+    ("group_any", "COUNT"),
+    ("group_all", "COUNT"),
+    ("first", "ARRAY_AGG"),
+    ("last", "ARRAY_AGG"),
+];
+
+/// py: `_project/project_sql_emission_aggregation.py:79`
+pub const RANKED_SPELLING: &str = "MAX";
+
+/// py: `_project/project_sql_emission_aggregation.py:82`
+pub const SPREAD_FUNCTIONS: &[&str] = &["stddev", "variance", "pvariance", "pstdev"];
+
+/// py: `_project/project_sql_emission_aggregation.py:84`
+pub const ROOT_FUNCTIONS: &[&str] = &["stddev", "pstdev"];
+
+/// py: `_project/project_sql_emission_aggregation.py:88`
+pub const MYSQL_SPREAD_SPELLING: &[(&str, &str)] = &[
+    ("stddev", "STDDEV_SAMP"),
+    ("variance", "VAR_SAMP"),
+    ("pvariance", "VAR_POP"),
+    ("pstdev", "STDDEV_POP"),
+];
+
+/// py: `_project/project_sql_emission_aggregation.py:96`
+pub const ORDERED_VALUE_FUNCTIONS: &[&str] = &["first", "last"];
+
+/// py: `_project/project_sql_emission_aggregation.py:98`
+pub const ORDERED_FUNCTIONS: &[&str] = &["string_agg", "first", "last"];
+
+/// py: `_project/project_sql_emission_aggregation.py:100`
+pub const QUANTILE_FUNCTIONS: &[&str] = &["median", "quantile"];
+
+/// py: `_project/project_sql_emission_aggregation.py:103`
+pub const GROUP_TEST_FUNCTIONS: &[&str] = &["group_any", "group_all"];
+
+/// py: `_project/project_sql_emission_aggregation.py:104`
+pub const FILTERED_FUNCTIONS: &[&str] =
+    &["filtered_count", "filtered_sum", "group_any", "group_all"];
+
+/// py: `_project/project_sql_emission_aggregation.py:107`
+pub use crate::_project::project_sql_emission_rows::TARGET_CHECKED_BINARY64;
+
+/// py: `_project/project_sql_emission_aggregation.py:108`
+pub const DISTINCT_FUNCTIONS: &[&str] = &["count_distinct", "count_distinct_tuple"];
+
+/// py: `_project/project_sql_emission_aggregation.py:109`
+pub const COUNTING_FUNCTIONS: &[&str] = &["count", "count_distinct", "count_distinct_tuple"];
+
+/// py: `_project/project_sql_emission_aggregation.py:110`
+pub const EXTREMA_FUNCTIONS: &[&str] = &["min", "max"];
+
+/// py: `_project/project_sql_emission_aggregation.py:115`
+pub const MYSQL_WIDENED_EXTREMA: &[&[(&str, &str)]] =
+    &[&[("kind", "my_smallint")], &[("kind", "my_int")]];
+
+/// py: `_project/project_sql_emission_aggregation.py:118`
+pub const COUNT_STORAGE: &[(&str, &str)] = &[("postgres", "pg_int8"), ("mysql", "my_bigint")];
+
+/// py: `_project/project_sql_emission_aggregation.py:119`
+pub const COUNT_MAX: i64 = i64::MAX;
+
+/// py: `_project/project_sql_emission_aggregation.py:123`
+pub const GROUPING_TAGS: &[&str] = &[
+    "Int",
+    "Bool",
+    "Text",
+    "Decimal",
+    "Timestamp",
+    "Date",
+    "UUID",
+];
+
+/// py: `_project/project_sql_emission_aggregation.py:126`
+pub const TEXT_DOMAIN_KEYS: &[&str] = &["encoding", "collation", "padding"];
+
+/// py: `_project/project_sql_emission_aggregation.py:127`
+pub const DECIMAL_DOMAIN_KEYS: &[&str] = &["precision", "scale"];
+
+/// py: `_project/project_sql_emission_aggregation.py:128`
+pub const STAGE_KINDS: &[&str] = &[
+    "let",
+    "where",
+    "aggregate",
+    "satisfying",
+    "window",
+    "qualify",
+    "projection",
+];
+
+/// py: `_project/project_sql_emission_aggregation.py:139`
+/// `STAGE_ORDER[kind]`: the kind's position in `STAGE_KINDS`.
+pub fn stage_order(kind: &str) -> Option<usize> {
+    STAGE_KINDS.iter().position(|k| *k == kind)
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:140`
+pub const OPERATORS: &[(&str, &[&str])] = &[
+    ("let", &[]),
+    ("where", &["row_filter"]),
+    ("aggregate", &["group_aggregate"]),
+    ("satisfying", &["result_filter"]),
+    ("window", &["window_evaluation"]),
+    ("qualify", &["qualify"]),
+    ("projection", &["final_projection"]),
+];
+
+/// `OPERATORS.get(kind)`.
+pub fn operators(kind: &str) -> Option<&'static [&'static str]> {
+    OPERATORS.iter().find(|(k, _)| *k == kind).map(|(_, v)| *v)
+}
+
+/// An operator occurrence's `kind.value` (both kind enums are StrEnums).
+pub fn operator_kind(operator: &OperatorOccurrence) -> &'static str {
+    use pietto_qbir::_project::project_query_block_ir::ProjectIRQueryBlockOperatorKind as Q;
+    match operator {
+        OperatorOccurrence::ProjectIRLogicalOperatorOccurrence(o) => o.kind.value(),
+        OperatorOccurrence::ProjectIRQueryBlockOperatorOccurrence(o) => match &o.kind {
+            Q::ProjectIRLogicalOperatorKind(kind) => kind.value(),
+            Q::ProjectIRQueryBlockOperatorExtensionKind(kind) => kind.value(),
+        },
+    }
+}
+
+/// `type(definition.entry.owner.definition) is SourceDef`.
+pub fn is_source_definition(definition: &ProjectSQLDefinition) -> bool {
+    matches!(
+        entry_owner(&definition.entry).definition,
+        OwnerDefinition::Definition(pietto_ast::ast_nodes::Definition::SourceDef(_))
+    )
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:149`
+pub use crate::_project::project_sql_emission_sets::NULLABILITY as FIELD_NULLABILITY;
+
+/// py: `_project/project_sql_emission_aggregation.py:154`
+#[allow(non_snake_case)] // Python's table name (RS-6)
+pub fn VALUE_NULLABILITY(
+    nullability: pietto_semantic::semantic::model::EffectiveNullability,
+) -> BoolOrStr {
+    use pietto_semantic::semantic::model::EffectiveNullability as N;
+    match nullability {
+        N::NonNull => BoolOrStr::Bool(false),
+        N::Nullable => BoolOrStr::Bool(true),
+        N::Unknown => BoolOrStr::Str("unknown".to_owned()),
+    }
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:161`
+pub use pietto_plan::_project::project_sql_plan_aggregation::ProjectSQLResultReference;
+
+/// py: `_project/project_sql_emission_aggregation.py:165`
+pub const DEMAND_RULES: &[(&str, &str)] = &[
+    ("aggregation", "R12"),
+    ("group_key", "R12"),
+    ("aggregate", "R13"),
+    ("aggregate_projection", "R12"),
+    ("aggregate_risk", "R12"),
+];
+
+/// py: `_project/project_sql_emission_aggregation.py:174`
+pub const REPR_SCALAR_LIMIT: i64 = 32;
+
+/// py: `_project/project_sql_emission_aggregation.py:177`: a name-like scalar bounded before it
+/// is escaped (every Rust caller passes a `str` or None, so Python's `"?"` never occurs).
+pub fn _scalar(value: Option<&str>) -> String {
+    value.map_or_else(
+        || "None".to_owned(),
+        crate::_project::project_sql_emission::_repr_scalar,
+    )
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:189`: the length of an exact tuple.
+pub fn _count<T>(value: &[T]) -> usize {
+    value.len()
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:195`
+pub fn _present<T>(value: Option<&T>) -> &'static str {
+    if value.is_none() { "none" } else { "present" }
+}
+
+/// Python identity (`eq=False`) for the stage nodes.
+macro_rules! identity {
+    ($($t:ident),*) => {$(
+        impl PartialEq for $t {
+            fn eq(&self, other: &Self) -> bool {
+                std::ptr::eq(self, other)
+            }
+        }
+        impl Eq for $t {}
+        impl std::hash::Hash for $t {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                std::ptr::hash(self, state)
+            }
+        }
+    )*};
+}
+
+/// A stage's plan aggregation, or on the compiled path its `CompiledAggregateSubject`.
+pub type AggregationObject = OrCompiled<ProjectSQLAggregation, CompiledAggregateSubject>;
+/// A key column's plan group key, or on the compiled path its `CompiledAggregateSubject`.
+pub type KeyObject = OrCompiled<ProjectSQLGroupKey, CompiledAggregateSubject>;
+/// A value column's plan aggregate, or on the compiled path its `CompiledAggregateSubject`.
+pub type AggregateObject = OrCompiled<ProjectSQLAggregate, CompiledAggregateSubject>;
+/// A stage column's export: a plan stage port, or the compiled plan's port.
+pub type StagePortObject = OrCompiled<ProjectSQLStagePort, CompiledSQLPort>;
+
+/// py: `_project/project_sql_emission_aggregation.py:200`
+/// One transported value's retained aggregate-stage provenance.
+pub struct AggregateOrigin {
+    pub kind: String,
+    pub aggregation: AggregationObject,
+    pub result: rows::PlanRef,
+    pub inputs: Vec<rows::PlanRef>,
+    pub key: Option<KeyObject>,
+    pub aggregate: Option<AggregateObject>,
+    pub function: Option<String>,
+}
+impl AggregateOrigin {
+    /// py: line 215
+    pub fn __repr__(&self) -> String {
+        format!(
+            "AggregateOrigin(kind={}, function={}, inputs=<{}>, aggregation=..., result=..., \
+             key={}, aggregate={})",
+            _scalar(Some(&self.kind)),
+            _scalar(self.function.as_deref()),
+            _count(&self.inputs),
+            _present(self.key.as_ref()),
+            _present(self.aggregate.as_ref()),
+        )
+    }
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:227`
+/// One ordered group determinant, bound to its exact pre-aggregate input.
+pub struct AggregateKeyColumn {
+    pub ordinal: i64,
+    pub export: StagePortObject,
+    pub key: KeyObject,
+    pub input_port: rows::PlanRef,
+    pub read: Arc<rows::StageColumn>,
+    pub symbol: Arc<SQLSymbol>,
+    pub label: String,
+    pub column: Arc<rows::StageColumn>,
+}
+impl AggregateKeyColumn {
+    /// py: line 239
+    pub fn __repr__(&self) -> String {
+        format!(
+            "AggregateKeyColumn(ordinal={}, label={}, key=..., input_port=..., read=..., \
+             symbol=..., column=...)",
+            self.ordinal,
+            _scalar(Some(&self.label)),
+        )
+    }
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:250`
+/// One aggregate occurrence, its exact argument and its own result port.
+pub struct AggregateValueColumn {
+    pub ordinal: i64,
+    pub export: StagePortObject,
+    pub aggregate: AggregateObject,
+    pub function: String,
+    pub spelling: String,
+    pub distinct: bool,
+    pub argument_cast: Option<String>,
+    pub argument: Option<rows::RowValue>,
+    pub symbol: Arc<SQLSymbol>,
+    pub label: String,
+    pub column: Arc<rows::StageColumn>,
+    pub delimiter: Option<rows::RowValue>,
+    pub order_by: Vec<Arc<AggregateOrderItem>>,
+    pub result_cast: Option<String>,
+    pub extra_arguments: Vec<rows::RowValue>,
+}
+impl AggregateValueColumn {
+    /// py: line 269
+    pub fn __repr__(&self) -> String {
+        format!(
+            "AggregateValueColumn(ordinal={}, label={}, function={}, spelling={}, distinct={}, \
+             argument_cast={}, result_cast={}, argument={}, aggregate=..., export=..., \
+             symbol=..., column=...)",
+            self.ordinal,
+            _scalar(Some(&self.label)),
+            _scalar(Some(&self.function)),
+            _scalar(Some(&self.spelling)),
+            if self.distinct { "True" } else { "False" },
+            _scalar(self.argument_cast.as_deref()),
+            _scalar(self.result_cast.as_deref()),
+            _present(self.argument.as_ref()),
+        )
+    }
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:284`
+/// One authored string_agg ordering key and its realized pre-stage value.
+#[derive(Debug)]
+pub struct AggregateOrderItem {
+    pub value: rows::RowValue,
+    pub direction: String,
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:292`
+/// One canonical visible output reading one established result port.
+pub struct AggregateProjectionColumn {
+    pub ordinal: i64,
+    pub export: Arc<ProjectSQLPort>,
+    pub projection: Arc<ProjectSQLAggregateProjection>,
+    pub input_port: Arc<Ref>,
+    pub read: Arc<rows::StageColumn>,
+    pub symbol: Arc<SQLSymbol>,
+    pub label: String,
+    pub column: Arc<rows::StageColumn>,
+}
+impl AggregateProjectionColumn {
+    /// py: line 304
+    pub fn __repr__(&self) -> String {
+        format!(
+            "AggregateProjectionColumn(ordinal={}, label={}, projection=..., input_port=..., \
+             read=..., symbol=..., column=...)",
+            self.ordinal,
+            _scalar(Some(&self.label)),
+        )
+    }
+}
+
+/// One stage determinant: a key column, or a nested key's carried group (D73.05).
+#[derive(Debug, Clone)]
+pub enum StageKey {
+    Key(Arc<AggregateKeyColumn>),
+    Group(Arc<crate::_project::project_sql_emission_results::ResultGroupColumn>),
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:315`
+/// One realized GROUPED/GLOBAL aggregation over its exact input terminal.
+pub struct AggregateStage {
+    pub aggregation: AggregationObject,
+    pub keys: Vec<StageKey>,
+    pub values: Vec<Arc<AggregateValueColumn>>,
+    pub mode: String,
+    pub empty_input: String,
+}
+impl AggregateStage {
+    /// py: line 324
+    pub fn __repr__(&self) -> String {
+        format!(
+            "AggregateStage(aggregation=..., mode={}, empty_input={}, keys=<{}>, values=<{}>)",
+            _scalar(Some(&self.mode)),
+            _scalar(Some(&self.empty_input)),
+            _count(&self.keys),
+            _count(&self.values),
+        )
+    }
+}
+
+identity!(
+    AggregateOrigin,
+    AggregateKeyColumn,
+    AggregateValueColumn,
+    AggregateOrderItem,
+    AggregateProjectionColumn,
+    AggregateStage
+);
+name_debug!(
+    AggregateOrigin,
+    AggregateKeyColumn,
+    AggregateValueColumn,
+    AggregateProjectionColumn,
+    AggregateStage
+);
+
+/// py: `_project/project_sql_emission_aggregation.py:334`
+/// Each definition's single retained aggregation, keyed by definition ref.
+pub fn aggregated_definitions(
+    plan: &ProjectSQLPlan,
+) -> IndexMap<Arc<Ref>, Arc<ProjectSQLAggregation>> {
+    let mut result = IndexMap::new();
+    for stage in &plan.aggregations {
+        if result.contains_key(&stage.definition) {
+            return IndexMap::new();
+        }
+        result.insert(stage.definition.clone(), stage.clone());
+    }
+    result
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:344`
+/// The exact admitted stage order for one definition, and nothing else.
+pub fn stage_schedule_valid(kinds: &[&str], aggregated: bool, windowed: bool) -> bool {
+    let count = |kind: &str| kinds.iter().filter(|k| **k == kind).count();
+    let has = |kind: &str| kinds.contains(&kind);
+    if kinds.last() != Some(&"projection")
+        || kinds.iter().any(|k| !STAGE_KINDS.contains(k))
+        || count("projection") != 1
+        || ["where", "aggregate", "satisfying", "window", "qualify"]
+            .iter()
+            .any(|kind| count(kind) > 1)
+        || has("aggregate") != aggregated
+        || has("window") != windowed
+        || (has("satisfying") && !has("aggregate"))
+        || (has("qualify") && !has("window"))
+    {
+        return false;
+    }
+    let positions: Vec<Option<usize>> = kinds.iter().map(|k| stage_order(k)).collect();
+    positions.windows(2).all(|pair| pair[0] <= pair[1])
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:368`
+/// The retained aggregate function identity; never re-read from source text.
+pub fn function_name(ast: &Ast, source: &Aggregate) -> Option<String> {
+    use pietto_project_core::py::ProjectAggregateResultFactOrProjectAggregateLeafFact as Fact;
+    match source {
+        Aggregate::ProjectAggregateExpressionAnalysis(analysis) => {
+            let call = plan_aggregation::aggregate_call(ast, source);
+            plan_aggregation::filtered_function(ast, pietto_ast::ast_nodes::Expr::CallExpr(call))
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    Some(match &analysis.fact {
+                        Fact::ProjectAggregateResultFact(fact) => fact.function.clone(),
+                        Fact::ProjectAggregateLeafFact(fact) => fact.function.clone(),
+                    })
+                })
+        }
+        Aggregate::ProjectJoinedAggregateOccurrence(occurrence) => {
+            Some(occurrence.function_name.clone())
+        }
+    }
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:396`
+pub fn grouping_problem(realization: &Realization) -> Problem {
+    let tag = realization.tag.as_str();
+    let domain_kind = |kind: &str| {
+        realization
+            .domain
+            .get("kind")
+            .is_some_and(|v| rows::str_is(v, kind))
+    };
+    if !GROUPING_TAGS.contains(&tag) {
+        return problem(
+            "PIE-B1003",
+            "group_key_type_outside_reviewed_comparison_domain",
+        );
+    }
+    if tag == "Bool" && !domain_kind("bool01") {
+        return problem("PIE-B1002", "group_key_outside_bool_domain");
+    }
+    if tag == "Text"
+        && TEXT_DOMAIN_KEYS
+            .iter()
+            .any(|key| absent(&realization.domain, key))
+    {
+        return problem("PIE-B1004", "group_key_text_comparison_domain_missing");
+    }
+    if tag == "Decimal"
+        && DECIMAL_DOMAIN_KEYS
+            .iter()
+            .any(|key| absent(&realization.domain, key))
+    {
+        return problem("PIE-B1004", "group_key_decimal_parameters_missing");
+    }
+    if tag == "Int" && !domain_kind("int_range") {
+        return problem("PIE-B1004", "group_key_int_range_evidence_missing");
+    }
+    let six = |kind: &str| {
+        let mut storage = rows::dict(&[("kind", kind)]);
+        storage.insert("fractional_seconds".to_owned(), rows::int_value(6));
+        storage
+    };
+    let storage_in = |kinds: &[rows::Dict]| kinds.contains(&realization.storage);
+    if tag == "Timestamp"
+        && (!storage_in(&[six("pg_timestamp"), six("my_datetime")])
+            || realization.domain != rows::dict(&[("kind", "timestamp")]))
+    {
+        return problem(
+            "PIE-B1002",
+            "group_key_temporal_physical_representation_mismatch",
+        );
+    }
+    if tag == "Date"
+        && (!storage_in(&[
+            rows::dict(&[("kind", "pg_date")]),
+            rows::dict(&[("kind", "my_date")]),
+        ]) || realization.domain != rows::dict(&[("kind", "date")]))
+    {
+        return problem(
+            "PIE-B1002",
+            "group_key_temporal_physical_representation_mismatch",
+        );
+    }
+    if tag == "UUID"
+        && (!storage_in(&[
+            rows::dict(&[("kind", "pg_uuid")]),
+            rows::dict(&[("kind", "my_uuid_bytes")]),
+        ]) || realization.domain
+            != rows::dict(&[("kind", "uuid"), ("encoding", "standard_bytes")]))
+    {
+        return problem(
+            "PIE-B1002",
+            "group_key_uuid_physical_representation_mismatch",
+        );
+    }
+    None
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:434`
+pub fn group_key_problem(
+    realization: &Realization,
+    distribution: bool,
+    float_key_cell: bool,
+) -> Problem {
+    if realization.tag != "Float" {
+        return grouping_problem(realization);
+    }
+    if rows::float_carrier(realization, Some("postgres"), distribution)
+        || (float_key_cell && rows::float_carrier(realization, Some("mysql"), false))
+    {
+        return None;
+    }
+    problem(
+        "PIE-B1003",
+        "group_key_type_outside_reviewed_comparison_domain",
+    )
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:455`
+pub fn spelling(family: &str, function: &str) -> String {
+    if family == "mysql" && SPREAD_FUNCTIONS.contains(&function) {
+        return lookup(MYSQL_SPREAD_SPELLING, function).to_owned();
+    }
+    if family == "mysql" && ORDERED_VALUE_FUNCTIONS.contains(&function) {
+        return RANKED_SPELLING.to_owned();
+    }
+    lookup(SPELLING, function).to_owned()
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:466`
+pub const RANKED_VARCHAR_LENGTHS: &[i64] = &[32, 64];
+
+/// py: `_project/project_sql_emission_aggregation.py:467`
+pub static RANKED_DECIMAL: std::sync::LazyLock<rows::Dict> = std::sync::LazyLock::new(|| {
+    let mut storage = rows::dict(&[("kind", "my_decimal")]);
+    storage.insert("precision".to_owned(), rows::int_value(65));
+    storage.insert("scale".to_owned(), rows::int_value(30));
+    storage
+});
+
+/// py: `_project/project_sql_emission_aggregation.py:470`
+pub fn _binary_varchar(realization: &Realization) -> bool {
+    let (storage, domain) = (&realization.storage, &realization.domain);
+    storage
+        .get("kind")
+        .is_some_and(|kind| rows::str_is(kind, "my_varchar"))
+        && storage.len() == 2
+        && storage
+            .get("length")
+            .and_then(rows::int_of)
+            .is_some_and(|length| RANKED_VARCHAR_LENGTHS.contains(&length))
+        && TEXT_DOMAIN_KEYS
+            .iter()
+            .zip(["utf8mb4", "utf8mb4_0900_bin", "NO PAD"])
+            .all(|(key, want)| domain.get(*key).is_some_and(|v| rows::str_is(v, want)))
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:482`
+pub fn ranked_value(realization: Option<&Realization>) -> bool {
+    let Some(realization) = realization else {
+        return false;
+    };
+    if !realization.nullable_true() {
+        return false;
+    }
+    let tag = realization.tag.as_str();
+    tag == "Int" && realization.storage == rows::dict(&[("kind", "my_bigint")])
+        || tag == "Float" && rows::float_carrier(realization, Some("mysql"), false)
+        || tag == "Text" && _binary_varchar(realization)
+        || tag == "Decimal" && realization.storage == *RANKED_DECIMAL
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:501`
+pub fn ranked_key(realization: Option<&Realization>, group: bool) -> bool {
+    let Some(realization) = realization else {
+        return false;
+    };
+    let bigint =
+        realization.tag == "Int" && realization.storage == rows::dict(&[("kind", "my_bigint")]);
+    if group {
+        return bigint && realization.nullable_false();
+    }
+    bigint
+        || (realization.tag == "Text"
+            && realization.nullable_true()
+            && _binary_varchar(realization))
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:771`
+/// MySQL's ranked derived table: the columns its outer SELECT and GROUP BY read (each once,
+/// keys first) and one ROW_NUMBER name per `first`/`last`, lengthened by `_` past every
+/// non-ASCII read name, then while it case-folds to an ASCII read name.
+pub fn ranked_layout(
+    stage: &AggregateStage,
+) -> (
+    Vec<Arc<rows::StageColumn>>,
+    Vec<(Arc<AggregateValueColumn>, String)>,
+) {
+    let mut listed: IndexMap<String, Arc<rows::StageColumn>> = IndexMap::new();
+    for column in &stage.keys {
+        let read = match column {
+            StageKey::Key(key) => &key.read,
+            // A nested key groups only on PostgreSQL (D73.05); a ranked body is MySQL's.
+            StageKey::Group(_) => panic!("AttributeError: a nested key has no read column"),
+        };
+        listed
+            .entry(read.name.clone())
+            .or_insert_with(|| read.clone());
+    }
+    let ordered: Vec<&Arc<AggregateValueColumn>> = stage
+        .values
+        .iter()
+        .filter(|column| ORDERED_VALUE_FUNCTIONS.contains(&column.function.as_str()))
+        .collect();
+    for column in &ordered {
+        let read = match &column.argument {
+            Some(rows::RowValue::SQLStageReference(reference)) => reference.column.clone(),
+            _ => panic!("AttributeError: a ranked argument is a stage reference"),
+        };
+        listed.entry(read.name.clone()).or_insert(read);
+    }
+    // `str.casefold()` of an ASCII name is its ASCII lower case.
+    let folded: HashSet<String> = listed
+        .keys()
+        .filter(|name| name.is_ascii())
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let longest = listed
+        .keys()
+        .filter(|name| !name.is_ascii())
+        .map(|name| name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut ranks = Vec::new();
+    for column in ordered {
+        let mut name = format!("r{}", column.ordinal);
+        let pad = (longest + 1).saturating_sub(name.chars().count());
+        name.push_str(&"_".repeat(pad));
+        while folded.contains(&name.to_ascii_lowercase()) {
+            name.push('_');
+        }
+        ranks.push((column.clone(), name));
+    }
+    (listed.into_values().collect(), ranks)
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:798`
+pub fn ranked_body(family: &str, stage: Option<&AggregateStage>) -> bool {
+    family == "mysql"
+        && stage.is_some_and(|stage| {
+            stage
+                .values
+                .iter()
+                .any(|column| ORDERED_VALUE_FUNCTIONS.contains(&column.function.as_str()))
+        })
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:822`
+/// `argument` is the argument node's realization (`argument.realization`), or None.
+pub fn mysql_widened_extremum(
+    family: &str,
+    function: &str,
+    argument: Option<&Realization>,
+    window: bool,
+) -> bool {
+    family == "mysql"
+        && !window
+        && EXTREMA_FUNCTIONS.contains(&function)
+        && argument.is_some_and(|argument| {
+            argument.tag == "Int"
+                && MYSQL_WIDENED_EXTREMA
+                    .iter()
+                    .any(|carrier| argument.storage == rows::dict(carrier))
+        })
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:839`
+/// `argument` is the argument node's realization (`argument.realization`), or None; `retained`
+/// is the `(tag, nullable)` the plan retained.
+pub fn result_realization(
+    family: &str,
+    function: &str,
+    argument: Option<&Realization>,
+    retained: &(String, BoolOrStr),
+    window: bool,
+) -> (Option<Arc<Realization>>, Problem) {
+    let (tag, nullable) = (retained.0.as_str(), &retained.1);
+    let is_true = matches!(nullable, BoolOrStr::Bool(true));
+    let is_false = matches!(nullable, BoolOrStr::Bool(false));
+    let refuse = |code: &str, detail: String| (None, problem(code, detail));
+    let float8 = |kind: &str| {
+        Some(Arc::new(Realization::new(
+            "Float",
+            rows::dict(&[("kind", kind)]),
+            BoolOrStr::Bool(true),
+            rows::dict(rows::FINITE_FLOAT),
+            None,
+        )))
+    };
+    if ORDERED_VALUE_FUNCTIONS.contains(&function) {
+        let carrier = argument;
+        match carrier {
+            Some(carrier)
+                if matches!(family, "postgres" | "mysql")
+                    && !(family == "mysql" && !ranked_value(Some(carrier)))
+                    && tag == carrier.tag
+                    && (is_true || is_false)
+                    && !(!carrier.nullable_false() && !is_true) =>
+            {
+                let mut result = Realization::new(
+                    &carrier.tag,
+                    carrier.storage.clone(),
+                    nullable.clone(),
+                    carrier.domain.clone(),
+                    carrier.proven_int_range,
+                );
+                result.binding = carrier.binding;
+                return (Some(Arc::new(result)), None);
+            }
+            _ => return refuse("PIE-B1002", "first_last_result_logical_type_drift".into()),
+        }
+    }
+    if function == "string_agg" {
+        if family != "postgres" || argument.is_none() || tag != "Text" || !is_true {
+            return refuse("PIE-B1002", "string_agg_result_logical_type_drift".into());
+        }
+        let mut domain = rows::dict(&[("kind", "text")]);
+        domain.insert("max_characters".to_owned(), pyvalue::json::Value::Null);
+        for (key, value) in [
+            ("encoding", "UTF8"),
+            ("collation", "C"),
+            ("padding", "NO PAD"),
+        ] {
+            domain.insert(key.to_owned(), rows::str_value(value));
+        }
+        return (
+            Some(Arc::new(Realization::new(
+                "Text",
+                rows::dict(&[("kind", "pg_text")]),
+                BoolOrStr::Bool(true),
+                domain,
+                None,
+            ))),
+            None,
+        );
+    }
+    if GROUP_TEST_FUNCTIONS.contains(&function) {
+        if !rows::BOOL_RESULT.iter().any(|(f, _)| *f == family) || tag != "Bool" || !is_false {
+            return refuse("PIE-B1002", "group_test_result_not_non_null_bool".into());
+        }
+        return (Some(rows::_bool(family, &BoolOrStr::Bool(false))), None);
+    }
+    let count_storage = COUNT_STORAGE
+        .iter()
+        .find(|(f, _)| *f == family)
+        .map(|(_, kind)| rows::dict(&[("kind", kind)]));
+    let checked_storage = || {
+        rows::dict(
+            rows::CHECKED_INT_STORAGE
+                .iter()
+                .find(|(f, _)| *f == family)
+                .expect("CHECKED_INT_STORAGE[family]")
+                .1,
+        )
+    };
+    if FILTERED_FUNCTIONS.contains(&function) {
+        if tag != "Int" || !is_false {
+            return refuse("PIE-B1002", format!("{function}_result_not_non_null_int"));
+        }
+        if function == "filtered_count" && count_storage.is_some() {
+            return (
+                rows::_checked_int(count_storage.as_ref(), 0, COUNT_MAX, BoolOrStr::Bool(false)),
+                None,
+            );
+        }
+        if family != "postgres"
+            && !(family == "mysql"
+                && function == "filtered_sum"
+                && argument.is_some_and(rows::mysql_s03_operand))
+        {
+            return refuse("PIE-B1002", format!("{function}_result_not_non_null_int"));
+        }
+        let (low, high) = rows::SIGNED64;
+        return (
+            rows::_checked_int(Some(&checked_storage()), low, high, BoolOrStr::Bool(false)),
+            None,
+        );
+    }
+    if COUNTING_FUNCTIONS.contains(&function) {
+        if tag != "Int" || !is_false {
+            return refuse("PIE-B1002", "count_result_not_non_null_int".into());
+        }
+        let storage = count_storage.expect("COUNT_STORAGE[family]");
+        return (
+            rows::_checked_int(Some(&storage), 0, COUNT_MAX, BoolOrStr::Bool(false)),
+            None,
+        );
+    }
+    if matches!(function, "sum" | "avg") && float_argument(argument) {
+        if family != "postgres" || tag != "Float" || !is_true {
+            return refuse(
+                "PIE-B1002",
+                format!("{function}_result_logical_type_or_argument_drift"),
+            );
+        }
+        return (float8("pg_float8"), None);
+    }
+    if function == "sum" {
+        if family == "postgres"
+            && argument.is_some_and(|a| a.tag == "Decimal")
+            && tag == "Decimal"
+            && is_true
+        {
+            let argument = argument.expect("checked above");
+            if let Some(result) =
+                rows::decimal_sum_realization(family, argument, &BoolOrStr::Bool(true))
+            {
+                return (Some(result), None);
+            }
+            return refuse("PIE-B1004", "decimal_aggregate_range_proof_missing".into());
+        }
+        let admitted = argument.is_some_and(|a| {
+            a.tag == "Int"
+                && tag == "Int"
+                && is_true
+                && (family == "postgres" || family == "mysql" && rows::mysql_s03_operand(a))
+        });
+        if !admitted {
+            return refuse(
+                "PIE-B1002",
+                "sum_result_logical_type_or_argument_drift".into(),
+            );
+        }
+        let (low, high) = rows::SIGNED64;
+        return (
+            rows::_checked_int(Some(&checked_storage()), low, high, BoolOrStr::Bool(true)),
+            None,
+        );
+    }
+    if SPREAD_FUNCTIONS.contains(&function) {
+        let admitted = argument.is_some_and(|a| {
+            tag == "Float"
+                && is_true
+                && (family == "postgres" && matches!(a.tag.as_str(), "Int" | "Float")
+                    || family == "mysql" && rows::float_carrier(a, Some(family), false))
+        });
+        if !admitted {
+            return refuse(
+                "PIE-B1002",
+                format!("{function}_result_logical_type_or_argument_drift"),
+            );
+        }
+        return (
+            float8(if family == "postgres" {
+                "pg_float8"
+            } else {
+                "my_double"
+            }),
+            None,
+        );
+    }
+    if QUANTILE_FUNCTIONS.contains(&function) {
+        if family != "postgres"
+            || !argument.is_some_and(|a| a.tag == "Int")
+            || tag != "Float"
+            || !is_true
+        {
+            return refuse(
+                "PIE-B1002",
+                "quantile_result_logical_type_or_argument_drift".into(),
+            );
+        }
+        return (float8("pg_float8"), None);
+    }
+    if function == "avg" {
+        if !argument.is_some_and(|a| a.tag == "Int") || tag != "Float" || !is_true {
+            return refuse(
+                "PIE-B1002",
+                "avg_result_logical_type_or_argument_drift".into(),
+            );
+        }
+        return (
+            float8(if family == "postgres" {
+                "pg_float8"
+            } else {
+                "my_double"
+            }),
+            None,
+        );
+    }
+    assert!(EXTREMA_FUNCTIONS.contains(&function));
+    let carrier = argument.expect("argument.realization");
+    if tag != carrier.tag {
+        return refuse("PIE-B1002", "extrema_result_logical_type_drift".into());
+    }
+    if !is_true {
+        return refuse(
+            "PIE-B1002",
+            "extrema_result_must_admit_empty_input_null".into(),
+        );
+    }
+    let mut result = Realization::new(
+        &carrier.tag,
+        if mysql_widened_extremum(family, function, argument, window) {
+            rows::dict(&[("kind", "my_signed_int")])
+        } else {
+            carrier.storage.clone()
+        },
+        BoolOrStr::Bool(true),
+        carrier.domain.clone(),
+        carrier.proven_int_range,
+    );
+    result.binding = carrier.binding;
+    (Some(Arc::new(result)), None)
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1052`
+pub fn rendered_direction(function: &str, direction: &str) -> (String, String) {
+    if !matches!(direction, "asc" | "desc") {
+        panic!("internal order direction");
+    }
+    if function == "last" {
+        return (
+            (if direction == "asc" { " DESC" } else { " ASC" }).to_owned(),
+            "aggregate_order_reversed_direction".to_owned(),
+        );
+    }
+    (
+        (if direction == "asc" { " ASC" } else { " DESC" }).to_owned(),
+        "aggregate_order_direction".to_owned(),
+    )
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1084`
+/// `argument` is the argument node's realization, or None.
+pub fn float_argument(argument: Option<&Realization>) -> bool {
+    argument.is_some_and(|argument| argument.tag == "Float")
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1129`
+pub fn rooted(family: &str, function: &str) -> bool {
+    family == "postgres" && ROOT_FUNCTIONS.contains(&function)
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1136`
+pub const _SPREAD_CELL_CLAUSES: &[&str] = &[
+    "where_clause",
+    "group_by_clause",
+    "order_by_clause",
+    "limit_clause",
+    "satisfying_clause",
+    "qualify_clause",
+    "let_clause",
+    "named_windows",
+    "join_clauses",
+    "distinct_clause",
+    "naming_declarations",
+    "join_filters",
+];
+
+/// py: `_project/project_sql_emission_aggregation.py:1151`
+pub const _SPREAD_CELL_EMPTY: &[&str] = &[
+    "parameters",
+    "literal_slots",
+    "bind_uses",
+    "projections",
+    "expression_block_uses",
+    "captures",
+    "let_values",
+    "filters",
+    "joins",
+    "group_keys",
+    "aggregate_risks",
+    "windows",
+    "result_boundaries",
+    "distincts",
+    "orders",
+    "result_limits",
+    "set_bodies",
+    "values_bodies",
+    "collects",
+    "unnests",
+];
+
+/// `len(value)` of a record value (a str counts characters).
+pub(crate) fn _py_len(value: &Value) -> _Compiled<usize> {
+    match value {
+        Value::Tuple(items) => Ok(items.len()),
+        Value::Str(text) => Ok(text.chars().count()),
+        _ => Err(SchemaError::Python("TypeError")),
+    }
+}
+
+/// `value[0]` of a record value (a str's first character).
+pub(crate) fn _py_first(value: &Value) -> _Compiled<Value> {
+    _py_index(value, 0)
+}
+
+/// `value[index]` of a record value (a str's character).
+pub(crate) fn _py_index(value: &Value, index: usize) -> _Compiled<Value> {
+    match value {
+        Value::Tuple(items) => items
+            .get(index)
+            .cloned()
+            .ok_or(SchemaError::Python("IndexError")),
+        Value::Str(text) => text
+            .chars()
+            .nth(index)
+            .map(|item| Value::Str(item.to_string()))
+            .ok_or(SchemaError::Python("IndexError")),
+        _ => Err(SchemaError::Python("TypeError")),
+    }
+}
+
+/// `value[start:end]` of a record value (a str slices characters).
+pub(crate) fn _py_slice(value: &Value, start: usize, end: Option<usize>) -> _Compiled<Value> {
+    match value {
+        Value::Tuple(items) => {
+            let end = end.unwrap_or(items.len()).min(items.len());
+            Ok(Value::Tuple(
+                items.get(start..end).unwrap_or_default().to_vec(),
+            ))
+        }
+        Value::Str(text) => {
+            let count = text.chars().count();
+            let end = end.unwrap_or(count).min(count);
+            Ok(Value::Str(
+                text.chars()
+                    .skip(start)
+                    .take(end.saturating_sub(start))
+                    .collect(),
+            ))
+        }
+        _ => Err(SchemaError::Python("TypeError")),
+    }
+}
+
+/// `list(value)` of a record value (a str lists its characters).
+pub(crate) fn _py_iter(value: &Value) -> _Compiled<Vec<Value>> {
+    match value {
+        Value::Tuple(items) => Ok(items.clone()),
+        Value::Str(text) => Ok(text
+            .chars()
+            .map(|item| Value::Str(item.to_string()))
+            .collect()),
+        _ => Err(SchemaError::Python("TypeError")),
+    }
+}
+
+/// `item in container` for a record value container (a str tests a substring).
+fn _py_contains(container: &Value, item: &Value) -> _Compiled<bool> {
+    match (container, item) {
+        (Value::Tuple(items), _) => Ok(items.contains(item)),
+        (Value::Str(text), Value::Str(part)) => Ok(text.contains(part.as_str())),
+        _ => Err(SchemaError::Python("TypeError")),
+    }
+}
+
+/// Python truthiness of a record value.
+fn _py_truthy(value: &Value) -> bool {
+    match value {
+        Value::None => false,
+        Value::Bool(flag) => *flag,
+        Value::Int(number) => *number != 0,
+        Value::Str(text) => !text.is_empty(),
+        Value::Tuple(items) => !items.is_empty(),
+        Value::Address(_) | Value::Scalar(_) => true,
+    }
+}
+
+/// `value.kind` of a record value: only an address has one.
+pub(crate) fn _py_kind(value: &Value) -> _Compiled<&str> {
+    value
+        .address()
+        .map(|address| address.kind.as_str())
+        .ok_or(SchemaError::Python("AttributeError"))
+}
+
+/// `records[value]`.
+pub(crate) fn _py_at<'a>(
+    records: &'a _CompiledRecords,
+    value: &Value,
+) -> _Compiled<&'a Arc<Record>> {
+    value
+        .address()
+        .and_then(|address| records.get(address))
+        .ok_or(SchemaError::Python("KeyError"))
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1253`
+/// Compiled replay's `mysql_spread_cell`, from the records alone: the one `aggregate_value`
+/// address in the cell, or None (see the Python docstring). Raises where Python raises.
+pub fn mysql_compiled_spread_cell(
+    records: &_CompiledRecords,
+    entry: &Record,
+) -> _Compiled<Option<Address>> {
+    let empty = |value: &Value| matches!(value, Value::Tuple(items) if items.is_empty());
+    let text =
+        |value: &Value, expected: &str| matches!(value, Value::Str(item) if item == expected);
+    let owner = entry.get("declaration")?;
+    let terminal = entry
+        .get("terminal")?
+        .address()
+        .and_then(|address| records.get(address));
+    if !empty(entry.get("requests")?) || !empty(entry.get("retained")?) {
+        return Ok(None);
+    }
+    let Some(terminal) = terminal else {
+        return Ok(None);
+    };
+    if terminal.address.kind != "row"
+        || entry.get("exports")? != terminal.get("outputs")?
+        || _py_len(terminal.get("outputs")?)? != 1
+        || !text(terminal.get("stage")?, "projection")
+        || terminal.get("owner")? != owner
+        || !matches!(terminal.get("predicate")?, Value::None)
+        || _py_len(terminal.get("values")?)? != 1
+        || _py_kind(terminal.get("input")?)? != "aggregate"
+    {
+        return Ok(None);
+    }
+    let stage = _py_at(records, terminal.get("input")?)?;
+    let selected = _py_first(terminal.get("values")?)?;
+    let source = stage.get("input")?;
+    let stage_address = Value::Address(stage.address.clone());
+    if stage.get("owner")? != owner
+        || !text(stage.get("mode")?, "global")
+        || !empty(stage.get("keys")?)
+        || _py_len(stage.get("values")?)? != 1
+        || _py_len(stage.get("outputs")?)? != 1
+        || _py_kind(source)? != "source"
+        || _py_kind(&selected)? != "read"
+        || *_py_at(records, &selected)?.get("port")? != _py_first(stage.get("outputs")?)?
+        || _py_at(records, &selected)?.get("use")? != terminal.get("use")?
+        || *_py_at(records, terminal.get("use")?)?.get("producer")? != stage_address
+        || _py_at(records, stage.get("use")?)?.get("producer")? != source
+    {
+        return Ok(None);
+    }
+    let value = _py_at(records, &_py_first(stage.get("values")?)?)?;
+    let arguments = value.get("arguments")?;
+    if value.address.kind != "aggregate_value"
+        || !matches!(value.get("function")?, Value::Str(f) if SPREAD_FUNCTIONS.contains(&f.as_str()))
+        || !empty(value.get("order_by")?)
+        || _py_len(arguments)? != 1
+        || _py_kind(&_py_first(arguments)?)? != "read"
+    {
+        return Ok(None);
+    }
+    let read = _py_at(records, &_py_first(arguments)?)?;
+    if read.get("use")? != stage.get("use")?
+        || !text(read.get("role")?, "value")
+        || _py_at(records, read.get("port")?)?.get("owner")? != source
+    {
+        return Ok(None);
+    }
+    // Any header parameter record, read or not, leaves the cell.
+    let parameter = Address {
+        kind: "parameter".to_owned(),
+        position: 0,
+    };
+    if records.contains_key(&parameter) {
+        return Ok(None);
+    }
+    Ok(Some(value.address.clone()))
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1379`
+pub fn _target_detail(function: &str) -> String {
+    if GROUP_TEST_FUNCTIONS.contains(&function) {
+        "group_test_not_admitted_on_target".to_owned()
+    } else {
+        "conditional_count_not_admitted_on_target".to_owned()
+    }
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1387`
+pub fn _domain_detail(function: &str) -> String {
+    if GROUP_TEST_FUNCTIONS.contains(&function) {
+        "group_test_argument_outside_reviewed_bool_domain".to_owned()
+    } else {
+        format!("{function}_argument_outside_reviewed_int_domain")
+    }
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1395`
+/// `inputs`: each compiled input's (address kind, realization).
+pub fn resolved_filtered_problem(
+    function: &str,
+    inputs: &[(String, Option<Arc<Realization>>)],
+    family: &str,
+    paired: bool,
+    mysql_s03: bool,
+    mysql_sum: bool,
+) -> Problem {
+    let arity = if function == "filtered_sum" { 2 } else { 1 };
+    if inputs.len() != arity
+        || inputs
+            .iter()
+            .any(|(kind, _)| !matches!(kind.as_str(), "read" | "operation"))
+    {
+        return problem(
+            "PIE-B1003",
+            "aggregate_argument_not_a_direct_established_field",
+        );
+    }
+    if function == "filtered_sum" {
+        let (kind, realization) = &inputs[0];
+        if kind != "read" {
+            return problem(
+                "PIE-B1003",
+                "aggregate_argument_not_a_direct_established_field",
+            );
+        }
+        let found = resolved_argument_problem(
+            "sum",
+            true,
+            realization.as_deref(),
+            family,
+            mysql_sum,
+            false,
+            false,
+            mysql_s03,
+            false,
+        );
+        if found.is_some() {
+            return found;
+        }
+    } else if family != "postgres" && !paired {
+        return problem("PIE-B1003", _target_detail(function));
+    }
+    let test = inputs[inputs.len() - 1].1.as_deref();
+    if family != "postgres" && !(paired || (mysql_s03 || mysql_sum) && function == "filtered_sum")
+        || !test.is_some_and(|test| test.tag == "Bool")
+    {
+        return problem("PIE-B1003", _domain_detail(function));
+    }
+    None
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1432`
+pub fn signature_arity(function: &str, count: i64) -> bool {
+    match function {
+        "count_distinct_tuple" => count > 1,
+        "string_agg" | "quantile" | "filtered_sum" => count == 2,
+        "filtered_count" | "group_any" | "group_all" => count == 1,
+        _ => count <= 1,
+    }
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1445`
+/// `argument` is the argument's realization (`rows.realization_of(argument, "postgres")` for a node).
+pub fn string_agg_argument_problem(argument: &Realization) -> Problem {
+    let realization = argument;
+    if realization.tag != "Text"
+        || realization.storage != rows::dict(&[("kind", "pg_text")])
+        || !TEXT_DOMAIN_KEYS
+            .iter()
+            .zip(["UTF8", "C", "NO PAD"])
+            .all(|(key, want)| {
+                realization
+                    .domain
+                    .get(*key)
+                    .is_some_and(|v| rows::str_is(v, want))
+            })
+    {
+        return problem("PIE-B1003", "string_agg_argument_requires_postgres_text");
+    }
+    None
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1462`
+pub fn resolved_argument_problem(
+    function: &str,
+    direct_reference: bool,
+    realization: Option<&Realization>,
+    family: &str,
+    mysql_sum: bool,
+    cell: bool,
+    ranked: bool,
+    mysql_s03: bool,
+    paired: bool,
+) -> Problem {
+    let mut function = function;
+    if function == "count_distinct_tuple" {
+        if family != "postgres" && !paired {
+            return problem("PIE-B1003", "count_distinct_tuple_not_admitted_on_target");
+        }
+        if !direct_reference {
+            return problem(
+                "PIE-B1003",
+                "aggregate_argument_not_a_direct_established_field",
+            );
+        }
+        function = "count_distinct";
+    }
+    if ORDERED_VALUE_FUNCTIONS.contains(&function) {
+        if family != "postgres" && !(family == "mysql" && ranked && ranked_value(realization)) {
+            return problem("PIE-B1003", "first_last_not_admitted_on_target");
+        }
+        if !direct_reference || realization.is_none() {
+            return problem(
+                "PIE-B1003",
+                "aggregate_argument_not_a_direct_established_field",
+            );
+        }
+        return None;
+    }
+    let Some(realization) = realization else {
+        return problem(
+            "PIE-B1003",
+            format!("{function}_argument_outside_reviewed_int_domain"),
+        );
+    };
+    let tag = realization.tag.as_str();
+    let int_kind = |kinds: &[&str]| {
+        realization
+            .storage
+            .get("kind")
+            .is_some_and(|kind| kinds.iter().any(|k| rows::str_is(kind, k)))
+    };
+    if function == "avg" && tag == "Int" {
+        if rows::proven_int_bounds(realization).is_none() {
+            return problem("PIE-B1004", "avg_int_range_evidence_missing");
+        }
+        return None;
+    }
+    if SPREAD_FUNCTIONS.contains(&function) {
+        if tag == "Int" {
+            if family == "postgres" && int_kind(&["pg_int2", "pg_int4", "pg_int8"]) {
+                return None;
+            }
+            return problem(
+                "PIE-B1003",
+                format!("{function}_int_not_admitted_on_target"),
+            );
+        }
+        if tag == "Float" {
+            if family == "postgres" && rows::float_carrier(realization, Some(family), false) {
+                return None;
+            }
+            if family == "mysql"
+                && cell
+                && direct_reference
+                && rows::float_carrier(realization, Some(family), false)
+                && realization.nullable_true()
+            {
+                return None;
+            }
+            return problem("PIE-B1004", "float_aggregate_finite_result_proof_missing");
+        }
+        return problem(
+            "PIE-B1003",
+            format!("{function}_argument_outside_reviewed_int_domain"),
+        );
+    }
+    if QUANTILE_FUNCTIONS.contains(&function) {
+        if family != "postgres" {
+            return problem("PIE-B1003", "quantile_not_admitted_on_target");
+        }
+        if tag == "Int" && int_kind(&["pg_int2", "pg_int4", "pg_int8"]) {
+            return None;
+        }
+        if tag == "Float" {
+            return problem("PIE-B1004", "float_aggregate_finite_result_proof_missing");
+        }
+        return problem(
+            "PIE-B1003",
+            format!("{function}_argument_outside_reviewed_int_domain"),
+        );
+    }
+    if function == "sum" && tag == "Int" {
+        if family == "postgres"
+            || mysql_sum && direct_reference && rows::mysql_sum_operand(realization)
+            || mysql_s03 && direct_reference && rows::mysql_s03_operand(realization)
+        {
+            return None;
+        }
+        return problem("PIE-B1004", "sum_int_aggregate_range_proof_missing");
+    }
+    if function == "sum" && tag == "Decimal" {
+        if direct_reference
+            && rows::decimal_sum_realization(family, realization, &BoolOrStr::Bool(true)).is_some()
+        {
+            return None;
+        }
+        return problem("PIE-B1004", "decimal_aggregate_range_proof_missing");
+    }
+    if matches!(function, "sum" | "avg") && tag == "Decimal" {
+        return problem("PIE-B1004", "decimal_aggregate_range_proof_missing");
+    }
+    if matches!(function, "sum" | "avg") && tag == "Float" {
+        if family == "postgres" && rows::float_carrier(realization, Some(family), false) {
+            return None;
+        }
+        return problem("PIE-B1004", "float_aggregate_finite_result_proof_missing");
+    }
+    if COUNTING_FUNCTIONS.contains(&function)
+        && matches!(tag, "Text" | "Bool" | "Float" | "Decimal")
+        || EXTREMA_FUNCTIONS.contains(&function) && matches!(tag, "Float" | "Decimal")
+    {
+        if family == "mysql" && tag == "Float" {
+            return mysql_float_argument_problem(function, realization);
+        }
+        return group_key_problem(realization, false, false);
+    }
+    if COUNTING_FUNCTIONS.contains(&function) && matches!(tag, "Timestamp" | "Date" | "UUID") {
+        return grouping_problem(realization);
+    }
+    if EXTREMA_FUNCTIONS.contains(&function) && matches!(tag, "Timestamp" | "Date") {
+        return grouping_problem(realization);
+    }
+    if tag != "Int" {
+        return problem(
+            "PIE-B1003",
+            format!("{function}_argument_outside_reviewed_int_domain"),
+        );
+    }
+    if matches!(function, "count" | "count_distinct" | "min" | "max") {
+        return None;
+    }
+    problem(
+        "PIE-B1003",
+        format!("{function}_argument_outside_reviewed_int_domain"),
+    )
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1613`
+pub fn mysql_float_argument_problem(function: &str, realization: &Realization) -> Problem {
+    if function != "count_distinct" && rows::float_carrier(realization, Some("mysql"), false) {
+        return None;
+    }
+    problem(
+        "PIE-B1003",
+        format!("{function}_argument_outside_reviewed_int_domain"),
+    )
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1623`
+/// `argument` is the argument node's realization, or None.
+pub fn argument_cast(
+    family: &str,
+    function: &str,
+    argument: Option<&Realization>,
+) -> Option<String> {
+    if QUANTILE_FUNCTIONS.contains(&function) {
+        if family != "postgres" || argument.is_none() {
+            panic!("PERCENTILE_CONT input cast requires a PostgreSQL argument");
+        }
+        return Some("pg_catalog.float8".to_owned());
+    }
+    let function = if function == "filtered_sum" {
+        "sum"
+    } else {
+        function
+    };
+    if !matches!(function, "avg" | "sum") {
+        return None;
+    }
+    if family == "postgres" && float_argument(argument) {
+        return None;
+    }
+    let Some(realization) = argument else {
+        panic!("AVG or SUM input cast requires its proven Int argument");
+    };
+    if realization.tag == "Decimal" && function == "sum" {
+        return None;
+    }
+    if realization.tag != "Int" {
+        panic!("AVG or SUM input cast requires its proven Int argument");
+    }
+    if function == "sum" {
+        return result_cast(family, function, argument, false);
+    }
+    Some(
+        (if family == "postgres" {
+            "pg_catalog.float8"
+        } else {
+            "DOUBLE"
+        })
+        .to_owned(),
+    )
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1651`
+/// `argument` is the argument node's realization, or None.
+pub fn result_cast(
+    family: &str,
+    function: &str,
+    argument: Option<&Realization>,
+    window: bool,
+) -> Option<String> {
+    if mysql_widened_extremum(family, function, argument, window) {
+        return Some("SIGNED".to_owned());
+    }
+    if SPREAD_FUNCTIONS.contains(&function) {
+        if family == "postgres" && argument.is_some() {
+            return Some("pg_catalog.float8".to_owned());
+        }
+        if family == "mysql" && float_argument(argument) {
+            return None;
+        }
+        panic!("variance result cast requires its admitted argument");
+    }
+    let function = if function == "filtered_sum" {
+        "sum"
+    } else {
+        function
+    };
+    if function != "sum" || family == "postgres" && float_argument(argument) {
+        return None;
+    }
+    if family == "mysql" && argument.is_some_and(rows::mysql_s03_operand) {
+        return None;
+    }
+    let (true, Some(realization)) = (family == "postgres", argument) else {
+        panic!("SUM result cast requires a PostgreSQL Int argument");
+    };
+    if realization.tag == "Decimal" {
+        let Some(result) =
+            rows::decimal_sum_realization(family, realization, &BoolOrStr::Bool(true))
+        else {
+            panic!("SUM result cast requires a qualified PostgreSQL Decimal");
+        };
+        let number = |key: &str| {
+            result
+                .storage
+                .get(key)
+                .and_then(rows::int_of)
+                .expect("storage[key]")
+        };
+        return Some(format!(
+            "pg_catalog.numeric({}, {})",
+            number("precision"),
+            number("scale")
+        ));
+    }
+    if realization.tag != "Int" {
+        panic!("SUM result cast requires a PostgreSQL Int argument");
+    }
+    Some("pg_catalog.int8".to_owned())
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1698`
+pub const MYSQL_SUM_GUARD: &[&[&str]] = &[
+    &["aggregate_guard_open", "CASE WHEN SUM("],
+    &[
+        "aggregate_guard_high",
+        ") > 9223372036854775807 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) WHEN SUM(",
+    ],
+    &[
+        "aggregate_guard_low",
+        ") < -9223372036854775808 THEN CAST(-9223372036854775808 AS SIGNED) - CAST(1 AS SIGNED) ELSE CAST(SUM(",
+    ],
+    &["aggregate_guard_close", ") AS SIGNED) END"],
+];
+
+/// py: `_project/project_sql_emission_aggregation.py:1714`
+pub fn mysql_sum_guarded(ast: &Ast, family: &str, column: &AggregateValueColumn) -> bool {
+    family == "mysql"
+        && column.function == "sum"
+        && column
+            .argument
+            .as_ref()
+            .is_some_and(|argument| rows::realization_of(ast, argument, family).tag == "Int")
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1725`
+pub fn aggregate_evidence(function: &str, argument_tag: Option<&str>) -> Vec<String> {
+    if matches!(function, "sum" | "filtered_sum") && argument_tag == Some("Int") {
+        return vec![rows::TARGET_CHECKED_SIGNED64.to_owned()];
+    }
+    if function == "sum" && argument_tag == Some("Decimal") {
+        return vec![rows::TARGET_CHECKED_DECIMAL.to_owned()];
+    }
+    if (matches!(function, "sum" | "avg") || SPREAD_FUNCTIONS.contains(&function))
+        && argument_tag == Some("Float")
+    {
+        return vec![rows::TARGET_CHECKED_BINARY64.to_owned()];
+    }
+    Vec::new()
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1747`
+pub fn unsupported_function(function: Option<&str>) -> (String, String) {
+    if matches!(function, Some("sum" | "avg")) {
+        return (
+            "PIE-B1003".to_owned(),
+            "sum_avg_result_realization_rule_not_reviewed_in_phase66".to_owned(),
+        );
+    }
+    (
+        "PIE-B1003".to_owned(),
+        "aggregate_function_not_promised_in_slice8".to_owned(),
+    )
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1757`
+/// Rule attribution for the retained aggregation demand families (`entry.family.value`,
+/// `entry.subject.kind.value`).
+pub fn demand_rule(family: &str, subject_kind: &str) -> Option<&'static str> {
+    if family != "aggregation" {
+        return None;
+    }
+    Some(
+        DEMAND_RULES
+            .iter()
+            .find(|(kind, _)| *kind == subject_kind)
+            .map_or("R12", |(_, rule)| *rule),
+    )
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1764`
+/// This stage's own generated nodes: each determinant and each occurrence; a nested
+/// determinant is one per carrier.
+pub fn node_count(stage: &AggregateStage, value_nodes: impl Fn(&rows::RowValue) -> i64) -> i64 {
+    let mut total: i64 = stage
+        .keys
+        .iter()
+        .map(|key| match key {
+            StageKey::Key(_) => 1,
+            StageKey::Group(group) => group.carriers.len() as i64,
+        })
+        .sum();
+    for value in &stage.values {
+        total += 1;
+        total += value.argument.as_ref().map_or(0, &value_nodes);
+        total += value.delimiter.as_ref().map_or(0, &value_nodes);
+        total += value.extra_arguments.iter().map(&value_nodes).sum::<i64>();
+        total += value
+            .order_by
+            .iter()
+            .map(|order| value_nodes(&order.value))
+            .sum::<i64>();
+    }
+    total
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1779`
+/// Every definition's stage schedule and every retained aggregation binding.
+pub fn blocks_admitted(plan: &ProjectSQLPlan, single_input_use: bool) -> bool {
+    let stages = aggregated_definitions(plan);
+    if stages.len() != plan.aggregations.len() {
+        return false;
+    }
+    // A SET definition owns no stage block and one input use per operand; its own admission
+    // belongs to the SET owner. An Unnest is realized by its exact JOIN input.
+    let sets: HashSet<&Arc<Ref>> = (plan.set_bodies.iter().map(|b| &b.definition))
+        .chain(plan.values_bodies.iter().map(|b| &b.definition))
+        .chain(plan.unnests.iter().map(|u| &u.definition))
+        .collect();
+    let named: Vec<_> = plan
+        .bindings
+        .definitions
+        .iter()
+        .filter(|d| !is_source_definition(d) && !sets.contains(&d.r#ref))
+        .collect();
+    let blocks_by_definition = _grouped(&plan.blocks, |b| &b.definition);
+    let named_refs: HashSet<&Arc<Ref>> = named.iter().map(|d| &d.r#ref).collect();
+    if blocks_by_definition.keys().collect::<HashSet<_>>() != named_refs {
+        return false;
+    }
+    let aggregation_refs: HashSet<&Arc<Ref>> = plan.aggregations.iter().map(|s| &s.r#ref).collect();
+    if plan
+        .aggregate_risks
+        .iter()
+        .any(|risk| !aggregation_refs.contains(&risk.aggregation))
+    {
+        return false;
+    }
+    let joined: HashSet<&Arc<Ref>> = plan.joins.iter().map(|j| &j.definition).collect();
+    let keys = _grouped(&plan.group_keys, |k| &k.aggregation);
+    let values = _grouped(&plan.aggregates, |v| &v.aggregation);
+    let projections = _grouped(&plan.aggregate_projections, |p| &p.block);
+    let scalar_projections = _grouped(&plan.projections, |p| &p.block);
+    for definition in named {
+        let mut blocks = blocks_by_definition[&definition.r#ref].clone();
+        blocks.sort_by_key(|b| b.position);
+        let kinds: Vec<&str> = blocks.iter().map(|b| b.kind.value()).collect();
+        let windowed = kinds.contains(&"window");
+        let stage = stages.get(&definition.r#ref);
+        if !stage_schedule_valid(&kinds, stage.is_some(), windowed)
+            || blocks
+                .iter()
+                .enumerate()
+                .any(|(i, b)| b.position != i as i64)
+            || (single_input_use
+                && plan
+                    .input_uses
+                    .iter()
+                    .filter(|u| Arc::ptr_eq(&u.consumer, &definition.r#ref))
+                    .count()
+                    != 1)
+        {
+            return false;
+        }
+        for (position, block) in blocks.iter().enumerate() {
+            // A joined definition reads its own JOIN tail, so only an ordinary first stage
+            // declares the relation input operator.
+            let mut expected: Vec<&str> = if position == 0 && !joined.contains(&definition.r#ref) {
+                vec!["relation_input"]
+            } else {
+                Vec::new()
+            };
+            let Some(operators) = operators(block.kind.value()) else {
+                return false;
+            };
+            expected.extend(operators);
+            if block
+                .operators
+                .iter()
+                .map(operator_kind)
+                .collect::<Vec<_>>()
+                != expected
+            {
+                return false;
+            }
+        }
+        let last = &blocks[blocks.len() - 1];
+        let Some(stage) = stage else {
+            if projections.get(&last.r#ref).is_some_and(|p| !p.is_empty()) {
+                return false;
+            }
+            continue;
+        };
+        let aggregate = kinds
+            .iter()
+            .position(|k| *k == "aggregate")
+            .expect("aggregated");
+        if !_stage_bound(stage, &blocks[aggregate], &keys, &values) {
+            return false;
+        }
+        let items = projections
+            .get(&last.r#ref)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        // A windowed body's visible projection mixes this aggregation's results with its own
+        // window results, so each aggregate projection is checked against the export it
+        // actually claims rather than by position.
+        let mut claimed: HashSet<&Arc<Ref>> = items.iter().map(|item| &item.export).collect();
+        if claimed.len() != items.len()
+            || items
+                .iter()
+                .any(|item| !Arc::ptr_eq(&item.aggregation, &stage.r#ref))
+        {
+            return false;
+        }
+        for item in scalar_projections.get(&last.r#ref).into_iter().flatten() {
+            if !claimed.insert(&item.export) {
+                return false;
+            }
+        }
+        if !windowed
+            && (claimed.len() != definition.exports.len()
+                || definition
+                    .exports
+                    .iter()
+                    .any(|export| !claimed.contains(&export.r#ref)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1869`
+/// `getattr(item, attribute)` is the `attribute` accessor.
+pub fn _grouped<T, K: std::hash::Hash + Eq + Clone>(
+    items: &[Arc<T>],
+    attribute: impl Fn(&T) -> &K,
+) -> IndexMap<K, Vec<Arc<T>>> {
+    let mut result: IndexMap<K, Vec<Arc<T>>> = IndexMap::new();
+    for item in items {
+        result
+            .entry(attribute(item).clone())
+            .or_default()
+            .push(item.clone());
+    }
+    result
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1876`
+/// One aggregation's complete ordered determinants, occurrences and ports.
+pub fn _stage_bound(
+    stage: &ProjectSQLAggregation,
+    block: &ProjectSQLSelectBlock,
+    keys: &IndexMap<Arc<Ref>, Vec<Arc<ProjectSQLGroupKey>>>,
+    values: &IndexMap<Arc<Ref>, Vec<Arc<ProjectSQLAggregate>>>,
+) -> bool {
+    use pietto_project_core::_project::project_joined_aggregation::ProjectJoinedAggregationMode as Mode;
+    let mut ordered_keys = keys.get(&stage.r#ref).cloned().unwrap_or_default();
+    ordered_keys.sort_by_key(|item| item.position);
+    let mut ordered_values = values.get(&stage.r#ref).cloned().unwrap_or_default();
+    ordered_values.sort_by_key(|item| item.position);
+    let grouped = stage.mode == Mode::Grouped;
+    let counted = |positions: Vec<i64>| positions.iter().enumerate().all(|(i, p)| *p == i as i64);
+    let results: Vec<Arc<Ref>> = (ordered_keys.iter().map(|item| item.result.clone()))
+        .chain(ordered_values.iter().map(|item| item.result.clone()))
+        .collect();
+    !(!Arc::ptr_eq(&stage.block, &block.r#ref)
+        || block.inputs != stage.inputs
+        || block.exports != stage.results
+        || !counted(ordered_keys.iter().map(|item| item.position).collect())
+        || !counted(ordered_values.iter().map(|item| item.position).collect())
+        || ordered_keys
+            .iter()
+            .map(|item| &item.r#ref)
+            .ne(stage.keys.iter())
+        || ordered_values
+            .iter()
+            .map(|item| &item.r#ref)
+            .ne(stage.aggregates.iter())
+        || stage.results != results
+        || grouped != !ordered_keys.is_empty()
+        || ordered_values.is_empty()
+        || stage.empty_input.value()
+            != (if grouped {
+                "no_groups"
+            } else {
+                "one_global_row"
+            })
+        || !matches!(stage.mode, Mode::Grouped | Mode::Global))
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:2337`
+/// Realize the exact visible projection of one aggregation's result ports (Python's unread
+/// `request` dropped; `symbol` is always `SQLSymbol`).
+pub fn build_projections(
+    stage: &ProjectSQLAggregation,
+    block: &ProjectSQLSelectBlock,
+    exports: &[Arc<ProjectSQLPort>],
+    terminals: &[crate::_project::project_sql_emission_scopes::Terminal],
+    available: &crate::_project::project_sql_emission_ast::Available,
+    projections: &[Arc<ProjectSQLAggregateProjection>],
+    r#final: bool,
+) -> Result<
+    Vec<crate::_project::project_sql_emission_ast::RowColumn>,
+    Arc<crate::_project::project_sql_emission_contract::Blocker>,
+> {
+    use crate::_project::project_sql_emission_ast::{RowColumn, problem, terminal_ref};
+    use crate::_project::project_sql_emission_results::PortObject;
+    use crate::py::StageColumnOrNestedRead as Read;
+    if projections.len() != exports.len() || terminals.len() != exports.len() {
+        return Err(problem(
+            "PIE-B1001",
+            "aggregate_projection_denominator",
+            &block.r#ref,
+            None,
+        ));
+    }
+    let mut columns = Vec::new();
+    for (position, ((projection, export), terminal)) in
+        projections.iter().zip(exports).zip(terminals).enumerate()
+    {
+        if !Arc::ptr_eq(&projection.block, &block.r#ref)
+            || !Arc::ptr_eq(&projection.aggregation, &stage.r#ref)
+            || !Arc::ptr_eq(&projection.export, &export.r#ref)
+        {
+            return Err(problem(
+                "PIE-B1001",
+                "aggregate_projection_drift",
+                &projection.r#ref,
+                None,
+            ));
+        }
+        let read = match available.get(&projection.input) {
+            None => {
+                return Err(problem(
+                    "PIE-B1001",
+                    "aggregate_projection_outside_result_scope",
+                    &projection.r#ref,
+                    None,
+                ));
+            }
+            Some(Read::NestedRead(read)) => {
+                let terminal = match terminal {
+                    crate::_project::project_sql_emission_scopes::Terminal::ProjectSQLPort(p) => {
+                        PortObject::Port(p.clone())
+                    }
+                    crate::_project::project_sql_emission_scopes::Terminal::ProjectSQLResultPort(
+                        p,
+                    ) => PortObject::Result(p.clone()),
+                    crate::_project::project_sql_emission_scopes::Terminal::Compiled(p) => {
+                        PortObject::Compiled(p.clone())
+                    }
+                };
+                columns.push(RowColumn::ResultGroup(
+                    crate::_project::project_sql_emission_nested::carry_group(
+                        read,
+                        &PortObject::Port(export.clone()),
+                        position as i64,
+                        r#final,
+                        &terminal,
+                        None,
+                    ),
+                ));
+                continue;
+            }
+            Some(Read::StageColumn(read)) => read.clone(),
+        };
+        let label = if r#final {
+            export.identity.name.clone()
+        } else {
+            format!("c{position}")
+        };
+        let mut column = (*read).clone();
+        column.position = position as i64;
+        column.name = label.clone();
+        column.terminal = terminal_ref(terminal).clone().into();
+        columns.push(RowColumn::AggregateProjection(Arc::new(
+            AggregateProjectionColumn {
+                ordinal: position as i64,
+                export: export.clone(),
+                projection: projection.clone(),
+                input_port: projection.input.clone(),
+                read,
+                symbol: SQLSymbol::new(position as i64 + 1, export.r#ref.clone(), label.clone()),
+                label,
+                column: Arc::new(column),
+            },
+        )));
+    }
+    Ok(columns)
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:2400`
+#[derive(Debug)]
+pub struct CompiledAggregateSubject {
+    pub r#ref: Arc<CompiledIRReference>,
+}
+impl PartialEq for CompiledAggregateSubject {
+    /// Python identity (`eq=False` or a plain class).
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for CompiledAggregateSubject {}
+impl std::hash::Hash for CompiledAggregateSubject {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self, state)
+    }
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:2407`
+pub const _RANKED_UNIT_RECORDS: &[&str] = &[
+    "scan",
+    "row",
+    "join",
+    "window",
+    "aggregate",
+    "result",
+    "set",
+    "values",
+    "table_function",
+    "unnest",
+    "expression_block_use",
+    "capture_use",
+    "any_filter",
+    "any_value",
+    "predicate_call",
+    "match_use",
+    "slot",
+];
+
+/// py: `_project/project_sql_emission_aggregation.py:2430`
+/// Whether each address is a value read by the `consumer` unit through its own input use (of
+/// one of `ports`).
+pub fn _compiled_reads(
+    records: &_CompiledRecords,
+    addresses: &Value,
+    consumer: &Record,
+    ports: Option<&Value>,
+) -> _Compiled<bool> {
+    let Value::Tuple(addresses) = addresses else {
+        return Ok(false);
+    };
+    let consumer_address = Value::Address(consumer.address.clone());
+    for address in addresses {
+        let holds = _py_kind(address)? == "read"
+            && matches!(_py_at(records, address)?.get("role")?, Value::Str(r) if r == "value")
+            && *_py_at(records, _py_at(records, address)?.get("use")?)?.get("consumer")?
+                == consumer_address
+            && _py_at(records, _py_at(records, address)?.get("use")?)?.get("producer")?
+                == consumer.get("input")?
+            && match ports {
+                None => true,
+                Some(ports) => _py_contains(ports, _py_at(records, address)?.get("port")?)?,
+            };
+        if !holds {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The result of `_ranked_compiled_filter`: the source port addresses its `is not None` tests
+/// read, and the source port records its `f == p` tests read.
+type RankedFilter = (Vec<Address>, Vec<Arc<Record>>);
+
+/// py: `_project/project_sql_emission_aggregation.py:2444`
+/// `_ranked_filter` over records, each operation and parameter read once (see the Python
+/// docstring); `seen` collects the operations and parameter reads it visits.
+pub fn _ranked_compiled_filter(
+    records: &_CompiledRecords,
+    address: &Value,
+    r#where: &Record,
+    seen: &mut Vec<Address>,
+) -> _Compiled<Option<RankedFilter>> {
+    let visited = |seen: &Vec<Address>, value: &Value| {
+        value
+            .address()
+            .is_some_and(|address| seen.contains(address))
+    };
+    if visited(seen, address) || _py_kind(address)? != "operation" {
+        return Ok(None);
+    }
+    let at = address.address().expect("an operation's address").clone();
+    seen.push(at);
+    let record = _py_at(records, address)?;
+    let (operator, operands) = (record.get("operator")?, record.get("operands")?);
+    let pair = |role: &str, token: &str| {
+        matches!(operator, Value::Tuple(parts)
+            if matches!(parts.as_slice(), [Value::Str(a), Value::Str(b)] if a == role && b == token))
+    };
+    if pair("binary", "and") {
+        if _py_len(operands)? != 2 {
+            return Ok(None);
+        }
+        // Both sides are visited before either is tested (a generator unpacked in two).
+        let mut found = Vec::new();
+        for operand in _py_iter(operands)? {
+            found.push(_ranked_compiled_filter(records, &operand, r#where, seen)?);
+        }
+        let [Some(left), Some(right)] = <[Option<RankedFilter>; 2]>::try_from(found)
+            .unwrap_or_else(|_| unreachable!("two operands"))
+        else {
+            return Ok(None);
+        };
+        return Ok(Some((
+            [left.0, right.0].concat(),
+            [left.1, right.1].concat(),
+        )));
+    }
+    let null_test = pair("null_test", "is_not_null");
+    if !(null_test || pair("comparison", "=="))
+        || _py_len(operands)? != if null_test { 1 } else { 2 }
+        || !_compiled_reads(records, &_py_slice(operands, 0, Some(1))?, r#where, None)?
+    {
+        return Ok(None);
+    }
+    let port = _py_at(
+        records,
+        _py_at(records, &_py_first(operands)?)?.get("port")?,
+    )?;
+    if _py_len(operands)? == 1 {
+        let nullable = _py_index(port.get("logical")?, 1)?;
+        return Ok(matches!(&nullable, Value::Str(n) if n == "nullable")
+            .then(|| (vec![port.address.clone()], Vec::new())));
+    }
+    let right = _py_index(operands, 1)?;
+    if visited(seen, &right) || _py_kind(&right)? != "parameter_read" {
+        return Ok(None);
+    }
+    seen.push(right.address().expect("a parameter read's address").clone());
+    let parameter = _py_at(records, _py_at(records, &right)?.get("parameter")?)?;
+    if !matches!(parameter.get("tag")?, Value::Str(t) if t == "Int")
+        || *parameter.get("nullable")? != Value::Bool(false)
+    {
+        return Ok(None);
+    }
+    Ok(Some((Vec::new(), vec![port.clone()])))
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:2485`
+/// Whether a source port reads a non-null BIGINT field, by its record.
+pub fn _compiled_bigint(records: &_CompiledRecords, port: &Record) -> _Compiled<bool> {
+    use pyvalue::json::{Key, Value as J};
+    let Value::Str(physical) = _py_at(records, port.get("source")?)?.get("physical")? else {
+        return Ok(false);
+    };
+    let described = pyvalue::json_read::loads(
+        &pyvalue::PyStr::from(physical.as_str()),
+        &mut pyvalue::json_read::Hooks::default(),
+    )
+    .map_err(|_| SchemaError::Python("ValueError"))?;
+    let J::Object(pairs) = &described else {
+        return Err(SchemaError::Python("AttributeError"));
+    };
+    let named = |key: &Key, name: &str| matches!(key, Key::Str(k) if k.as_str() == Some(name));
+    // `dict.get`: the last of duplicate keys wins.
+    let get = |pairs: &[(Key, J)], name: &str| {
+        pairs
+            .iter()
+            .rev()
+            .find(|(key, _)| named(key, name))
+            .map(|(_, value)| value.clone())
+    };
+    let storage = match get(pairs, "storage") {
+        Some(J::Object(items)) => {
+            !items.is_empty()
+                && items.iter().all(|(key, _)| named(key, "kind"))
+                && matches!(get(&items, "kind"), Some(J::Str(kind)) if kind.as_str() == Some("my_bigint"))
+        }
+        _ => false,
+    };
+    Ok(storage && matches!(get(pairs, "nullable"), Some(J::Bool(false))))
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:2497`
+/// Compiled replay's `ranked_statement`, from the records alone: the address of the one
+/// aggregate of a qualified statement, or None (see the Python docstring).
+pub fn ranked_records(
+    records: &_CompiledRecords,
+    entry: &Record,
+    only: Option<&Address>,
+) -> _Compiled<Option<Address>> {
+    let empty = |value: &Value| matches!(value, Value::Tuple(items) if items.is_empty());
+    let text =
+        |value: &Value, expected: &str| matches!(value, Value::Str(item) if item == expected);
+    let owner = entry.get("declaration")?;
+    let terminal = _py_at(records, entry.get("terminal")?)?;
+    let result = (terminal.address.kind == "result").then_some(terminal);
+    let projection = match result {
+        Some(result) => _py_at(records, result.get("input")?)?,
+        None => terminal,
+    };
+    if !empty(entry.get("requests")?)
+        || !empty(entry.get("retained")?)
+        || projection.address.kind != "row"
+        || !text(projection.get("stage")?, "projection")
+        || !matches!(projection.get("predicate")?, Value::None)
+        || _py_kind(projection.get("input")?)? != "aggregate"
+    {
+        return Ok(None);
+    }
+    let aggregate = _py_at(records, projection.get("input")?)?;
+    if only.is_some_and(|only| aggregate.address != *only) {
+        return Ok(None);
+    }
+    let r#where = _py_at(records, aggregate.get("input")?)?;
+    let source = if r#where.address.kind == "row" {
+        _py_at(records, r#where.get("input")?)?
+    } else {
+        r#where
+    };
+    let filtered = !Arc::ptr_eq(r#where, source);
+    // `u not in (None, source)`: records compare as frozen dataclasses.
+    let units: Vec<&Arc<Record>> = [result, Some(projection), Some(aggregate), Some(r#where)]
+        .into_iter()
+        .flatten()
+        .filter(|unit| ***unit != **source)
+        .collect();
+    let (keys, values) = (aggregate.get("keys")?, aggregate.get("values")?);
+    let outputs = aggregate.get("outputs")?;
+    let keyed = _py_truthy(keys);
+    if source.address.kind != "source"
+        || filtered
+            && (!text(r#where.get("stage")?, "where")
+                || matches!(r#where.get("predicate")?, Value::None)
+                || !_compiled_reads(records, r#where.get("values")?, r#where, None)?)
+    {
+        return Ok(None);
+    }
+    for unit in &units {
+        if unit.get("owner")? != owner {
+            return Ok(None);
+        }
+    }
+    if _py_len(keys)? > 1
+        || !text(
+            aggregate.get("mode")?,
+            if keyed { "grouped" } else { "global" },
+        )
+        || !_compiled_reads(records, keys, aggregate, None)?
+        || !_py_truthy(values)
+        || _py_len(outputs)? != _py_len(keys)? + _py_len(values)?
+    {
+        return Ok(None);
+    }
+    let selected = _py_slice(projection.get("values")?, 0, Some(_py_len(outputs)?))?;
+    if !_compiled_reads(records, &selected, projection, Some(outputs))? {
+        return Ok(None);
+    }
+    let mut ports = Vec::new();
+    for read in _py_iter(&selected)? {
+        ports.push(_py_at(records, &read)?.get("port")?.clone());
+    }
+    if Value::Tuple(ports) != *outputs {
+        return Ok(None);
+    }
+    for value in _py_iter(values)? {
+        let record = _py_at(records, &value)?;
+        if _py_kind(&value)? != "aggregate_value"
+            || !matches!(record.get("function")?, Value::Str(f) if ORDERED_VALUE_FUNCTIONS.contains(&f.as_str()))
+            || !_compiled_reads(records, record.get("arguments")?, aggregate, None)?
+            || _py_len(record.get("arguments")?)? != 1
+            || !_py_truthy(record.get("order_by")?)
+        {
+            return Ok(None);
+        }
+        let mut ordered = Vec::new();
+        for item in _py_iter(record.get("order_by")?)? {
+            ordered.push(_py_at(records, &item)?.get("value")?.clone());
+        }
+        if !_compiled_reads(records, &Value::Tuple(ordered), aggregate, None)? {
+            return Ok(None);
+        }
+    }
+    if keyed {
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        let extra = _py_slice(projection.get("values")?, _py_len(outputs)?, None)?;
+        let ordering = result.get("ordering")?;
+        let first = || _py_first(ordering);
+        if !matches!(result.get("distinct")?, Value::Bool(false))
+            || !matches!(result.get("limit")?, Value::None)
+            || !matches!(result.get("limit_literal")?, Value::None)
+            || _py_len(&extra)? != 1
+            || !_compiled_reads(
+                records,
+                &extra,
+                projection,
+                Some(&_py_slice(outputs, 0, Some(1))?),
+            )?
+            || !_compiled_reads(
+                records,
+                result.get("projection")?,
+                result,
+                Some(&_py_slice(
+                    projection.get("outputs")?,
+                    0,
+                    Some(_py_len(outputs)?),
+                )?),
+            )?
+            || _py_len(ordering)? != 1
+            || !text(&_py_index(&first()?, 1)?, "asc")
+            || !_compiled_reads(
+                records,
+                &_py_slice(&first()?, 0, Some(1))?,
+                result,
+                Some(projection.get("outputs")?),
+            )?
+            || *_py_at(
+                records,
+                _py_at(records, &_py_first(&first()?)?)?.get("port")?,
+            )?
+            .get("source")?
+                != _py_first(&extra)?
+        {
+            return Ok(None);
+        }
+    } else if result.is_some() || _py_len(projection.get("values")?)? != _py_len(outputs)? {
+        return Ok(None);
+    }
+    let mut seen: Vec<Address> = Vec::new();
+    let found = if filtered {
+        _ranked_compiled_filter(records, r#where.get("predicate")?, r#where, &mut seen)?
+    } else {
+        Some((Vec::new(), Vec::new()))
+    };
+    let Some((tested, compared)) = found else {
+        return Ok(None);
+    };
+    // The source port an aggregate read reads, through the WHERE row.
+    let origin = |read: &Value| -> _Compiled<Value> {
+        let port = _py_at(records, read)?.get("port")?;
+        if !filtered {
+            return Ok(port.clone());
+        }
+        Ok(_py_at(records, _py_at(records, port)?.get("source")?)?
+            .get("port")?
+            .clone())
+    };
+    // `lists` and `order` are Python sets: equal members collapse.
+    let mut lists: Vec<Vec<(Value, Value)>> = Vec::new();
+    for value in _py_iter(values)? {
+        let mut fields = Vec::new();
+        for item in _py_iter(_py_at(records, &value)?.get("order_by")?)? {
+            let item = _py_at(records, &item)?;
+            fields.push((origin(item.get("value")?)?, item.get("direction")?.clone()));
+        }
+        if !lists.contains(&fields) {
+            lists.push(fields);
+        }
+    }
+    let order: Vec<&Value> = lists.iter().flatten().map(|(port, _)| port).collect();
+    let mut distinct = tested.clone();
+    distinct.sort();
+    distinct.dedup();
+    let parameters = records.keys().filter(|a| a.kind == "parameter").count();
+    if lists.len() != 1
+        || distinct.len() != tested.len()
+        || !tested
+            .iter()
+            .all(|port| order.contains(&&Value::Address(port.clone())))
+        || compared.len() > 1
+        || compared.len() != parameters
+    {
+        return Ok(None);
+    }
+    for port in &compared {
+        let refused = if keyed {
+            Value::Address(port.address.clone()) != origin(&_py_first(keys)?)?
+        } else {
+            !_compiled_bigint(records, port)?
+        };
+        if refused {
+            return Ok(None);
+        }
+    }
+    let counted = records
+        .keys()
+        .filter(|a| {
+            _RANKED_UNIT_RECORDS.contains(&a.kind.as_str())
+                || matches!(a.kind.as_str(), "operation" | "parameter_read" | "source")
+        })
+        .count();
+    if counted != units.len() + 1 + seen.len() {
+        return Ok(None);
+    }
+    Ok(Some(aggregate.address.clone()))
+}
+
+/// A lowering-built aggregate output's argument: a row value, or a nested GROUP BY key's whole
+/// group (D73.05).
+#[derive(Clone)]
+pub enum CompiledArgument {
+    Value(rows::RowValue),
+    Nested(Arc<crate::_project::project_sql_emission_unnest::NestedRead>),
+}
+
+/// One lowering-built aggregate output: `(argument, delimiters, order_by_values)`.
+pub type CompiledAggregateArgument = (
+    Option<CompiledArgument>,
+    Vec<rows::RowValue>,
+    Vec<(rows::RowValue, String)>,
+);
+
+/// `records[records[address].get("source")]` of one output port address.
+fn _output_source<'a>(
+    records: &'a _CompiledRecords,
+    address: &Value,
+) -> _Compiled<&'a Arc<Record>> {
+    _py_at(records, _py_at(records, address)?.get("source")?)
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:2656`
+/// A compiled MySQL aggregation that `ranked_records` names, by at most one non-null BIGINT key
+/// read (`ranked_inputs` over resolved inputs).
+pub fn _ranked_compiled_stage(
+    records: &_CompiledRecords,
+    record: &Record,
+    arguments: &[CompiledAggregateArgument],
+) -> _Compiled<bool> {
+    let outputs = _py_iter(record.get("outputs")?)?;
+    let mut keys = Vec::new();
+    for (address, (argument, _, _)) in outputs.iter().zip(arguments) {
+        if _output_source(records, address)?.address.kind == "read" {
+            keys.push(argument);
+        }
+    }
+    if outputs.len() != arguments.len() {
+        return Err(SchemaError::Python("ValueError"));
+    }
+    Ok(keys.into_iter().all(|key| {
+        matches!(key, Some(CompiledArgument::Value(rows::RowValue::SQLStageReference(key)))
+            if ranked_key(Some(&key.realization), true))
+    }))
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:2672`
+/// Realize resolved aggregate inputs with the same R12/R13 laws.
+pub fn build_compiled_stage(
+    plan: &pietto_plan::_project::project_sql_plan::CompiledSQLPlan,
+    record: &Record,
+    arguments: &[CompiledAggregateArgument],
+) -> _Compiled<(
+    Vec<crate::_project::project_sql_emission_ast::RowColumn>,
+    Arc<AggregateStage>,
+)> {
+    use crate::_project::project_sql_emission_ast::RowColumn;
+    use crate::_project::project_sql_emission_results::PortObject;
+    use pietto_project_base::_project::project_compiled_schema::CompiledError;
+    let fail = |category: &str| Err(SchemaError::Compiled(CompiledError::new(category)));
+    let key_error = || SchemaError::Python("KeyError");
+    let ast = Ast::default();
+    let records = &plan.ir.completed.root.records;
+    let facts: HashMap<&Address, _> = (plan.ir.completed.facts.iter())
+        .map(|f| (&*f.address, f))
+        .collect();
+    let reference = |address: &Address| plan.references.get(address).cloned().ok_or_else(key_error);
+    let family = match records
+        .get(&Address::new("target", 0))
+        .ok_or_else(key_error)?
+        .get("family")?
+    {
+        Value::Str(family) => family.clone(),
+        _ => return Err(SchemaError::Python("TypeError")),
+    };
+    let family = family.as_str();
+    let query = || {
+        records
+            .get(&plan.ir.completed.root.description.query)
+            .ok_or_else(key_error)
+    };
+    let cell = if family == "mysql" {
+        mysql_compiled_spread_cell(records, query()?)?
+    } else {
+        None
+    };
+    let stage: AggregationObject = OrCompiled::Compiled(Arc::new(CompiledAggregateSubject {
+        r#ref: reference(&record.address)?,
+    }));
+    let outputs = _py_iter(record.get("outputs")?)?;
+    // S02/S03: the stage's MySQL sum and conditional sum cells, derived once and only beside one.
+    let mut summed = false;
+    if family == "mysql" {
+        for address in &outputs {
+            if _py_at(records, address)?
+                .get("source")?
+                .address()
+                .map(|a| a.kind.as_str())
+                == Some("aggregate_value")
+                && matches!(_output_source(records, address)?.get("function")?,
+                    Value::Str(f) if f == "sum" || f == "filtered_sum")
+            {
+                summed = true;
+                break;
+            }
+        }
+    }
+    let (mysql_sums, mysql_s03) = if summed {
+        (
+            rows::mysql_compiled_cells(records, query()?)?.1,
+            rows::mysql_s03_compiled(records, query()?)?,
+        )
+    } else {
+        Default::default()
+    };
+    let paired = std::cell::OnceCell::new();
+    let paired = || {
+        *paired.get_or_init(|| {
+            crate::_project::project_sql_emission_paired::compiled_form(
+                &pietto_project_core::_project::project_completed_semantics::_plain_records(
+                    records,
+                ),
+            )
+            .is_some()
+        })
+    };
+    let mut keys: Vec<StageKey> = Vec::new();
+    let mut values: Vec<Arc<AggregateValueColumn>> = Vec::new();
+    let mut columns: Vec<RowColumn> = Vec::new();
+    let mut ranked = None;
+    for (index, (address, supplied)) in outputs.iter().zip(arguments).enumerate() {
+        let position = index as i64;
+        let port = plan
+            .ports
+            .get(address.address().ok_or_else(key_error)?)
+            .ok_or_else(key_error)?;
+        let expression = _output_source(records, address)?;
+        let subject = Arc::new(CompiledAggregateSubject {
+            r#ref: reference(&expression.address)?,
+        });
+        let name = port.identity.name.clone();
+        let symbol = SQLSymbol::new(position, port.r#ref.clone(), name.clone());
+        let (argument, delimiters, order_by_values) = supplied;
+        let read = expression.address.kind == "read";
+        if read && let Some(CompiledArgument::Nested(argument)) = argument {
+            if !delimiters.is_empty() || !order_by_values.is_empty() {
+                return fail("COMPILED_GROUP_KEY");
+            }
+            // shortcut: `carry_group` reads project plan refs and panics on a compiled port;
+            // upgrade with the compiled nested collect (no compiled golden has a nested key).
+            let port = PortObject::Compiled(port.clone());
+            let column = crate::_project::project_sql_emission_nested::carry_group(
+                argument, &port, position, false, &port, None,
+            );
+            keys.push(StageKey::Group(column.clone()));
+            columns.push(RowColumn::ResultGroup(column));
+            continue;
+        }
+        let argument = match argument {
+            None => None,
+            Some(CompiledArgument::Value(value)) => Some(value),
+            Some(CompiledArgument::Nested(_)) => return Err(SchemaError::Python("TypeError")),
+        };
+        if read {
+            let key = match argument {
+                Some(rows::RowValue::SQLStageReference(key))
+                    if delimiters.is_empty() && order_by_values.is_empty() =>
+                {
+                    key
+                }
+                _ => return fail("COMPILED_GROUP_KEY"),
+            };
+            let float_key_cell = pietto_project_core::_project::project_completed_semantics::compiled_float_key_admitted(
+                &crate::ports::CompletionPortImpl,
+                records,
+                Some(&key.realization),
+            )?;
+            if group_key_problem(&key.realization, true, float_key_cell).is_some() {
+                return fail("COMPILED_GROUP_KEY");
+            }
+            let read = key.column.clone();
+            let subject: KeyObject = OrCompiled::Compiled(subject);
+            let mut column = (*read).clone();
+            column.position = position;
+            column.name = name.clone();
+            column.terminal = port.r#ref.clone().into();
+            column.scope = None;
+            column.aggregate = Some(Arc::new(AggregateOrigin {
+                kind: "group_key".to_owned(),
+                aggregation: stage.clone(),
+                result: port.r#ref.clone().into(),
+                inputs: vec![read.terminal.clone()],
+                key: Some(subject.clone()),
+                aggregate: None,
+                function: None,
+            }));
+            let column = Arc::new(AggregateKeyColumn {
+                ordinal: position,
+                export: OrCompiled::Compiled(port.clone()),
+                key: subject,
+                input_port: key.port.clone(),
+                read,
+                symbol,
+                label: name,
+                column: Arc::new(column),
+            });
+            keys.push(StageKey::Key(column.clone()));
+            columns.push(RowColumn::AggregateKey(column));
+            continue;
+        }
+        let order_by: Vec<Arc<AggregateOrderItem>> = order_by_values
+            .iter()
+            .map(|(value, direction)| {
+                Arc::new(AggregateOrderItem {
+                    value: value.clone(),
+                    direction: direction.clone(),
+                })
+            })
+            .collect();
+        let function = match expression.get("function")? {
+            Value::Str(function) if SPELLING.iter().any(|(name, _)| name == function) => {
+                function.as_str()
+            }
+            _ => return fail("COMPILED_AGGREGATE_SIGNATURE"),
+        };
+        if argument.is_none() && function != "count" {
+            return fail("COMPILED_AGGREGATE_SIGNATURE");
+        }
+        let realized =
+            |value: &rows::RowValue, family: &str| rows::realization_of(&ast, value, family);
+        let directed =
+            |order: &AggregateOrderItem| matches!(order.direction.as_str(), "asc" | "desc");
+        let at = &expression.address;
+        let refused = if function == "string_agg" {
+            let argument = argument.expect("checked above");
+            delimiters.len() != 1
+                || order_by.is_empty()
+                || string_agg_argument_problem(&realized(argument, "postgres")).is_some()
+                || string_agg_argument_problem(&realized(&delimiters[0], "postgres")).is_some()
+                || order_by.iter().any(|order| {
+                    group_key_problem(&realized(&order.value, "postgres"), true, false).is_some()
+                        || !directed(order)
+                })
+        } else if FILTERED_FUNCTIONS.contains(&function) {
+            // A conditional sum's second argument value is its test.
+            match argument {
+                None => true,
+                Some(argument) => {
+                    delimiters.len() != usize::from(function == "filtered_sum")
+                        || filtered_problem(
+                            &ast,
+                            function,
+                            argument,
+                            delimiters.first().unwrap_or(argument),
+                            family,
+                            paired(),
+                            mysql_s03.contains(at),
+                            mysql_sums.contains(at),
+                        )
+                        .is_some()
+                }
+            }
+        } else if function == "count_distinct_tuple" {
+            // Every field of a distinct-tuple count, the first included.
+            let paired = paired();
+            delimiters.is_empty()
+                || !order_by.is_empty()
+                || argument.into_iter().chain(delimiters).any(|member| {
+                    argument_problem(function, member, family, false, false, false, false, paired)
+                        .is_some()
+                })
+        } else if ORDERED_VALUE_FUNCTIONS.contains(&function) {
+            // A MySQL `first` or `last` is ranked only in the statement `ranked_records`
+            // names, by a non-null BIGINT key at most.
+            let ranked = match ranked {
+                Some(ranked) => ranked,
+                None => {
+                    let found = family == "mysql"
+                        && ranked_records(records, query()?, Some(&record.address))?.is_some()
+                        && _ranked_compiled_stage(records, record, arguments)?;
+                    *ranked.insert(found)
+                }
+            };
+            !delimiters.is_empty()
+                || order_by.is_empty()
+                || argument.is_some_and(|argument| {
+                    argument_problem(
+                        function, argument, family, false, false, ranked, false, false,
+                    )
+                    .is_some()
+                })
+                || order_by.iter().any(|order| {
+                    order_key_problem(function, family, &realized(&order.value, family)).is_some()
+                        || !directed(order)
+                })
+        } else if delimiters.len() != usize::from(function == "quantile")
+            || delimiters.iter().any(|fraction| {
+                !_input_terminals(fraction).is_empty() || realized(fraction, family).tag != "Float"
+            })
+        {
+            // Only a `quantile` has a second argument value: its fraction.
+            true
+        } else {
+            argument.is_some_and(|argument| {
+                argument_problem(
+                    function,
+                    argument,
+                    family,
+                    mysql_sums.contains(at),
+                    cell.as_ref() == Some(at),
+                    false,
+                    mysql_s03.contains(at),
+                    false,
+                )
+                .is_some()
+            })
+        };
+        if refused {
+            return fail("COMPILED_AGGREGATE_ARGUMENT");
+        }
+        let fact = facts
+            .get(address.address().ok_or_else(key_error)?)
+            .ok_or_else(key_error)?;
+        let argument_realization = argument.and_then(node_realization);
+        let retained = (
+            fact.value_type.resolved_type.name.clone(),
+            rows::nullability(fact.value_type.nullability),
+        );
+        let (expected, problem) =
+            result_realization(family, function, argument_realization, &retained, false);
+        let realization = match (problem, expected) {
+            (None, Some(expected)) => {
+                let realization = fact
+                    .realization
+                    .clone()
+                    .ok_or(SchemaError::Python("AttributeError"))?;
+                ((
+                    &expected.tag,
+                    &expected.storage,
+                    &expected.nullable,
+                    &expected.domain,
+                ) == (
+                    &realization.tag,
+                    &realization.storage,
+                    &realization.nullable,
+                    &realization.domain,
+                ))
+                    .then_some(realization)
+            }
+            _ => None,
+        };
+        let Some(realization) = realization else {
+            return fail("COMPILED_AGGREGATE_REALIZATION");
+        };
+        let inputs: Vec<rows::PlanRef> = if argument.is_some() {
+            argument
+                .into_iter()
+                .chain(delimiters)
+                .flat_map(_input_terminals)
+                .chain(
+                    order_by
+                        .iter()
+                        .flat_map(|order| _input_terminals(&order.value)),
+                )
+                .collect()
+        } else {
+            let ports = _py_iter(_py_at(records, record.get("use")?)?.get("ports")?)?;
+            ports
+                .iter()
+                .map(|p| Ok(reference(p.address().ok_or_else(key_error)?)?.into()))
+                .collect::<_Compiled<_>>()?
+        };
+        let subject: AggregateObject = OrCompiled::Compiled(subject);
+        let mut terminal =
+            rows::StageColumn::new(position, &name, port.r#ref.clone().into(), realization);
+        terminal.aggregate = Some(Arc::new(AggregateOrigin {
+            kind: "aggregate_result".to_owned(),
+            aggregation: stage.clone(),
+            result: port.r#ref.clone().into(),
+            inputs,
+            key: None,
+            aggregate: Some(subject.clone()),
+            function: Some(function.to_owned()),
+        }));
+        let tuple = function == "count_distinct_tuple";
+        let column = Arc::new(AggregateValueColumn {
+            ordinal: position,
+            export: OrCompiled::Compiled(port.clone()),
+            aggregate: subject,
+            function: function.to_owned(),
+            spelling: spelling(family, function),
+            distinct: DISTINCT_FUNCTIONS.contains(&function),
+            argument_cast: argument_cast(family, function, argument_realization),
+            argument: argument.cloned(),
+            symbol,
+            label: name,
+            column: Arc::new(terminal),
+            delimiter: if tuple {
+                None
+            } else {
+                delimiters.first().cloned()
+            },
+            order_by,
+            result_cast: result_cast(family, function, argument_realization, false),
+            extra_arguments: if tuple {
+                delimiters.clone()
+            } else {
+                Vec::new()
+            },
+        });
+        values.push(column.clone());
+        columns.push(RowColumn::AggregateValue(column));
+    }
+    if outputs.len() != arguments.len() {
+        return Err(SchemaError::Python("ValueError"));
+    }
+    let mode = match record.get("mode")? {
+        Value::Str(mode) if mode == "grouped" || mode == "global" => mode.clone(),
+        _ => return fail("COMPILED_AGGREGATE_MODE"),
+    };
+    if keys.is_empty() == (mode == "grouped") {
+        return fail("COMPILED_AGGREGATE_MODE");
+    }
+    let empty_input = if mode == "grouped" {
+        "no_groups"
+    } else {
+        "one_global_row"
+    };
+    Ok((
+        columns,
+        Arc::new(AggregateStage {
+            aggregation: stage,
+            keys,
+            values,
+            mode,
+            empty_input: empty_input.to_owned(),
+        }),
+    ))
+}
+
+/// A blocker `(code, detail)` the Python returns, or None.
+pub type Problem = Option<(String, String)>;
+
+fn problem(code: &str, detail: impl Into<String>) -> Problem {
+    Some((code.to_owned(), detail.into()))
+}
+
+fn lookup<'a>(table: &[(&str, &'a str)], key: &str) -> &'a str {
+    table
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| *v)
+        .expect("table[key]")
+}
+
+/// `domain.get(key) is None`
+fn absent(dict: &rows::Dict, key: &str) -> bool {
+    matches!(dict.get(key), None | Some(pyvalue::json::Value::Null))
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:378`
+/// One group determinant's retained logical tag and nullability.
+pub fn key_logical(key: &plan_aggregation::GroupKey) -> Option<(String, BoolOrStr)> {
+    use pietto_plan::_project::project_sql_plan_aggregation::GroupKey as K;
+    use pietto_project_core::_project::model::ProjectResolvedTypeKind;
+    let field = match key {
+        K::ProjectGroupKeyFact(fact) => Some(fact.key_field()),
+        K::ProjectComputedGroupKeyFact(fact) => Some(fact.key_field.clone()),
+        _ => None,
+    };
+    if let Some(field) = field {
+        if field.resolved_type.kind != ProjectResolvedTypeKind::Builtin {
+            return None;
+        }
+        // `FIELD_NULLABILITY.get` covers every field nullability member.
+        return Some((
+            field.resolved_type.name.clone(),
+            crate::_project::project_sql_emission_sets::NULLABILITY(field.nullability),
+        ));
+    }
+    let value_type = match key {
+        K::ProjectJoinedGroupKeyOccurrence(o) => &o.value_type,
+        K::ProjectJoinedComputedGroupKeyOccurrence(o) => &o.value_type,
+        _ => unreachable!("matched above"),
+    };
+    known_builtin(value_type)
+}
+
+/// `(value_type.resolved_type.name, VALUE_NULLABILITY[...])` of a KNOWN builtin value type.
+fn known_builtin(
+    value_type: &pietto_semantic::semantic::model::ValueType,
+) -> Option<(String, BoolOrStr)> {
+    use pietto_semantic::semantic::model::{TypeKind, ValueTypeKind};
+    if value_type.kind != ValueTypeKind::Known || value_type.resolved_type.kind != TypeKind::Builtin
+    {
+        return None;
+    }
+    Some((
+        value_type.resolved_type.name.clone(),
+        VALUE_NULLABILITY(value_type.nullability),
+    ))
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:810`
+/// The aggregate result's own retained logical tag and nullability.
+pub fn result_value(source: &Aggregate) -> Option<(String, BoolOrStr)> {
+    known_builtin(&plan_aggregation::result_type(source))
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1066`
+/// A string_agg order key compares like a group key, a PostgreSQL Float included (E6); a
+/// `first` or `last` key orders like a relation ORDER BY key (R19).
+pub fn order_key_problem(function: &str, family: &str, realization: &Realization) -> Problem {
+    if function == "string_agg" {
+        return group_key_problem(realization, true, false);
+    }
+    if family == "mysql" {
+        // Only the keys the S13 qualification ordered by (`ranked_key`).
+        if ranked_key(Some(realization), false) {
+            return None;
+        }
+        return Some(problem_of("PIE-B1003", "first_last_not_admitted_on_target"));
+    }
+    if crate::_project::project_sql_emission_results::order_admitted(family, realization) {
+        return None;
+    }
+    Some(problem_of(
+        "PIE-B1003",
+        "first_last_order_key_outside_reviewed_order_domain",
+    ))
+}
+
+/// `(code, detail)` as a `Problem` item.
+fn problem_of(code: &str, detail: &str) -> (String, String) {
+    (code.to_owned(), detail.to_owned())
+}
+
+/// Whether a realized value reads a field: a direct reference, or an operation over one.
+fn reads_field(value: &rows::RowValue) -> bool {
+    match value {
+        rows::RowValue::SQLStageReference(_) => true,
+        rows::RowValue::SQLOperation(_) => rows::value_nodes(value)
+            .iter()
+            .any(|node| matches!(node, rows::RowValue::SQLStageReference(_))),
+        _ => false,
+    }
+}
+
+/// `argument.realization` of a node that has one (a constant chain has none).
+fn node_realization(value: &rows::RowValue) -> Option<&Realization> {
+    match value {
+        rows::RowValue::SQLStageReference(v) => Some(&v.realization),
+        rows::RowValue::SQLOperation(v) => Some(&v.realization),
+        rows::RowValue::SQLParameterRead(v) => Some(&v.realization),
+        rows::RowValue::SQLBlockRead(v) => Some(&v.realization),
+        rows::RowValue::SQLCapturedReference(v) => Some(&v.realization),
+        rows::RowValue::SQLListOperation(v) => Some(&v.realization),
+        _ => None,
+    }
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1089`
+/// R13 admits one established field per aggregate argument, or one admitted row expression
+/// (see the Python docstring).
+pub fn argument_problem(
+    function: &str,
+    argument: &rows::RowValue,
+    family: &str,
+    mysql_sum: bool,
+    cell: bool,
+    ranked: bool,
+    mysql_s03: bool,
+    paired: bool,
+) -> Problem {
+    if !reads_field(argument) {
+        return Some(problem_of(
+            "PIE-B1003",
+            "aggregate_argument_not_a_direct_established_field",
+        ));
+    }
+    resolved_argument_problem(
+        function,
+        matches!(argument, rows::RowValue::SQLStageReference(_)),
+        node_realization(argument),
+        family,
+        mysql_sum,
+        cell,
+        ranked,
+        mysql_s03,
+        paired,
+    )
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1325`
+/// The argument law of a conditional count, a test of the group and a conditional sum (see
+/// the Python docstring).
+pub fn filtered_problem(
+    ast: &Ast,
+    function: &str,
+    argument: &rows::RowValue,
+    test: &rows::RowValue,
+    family: &str,
+    paired: bool,
+    mysql_s03: bool,
+    mysql_sum: bool,
+) -> Problem {
+    // `value is not test`: the argument of a `filtered_count` or a group test IS its test.
+    let same = std::ptr::eq(node_address(argument), node_address(test));
+    for (value, is_test) in [(argument, same), (test, true)] {
+        if !reads_field(value) {
+            let detail = if !is_test {
+                "aggregate_argument_not_a_direct_established_field"
+            } else if GROUP_TEST_FUNCTIONS.contains(&function) {
+                "group_test_reads_no_field"
+            } else {
+                "conditional_test_reads_no_field"
+            };
+            return Some(problem_of("PIE-B1003", detail));
+        }
+    }
+    if function == "filtered_sum" {
+        let rows::RowValue::SQLStageReference(reference) = argument else {
+            return Some(problem_of(
+                "PIE-B1003",
+                "aggregate_argument_not_a_direct_established_field",
+            ));
+        };
+        let problem = resolved_argument_problem(
+            "sum",
+            true,
+            Some(&reference.realization),
+            family,
+            mysql_sum,
+            false,
+            false,
+            mysql_s03,
+            false,
+        );
+        if problem.is_some() {
+            return problem;
+        }
+    } else if family != "postgres" && !paired {
+        return Some(problem_of("PIE-B1003", &_target_detail(function)));
+    }
+    if family != "postgres" && !(paired || (mysql_s03 || mysql_sum) && function == "filtered_sum")
+        || rows::realization_of(ast, test, family).tag != "Bool"
+    {
+        return Some(problem_of("PIE-B1003", &_domain_detail(function)));
+    }
+    None
+}
+
+/// The node object a row value is (Python `is`).
+fn node_address(value: &rows::RowValue) -> *const () {
+    use rows::RowValue as V;
+    match value {
+        V::SQLNull(v) => Arc::as_ptr(v).cast(),
+        V::SQLAnchor(v) => Arc::as_ptr(v).cast(),
+        V::SQLUnary(v) => Arc::as_ptr(v).cast(),
+        V::SQLParameterRead(v) => Arc::as_ptr(v).cast(),
+        V::SQLStageReference(v) => Arc::as_ptr(v).cast(),
+        V::SQLOperation(v) => Arc::as_ptr(v).cast(),
+        V::SQLBlockRead(v) => Arc::as_ptr(v).cast(),
+        V::SQLCapturedReference(v) => Arc::as_ptr(v).cast(),
+        V::SQLListOperation(v) => Arc::as_ptr(v).cast(),
+    }
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1738`
+/// Preserve each established pre-aggregate input occurrence in source order.
+pub fn _input_terminals(value: &rows::RowValue) -> Vec<rows::PlanRef> {
+    rows::value_nodes(value)
+        .iter()
+        .filter_map(|node| match node {
+            rows::RowValue::SQLStageReference(v) => Some(v.column.terminal.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1907`
+/// Realize one aggregation: its ordered determinants and its occurrences, or every problem
+/// refusing it: a determinant's first, or each occurrence's (see the Python docstring).
+/// `available` holds the stage's pre-aggregate reads.
+pub fn build_stage(
+    ast: &Ast,
+    request: &crate::_project::project_sql_emission_contract::PreparedEmission,
+    stage: &Arc<ProjectSQLAggregation>,
+    exports: &[Arc<ProjectSQLStagePort>],
+    available: &crate::_project::project_sql_emission_ast::Available,
+    keys: &[Arc<ProjectSQLGroupKey>],
+    values: &[Arc<ProjectSQLAggregate>],
+    uses: &mut pietto_plan::_project::project_sql_emission_parameters::Uses,
+    reference_type: rows::ReferenceNode,
+    ranked: bool,
+) -> Result<
+    (
+        Vec<crate::_project::project_sql_emission_ast::RowColumn>,
+        Arc<AggregateStage>,
+    ),
+    Vec<Arc<crate::_project::project_sql_emission_contract::Blocker>>,
+> {
+    use crate::_project::project_sql_emission_ast::{RowColumn, problem};
+    use crate::_project::project_sql_emission_contract::Blocker;
+    use crate::_project::project_sql_emission_results::PortObject;
+    use crate::py::StageColumnOrNestedRead as Read;
+    let plan = request
+        .plan()
+        .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
+    let family = request.family.as_str();
+    let ranked = ranked && ranked_inputs(ast, &plan, available, keys, values, reference_type);
+    let scalar = crate::_project::project_sql_emission_ast::scalar_columns(available);
+    let scope: rows::RowScope = available
+        .iter()
+        .map(|(port, read)| {
+            (
+                rows::ScopeKey::Ref(rows::PlanRef::Project(port.clone())),
+                match read {
+                    Read::StageColumn(c) => rows::Scoped::Column(c.clone()),
+                    Read::NestedRead(n) => rows::Scoped::Nested(n.clone()),
+                },
+            )
+        })
+        .collect();
+    let refuse =
+        |code: &str, detail: &str, subject: &Ref, location: Option<pietto_ast::ast_nodes::Span>| {
+            Err(vec![problem(code, detail, subject, location)])
+        };
+    let mut columns: Vec<RowColumn> = Vec::new();
+    let mut key_columns: Vec<StageKey> = Vec::new();
+    // S02: whether this stage can hold a MySQL sum(Int) cell, asked once.
+    let key_reads: Vec<Option<Arc<rows::StageColumn>>> = keys
+        .iter()
+        .map(|key| match available.get(&key.input) {
+            Some(Read::StageColumn(c)) => Some(c.clone()),
+            _ => None,
+        })
+        .collect();
+    let mysql_sums =
+        family == "mysql" && rows::mysql_sum_query(ast, &plan, stage, &key_reads, &scalar);
+    // S03: whether the statement is a paired sum form, whose every sum and conditional sum is
+    // in its cell, or (MC G8) a chain of levels, whose every sum is, asked once.
+    let mysql_s03 = family == "mysql"
+        && (rows::mysql_s03_statement(ast, request) || rows::mysql_g8_statement(ast, request));
+    let key_span = |key: &ProjectSQLGroupKey| {
+        use pietto_plan::_project::project_sql_plan_aggregation::GroupKey as K;
+        let item = match &key.source {
+            K::ProjectGroupKeyFact(f) => f.item,
+            K::ProjectComputedGroupKeyFact(f) => f.item,
+            K::ProjectJoinedGroupKeyOccurrence(f) => f.item,
+            K::ProjectJoinedComputedGroupKeyOccurrence(f) => f.item,
+        };
+        Some(ast.get(item).span.clone())
+    };
+    for (index, key) in keys.iter().enumerate() {
+        let export = &exports[index];
+        let Some(read) = available.get(&key.input) else {
+            return refuse(
+                "PIE-B1001",
+                "group_key_outside_pre_aggregate_input",
+                &key.r#ref,
+                None,
+            );
+        };
+        if !Arc::ptr_eq(&export.source, &key.r#ref) {
+            return refuse("PIE-B1001", "group_key_result_port_drift", &key.r#ref, None);
+        }
+        let read = match read {
+            Read::NestedRead(read) => {
+                // A nested key (D73.05) groups by its count and every child array: PostgreSQL
+                // compares array elements by their decoded values.
+                if family != "postgres" {
+                    return refuse(
+                        "PIE-B1003",
+                        "group_key_type_not_admitted",
+                        &key.r#ref,
+                        key_span(key),
+                    );
+                }
+                let port = PortObject::Stage(export.clone());
+                let group = crate::_project::project_sql_emission_nested::carry_group(
+                    read,
+                    &port,
+                    index as i64,
+                    false,
+                    &port,
+                    None,
+                );
+                columns.push(RowColumn::ResultGroup(group.clone()));
+                key_columns.push(StageKey::Group(group));
+                continue;
+            }
+            Read::StageColumn(read) => read.clone(),
+        };
+        let Some(retained) = key_logical(&key.source) else {
+            return refuse(
+                "PIE-B1004",
+                "group_key_logical_type_evidence_missing",
+                &key.r#ref,
+                None,
+            );
+        };
+        let realization = read.realization();
+        if (realization.tag.clone(), realization.nullable.clone()) != retained {
+            return refuse(
+                "PIE-B1002",
+                "group_key_logical_type_or_null_drift",
+                &key.r#ref,
+                None,
+            );
+        }
+        let float_key_cell = rows::mysql_float_key_admitted(ast, request, realization);
+        if let Some((code, detail)) = group_key_problem(realization, true, float_key_cell) {
+            return refuse(&code, &detail, &key.r#ref, key_span(key));
+        }
+        let label = format!("c{index}");
+        let mut column = (*read).clone();
+        column.position = index as i64;
+        column.name = label.clone();
+        column.terminal = export.r#ref.clone().into();
+        column.scope = None;
+        column.aggregate = Some(Arc::new(AggregateOrigin {
+            kind: "group_key".to_owned(),
+            aggregation: stage.clone().into(),
+            result: export.r#ref.clone().into(),
+            inputs: vec![read.terminal.clone()],
+            key: Some(key.clone().into()),
+            aggregate: None,
+            function: None,
+        }));
+        let built = Arc::new(AggregateKeyColumn {
+            ordinal: index as i64,
+            export: export.clone().into(),
+            key: key.clone().into(),
+            input_port: key.input.clone().into(),
+            read,
+            symbol: SQLSymbol::new(index as i64 + 1, export.r#ref.clone(), label.clone()),
+            label,
+            column: Arc::new(column),
+        });
+        columns.push(RowColumn::AggregateKey(built.clone()));
+        key_columns.push(StageKey::Key(built));
+    }
+    let paired = crate::_project::project_sql_emission_paired::project_form(request).is_some();
+    let build =
+        |reference: &Arc<Ref>,
+         uses: &mut pietto_plan::_project::project_sql_emission_parameters::Uses| {
+            rows::build_row_value(
+                ast,
+                request,
+                &scope,
+                reference,
+                uses,
+                reference_type,
+                &rows::PlanCells::new(),
+            )
+        };
+    // One occurrence's column, or the first problem refusing it.
+    let mut value_column = |offset: usize,
+                            value: &Arc<ProjectSQLAggregate>|
+     -> Result<Arc<AggregateValueColumn>, Arc<Blocker>> {
+        let index = keys.len() + offset;
+        let export = &exports[index];
+        if !Arc::ptr_eq(&export.source, &value.r#ref) {
+            return Err(problem(
+                "PIE-B1001",
+                "aggregate_result_port_drift",
+                &value.r#ref,
+                None,
+            ));
+        }
+        let mut function = function_name(ast, &value.source);
+        let item = match &value.source {
+            Aggregate::ProjectAggregateExpressionAnalysis(source) => source.item,
+            Aggregate::ProjectJoinedAggregateOccurrence(source) => source.item,
+        };
+        let location = Some(ast.get(item).span.clone());
+        let refused =
+            |(code, detail): (&str, &str)| problem(code, detail, &value.r#ref, location.clone());
+        let fail =
+            |code: &str, detail: &str| Err(problem(code, detail, &value.r#ref, location.clone()));
+        let arguments = plan_aggregation::arguments(ast, &value.source)
+            .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
+        if function.as_deref() == Some("count_distinct") && arguments.len() > 1 {
+            function = Some("count_distinct_tuple".to_owned());
+        }
+        let Some(function) = function
+            .clone()
+            .filter(|f| SPELLING.iter().any(|(name, _)| name == f))
+        else {
+            let (code, detail) = unsupported_function(function.as_deref());
+            return fail(&code, &detail);
+        };
+        let function = function.as_str();
+        let ordered = &ast
+            .get(plan_aggregation::aggregate_call(ast, &value.source))
+            .aggregate_order_by;
+        if arguments.len() != value.arguments.len()
+            || ordered.len() != value.order_by.len()
+            || ORDERED_FUNCTIONS.contains(&function) != !ordered.is_empty()
+            || !signature_arity(function, arguments.len() as i64)
+        {
+            return fail("PIE-B1003", "aggregate_argument_signature_not_admitted");
+        }
+        let mut argument = None;
+        let mut delimiter = None;
+        let mut extra_arguments = Vec::new();
+        if function == "count_distinct_tuple" {
+            if family != "postgres" && !paired {
+                return fail("PIE-B1003", "count_distinct_tuple_not_admitted_on_target");
+            }
+            let mut realized = Vec::new();
+            for argument_ref in &value.arguments {
+                let current = build(argument_ref, uses).map_err(refused)?;
+                // The gate above is this reader's pairing check.
+                if let Some((code, detail)) =
+                    argument_problem(function, &current, family, false, false, false, false, true)
+                {
+                    return fail(&code, &detail);
+                }
+                realized.push(current);
+            }
+            let mut realized = realized.into_iter();
+            argument = realized.next();
+            extra_arguments = realized.collect();
+        } else if function == "string_agg" {
+            if family != "postgres" {
+                let (code, detail) = unsupported_function(Some(function));
+                return fail(&code, &detail);
+            }
+            let mut realized = Vec::new();
+            for argument_ref in &value.arguments {
+                let current = build(argument_ref, uses).map_err(refused)?;
+                if let Some(realization) = node_realization(&current)
+                    && let Some((code, detail)) = string_agg_argument_problem(realization)
+                {
+                    return fail(&code, &detail);
+                }
+                realized.push(current);
+            }
+            let [first, second] = <[rows::RowValue; 2]>::try_from(realized)
+                .unwrap_or_else(|_| panic!("ValueError: string_agg takes two arguments"));
+            argument = Some(first);
+            delimiter = Some(second);
+        } else if let Some(first) = value.arguments.first() {
+            let current = build(first, uses).map_err(refused)?;
+            let problem = if FILTERED_FUNCTIONS.contains(&function) {
+                let mut test = current.clone();
+                if function == "filtered_sum" {
+                    test = build(&value.arguments[1], uses).map_err(refused)?;
+                    delimiter = Some(test.clone());
+                }
+                let mysql_sum = mysql_sums
+                    && function == "filtered_sum"
+                    && rows::mysql_filtered_sum_cell(ast, value, &current, &test);
+                filtered_problem(
+                    ast, function, &current, &test, family, paired, mysql_s03, mysql_sum,
+                )
+            } else {
+                let mysql_sum =
+                    mysql_sums && function == "sum" && rows::mysql_sum_cell(ast, value, &current);
+                let cell = family == "mysql"
+                    && SPREAD_FUNCTIONS.contains(&function)
+                    && mysql_spread_cell(ast, &plan, value, &current);
+                argument_problem(
+                    function, &current, family, mysql_sum, cell, ranked, mysql_s03, false,
+                )
+            };
+            if let Some((code, detail)) = problem {
+                return fail(&code, &detail);
+            }
+            if function == "quantile" {
+                // Its fraction, a Float literal from 0.0 to 1.0, reads no row.
+                let fraction = build(&value.arguments[1], uses).map_err(refused)?;
+                if !_input_terminals(&fraction).is_empty()
+                    || rows::realization_of(ast, &fraction, family).tag != "Float"
+                {
+                    return fail("PIE-B1003", "aggregate_argument_signature_not_admitted");
+                }
+                delimiter = Some(fraction);
+            }
+            argument = Some(current);
+        } else if function != "count" {
+            return fail("PIE-B1003", "aggregate_requires_its_authored_argument");
+        }
+        let mut order_by = Vec::new();
+        for (item, order_ref) in ordered.iter().zip(&value.order_by) {
+            let current = build(order_ref, uses).map_err(refused)?;
+            let realization = rows::realization_of(ast, &current, family);
+            if let Some((code, detail)) = order_key_problem(function, family, &realization) {
+                return fail(&code, &detail);
+            }
+            let direction = ast
+                .get(*item)
+                .direction
+                .clone()
+                .unwrap_or_else(|| "asc".to_owned());
+            order_by.push(Arc::new(AggregateOrderItem {
+                value: current,
+                direction,
+            }));
+        }
+        let Some(retained) = result_value(&value.source) else {
+            return fail(
+                "PIE-B1004",
+                "aggregate_result_logical_type_evidence_missing",
+            );
+        };
+        let argument_realization = argument.as_ref().and_then(node_realization);
+        let (realization, refusal) =
+            result_realization(family, function, argument_realization, &retained, false);
+        let Some(realization) = realization else {
+            let (code, detail) = refusal.expect("AssertionError: a refusal has its problem");
+            return fail(&code, &detail);
+        };
+        let label = format!("c{index}");
+        // A row count has no scalar argument and still consumes the complete input BAG, so its
+        // dependency is that whole input.
+        let inputs: Vec<rows::PlanRef> = if argument.is_some() {
+            argument
+                .iter()
+                .chain(&delimiter)
+                .chain(&extra_arguments)
+                .flat_map(_input_terminals)
+                .chain(
+                    order_by
+                        .iter()
+                        .flat_map(|order| _input_terminals(&order.value)),
+                )
+                .collect()
+        } else {
+            available
+                .values()
+                .map(|item| match item {
+                    Read::NestedRead(n) => n.group.column().terminal.clone(),
+                    Read::StageColumn(c) => c.terminal.clone(),
+                })
+                .collect()
+        };
+        let mut column = rows::StageColumn::new(
+            index as i64,
+            &label,
+            export.r#ref.clone().into(),
+            realization,
+        );
+        column.aggregate = Some(Arc::new(AggregateOrigin {
+            kind: "aggregate_result".to_owned(),
+            aggregation: stage.clone().into(),
+            result: export.r#ref.clone().into(),
+            inputs,
+            key: None,
+            aggregate: Some(value.clone().into()),
+            function: Some(function.to_owned()),
+        }));
+        Ok(Arc::new(AggregateValueColumn {
+            ordinal: index as i64,
+            export: export.clone().into(),
+            aggregate: value.clone().into(),
+            function: function.to_owned(),
+            spelling: spelling(family, function),
+            distinct: DISTINCT_FUNCTIONS.contains(&function),
+            argument_cast: argument_cast(family, function, argument_realization),
+            result_cast: result_cast(family, function, argument_realization, false),
+            argument,
+            symbol: SQLSymbol::new(index as i64 + 1, export.r#ref.clone(), label.clone()),
+            label,
+            column: Arc::new(column),
+            delimiter,
+            order_by,
+            extra_arguments,
+        }))
+    };
+    let mut problems = Vec::new();
+    let mut value_columns = Vec::new();
+    for (offset, value) in values.iter().enumerate() {
+        match value_column(offset, value) {
+            Ok(column) => {
+                columns.push(RowColumn::AggregateValue(column.clone()));
+                value_columns.push(column);
+            }
+            Err(blocker) => problems.push(blocker),
+        }
+    }
+    if !problems.is_empty() {
+        // Each occurrence is refused at its own place, in select order.
+        return Err(problems);
+    }
+    if columns.len() != exports.len() {
+        return refuse(
+            "PIE-B1001",
+            "aggregate_result_denominator",
+            &stage.r#ref,
+            None,
+        );
+    }
+    Ok((
+        columns,
+        Arc::new(AggregateStage {
+            aggregation: stage.clone().into(),
+            keys: key_columns,
+            values: value_columns,
+            mode: stage.mode.value().to_owned(),
+            empty_input: stage.empty_input.value().to_owned(),
+        }),
+    ))
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:517`
+/// The realization of the stage column that one aggregate input reads directly, without
+/// realizing it, or None.
+pub fn _ranked_read(
+    plan: &ProjectSQLPlan,
+    available: &crate::_project::project_sql_emission_ast::Available,
+    r#ref: &Arc<Ref>,
+    reference_type: rows::ReferenceNode,
+) -> Option<Arc<Realization>> {
+    let expression = _plan_node(plan, r#ref)?;
+    if !reference_type.is_type_of(expression) {
+        return None;
+    }
+    let port = reference_port(expression)?;
+    match available.get(port)? {
+        crate::py::StageColumnOrNestedRead::StageColumn(c) => Some(c.realization().clone()),
+        crate::py::StageColumnOrNestedRead::NestedRead(_) => None,
+    }
+}
+
+/// `expression.port` of a reference node.
+fn reference_port(expression: &plan_expressions::ProjectSQLExpression) -> Option<&Arc<Ref>> {
+    use plan_expressions::ProjectSQLExpression as E;
+    match expression {
+        E::ProjectSQLReference(r) => Some(&r.port),
+        E::ProjectSQLJoinedReference(r) => Some(&r.port),
+        E::ProjectSQLMatchReference(r) => Some(&r.port),
+        E::ProjectSQLResultReference(r) => Some(&r.port),
+        E::ProjectSQLWindowReference(r) => Some(&r.port),
+        _ => None,
+    }
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:527`
+/// Whether every input of one MySQL aggregation is of a class S13 qualified (see the Python
+/// docstring).
+pub fn ranked_inputs(
+    ast: &Ast,
+    plan: &ProjectSQLPlan,
+    available: &crate::_project::project_sql_emission_ast::Available,
+    keys: &[Arc<ProjectSQLGroupKey>],
+    values: &[Arc<ProjectSQLAggregate>],
+    reference_type: rows::ReferenceNode,
+) -> bool {
+    use crate::py::StageColumnOrNestedRead as Read;
+    if keys.len() > 1 || values.is_empty() {
+        return false;
+    }
+    for key in keys {
+        match available.get(&key.input) {
+            Some(Read::StageColumn(read)) if ranked_key(Some(read.realization()), true) => {}
+            _ => return false,
+        }
+    }
+    let origin = _ranked_origin(plan);
+    let Some((_, compared)) = _ranked_filter(ast, plan, &origin) else {
+        return false;
+    };
+    let columns: HashMap<Option<Arc<Ref>>, &Read> = available
+        .iter()
+        .map(|(port, column)| (origin(port), column))
+        .collect();
+    if !compared.iter().all(|field| {
+        matches!(columns.get(field), Some(Read::StageColumn(c)) if ranked_key(Some(c.realization()), true))
+    }) {
+        return false;
+    }
+    values.iter().all(|value| {
+        function_name(ast, &value.source)
+            .is_some_and(|f| ORDERED_VALUE_FUNCTIONS.contains(&f.as_str()))
+            && value.arguments.len() == 1
+            && !value.order_by.is_empty()
+            && ranked_value(
+                _ranked_read(plan, available, &value.arguments[0], reference_type).as_deref(),
+            )
+            && value.order_by.iter().all(|r| {
+                ranked_key(
+                    _ranked_read(plan, available, r, reference_type).as_deref(),
+                    false,
+                )
+            })
+    })
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:564`
+pub fn _non_null_int(value_type: &pietto_semantic::semantic::model::ValueType) -> bool {
+    use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueTypeKind};
+    value_type.kind == ValueTypeKind::Known
+        && value_type.resolved_type.kind == TypeKind::Builtin
+        && value_type.resolved_type.name == "Int"
+        && value_type.nullability == EffectiveNullability::NonNull
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:573`
+pub fn _plan_node<'a>(
+    plan: &'a ProjectSQLPlan,
+    r#ref: &Arc<Ref>,
+) -> Option<&'a plan_expressions::ProjectSQLExpression> {
+    let node = plan
+        .expressions
+        .get(usize::try_from(r#ref.position).ok()?)?;
+    Arc::ptr_eq(node.r#ref(), r#ref).then_some(node)
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:581`
+/// The input port that a stage port reads, through stage ports (None past a cycle).
+pub fn _ranked_origin(plan: &ProjectSQLPlan) -> impl Fn(&Arc<Ref>) -> Option<Arc<Ref>> {
+    let through: HashMap<Arc<Ref>, Arc<Ref>> = plan
+        .stage_ports
+        .iter()
+        .map(|port| (port.r#ref.clone(), port.source.clone()))
+        .collect();
+    move |r#ref: &Arc<Ref>| {
+        let mut current = r#ref.clone();
+        for _ in 0..=through.len() {
+            match through.get(&current) {
+                None => return Some(current),
+                Some(next) => current = next.clone(),
+            }
+        }
+        None
+    }
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:595`
+/// The tests one `and` tree joins, in order, or None past another node (a missing node is
+/// Python's `(None,)`).
+pub fn _ranked_tests<'a>(
+    ast: &Ast,
+    plan: &'a ProjectSQLPlan,
+    r#ref: &Arc<Ref>,
+) -> Option<Vec<Option<&'a plan_expressions::ProjectSQLExpression>>> {
+    let node = _plan_node(plan, r#ref);
+    let Some(plan_expressions::ProjectSQLExpression::ProjectSQLBinary(binary)) = node else {
+        return Some(vec![node]);
+    };
+    if ast.get(binary.expression).operator != "and" {
+        return None;
+    }
+    let mut left = _ranked_tests(ast, plan, &binary.left)?;
+    left.extend(_ranked_tests(ast, plan, &binary.right)?);
+    Some(left)
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:606`
+/// The WHERE of the qualification's class, by the input port each test reads: (its `f is not
+/// None` fields, its `f == p` fields), or None for any other test.
+pub fn _ranked_filter(
+    ast: &Ast,
+    plan: &ProjectSQLPlan,
+    origin: &impl Fn(&Arc<Ref>) -> Option<Arc<Ref>>,
+) -> Option<(Vec<Option<Arc<Ref>>>, Vec<Option<Arc<Ref>>>)> {
+    use pietto_semantic::semantic::model::EffectiveNullability;
+    use plan_expressions::ProjectSQLExpression as E;
+    let tests = match plan.filters.first() {
+        Some(filter) => _ranked_tests(ast, plan, &filter.predicate)?,
+        None => Vec::new(),
+    };
+    let (mut tested, mut compared) = (Vec::new(), Vec::new());
+    for node in tests {
+        match node {
+            Some(E::ProjectSQLIsNull(test)) => {
+                let Some(E::ProjectSQLReference(field)) = _plan_node(plan, &test.value) else {
+                    return None;
+                };
+                if !ast.get(test.expression).negated
+                    || field.value_type.nullability != EffectiveNullability::Nullable
+                {
+                    return None;
+                }
+                tested.push(origin(&field.port));
+            }
+            Some(E::ProjectSQLComparison(test)) => {
+                let (
+                    Some(E::ProjectSQLReference(field)),
+                    Some(E::ProjectSQLParameterRead(parameter)),
+                ) = (_plan_node(plan, &test.left), _plan_node(plan, &test.right))
+                else {
+                    return None;
+                };
+                if ast.get(test.expression).operator != "=="
+                    || !_non_null_int(&parameter.value_type)
+                {
+                    return None;
+                }
+                compared.push(origin(&field.port));
+            }
+            _ => return None,
+        }
+    }
+    Some((tested, compared))
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:641`
+/// Phase77 S13's whitelist of a whole MySQL statement, derived from the plan alone (see the
+/// Python docstring). False while emission derives as main (rows.AS_MAIN).
+pub fn ranked_statement(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
+    use pietto_plan::_project::project_sql_plan::ProjectSQLBoundaryReason;
+    use pietto_plan::py::ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary;
+    if rows::AS_MAIN.get()
+        || plan.aggregations.len() != 1
+        || plan.input_uses.len() != 1
+        || !matches!(plan.blocks.len(), 2 | 3)
+        || plan.filters.len() + 2 != plan.blocks.len()
+        || plan.aggregations[0].keys.len() > 1
+        || !plan.joins.is_empty()
+        || !plan.captures.is_empty()
+        || !plan.expression_block_uses.is_empty()
+        || !plan.collects.is_empty()
+        || !plan.unnests.is_empty()
+        || !plan.set_bodies.is_empty()
+        || !plan.values_bodies.is_empty()
+        || !plan.windows.is_empty()
+        || !plan.let_values.is_empty()
+        || !plan.projections.is_empty()
+        || !plan.distincts.is_empty()
+        || !plan.result_limits.is_empty()
+        || !plan.literal_slots.is_empty()
+        || !plan.bind_uses.is_empty()
+    {
+        return false;
+    }
+    let kinds: Vec<&str> = plan.blocks.iter().map(|block| block.kind.value()).collect();
+    let origin = _ranked_origin(plan);
+    let where_ = _ranked_filter(ast, plan, &origin);
+    let source_input = matches!(&plan.blocks[0].boundary,
+        Boundary::ProjectSQLBoundary(b) if b.reason == ProjectSQLBoundaryReason::SourceInput);
+    // A relation alias (`let x = rows`, `from x`) stays on the normalized FROM only: compiled
+    // records and observations read as the source's.
+    let aliased = plan.bindings.definitions.iter().any(|item| {
+        matches!(entry_owner(&item.entry).definition,
+            OwnerDefinition::Definition(pietto_ast::ast_nodes::Definition::QueryDef(query))
+                if ast.get(ast.get(query).from_clause).binding_name.is_some())
+    });
+    let Some((tested, compared)) = where_ else {
+        return false;
+    };
+    if !(kinds == ["aggregate", "projection"] || kinds == ["where", "aggregate", "projection"])
+        || !source_input
+        || aliased
+    {
+        return false;
+    }
+    // Each call's authored key list: (input port, else its own ref, direction).
+    let mut lists: Vec<Vec<(Option<Arc<Ref>>, String)>> = Vec::new();
+    for aggregate in &plan.aggregates {
+        let call = plan_aggregation::aggregate_call(ast, &aggregate.source);
+        let authored = &ast.get(call).aggregate_order_by;
+        assert!(
+            authored.len() == aggregate.order_by.len(),
+            "ValueError: zip() arguments differ in length"
+        );
+        let list: Vec<(Option<Arc<Ref>>, String)> = aggregate
+            .order_by
+            .iter()
+            .zip(authored)
+            .map(|(r, item)| {
+                let field = match _plan_node(plan, r) {
+                    Some(plan_expressions::ProjectSQLExpression::ProjectSQLReference(node)) => {
+                        origin(&node.port)
+                    }
+                    _ => Some(r.clone()),
+                };
+                let direction = ast
+                    .get(*item)
+                    .direction
+                    .clone()
+                    .unwrap_or_else(|| "asc".to_owned());
+                (field, direction)
+            })
+            .collect();
+        if !lists.contains(&list) {
+            lists.push(list);
+        }
+    }
+    let keys: HashSet<&Option<Arc<Ref>>> = lists.iter().flatten().map(|(field, _)| field).collect();
+    let distinct_tested: HashSet<&Option<Arc<Ref>>> = tested.iter().collect();
+    if lists.len() != 1
+        || distinct_tested.len() != tested.len()
+        || !tested.iter().all(|field| keys.contains(field))
+        || compared.len() > 1
+        || compared.len() != plan.parameters.len()
+    {
+        return false;
+    }
+    let stage = &plan.aggregations[0];
+    let mut sources: HashMap<Arc<Ref>, Arc<Ref>> = plan
+        .result_ports
+        .iter()
+        .map(|port| (port.r#ref.clone(), port.source.clone()))
+        .collect();
+    sources.extend(
+        plan.aggregate_projections
+            .iter()
+            .map(|item| (item.r#ref.clone(), item.input.clone())),
+    );
+    sources.extend(
+        plan.stage_ports
+            .iter()
+            .filter(|port| port.kind.value() == "input")
+            .map(|port| (port.r#ref.clone(), port.source.clone())),
+    );
+    // Through result, projection and input stage ports, to a result.
+    let source = |r#ref: &Arc<Ref>| -> Option<Arc<Ref>> {
+        let mut current = r#ref.clone();
+        for _ in 0..=sources.len() {
+            match sources.get(&current) {
+                None => return Some(current),
+                Some(next) => current = next.clone(),
+            }
+        }
+        None
+    };
+    // The projection reads every key, then every result, each once, in order.
+    let projected: Vec<Option<Arc<Ref>>> = plan
+        .aggregate_projections
+        .iter()
+        .map(|item| source(&item.input))
+        .collect();
+    if projected.len() != stage.results.len()
+        || projected
+            .iter()
+            .zip(&stage.results)
+            .any(|(read, result)| !read.as_ref().is_some_and(|read| Arc::ptr_eq(read, result)))
+    {
+        return false;
+    }
+    if stage.keys.is_empty() {
+        return plan.orders.is_empty() && plan.order_items.is_empty() && plan.order_uses.is_empty();
+    }
+    if plan.group_keys.len() != 1
+        || plan.orders.len() != 1
+        || plan.order_items.len() != 1
+        || plan.order_uses.len() != 1
+    {
+        return false;
+    }
+    let (key, item, r#use) = (
+        &plan.group_keys[0],
+        &plan.order_items[0],
+        &plan.order_uses[0],
+    );
+    let key_origin = origin(&key.input);
+    item.source.direction.value() == "asc"
+        && r#use.ports.len() == 1
+        && source(&r#use.ports[0]).is_some_and(|read| Arc::ptr_eq(&read, &key.result))
+        && compared.iter().all(|field| match (field, &key_origin) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        })
+}
+
+/// py: `_project/project_sql_emission_aggregation.py:1175`
+/// Phase77 S05: whether one MySQL `stddev`, `variance`, `pvariance` or `pstdev` is in the one
+/// qualified cell, from the plan (see the Python docstring).
+pub fn mysql_spread_cell(
+    ast: &Ast,
+    plan: &ProjectSQLPlan,
+    aggregate: &Arc<ProjectSQLAggregate>,
+    argument: &rows::RowValue,
+) -> bool {
+    use pietto_ast::ast_nodes::Definition as D;
+    use pietto_plan::_project::project_sql_plan::{
+        ProjectSQLBoundaryReason, ProjectSQLPlanRefKind,
+    };
+    use pietto_plan::py::ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary;
+    use pietto_project_core::_project::project_joined_aggregation::ProjectJoinedAggregationMode;
+    if rows::AS_MAIN.get() {
+        return false;
+    }
+    let owner = &plan.scope.selected_owner;
+    let body = match &owner.definition {
+        OwnerDefinition::Definition(D::QueryDef(id)) => id.raw(),
+        OwnerDefinition::Definition(D::TableDef(id)) => id.raw(),
+        _ => return false,
+    };
+    let module = &plan.scope.completed.semantic_result.modules[owner.module_position as usize];
+    // Normalization drops each relation `let` from the definition; only the authored one keeps
+    // it. An authored block form (`let x:`) has no such field: it leaves too.
+    let authored = pietto_project_core::_project::module_catalog::authored_definitions(ast, module)
+        [owner.declaration_position as usize];
+    let authored_kept = rows::authored_body(ast, authored)
+        .is_some_and(|authored| authored.naming_declarations.is_empty());
+    let body_set = rows::authored_body(ast, body).expect("a query or table body");
+    let select_items = match ast.node(body) {
+        pietto_ast::ast_nodes::Node::QueryDef(d) => d.select_items.len(),
+        pietto_ast::ast_nodes::Node::TableDef(d) => d.select_items.len(),
+        _ => unreachable!("matched above"),
+    };
+    let rows::RowValue::SQLStageReference(reference) = argument else {
+        return false;
+    };
+    if !authored_kept
+        || !plan.parameters.is_empty()
+        || !plan.literal_slots.is_empty()
+        || !plan.bind_uses.is_empty()
+        || !plan.projections.is_empty()
+        || !plan.expression_block_uses.is_empty()
+        || !plan.captures.is_empty()
+        || !plan.let_values.is_empty()
+        || !plan.filters.is_empty()
+        || !plan.joins.is_empty()
+        || !plan.group_keys.is_empty()
+        || !plan.aggregate_risks.is_empty()
+        || !plan.windows.is_empty()
+        || !plan.result_boundaries.is_empty()
+        || !plan.distincts.is_empty()
+        || !plan.orders.is_empty()
+        || !plan.result_limits.is_empty()
+        || !plan.set_bodies.is_empty()
+        || !plan.values_bodies.is_empty()
+        || !plan.collects.is_empty()
+        || !plan.unnests.is_empty()
+        || body_set
+            .set
+            .iter()
+            .any(|name| _SPREAD_CELL_CLAUSES.contains(name))
+        || select_items != 1
+        || plan.blocks.len() != 2
+        || plan.input_uses.len() != 1
+        || plan.exports.len() != 1
+        || plan.aggregations.len() != 1
+        || plan.aggregates.len() != 1
+        || !Arc::ptr_eq(&plan.aggregates[0], aggregate)
+        || plan.aggregate_projections.len() != 1
+    {
+        return false;
+    }
+    let (first, last) = (&plan.blocks[0], &plan.blocks[1]);
+    let stage = &plan.aggregations[0];
+    let definitions: Vec<_> = plan
+        .bindings
+        .definitions
+        .iter()
+        .filter(|item| !is_source_definition(item))
+        .collect();
+    let column = &reference.column;
+    definitions.len() == 1
+        && Arc::ptr_eq(&entry_owner(&definitions[0].entry), owner)
+        && Arc::ptr_eq(&first.definition, &last.definition)
+        && Arc::ptr_eq(&last.definition, &stage.definition)
+        && Arc::ptr_eq(&first.definition, &definitions[0].r#ref)
+        && first.kind.value() == "aggregate"
+        && last.kind.value() == "projection"
+        && Arc::ptr_eq(&stage.block, &first.r#ref)
+        && matches!(&first.boundary, Boundary::ProjectSQLBoundary(b)
+            if b.reason == ProjectSQLBoundaryReason::SourceInput
+                && Arc::ptr_eq(&b.r#use, &plan.input_uses[0]))
+        && stage.mode == ProjectJoinedAggregationMode::Global
+        && stage.aggregates.len() == 1
+        && Arc::ptr_eq(&stage.aggregates[0], &aggregate.r#ref)
+        && stage.keys.is_empty()
+        && matches!(&column.terminal, rows::PlanRef::Project(r) if r.kind == ProjectSQLPlanRefKind::SourcePort)
+        && column.field.is_some()
+        && column.source_port.is_some()
+        && column.literal.is_none()
+        && column.aggregate.is_none()
+        && column.window.is_none()
+}

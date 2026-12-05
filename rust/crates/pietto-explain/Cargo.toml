@@ -1,0 +1,20 @@
+[package]
+name = "pietto-explain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pietto-semantic = { path = "../pietto-semantic" }
+pietto-project-core = { path = "../pietto-project-core" }
+pietto-package = { path = "../pietto-package" }
+pietto-capability = { path = "../pietto-capability" }
+pietto-diag = { path = "../pietto-diag" }
+pietto-cli-text = { path = "../pietto-cli-text" }
+pyvalue = { path = "../pyvalue" }
+
+[dev-dependencies]

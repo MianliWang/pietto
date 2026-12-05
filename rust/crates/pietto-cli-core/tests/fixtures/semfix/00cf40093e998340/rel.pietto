@@ -1,0 +1,18 @@
+shape Row3:
+    id: Int
+    a: Text
+    b: Text
+source rows3: Row3 = postgres.table("rows3")
+relationship concat(row: Row3):
+    row.id > 0
+query q3:
+    from rows3
+    where concat(rows3)
+    select:
+        v = a
+    order by:
+        concat(a, b)
+query q5:
+    from rows3
+    select:
+        w = a + b

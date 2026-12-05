@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+source rows: Row = mysql.table("items")
+query chosen:
+    from rows
+    where id == 1
+    select id
+query CHOSEN:
+    from rows
+    where id == 2
+    select id
+query q:
+    from rows
+    select:
+        first_match = any(c.id == rows.id for c in chosen)
+        second_match = any(c.id == rows.id for c in CHOSEN)

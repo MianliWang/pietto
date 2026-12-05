@@ -1,0 +1,7 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+table totals:
+    from rows
+    select:
+        running = sum(id) window(order by id rows between unbounded preceding and current row)

@@ -1,0 +1,9 @@
+shape Row:
+    id: Int
+    a: Text
+source rows: Row = postgres.table("rows")
+def concat(x: Text) -> Int: return len(x)
+query local:
+    from rows
+    select value = concat(a)
+export shape Row, source rows

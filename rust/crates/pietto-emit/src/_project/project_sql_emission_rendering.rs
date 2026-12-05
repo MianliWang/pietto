@@ -1,0 +1,2951 @@
+//! Mirror of `pietto._project.project_sql_emission_rendering` (`src/pietto/_project/project_sql_emission_rendering.py`, 2223 lines; Pietto 191f0eed).
+//!
+//! Typed rendering events with ranges captured in the final UTF-8 stream. Python's exceptions
+//! are values: `Raises<T>` carries `SQLSizeLimit` (class `"SQLSizeLimit"`, a ValueError) and the
+//! renderer's `ValueError`s; an `assert` or an attribute Python could not read is a panic.
+#![allow(clippy::upper_case_acronyms)] // Python names kept (RS-6)
+
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind};
+use pietto_plan::_project::project_sql_emission_parameters::{
+    self as parameters, Original, OriginalRef, PyValue, Site, ValueNode,
+};
+use pietto_plan::_project::project_sql_plan::{
+    ProjectSQLPlanRef as Ref, ProjectSQLPlanScope, Raised,
+};
+use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
+use pietto_plan::_project::project_sql_plan_source_maps::{
+    ProjectSQLMappedSubject, ProjectSQLSourceMapEntry,
+};
+use pietto_plan::py::ProjectSQLPlanScopeOrProjectSQLPlanRef as MapSubject;
+
+use crate::_project::project_sql_emission_aggregation::{
+    self as grouping, AggregateStage, AggregateValueColumn, StageKey,
+};
+use crate::_project::project_sql_emission_ast::{
+    Producer, RowBody, RowColumn, Scan, Unit, inline_body, unit_column,
+};
+use crate::_project::project_sql_emission_contract::{
+    CompiledPreparedEmission, PreparedEmission, emission_origin_subjects,
+};
+use crate::_project::project_sql_emission_joins::{JoinBody, JoinInput, JoinOutput, SENTINEL};
+use crate::_project::project_sql_emission_nested::{
+    self as collecting, CollectLateral, CollectOrdinal,
+};
+use crate::_project::project_sql_emission_results::{self as resulting, RowResultBody};
+use crate::_project::project_sql_emission_rows::{
+    self as rows, PlanRef, RowValue, SQLBlockRead, SQLListOperation, SQLOperation, SQLParameterRead,
+};
+use crate::_project::project_sql_emission_sets::{self as setting, SetBody, SetOperandBody};
+use crate::_project::project_sql_emission_unnest as unnesting;
+use crate::_project::project_sql_emission_values::{self as valuing, ValuesBody};
+use crate::_project::project_sql_emission_windows::{
+    self as windowing, WindowColumn, WindowSpecification, WindowStage,
+};
+use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as Constant;
+
+/// A raised Python exception (`SQLSizeLimit`, `ValueError`, ...).
+pub type Raises<T> = Result<T, Raised>;
+
+/// A rendering event's subject: the plan scope, or one plan object's ref.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum Subject {
+    Scope(Arc<ProjectSQLPlanScope>),
+    /// The compiled plan's scope (`CompiledSQLPlan.scope`, one per statement).
+    CompiledScope,
+    Ref(PlanRef),
+}
+impl std::fmt::Debug for Subject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scope(_) => f.write_str("Subject::Scope"),
+            Self::CompiledScope => f.write_str("Subject::CompiledScope"),
+            Self::Ref(reference) => write!(f, "Subject::Ref({reference:?})"),
+        }
+    }
+}
+impl From<&Arc<Ref>> for Subject {
+    fn from(reference: &Arc<Ref>) -> Self {
+        Self::Ref(PlanRef::Project(reference.clone()))
+    }
+}
+impl From<&PlanRef> for Subject {
+    fn from(reference: &PlanRef) -> Self {
+        Self::Ref(reference.clone())
+    }
+}
+impl From<OriginalRef> for Subject {
+    fn from(reference: OriginalRef) -> Self {
+        match reference {
+            OriginalRef::Project(r) => Self::Ref(PlanRef::Project(r)),
+            OriginalRef::Compiled(r) => Self::Ref(PlanRef::Compiled(r)),
+        }
+    }
+}
+impl From<&Site> for Subject {
+    fn from(site: &Site) -> Self {
+        match site {
+            Site::Project(s) => (&s.r#ref).into(),
+            Site::Compiled(s) => Self::Ref(PlanRef::Compiled(s.r#ref.clone())),
+        }
+    }
+}
+impl From<&Arc<ProjectSQLPlanScope>> for Subject {
+    fn from(scope: &Arc<ProjectSQLPlanScope>) -> Self {
+        Self::Scope(scope.clone())
+    }
+}
+
+/// py: `_project/project_sql_emission_rendering.py:61`
+pub struct RenderingEvent {
+    pub kind: String,
+    pub role: String,
+    pub subject: Subject,
+    pub start: i64,
+    pub end: i64,
+    pub origins: Vec<Arc<ProjectSQLSourceMapEntry>>,
+}
+impl std::fmt::Debug for RenderingEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "RenderingEvent({:?}, {:?}, {:?}, {}, {})",
+            self.kind, self.role, self.subject, self.start, self.end
+        )
+    }
+}
+impl PartialEq for RenderingEvent {
+    /// Python identity (`eq=False` or a plain class).
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for RenderingEvent {}
+impl std::hash::Hash for RenderingEvent {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self, state)
+    }
+}
+
+/// py: `_project/project_sql_emission_rendering.py:71`
+pub struct RenderedSQL {
+    pub ast: crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
+    pub sql: Vec<u8>,
+    pub events: Vec<Arc<RenderingEvent>>,
+    pub expression_ranges: Vec<Arc<RenderingEvent>>,
+}
+impl PartialEq for RenderedSQL {
+    /// Python identity (`eq=False` or a plain class).
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for RenderedSQL {}
+impl std::hash::Hash for RenderedSQL {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self, state)
+    }
+}
+
+/// py: `_project/project_sql_emission_rendering.py:78`: raised as `Raised { class:
+/// "SQLSizeLimit", .. }` (a `ValueError` subclass; `project_sql_emission` catches it).
+#[derive(Debug, Clone)]
+pub struct SQLSizeLimit {}
+impl SQLSizeLimit {
+    pub const CLASS: &'static str = "SQLSizeLimit";
+}
+
+/// py: `_project/project_sql_emission_rendering.py:82`
+pub fn render_sql(
+    ast: &Ast,
+    select: &Arc<crate::_project::project_sql_emission_ast::SQLSelect>,
+) -> Raises<Arc<RenderedSQL>> {
+    use crate::_project::project_sql_emission_ast::{SQLSelect, terminal_ref};
+    use crate::py::{SQLColumnOrSQLLiteralColumn as C, SQLScanOrSQLNamedUse as Scanned};
+    fn body(w: &mut _Writer<'_>, body: &SQLSelect, subject: &Subject) -> Raises<()> {
+        let (scan_symbol, scan_use) = match &body.scan {
+            Scanned::SQLScan(scan) => (&scan.symbol, &scan.r#use),
+            Scanned::SQLNamedUse(scan) => (&scan.symbol, &scan.r#use),
+        };
+        w.syntax("SELECT ", "select", subject)?;
+        for (i, column) in body.columns.iter().enumerate() {
+            let (projection, export, label, symbol) = match column {
+                C::SQLColumn(c) => (&c.projection, &c.export, &c.label, &c.symbol),
+                C::SQLLiteralColumn(c) => (&c.projection, &c.export, &c.label, &c.symbol),
+            };
+            let projection = Subject::from(&projection.r#ref);
+            if i > 0 {
+                w.syntax(", ", "separator", &projection)?;
+            }
+            match column {
+                C::SQLLiteralColumn(c) if c.value.is_some() => {
+                    w.constant(c.value.as_ref().expect("a literal value"))?;
+                }
+                _ => {
+                    let (input_port, port) = match column {
+                        C::SQLLiteralColumn(c) => {
+                            let producer = c.producer.as_ref().expect("assert column.producer");
+                            (&producer.input_port.r#ref, terminal_ref(&producer.terminal))
+                        }
+                        C::SQLColumn(c) => (
+                            &c.input_port.r#ref,
+                            match &body.scan {
+                                Scanned::SQLScan(_) => &c.source_port.r#ref,
+                                Scanned::SQLNamedUse(_) => terminal_ref(&c.producer.terminal),
+                            },
+                        ),
+                    };
+                    w.identifier(&scan_symbol.name, "column_scope", &input_port.into())?;
+                    w.syntax(".", "qualifier", &projection)?;
+                    w.identifier(&symbol.name, "column", &port.into())?;
+                }
+            }
+            w.syntax(" AS ", "alias", &projection)?;
+            w.identifier(label, "label", &(&export.r#ref).into())?;
+        }
+        match &body.scan {
+            Scanned::SQLScan(scan) => {
+                let source = Subject::from(&scan.source.r#ref);
+                w.syntax(" FROM ", "from", &source)?;
+                w.identifier(&scan.realization.namespace, "namespace", &source)?;
+                w.syntax(".", "qualifier", &source)?;
+                w.identifier(&scan.realization.name, "relation", &source)?;
+            }
+            Scanned::SQLNamedUse(scan) => {
+                let reference = Subject::from(&scan.cte.definition.original.r#ref());
+                w.syntax(" FROM ", "from", &reference)?;
+                w.identifier(&scan.cte.symbol.name, "cte_reference", &reference)?;
+            }
+        }
+        let alias = Subject::from(&scan_use.r#ref);
+        w.syntax(" AS ", "alias", &alias)?;
+        w.identifier(&scan_symbol.name, "relation_scope", &alias)
+    }
+    let mut w = _Writer::new(ast, &select.request);
+    let scope = Subject::from(&select.request.plan()?.scope);
+    if !select.ctes.is_empty() {
+        w.syntax("WITH ", "with", &scope)?;
+        for (i, cte) in select.ctes.iter().enumerate() {
+            let reference = Subject::from(&cte.definition.original.r#ref());
+            if i > 0 {
+                w.syntax(", ", "cte_separator", &reference)?;
+            }
+            w.identifier(&cte.symbol.name, "cte_name", &reference)?;
+            w.syntax(" (", "cte_columns_open", &reference)?;
+            for (j, symbol) in cte.columns.iter().enumerate() {
+                let binding = Subject::from(&symbol.binding);
+                if j > 0 {
+                    w.syntax(", ", "terminal_separator", &binding)?;
+                }
+                w.identifier(&symbol.name, "terminal_column", &binding)?;
+            }
+            w.syntax(") AS (", "cte_body_open", &reference)?;
+            body(&mut w, &cte.body, &reference)?;
+            w.syntax(")", "cte_body_close", &reference)?;
+        }
+        let with_body = Subject::from(&select.definition.original.r#ref());
+        w.syntax(" ", "with_body", &with_body)?;
+    }
+    body(&mut w, select, &scope)?;
+    Ok(
+        w.rendered(crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery::SQLSelect(
+            select.clone(),
+        )),
+    )
+}
+
+/// py: `_project/project_sql_emission_rendering.py:227`
+pub const OPERATORS: &[(&str, &[&str])] = &[
+    (
+        "arithmetic",
+        &[
+            "binary_open",
+            "arithmetic_operator",
+            "binary_close",
+            "binary",
+        ],
+    ),
+    (
+        "logical",
+        &["binary_open", "logical_operator", "binary_close", "binary"],
+    ),
+    (
+        "comparison",
+        &[
+            "comparison_open",
+            "comparison_operator",
+            "comparison_close",
+            "comparison",
+        ],
+    ),
+];
+
+/// `original.expression.operator` of a sign, binary or comparison original.
+fn expression_operator<'a>(ast: &'a Ast, original: &'a rows::RowOriginal) -> &'a str {
+    original
+        .operator(ast)
+        .expect("AttributeError: an operation original has an operator")
+}
+
+/// py: `_project/project_sql_emission_rendering.py:246`
+pub fn operator_token(ast: &Ast, node: &SQLOperation) -> String {
+    let operator = expression_operator(ast, &node.original);
+    if node.kind == "comparison" {
+        return rows::COMPARISONS
+            .iter()
+            .find(|(k, _)| *k == operator)
+            .map(|(_, v)| (*v).to_owned())
+            .unwrap_or_else(|| panic!("KeyError: {operator:?}"));
+    }
+    let storage = &node.realization.storage;
+    if operator == "/"
+        && storage.len() == 1
+        && storage
+            .get("kind")
+            .is_some_and(|kind| rows::str_is(kind, "my_bigint"))
+    {
+        // R08: MySQL `/` of integers is DECIMAL; DIV truncates toward zero as PostgreSQL's
+        // integer `/` does.
+        return " DIV ".to_owned();
+    }
+    let operator = if node.kind == "logical" {
+        operator.to_uppercase()
+    } else {
+        operator.to_owned()
+    };
+    format!(" {operator} ")
+}
+
+/// The scalar-call spelling of one family (`KeyError` for another family).
+fn call_spelling(family: &str, name: &str) -> Option<&'static str> {
+    let table: &[(&str, &'static str)] = match family {
+        "postgres" => &[
+            ("lower", "lower"),
+            ("upper", "upper"),
+            ("trim", "trim"),
+            ("len", "length"),
+            ("replace", "replace"),
+            ("abs", "abs"),
+            ("nullif", "NULLIF"),
+            ("coalesce", "COALESCE"),
+            // PostgreSQL concat() skips NULL; `||` is NULL when any argument is.
+            ("concat", ""),
+        ],
+        "mysql" => &[
+            ("lower", "LOWER"),
+            ("upper", "UPPER"),
+            ("trim", "TRIM"),
+            ("len", "CHAR_LENGTH"),
+            ("replace", "REPLACE"),
+            ("abs", "ABS"),
+            ("nullif", "NULLIF"),
+            ("coalesce", "COALESCE"),
+        ],
+        _ => panic!("KeyError: {family:?}"),
+    };
+    table.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
+}
+
+fn unrenderable(what: &str) -> Raised {
+    Raised::value_error(&format!("unrenderable {what}"))
+}
+
+/// Whether `value` is a `now()` read, the statement clock (`project_refinement_rendering._now`).
+pub fn now(value: &RowValue) -> bool {
+    matches!(value, RowValue::SQLOperation(operation)
+        if operation.kind == "scalar_call"
+            && operation.original.callee_name() == Some("now")
+            && operation.operands.is_empty())
+}
+
+/// py: `_project/project_sql_emission_rendering.py:257`
+/// One shared byte/event writer for the row and joined renderers. `clock_index` is
+/// `project_refinement_rendering._ClockWriter`'s: each `now()` read is then written as that
+/// one parameter.
+/// `_Writer.request`: a project request, or `_emit_compiled`'s compiled one.
+#[derive(Clone, Copy)]
+pub enum WriterRequest<'a> {
+    Project(&'a Arc<PreparedEmission>),
+    Compiled(&'a Arc<CompiledPreparedEmission>),
+}
+
+pub struct _Writer<'a> {
+    pub ast: &'a Ast,
+    pub request: WriterRequest<'a>,
+    pub quote: &'static str,
+    /// `b"".join(chunks)`, kept joined.
+    pub chunks: Vec<u8>,
+    pub events: Vec<Arc<RenderingEvent>>,
+    pub expression_ranges: Vec<Arc<RenderingEvent>>,
+    pub offset: i64,
+    pub limit: i64,
+    /// A project request's source-map subjects; a compiled request's `origin_subjects` map
+    /// every subject to None, which has no origins.
+    pub subjects: Option<&'a IndexMap<MapSubject, Arc<ProjectSQLMappedSubject>>>,
+    pub clock_index: Option<i64>,
+    pub clock_reads: i64,
+}
+
+impl<'a> _Writer<'a> {
+    /// py: line 271
+    pub fn new(ast: &'a Ast, request: &'a Arc<PreparedEmission>) -> Self {
+        Self::of(
+            ast,
+            WriterRequest::Project(request),
+            Some(emission_origin_subjects(request)),
+        )
+    }
+
+    /// py: line 271 over `_emit_compiled`'s request.
+    pub fn compiled(ast: &'a Ast, request: &'a Arc<CompiledPreparedEmission>) -> Self {
+        Self::of(ast, WriterRequest::Compiled(request), None)
+    }
+
+    fn of(
+        ast: &'a Ast,
+        request: WriterRequest<'a>,
+        subjects: Option<&'a IndexMap<MapSubject, Arc<ProjectSQLMappedSubject>>>,
+    ) -> Self {
+        let (family, premises) = match request {
+            WriterRequest::Project(r) => (r.family.as_str(), &r.premises),
+            WriterRequest::Compiled(r) => (r.family.as_str(), &r.premises),
+        };
+        Self {
+            ast,
+            request,
+            quote: if family == "postgres" { "\"" } else { "`" },
+            chunks: Vec::new(),
+            events: Vec::new(),
+            expression_ranges: Vec::new(),
+            offset: 0,
+            limit: crate::_project::project_sql_emission_ast::resource_limits_of(family, premises)
+                .sql_bytes,
+            subjects,
+            clock_index: None,
+            clock_reads: 0,
+        }
+    }
+
+    fn family(&self) -> &'a str {
+        match self.request {
+            WriterRequest::Project(r) => r.family.as_str(),
+            WriterRequest::Compiled(r) => r.family.as_str(),
+        }
+    }
+
+    /// `request.plan.scope` as a subject.
+    fn scope(&self) -> Raises<Subject> {
+        match self.request {
+            WriterRequest::Project(r) => Ok(Subject::from(&r.plan()?.scope)),
+            WriterRequest::Compiled(_) => Ok(Subject::CompiledScope),
+        }
+    }
+
+    /// `getattr(self.subjects.get(subject), "origins", ())`.
+    fn origins(&self, subject: &Subject) -> Vec<Arc<ProjectSQLSourceMapEntry>> {
+        let key = match subject {
+            Subject::Scope(scope) => MapSubject::ProjectSQLPlanScope(scope.clone()),
+            Subject::Ref(PlanRef::Project(reference)) => {
+                MapSubject::ProjectSQLPlanRef(reference.clone())
+            }
+            // A compiled request's `origin_subjects` map each subject to None.
+            Subject::Ref(PlanRef::Compiled(_)) | Subject::CompiledScope => return Vec::new(),
+        };
+        let Some(subjects) = self.subjects else {
+            return Vec::new();
+        };
+        subjects
+            .get(&key)
+            .map(|mapped| mapped.origins.clone())
+            .unwrap_or_default()
+    }
+
+    /// `"$<n>"` on PostgreSQL, `"?"` on MySQL.
+    fn placeholder(&self, server_index: i64) -> String {
+        if self.family() == "postgres" {
+            format!("${server_index}")
+        } else {
+            "?".to_owned()
+        }
+    }
+
+    /// py: line 281
+    pub fn emit(&mut self, text: &str, kind: &str, role: &str, subject: &Subject) -> Raises<()> {
+        let length = i64::try_from(text.len()).expect("a chunk length fits i64");
+        if self.offset + length > self.limit {
+            return Err(Raised::new(SQLSizeLimit::CLASS, "SQL byte limit exceeded."));
+        }
+        self.chunks.extend_from_slice(text.as_bytes());
+        let origins = self.origins(subject);
+        self.events.push(Arc::new(RenderingEvent {
+            kind: kind.to_owned(),
+            role: role.to_owned(),
+            subject: subject.clone(),
+            start: self.offset,
+            end: self.offset + length,
+            origins,
+        }));
+        self.offset += length;
+        Ok(())
+    }
+
+    fn syntax(&mut self, text: &str, role: &str, subject: &Subject) -> Raises<()> {
+        self.emit(text, "syntax", role, subject)
+    }
+
+    /// py: line 298
+    pub fn identifier(&mut self, value: &str, role: &str, subject: &Subject) -> Raises<()> {
+        let quote = self.quote;
+        let text = format!("{quote}{}{quote}", value.replace(quote, &quote.repeat(2)));
+        self.emit(&text, "identifier", role, subject)
+    }
+
+    /// py: line 304
+    pub fn enclose(&mut self, role: &str, subject: &Subject, start: i64) {
+        let origins = self.origins(subject);
+        self.expression_ranges.push(Arc::new(RenderingEvent {
+            kind: "expression_range".to_owned(),
+            role: role.to_owned(),
+            subject: subject.clone(),
+            start,
+            end: self.offset,
+            origins,
+        }));
+    }
+
+    /// py: line 316
+    pub fn constant(&mut self, value: &Constant) -> Raises<()> {
+        let ast = self.ast;
+        let nodes = parameters::value_nodes(value);
+        let (leaf, wrappers) = nodes.split_last().expect("value_nodes is never empty");
+        let mut opened = Vec::new();
+        for node in wrappers {
+            opened.push((node, self.offset));
+            let reference = Subject::from(node.original().r#ref());
+            if let ValueNode::SQLUnary(_) = node {
+                let operator = node
+                    .original()
+                    .operator(ast)
+                    .expect("AttributeError: a sign has an operator");
+                self.syntax(&format!("({operator}"), "unary_open", &reference)?;
+            } else {
+                self.syntax("CAST(", "anchor_open", &reference)?;
+            }
+        }
+        // Python's role is the tag; a verified constant leaf is always tagged.
+        let tag = parameters::tag_of(ast, leaf.original()).unwrap_or_default();
+        match leaf {
+            ValueNode::SQLParameter(parameter) => {
+                let text = self.placeholder(parameter.r#use.server_index);
+                self.emit(&text, "parameter", tag, &Subject::from(&parameter.site))?;
+            }
+            ValueNode::SQLNull(null) => {
+                let token = parameters::literal_token(ast, leaf, self.family());
+                self.emit(&token, "literal", tag, &Subject::from(&null.site))?;
+            }
+            ValueNode::SQLLiteral(literal) => {
+                let token = parameters::literal_token(ast, leaf, self.family());
+                self.emit(&token, "literal", tag, &Subject::from(&literal.site))?;
+            }
+            _ => unreachable!("value_nodes ends at a leaf"),
+        }
+        for (node, start) in opened.into_iter().rev() {
+            let reference = Subject::from(node.original().r#ref());
+            match node {
+                ValueNode::SQLUnary(_) => {
+                    self.syntax(")", "unary_close", &reference)?;
+                    self.enclose("unary", &reference, start);
+                }
+                ValueNode::SQLAnchor(anchor) => {
+                    let suffix = parameters::anchor_suffix(&anchor.physical_type, None)?;
+                    self.syntax(&suffix, "anchor_close", &reference)?;
+                    self.enclose("anchor", &reference, start);
+                }
+                _ => unreachable!("only signs and anchors wrap a leaf"),
+            }
+        }
+        Ok(())
+    }
+
+    /// py: line 358: CAST(<placeholder> AS <carrier>), the anchor a bound literal uses.
+    pub fn parameter_read(&mut self, value: &SQLParameterRead) -> Raises<()> {
+        let start = self.offset;
+        let reference = Subject::from(value.original.r#ref());
+        self.syntax("CAST(", "anchor_open", &reference)?;
+        let text = self.placeholder(value.r#use.server_index);
+        // `value.original.parameter.tag`: a plan parameter read or a window argument.
+        let tag = match &value.original {
+            Original::Expression(E::ProjectSQLParameterRead(read)) => read.parameter.tag.clone(),
+            Original::Compiled(
+                pietto_plan::_project::project_sql_plan_expressions::CompiledPlanValue::CompiledParameterRead(read),
+            ) => read.parameter.tag.clone(),
+            Original::WindowArgument(argument) if argument.parameter.is_some() => argument
+                .parameter
+                .as_ref()
+                .expect("a parameter")
+                .tag
+                .clone(),
+            _ => panic!("AttributeError: a parameter read's original names its parameter"),
+        };
+        self.emit(&text, "parameter", &tag, &reference)?;
+        let storage = &value.realization.storage;
+        // Python indexes `storage["precision"]`/`["scale"]` only for a Decimal carrier.
+        let decimal = storage
+            .get("precision")
+            .and_then(rows::int_of)
+            .zip(storage.get("scale").and_then(rows::int_of));
+        let suffix = parameters::anchor_suffix(&value.physical_type, decimal)?;
+        self.syntax(&suffix, "anchor_close", &reference)?;
+        self.enclose("anchor", &reference, start);
+        Ok(())
+    }
+
+    /// py: line 379: `EXISTS (SELECT 1 FROM <producer> AS <alias>)` or, for a scalar read,
+    /// `(SELECT <alias>.<column> FROM <producer> AS <alias>)`.
+    pub fn block_read(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
+        if matches!(value.kind.as_str(), "in" | "not_in") {
+            return self.block_membership(value, alias);
+        }
+        let start = self.offset;
+        let reference = Subject::from(value.original.original_ref());
+        let target = &value.target;
+        let kind = value.kind.as_str();
+        let use_ref = Subject::from(&target.r#use.r#ref());
+        if kind == "scalar" {
+            let column = value.column.expect("a scalar read names its column");
+            let (name, _) = rows::block_column(target, column).expect("assert read is not None");
+            self.syntax("(", "scalar_open", &reference)?;
+            self.syntax("SELECT ", "scalar_select", &reference)?;
+            self.identifier(&target.symbol.name, "scalar_scope", &use_ref)?;
+            self.syntax(".", "scalar_column_qualifier", &reference)?;
+            self.identifier(&name, "scalar_column", &reference)?;
+        } else {
+            self.syntax("EXISTS (", "exists_open", &reference)?;
+            self.syntax("SELECT ", "exists_select", &reference)?;
+            self.emit(SENTINEL, "literal", "exists_sentinel", &reference)?;
+        }
+        self.syntax(" FROM ", &format!("{kind}_from"), &reference)?;
+        match (&target.source, &target.producer) {
+            (Some(source), producer) => {
+                let Producer::Source(bound) = producer else {
+                    panic!("AttributeError: a source read's producer is its bound source")
+                };
+                let relation = Subject::from(&source.r#ref());
+                self.identifier(&bound.namespace, &format!("{kind}_namespace"), &relation)?;
+                self.syntax(".", &format!("{kind}_qualifier"), &relation)?;
+                self.identifier(&bound.name, &format!("{kind}_relation"), &relation)?;
+            }
+            (None, Producer::Unit(unit)) if inline_body(unit) => {
+                // A capturing let is the derived relation of its own read.
+                let producer = Subject::from(&unit.block_ref());
+                self.syntax("(", "inline_open", &producer)?;
+                _unit_select(self, unit)?;
+                self.syntax(")", "inline_close", &producer)?;
+            }
+            (None, Producer::Unit(unit)) => {
+                let producer = Subject::from(&unit.block_ref());
+                let symbol = unit.symbol().expect("a named producer has a symbol");
+                self.identifier(&symbol.name, &format!("{kind}_reference"), &producer)?;
+            }
+            (None, _) => panic!("AttributeError: a block read's producer is a unit"),
+        }
+        self.syntax(" AS ", &format!("{kind}_alias"), &use_ref)?;
+        self.identifier(&target.symbol.name, &format!("{kind}_scope"), &use_ref)?;
+        if let Some(predicate) = &value.predicate {
+            self.syntax(" WHERE ", "exists_where", &reference)?;
+            self.scalar(predicate, alias)?;
+        }
+        self.syntax(")", &format!("{kind}_close"), &reference)?;
+        self.enclose(kind, &reference, start);
+        Ok(())
+    }
+
+    /// py: line 424: `(<v> [NOT] IN (SELECT <e>.<c> FROM <producer> AS <e>))`; the producer
+    /// is a top-level CTE, a qualified source or a capturing let's inline chain.
+    pub fn block_membership(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
+        let start = self.offset;
+        let reference = Subject::from(value.original.original_ref());
+        let target = &value.target;
+        let column = rows::block_read_column(target);
+        let (Some((name, _)), [operand]) = (column, value.operands.as_slice()) else {
+            return Err(Raised::value_error("unrenderable membership read"));
+        };
+        let use_ref = Subject::from(&target.r#use.r#ref());
+        self.syntax("(", "in_open", &reference)?;
+        self.scalar(operand, alias)?;
+        let operator = if value.kind == "not_in" {
+            " NOT IN ("
+        } else {
+            " IN ("
+        };
+        self.syntax(operator, "in_operator", &reference)?;
+        self.syntax("SELECT ", "in_select", &reference)?;
+        self.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
+        self.syntax(".", "in_column_qualifier", &use_ref)?;
+        match (&target.source, &target.producer) {
+            (Some(source), producer) => {
+                let Producer::Source(bound) = producer else {
+                    panic!("AttributeError: a source read's producer is its bound source")
+                };
+                let relation = Subject::from(&source.r#ref());
+                self.identifier(&name, "in_source_column", &relation)?;
+                self.syntax(" FROM ", "in_from", &reference)?;
+                self.identifier(&bound.namespace, "in_namespace", &relation)?;
+                self.syntax(".", "in_qualifier", &relation)?;
+                self.identifier(&bound.name, "in_relation", &relation)?;
+            }
+            (None, Producer::Unit(unit)) if inline_body(unit) => {
+                // A capturing let is the derived relation of its own read.
+                let terminal = Subject::from(&unit_column(unit, 0).terminal);
+                let producer = Subject::from(&unit.block_ref());
+                self.identifier(&name, "in_column", &terminal)?;
+                self.syntax(" FROM ", "in_from", &reference)?;
+                self.syntax("(", "inline_open", &producer)?;
+                _unit_select(self, unit)?;
+                self.syntax(")", "inline_close", &producer)?;
+            }
+            (None, Producer::Unit(unit)) => {
+                let binding = Subject::from(&unit.cte_columns()[0].binding);
+                let producer = Subject::from(&unit.block_ref());
+                let symbol = unit.symbol().expect("a named producer has a symbol");
+                self.identifier(&name, "in_column", &binding)?;
+                self.syntax(" FROM ", "in_from", &reference)?;
+                self.identifier(&symbol.name, "in_reference", &producer)?;
+            }
+            (None, _) => panic!("AttributeError: a membership read's producer is a unit"),
+        }
+        self.syntax(" AS ", "in_alias", &use_ref)?;
+        self.identifier(&target.symbol.name, "in_scope", &use_ref)?;
+        self.syntax("))", "in_close", &reference)?;
+        self.enclose("relation_membership", &reference, start);
+        Ok(())
+    }
+
+    /// py: line 472: one operation operand; a bigint-computed narrow operation CASTs its first
+    /// operand to pg_catalog.int8, and Int arithmetic its typed NULL operand to the target's
+    /// Int carrier.
+    pub fn operand(&mut self, value: &SQLOperation, position: usize, alias: &str) -> Raises<()> {
+        if rows::null_cast(value, position) {
+            let start = self.offset;
+            let reference = Subject::from(value.original.original_ref());
+            self.syntax("CAST(", "null_cast_open", &reference)?;
+            self.scalar(&value.operands[position], alias)?;
+            let close = rows::null_cast_close(self.family());
+            self.syntax(&close, "null_cast_close", &reference)?;
+            self.enclose("null_cast", &reference, start);
+            return Ok(());
+        }
+        if position != 0 || !rows::int8_widened(self.ast, self.family(), value) {
+            return self.scalar(&value.operands[position], alias);
+        }
+        let start = self.offset;
+        let reference = Subject::from(value.original.original_ref());
+        self.syntax(rows::INT8_WIDEN[0], "int8_widen_open", &reference)?;
+        self.scalar(&value.operands[0], alias)?;
+        self.syntax(rows::INT8_WIDEN[1], "int8_widen_close", &reference)?;
+        self.enclose("int8_widen", &reference, start);
+        Ok(())
+    }
+
+    /// py: line 498: one list operation of its row (S06).
+    pub fn list_operation(&mut self, value: &Arc<SQLListOperation>, alias: &str) -> Raises<()> {
+        let start = self.offset;
+        let reference = Subject::from(value.original.original_ref());
+        let read = &value.read;
+        let port = Subject::from(&value.port);
+        let scope = read
+            .scope
+            .as_ref()
+            .map_or(alias, |symbol| symbol.name.as_str());
+        let count = |w: &mut Self| -> Raises<()> {
+            w.identifier(scope, "list_scope", &port)?;
+            w.syntax(".", "qualifier", &reference)?;
+            w.identifier(&read.count, "list_count", &port)
+        };
+        if value.operation == "len" {
+            count(self)?;
+            self.enclose("list_operation", &reference, start);
+            return Ok(());
+        }
+        self.syntax("CASE WHEN ", "list_open", &reference)?;
+        count(self)?;
+        self.syntax(" IS NULL THEN NULL ELSE ", "list_present", &reference)?;
+        let mut operands = value.operands.iter();
+        if value.operation == "sum" {
+            self.syntax(
+                "COALESCE((SELECT CAST(SUM(CAST(",
+                "list_sum_open",
+                &reference,
+            )?;
+            let summed = operands
+                .next()
+                .expect("StopIteration: a sum has its operand");
+            self.scalar(summed, alias)?;
+            self.syntax(
+                " AS pg_catalog.int8)) AS pg_catalog.int8)",
+                "list_sum_cast",
+                &reference,
+            )?;
+        } else {
+            self.syntax("EXISTS (SELECT 1", "list_any_open", &reference)?;
+        }
+        self.syntax(" FROM ROWS FROM (", "list_rows_open", &reference)?;
+        for (index, array) in read.arrays.iter().enumerate() {
+            if index > 0 {
+                self.syntax(", ", "separator", &reference)?;
+            }
+            self.syntax(
+                &format!("{}(", rows::LIST_FUNCTION),
+                "list_function",
+                &reference,
+            )?;
+            self.identifier(scope, "list_scope", &port)?;
+            self.syntax(".", "qualifier", &reference)?;
+            self.identifier(array, "list_array", &port)?;
+            self.syntax(")", "list_function_close", &reference)?;
+        }
+        self.syntax(") AS ", "list_alias", &reference)?;
+        let symbol = value
+            .symbol
+            .as_ref()
+            .expect("AttributeError: a list operation other than len has an alias");
+        self.identifier(&symbol.name, "list_rows_scope", &reference)?;
+        self.syntax(" (", "list_columns_open", &reference)?;
+        for index in 0..read.arrays.len() {
+            if index > 0 {
+                self.syntax(", ", "separator", &reference)?;
+            }
+            let column = rows::list_element_column(value, index as i64);
+            self.identifier(
+                &column.name,
+                "list_column",
+                &Subject::from(&column.terminal),
+            )?;
+        }
+        self.syntax(")", "list_columns_close", &reference)?;
+        let mut test = operands.next();
+        if value.operation == "any" {
+            test = Some(
+                value
+                    .operands
+                    .first()
+                    .expect("StopIteration: any has its test"),
+            );
+        }
+        if let Some(test) = test {
+            self.syntax(" WHERE ", "list_where", &reference)?;
+            self.scalar(test, alias)?;
+        }
+        let close = if value.operation == "sum" {
+            "), 0) END"
+        } else {
+            ") END"
+        };
+        self.syntax(close, "list_close", &reference)?;
+        self.enclose("list_operation", &reference, start);
+        Ok(())
+    }
+
+    /// `_ClockWriter.scalar` of a `now()` read: the one statement-time parameter.
+    fn clock_read(&mut self, value: &RowValue, index: i64) -> Raises<()> {
+        let RowValue::SQLOperation(operation) = value else {
+            unreachable!("now() is a scalar call")
+        };
+        let start = self.offset;
+        let reference = Subject::from(operation.original.original_ref());
+        self.syntax(&format!("CAST(${index}"), "scalar_call_open", &reference)?;
+        let suffix = parameters::anchor_suffix("pg_timestamp", None)?;
+        self.syntax(&suffix, "scalar_call_close", &reference)?;
+        self.enclose("scalar_call", &reference, start);
+        self.clock_reads += 1;
+        Ok(())
+    }
+
+    /// py: line 563: one admitted tree; a reference with its own scope reads that relation.
+    pub fn scalar(&mut self, value: &RowValue, alias: &str) -> Raises<()> {
+        if let Some(index) = self.clock_index
+            && now(value)
+        {
+            return self.clock_read(value, index);
+        }
+        let start = self.offset;
+        let value = match value {
+            RowValue::SQLBlockRead(read) => return self.block_read(read, alias),
+            RowValue::SQLListOperation(operation) => return self.list_operation(operation, alias),
+            RowValue::SQLCapturedReference(captured) => {
+                let reference = Subject::from(captured.original.original_ref());
+                self.identifier(
+                    &captured.scope.name,
+                    "capture_scope",
+                    &Subject::from(&captured.capture.r#ref()),
+                )?;
+                self.syntax(".", "capture_qualifier", &reference)?;
+                self.identifier(
+                    &captured.column.name,
+                    "capture_column",
+                    &Subject::from(&captured.column.terminal),
+                )?;
+                self.enclose("capture", &reference, start);
+                return Ok(());
+            }
+            RowValue::SQLStageReference(stage) => {
+                let reference = Subject::from(stage.original.original_ref());
+                let scope = stage
+                    .scope
+                    .as_ref()
+                    .map_or(alias, |symbol| symbol.name.as_str());
+                self.identifier(scope, "value_scope", &Subject::from(&stage.port))?;
+                self.syntax(".", "value_qualifier", &reference)?;
+                self.identifier(
+                    &stage.column.name,
+                    "value_column",
+                    &Subject::from(&stage.column.terminal),
+                )?;
+                self.enclose("reference", &reference, start);
+                return Ok(());
+            }
+            RowValue::SQLParameterRead(read) => return self.parameter_read(read),
+            RowValue::SQLNull(null) => return self.constant(&Constant::SQLNull(null.clone())),
+            RowValue::SQLAnchor(anchor) => {
+                return self.constant(&Constant::SQLAnchor(anchor.clone()));
+            }
+            RowValue::SQLUnary(unary) => return self.constant(&Constant::SQLUnary(unary.clone())),
+            RowValue::SQLOperation(operation) => operation,
+        };
+        self.operation(value, alias, start)
+    }
+
+    /// `scalar` of one `SQLOperation`.
+    fn operation(&mut self, value: &SQLOperation, alias: &str, start: i64) -> Raises<()> {
+        let ast = self.ast;
+        let family = self.family();
+        let reference = Subject::from(value.original.original_ref());
+        let operands = &value.operands;
+        let tag = value.realization.tag.as_str();
+        match value.kind.as_str() {
+            "sign" => {
+                let operator = expression_operator(ast, &value.original);
+                self.syntax(&format!("({operator}"), "unary_open", &reference)?;
+                self.operand(value, 0, alias)?;
+                self.syntax(")", "unary_close", &reference)?;
+                self.enclose("unary", &reference, start);
+                return Ok(());
+            }
+            "not" => {
+                self.syntax("(NOT ", "not_open", &reference)?;
+                self.scalar(&operands[0], alias)?;
+                self.syntax(")", "not_close", &reference)?;
+                self.enclose("not", &reference, start);
+                return Ok(());
+            }
+            "null_test" => {
+                self.syntax("(", "is_null_open", &reference)?;
+                self.scalar(&operands[0], alias)?;
+                let test = if value.original.negated(ast) {
+                    " IS NOT NULL"
+                } else {
+                    " IS NULL"
+                };
+                self.syntax(test, "is_null_test", &reference)?;
+                self.syntax(")", "is_null_close", &reference)?;
+                self.enclose("is_null", &reference, start);
+                return Ok(());
+            }
+            "between" => {
+                self.syntax("(", "between_open", &reference)?;
+                self.scalar(&operands[0], alias)?;
+                self.syntax(" BETWEEN ", "between_operator", &reference)?;
+                self.scalar(&operands[1], alias)?;
+                self.syntax(" AND ", "between_separator", &reference)?;
+                self.scalar(&operands[2], alias)?;
+                self.syntax(")", "between_close", &reference)?;
+                self.enclose("between", &reference, start);
+                return Ok(());
+            }
+            "scalar_call" => return self.scalar_call(value, alias, start),
+            "conditional" => {
+                self.syntax("(CASE WHEN ", "conditional_open", &reference)?;
+                self.scalar(&operands[1], alias)?;
+                self.syntax(" THEN ", "conditional_then", &reference)?;
+                self.scalar(&operands[0], alias)?;
+                self.syntax(" ELSE ", "conditional_else", &reference)?;
+                self.scalar(&operands[2], alias)?;
+                self.syntax(" END)", "conditional_close", &reference)?;
+                self.enclose("conditional", &reference, start);
+                return Ok(());
+            }
+            "membership" => {
+                let negated = value.original.negated(ast);
+                if operands.len() == 1 {
+                    let constant = if negated { "TRUE" } else { "FALSE" };
+                    self.syntax(constant, "membership_constant", &reference)?;
+                } else {
+                    self.syntax("(", "membership_open", &reference)?;
+                    self.scalar(&operands[0], alias)?;
+                    let operator = if negated { " NOT IN (" } else { " IN (" };
+                    self.syntax(operator, "membership_operator", &reference)?;
+                    for (position, operand) in operands[1..].iter().enumerate() {
+                        if position > 0 {
+                            self.syntax(", ", "membership_separator", &reference)?;
+                        }
+                        self.scalar(operand, alias)?;
+                    }
+                    self.syntax("))", "membership_close", &reference)?;
+                }
+                self.enclose("membership", &reference, start);
+                return Ok(());
+            }
+            "cast" => {
+                let physical = match (tag, family) {
+                    ("Float", "postgres") => "pg_catalog.float8",
+                    ("Float", _) => "DOUBLE",
+                    _ => "pg_catalog.text",
+                };
+                let text = tag == "Text";
+                self.syntax(
+                    if text { "(CAST(" } else { "CAST(" },
+                    "cast_open",
+                    &reference,
+                )?;
+                self.scalar(&operands[0], alias)?;
+                let close = if text {
+                    format!(" AS {physical}) COLLATE \"C\")")
+                } else {
+                    format!(" AS {physical})")
+                };
+                self.syntax(&close, "cast_close", &reference)?;
+                self.enclose("cast", &reference, start);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let operator = expression_operator(ast, &value.original);
+        if value.kind == "comparison" && matches!(operator, "like" | "not like") {
+            self.syntax("(", "comparison_open", &reference)?;
+            self.scalar(&operands[0], alias)?;
+            let token = operator_token(ast, value);
+            self.syntax(&token, "comparison_operator", &reference)?;
+            self.scalar(&operands[1], alias)?;
+            self.syntax(" ESCAPE '!'", "comparison_escape", &reference)?;
+            self.syntax(")", "comparison_close", &reference)?;
+            self.enclose("comparison", &reference, start);
+            return Ok(());
+        }
+        // S15: a MySQL cell is the plain `(l % r)`.
+        if value.kind == "arithmetic" && operator == "%" && tag == "Float" && family == "postgres" {
+            use pietto_observe::_project::project_sql_emission_portable_schema::FLOAT_REMAINDER_TOKENS as T;
+            self.syntax(T[0], "float_remainder_open", &reference)?;
+            self.scalar(&operands[0], alias)?;
+            self.syntax(T[1], "float_remainder_between", &reference)?;
+            self.scalar(&operands[1], alias)?;
+            self.syntax(T[2], "float_remainder_close", &reference)?;
+            self.enclose("binary", &reference, start);
+            return Ok(());
+        }
+        if family == "postgres" && value.kind == "arithmetic" && tag == "Decimal" && {
+            let realizations: Vec<_> = operands
+                .iter()
+                .map(|o| rows::realization_of(ast, o, "postgres"))
+                .collect();
+            let mut scales: Vec<Option<&pyvalue::json::Value>> = Vec::new();
+            for realization in &realizations {
+                let scale = realization.storage.get("scale");
+                if !scales.contains(&scale) {
+                    scales.push(scale);
+                }
+            }
+            let mut tags: Vec<&str> = realizations.iter().map(|r| r.tag.as_str()).collect();
+            tags.sort_unstable();
+            tags.dedup();
+            matches!(operator, "+" | "-") && scales.len() > 1 || tags == ["Decimal", "Int"]
+        } {
+            let storage = &value.realization.storage;
+            let precision = storage.get("precision").and_then(rows::int_of);
+            let scale = storage.get("scale").and_then(rows::int_of);
+            let (Some(precision), Some(scale), true) =
+                (precision, scale, matches!(operator, "+" | "-" | "*"))
+            else {
+                return Err(Raised::value_error("unrenderable Decimal arithmetic"));
+            };
+            self.syntax("CAST((", "decimal_arithmetic_open", &reference)?;
+            self.operand(value, 0, alias)?;
+            let token = operator_token(ast, value);
+            self.syntax(&token, "arithmetic_operator", &reference)?;
+            self.operand(value, 1, alias)?;
+            self.syntax(
+                &format!(") AS pg_catalog.numeric({precision}, {scale}))"),
+                "decimal_arithmetic_close",
+                &reference,
+            )?;
+            self.enclose("binary", &reference, start);
+            return Ok(());
+        }
+        if rows::mysql_guarded_product(ast, family, value) {
+            // MC.05: the operands x, y, x, y, x, y between the guard's tokens.
+            for (position, pair) in rows::MYSQL_PRODUCT_GUARD.iter().enumerate() {
+                if position > 0 {
+                    self.operand(value, (position - 1) % 2, alias)?;
+                }
+                self.syntax(pair[1], pair[0], &reference)?;
+            }
+            self.enclose("binary", &reference, start);
+            return Ok(());
+        }
+        let roles = OPERATORS
+            .iter()
+            .find(|(kind, _)| *kind == value.kind)
+            .map(|(_, roles)| *roles)
+            .unwrap_or_else(|| panic!("KeyError: {:?}", value.kind));
+        self.syntax("(", roles[0], &reference)?;
+        self.operand(value, 0, alias)?;
+        let token = operator_token(ast, value);
+        self.syntax(&token, roles[1], &reference)?;
+        self.operand(value, 1, alias)?;
+        self.syntax(")", roles[2], &reference)?;
+        self.enclose(roles[3], &reference, start);
+        Ok(())
+    }
+
+    /// `scalar` of one scalar call.
+    fn scalar_call(&mut self, value: &SQLOperation, alias: &str, start: i64) -> Raises<()> {
+        let family = self.family();
+        let reference = Subject::from(value.original.original_ref());
+        let operands = &value.operands;
+        let tag = value.realization.tag.as_str();
+        let name = value
+            .original
+            .callee_name()
+            .expect("AttributeError: a scalar call names its callee");
+        let spelling = call_spelling(family, name);
+        let postgres = family == "postgres";
+        match name {
+            "now" => {
+                let opening = match family {
+                    "postgres" => "(statement_timestamp() AT TIME ZONE 'UTC'",
+                    "mysql" => "UTC_TIMESTAMP(6",
+                    _ => return Err(unrenderable("scalar call")),
+                };
+                if !operands.is_empty() {
+                    return Err(unrenderable("scalar call"));
+                }
+                self.syntax(opening, "scalar_call_open", &reference)?;
+                self.syntax(")", "scalar_call_close", &reference)?;
+            }
+            "round" => {
+                if !postgres {
+                    return Err(unrenderable("scalar call"));
+                }
+                match (operands.len(), tag) {
+                    (2, _) => {
+                        self.syntax("round(", "scalar_call_open", &reference)?;
+                        self.scalar(&operands[0], alias)?;
+                        self.syntax(", CAST(", "scalar_call_separator", &reference)?;
+                        self.scalar(&operands[1], alias)?;
+                        self.syntax(" AS pg_catalog.int4))", "scalar_call_close", &reference)?;
+                    }
+                    (1, "Decimal") => {
+                        self.syntax("round(", "scalar_call_open", &reference)?;
+                        self.scalar(&operands[0], alias)?;
+                        self.syntax(")", "scalar_call_close", &reference)?;
+                    }
+                    (1, "Float") => {
+                        let texts = [
+                            ("(CASE WHEN abs((", "scalar_call_open"),
+                            (") - trunc(", "scalar_call_separator"),
+                            (") ) >= 0.5 THEN trunc(", "scalar_call_separator"),
+                            (" ) + (CASE WHEN ", "scalar_call_separator"),
+                            (
+                                " < 0 THEN -1.0 ELSE 1.0 END) ELSE trunc(",
+                                "scalar_call_separator",
+                            ),
+                        ];
+                        for (text, role) in texts {
+                            self.syntax(text, role, &reference)?;
+                            self.scalar(&operands[0], alias)?;
+                        }
+                        self.syntax(" ) END)", "scalar_call_close", &reference)?;
+                    }
+                    _ => return Err(unrenderable("scalar call")),
+                }
+            }
+            "lpad" | "add_months" => {
+                // The text before each operand, which these positions name, then the closing
+                // text. PostgreSQL lpad() truncates a longer text; lpad never does.
+                let (mut texts, positions): (&[&str], &[usize]) = if name == "lpad" {
+                    (
+                        &[
+                            "(CASE WHEN length(",
+                            ") >= ",
+                            " THEN ",
+                            " ELSE lpad(",
+                            ", CAST(",
+                            " AS pg_catalog.int4), ",
+                            ") END)",
+                        ],
+                        &[0, 1, 0, 0, 1, 2],
+                    )
+                } else {
+                    (
+                        &[
+                            "CAST((",
+                            " + make_interval(months => CAST(",
+                            " AS pg_catalog.int4))) AS date)",
+                        ],
+                        &[0, 1],
+                    )
+                };
+                if family == "mysql" && name == "lpad" {
+                    // MySQL LPAD() cuts a longer text too; its width takes no int4 cast.
+                    texts = &[
+                        "CASE WHEN CHAR_LENGTH(",
+                        ") >= ",
+                        " THEN ",
+                        " ELSE LPAD(",
+                        ", ",
+                        ", ",
+                        ") END",
+                    ];
+                } else if !postgres {
+                    return Err(unrenderable("scalar call"));
+                }
+                if operands.len() != positions.iter().max().expect("positions") + 1 {
+                    return Err(unrenderable("scalar call"));
+                }
+                for (index, text) in texts.iter().enumerate() {
+                    let role = if index == 0 {
+                        "scalar_call_open"
+                    } else if index == positions.len() {
+                        "scalar_call_close"
+                    } else {
+                        "scalar_call_separator"
+                    };
+                    self.syntax(text, role, &reference)?;
+                    if index < positions.len() {
+                        self.scalar(&operands[positions[index]], alias)?;
+                    }
+                }
+            }
+            "date_trunc" => {
+                if !postgres || operands.len() != 2 {
+                    return Err(unrenderable("scalar call"));
+                }
+                let date = tag == "Date";
+                let opening = if date {
+                    "CAST(date_trunc("
+                } else {
+                    "date_trunc("
+                };
+                self.syntax(opening, "scalar_call_open", &reference)?;
+                self.scalar(&operands[0], alias)?;
+                let between = if date { ", CAST(" } else { ", " };
+                self.syntax(between, "scalar_call_separator", &reference)?;
+                self.scalar(&operands[1], alias)?;
+                let close = if date { " AS timestamp))" } else { ")" };
+                self.syntax(close, "scalar_call_close", &reference)?;
+                if date {
+                    self.syntax(" AS date)", "scalar_call_close", &reference)?;
+                }
+            }
+            "substr" => {
+                let opening = if postgres { "substring(" } else { "SUBSTRING(" };
+                self.syntax(opening, "scalar_call_open", &reference)?;
+                self.scalar(&operands[0], alias)?;
+                for (position, separator) in [(1, " FROM "), (2, " FOR ")] {
+                    self.syntax(
+                        if postgres { separator } else { ", " },
+                        "scalar_call_separator",
+                        &reference,
+                    )?;
+                    if postgres {
+                        self.syntax("CAST(", "scalar_call_index_cast_open", &reference)?;
+                    }
+                    self.scalar(&operands[position], alias)?;
+                    if postgres {
+                        self.syntax(
+                            " AS pg_catalog.int4)",
+                            "scalar_call_index_cast_close",
+                            &reference,
+                        )?;
+                    }
+                }
+                self.syntax(")", "scalar_call_close", &reference)?;
+            }
+            "len" => {
+                let spelling = spelling.expect("assert spelling is not None");
+                self.syntax(&format!("CAST({spelling}("), "scalar_call_open", &reference)?;
+                self.scalar(&operands[0], alias)?;
+                let cast = if postgres {
+                    "pg_catalog.int8"
+                } else {
+                    "SIGNED"
+                };
+                self.syntax(&format!(") AS {cast})"), "scalar_call_close", &reference)?;
+            }
+            "date_of" => {
+                if postgres {
+                    self.syntax("CAST(", "scalar_call_open", &reference)?;
+                    self.scalar(&operands[0], alias)?;
+                    self.syntax(" AS date)", "scalar_call_close", &reference)?;
+                } else {
+                    self.syntax("DATE(", "scalar_call_open", &reference)?;
+                    self.scalar(&operands[0], alias)?;
+                    self.syntax(")", "scalar_call_close", &reference)?;
+                }
+            }
+            "same_value" => {
+                if operands.len() != 2 {
+                    return Err(unrenderable("scalar call"));
+                }
+                self.syntax("(", "scalar_call_open", &reference)?;
+                self.scalar(&operands[0], alias)?;
+                let operator = if postgres {
+                    " IS NOT DISTINCT FROM "
+                } else {
+                    " <=> "
+                };
+                self.syntax(operator, "scalar_call_separator", &reference)?;
+                self.scalar(&operands[1], alias)?;
+                self.syntax(")", "scalar_call_close", &reference)?;
+            }
+            "contains" | "starts_with" | "ends_with" => {
+                if operands.len() != 2 {
+                    return Err(unrenderable("scalar call"));
+                }
+                if name == "contains" {
+                    let opening = if postgres { "(strpos(" } else { "(INSTR(" };
+                    self.syntax(opening, "scalar_call_open", &reference)?;
+                    self.scalar(&operands[0], alias)?;
+                    self.syntax(", ", "scalar_call_separator", &reference)?;
+                    self.scalar(&operands[1], alias)?;
+                    self.syntax(") > 0)", "scalar_call_close", &reference)?;
+                } else {
+                    let mut function = if name == "starts_with" {
+                        "left"
+                    } else {
+                        "right"
+                    }
+                    .to_owned();
+                    if family == "mysql" {
+                        function = function.to_uppercase();
+                    }
+                    self.syntax(&format!("({function}("), "scalar_call_open", &reference)?;
+                    self.scalar(&operands[0], alias)?;
+                    self.syntax(", ", "scalar_call_separator", &reference)?;
+                    let length = if postgres { "length(" } else { "CHAR_LENGTH(" };
+                    self.syntax(length, "scalar_call_nested_open", &reference)?;
+                    self.scalar(&operands[1], alias)?;
+                    self.syntax(")", "scalar_call_nested_close", &reference)?;
+                    self.syntax(" ) = ", "scalar_call_operator", &reference)?;
+                    self.scalar(&operands[1], alias)?;
+                    self.syntax(")", "scalar_call_close", &reference)?;
+                }
+            }
+            "sign" | "year" | "month" | "day" | "hour" | "minute" => {
+                if postgres && name != "sign" {
+                    self.syntax(
+                        &format!("CAST(EXTRACT({} FROM ", name.to_uppercase()),
+                        "scalar_call_open",
+                        &reference,
+                    )?;
+                    self.scalar(&operands[0], alias)?;
+                    self.syntax(") AS pg_catalog.int8)", "scalar_call_close", &reference)?;
+                } else {
+                    let function = if family == "mysql" {
+                        name.to_uppercase()
+                    } else {
+                        name.to_owned()
+                    };
+                    let cast = if postgres {
+                        "pg_catalog.int8"
+                    } else {
+                        "SIGNED"
+                    };
+                    self.syntax(&format!("CAST({function}("), "scalar_call_open", &reference)?;
+                    self.scalar(&operands[0], alias)?;
+                    self.syntax(&format!(") AS {cast})"), "scalar_call_close", &reference)?;
+                }
+            }
+            _ => {
+                let Some(spelling) = spelling.filter(|_| !operands.is_empty()) else {
+                    return Err(unrenderable("scalar call"));
+                };
+                let (opening, closing) =
+                    if name == "nullif" && family == "mysql" && tag == "Timestamp" {
+                        // MySQL types this NULLIF as VARCHAR, and reads it as a number,
+                        // losing digits, where a DATETIME is needed; cast its text.
+                        ("CAST(CAST(NULLIF(".to_owned(), ") AS CHAR) AS DATETIME(6))")
+                    } else {
+                        (format!("{spelling}("), ")")
+                    };
+                self.syntax(&opening, "scalar_call_open", &reference)?;
+                let separator = if spelling.is_empty() { " || " } else { ", " };
+                for position in 0..operands.len() {
+                    if position > 0 {
+                        self.syntax(separator, "scalar_call_separator", &reference)?;
+                    }
+                    self.operand(value, position, alias)?;
+                }
+                self.syntax(closing, "scalar_call_close", &reference)?;
+            }
+        }
+        self.enclose("scalar_call", &reference, start);
+        Ok(())
+    }
+
+    /// py: line 1150
+    pub fn rendered(
+        self,
+        ast: crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
+    ) -> Arc<RenderedSQL> {
+        Arc::new(RenderedSQL {
+            ast,
+            sql: self.chunks,
+            events: self.events,
+            expression_ranges: self.expression_ranges,
+        })
+    }
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1159`: a MySQL `first` or `last` (Phase77
+/// S13): the value of the one row its ROW_NUMBER `rank` numbers 1,
+/// MAX(CASE WHEN <rank> = 1 THEN x END).
+pub fn _ranked_value(
+    w: &mut _Writer<'_>,
+    column: &AggregateValueColumn,
+    alias: &str,
+    rank: &str,
+) -> Raises<()> {
+    let reference = Subject::from(&column.aggregate.r#ref());
+    let start = w.offset;
+    w.syntax(
+        &format!("{}(", column.spelling),
+        "aggregate_open",
+        &reference,
+    )?;
+    w.syntax("CASE WHEN ", "aggregate_rank_open", &reference)?;
+    w.identifier(alias, "rank_scope", &reference)?;
+    w.syntax(".", "aggregate_rank_qualifier", &reference)?;
+    w.identifier(rank, "rank_column", &reference)?;
+    w.syntax(" = 1 THEN ", "aggregate_rank_then", &reference)?;
+    w.scalar(argument(column), alias)?;
+    w.syntax(" END", "aggregate_rank_close", &reference)?;
+    w.syntax(")", "aggregate_close", &reference)?;
+    w.enclose("aggregate", &reference, start);
+    Ok(())
+}
+
+/// `column.argument` where Python reads it unchecked.
+fn argument(column: &AggregateValueColumn) -> &RowValue {
+    column
+        .argument
+        .as_ref()
+        .expect("an aggregate with this shape has an argument")
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1176`: MySQL's ranked derived table
+/// (Phase77 S13): the columns the aggregation reads, then one ROW_NUMBER per `first` or
+/// `last` over its group's rows in its own order, over the body's own scan.
+pub fn _ranked_rows(w: &mut _Writer<'_>, body: &RowBody, alias: &str) -> Raises<()> {
+    let stage = body
+        .aggregation
+        .as_ref()
+        .expect("a ranked body has its aggregation");
+    let reference = Subject::from(&stage.aggregation.r#ref());
+    let (listed, ranks) = grouping::ranked_layout(stage);
+    w.syntax("(SELECT ", "rank_open", &reference)?;
+    for (position, read) in listed.iter().enumerate() {
+        if position > 0 {
+            w.syntax(", ", "rank_separator", &reference)?;
+        }
+        w.identifier(alias, "rank_carry_scope", &reference)?;
+        w.syntax(".", "rank_carry_qualifier", &reference)?;
+        w.identifier(
+            &read.name,
+            "rank_carry_column",
+            &Subject::from(&read.terminal),
+        )?;
+    }
+    for (column, name) in &ranks {
+        let subject = Subject::from(&column.aggregate.r#ref());
+        w.syntax(", ", "rank_separator", &subject)?;
+        w.syntax("ROW_NUMBER() OVER (", "aggregate_rank_window", &subject)?;
+        if !stage.keys.is_empty() {
+            w.syntax("PARTITION BY ", "aggregate_rank_partition", &subject)?;
+            for (position, key) in stage.keys.iter().enumerate() {
+                if position > 0 {
+                    w.syntax(", ", "aggregate_rank_separator", &subject)?;
+                }
+                let StageKey::Key(key) = key else {
+                    panic!("AttributeError: a nested key has no read column")
+                };
+                w.identifier(alias, "rank_partition_scope", &subject)?;
+                w.syntax(".", "aggregate_rank_partition_qualifier", &subject)?;
+                w.identifier(
+                    &key.read.name,
+                    "rank_partition_column",
+                    &Subject::from(&key.read.terminal),
+                )?;
+            }
+            w.syntax(" ", "aggregate_rank_spec_separator", &subject)?;
+        }
+        w.syntax("ORDER BY ", "aggregate_rank_order", &subject)?;
+        for (position, item) in column.order_by.iter().enumerate() {
+            if position > 0 {
+                w.syntax(", ", "aggregate_rank_separator", &subject)?;
+            }
+            w.scalar(&item.value, alias)?;
+            let (text, role) = grouping::rendered_direction(&column.function, &item.direction);
+            w.syntax(&text, &role, &subject)?;
+        }
+        w.syntax(") AS ", "aggregate_rank_alias", &subject)?;
+        w.identifier(name, "rank_label", &subject)?;
+    }
+    _scan_from(w, &body.scan, alias)?;
+    w.syntax(") AS ", "rank_close", &reference)?;
+    w.identifier(alias, "rank_scope", &reference)
+}
+
+/// `MYSQL_SUM_GUARD`'s tokens, `item` written before each but the first.
+fn sum_guard(
+    w: &mut _Writer<'_>,
+    reference: &Subject,
+    item: &mut dyn FnMut(&mut _Writer<'_>) -> Raises<()>,
+) -> Raises<()> {
+    for (position, pair) in grouping::MYSQL_SUM_GUARD.iter().enumerate() {
+        if position > 0 {
+            item(w)?;
+        }
+        w.syntax(pair[1], pair[0], reference)?;
+    }
+    Ok(())
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1217`: one aggregate occurrence, its own
+/// spelling over its own exact argument.
+pub fn _aggregate_value(
+    w: &mut _Writer<'_>,
+    column: &AggregateValueColumn,
+    alias: &str,
+) -> Raises<()> {
+    let family = w.family();
+    let function = column.function.as_str();
+    let reference = Subject::from(&column.aggregate.r#ref());
+    let start = w.offset;
+    // Python tests these casts for truth (`or column.argument_cast`).
+    let set = |cast: &Option<String>| cast.as_deref().is_some_and(|c| !c.is_empty());
+    if family == "mysql" && function == "filtered_sum" {
+        // S03: COALESCE(the guarded SUM of CASE WHEN test THEN x END, 0).
+        let test = match &column.delimiter {
+            Some(test)
+                if !column.distinct
+                    && column.order_by.is_empty()
+                    && !set(&column.argument_cast)
+                    && !set(&column.result_cast) =>
+            {
+                test
+            }
+            _ => return Err(unrenderable("MySQL conditional sum")),
+        };
+        w.syntax("COALESCE(", "aggregate_zero_open", &reference)?;
+        sum_guard(w, &reference, &mut |w| {
+            w.syntax("CASE WHEN ", "aggregate_filter_open", &reference)?;
+            w.scalar(test, alias)?;
+            w.syntax(" THEN ", "aggregate_filter_then", &reference)?;
+            w.scalar(argument(column), alias)?;
+            w.syntax(" END", "aggregate_filter_close", &reference)
+        })?;
+        w.syntax(", 0)", "aggregate_zero_close", &reference)?;
+        w.enclose("aggregate", &reference, start);
+        return Ok(());
+    }
+    if grouping::mysql_sum_guarded(w.ast, family, column) {
+        if column.distinct || set(&column.argument_cast) || set(&column.result_cast) {
+            return Err(unrenderable("MySQL sum"));
+        }
+        sum_guard(w, &reference, &mut |w| w.scalar(argument(column), alias))?;
+        w.enclose("aggregate", &reference, start);
+        return Ok(());
+    }
+    let tested = grouping::GROUP_TEST_FUNCTIONS.contains(&function);
+    let element = grouping::ORDERED_VALUE_FUNCTIONS.contains(&function);
+    if tested {
+        w.syntax("(", "aggregate_test_open", &reference)?;
+    }
+    let root = grouping::rooted(family, function);
+    if root {
+        w.syntax("SQRT(", "aggregate_root_open", &reference)?;
+    }
+    if function == "filtered_sum" {
+        w.syntax("COALESCE(", "aggregate_zero_open", &reference)?;
+    }
+    if element {
+        w.syntax("(", "aggregate_element_open", &reference)?;
+    }
+    if column.result_cast.is_some() {
+        w.syntax("CAST(", "aggregate_result_cast_open", &reference)?;
+    }
+    w.syntax(
+        &format!("{}(", column.spelling),
+        "aggregate_open",
+        &reference,
+    )?;
+    if grouping::FILTERED_FUNCTIONS.contains(&function) {
+        // CASE WHEN test THEN 1 END, or THEN the cast value of a sum: a test that is not True
+        // takes no branch and adds nothing. `all` counts the rows whose test is not True.
+        let test = if function == "filtered_sum" {
+            column.delimiter.as_ref()
+        } else {
+            column.argument.as_ref()
+        };
+        let test = match test {
+            Some(test) if !column.distinct && column.order_by.is_empty() => test,
+            _ => return Err(unrenderable("conditional aggregate")),
+        };
+        w.syntax("CASE WHEN ", "aggregate_filter_open", &reference)?;
+        w.scalar(test, alias)?;
+        w.syntax(" THEN ", "aggregate_filter_then", &reference)?;
+        if function == "group_all" {
+            w.syntax("NULL ELSE 1", "aggregate_filter_else", &reference)?;
+        } else if function != "filtered_sum" {
+            w.syntax("1", "aggregate_filter_one", &reference)?;
+        } else {
+            let Some(cast) = &column.argument_cast else {
+                return Err(unrenderable("conditional sum"));
+            };
+            w.syntax("CAST(", "aggregate_argument_cast_open", &reference)?;
+            w.scalar(argument(column), alias)?;
+            w.syntax(
+                &format!(" AS {cast})"),
+                "aggregate_argument_cast_close",
+                &reference,
+            )?;
+        }
+        w.syntax(" END", "aggregate_filter_close", &reference)?;
+    } else if column.argument.is_none() {
+        // count() consumes the complete input BAG, so COUNT(*) is the whole row count.
+        w.syntax("*", "aggregate_row_count", &reference)?;
+    } else if grouping::ORDERED_FUNCTIONS.contains(&function) {
+        if column.distinct
+            || column.argument_cast.is_some()
+            || column.delimiter.is_none() == (function == "string_agg")
+            || column.order_by.is_empty()
+        {
+            return Err(unrenderable("ordered aggregate"));
+        }
+        w.scalar(argument(column), alias)?;
+        if let Some(delimiter) = &column.delimiter {
+            w.syntax(", ", "aggregate_separator", &reference)?;
+            w.scalar(delimiter, alias)?;
+        }
+        w.syntax(" ORDER BY ", "aggregate_order", &reference)?;
+        for (position, item) in column.order_by.iter().enumerate() {
+            if position > 0 {
+                w.syntax(", ", "aggregate_order_separator", &reference)?;
+            }
+            w.scalar(&item.value, alias)?;
+            let (text, role) = grouping::rendered_direction(function, &item.direction);
+            w.syntax(&text, &role, &reference)?;
+        }
+    } else if function == "count_distinct_tuple" {
+        // COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END), on
+        // MySQL its own COUNT(DISTINCT a, b): a row with any NULL field counts nothing.
+        let members: Vec<&RowValue> = std::iter::once(argument(column))
+            .chain(&column.extra_arguments)
+            .collect();
+        if !column.distinct
+            || column.argument_cast.is_some()
+            || column.delimiter.is_some()
+            || !column.order_by.is_empty()
+            || members.len() < 2
+        {
+            return Err(unrenderable("count_distinct_tuple"));
+        }
+        let native = family == "mysql";
+        w.syntax("DISTINCT ", "aggregate_distinct", &reference)?;
+        if !native {
+            w.syntax("CASE WHEN ", "aggregate_tuple_open", &reference)?;
+            for (position, member) in members.iter().enumerate() {
+                w.scalar(member, alias)?;
+                let last = position == members.len() - 1;
+                let (text, role) = if last {
+                    (" IS NOT NULL THEN ROW(", "aggregate_tuple_then")
+                } else {
+                    (" IS NOT NULL AND ", "aggregate_tuple_and")
+                };
+                w.syntax(text, role, &reference)?;
+            }
+        }
+        for (position, member) in members.iter().enumerate() {
+            if position > 0 {
+                w.syntax(", ", "aggregate_separator", &reference)?;
+            }
+            w.scalar(member, alias)?;
+        }
+        if !native {
+            w.syntax(") END", "aggregate_tuple_close", &reference)?;
+        }
+    } else if grouping::QUANTILE_FUNCTIONS.contains(&function) {
+        // PERCENTILE_CONT(fraction) WITHIN GROUP (ORDER BY CAST(x AS float8)).
+        let cast = match &column.argument_cast {
+            Some(cast)
+                if !column.distinct
+                    && column.order_by.is_empty()
+                    && column.delimiter.is_none() == (function == "median") =>
+            {
+                cast
+            }
+            _ => return Err(unrenderable("quantile")),
+        };
+        match &column.delimiter {
+            None => w.syntax("0.5", "aggregate_fraction", &reference)?,
+            Some(fraction) => w.scalar(fraction, alias)?,
+        }
+        w.syntax(") WITHIN GROUP (ORDER BY ", "aggregate_within", &reference)?;
+        w.syntax("CAST(", "aggregate_argument_cast_open", &reference)?;
+        w.scalar(argument(column), alias)?;
+        w.syntax(
+            &format!(" AS {cast})"),
+            "aggregate_argument_cast_close",
+            &reference,
+        )?;
+    } else if rows::mysql_counted_operation(family, column) {
+        let [(opening, opened), (closing, closed)] = rows::MYSQL_COUNTED_OPERATION;
+        w.syntax(opened, opening, &reference)?;
+        w.scalar(argument(column), alias)?;
+        w.syntax(closed, closing, &reference)?;
+    } else {
+        if column.distinct {
+            w.syntax("DISTINCT ", "aggregate_distinct", &reference)?;
+        }
+        if column.argument_cast.is_some() {
+            w.syntax("CAST(", "aggregate_argument_cast_open", &reference)?;
+        }
+        w.scalar(argument(column), alias)?;
+        if let Some(cast) = &column.argument_cast {
+            w.syntax(
+                &format!(" AS {cast})"),
+                "aggregate_argument_cast_close",
+                &reference,
+            )?;
+        }
+    }
+    w.syntax(")", "aggregate_close", &reference)?;
+    if let Some(cast) = &column.result_cast {
+        w.syntax(
+            &format!(" AS {cast})"),
+            "aggregate_result_cast_close",
+            &reference,
+        )?;
+    }
+    if root {
+        w.syntax(")", "aggregate_root_close", &reference)?;
+    }
+    if function == "filtered_sum" {
+        w.syntax(", 0)", "aggregate_zero_close", &reference)?;
+    }
+    if tested {
+        let close = if function == "group_any" {
+            " > 0)"
+        } else {
+            " = 0)"
+        };
+        w.syntax(close, "aggregate_test_close", &reference)?;
+    }
+    if element {
+        w.syntax(")[1]", "aggregate_element_close", &reference)?;
+    }
+    w.enclose("aggregate", &reference, start);
+    Ok(())
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1407`: the exact OVER body, shared by an
+/// inline use and a WINDOW definition.
+pub fn _window_specification(
+    w: &mut _Writer<'_>,
+    specification: &WindowSpecification,
+    reference: &Subject,
+    alias: &str,
+) -> Raises<()> {
+    if !specification.partitions.is_empty() {
+        w.syntax("PARTITION BY ", "window_partition", reference)?;
+        for (position, (_binding, read)) in specification.partitions.iter().enumerate() {
+            if position > 0 {
+                w.syntax(", ", "window_partition_separator", reference)?;
+            }
+            let terminal = Subject::from(&read.terminal);
+            w.identifier(alias, "window_partition_scope", &terminal)?;
+            w.syntax(".", "window_partition_qualifier", reference)?;
+            w.identifier(&read.name, "window_partition_column", &terminal)?;
+        }
+    }
+    if !specification.orders.is_empty() {
+        if !specification.partitions.is_empty() {
+            w.syntax(" ", "window_spec_separator", reference)?;
+        }
+        w.syntax("ORDER BY ", "window_order", reference)?;
+        for item in &specification.orders {
+            if item.position != 0 {
+                w.syntax(", ", "window_order_separator", reference)?;
+            }
+            let terminal = Subject::from(&item.read.terminal);
+            w.identifier(alias, "window_order_scope", &terminal)?;
+            w.syntax(".", "window_order_qualifier", reference)?;
+            w.identifier(&item.read.name, "window_order_column", &terminal)?;
+            let direction = if item.direction == "asc" {
+                " ASC"
+            } else {
+                " DESC"
+            };
+            w.syntax(direction, "window_order_direction", reference)?;
+        }
+    }
+    if let Some(frame) = &specification.frame {
+        if !specification.partitions.is_empty() || !specification.orders.is_empty() {
+            w.syntax(" ", "window_frame_separator", reference)?;
+        }
+        let unit = windowing::UNIT_SPELLING
+            .iter()
+            .find(|(unit, _)| *unit == frame.unit)
+            .map(|(_, spelling)| *spelling)
+            .unwrap_or_else(|| panic!("KeyError: {:?}", frame.unit));
+        w.syntax(&format!("{unit} BETWEEN "), "window_frame_unit", reference)?;
+        w.syntax(&frame.start.1, "window_frame_start", reference)?;
+        w.syntax(" AND ", "window_frame_and", reference)?;
+        w.syntax(&frame.end.1, "window_frame_end", reference)?;
+        if let Some(spelling) = frame.exclusion.and_then(windowing::EXCLUSION_SPELLING) {
+            w.syntax(&format!(" {spelling}"), "window_frame_exclusion", reference)?;
+        }
+    }
+    Ok(())
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1452`: one generated WINDOW clause listing
+/// every named definition in order.
+pub fn _window_clause(w: &mut _Writer<'_>, stage: Option<&WindowStage>, alias: &str) -> Raises<()> {
+    let Some(stage) = stage.filter(|stage| !stage.definitions.is_empty()) else {
+        return Ok(());
+    };
+    let stage_ref = Subject::from(&stage.r#ref);
+    w.syntax(" WINDOW ", "window_clause", &stage_ref)?;
+    for definition in &stage.definitions {
+        if definition.index != 0 {
+            w.syntax(", ", "window_clause_separator", &stage_ref)?;
+        }
+        let reference = Subject::from(&definition.symbol.binding);
+        w.identifier(&definition.symbol.name, "window_definition", &reference)?;
+        w.syntax(" AS ", "window_definition_as", &reference)?;
+        let start = w.offset;
+        w.syntax("(", "window_spec_open", &reference)?;
+        _window_specification(w, &definition.specification, &reference, alias)?;
+        w.syntax(")", "window_spec_close", &reference)?;
+        w.enclose("window_specification", &reference, start);
+    }
+    Ok(())
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1471`: one window occurrence: its
+/// spelling, then its exact OVER specification.
+pub fn _window_value(w: &mut _Writer<'_>, column: &WindowColumn, alias: &str) -> Raises<()> {
+    let reference = Subject::from(&column.window.r#ref());
+    let start = w.offset;
+    if column.result_cast.is_some() {
+        w.syntax("CAST(", "window_result_cast_open", &reference)?;
+    }
+    let spelling = windowing::SPELLING
+        .iter()
+        .find(|(function, _)| *function == column.function)
+        .map(|(_, spelling)| *spelling)
+        .unwrap_or_else(|| panic!("KeyError: {:?}", column.function));
+    w.syntax(&format!("{spelling}("), "window_open", &reference)?;
+    if column.function == "count" && column.arguments.is_empty() {
+        // count() counts every row of the frame, as COUNT(*) does.
+        w.syntax("*", "window_row_count", &reference)?;
+    }
+    for argument in &column.arguments {
+        if argument.position != 0 {
+            w.syntax(", ", "window_argument_separator", &reference)?;
+        }
+        if let Some(read) = &argument.read {
+            if column.argument_cast.is_some() {
+                w.syntax("CAST(", "window_argument_cast_open", &reference)?;
+            }
+            let terminal = Subject::from(&read.terminal);
+            w.identifier(alias, "window_argument_scope", &terminal)?;
+            w.syntax(".", "window_argument_qualifier", &reference)?;
+            w.identifier(&read.name, "window_argument_column", &terminal)?;
+            if let Some(cast) = &column.argument_cast {
+                w.syntax(
+                    &format!(" AS {cast})"),
+                    "window_argument_cast_close",
+                    &reference,
+                )?;
+            }
+        } else if let Some(parameter) = &argument.parameter {
+            if !windowing::COUNT_ROLES.contains(&argument.role.as_str()) {
+                w.parameter_read(parameter)?;
+            } else if w.family() == "postgres" {
+                // PostgreSQL's structural count is int4; the int8 anchor is cast.
+                w.syntax("CAST(", "window_count_open", &reference)?;
+                w.parameter_read(parameter)?;
+                w.syntax(" AS pg_catalog.int4)", "window_count_close", &reference)?;
+            } else {
+                // MySQL refuses CAST(? AS SIGNED) as a LAG/LEAD offset or NTILE count; every
+                // MySQL count is a bare placeholder.
+                let subject = Subject::from(parameter.original.r#ref());
+                w.emit("?", "parameter", "Int", &subject)?;
+            }
+        } else {
+            let literal = argument
+                .literal
+                .as_ref()
+                .expect("assert argument.literal is not None");
+            w.emit(literal, "literal", "window_argument_literal", &reference)?;
+        }
+    }
+    w.syntax(")", "window_close", &reference)?;
+    w.syntax(" OVER ", "window_over", &reference)?;
+    let specification = &column.specification;
+    if let Some(symbol) = &specification.symbol {
+        w.identifier(&symbol.name, "window_reference", &reference)?;
+    } else {
+        let inner = w.offset;
+        w.syntax("(", "window_spec_open", &reference)?;
+        _window_specification(w, specification, &reference, alias)?;
+        w.syntax(")", "window_spec_close", &reference)?;
+        w.enclose("window_specification", &reference, inner);
+    }
+    if let Some(cast) = &column.result_cast {
+        w.syntax(
+            &format!(" AS {cast})"),
+            "window_result_cast_close",
+            &reference,
+        )?;
+    }
+    w.enclose("window", &reference, start);
+    Ok(())
+}
+
+/// `column.export.ref` of one stage column.
+fn export_subject(column: &RowColumn) -> Subject {
+    match column {
+        RowColumn::Carry(c) => (&c.export.plan_ref()).into(),
+        RowColumn::Value(c) => (&c.export.plan_ref()).into(),
+        RowColumn::AggregateKey(c) => (&c.export.r#ref()).into(),
+        RowColumn::AggregateValue(c) => (&c.export.r#ref()).into(),
+        RowColumn::AggregateProjection(c) => (&c.export.r#ref).into(),
+        RowColumn::Window(c) => (&c.export.r#ref()).into(),
+        RowColumn::WindowProjection(c) => (&c.export.r#ref).into(),
+        RowColumn::Collect(c) => (&c.export.plan_ref()).into(),
+        RowColumn::ResultGroup(c) => (&c.export.plan_ref()).into(),
+    }
+}
+
+/// `column.label` of one stage column.
+fn column_label(column: &RowColumn) -> &str {
+    match column {
+        RowColumn::Carry(c) => &c.label,
+        RowColumn::Value(c) => &c.label,
+        RowColumn::AggregateKey(c) => &c.label,
+        RowColumn::AggregateValue(c) => &c.label,
+        RowColumn::AggregateProjection(c) => &c.label,
+        RowColumn::Window(c) => &c.label,
+        RowColumn::WindowProjection(c) => &c.label,
+        RowColumn::Collect(_) | RowColumn::ResultGroup(_) => {
+            unreachable!("a nested group writes its carriers' labels")
+        }
+    }
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1537`: one stage body: its columns, its
+/// scan, its grouping and its filter.
+pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
+    let scan = &body.scan;
+    let alias = scan.symbol().name.as_str();
+    let stage = body.aggregation.as_deref();
+    let ranked = grouping::ranked_body(w.family(), stage);
+    let ranks: Vec<(Arc<AggregateValueColumn>, String)> = match stage {
+        Some(stage) if ranked => grouping::ranked_layout(stage).1,
+        _ => Vec::new(),
+    };
+    w.syntax("SELECT ", "select", &Subject::from(&body.block.r#ref()))?;
+    for (position, column) in body.columns.iter().enumerate() {
+        let export = export_subject(column);
+        if position > 0 {
+            w.syntax(", ", "separator", &export)?;
+        }
+        match column {
+            RowColumn::Collect(c) => {
+                let scope = c.lateral.symbol.name.as_str();
+                let subject = Subject::from(&c.collect.r#ref());
+                _carriers(w, &c.carriers, scope, "collect_scope", &subject, None)?;
+                continue;
+            }
+            RowColumn::ResultGroup(c) => {
+                let subject = Subject::from(&c.projection_port.plan_ref());
+                let expression = c.expression.as_ref().map(Subject::from);
+                let role = "result_carry_scope";
+                _carriers(w, &c.carriers, alias, role, &subject, expression.as_ref())?;
+                continue;
+            }
+            RowColumn::Carry(c) => {
+                w.identifier(alias, "carry_scope", &Subject::from(&c.input_port))?;
+                w.syntax(".", "carry_qualifier", &export)?;
+                w.identifier(
+                    &c.read.name,
+                    "carry_column",
+                    &Subject::from(&c.read.terminal),
+                )?;
+            }
+            RowColumn::AggregateKey(c) => {
+                w.identifier(alias, "group_key_scope", &Subject::from(&c.input_port))?;
+                w.syntax(".", "group_key_qualifier", &export)?;
+                w.identifier(
+                    &c.read.name,
+                    "group_key_column",
+                    &Subject::from(&c.read.terminal),
+                )?;
+            }
+            RowColumn::AggregateProjection(c) => {
+                w.identifier(alias, "result_scope", &Subject::from(&c.input_port))?;
+                w.syntax(".", "result_qualifier", &export)?;
+                w.identifier(
+                    &c.read.name,
+                    "result_column",
+                    &Subject::from(&c.read.terminal),
+                )?;
+            }
+            RowColumn::AggregateValue(c) => {
+                match ranks.iter().find(|(ranked, _)| Arc::ptr_eq(ranked, c)) {
+                    Some((_, rank)) => _ranked_value(w, c, alias, rank)?,
+                    None => _aggregate_value(w, c, alias)?,
+                }
+            }
+            RowColumn::Window(c) => _window_value(w, c, alias)?,
+            RowColumn::WindowProjection(c) => {
+                w.identifier(alias, "window_result_scope", &Subject::from(&c.input_port))?;
+                w.syntax(".", "window_result_qualifier", &export)?;
+                w.identifier(
+                    &c.read.name,
+                    "window_result_column",
+                    &Subject::from(&c.read.terminal),
+                )?;
+            }
+            RowColumn::Value(c) => w.scalar(&c.value, alias)?,
+        }
+        w.syntax(" AS ", "alias", &export)?;
+        w.identifier(column_label(column), "label", &export)?;
+    }
+    if ranked {
+        let stage = stage.expect("a ranked body has its aggregation");
+        w.syntax(" FROM ", "from", &Subject::from(&stage.aggregation.r#ref()))?;
+        _ranked_rows(w, body, alias)?;
+    } else {
+        _scan_from(w, scan, alias)?;
+    }
+    for lateral in &body.laterals {
+        _collect_lateral(w, lateral)?;
+    }
+    _grouping_tail(w, body, alias)
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1598`: FROM one body's own scan, AS its
+/// alias.
+pub fn _scan_from(w: &mut _Writer<'_>, scan: &Scan, alias: &str) -> Raises<()> {
+    match scan {
+        Scan::Source(scan) => {
+            let source = Subject::from(&scan.source.r#ref());
+            let use_ref = Subject::from(&scan.r#use.r#ref());
+            w.syntax(" FROM ", "from", &source)?;
+            w.identifier(&scan.realization.namespace, "namespace", &source)?;
+            w.syntax(".", "qualifier", &source)?;
+            w.identifier(&scan.realization.name, "relation", &source)?;
+            w.syntax(" AS ", "alias", &use_ref)?;
+            w.identifier(alias, "relation_scope", &use_ref)
+        }
+        Scan::Named(scan) => {
+            let reference = Subject::from(&scan.body.block_ref());
+            let use_ref = Subject::from(&scan.r#use.r#ref());
+            let symbol = scan.body.symbol().expect("a named body has a symbol");
+            w.syntax(" FROM ", "from", &reference)?;
+            w.identifier(&symbol.name, "cte_reference", &reference)?;
+            w.syntax(" AS ", "alias", &use_ref)?;
+            w.identifier(alias, "relation_scope", &use_ref)
+        }
+        Scan::Join(scan) => {
+            let reference = Subject::from(&scan.body.join.r#ref());
+            let tail = Subject::from(&scan.tail.r#ref());
+            w.syntax(" FROM ", "from", &reference)?;
+            w.identifier(&scan.body.symbol.name, "join_reference", &reference)?;
+            w.syntax(" AS ", "alias", &tail)?;
+            w.identifier(alias, "join_scope", &tail)
+        }
+        Scan::Stage(scan) => {
+            let reference = Subject::from(&scan.body.block.r#ref());
+            let block = Subject::from(&scan.block.r#ref());
+            w.syntax(" FROM ", "from", &reference)?;
+            if inline_body(&Unit::Row(scan.body.clone())) {
+                w.syntax("(", "inline_open", &reference)?;
+                _row_select(w, &scan.body)?;
+                w.syntax(")", "inline_close", &reference)?;
+            } else {
+                let symbol = scan
+                    .body
+                    .symbol
+                    .as_ref()
+                    .expect("a named stage has a symbol");
+                w.identifier(&symbol.name, "stage_reference", &reference)?;
+            }
+            w.syntax(" AS ", "alias", &block)?;
+            w.identifier(alias, "stage_scope", &block)
+        }
+        Scan::Result(_) => panic!("AssertionError: a row body scans no result use"),
+    }
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1633`: one body's GROUP BY, window clause
+/// and filter, after its FROM.
+pub fn _grouping_tail(w: &mut _Writer<'_>, body: &RowBody, alias: &str) -> Raises<()> {
+    if let Some(stage) = body.aggregation.as_deref()
+        && !stage.keys.is_empty()
+    {
+        group_by(w, stage, alias)?;
+    }
+    _window_clause(w, body.window.as_deref(), alias)?;
+    if let Some(predicate) = &body.predicate {
+        let satisfying = body.block.kind().value() == "satisfying";
+        w.syntax(
+            " WHERE ",
+            if satisfying { "satisfying" } else { "where" },
+            &Subject::from(&predicate.original.r#ref()),
+        )?;
+        w.scalar(&predicate.value, alias)?;
+    }
+    Ok(())
+}
+
+/// GROUP BY binds the actual input expressions, never an output alias or an ordinal: a
+/// constant-valued key groups by its established value.
+fn group_by(w: &mut _Writer<'_>, stage: &AggregateStage, alias: &str) -> Raises<()> {
+    w.syntax(
+        " GROUP BY ",
+        "group_by",
+        &Subject::from(&stage.aggregation.r#ref()),
+    )?;
+    for (position, column) in stage.keys.iter().enumerate() {
+        let key = match column {
+            StageKey::Key(key) => key,
+            StageKey::Group(group) => {
+                if position > 0 {
+                    let export = Subject::from(&group.export.plan_ref());
+                    w.syntax(", ", "group_separator", &export)?;
+                }
+                // A nested key groups by each of its carriers, in order.
+                let scope = Subject::from(&group.projection_port.plan_ref());
+                for (index, (name, _label, subject)) in group.carriers.iter().enumerate() {
+                    let subject = Subject::from(subject);
+                    if index > 0 {
+                        w.syntax(", ", "group_separator", &subject)?;
+                    }
+                    w.identifier(alias, "result_carry_scope", &scope)?;
+                    w.syntax(".", "qualifier", &subject)?;
+                    w.identifier(name, "collect_carrier_column", &subject)?;
+                }
+                continue;
+            }
+        };
+        let subject = Subject::from(&key.key.r#ref());
+        if position > 0 {
+            w.syntax(", ", "group_separator", &subject)?;
+        }
+        let start = w.offset;
+        w.identifier(alias, "grouping_scope", &Subject::from(&key.input_port))?;
+        w.syntax(".", "grouping_qualifier", &subject)?;
+        w.identifier(
+            &key.read.name,
+            "grouping_column",
+            &Subject::from(&key.read.terminal),
+        )?;
+        w.enclose("grouping", &subject, start);
+    }
+    Ok(())
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1679`: one result body: DISTINCT, the
+/// carried visible tuple, ORDER BY and LIMIT, over the definition's closed projection stage.
+pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
+    use crate::py::ResultColumnOrResultGroupColumn as R;
+    let scan = &body.scan;
+    let alias = scan.symbol.name.as_str();
+    let reference = Subject::from(&body.boundaries[0].r#ref());
+    w.syntax("SELECT ", "select", &reference)?;
+    if let Some(distinct) = &body.distinct {
+        w.syntax(
+            "DISTINCT ",
+            "distinct",
+            &Subject::from(&distinct.distinct.r#ref()),
+        )?;
+    }
+    for (position, column) in body.columns.iter().enumerate() {
+        let (export, projection_port) = match column {
+            R::ResultColumn(c) => (&c.export, &c.projection_port),
+            R::ResultGroupColumn(c) => (&c.export, &c.projection_port),
+        };
+        let export = Subject::from(&export.plan_ref());
+        let projection_port = Subject::from(&projection_port.plan_ref());
+        if position > 0 {
+            w.syntax(", ", "separator", &export)?;
+        }
+        let c = match column {
+            R::ResultGroupColumn(c) => {
+                _carriers(
+                    w,
+                    &c.carriers,
+                    alias,
+                    "result_carry_scope",
+                    &projection_port,
+                    None,
+                )?;
+                continue;
+            }
+            R::ResultColumn(c) => c,
+        };
+        w.identifier(alias, "result_carry_scope", &projection_port)?;
+        w.syntax(".", "result_carry_qualifier", &export)?;
+        w.identifier(
+            &c.read.name,
+            "result_carry_column",
+            &Subject::from(&c.read.terminal),
+        )?;
+        w.syntax(" AS ", "alias", &export)?;
+        w.identifier(&c.label, "label", &export)?;
+    }
+    if let Some(ordinal) = &body.ordinal {
+        w.syntax(
+            ", ",
+            "separator",
+            &Subject::from(&ordinal.order.order.r#ref()),
+        )?;
+        _ordinal(w, ordinal)?;
+    }
+    let reference = Subject::from(&scan.body.block.r#ref());
+    w.syntax(" FROM ", "from", &reference)?;
+    if inline_body(&Unit::Row(scan.body.clone())) {
+        // A capturing let's projection is the derived relation it orders.
+        w.syntax("(", "inline_open", &reference)?;
+        _row_select(w, &scan.body)?;
+        w.syntax(")", "inline_close", &reference)?;
+    } else {
+        let symbol = scan
+            .body
+            .symbol
+            .as_ref()
+            .expect("a named stage has a symbol");
+        w.identifier(&symbol.name, "stage_reference", &reference)?;
+    }
+    let boundary = Subject::from(&scan.boundary.r#ref());
+    w.syntax(" AS ", "alias", &boundary)?;
+    w.identifier(alias, "result_scope", &boundary)?;
+    if let Some(order) = &body.order {
+        w.syntax(
+            " ORDER BY ",
+            "order_by",
+            &Subject::from(&order.order.r#ref()),
+        )?;
+        for item in &order.items {
+            let reference = Subject::from(&item.item.r#ref());
+            if item.position != 0 {
+                w.syntax(", ", "order_separator", &reference)?;
+            }
+            let start = w.offset;
+            w.identifier(alias, "order_scope", &Subject::from(&item.port.plan_ref()))?;
+            w.syntax(".", "order_qualifier", &reference)?;
+            w.identifier(
+                &item.read.name,
+                "order_column",
+                &Subject::from(&item.read.terminal),
+            )?;
+            w.syntax(
+                &format!(" {}", direction(&item.direction)),
+                "order_direction",
+                &reference,
+            )?;
+            w.enclose("order_item", &reference, start);
+        }
+    }
+    if let Some(limit) = &body.limit {
+        let reference = Subject::from(&limit.limit.r#ref());
+        w.syntax(" LIMIT ", "limit", &reference)?;
+        w.emit(
+            &limit.value.to_string(),
+            "literal",
+            "limit_value",
+            &reference,
+        )?;
+    }
+    Ok(())
+}
+
+/// `resulting.DIRECTIONS[direction]`.
+fn direction(direction: &str) -> &'static str {
+    resulting::DIRECTIONS
+        .iter()
+        .find(|(d, _)| *d == direction)
+        .map(|(_, spelling)| *spelling)
+        .unwrap_or_else(|| panic!("KeyError: {direction:?}"))
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1743`: a nested group's count and arrays,
+/// each one physical column of `scope`.
+pub fn _carriers(
+    w: &mut _Writer<'_>,
+    carriers: &[(String, String, PlanRef)],
+    scope: &str,
+    role: &str,
+    subject: &Subject,
+    expression: Option<&Subject>,
+) -> Raises<()> {
+    for (index, (read, label, carrier)) in carriers.iter().enumerate() {
+        let carrier = Subject::from(carrier);
+        if index > 0 {
+            w.syntax(", ", "separator", &carrier)?;
+        }
+        let start = w.offset;
+        w.identifier(scope, role, subject)?;
+        w.syntax(".", "qualifier", &carrier)?;
+        w.identifier(read, "collect_carrier_column", &carrier)?;
+        if let Some(expression) = expression.filter(|_| index == 0) {
+            w.enclose("reference", expression, start);
+        }
+        w.syntax(" AS ", "alias", &carrier)?;
+        w.identifier(label, "label", &carrier)?;
+    }
+    Ok(())
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1758`: `ROW_NUMBER() OVER (ORDER BY <the
+/// terminal's ORDER items>) AS c<V>`.
+pub fn _ordinal(w: &mut _Writer<'_>, ordinal: &CollectOrdinal) -> Raises<()> {
+    let reference = Subject::from(&ordinal.order.order.r#ref());
+    w.syntax("ROW_NUMBER() OVER (ORDER BY ", "ordinal_window", &reference)?;
+    for (position, (item, name, item_direction)) in ordinal.keys.iter().enumerate() {
+        let item_ref = Subject::from(&item.item.r#ref());
+        if position > 0 {
+            w.syntax(", ", "order_separator", &item_ref)?;
+        }
+        w.identifier(
+            &ordinal.scope.name,
+            "order_scope",
+            &Subject::from(&item.port.plan_ref()),
+        )?;
+        w.syntax(".", "order_qualifier", &item_ref)?;
+        w.identifier(name, "order_column", &Subject::from(&item.read.terminal))?;
+        w.syntax(
+            &format!(" {}", direction(item_direction)),
+            "order_direction",
+            &item_ref,
+        )?;
+    }
+    w.syntax(")", "ordinal_window", &reference)?;
+    w.syntax(" AS ", "alias", &reference)?;
+    w.identifier(&ordinal.symbol.name, "ordinal_column", &reference)
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1779`: one Collect read: `LEFT JOIN LATERAL
+/// (SELECT COUNT(*) AS "n", ARRAY_AGG(e.c<j> ORDER BY e.<ordinal>) AS "a<j>", ... FROM
+/// <terminal> AS e) AS g ON TRUE`; a DISTINCT terminal is wrapped by its ordinal SELECT.
+pub fn _collect_lateral(w: &mut _Writer<'_>, lateral: &CollectLateral) -> Raises<()> {
+    let reference = Subject::from(&lateral.collect.r#ref());
+    let target = &lateral.target;
+    let Producer::Unit(unit) = &target.producer else {
+        panic!("AttributeError: a Collect reads a unit")
+    };
+    let use_ref = Subject::from(&target.r#use.r#ref());
+    let scope = target.symbol.name.as_str();
+    w.syntax(" LEFT JOIN LATERAL (", "collect_lateral_open", &reference)?;
+    w.syntax("SELECT ", "select", &reference)?;
+    w.syntax("COUNT(*)", "collect_count", &reference)?;
+    w.syntax(" AS ", "alias", &reference)?;
+    w.identifier(collecting::COUNT, "label", &reference)?;
+    for (child, read, order, alias) in &lateral.arrays {
+        let child = Subject::from(child);
+        w.syntax(", ", "separator", &child)?;
+        w.syntax("ARRAY_AGG(", "collect_array", &child)?;
+        w.identifier(scope, "collect_reference", &use_ref)?;
+        w.syntax(".", "qualifier", &child)?;
+        w.identifier(read, "collect_array", &child)?;
+        w.syntax(" ORDER BY ", "collect_array_order", &child)?;
+        w.identifier(scope, "collect_reference", &use_ref)?;
+        w.syntax(".", "qualifier", &child)?;
+        w.identifier(order, "ordinal_column", &child)?;
+        w.syntax(")", "collect_array", &child)?;
+        w.syntax(" AS ", "alias", &child)?;
+        w.identifier(alias, "label", &child)?;
+    }
+    w.syntax(" FROM ", "from", &reference)?;
+    if let Some(wrapper) = &lateral.wrapper {
+        w.syntax("(", "distinct_wrapper_open", &reference)?;
+        w.syntax("SELECT ", "select", &reference)?;
+        // Each wrapper column is labelled with the name its array reads.
+        assert_eq!(
+            lateral.arrays.len(),
+            lateral.sources.len(),
+            "zip(strict=True)"
+        );
+        for (position, ((child, read, _, _), source)) in
+            lateral.arrays.iter().zip(&lateral.sources).enumerate()
+        {
+            let child = Subject::from(child);
+            if position > 0 {
+                w.syntax(", ", "separator", &child)?;
+            }
+            w.identifier(&wrapper.name, "result_carry_scope", &child)?;
+            w.syntax(".", "result_carry_qualifier", &child)?;
+            w.identifier(source, "result_carry_column", &child)?;
+            w.syntax(" AS ", "alias", &child)?;
+            w.identifier(read, "label", &child)?;
+        }
+        let order = Subject::from(&lateral.ordinal.order.order.r#ref());
+        w.syntax(", ", "separator", &order)?;
+        _ordinal(w, &lateral.ordinal)?;
+        w.syntax(" FROM ", "from", &reference)?;
+    }
+    let block = Subject::from(&unit.block_ref());
+    if inline_body(unit) {
+        // A captured let is the derived relation of its own read.
+        w.syntax("(", "inline_open", &block)?;
+        _unit_select(w, unit)?;
+        w.syntax(")", "inline_close", &block)?;
+    } else {
+        let symbol = unit.symbol().expect("a named producer has a symbol");
+        w.identifier(&symbol.name, "collect_reference", &block)?;
+    }
+    if let Some(wrapper) = &lateral.wrapper {
+        w.syntax(" AS ", "alias", &reference)?;
+        w.identifier(&wrapper.name, "result_scope", &reference)?;
+        w.syntax(")", "distinct_wrapper_close", &reference)?;
+    }
+    w.syntax(" AS ", "alias", &use_ref)?;
+    w.identifier(scope, "collect_reference", &use_ref)?;
+    w.syntax(") AS ", "collect_lateral_close", &reference)?;
+    w.identifier(&lateral.symbol.name, "collect_scope", &reference)?;
+    w.syntax(" ON TRUE", "collect_on_true", &reference)
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1843`: one CTE header: each terminal's
+/// name, a nested group's array columns after its count, and a collected terminal's ordinal.
+pub fn _cte_columns(w: &mut _Writer<'_>, unit: &Unit) -> Raises<()> {
+    use crate::py::ResultColumnOrResultGroupColumn as R;
+    type Carriers<'u> = Option<&'u [(String, String, PlanRef)]>;
+    // Each written column's carriers when it is a nested group (WithheldPort excluded).
+    let columns: Vec<Carriers<'_>> = match unit {
+        Unit::Row(u) => u
+            .columns
+            .iter()
+            .map(|c| match c {
+                RowColumn::Collect(c) => Some(c.carriers.as_slice()),
+                RowColumn::ResultGroup(c) => Some(c.carriers.as_slice()),
+                _ => None,
+            })
+            .collect(),
+        Unit::Result(u) => u
+            .columns
+            .iter()
+            .map(|c| match c {
+                R::ResultGroupColumn(c) => Some(c.carriers.as_slice()),
+                R::ResultColumn(_) => None,
+            })
+            .collect(),
+        Unit::Join(u) => u
+            .columns
+            .iter()
+            .filter_map(|c| match c {
+                JoinOutput::Withheld(_) => None,
+                JoinOutput::Group(c) => Some(Some(c.carriers.as_slice())),
+                JoinOutput::Column(_) => Some(None),
+            })
+            .collect(),
+        Unit::Set(u) => vec![None; u.columns.len()],
+        Unit::Values(u) => vec![None; u.columns.len()],
+    };
+    let cte_columns = unit.cte_columns();
+    let columns = if columns.len() == cte_columns.len() {
+        columns
+    } else {
+        Vec::new()
+    };
+    for (position, symbol) in cte_columns.iter().enumerate() {
+        let binding = Subject::from(&symbol.binding);
+        if position > 0 {
+            w.syntax(", ", "terminal_separator", &binding)?;
+        }
+        w.identifier(&symbol.name, "terminal_column", &binding)?;
+        if let Some(Some(carriers)) = columns.get(position) {
+            for (_, label, subject) in carriers.iter().skip(1) {
+                let subject = Subject::from(subject);
+                w.syntax(", ", "terminal_separator", &subject)?;
+                w.identifier(label, "collect_carrier_column", &subject)?;
+            }
+        }
+    }
+    if let Unit::Result(u) = unit
+        && let Some(ordinal) = &u.ordinal
+    {
+        let reference = Subject::from(&ordinal.order.order.r#ref());
+        w.syntax(", ", "terminal_separator", &reference)?;
+        w.identifier(&ordinal.symbol.name, "ordinal_column", &reference)?;
+    }
+    Ok(())
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1869`: one operand, a wrapper SELECT over
+/// its producer's complete terminal, labelled with the SET-owned output labels.
+pub fn _set_operand_select(
+    w: &mut _Writer<'_>,
+    unit: &SetBody,
+    operand: &SetOperandBody,
+) -> Raises<()> {
+    let reference = Subject::from(&operand.operand.r#ref());
+    let alias = operand.symbol.name.as_str();
+    w.syntax("(", "set_operand_open", &reference)?;
+    w.syntax("SELECT ", "select", &reference)?;
+    for (position, column) in operand.columns.iter().enumerate() {
+        let subject = Subject::from(&operand.inputs[position].r#ref());
+        if position > 0 {
+            w.syntax(", ", "separator", &subject)?;
+        }
+        w.identifier(alias, "set_input_scope", &subject)?;
+        w.syntax(".", "set_input_qualifier", &subject)?;
+        w.identifier(
+            &column.name,
+            "set_input_column",
+            &Subject::from(&column.terminal),
+        )?;
+        w.syntax(" AS ", "alias", &subject)?;
+        let output = &unit.columns[position];
+        w.identifier(
+            &output.label,
+            "label",
+            &Subject::from(&output.export.r#ref()),
+        )?;
+    }
+    w.syntax(" FROM ", "from", &reference)?;
+    match &operand.producer {
+        Producer::Source(bound) => {
+            let source = operand
+                .source
+                .as_ref()
+                .expect("a source operand has its binding");
+            let relation = Subject::from(&source.r#ref());
+            w.identifier(&bound.namespace, "set_namespace", &relation)?;
+            w.syntax(".", "set_qualifier", &relation)?;
+            w.identifier(&bound.name, "set_relation", &relation)?;
+        }
+        Producer::Unit(producer) => {
+            let symbol = producer.symbol().expect("a named producer has a symbol");
+            w.identifier(
+                &symbol.name,
+                "set_reference",
+                &Subject::from(&producer.block_ref()),
+            )?;
+        }
+        Producer::Unnest(_) => panic!("AttributeError: a SET operand reads no unnest"),
+    }
+    w.syntax(" AS ", "set_alias", &reference)?;
+    w.identifier(alias, "set_scope", &reference)?;
+    w.syntax(")", "set_operand_close", &reference)
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1904`: one SET unit, an explicit left fold
+/// of operand SELECTs: `((o0) OP (o1)) OP (o2)`.
+pub fn _set_select(w: &mut _Writer<'_>, unit: &SetBody) -> Raises<()> {
+    let reference = Subject::from(&unit.body.r#ref());
+    let operator = format!(
+        " {} ",
+        setting::operator_spelling(unit.kind, unit.quantifier)
+    );
+    let count = unit.operands.len();
+    for _ in 0..count.saturating_sub(2) {
+        w.syntax("(", "set_fold_open", &reference)?;
+    }
+    _set_operand_select(w, unit, &unit.operands[0])?;
+    for (position, operand) in unit.operands.iter().enumerate().skip(1) {
+        w.syntax(&operator, "set_operator", &reference)?;
+        _set_operand_select(w, unit, operand)?;
+        if position < count - 1 {
+            w.syntax(")", "set_fold_close", &reference)?;
+        }
+    }
+    Ok(())
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1923`: one VALUES unit, typed rows or a
+/// typed empty SELECT for zero rows.
+pub fn _values_select(w: &mut _Writer<'_>, unit: &ValuesBody) -> Raises<()> {
+    let reference = Subject::from(&unit.body.r#ref());
+    let family = w.family();
+    if unit.function.is_some() {
+        return _function_select(w, unit);
+    }
+    if unit.rows.is_empty() || unit.r#final {
+        w.syntax("SELECT ", "select", &reference)?;
+        for (position, column) in unit.columns.iter().enumerate() {
+            let subject = Subject::from(&column.source.r#ref());
+            if position > 0 {
+                w.syntax(", ", "separator", &subject)?;
+            }
+            if unit.rows.is_empty() {
+                w.syntax("CAST(", "anchor_open", &subject)?;
+                w.emit("NULL", "literal", &column.realization.tag, &subject)?;
+                let suffix = parameters::anchor_suffix(&column.physical, None)?;
+                w.syntax(&suffix, "anchor_close", &subject)?;
+            } else {
+                w.identifier(&unit.scope.name, "values_scope", &subject)?;
+                w.syntax(".", "values_qualifier", &subject)?;
+                w.identifier(&format!("c{position}"), "values_column", &subject)?;
+            }
+            w.syntax(" AS ", "alias", &subject)?;
+            w.identifier(
+                &column.label,
+                "label",
+                &Subject::from(&column.export.r#ref()),
+            )?;
+        }
+        if unit.rows.is_empty() {
+            return w.syntax(" WHERE FALSE", "values_empty", &reference);
+        }
+        w.syntax(" FROM (", "values_open", &reference)?;
+    }
+    w.syntax("VALUES ", "values", &reference)?;
+    for (index, row) in unit.rows.iter().enumerate() {
+        if index > 0 {
+            w.syntax(", ", "values_row_separator", &reference)?;
+        }
+        let open = if family == "postgres" { "(" } else { "ROW(" };
+        w.syntax(open, "values_row_open", &reference)?;
+        assert_eq!(row.len(), unit.columns.len(), "zip(strict=True)");
+        for (position, (column, value)) in unit.columns.iter().zip(row).enumerate() {
+            let subject = Subject::from(&column.source.r#ref());
+            if position > 0 {
+                w.syntax(", ", "separator", &subject)?;
+            }
+            let tag = column.realization.tag.as_str();
+            w.syntax("CAST(", "anchor_open", &subject)?;
+            let token = valuing::cell_token(tag, &valuing::literal(value), family);
+            w.emit(&token, "literal", tag, &subject)?;
+            let suffix = parameters::anchor_suffix(&column.physical, None)?;
+            w.syntax(&suffix, "anchor_close", &subject)?;
+        }
+        w.syntax(")", "values_row_close", &reference)?;
+    }
+    if unit.r#final {
+        w.syntax(") AS ", "values_close", &reference)?;
+        w.identifier(&unit.scope.name, "values_alias", &reference)?;
+        w.syntax(" (", "values_columns_open", &reference)?;
+        for (position, column) in unit.columns.iter().enumerate() {
+            let subject = Subject::from(&column.source.r#ref());
+            if position > 0 {
+                w.syntax(", ", "separator", &subject)?;
+            }
+            w.identifier(&format!("c{position}"), "values_column_alias", &subject)?;
+        }
+        w.syntax(")", "values_columns_close", &reference)?;
+    }
+    Ok(())
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1998`: one table-function CTE body, its
+/// column read from the qualified call.
+pub fn _function_select(w: &mut _Writer<'_>, unit: &ValuesBody) -> Raises<()> {
+    let reference = Subject::from(&unit.body.r#ref());
+    let [column] = unit.columns.as_slice() else {
+        panic!("ValueError: a table function has one column")
+    };
+    let subject = Subject::from(&column.source.r#ref());
+    let binding = unit.scope.name.as_str();
+    w.syntax("SELECT ", "select", &reference)?;
+    w.identifier(binding, "function_scope", &subject)?;
+    w.syntax(".", "function_qualifier", &subject)?;
+    w.identifier(binding, "function_column", &subject)?;
+    w.syntax(" FROM ", "from", &reference)?;
+    w.syntax(valuing::SERIES_FUNCTION, "function", &reference)?;
+    w.syntax("(", "function_open", &reference)?;
+    for (position, value) in unit.arguments.iter().enumerate() {
+        if position > 0 {
+            w.syntax(", ", "separator", &reference)?;
+        }
+        w.syntax("CAST(", "anchor_open", &reference)?;
+        let token = parameters::scalar_token("Int", &PyValue::Int((*value).into()), "postgres");
+        w.emit(&token, "literal", "Int", &reference)?;
+        let suffix = parameters::anchor_suffix(valuing::SERIES_PHYSICAL, None)?;
+        w.syntax(&suffix, "anchor_close", &reference)?;
+    }
+    w.syntax(") AS ", "function_close", &reference)?;
+    w.identifier(binding, "function_alias", &reference)?;
+    w.syntax("(", "function_columns_open", &reference)?;
+    w.identifier(binding, "function_column_alias", &subject)?;
+    w.syntax(")", "function_columns_close", &reference)
+}
+
+/// py: `_project/project_sql_emission_rendering.py:2039`
+pub fn _unit_select(w: &mut _Writer<'_>, unit: &Unit) -> Raises<()> {
+    match unit {
+        Unit::Join(unit) => _join_select(w, unit),
+        Unit::Result(unit) => _result_select(w, unit),
+        Unit::Set(unit) => _set_select(w, unit),
+        Unit::Values(unit) => _values_select(w, unit),
+        Unit::Row(unit) => _row_select(w, unit),
+    }
+}
+
+/// The ordered CTE units, then the selected body, under one `WITH`.
+fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
+    let (final_body, cte_units) = units.split_last().expect("a query has its final body");
+    if !cte_units.is_empty() {
+        let scope = w.scope()?;
+        w.syntax("WITH ", "with", &scope)?;
+        for (index, unit) in cte_units.iter().enumerate() {
+            let reference = match unit {
+                Unit::Join(join) => Subject::from(&join.join.r#ref()),
+                unit => Subject::from(&unit.block_ref()),
+            };
+            if index > 0 {
+                w.syntax(", ", "cte_separator", &reference)?;
+            }
+            let symbol = unit.symbol().expect("assert unit.symbol is not None");
+            w.identifier(&symbol.name, "cte_name", &reference)?;
+            w.syntax(" (", "cte_columns_open", &reference)?;
+            _cte_columns(w, unit)?;
+            w.syntax(") AS (", "cte_body_open", &reference)?;
+            _unit_select(w, unit)?;
+            w.syntax(")", "cte_body_close", &reference)?;
+        }
+        w.syntax(" ", "with_body", &Subject::from(&final_body.block_ref()))?;
+    }
+    _unit_select(w, final_body)
+}
+
+/// py: `_project/project_sql_emission_rendering.py:2052`: ordered stage bodies; every range is
+/// a final UTF-8 byte interval.
+pub fn render_row_sql(
+    ast: &Ast,
+    query: &crate::py::SQLRowQueryOrCompiledSQLQuery,
+) -> Raises<Arc<RenderedSQL>> {
+    use crate::py::{
+        SQLRowQueryOrCompiledSQLQuery as Q, SQLSelectOrSQLRowQueryOrSQLJoinQuery as A,
+    };
+    match query {
+        Q::SQLRowQuery(query) => {
+            let mut w = _Writer::new(ast, &query.request);
+            render_units(&mut w, &query.bodies)?;
+            Ok(w.rendered(A::SQLRowQuery(query.clone())))
+        }
+        Q::CompiledSQLQuery(query) => {
+            let mut w = _Writer::compiled(ast, &query.request);
+            render_units(&mut w, query.bodies())?;
+            Ok(w.rendered(A::CompiledSQLQuery(query.clone())))
+        }
+    }
+}
+
+/// py: `_project/project_sql_emission_rendering.py:2074`: one Unnest right input: one call
+/// per array of the left group, zipped by position, then its alias and column aliases.
+pub fn _unnest_rows(w: &mut _Writer<'_>, item: &JoinInput) -> Raises<()> {
+    let reference = Subject::from(&item.original.r#ref());
+    let Producer::Unnest(producer) = &item.producer else {
+        panic!("AttributeError: an Unnest input's producer is its rows")
+    };
+    let unnest = Subject::from(&producer.unnest.r#ref());
+    let source = Subject::from(&producer.unnest.source_ref());
+    w.syntax("LATERAL ROWS FROM (", "unnest_rows_open", &reference)?;
+    for (index, array) in producer.arrays.iter().enumerate() {
+        if index > 0 {
+            w.syntax(", ", "separator", &unnest)?;
+        }
+        w.syntax(
+            &format!("{}(", unnesting::FUNCTION),
+            "unnest_function",
+            &unnest,
+        )?;
+        w.identifier(&producer.scope.name, "unnest_scope", &source)?;
+        w.syntax(".", "qualifier", &source)?;
+        w.identifier(array, "unnest_array", &source)?;
+        w.syntax(")", "unnest_function_close", &unnest)?;
+    }
+    w.syntax(")", "unnest_rows_close", &reference)?;
+    w.syntax(" AS ", "join_alias", &reference)?;
+    w.identifier(&item.symbol.name, "join_scope", &reference)?;
+    w.syntax(" (", "unnest_columns_open", &reference)?;
+    for (index, column) in producer.columns.iter().enumerate() {
+        if index > 0 {
+            w.syntax(", ", "separator", &reference)?;
+        }
+        let terminal = Subject::from(&column.column.terminal);
+        w.identifier(&column.column.name, "unnest_column", &terminal)?;
+    }
+    w.syntax(")", "unnest_columns_close", &reference)
+}
+
+/// py: `_project/project_sql_emission_rendering.py:2100`: one JOIN input relation reference,
+/// then its generated alias; a capturing let is its own LATERAL derived relation.
+pub fn _join_relation(w: &mut _Writer<'_>, item: &JoinInput) -> Raises<()> {
+    let reference = Subject::from(&item.original.r#ref());
+    match &item.producer {
+        Producer::Unnest(_) => return _unnest_rows(w, item),
+        Producer::Source(bound) => {
+            let relation = Subject::from(item.source.as_ref().expect("a source input's binding"));
+            w.identifier(&bound.namespace, "join_namespace", &relation)?;
+            w.syntax(".", "join_qualifier", &relation)?;
+            w.identifier(&bound.name, "join_relation", &relation)?;
+        }
+        Producer::Unit(unit) if inline_body(unit) => {
+            w.syntax("LATERAL (", "lateral_open", &reference)?;
+            _unit_select(w, unit)?;
+            w.syntax(")", "lateral_close", &reference)?;
+        }
+        Producer::Unit(unit) => {
+            let symbol = unit.symbol().expect("a named producer has a symbol");
+            w.identifier(&symbol.name, "join_reference", &reference)?;
+        }
+    }
+    w.syntax(" AS ", "join_alias", &reference)?;
+    w.identifier(&item.symbol.name, "join_scope", &reference)
+}
+
+/// py: `_project/project_sql_emission_rendering.py:2123`: every effective condition
+/// component, each in its own role.
+pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
+    let mut written = 0;
+    for item in &unit.equalities {
+        let reference = Subject::from(&item.original.r#ref());
+        if written > 0 {
+            w.syntax(" AND ", "equality_separator", &reference)?;
+        }
+        let start = w.offset;
+        w.syntax("(", "equality_open", &reference)?;
+        for (index, (scope, port, read)) in [
+            (&item.left_scope, &item.left_port, &item.left),
+            (&item.right_scope, &item.right_port, &item.right),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                w.syntax(" = ", "equality_operator", &reference)?;
+            }
+            let scope = scope
+                .as_ref()
+                .expect("AttributeError: an equality side's scope");
+            w.identifier(&scope.name, "equality_scope", &Subject::from(port))?;
+            w.syntax(".", "equality_qualifier", &reference)?;
+            w.identifier(
+                &read.name,
+                "equality_column",
+                &Subject::from(&read.terminal),
+            )?;
+        }
+        w.syntax(")", "equality_close", &reference)?;
+        w.enclose("relationship_equality", &reference, start);
+        written += 1;
+    }
+    if let Some(predicate) = &unit.predicate {
+        if written > 0 {
+            let on = unit.on().expect("a JOIN predicate has its ON");
+            w.syntax(" AND ", "condition_separator", &Subject::from(&on))?;
+        }
+        w.scalar(predicate, "")?;
+        written += 1;
+    }
+    if written == 0 {
+        return Err(Raised::value_error(
+            "A rendered JOIN condition requires one component.",
+        ));
+    }
+    Ok(())
+}
+
+/// py: `_project/project_sql_emission_rendering.py:2151`: one JOIN occurrence's own SELECT:
+/// explicit ordered published ports; a withheld nested port has no SELECT item.
+pub fn _join_select(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
+    let reference = Subject::from(&unit.join.r#ref());
+    let (left, right) = &unit.inputs;
+    w.syntax("SELECT ", "select", &reference)?;
+    let mut written = 0;
+    for column in &unit.columns {
+        let column = match column {
+            JoinOutput::Withheld(_) => continue,
+            JoinOutput::Group(group) => {
+                if written > 0 {
+                    w.syntax(", ", "separator", &Subject::from(&group.port().plan_ref()))?;
+                }
+                written += 1;
+                let scope = group.scope().expect("AttributeError: a JOIN group's scope");
+                let subject = Subject::from(&group.projection_port.plan_ref());
+                let role = "join_column_scope";
+                _carriers(w, &group.carriers, &scope.name, role, &subject, None)?;
+                continue;
+            }
+            JoinOutput::Column(column) => column,
+        };
+        let port = Subject::from(&column.port.r#ref());
+        if written > 0 {
+            w.syntax(", ", "separator", &port)?;
+        }
+        written += 1;
+        let scope = column
+            .scope
+            .as_ref()
+            .expect("AttributeError: a JOIN column's scope");
+        w.identifier(
+            &scope.name,
+            "join_column_scope",
+            &Subject::from(&column.r#match.r#ref()),
+        )?;
+        w.syntax(".", "join_column_qualifier", &port)?;
+        w.identifier(
+            &column.read.name,
+            "join_column",
+            &Subject::from(&column.read.terminal),
+        )?;
+        w.syntax(" AS ", "alias", &port)?;
+        w.identifier(&column.label, "label", &port)?;
+    }
+    w.syntax(" FROM ", "from", &reference)?;
+    _join_relation(w, left)?;
+    let Some(membership) = unit.membership else {
+        let kind = crate::_project::project_sql_emission_joins::NATIVE_KINDS(unit.kind())
+            .unwrap_or_else(|| panic!("KeyError: {:?}", unit.kind()));
+        w.syntax(&format!(" {kind} "), "join_kind", &reference)?;
+        _join_relation(w, right)?;
+        if unit.kind() != AuthoredJoinKind::Cross {
+            w.syntax(" ON ", "join_on", &reference)?;
+            _join_condition(w, unit)?;
+        }
+        return Ok(());
+    };
+    let open = if membership == "exists" {
+        " WHERE EXISTS ("
+    } else {
+        " WHERE NOT EXISTS ("
+    };
+    w.syntax(open, "membership_open", &reference)?;
+    w.syntax("SELECT ", "membership_select", &reference)?;
+    w.emit(SENTINEL, "literal", "membership_sentinel", &reference)?;
+    w.syntax(" FROM ", "membership_from", &reference)?;
+    _join_relation(w, right)?;
+    w.syntax(" WHERE ", "correlation", &reference)?;
+    _join_condition(w, unit)?;
+    w.syntax(")", "membership_close", &reference)
+}
+
+/// py: `_project/project_sql_emission_rendering.py:2204`: ordered JOIN units and their row
+/// stages as one closed statement.
+pub fn render_join_sql(
+    ast: &Ast,
+    query: &Arc<crate::_project::project_sql_emission_ast::SQLJoinQuery>,
+) -> Raises<Arc<RenderedSQL>> {
+    let mut w = _Writer::new(ast, &query.request);
+    render_units(&mut w, &query.units)?;
+    Ok(w.rendered(crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery::SQLJoinQuery(query.clone())))
+}

@@ -1,0 +1,24 @@
+shape Row:
+    id: Int
+    other: Int | None
+shape Order:
+    id: Int
+    customer_id: Int
+    total: Int
+    created_at: Int
+source rows: Row = postgres.table("rows")
+source orders: Order = postgres.table("orders")
+query result:
+    let recent:
+        capture rows
+        from orders
+        where orders.customer_id == rows.id
+        select:
+            id
+            total
+        order by created_at desc, id
+        limit 2
+    from rows
+    select:
+        id
+        recent_orders = collect recent

@@ -1,0 +1,199 @@
+shape Row:
+    id: Int
+    key: Int | None
+    row_key = unique(id)
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+query per_key:
+    from rhs
+    group by:
+        key
+    select:
+        key
+        n = count()
+query per_id:
+    from rhs
+    group by:
+        id
+    select:
+        id
+        n = count()
+query per_pair:
+    from rhs
+    group by:
+        key
+        id
+    select:
+        key
+        id
+        n = count()
+query over_id:
+    from per_id
+    select:
+        id
+        n
+query joined:
+    from rhs
+    let l = lhs
+    inner join l on l.id == rhs.key
+    select:
+        id = rhs.id
+        key = rhs.key
+query computed:
+    from rhs
+    select:
+        id
+        c = id >= 2
+query filtered:
+    from rhs
+    where id > 2
+    select:
+        id
+        key
+    order by:
+        id
+    limit 5
+query let_rows:
+    from rhs
+    let d = id
+    select:
+        id
+        key
+query windowed:
+    from rhs
+    select:
+        id
+        rn = row_number() window(order by id)
+query distinct_rows:
+    from rhs
+    select distinct:
+        id
+        key
+query any_rows:
+    from rhs
+    where any(p.id == rhs.key for p in lhs)
+    select:
+        id
+        key
+query over_any:
+    from any_rows
+    select:
+        id
+        key
+query per_let:
+    from rhs
+    let k = id
+    group by:
+        k
+    select:
+        k
+        n = count()
+query per_twice:
+    from rhs
+    let k = id
+    group by:
+        id
+    select:
+        id
+        k
+        n = count()
+query per_dup:
+    from rhs
+    group by:
+        id
+    select:
+        id
+        x = id
+        n = count()
+query over_let:
+    from per_let
+    select:
+        id = k
+        n
+query let_alias:
+    from rhs
+    let d = id
+    select:
+        id
+        d
+query over_alias:
+    from per_id
+    let z = id
+    select:
+        id = z
+        n
+query per_computed:
+    from rhs
+    let k = id + 1
+    group by:
+        k
+    select:
+        k
+        n = count()
+query per_id_key:
+    from rhs
+    group by:
+        id
+        key
+    select:
+        k = id
+        j = id
+        key
+        n = count()
+query over_id_key:
+    from per_id_key
+    select:
+        k
+        j
+        key
+        n
+query per_pair_twice:
+    from rhs
+    group by:
+        key
+        id
+    select:
+        k = key
+        j = key
+        n = count()
+query distinct_twice:
+    from per_pair_twice
+    select distinct:
+        k
+        j
+query except_twice:
+    except all per_pair_twice, per_pair_twice
+query intersect_id_key:
+    intersect distinct per_id_key, per_id_key
+query distinct_pair:
+    from rhs
+    select distinct:
+        key
+        c = id >= 2
+query pair_reversed:
+    from distinct_pair
+    select:
+        c
+        key
+query distinct_pair_reversed:
+    from distinct_pair
+    select distinct:
+        c
+        key
+relationship key_to_id(a: Row, b: Row):
+    a.key == b.id
+query related:
+    from rhs
+    where key_to_id(rhs, rhs)
+    select:
+        id
+        key
+query result:
+    from lhs
+    let g = per_key
+    inner join g on g.key == lhs.id
+    group by lhs.key
+    select:
+        k = lhs.key
+        n = count(lhs.id)
+        m = count(g.n)

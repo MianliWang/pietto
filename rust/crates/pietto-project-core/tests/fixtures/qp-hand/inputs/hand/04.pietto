@@ -1,0 +1,20 @@
+query q(a: Int, b: Int):
+    from rows
+    let p = a
+    let r = p + 1
+    let s = id
+    group by:
+        p
+        r
+        s
+    select:
+        r
+        p
+        n = count(r)
+        m = max(s)
+        o = sum(r)
+    having:
+        n > b
+    order by:
+        r
+        n + b
