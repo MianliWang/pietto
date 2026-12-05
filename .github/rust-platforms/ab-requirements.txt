@@ -1,0 +1,14 @@
+# What ab.py's two venvs install from the index, pinned by hash (both venvs, before pietto):
+#   python -m pip install --require-hashes --no-deps --only-binary :all: -r ab-requirements.txt
+# antlr4-python3-runtime 4.13.2: pietto's one dependency, the wheel's hash as uv.lock records it.
+# uv_build 0.13.9 (PyPI upload 2026-11-17): the pure side's build backend ([build-system] requires
+# uv_build>=0.12.5,<0.14.0), so pip builds this tree without build isolation. One hash per runner
+# platform's wheel, as PyPI listed them: manylinux x86_64, manylinux_2_28 aarch64, macOS arm64,
+# Windows amd64.
+antlr4-python3-runtime==4.13.2 \
+    --hash=sha256:fe3835eb8d33daece0e799090eda89719dbccee7aa39ef94eed3818cafa5a7e8
+uv_build==0.13.9 \
+    --hash=sha256:56fce70783044968debb3277cb75e7bcdf0e5fc899bbfa5660f15ae338c11830 \
+    --hash=sha256:8302eb4238e4f2cfdf06853ed52fce88fd47e0cf4d336032defbd89de4245a27 \
+    --hash=sha256:cb4356558f1e44e52897695b9a9e3506b73ad5f59cbe93a4ff1dd9a740fae04c \
+    --hash=sha256:54210df08180d2e55222ff390cf53ac5ed5902f166decff210cc32955d0317fd
