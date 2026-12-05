@@ -163,13 +163,49 @@ _SAVED_RESULT_OWNERS = {
 }
 
 
+# A claimed api.execution returns the extension's objects of these classes, so the names are
+# the extension's classes, given the Python classes' documented surface (doc, signatures,
+# dataclass fields); what they do stays the extension's.
+_NATIVE_CLASSES = ("ResultBatch", "ResultHandle", "SavedRead", "VerifiedExport")
+
+
 def __getattr__(name: str) -> object:
     owner = _COMPILER_OWNERS.get(name) or _SAVED_RESULT_OWNERS.get(name)
     if owner is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     value = getattr(importlib.import_module(f"{__name__}.{owner}"), name)
+    if name in _NATIVE_CLASSES:
+        value = _native_class(name, value)
     globals()[name] = value
     return value
+
+
+def _native_class(name, python):
+    from pietto import _dispatch
+
+    if not _dispatch.claimed("api.execution"):
+        return python
+    import inspect
+
+    native = getattr(_dispatch.native(), name)
+    native.__doc__ = python.__doc__
+    native.__signature__ = inspect.signature(python)
+    for key, member in vars(python).items():
+        if key in ("__dataclass_fields__", "__dataclass_params__", "__match_args__"):
+            setattr(native, key, member)
+        elif not key.startswith("_") and inspect.isfunction(member):
+            setattr(native, key, _routine(getattr(native, key), member))
+    return native
+
+
+def _routine(method, python):
+    """`method` under the signature and doc of the Python class's `python`."""
+    import functools
+
+    def routine(*arguments, **keywords):
+        return method(*arguments, **keywords)
+
+    return functools.update_wrapper(routine, python)
 
 
 def __dir__() -> list[str]:
