@@ -164,6 +164,7 @@ def test_record_checker_rejects_independent_damage(tmp_path):
     import sys
     from dataclasses import asdict
     import _pietto_execution_postgres_rows_probe as lab
+    import pietto
     from pietto._project.project_sql_emission import (
         serialize_project_sql_emission,
         EmissionOutcome,
@@ -186,6 +187,10 @@ def test_record_checker_rejects_independent_damage(tmp_path):
         origins[name] = dict(
             path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest()
         )
+    # Where this process's Pietto came from: the checkout, or an installed
+    # wheel such as the native one.
+    library = Path(pietto.__file__).resolve()
+    origin = "source" if library.is_relative_to(lab.ROOT / "src") else "installed"
     row = dict(
         case="A",
         values=[lab.s01.scalar(1)],
@@ -225,7 +230,7 @@ def test_record_checker_rejects_independent_damage(tmp_path):
     data = json.loads(
         json.dumps(
             dict(
-                origin="source",
+                origin=origin,
                 prefix=sys.prefix,
                 results=[row],
                 origins=origins,
@@ -233,7 +238,7 @@ def test_record_checker_rejects_independent_damage(tmp_path):
             )
         )
     )
-    lab.check_observation(data, "source", ("A",), Path(sys.prefix))
+    lab.check_observation(data, origin, ("A",), Path(sys.prefix))
 
     def damage(record, kind):
         r = record["results"][0]
@@ -270,7 +275,7 @@ def test_record_checker_rejects_independent_damage(tmp_path):
         corrupted = deepcopy(data)
         damage(corrupted, kind)
         with pytest.raises(ValueError):
-            lab.check_observation(corrupted, "source", ("A",), Path(sys.prefix))
+            lab.check_observation(corrupted, origin, ("A",), Path(sys.prefix))
 
     for case, source, phase, kind in (
         ("cancel", "FAILED", "read", "ExecutionError"),
@@ -297,7 +302,7 @@ def test_record_checker_rejects_independent_damage(tmp_path):
             cancel_requested=case == "cancel",
             cancel_sent=case == "cancel",
         )
-        lab.check_observation(controlled, "source", (case,), Path(sys.prefix))
+        lab.check_observation(controlled, origin, (case,), Path(sys.prefix))
         for field, value in (
             ("source", "UNKNOWN"),
             ("delivery", "EARLY_CLOSE"),
@@ -308,7 +313,7 @@ def test_record_checker_rejects_independent_damage(tmp_path):
             damaged = deepcopy(controlled)
             damaged["results"][0]["outcome"][field] = value
             with pytest.raises(ValueError):
-                lab.check_observation(damaged, "source", (case,), Path(sys.prefix))
+                lab.check_observation(damaged, origin, (case,), Path(sys.prefix))
 
 
 def test_binding_does_not_reuse_target_or_role_authority(tmp_path, monkeypatch):

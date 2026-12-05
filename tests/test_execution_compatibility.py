@@ -17,6 +17,8 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tarfile
 import zipfile
@@ -99,11 +101,35 @@ def test_artifact_law_accepts_exact_declarations_and_rejects_coordinated_damage(
         check.check_artifacts(wheel, _sdist(_wheel(salt=b" other")))
 
 
-def test_identity_recomputation_equals_the_running_compiler():
+IDENTITY_CHILD = """import sys
+sys.path.insert(0, sys.argv[1])
+from pietto._project.project_compiled_loading import semantic_build_identity
+print(semantic_build_identity())
+"""
+
+
+def _installed_identity(site: Path) -> str:
+    """The code identity a fresh process computes for the install in `site`."""
+    done = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", IDENTITY_CHILD, str(site)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return done.stdout.strip()
+
+
+def test_identity_recomputation_equals_the_running_compiler(tmp_path):
+    """The pure identity is the installation check's recomputation of the
+    running code. The native one is its build's digest, which the
+    implementation marker records and no pure recomputation gives (R-W9-52,
+    PL.101 (1)); an edit of the installed code gives a new identity and
+    undoing it the build's again (R-W9-53), seen in a copy of the install."""
     import antlr4
+    from pietto import _dispatch
     from pietto._project.project_compiled_loading import semantic_build_identity
 
-    package = ROOT / "src/pietto"
+    package = Path(_dispatch.__file__).resolve().parent
     pietto = {
         "pietto/" + p.relative_to(package).as_posix(): p.read_bytes()
         for p in package.rglob("*.py")
@@ -113,13 +139,32 @@ def test_identity_recomputation_equals_the_running_compiler():
         "antlr4/" + p.relative_to(library).as_posix(): p.read_bytes()
         for p in library.rglob("*.py")
     }
-    assert check.compatibility_identity(_zip(pietto), _zip(runtime)) == (
-        semantic_build_identity()
+    name = "pietto/_project/project_execution.py"
+    recomputed = check.compatibility_identity(_zip(pietto), _zip(runtime))
+    changed = check.compatibility_identity(
+        _zip({**pietto, name: pietto[name] + b"# other\n"}), _zip(runtime)
     )
-    changed = {**pietto, "pietto/_project/project_execution.py": b"# other\n"}
-    assert check.compatibility_identity(_zip(changed), _zip(runtime)) != (
-        semantic_build_identity()
+    assert changed != recomputed
+    if _dispatch.implementation() == "python":
+        assert recomputed == semantic_build_identity()
+        return
+    built = (package / "_native.marker").read_text(encoding="ascii")
+    assert semantic_build_identity() == built != recomputed
+    site = tmp_path / "site"
+    shutil.copytree(
+        package, site / "pietto", ignore=shutil.ignore_patterns("__pycache__")
     )
+    (info,) = package.parent.glob("pietto-*.dist-info")
+    shutil.copytree(info, site / info.name)
+    edited = site / name
+    original = edited.read_bytes()
+    seen = [_installed_identity(site)]
+    edited.write_bytes(original + b"# other\n")
+    seen.append(_installed_identity(site))
+    edited.write_bytes(original)
+    seen.append(_installed_identity(site))
+    assert seen[0] == seen[2] == built
+    assert seen[1] not in (built, changed)
 
 
 def _facts(wheel: bytes) -> dict:

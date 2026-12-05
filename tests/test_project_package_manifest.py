@@ -37,9 +37,6 @@ from pietto._project.package_manifest import (
 )
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
 def test_normalizes_exact_v1_root_aots_and_logical_manifest_path() -> None:
     root_result = _normalize_package_manifest(_activation(), _valid_manifest())
     nested_result = _normalize_package_manifest(
@@ -1049,7 +1046,8 @@ def test_slice3_is_private_pure_and_has_only_trusted_package_consumers() -> None
         Path(package_load_plan.__file__),
         Path(package_rejection.__file__),
     }
-    for path in sorted((REPO_ROOT / "src/pietto").rglob("*.py")):
+    # The package these modules came from: the checkout, or an installed wheel.
+    for path in sorted(Path(pietto.__file__).parent.rglob("*.py")):
         if path == Path(package_manifest.__file__):
             continue
         other_source = path.read_text(encoding="utf-8")

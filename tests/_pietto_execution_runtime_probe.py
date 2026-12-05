@@ -327,6 +327,7 @@ def runtime():
 def child(program, config):
     """A spawned isolated child (fresh interpreter, no inherited handles); the
     caller must reap it."""
+    import pietto
     import subprocess
     import sys
 
@@ -337,7 +338,8 @@ def child(program, config):
             "-B",
             "-c",
             CHILD_HEADER + program,
-            str(ROOT / "src"),
+            # The parent's Pietto, so the child runs its implementation, pure or native.
+            str(Path(pietto.__file__).resolve().parents[1]),
             json.dumps(config),
             str(ROOT / "tests"),
         ],

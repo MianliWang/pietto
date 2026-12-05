@@ -211,6 +211,7 @@ def attach(*, window=True):
 
 def child(program, config):
     """A registered, isolated spawned child; the caller must reap it."""
+    import pietto
     import subprocess
 
     return subprocess.Popen(
@@ -220,7 +221,8 @@ def child(program, config):
             "-B",
             "-c",
             CHILD_HEADER + program,
-            str(ROOT / "src"),
+            # The parent's Pietto, so the child runs its implementation, pure or native.
+            str(Path(pietto.__file__).resolve().parents[1]),
             json.dumps(config),
             str(ROOT / "tests"),
         ],

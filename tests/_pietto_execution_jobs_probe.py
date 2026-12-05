@@ -187,7 +187,10 @@ def hold():
 
 
 def child(program, config):
-    """A registered, isolated child; the caller must reap it."""
+    """A registered, isolated child; the caller must reap it. It imports the
+    parent's Pietto, so both run one implementation, pure or native."""
+    import pietto
+
     return subprocess.Popen(
         [
             sys.executable,
@@ -195,7 +198,7 @@ def child(program, config):
             "-B",
             "-c",
             CHILD_HEADER + program,
-            str(ROOT / "src"),
+            str(Path(pietto.__file__).resolve().parents[1]),
             json.dumps(config),
         ],
         stdin=subprocess.DEVNULL,

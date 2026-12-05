@@ -1086,9 +1086,11 @@ def test_new_consumers_remain_private_without_dynamic_or_renderer_access():
 
     for module in (target, mapping):
         assert module.__all__ == ()
-        path = module.__file__
-        assert type(path) is str
-        facts = REPOSITORY_FACTS.python(Path(path))
+        # The checkout's source of the module; a native install runs a copy.
+        path = (
+            REPOSITORY_FACTS.root / "src" / (module.__name__.replace(".", "/") + ".py")
+        )
+        facts = REPOSITORY_FACTS.python(path)
         assert not any(name.startswith("pietto.sql") for name in facts.imported_modules)
         assert (
             not {"__import__", "import_module", "entry_points", "eval", "exec", "open"}

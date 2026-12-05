@@ -61,6 +61,7 @@ from pietto._project.project_sql_emission_contract import canonical
 from pietto.execution import _errors as errors
 
 ROOT = Path(__file__).resolve().parents[1]
+LIBRARY = Path(execution.__file__).resolve().parents[2]
 PASSWORD = "pw-8c41d2-never-shown"
 MARKER = "secret-7c1e"
 PREMISE = execution.PostgresDeploymentPremise(schemas=("fixture", "pg_catalog"))
@@ -1062,7 +1063,8 @@ def test_loading_and_running_a_bundle_reads_no_project_and_connects_nowhere(
     }
     try:
         result = subprocess.run(
-            [sys.executable, "-I", "-B", "-c", SOURCE_FREE, str(ROOT / "src")],
+            # The parent's Pietto: the child runs its implementation, pure or native.
+            [sys.executable, "-I", "-B", "-c", SOURCE_FREE, str(LIBRARY)],
             input=json.dumps(config) + "\n",
             capture_output=True,
             text=True,
