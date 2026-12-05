@@ -5,9 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 
+from pietto import _dispatch
 from pietto._project import project_job_store as store
 from pietto._project import project_job_workspace as private
-from pietto.execution._errors import RequestRejected, failure, workspace_failure
+from pietto.execution._errors import (
+    Failure,
+    RequestRejected,
+    failure,
+    workspace_failure,
+)
 
 __all__ = [
     "OperationReply",
@@ -50,6 +56,22 @@ def _root(root):
     return os.fspath(root)
 
 
+def _native(name, *arguments):
+    """The extension's call (api.execution): its values, or its refusal raised."""
+    tag, *values = getattr(_dispatch.native(), name)(*arguments)
+    if tag == "request":
+        raise RequestRejected(Failure(*values))
+    return values
+
+
+def _native_reply(fields):
+    """The OperationReply of the extension's fields; the result reads as the store's."""
+    operation, kind, job, sequence, result, observation = fields
+    return OperationReply(
+        operation, kind, job, sequence, store._pairs(result), observation
+    )
+
+
 def _reply(value):
     return OperationReply(
         value.operation,
@@ -69,6 +91,8 @@ def create_workspace(
     The returned reference owns no open file descriptor.  There is no format
     selector, migration, scheduler or deletion operation on this API.
     """
+    if _dispatch.claimed("api.execution"):
+        return WorkspaceRef(*_native("create_workspace", root, budget_bytes))
     path = _root(root)
     if budget_bytes is None:
         raise RequestRejected(failure("PIE-R1001", "PUBLIC_WORKSPACE_BUDGET"))
@@ -95,6 +119,8 @@ def open_workspace(
     root: str | os.PathLike[str], *, expected_identity: str
 ) -> WorkspaceRef:
     """Verify and name an existing v7 workspace without opening a coordinator."""
+    if _dispatch.claimed("api.execution"):
+        return WorkspaceRef(*_native("open_workspace", root, expected_identity))
     path = _root(root)
     if expected_identity is None:
         raise RequestRejected(failure("PIE-R1001", "PUBLIC_WORKSPACE_IDENTITY"))
@@ -119,11 +145,16 @@ def open_workspace(
 
 def new_operation() -> str:
     """Return one caller-held identity for the next durable save step."""
+    if _dispatch.claimed("api.execution"):
+        return _dispatch.native().new_operation()
     return store.new_operation()
 
 
 def operation_result(workspace: WorkspaceRef, operation: str) -> OperationReply | None:
     """Read one recorded step.  It never retries or advances a save flow."""
+    if _dispatch.claimed("api.execution"):
+        (fields,) = _native("operation_result", workspace, operation)
+        return None if fields is None else _native_reply(fields)
     if type(workspace) is not WorkspaceRef:
         raise RequestRejected(failure("PIE-R1002", "PUBLIC_WORKSPACE_REFERENCE"))
     if operation is None:

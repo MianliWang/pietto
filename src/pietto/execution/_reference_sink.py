@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 
+from pietto import _dispatch
 from pietto._project import project_job_sink as private_sink
 from pietto.execution._errors import RequestRejected, failure, sink_failure
 
@@ -32,6 +33,20 @@ def create_reference_sink(
     busy_seconds=5.0,
 ) -> ReferenceSinkDescriptor:
     """Create and read back one qualified local sink without retaining a handle."""
+    if _dispatch.claimed("api.execution"):
+        from pietto.execution._workspace import _native
+
+        return ReferenceSinkDescriptor(
+            *_native(
+                "create_reference_sink",
+                root,
+                namespace,
+                epoch,
+                retention_seconds,
+                budget_bytes,
+                busy_seconds,
+            )
+        )
     if root is None:
         raise RequestRejected(failure("PIE-R1001", "REFERENCE_SINK_ROOT"))
     if not isinstance(root, (str, os.PathLike)):

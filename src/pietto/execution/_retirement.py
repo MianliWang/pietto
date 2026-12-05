@@ -9,7 +9,14 @@ from pietto._project import project_job_workspace as private
 from pietto._project import project_public_jobs as jobs
 from pietto._project.project_compiled_loading import supported_compatibility
 from pietto.execution._errors import RequestRejected, failure, workspace_failure
-from pietto.execution._workspace import OperationReply, WorkspaceRef, _reply
+from pietto import _dispatch
+from pietto.execution._workspace import (
+    OperationReply,
+    WorkspaceRef,
+    _native,
+    _native_reply,
+    _reply,
+)
 
 __all__ = ["retire_generation"]
 
@@ -25,6 +32,17 @@ def retire_generation(
     coordinator; a replacement coordinator may still reconcile old admissions
     only through the private runtime's existing narrow allowance.
     """
+    if _dispatch.claimed("api.execution"):
+        return _native_reply(
+            _native(
+                "retire_generation",
+                workspace,
+                job,
+                generation,
+                operation,
+                supported_compatibility,
+            )
+        )
     if type(workspace) is not WorkspaceRef:
         raise RequestRejected(failure("PIE-R1002", "PUBLIC_WORKSPACE_REFERENCE"))
     for value, prefix, missing, invalid in (
