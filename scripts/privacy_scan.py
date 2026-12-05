@@ -53,11 +53,14 @@ STRING = re.compile(r""""(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'""")
 CODE_ROOTS = ("rust", "src", "scripts", "tests")
 CODE = tuple(".py .pyi .rs .toml .sh .js .c .h .cpp .yml .yaml".split())
 ARCHIVES = (".tar", ".tar.gz", ".tgz", ".tar.xz")
-# Files that held such lines (local evidence paths) before this scan existed, by name.
+# Files allowed by name: those that held such lines (local evidence paths) before this
+# scan existed, and Rust oracle fixtures whose Pietto identity keys read as addresses.
 ALLOWED = frozenset(
     {
         "docs/spec/phase64-slice8-row-equivalence-distinct-quotient-grain-origin-v1.md",
         "docs/spec/validation-consolidation-c01-v1.md",
+        "rust/crates/pietto-project-core/tests/fixtures/module_facts.jsonl",
+        "rust/crates/pietto-project-core/tests/fixtures/relation_graph.jsonl",
         "tests/test_project_module_identity_selected_input_index_trusted_local_loader.py",
     }
 )

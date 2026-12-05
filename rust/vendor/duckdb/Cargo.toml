@@ -16,7 +16,7 @@ name = "duckdb"
 version = "1.20001.0"
 authors = [
     "DuckDB Labs and contributors",
-    "wangfenjin <wangfenj@gmail.com>",
+    "wangfenjin",
 ]
 build = false
 autolib = false
