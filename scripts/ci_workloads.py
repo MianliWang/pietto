@@ -37,10 +37,9 @@ MAX_WORKFLOW_HEALTH_BYTES = (len(RUNTIMES) + 1) * MAX_HEALTH_BYTES
 # Natural CI's job on uv's CPython 3.13.13 under the qualified classes
 # (PL.108); it needs no job and no job needs it.
 QUALIFIED_JOB = "Qualified 3.13"
-# Natural CI's Windows shards of each runtime, in ci.yml's matrix order.
-WINDOWS_SHARDS = ("sql-a-f-and-areas", "sql-g-and-semantic", "sql-h-z")
-# One hosted job per runtime shard and Python: with this ceiling the pure jobs
-# start 39 at once, within the account's 40 concurrent hosted jobs.
+# One hosted job per runtime shard and Python: with this ceiling a run starts 34
+# jobs at once, 25 pure and 9 native, and runs about 40 at its peak, once the
+# Linux wheel releases the native 3.13 jobs: the account's 40 concurrent jobs.
 MAX_RUNTIME_SHARDS = 7
 KINDS = ("shared-acquisition", "process-portability", "general-runtime")
 
@@ -1470,7 +1469,6 @@ def natural_jobs(policy: dict[str, Any]) -> set[str]:
     return {
         *(f"{job} {p}" for job in ("Compiler", "Package", "Python") for p in PYTHONS),
         *(f"Runtime {p} / {s['id']}" for p in PYTHONS for s in policy["shards"]),
-        *(f"Windows {p} / {s}" for p in PYTHONS for s in WINDOWS_SHARDS),
         QUALIFIED_JOB,
         "Target postgres",
         "Target mysql",
@@ -1513,9 +1511,14 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
     )
     critical = None
     if complete:
+        # The Compiler and target jobs wait, for queue order only, for the Linux
+        # wheel and the Rust checks.
+        gate = max(
+            durations["Native / wheel linux-x86_64"], durations["Native / Rust checks"]
+        )
         branches = [
             max(
-                durations[f"Compiler {p}"],
+                gate + durations[f"Compiler {p}"],
                 durations[f"Package {p}"],
                 *(durations[f"Runtime {p} / {s['id']}"] for s in policy["shards"]),
             )
@@ -1531,14 +1534,16 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
             )
             + durations["Native 3.13"]
         )
-        # The Windows, qualified and other native jobs need nothing and nothing
-        # needs them: paths of their own.
+        # The qualified and other native jobs are needed by none: paths of their
+        # own (the Rust checks lie on the gated paths).
         critical = max(
-            max(*branches, durations["Target postgres"], durations["Target mysql"])
+            max(
+                *branches,
+                gate + durations["Target postgres"],
+                gate + durations["Target mysql"],
+            )
             + durations["Target conformance aggregate"],
-            *(durations[f"Windows {p} / {s}"] for p in PYTHONS for s in WINDOWS_SHARDS),
             durations[QUALIFIED_JOB],
-            durations["Native / Rust checks"],
             *(
                 durations[f"Native / {job} {p}"]
                 for job in ("wheel", "tests")

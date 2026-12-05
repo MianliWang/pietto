@@ -1194,10 +1194,21 @@ def test_cost_needs_the_qualified_job_as_a_path_of_its_own():
     cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0)], ci.POLICY)
     # The native completion's path starts with the Linux wheel: four jobs.
     assert cost["longest_dependency_path_job_seconds"] == 240
-    # A package job is on its Python's path to the aggregate; each Windows
-    # shard is a path alone.
-    for windows, path in ((7, 480), (9, 540)):
-        minutes = {"Package 3.13": 6, f"Windows 3.14 / {w.WINDOWS_SHARDS[-1]}": windows}
+    # A run of topology 4, with a Windows job, is not a run of this topology.
+    windows = job("Windows 3.13 / sql-h-z", 1)
+    cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0), windows], ci.POLICY)
+    assert not cost["complete"] and cost["longest_dependency_path_job_seconds"] is None
+    wheel, checks = "Native / wheel linux-x86_64", "Native / Rust checks"
+    for minutes, path in (
+        # A package job is on its Python's path to the aggregate.
+        ({"Package 3.13": 6}, 480),
+        # The Compiler and target jobs start, for queue order only, once the
+        # Linux wheel and the Rust checks have ended: the later leads their path.
+        ({"Compiler 3.13": 7, checks: 2}, 660),
+        ({"Compiler 3.12": 7, wheel: 3}, 720),
+        ({"Target mysql": 7, checks: 2}, 600),
+        ({"Target postgres": 7, wheel: 3, checks: 2}, 660),
+    ):
         jobs = [job(name, minutes.get(name, 1)) for name in names]
         cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0)], ci.POLICY)
         assert cost["longest_dependency_path_job_seconds"] == path

@@ -154,6 +154,7 @@ marks a USER question whose fail-closed default holds.
 | PL.121 (4) | USER | The hand-written parser stays, with an oracle generated from `Pietto.g4` as a development and CI gate; `AGENTS.md`'s generated-parser rule gains its sentence with L1 | L1 |
 | PL.123; PL.138 (8); PL.139 (5) | USER | The Rust build's `QUALIFIED_SQLITE`: its own SQLite 3.53.1, the aligned options and the real `COMPILER=` of the release recipe's linux-x86_64 build, qualified by a campaign with receipts before L3; the engine-identity fields masked and registered; Python's table unchanged; the per-target list withdrawn | L3, L4 |
 | PL.128 | USER | CI topology v3, the 43-job baseline against which the native CI is measured | L1 |
+| PL.140 | USER, with the lead's reading | CI topology 5 after L1's 21.4 and 20.75 minutes: the nine Windows jobs off every push, in a workflow run each day and on each release commit, which `scripts/publish_release.py` requires green; the three `Compiler` jobs and the two target jobs wait, for queue order only, for the Linux wheel and the Rust checks; each landing's measurement decides whether that gate stays ([Native CI](#native-ci-and-the-20-minute-line)) | L1–L4 |
 | PL.138 (1); PL.139 (3) | USER; IMPL | The two-SQLite guard, fail closed where the overlap is detectable and documented where it is not, with R-W9-43's detail words; no Pietto path in a native install opens a store, sink or `sqlite_file` database through `sqlite3` | L3 |
 | PL.138 (2) | USER | `0.3.0`'s interop: checks and refusals in Rust, the data through PyArrow; landing patch 0015 | L3 |
 | PL.138 (3) | USER | `postgres_adbc` through the C++ driver of the user's PyPI package, loaded by Rust through ADBC's C interface; an exception to "the drivers move to Rust"; the code identity covers the driver library | L3 |
@@ -415,12 +416,15 @@ into more jobs until it is back near 20 minutes, with three levers:
 from the start, tests that do not wait for a wheel and a cache keyed by
 `Cargo.lock` and the toolchain, and, once L3 brings the heavy
 differential tests, optimization for them. Each split revises the count again; the measured wall
-is reported after each landing. From L4, Windows' release wheel alone
+is reported after each landing. Where a queue rather than a job sets the
+wall, as at L1, no split reaches it: PL.140's topology 5 below orders the
+queue and takes the Windows jobs off the push, and the measurement after
+each landing also decides whether its gate stays. From L4, Windows' release wheel alone
 takes about 47.5 minutes cold and sharding cannot shorten a wheel, so the
 line holds from L4 only if release wheels leave per-push `main` CI, which
 the owner is asked before L4 under PL.112's due rule.
 
-The numbers it rests on: the 43 jobs take 16.0–19.8 minutes today, 39 of
+The numbers it rested on before L1: the 43 jobs take 16.0–19.8 minutes today, 39 of
 them at once under the account's limit of about 40 concurrent jobs; nine
 of the 18 jobs need no other (1–6 and 15–17), so 48 of the 61 jobs want
 to start at once and about 8 queue until the first jobs end (an estimate
@@ -431,6 +435,48 @@ takes 50.6–62.7 minutes and the wheels 22.2–47.5 minutes (run
 `47286913370`). A `rust-ci/**` workflow cannot reproduce the 61-job
 contention, since `ci.yml` does not run there, so L1's own natural CI is
 the first full measurement.
+
+L1's measurement and topology 5 (PL.140). L1's natural CI took 21.4
+minutes (run `47482566952`, in which the three Windows
+`sql-a-f-and-areas` shards failed early and freed their slots) and its
+repair child's 20.75 minutes (run `47486947402`, all 61 jobs green), both
+over the line. The excess is a queue, not capacity: 48 jobs wanted to
+start at once against about 40, and the eight native 3.13 jobs, queued
+only when the Linux wheel ended at 0.6–0.8 minutes, waited 1.2–5.8
+minutes behind the jobs queued at the start; in `47486947402` the
+critical path was the wheel (0.55), the wait to 6.4 minutes,
+`Native 3.13 / general-runtime-3` (12.4), job 18 (1.0) and the aggregate
+(0.9). The `cargo test` jobs took 0.7–1.6 minutes, so splitting them
+cannot reach the line, and more shards only lengthen the queue. The
+owner's answer makes two changes, topology 5. The nine Windows jobs, with
+their names, steps, pins and shards, leave every push and pull request for
+`.github/workflows/windows.yml`, which runs them each day on `main`'s
+head and, by `workflow_dispatch`, on each release commit; without that one
+run green `scripts/publish_release.py` refuses the release. The per-push
+workflow has 52 jobs. The three `Compiler` jobs and the two target jobs
+need the Linux wheel and `Native / Rust checks` for queue order only,
+whatever their result, so that a run starts 34 jobs and the native 3.13
+jobs queue ahead of those five. The gate rests on a precondition: the
+Linux wheel ends about a minute or more before the Rust checks (0.55–0.8
+against 1.73–1.8 minutes at L1). Once the wheel ends with them or after
+them the gate gains nothing on 52 jobs, and on the 61-job layout it lost
+once the wheel ended after them. Each
+landing's natural CI re-measures both end times and the native 3.13 jobs'
+starts, and that measurement decides whether the gate stays: where the
+precondition no longer holds, the lead removes the gate in a repair child
+and reports it to the owner.
+
+The expected wall. A FIFO model of the queue on 40 slots, fed with the
+measured durations of the six green topology-3 runs, of both L1 runs and of
+rehearsal 4 (`47475658159`), runs high: by 0.4 minutes on topology 3
+(18.1 against a measured mean of 17.7) and by 1.3 and 1.35 minutes when
+each L1 run's own durations are replayed (22.7 against 21.4 and 22.1
+against 20.75). It puts topology 5 at 18.9 minutes on average (p90 19.9,
+8% of green runs over 20), against 23.1 for topology 4 (p90 25.9); without
+the gate 19.1 (p90 20.2, 16%), and with unlimited concurrency 18.9, so the
+queue's cost is gone and the rest is the native chain. Replayed on
+topology 5, both L1 runs' own durations give 18.2 minutes. The model, its
+replay and their data are the lead's working records outside Git (w82).
 
 ## Batches and pushes
 
@@ -467,7 +513,10 @@ Each landing is checked as true (what a user or caller observes), present
 | 90-L5 | `0.3.0` installs the native build only, on the four platforms | The switch commit, the release notes and breaking list | `90-PG` on the switch head's natural CI; the owner's approval; the release commit after it |
 
 Regression: the pure build's full suite on CPython 3.13.13 in each Gate 2;
-the 43 existing jobs stay green; the A/B of pure against native; every
+the 43 existing jobs stay green (from topology 5, 34 on each push and the
+nine Windows jobs in their own workflow, whose latest daily run each
+landing's report reads; a failure there is repaired in a child, as the
+governance says); the A/B of pure against native; every
 unregistered difference blocks publication.
 
 ## Stop points
@@ -487,6 +536,8 @@ The workflow scripts carry these.
    before the next landing; if sharding cannot bring it back, because a
    wheel or the queue sets the wall, the lead reports to the owner;
    whether release wheels leave per-push `main` CI is asked before L4.
+   After each landing the measured Linux wheel and Rust checks decide
+   whether PL.140's queue-order gate stays.
 10. A trust, data-loss or product-semantics question that no row answers,
     such as a crate outside PL.120 (11), a new public refusal or a
     register row other than a masked identity field or a registered
@@ -519,7 +570,7 @@ and the qualified identity on the release recipe's wheel (R3, R17).
 | R4 | `winapi-util` 0.1.11 (Unlicense OR MIT, taken as MIT) | Admitted (R-W9-31), not yet reported on the new-crate list | L2's supply-chain review and report; drop it if `windows-sys` covers its calls | Lead | L2 |
 | R5 | Unpinned build tools | Done in the sandbox (`hashpins`): maturin, ANTLR's runtime and `uv_build` by hash; the native wheel built offline from them | Land with 0001; the rehearsal checks the other platforms' hashes | Lead | L1 |
 | R6 | Wheels not publishable | Validation wheels carry runner tags; `relwheels` drafted the release recipe, recommending `+crt-static` on Windows and r19's 8.1 B | L4's recipe; r19's 8.2 restated on the `90-SW` sheet | Lead; owner | L4; L5 |
-| R7 | CI wall and concurrency | The 43 jobs already take 16.0–19.8 minutes, close to the line; 61 jobs, 48 of them wanting to start at once, against about 40 concurrent (an estimate); full `cargo test` 50.6–62.7 minutes and wheels up to 47.5 minutes cold | The levers from L1, sharding past 20 minutes, the wall reported after each landing; stop point 9 | Lead; owner | Each landing |
+| R7 | CI wall and concurrency | The 43 jobs took 16.0–19.8 minutes; L1's 61 jobs took 21.4 and 20.75 minutes, set by a queue of 48 jobs against about 40 slots; full `cargo test` 50.6–62.7 minutes and wheels up to 47.5 minutes cold | The levers from L1, sharding past 20 minutes, the wall reported after each landing; topology 5 (PL.140), 52 jobs per push, expected about 19 minutes; stop point 9 | Lead; owner | Each landing |
 | R8 | Sandbox-only test data | None left in L1's crates (`l1tests`); the L2 and L3 classes listed; two product tables and a test pin the host's `COMPILER=gcc-15.2.0` | Move data in tree, give gated tests a pinned oracle, or delete them, before each crate lands; PL.138 (8)'s identity replaces the host pin | Sandbox lanes | L2; L3 |
 | R9 | Candidate drift | The series' base is still `191f0eed`, its wheel named 0.2.2, and is to move to the Gate 0 head; the twin of `6e2883f3` done | Rebuild on `main` from the series and one snapshot before each Gate 2; stop point 3 | Integrator; lead | Each landing |
 | R10 | Public exposure and size | `rust/` about 226 MB unpacked at `78e73021`, most of it fixtures; earlier scrubs found host paths | A privacy scan in every landing's Gate 2; fixtures land per landing | Lead | Each landing |

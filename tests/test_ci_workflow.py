@@ -15,9 +15,14 @@ import pytest
 from pathlib import Path
 
 from _pietto_ci_workflow import job as _job
+from scripts import publish_release
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = REPO_ROOT / ".github/workflows/ci.yml"
+# Natural CI's Windows jobs, off every push since topology 5 (PL.140).
+WINDOWS_PATH = REPO_ROOT / ".github/workflows/windows.yml"
+WINDOWS_JOBS = ("windows_twelve", "windows_thirteen", "windows_fourteen")
+WINDOWS_SHARDS = ("sql-a-f-and-areas", "sql-g-and-semantic", "sql-h-z")
 PYTHON_VERSION_PATH = REPO_ROOT / ".python-version"
 PRIMARY = (("3.12", "twelve"), ("3.13", "thirteen"), ("3.14", "fourteen"))
 # Exact setup-python patch per logical family. Reports compare the full
@@ -36,9 +41,6 @@ EXPECTED_JOBS = (
     "package_fourteen",
     "runtime_fourteen",
     "python_fourteen",
-    "windows_twelve",
-    "windows_thirteen",
-    "windows_fourteen",
     "qualified_thirteen",
     *(
         NATIVE_JOBS := (
@@ -68,7 +70,7 @@ NATIVE_RUNNERS = {
 # The target jobs run on 3.13; the qualified job's CPython comes from uv.
 EXPECTED_PINS = {
     job: [SETUP_PATCH[next((p for p, w in PRIMARY if job.endswith("_" + w)), "3.13")]]
-    for job in EXPECTED_JOBS
+    for job in (*EXPECTED_JOBS, *WINDOWS_JOBS)
 } | {
     "windows_twelve": ["3.12.10"],
     "qualified_thirteen": [],
@@ -90,15 +92,19 @@ AUXILIARY = (
 )
 
 
-def _setup_pins(workflow: str) -> dict[str, list[str]]:
+def _setup_pins(workflow: str, jobs=EXPECTED_JOBS) -> dict[str, list[str]]:
     pins = {
         job: re.findall(
             r'(?m)^          python-version: "([^"]*)"$', _job(workflow, job)
         )
-        for job in EXPECTED_JOBS
+        for job in jobs
     }
     assert workflow.count("python-version:") == sum(map(len, pins.values()))
     return pins
+
+
+def _all_setup_pins(ci: str, windows: str) -> dict[str, list[str]]:
+    return _setup_pins(ci) | _setup_pins(windows, WINDOWS_JOBS)
 
 
 def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
@@ -112,12 +118,12 @@ def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
         == EXPECTED_JOBS
     )
     for job in EXPECTED_JOBS:
-        runner = "windows" if job.startswith("windows_") else "ubuntu"
-        runner = NATIVE_RUNNERS.get(job, f"{runner}-latest")
+        runner = NATIVE_RUNNERS.get(job, "ubuntu-latest")
         assert _job(workflow, job).count(f"runs-on: {runner}") == 1
     assert workflow.count("runs-on:") == len(EXPECTED_JOBS)
     assert PYTHON_VERSION_PATH.read_text(encoding="utf-8") == "3.12\n"
-    assert _setup_pins(workflow) == EXPECTED_PINS
+    windows = WINDOWS_PATH.read_text(encoding="utf-8")
+    assert _all_setup_pins(workflow, windows) == EXPECTED_PINS
     for _python, word in PRIMARY:
         runtime = _job(workflow, f"runtime_{word}")
         assert re.findall(r"(?m)^          - ([\w-]+)$", runtime) == [
@@ -130,21 +136,39 @@ def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
             "general-runtime-5",
         ]
         assert "fail-fast: false" in runtime
-        for owner in ("checks", "package"):
-            assert "needs:" not in _job(workflow, f"{owner}_{word}")
+        assert "needs:" not in _job(workflow, f"package_{word}")
         assert "needs:" not in runtime
         assert "include:" not in runtime and "exclude:" not in runtime
-    # Three seven-way runtime matrices, three three-way Windows matrices and the
-    # two-target matrix: 43 pure jobs. All but the three completions and the
-    # aggregate start at once, within the account's 40 concurrent hosted jobs.
-    # The 18 native jobs (topology 4) add 9 that start at once: the rest wait
-    # for the Linux wheel, and some jobs queue behind the 40.
+    # Three seven-way runtime matrices and the two-target matrix: 34 pure jobs
+    # once topology 5 took the nine Windows jobs off the push, and the 18 native
+    # jobs of topology 4. The completions and the aggregate wait for their jobs,
+    # the native 3.13 jobs for the Linux wheel, and the Compiler and target jobs,
+    # for queue order only, for it and the Rust checks: a run starts 34 jobs at
+    # once, and the native 3.13 jobs queue before those five.
     realized = _realized_job_names(workflow)
     assert sorted(realized) == sorted(ci.workloads.natural_jobs(ci.POLICY))
-    assert len(realized) == 61
+    assert len(realized) == 52
     waiting = [job for job in EXPECTED_JOBS if "\n    needs: " in _job(workflow, job)]
-    assert len(_realized_job_names(workflow, waiting)) == 13
-    assert len(realized) - 13 == 48
+    assert len(_realized_job_names(workflow, waiting)) == 18
+    assert len(realized) - 18 == 34
+    gate = (
+        "\n    needs: [native_wheel_linux, native_checks]\n"
+        "    if: ${{ !cancelled() }}\n"
+    )
+    queued = [job for job in EXPECTED_JOBS if gate in _job(workflow, job)]
+    assert queued == [
+        "checks_twelve",
+        "checks_thirteen",
+        "checks_fourteen",
+        "target_conformance",
+    ]
+    assert _realized_job_names(workflow, queued) == [
+        "Compiler 3.12",
+        "Compiler 3.13",
+        "Compiler 3.14",
+        "Target postgres",
+        "Target mysql",
+    ]
     native = _job(workflow, "native_runtime_thirteen")
     assert re.findall(r"(?m)^          - ([\w-]+)$", native) == list(ci.PARTITIONS)
     assert "needs: native_wheel_linux\n" in native
@@ -221,12 +245,14 @@ def _realized_job_names(workflow: str, jobs=EXPECTED_JOBS) -> list[str]:
     ),
 )
 def test_one_floating_or_differently_patched_setup_site_is_rejected(target, old, new):
-    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-    block = _job(workflow, target)
-    damaged = _setup_pins(workflow.replace(block, block.replace(old, new, 1), 1))
-    assert [job for job in EXPECTED_JOBS if damaged[job] != EXPECTED_PINS[job]] == [
-        target
-    ]
+    texts = {
+        path: path.read_text(encoding="utf-8") for path in (WORKFLOW_PATH, WINDOWS_PATH)
+    }
+    path = WINDOWS_PATH if target in WINDOWS_JOBS else WORKFLOW_PATH
+    block = _job(texts[path], target)
+    texts[path] = texts[path].replace(block, block.replace(old, new, 1), 1)
+    damaged = _all_setup_pins(texts[WORKFLOW_PATH], texts[WINDOWS_PATH])
+    assert [job for job in damaged if damaged[job] != EXPECTED_PINS[job]] == [target]
 
 
 def test_ci_sets_java_21_and_pins_the_local_uv_version() -> None:
@@ -257,8 +283,9 @@ def test_ci_sets_java_21_and_pins_the_local_uv_version() -> None:
             assert job.count("UV_PYTHON") == 1
             assert job.count("uv sync --locked") == 1
             assert job.index("uv sync --locked") < job.index("uv run python scripts/")
+    windows = WINDOWS_PATH.read_text(encoding="utf-8")
     for forbidden in ("uv sync --python", "--upgrade", "--refresh"):
-        assert forbidden not in workflow
+        assert forbidden not in workflow and forbidden not in windows
 
 
 def _windows_shards(job: str) -> dict[str, list[str]]:
@@ -276,7 +303,7 @@ def _expand(pattern: str) -> set[str]:
 
 
 def test_windows_jobs_run_the_platform_neutral_areas_outside_coverage() -> None:
-    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    workflow = WINDOWS_PATH.read_text(encoding="utf-8")
     areas = _expand("tests/test_{parser,semantic,ir,plan,sql,project,cli,results}_*.py")
     # The SQLite file route asserts its own refusal there (PL.59).
     areas.add("tests/test_execution_api_sqlite_file.py")
@@ -310,7 +337,7 @@ def test_windows_jobs_run_the_platform_neutral_areas_outside_coverage() -> None:
         for absent in ("needs:", "scripts/ci_validation.py", "-artifact@"):
             assert absent not in job
         shards = _windows_shards(job)
-        assert tuple(shards) == ci.workloads.WINDOWS_SHARDS
+        assert tuple(shards) == WINDOWS_SHARDS
         assert re.findall(r"(?m)^          - ([\w-]+)$", job) == list(shards)
         # Every file of the areas runs in exactly one shard of each Python.
         files = [_expand(p) for patterns in shards.values() for p in patterns]
@@ -321,10 +348,43 @@ def test_windows_jobs_run_the_platform_neutral_areas_outside_coverage() -> None:
         for first in "abcdefghijklmnopqrstuvwxyz0123456789_":
             name = f"tests/test_sql_{first}x.py"
             assert sum(fnmatch.fnmatchcase(name, p) for p in sql) == 1
-    assert "windows_" not in "".join(re.findall(r"(?m)^    needs: .*$", workflow))
+    assert "needs:" not in workflow
     # Goldens and fixtures are compared as bytes, so a Windows checkout keeps LF.
     attributes = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
     assert attributes.startswith("* text=auto eol=lf\n")
+
+
+def test_windows_jobs_run_each_day_and_on_dispatch_but_on_no_push() -> None:
+    windows = WINDOWS_PATH.read_text(encoding="utf-8")
+    # Topology 5 (PL.140): each day on main's head and, dispatched, on a release
+    # commit, with the read-only token of natural CI.
+    assert re.search(
+        r'(?m)^on:\n  schedule:\n    - cron: "\d+ \d+ \* \* \*"\n  workflow_dispatch:\n\n'
+        r"permissions:\n  contents: read\n\njobs:\n",
+        windows,
+    )
+    assert (
+        tuple(re.findall(r"(?m)^  ([a-z_]+):$", windows.split("jobs:\n", 1)[1]))
+        == WINDOWS_JOBS
+    )
+    for job in WINDOWS_JOBS:
+        assert _job(windows, job).count("runs-on: windows-latest") == 1
+    assert windows.count("runs-on:") == len(WINDOWS_JOBS)
+    assert windows.count("persist-credentials: false") == len(WINDOWS_JOBS)
+    lowered = windows.lower()
+    assert not [f for f in FORBIDDEN if f != "workflow_dispatch:" and f in lowered]
+    realized = _realized_job_names(windows, WINDOWS_JOBS)
+    assert realized == [
+        f"Windows {p} / {s}" for p, _ in PRIMARY for s in WINDOWS_SHARDS
+    ]
+    # The release script requires each of them green on the release commit.
+    assert len(realized) == publish_release.WINDOWS_JOBS
+    assert (
+        publish_release.WINDOWS_WORKFLOW
+        == WINDOWS_PATH.relative_to(REPO_ROOT).as_posix()
+    )
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert not [n for n in _realized_job_names(workflow) if n.startswith("Windows")]
 
 
 def test_ci_invokes_only_the_accepted_release_readiness_commands() -> None:
@@ -357,14 +417,17 @@ def test_ci_invokes_only_the_accepted_release_readiness_commands() -> None:
         assert forbidden not in workflow
 
 
-def test_every_action_is_pinned_to_a_reviewed_full_sha() -> None:
-    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+@pytest.mark.parametrize("path", (WORKFLOW_PATH, WINDOWS_PATH), ids=("ci", "windows"))
+def test_every_action_is_pinned_to_a_reviewed_full_sha(path: Path) -> None:
+    workflow = path.read_text(encoding="utf-8")
     uses = re.findall(
         r"(?m)^        uses: ([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)@([0-9a-f]{40}) # (v[0-9.]+)$",
         workflow,
     )
     assert len(uses) == workflow.count("uses:")
-    assert {repository for repository, _, _ in uses} == set(ACTIONS)
+    used = {repository for repository, _, _ in uses}
+    # The Windows jobs use only checkout, setup-python and setup-uv.
+    assert used == set(ACTIONS) if path == WORKFLOW_PATH else used < set(ACTIONS)
     for repository, sha, version in uses:
         assert (sha, version) == ACTIONS[repository]
     assert not re.search(
@@ -372,28 +435,31 @@ def test_every_action_is_pinned_to_a_reviewed_full_sha() -> None:
     )
 
 
+FORBIDDEN = (
+    "contents: write",
+    "write-all",
+    "pull-requests:",
+    "id-token:",
+    "secrets.",
+    "pass" + "word",
+    "pyp" + "i",
+    "tw" + "ine",
+    "pub" + "lish",
+    "dep" + "loy",
+    "pull_request_target",
+    "workflow_run:",
+    "workflow_dispatch:",
+    "continue-on-error",
+    "cancel-in-progress",
+    "|| true",
+    "set +e",
+)
+
+
 def test_ci_has_no_write_credentials_and_only_scoped_evidence_artifacts() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
     lowered = workflow.lower()
-    for forbidden in (
-        "contents: write",
-        "write-all",
-        "pull-requests:",
-        "id-token:",
-        "secrets.",
-        "pass" + "word",
-        "pyp" + "i",
-        "tw" + "ine",
-        "pub" + "lish",
-        "dep" + "loy",
-        "pull_request_target",
-        "workflow_run:",
-        "workflow_dispatch:",
-        "continue-on-error",
-        "cancel-in-progress",
-        "|| true",
-        "set +e",
-    ):
+    for forbidden in FORBIDDEN:
         assert forbidden not in lowered
     assert workflow.count("persist-credentials: false") == len(EXPECTED_JOBS)
     for python, word in PRIMARY:
@@ -433,8 +499,9 @@ def test_ci_has_no_write_credentials_and_only_scoped_evidence_artifacts() -> Non
                 f"name: ci-coverage-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}-{python}-{part}.json"
                 in summary
             )
+    windows = WINDOWS_PATH.read_text(encoding="utf-8")
     for forbidden in ("github-token:", "run-id:", "repository:", "pattern:"):
-        assert forbidden not in workflow
+        assert forbidden not in workflow and forbidden not in windows
     target = _job(workflow, "target_conformance")
     aggregate = _job(workflow, "target_conformance_aggregate")
     for fragment in (
@@ -449,8 +516,9 @@ def test_ci_has_no_write_credentials_and_only_scoped_evidence_artifacts() -> Non
     assert aggregate.count("skip-decompress: true") == 2
 
 
-def test_ci_does_not_rewrite_repository_outputs() -> None:
-    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+@pytest.mark.parametrize("path", (WORKFLOW_PATH, WINDOWS_PATH), ids=("ci", "windows"))
+def test_ci_does_not_rewrite_repository_outputs(path: Path) -> None:
+    workflow = path.read_text(encoding="utf-8")
     for forbidden in (
         "ruff format .",
         "make generate-" + "par" + "ser",
@@ -462,8 +530,9 @@ def test_ci_does_not_rewrite_repository_outputs() -> None:
         assert forbidden not in workflow
 
 
-def test_ci_python_entrypoints_are_current_files() -> None:
-    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+@pytest.mark.parametrize("path", (WORKFLOW_PATH, WINDOWS_PATH), ids=("ci", "windows"))
+def test_ci_python_entrypoints_are_current_files(path: Path) -> None:
+    workflow = path.read_text(encoding="utf-8")
     entrypoints = {
         Path(path)
         for path in re.findall(r"(?:scripts|tests)/[A-Za-z0-9_./-]+\.py", workflow)

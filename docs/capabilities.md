@@ -301,8 +301,9 @@ claims, and this page stays a hand-kept snapshot.
   On Linux, CI runs every test area; on Windows, it runs the parser,
   semantic, IR, plan, SQL, project, CLI and results tests and those of the
   SQLite file route, which there assert its refusal, with no optional extra
-  installed, and smoke-tests the installed wheel (the Windows jobs of the
-  [CI workflow](../.github/workflows/ci.yml),
+  installed, and smoke-tests the installed wheel (the
+  [Windows workflow](../.github/workflows/windows.yml), which runs each day
+  and on each release commit,
   [Phase81 scope](roadmap.md#phase81-scope)).
 - **supported**: the page claims that the capability works there, on the
   evidence that CI gathers there: on Linux, CPython 3.12.14 and 3.13.15 with

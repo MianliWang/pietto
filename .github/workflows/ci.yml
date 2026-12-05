@@ -12,6 +12,14 @@ permissions:
 jobs:
   checks_twelve:
     name: Compiler 3.12
+    # Queue order only (topology 5, PL.140): queued once the Linux wheel and
+    # the Rust checks end, whatever their result, so that the native 3.13
+    # jobs, queued when the wheel ends, go first. That holds only while the
+    # wheel ends about a minute or more before the Rust checks; each landing's
+    # natural CI re-measures it and decides whether the gate stays (Phase90
+    # route, Native CI).
+    needs: [native_wheel_linux, native_checks]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -437,6 +445,9 @@ jobs:
 
   checks_thirteen:
     name: Compiler 3.13
+    # Queue order only, as for Compiler 3.12.
+    needs: [native_wheel_linux, native_checks]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -862,6 +873,9 @@ jobs:
 
   checks_fourteen:
     name: Compiler 3.14
+    # Queue order only, as for Compiler 3.12.
+    needs: [native_wheel_linux, native_checks]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -1284,169 +1298,6 @@ jobs:
           uv run python scripts/ci_validation.py artifact --python 3.14 \
             --report "$RUNNER_TEMP/completion/ci-health-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.14-summary.json" \
             --artifact-id "$ARTIFACT_ID" --artifact-digest "$ARTIFACT_DIGEST"
-
-  windows_twelve:
-    name: Windows 3.12 / ${{ matrix.shard }}
-    strategy:
-      fail-fast: false
-      matrix:
-        shard:
-          - sql-a-f-and-areas
-          - sql-g-and-semantic
-          - sql-h-z
-    runs-on: windows-latest
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          # 3.12 security releases ship no Windows build; 3.12.10 is the last one.
-          python-version: "3.12.10"
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: "0.11.19"
-          enable-cache: false
-          prune-cache: true
-      - name: Configure isolated interpreter environment
-        run: |
-          echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"
-          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
-          echo "UV_PYTHON=$pythonLocation/python.exe" >> "$GITHUB_ENV"
-      - name: Install locked environment
-        run: uv sync --locked
-      - name: Run one shard of the platform-neutral test areas
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          case "$SHARD" in
-            sql-a-f-and-areas) set -- tests/test_sql_[a-f]*.py \
-              tests/test_{parser,ir,plan,project,cli,results}_*.py \
-              tests/test_execution_api_sqlite_file.py ;;
-            sql-g-and-semantic) set -- tests/test_sql_g*.py tests/test_semantic_*.py ;;
-            sql-h-z) set -- tests/test_sql_[!a-g]*.py ;;
-            *) exit 1 ;;
-          esac
-          # Tests, not files, are dealt: one SQL file holds a third of the time.
-          uv run pytest -n 4 --dist=worksteal -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" "$@"
-      - name: Smoke test installed package
-        if: matrix.shard == 'sql-g-and-semantic'
-        run: uv run python scripts/package_smoke.py
-
-  windows_thirteen:
-    name: Windows 3.13 / ${{ matrix.shard }}
-    strategy:
-      fail-fast: false
-      matrix:
-        shard:
-          - sql-a-f-and-areas
-          - sql-g-and-semantic
-          - sql-h-z
-    runs-on: windows-latest
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13.15"
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: "0.11.19"
-          enable-cache: false
-          prune-cache: true
-      - name: Configure isolated interpreter environment
-        run: |
-          echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"
-          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
-          echo "UV_PYTHON=$pythonLocation/python.exe" >> "$GITHUB_ENV"
-      - name: Install locked environment
-        run: uv sync --locked
-      - name: Run one shard of the platform-neutral test areas
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          case "$SHARD" in
-            sql-a-f-and-areas) set -- tests/test_sql_[a-f]*.py \
-              tests/test_{parser,ir,plan,project,cli,results}_*.py \
-              tests/test_execution_api_sqlite_file.py ;;
-            sql-g-and-semantic) set -- tests/test_sql_g*.py tests/test_semantic_*.py ;;
-            sql-h-z) set -- tests/test_sql_[!a-g]*.py ;;
-            *) exit 1 ;;
-          esac
-          # Tests, not files, are dealt: one SQL file holds a third of the time.
-          uv run pytest -n 4 --dist=worksteal -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" "$@"
-      - name: Smoke test installed package
-        if: matrix.shard == 'sql-g-and-semantic'
-        run: uv run python scripts/package_smoke.py
-
-  windows_fourteen:
-    name: Windows 3.14 / ${{ matrix.shard }}
-    strategy:
-      fail-fast: false
-      matrix:
-        shard:
-          - sql-a-f-and-areas
-          - sql-g-and-semantic
-          - sql-h-z
-    runs-on: windows-latest
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14.10"
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: "0.11.19"
-          enable-cache: false
-          prune-cache: true
-      - name: Configure isolated interpreter environment
-        run: |
-          echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"
-          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
-          echo "UV_PYTHON=$pythonLocation/python.exe" >> "$GITHUB_ENV"
-      - name: Install locked environment
-        run: uv sync --locked
-      - name: Run one shard of the platform-neutral test areas
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          case "$SHARD" in
-            sql-a-f-and-areas) set -- tests/test_sql_[a-f]*.py \
-              tests/test_{parser,ir,plan,project,cli,results}_*.py \
-              tests/test_execution_api_sqlite_file.py ;;
-            sql-g-and-semantic) set -- tests/test_sql_g*.py tests/test_semantic_*.py ;;
-            sql-h-z) set -- tests/test_sql_[!a-g]*.py ;;
-            *) exit 1 ;;
-          esac
-          # Tests, not files, are dealt: one SQL file holds a third of the time.
-          uv run pytest -n 4 --dist=worksteal -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" "$@"
-      - name: Smoke test installed package
-        if: matrix.shard == 'sql-g-and-semantic'
-        run: uv run python scripts/package_smoke.py
 
   qualified_thirteen:
     name: Qualified 3.13
@@ -2197,6 +2048,9 @@ jobs:
 
   target_conformance:
     name: Target ${{ matrix.target }}
+    # Queue order only, as for Compiler 3.12.
+    needs: [native_wheel_linux, native_checks]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:

@@ -562,11 +562,6 @@ def _natural_ci_job_names() -> tuple[str, ...]:
                     for python in ("3.12", "3.13", "3.14")
                 },
                 *{
-                    f"Windows {python} / {shard}"
-                    for python in ("3.12", "3.13", "3.14")
-                    for shard in ("sql-a-f-and-areas", "sql-g-and-semantic", "sql-h-z")
-                },
-                *{
                     f"Runtime {python} / {partition}"
                     for python in ("3.12", "3.13", "3.14")
                     for partition in ci_validation.PARTITIONS
@@ -1131,6 +1126,11 @@ def test_bootstrap_observer_requires_exact_workflow_consumers_and_adopted_bytes(
         responses[jobs_path]["total_count"] = len(jobs) - 1
         with pytest.raises(ValueError, match="job inventory"):
             runner.observe_bootstrap(source, 42, "read-only-token")
+    # And any job beyond them: a Windows job, which topology 5 took off the push.
+    responses[jobs_path]["jobs"] = [*jobs, jobs[0] | {"name": "Windows 3.13 / sql-h-z"}]
+    responses[jobs_path]["total_count"] = len(jobs) + 1
+    with pytest.raises(ValueError, match="job inventory"):
+        runner.observe_bootstrap(source, 42, "read-only-token")
 
     responses[jobs_path]["jobs"] = jobs
     responses[jobs_path]["total_count"] = len(jobs)

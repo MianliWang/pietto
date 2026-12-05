@@ -582,6 +582,39 @@ class _Run(NamedTuple):
     inherited: list[str]  # the steps that ran while a token variable was set
 
 
+WINDOWS_RUN = {
+    "id": 8,
+    "path": ".github/workflows/windows.yml",
+    "event": "workflow_dispatch",
+    "run_attempt": 1,
+    "status": "completed",
+    "conclusion": "success",
+}
+DAILY_RUN = WINDOWS_RUN | {"id": 6, "event": "schedule"}
+
+
+def _runs(url, run_id: object = 7, windows: list[dict] | None = None):
+    """The runs of the commit: a green natural CI on push and, of every event, a
+    green daily Windows run (id 6) and a green dispatched one (id 8), or the
+    Windows runs given."""
+    if "&event=push&" in url:
+        runs = [
+            WINDOWS_RUN
+            | {"id": run_id, "path": ".github/workflows/ci.yml", "event": "push"}
+        ]
+    else:
+        assert "&event=" not in url, url
+        runs = [DAILY_RUN, WINDOWS_RUN] if windows is None else windows
+    return 200, json.dumps({"workflow_runs": runs}).encode()
+
+
+def _jobs(url, run_id: object = 7, windows: int = 9):
+    count = windows if "/runs/8/" in url else 21
+    return 200, json.dumps(
+        {"total_count": count, "jobs": [{"conclusion": "success"}] * count}
+    ).encode()
+
+
 def _github(
     url,
     token=None,
@@ -593,20 +626,9 @@ def _github(
 ):
     """GitHub and PyPI that accept every step before `uv publish`."""
     if "/actions/runs?" in url:
-        runs = [
-            {
-                "id": run_id,
-                "path": ".github/workflows/ci.yml",
-                "run_attempt": 1,
-                "status": "completed",
-                "conclusion": "success",
-            }
-        ]
-        return 200, json.dumps({"workflow_runs": runs}).encode()
+        return _runs(url, run_id)
     if url.endswith("/jobs?per_page=100"):
-        return 200, json.dumps(
-            {"total_count": 21, "jobs": [{"conclusion": "success"}] * 21}
-        ).encode()
+        return _jobs(url, run_id)
     if method == "POST":
         return 201, json.dumps(
             {"upload_url": "https://uploads.github.com/u{?name}", "id": 9}
@@ -949,6 +971,143 @@ def test_publish_release_dry_run_keeps_a_preflight_traceback(tmp_path: Path) -> 
     # A dry run reads no token, so an exception keeps its traceback.
     with pytest.raises(KeyError):
         _run(tmp_path, {}, _github, preflight=_crashing_preflight, execute=False)
+
+
+def test_publish_release_checks_natural_ci_and_then_the_windows_run() -> None:
+    urls: list[str] = []
+
+    def http(url, token=None, *rest):
+        urls.append(url)
+        return (_runs if "/actions/runs?" in url else _jobs)(url)
+
+    with mock.patch.object(publish_release, "http", http):
+        lines = publish_release.check_ci(COMMIT, 21, GH)
+
+    assert lines == (
+        "natural CI run 7 attempt 1: 21/21 jobs succeeded\n"
+        "Windows run 8 attempt 1: 9/9 jobs succeeded\n"
+    )
+    assert [url.split("/actions/")[1] for url in urls] == [
+        f"runs?head_sha={COMMIT}&event=push&branch=main&per_page=100",
+        "runs/7/jobs?per_page=100",
+        f"runs?head_sha={COMMIT}&branch=main&per_page=100",
+        "runs/8/jobs?per_page=100",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("windows", "jobs", "stop"),
+    [
+        pytest.param([], 9, "Windows of 111111111111: []", id="no run"),
+        pytest.param(
+            [DAILY_RUN],
+            9,
+            "Windows of 111111111111: [(6, 'schedule', 1, 'completed', 'success')]",
+            id="a daily run but no dispatched one",
+        ),
+        pytest.param(
+            [WINDOWS_RUN | {"path": ".github/workflows/ci.yml"}],
+            9,
+            "Windows of 111111111111: []",
+            id="another workflow's run",
+        ),
+        pytest.param(
+            [WINDOWS_RUN | {"conclusion": "failure"}],
+            9,
+            "Windows of 111111111111: [(8, 'workflow_dispatch', 1, 'completed', 'failure')]",
+            id="a failed run",
+        ),
+        pytest.param(
+            [DAILY_RUN | {"conclusion": "failure"}, WINDOWS_RUN],
+            9,
+            "Windows of 111111111111: [(6, 'schedule', 1, 'completed', 'failure'), (8, ",
+            id="a failed daily run before a green dispatch",
+        ),
+        pytest.param(
+            [DAILY_RUN | {"status": "in_progress", "conclusion": None}, WINDOWS_RUN],
+            9,
+            "Windows of 111111111111: [(6, 'schedule', 1, 'in_progress', None), (8, ",
+            id="a daily run still going beside a green dispatch",
+        ),
+        pytest.param(
+            [DAILY_RUN | {"run_attempt": 2}, WINDOWS_RUN],
+            9,
+            "Windows of 111111111111: [(6, 'schedule', 2, 'completed', 'success'), (8, ",
+            id="a rerun daily run beside a green dispatch",
+        ),
+        pytest.param(
+            [WINDOWS_RUN | {"status": "in_progress", "conclusion": None}],
+            9,
+            "Windows of 111111111111: [(8, 'workflow_dispatch', 1, 'in_progress', None)]",
+            id="a run still going",
+        ),
+        pytest.param(
+            [WINDOWS_RUN | {"run_attempt": 2}],
+            9,
+            "Windows of 111111111111: [(8, 'workflow_dispatch', 2, 'completed', 'success')]",
+            id="a rerun",
+        ),
+        pytest.param(
+            [WINDOWS_RUN, WINDOWS_RUN | {"id": 9}],
+            9,
+            "Windows of 111111111111: [(8, 'workflow_dispatch', 1, 'completed', 'success'), (9, ",
+            id="a second dispatch",
+        ),
+        pytest.param(
+            [WINDOWS_RUN],
+            8,
+            "Windows run 8: 8 of 8 jobs succeeded, need 9/9",
+            id="a job short",
+        ),
+    ],
+)
+def test_publish_release_needs_one_dispatched_windows_run_and_every_one_green(
+    windows: list[dict], jobs: int, stop: str
+) -> None:
+    def http(url, token=None, *rest):
+        if "/actions/runs?" in url:
+            return _runs(url, windows=windows)
+        return _jobs(url, windows=jobs)
+
+    with (
+        mock.patch.object(publish_release, "http", http),
+        pytest.raises(publish_release.Stop) as stopped,
+    ):
+        publish_release.check_ci(COMMIT, 21, GH)
+    assert str(stopped.value).startswith(stop)
+
+
+@pytest.mark.parametrize(
+    ("run", "count", "stop"),
+    [
+        pytest.param(
+            7,
+            21,
+            "natural CI run 7: 20 of 21 jobs succeeded, need 21/21",
+            id="natural CI",
+        ),
+        pytest.param(
+            8, 9, "Windows run 8: 8 of 9 jobs succeeded, need 9/9", id="Windows"
+        ),
+    ],
+)
+def test_publish_release_needs_every_listed_job_successful(
+    run: int, count: int, stop: str
+) -> None:
+    def http(url, token=None, *rest):
+        if f"/runs/{run}/jobs" in url:
+            jobs = [{"conclusion": "success"}] * (count - 1) + [
+                {"conclusion": "failure"}
+            ]
+            return 200, json.dumps({"total_count": count, "jobs": jobs}).encode()
+        return (_runs if "/actions/runs?" in url else _jobs)(url)
+
+    with (
+        mock.patch.object(publish_release, "http", http),
+        pytest.raises(publish_release.Stop) as stopped,
+    ):
+        publish_release.check_ci(COMMIT, 21, GH)
+    assert str(stopped.value) == stop
 
 
 class _Response(io.BytesIO):

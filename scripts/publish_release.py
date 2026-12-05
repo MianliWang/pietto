@@ -10,8 +10,12 @@ take, reads no credential and opens no network connection.
 --execute is refused before anything else where the environment variable CI or
 GITHUB_ACTIONS is set: CI runs only the dry run and the self-tests. Otherwise
 it performs the actions in this order, stopping at the first failure:
-remote state, natural CI of the commit, tag, GitHub pre-release, PyPI upload,
-channel checks. It reads the tokens only from the environment variables
+remote state, natural CI of the commit and its Windows run, tag, GitHub
+pre-release, PyPI upload, channel checks. The Windows workflow runs on no push
+(topology 5, PL.140): the operator dispatches it on main once main is the
+commit, and --execute needs that one run green, all its jobs successful, and
+every other Windows run on the commit, a daily one, green on attempt 1. It
+reads the tokens only from the environment variables
 PIETTO_RELEASE_GH_TOKEN and PIETTO_PYPI_TOKEN and never prints them; set them
 in the command line that runs it, never with `set -x`. Each token is stripped of
 surrounding whitespace (a CRLF file) and must then be 20 or more letters,
@@ -73,6 +77,10 @@ AGENT = "release-script"
 TOKEN_VARIABLES = ("PIETTO_RELEASE_GH_TOKEN", "PIETTO_PYPI_TOKEN")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{20,}")
 CI_VARIABLES = ("CI", "GITHUB_ACTIONS")
+# Natural CI's nine Windows jobs, three shards of each Python, in a workflow of
+# their own since topology 5 (PL.140).
+WINDOWS_WORKFLOW = ".github/workflows/windows.yml"
+WINDOWS_JOBS = 9
 # git grep -E patterns that the tag would freeze, with the paths each reads (between releases only the third
 # matches: README's links to main, which `release_prep.py bump` pins): a fill
 # placeholder or the rehearsal's stand-in for one, a candidate's <FACT-NAME> placeholder, a README link to main
@@ -510,38 +518,50 @@ def must(status_body: tuple[int, bytes], *ok: int) -> dict:
 
 
 def check_ci(commit: str, jobs: int, token: str) -> str:
-    """The line to print (it quotes the server's run id) when the natural CI of commit passed."""
-    runs = must(
-        http(
-            f"{API}/repos/{OWNER_REPO}/actions/runs?head_sha={commit}&event=push&branch=main&per_page=100",
-            token,
-        ),
-        200,
-    )
-    ci = [r for r in runs["workflow_runs"] if r["path"] == ".github/workflows/ci.yml"]
-    # Natural CI only: one run, attempt 1, never a rerun (Lean Gate v3).
-    if (
-        len(ci) != 1
-        or ci[0]["run_attempt"] != 1
-        or ci[0]["status"] != "completed"
-        or ci[0]["conclusion"] != "success"
+    """The lines to print (they quote the server's run ids) when the natural CI of
+    commit and the Windows run dispatched on it passed."""
+    lines = ""
+    for label, event, query, path, count in (
+        ("natural CI", "push", "&event=push", ".github/workflows/ci.yml", jobs),
+        # Every event: a daily run on the commit counts too, so a green dispatch
+        # never stands in for a failed or unfinished one.
+        ("Windows", "workflow_dispatch", "", WINDOWS_WORKFLOW, WINDOWS_JOBS),
     ):
-        raise Stop(
-            f"natural CI of {commit[:12]}: {[(r['id'], r['run_attempt'], r['status'], r['conclusion']) for r in ci]}"
+        runs = must(
+            http(
+                f"{API}/repos/{OWNER_REPO}/actions/runs?head_sha={commit}{query}&branch=main&per_page=100",
+                token,
+            ),
+            200,
         )
-    listed = must(
-        http(
-            f"{API}/repos/{OWNER_REPO}/actions/runs/{ci[0]['id']}/jobs?per_page=100",
-            token,
-        ),
-        200,
-    )
-    done = [j for j in listed["jobs"] if j["conclusion"] == "success"]
-    if listed["total_count"] != jobs or len(done) != jobs:
-        raise Stop(
-            f"CI run {ci[0]['id']}: {len(done)} of {listed['total_count']} jobs succeeded, need {jobs}/{jobs}"
+        ci = [r for r in runs["workflow_runs"] if r["path"] == path]
+        own = [r for r in ci if r["event"] == event]
+        # One run on the event, and every run completed, green and on attempt 1, never
+        # a rerun (Lean Gate v3): a failed Windows run is repaired in a child commit,
+        # not dispatched again.
+        if len(own) != 1 or any(
+            (r["run_attempt"], r["status"], r["conclusion"])
+            != (1, "completed", "success")
+            for r in ci
+        ):
+            raise Stop(
+                f"{label} of {commit[:12]}: {[(r['id'], r['event'], r['run_attempt'], r['status'], r['conclusion']) for r in ci]}"
+            )
+        (run,) = own
+        listed = must(
+            http(
+                f"{API}/repos/{OWNER_REPO}/actions/runs/{run['id']}/jobs?per_page=100",
+                token,
+            ),
+            200,
         )
-    return f"natural CI run {ci[0]['id']} attempt {ci[0]['run_attempt']}: {jobs}/{jobs} jobs succeeded\n"
+        done = [j for j in listed["jobs"] if j["conclusion"] == "success"]
+        if listed["total_count"] != count or len(done) != count:
+            raise Stop(
+                f"{label} run {run['id']}: {len(done)} of {listed['total_count']} jobs succeeded, need {count}/{count}"
+            )
+        lines += f"{label} run {run['id']} attempt {run['run_attempt']}: {count}/{count} jobs succeeded\n"
+    return lines
 
 
 def main(argv: list[str]) -> int:
@@ -613,6 +633,7 @@ def main(argv: list[str]) -> int:
     plan = [
         f"git ls-remote {REMOTE} refs/heads/main refs/tags/{tag}: main must be {commit}, no tag",
         f"GET {API}/repos/{OWNER_REPO}/actions/runs?head_sha={commit}&event=push&branch=main: CI {args.ci_jobs}/{args.ci_jobs} success",
+        f"GET {API}/repos/{OWNER_REPO}/actions/runs?head_sha={commit}&branch=main: every Windows run success, one dispatched, its {WINDOWS_JOBS}/{WINDOWS_JOBS} jobs success",
         f"GET {API}/repos/{OWNER_REPO}/releases/tags/{tag}: must be 404",
         f"GET {PYPI_JSON.format(version=version)}: must be 404",
         f"git -c user.name='{NAME}' -c user.email={EMAIL} tag -a {tag} -m 'pietto {version}' {commit}",
