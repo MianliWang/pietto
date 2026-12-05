@@ -231,7 +231,8 @@ def test_installed_origins_admit_the_extension_only_on_a_native_install():
     """A source module is the checkout's file; the extension, which only a
     native install loads, is the file its installed RECORD row holds."""
     inputs = probe.input_closure(Path(__file__).resolve().parents[1])
-    prefix = "/env"
+    # An absolute prefix on every platform: "/env" has no drive on Windows.
+    prefix = Path(Path.cwd().anchor, "env").as_posix()
     site = prefix + "/lib/python3.13/site-packages/"
     origins = {}
     for name in sorted(
