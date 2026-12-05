@@ -9,7 +9,9 @@ import json
 import os
 import re
 
+from pietto import _dispatch
 from pietto._project import project_public_execution as composition
+from pietto._project.project_compiled_loading import supported_compatibility
 from pietto._project.project_duckdb_emission import (
     DuckDBTemplate,
     prepare_duckdb_live_template,
@@ -21,6 +23,7 @@ from pietto._project.project_sql_emission_cli import (
 from pietto.execution._sqlite import SQLiteTemplate, prepare_sqlite_live_template
 from pietto.execution._errors import (
     CompileRejected,
+    Failure,
     RequestRejected,
     bundle_failure,
     failure,
@@ -41,6 +44,7 @@ _CHOICES = {
     "literal_policy": ("preserve", "bind-safe"),
 }
 _RECORD = re.compile("[0-9a-f]{64}")
+_KEY = "project.emit.bundle"
 
 
 class CompiledQuery:
@@ -211,6 +215,19 @@ def compile_query(
     or RequestRejected (PIE-R1001/R1002) for an invalid argument and
     (PIE-R1004/R1005) when a verified artifact cannot become an execution.
     """
+    if _dispatch.claimed(_KEY):
+        return _native_query(
+            _dispatch.native().compile_query(
+                project,
+                module,
+                kind,
+                name,
+                dialect,
+                emission_contract,
+                literal_policy,
+                supported_compatibility,
+            )
+        )
     _checked_arguments(
         project,
         {
@@ -251,6 +268,27 @@ def _compiled(outcome, template, dialect, main_emits):
     return _query(template, "live", emission, main_emits)
 
 
+def _native_result(result):
+    """The extension's ``("ok", *values)``, or its refusal raised as Python raises it."""
+    tag, *values = result
+    if tag == "request":
+        raise RequestRejected(Failure(*values))
+    if tag == "compile":
+        raise CompileRejected(*values)
+    return values
+
+
+def _native_query(result):
+    """The CompiledQuery around a query the extension compiled or loaded."""
+    (template,) = _native_result(result)
+    query = object.__new__(CompiledQuery)
+    for slot, value in zip(
+        CompiledQuery.__slots__, (template, *template.fields()), strict=True
+    ):
+        object.__setattr__(query, slot, value)
+    return query
+
+
 def _query(template, origin, emission, main_emits=None):
     query = object.__new__(CompiledQuery)
     facts = (
@@ -284,6 +322,12 @@ def export_bundle(query: CompiledQuery) -> QueryBundle:
         raise RequestRejected(failure("PIE-R1001", "PUBLIC_QUERY_REQUIRED"))
     if type(query) is not CompiledQuery:
         raise RequestRejected(failure("PIE-R1002", "PUBLIC_QUERY_TYPE"))
+    if _dispatch.implementation() == "native" and (
+        type(query._template) is _dispatch.native().CompiledTemplate
+    ):
+        return QueryBundle(
+            *_native_result(_dispatch.native().export_bundle(query._template))
+        )
     if type(query._template) is DuckDBTemplate:
         raise RequestRejected(failure("PIE-R1004", "DUCKDB_BUNDLE_ENTRY"))
     if type(query._template) is SQLiteTemplate:
@@ -323,6 +367,16 @@ def load_bundle(
     when the installed code changed meanwhile). Loading reads no project
     file, makes no connection and imports no driver.
     """
+    if _dispatch.claimed(_KEY):
+        return _native_query(
+            _dispatch.native().load_bundle(
+                payload,
+                expected_pin,
+                accepted_producer,
+                accepted_compatibility,
+                supported_compatibility,
+            )
+        )
     if payload is None:
         raise RequestRejected(failure("PIE-R1001", "PUBLIC_PAYLOAD_REQUIRED"))
     if type(payload) is not bytes:
