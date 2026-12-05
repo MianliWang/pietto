@@ -772,6 +772,11 @@ def _run_check_command(namespace: argparse.Namespace) -> int:
 def _run_project_check(root: Path, *, output_format: str) -> int:
     """Run project check in text or project JSON v2 mode."""
 
+    native = _run_native_path(
+        "project.check.check", "project-check", root, output_format
+    )
+    if native is not None:
+        return native
     from pietto._project.check import (
         check_project_parse_only,
         check_project_semantics,
@@ -861,6 +866,9 @@ def _print_project_error(error: ProjectDiscoveryError) -> None:
 def _run_migrate(path: Path) -> int:
     """Emit a complete source migration or diagnostics, never a partial rewrite."""
 
+    native = _run_native_path("file.migrate", "migrate", path)
+    if native is not None:
+        return native
     try:
         result = migrate_file(path)
     except (OSError, UnicodeError) as error:
@@ -876,6 +884,9 @@ def _run_migrate(path: Path) -> int:
 def _run_fmt(path: Path, *, check: bool, write: bool) -> int:
     """Format one file, or refuse it whole when it does not parse cleanly."""
 
+    native = _run_native_path("file.fmt", "fmt", path, check=check, write=write)
+    if native is not None:
+        return native
     try:
         if write:
             _refuse_unsafe_source(path)
@@ -936,6 +947,9 @@ def _run_project_fmt(root: Path, *, write: bool) -> int:
     parses and formats, and, with ``write``, none is a symbolic link and each
     one to replace, and its directory, can be written."""
 
+    native = _run_native_path("project.check.fmt", "project-fmt", root, write=write)
+    if native is not None:
+        return native
     from pietto._project.check import read_explicit_module_sources
 
     directories: dict[Path, tuple[ProjectPinnedRoot, os.stat_result]] = {}
@@ -1137,6 +1151,40 @@ def _run_native_file(
         _write_stderr(stderr.decode("utf-8", "surrogatepass"))
     if stdout:
         _write_stdout(stdout.decode("utf-8", "surrogatepass"))
+    return exit_code
+
+
+def _run_native_path(
+    key: str,
+    seam: str,
+    path: Path,
+    output_format: str = "",
+    *,
+    check: bool = False,
+    write: bool = False,
+) -> int | None:
+    """Run a path entry in the extension when this build claims key, else None.
+
+    Written as _run_native_file writes; stdout goes as bytes where the entry
+    writes bytes: fmt's and migrate's source, and the JSON of project explain
+    and of the relation columns.
+    """
+
+    from pietto import _dispatch
+
+    if not _dispatch.claimed(key):
+        return None
+    exit_code, stdout, stderr = _dispatch.native().run_path(
+        seam, str(path), output_format, check, write
+    )
+    if stderr:
+        _write_stderr(stderr.decode("utf-8", "surrogatepass"))
+    if stdout:
+        binary = seam in ("fmt", "migrate") or (
+            output_format == _FORMAT_JSON
+            and seam in ("project-explain", "project-relation-columns")
+        )
+        _write_stdout(stdout if binary else stdout.decode("utf-8", "surrogatepass"))
     return exit_code
 
 
@@ -1422,6 +1470,12 @@ def _run_project_explain(root: Path, *, output_format: str) -> int:
 
     if _lists_relation_columns(root):
         return _run_project_relation_columns(root, output_format=output_format)
+    # Keyed after the relation-columns decision, which stays in Python.
+    native = _run_native_path(
+        "project.emit.explain", "project-explain", root, output_format
+    )
+    if native is not None:
+        return native
     result = _build_project_explain_runtime(root)
     if output_format == _FORMAT_JSON:
         _write_stdout(serialize_project_explain_json_document(result.envelope))
@@ -1440,6 +1494,14 @@ def _run_project_relation_columns(root: Path, *, output_format: str) -> int:
     """Write pietto.project-relation-columns.v1 as JSON, or as text with the
     errors and diagnostics on stderr as check --project writes them."""
 
+    native = _run_native_path(
+        "project.check.relation-columns",
+        "project-relation-columns",
+        root,
+        output_format,
+    )
+    if native is not None:
+        return native
     from pietto._project_explain.relation_columns import (
         RelationColumn,
         build_project_relation_columns,
