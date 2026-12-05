@@ -4,7 +4,7 @@ Each test observes the installed implementation: the pure install's dispatch
 answers python and claims no key, and a native install's extension is the file
 its RECORD lists, claims no key at L1, refuses a second owner and keeps fd 2
 clean after a panic. On either install, an extension that is recorded or present
-but cannot load refuses the dispatch: nothing falls back to Python.
+but cannot load refuses the dispatch and the code identity: nothing falls back.
 """
 
 from __future__ import annotations
@@ -25,7 +25,12 @@ PACKAGE = Path(_dispatch.__file__).resolve().parent
 CHILD = """import sys
 sys.path.insert(0, sys.argv[1])
 from pietto import _dispatch
-for call in (_dispatch.implementation, lambda: _dispatch.claimed("api.cli")):
+from pietto._project.project_compiled_loading import semantic_build_identity
+for call in (
+    _dispatch.implementation,
+    lambda: _dispatch.claimed("api.cli"),
+    semantic_build_identity,
+):
     try:
         print("answered", call())
     except _dispatch.NativeRefusal as error:
@@ -91,8 +96,8 @@ def test_an_extension_that_cannot_load_refuses_and_nothing_falls_back(tmp_path):
     extension = "_native" + EXTENSION_SUFFIXES[0]
     # The copy itself answers as a pure install.
     site = _copy(tmp_path / "clean")
-    assert _answers(site) == ["answered python", "answered False"]
-    refused = ["refused PIETTO_NATIVE_IMPORT"] * 2
+    assert _answers(site)[:2] == ["answered python", "answered False"]
+    refused = ["refused PIETTO_NATIVE_IMPORT"] * 3
     # A recorded extension that is no loadable module.
     site = _copy(tmp_path / "recorded", extension)
     (site / "pietto" / extension).write_bytes(b"not native")
@@ -120,14 +125,14 @@ def test_an_extension_with_a_second_owner_refuses(tmp_path):
     )
     (info,) = PACKAGE.parent.glob("pietto-*.dist-info")
     shutil.copytree(info, site / info.name)
-    assert _answers(site) == ["answered native", "answered False"]
+    assert _answers(site)[:2] == ["answered native", "answered False"]
     other = site / "pietto-9.9.9.dist-info"
     other.mkdir()
     (other / "METADATA").write_text(
         "Metadata-Version: 2.4\nName: pietto\nVersion: 9.9.9\n", encoding="utf-8"
     )
     (other / "RECORD").write_text(f"pietto/{extension},,\n", encoding="utf-8")
-    assert _answers(site) == ["refused PIETTO_NATIVE_OWNER"] * 2
+    assert _answers(site) == ["refused PIETTO_NATIVE_OWNER"] * 3
 
 
 PANIC = """import threading

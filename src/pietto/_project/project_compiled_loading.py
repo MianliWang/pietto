@@ -50,11 +50,27 @@ def semantic_build_identity() -> str:
     imported runtime, never whatever metadata sys.path happens to find first.
     """
     import antlr4
+    from pietto import _dispatch
 
+    native = _dispatch._native()
     owners = owner_versions("antlr4-python3-runtime", antlr4)
     if len(owners) != 1:
         raise CompiledError("COMPILED_CODE_ORIGIN")
     (antlr_release,) = owners
+    if native is not None:
+        # A native install is identified by its build: the digest build.rs took under
+        # b"pietto.compiled-native-build.v1\0" (rust/crates/pietto-native/build.rs; the
+        # pure tag is below), while the RECORD lists the loaded extension, its
+        # implementation marker and every .py file with their current bytes, and the ANTLR
+        # runtime's RECORD its .py files (R-W9-52); otherwise the digest of the installed
+        # code, computed as below under b"pietto.compiled-native-code.v1\0" with the
+        # extension and the marker (R-W9-53). Either way the runtime's one owner on
+        # sys.path is the pure install's, and its release labels the runtime. Checked on
+        # every call.
+        identity = native[0].code_identity(antlr_release)
+        if identity is None:
+            raise CompiledError("COMPILED_CODE_ORIGIN")
+        return identity
     package = Path(__file__).resolve().parents[1]
     dependency = Path(antlr4.__file__).resolve().parent
     digest = hashlib.sha256(b"pietto.compiled-semantic-code.v1\0")

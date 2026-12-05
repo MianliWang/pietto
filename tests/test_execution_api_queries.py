@@ -883,6 +883,62 @@ def test_a_stray_distribution_never_changes_what_is_accepted(
     assert load(bundle).origin == "bundle" and run(live).outcome.end == "NOT_STARTED"
 
 
+OTHER_INSTALL = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+config = json.loads(sys.stdin.readline())
+from pathlib import Path
+import pietto.execution as pe
+from pietto import _dispatch
+try:
+    answer = [pe.load_bundle(Path(config["payload"]).read_bytes(), **config["records"]).origin]
+except pe.RequestRejected as error:
+    answer = [error.code, error.detail]
+exported = pe.export_bundle(pe.compile_query(config["project"], module="main.pietto",
+    kind="table", name="active_items", dialect="postgres",
+    emission_contract="contract.json", literal_policy="bind-safe"))
+print(json.dumps({"implementation": _dispatch.implementation(), "load": answer,
+    "payload": exported.payload.hex(), "records": {"expected_pin": exported.pin,
+    "accepted_producer": exported.producer,
+    "accepted_compatibility": exported.compatibility}}))
+"""
+
+
+def test_native_and_pure_installs_refuse_each_others_bundles(tmp_path, example, bundle):
+    """A bundle names the code that exported it (PL.101 (1)): a fresh process
+    running the checkout's pure source and this process each load the other's
+    bundle of the same query. On a pure install both run the same code and
+    accept it; a native install and the pure source refuse each other's with
+    PIE-R1005, whichever implementation exported it."""
+    from pietto import _dispatch
+
+    payload = tmp_path / "parent.bundle"
+    payload.write_bytes(bundle.payload)
+    config = {
+        "payload": str(payload),
+        "records": records(bundle),
+        "project": str(example),
+    }
+    done = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", OTHER_INSTALL, str(ROOT / "src")],
+        input=json.dumps(config) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    child = json.loads(done.stdout)
+    assert child["implementation"] == "python"
+    theirs = bytes.fromhex(child["payload"])
+    if _dispatch.implementation() == "python":
+        assert child["load"] == ["bundle"] and theirs == bundle.payload
+        assert execution.load_bundle(theirs, **child["records"]).origin == "bundle"
+        return
+    refusal = ["PIE-R1005", "PUBLIC_BUNDLE_CODE_IDENTITY"]
+    assert child["load"] == refusal
+    assert list(refused(execution.load_bundle, theirs, **child["records"])) == refusal
+
+
 def test_a_code_change_invalidates_compiled_and_loaded_queries(
     example, live, bundle, code, unconnected
 ):
