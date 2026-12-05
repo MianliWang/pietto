@@ -254,10 +254,25 @@ def _main(argv: Sequence[str] | None = None) -> int:
         )
         return _EXIT_USAGE_ERROR
     if namespace.command == "lsp":
+        from pietto import _dispatch
         from pietto._lsp import serve
 
-        return serve(sys.stdin.buffer, sys.stdout.buffer, version=_package_version())
+        stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+        version = _package_version()
+        if _reads_descriptor_zero(stdin) and _dispatch.claimed("api.lsp"):
+            return _dispatch.native().serve_lsp(stdout, version)
+        return serve(stdin, stdout, version=version)
     return 0
+
+
+def _reads_descriptor_zero(stdin: IO[bytes]) -> bool:
+    """Whether serve's reader would read descriptor 0, the one the extension
+    reads; a stdin without one is left to serve, which raises from its frame."""
+
+    try:
+        return stdin.fileno() == 0
+    except Exception:
+        return False
 
 
 def _set_argument(value: str) -> tuple[str, str]:
