@@ -12,13 +12,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import stat
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, NoReturn, overload
 
-from pietto import _batch_output
+from pietto import _batch_output, _dispatch
 from pietto._output_file import (
     is_owned_by_another_user,
     is_read_only,
@@ -211,6 +212,15 @@ def _build_parser(*, batch: bool = False) -> argparse.ArgumentParser:
         ),
     )
     return parser
+
+
+def native_project_emit_sql(arguments: Sequence[str]) -> ProjectEmitResult:
+    """run_project_emit_sql in the extension; only for a route key this build claims."""
+
+    exit_code, stdout, stderr, written = _dispatch.native().run_project_emit_sql(
+        list(arguments), shutil.get_terminal_size().columns
+    )
+    return ProjectEmitResult(exit_code, stdout, stderr, written)
 
 
 def run_project_emit_sql(arguments: Sequence[str]) -> ProjectEmitResult:

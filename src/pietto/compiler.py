@@ -21,7 +21,12 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-from pietto._project.project_sql_emission_cli import EXITS, run_project_emit_sql
+from pietto import _dispatch
+from pietto._project.project_sql_emission_cli import (
+    EXITS,
+    native_project_emit_sql,
+    run_project_emit_sql,
+)
 
 __all__ = ("SqlEmission", "compile_all_sql", "compile_sql")
 
@@ -93,5 +98,9 @@ def _emit(project: str | os.PathLike[str], *flags: str, **options: str) -> SqlEm
         if not isinstance(value, str):
             raise TypeError(f"{key} must be a str")
         arguments.append(f"--{key.replace('_', '-')}=" + str.__str__(value))
-    result = run_project_emit_sql([*arguments, "--format=json"])
+    arguments.append("--format=json")
+    if _dispatch.claimed("api.compiler"):
+        result = native_project_emit_sql(arguments)
+    else:
+        result = run_project_emit_sql(arguments)
     return SqlEmission(_STATUSES[result.exit_code], result.stdout)
