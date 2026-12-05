@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pietto import _dispatch
 from pietto._project import project_job_store as store
 from pietto._project import project_job_workspace as private_workspace
 from pietto._project import project_job_extraction as extraction
@@ -14,8 +15,14 @@ from pietto.execution._errors import (
     request_failure,
     workspace_failure,
 )
-from pietto.execution._saved import SaveCloseHandle, SaveReply, _checked_request
-from pietto.execution._workspace import WorkspaceRef, _reply, operation_result
+from pietto.execution._query import CompiledQuery
+from pietto.execution._saved import (
+    SaveCloseHandle,
+    SaveReply,
+    _checked_request,
+    _native_saved,
+)
+from pietto.execution._workspace import WorkspaceRef, _native, _reply, operation_result
 
 __all__ = ["R2SourceInput", "recover", "save_recoverable"]
 
@@ -48,6 +55,26 @@ def _recovery_trust(query, expected_pin, accepted_producer, accepted_compatibili
     ):
         raise RequestRejected(failure("PIE-R1008", "PUBLIC_R2_TRUST"))
     return root.expected_pin, root.accepted_producer, root.accepted_compatibility
+
+
+def _native_query(query):
+    """A query the extension compiled or loaded, while it claims api.execution."""
+    return (
+        type(query) is CompiledQuery
+        and _dispatch.implementation() == "native"
+        and type(query._template) is _dispatch.native().CompiledTemplate
+        and _dispatch.claimed("api.execution")
+    )
+
+
+def _native_r2(name, *arguments):
+    """The extension's save_recoverable or recover: its SaveReply, or its refusal raised."""
+    # _checked_request reads _saved's supported_compatibility when it runs.
+    from pietto.execution._saved import supported_compatibility
+
+    return _native_saved(
+        SaveReply, SaveCloseHandle, _native(name, *arguments, supported_compatibility)
+    )
 
 
 def _generation(workspace, template, binding, route, isolation, operation, job):
@@ -95,6 +122,22 @@ def save_recoverable(
 
     ``parameters`` binds a query's declared parameters by name; a new
     generation may use new values."""
+    if _native_query(query):
+        return _native_r2(
+            "save_recoverable",
+            workspace,
+            query,
+            source_requirements,
+            operation,
+            route,
+            access,
+            premise,
+            limits,
+            isolation,
+            values,
+            job,
+            parameters,
+        )
     (
         binding,
         supplied,
@@ -237,6 +280,29 @@ def recover(
 
     ``values`` and ``parameters`` restate the saved generation's binding:
     each must equal the saved value with the same type (BINDING_VECTOR)."""
+    if _native_query(query):
+        return _native_r2(
+            "recover",
+            workspace,
+            job,
+            generation,
+            checkpoint,
+            query,
+            source_requirements,
+            operation,
+            route,
+            access,
+            premise,
+            limits,
+            expected_pin,
+            accepted_producer,
+            accepted_compatibility,
+            purpose,
+            seconds,
+            isolation,
+            values,
+            parameters,
+        )
     if (
         type(purpose) is not str
         or not purpose

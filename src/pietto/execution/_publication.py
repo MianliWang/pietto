@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
+from pietto import _dispatch
 from pietto._project import project_job_publication as private
 from pietto._project import project_job_capture as capture
 from pietto._project import project_job_store as store
@@ -12,7 +13,13 @@ from pietto._project import project_job_workspace as job_workspace
 from pietto._project.project_compiled_schema import VERSIONS
 from pietto.execution._errors import RequestRejected, failure, workspace_failure
 from pietto.execution._saved import _parameters
-from pietto.execution._workspace import OperationReply, WorkspaceRef, _reply
+from pietto.execution._workspace import (
+    OperationReply,
+    WorkspaceRef,
+    _native,
+    _native_reply,
+    _reply,
+)
 
 __all__ = ["PublicationReply", "publish_saved_generation"]
 
@@ -121,6 +128,28 @@ def publish_saved_generation(
     ``values`` and ``parameters`` restate the saved binding as for
     open_saved_read().
     """
+    if _dispatch.claimed("api.execution"):
+        identity, recorded, *fields = _native(
+            "publish_saved_generation",
+            workspace,
+            job,
+            generation,
+            checkpoint,
+            closing,
+            purpose,
+            route,
+            isolation,
+            values,
+            expected_pin,
+            accepted_producer,
+            accepted_compatibility,
+            seconds,
+            operation,
+            parameters,
+        )
+        return PublicationReply(
+            identity, None if recorded is None else _native_reply(recorded), *fields
+        )
     _checked(
         workspace,
         job,
