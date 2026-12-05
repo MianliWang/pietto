@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from copy import copy
+import csv
 from dataclasses import replace
 import hashlib
 import importlib
@@ -11111,7 +11113,56 @@ def _exact(left, right):
     )
 
 
-def verify_report(value, context, inputs):
+def verify_origins(origins, prefix, inputs, native=False):
+    """Every imported Pietto module is an installed file: a source module whose bytes
+    are the checkout's, and, exactly on a native install, the extension, whose bytes
+    the installed RECORD row holds (R-W9-52), since it has no source in the checkout."""
+    prefix = Path(prefix)
+    required = {"pietto._project." + name for name in PRODUCTS} | {
+        "pietto._project.check",
+        "pietto._project.project_sql_emission",
+        "pietto._project.project_sql_plan_verification",
+    }
+    if (
+        not isinstance(origins, dict)
+        or not required <= set(origins)
+        or not prefix.is_absolute()
+        or ".." in prefix.parts
+        or ("pietto._native" in origins) != native
+    ):
+        raise ValueError("installed product origins")
+    for name, origin in origins.items():
+        extension = name == "pietto._native"
+        if (
+            (name != "pietto" and not name.startswith("pietto."))
+            or set(origin)
+            != {"path", "member", "sha256", *(("record",) if extension else ())}
+            or not Path(origin["path"]).is_relative_to(prefix)
+            or "site-packages" not in Path(origin["path"]).parts
+            or ".." in Path(origin["path"]).parts
+            or not origin["path"].endswith("/site-packages/" + origin["member"])
+        ):
+            raise ValueError("foreign installed origin")
+        if extension:
+            digest = base64.urlsafe_b64encode(bytes.fromhex(origin["sha256"]))
+            if not (
+                origin["member"].startswith("pietto/_native.")
+                and origin["member"].endswith((".so", ".pyd"))
+                and origin["record"] == "sha256=" + digest.rstrip(b"=").decode()
+            ):
+                raise ValueError("foreign installed origin")
+        elif (
+            origin["member"]
+            not in (
+                name.replace(".", "/") + ".py",
+                name.replace(".", "/") + "/__init__.py",
+            )
+            or inputs.get("src/" + origin["member"]) != origin["sha256"]
+        ):
+            raise ValueError("foreign installed origin")
+
+
+def verify_report(value, context, inputs, native=False):
     """Data-only checks require actual measured types/values, not an exit-zero flag."""
     if (
         type(value) is not dict
@@ -11196,36 +11247,8 @@ def verify_report(value, context, inputs):
     _nested().verify(cases, sys.modules[__name__])
     _nested_interop().verify(cases, sys.modules[__name__])
     _nested_ipc().verify(cases, sys.modules[__name__])
-    origins = value["origins"]
     prefix = Path(value["prefix"])
-    required = {"pietto._project." + name for name in PRODUCTS} | {
-        "pietto._project.check",
-        "pietto._project.project_sql_emission",
-        "pietto._project.project_sql_plan_verification",
-    }
-    if (
-        not isinstance(origins, dict)
-        or not required <= set(origins)
-        or not prefix.is_absolute()
-        or ".." in prefix.parts
-    ):
-        raise ValueError("installed product origins")
-    for name, origin in origins.items():
-        if (
-            (name != "pietto" and not name.startswith("pietto."))
-            or set(origin) != {"path", "member", "sha256"}
-            or not Path(origin["path"]).is_relative_to(prefix)
-            or "site-packages" not in Path(origin["path"]).parts
-            or ".." in Path(origin["path"]).parts
-            or origin["member"]
-            not in (
-                name.replace(".", "/") + ".py",
-                name.replace(".", "/") + "/__init__.py",
-            )
-            or not origin["path"].endswith("/site-packages/" + origin["member"])
-            or inputs.get("src/" + origin["member"]) != origin["sha256"]
-        ):
-            raise ValueError("foreign installed origin")
+    verify_origins(value["origins"], prefix, inputs, native)
     dependencies = value["dependencies"]
     if type(dependencies) is not dict or set(dependencies) != {
         "pyarrow",
@@ -11357,7 +11380,7 @@ def compare_product_reports(paths, repository, contexts):
     print("verified complete canonical document bytes across Python 3.12/3.13")
 
 
-def reject_report_damage(value, context, inputs):
+def reject_report_damage(value, context, inputs, native=False):
     """Mutate actual saved-data observations, never fake an Arrow success."""
     mutations = (
         lambda v: v["cases"]["ipc_roundtrip"]["postgres"]["values"]["decoded"]["rows"][
@@ -11605,11 +11628,16 @@ def reject_report_damage(value, context, inputs):
         + _nested_interop().damage()
     )
     mutations += _nested_ipc().damage()
+    if native:
+        mutations += (
+            lambda v: v["origins"].pop("pietto._native"),
+            lambda v: v["origins"]["pietto._native"].update(record="sha256=0"),
+        )
     for mutate in mutations:
         bad = json.loads(json.dumps(value))
         mutate(bad)
         try:
-            verify_report(bad, context, inputs)
+            verify_report(bad, context, inputs, native)
         except ValueError:
             continue
         raise AssertionError("damaged product report accepted")
@@ -11672,6 +11700,11 @@ def main():
                 "member": member,
                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             }
+            if path.suffix != ".py":
+                # The extension: the installed RECORD row that holds its bytes.
+                record = importlib.metadata.distribution("pietto").read_text("RECORD")
+                rows = csv.reader((record or "").splitlines())
+                origins[name]["record"] = {r[0]: r[1] for r in rows if r}.get(member)
     value = {
         "format": FORMAT,
         "context": context,
@@ -11691,8 +11724,11 @@ def main():
         },
         "cases": cases,
     }
-    verify_report(value, context, input_closure(repository))
-    reject_report_damage(value, context, input_closure(repository))
+    from pietto import _dispatch
+
+    native = _dispatch.implementation() == "native"
+    verify_report(value, context, input_closure(repository), native)
+    reject_report_damage(value, context, input_closure(repository), native)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     with args.report.open("x") as stream:
         json.dump(value, stream, sort_keys=True, allow_nan=False)

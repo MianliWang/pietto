@@ -681,15 +681,15 @@ def complete_history_fixture(run="37"):
     from _pietto_ci_coverage import _reports
 
     runtimes = {}
-    for py in w.PYTHONS:
+    for py in w.RUNTIMES:
         collection, reports = _reports()
         context = {
             **collection["context"],
             "run_id": run,
             "python": py,
-            "python_version": py + ".13",
+            "python_version": w.minor(py) + ".13",
         }
-        domain = [[int(v) for v in py.split(".")]]
+        domain = [[int(v) for v in w.minor(py).split(".")]]
         shards = []
         for report in reports:
             report["context"] = context
@@ -771,7 +771,8 @@ def complete_history_fixture(run="37"):
             "collection": collection["collection"],
             "coverage": coverage,
             "shards": shards,
-            "readiness": readiness_fixture(context),
+            # The isolated consumer names its interpreter's minor.
+            "readiness": readiness_fixture({**context, "python": w.minor(py)}),
         }
     context = {
         "repository": "MianliWang/pietto",
@@ -1025,7 +1026,7 @@ def test_mandatory_current_raw_transport_fails_on_digest_or_context_drift(
     value = complete_history_fixture()
     rows = []
     payloads = {}
-    for index, py in enumerate(w.PYTHONS, 1):
+    for index, py in enumerate(w.RUNTIMES, 1):
         data = w.canonical(value["runtimes"][py])
         payloads[index] = data
         rows.append(
@@ -1061,17 +1062,16 @@ def test_mandatory_current_raw_transport_fails_on_digest_or_context_drift(
     provider_head = context["checkout"]
     monkeypatch.setattr(w, "github_bytes", get)
     facts = w.fetch_current_summaries(context, "test-token", tmp_path / "valid")
-    assert len(facts) == 3 and {p.name for p in (tmp_path / "valid").iterdir()} == {
-        r["name"] for r in rows
-    }
+    assert len(facts) == len(w.RUNTIMES) and {
+        p.name for p in (tmp_path / "valid").iterdir()
+    } == {r["name"] for r in rows}
     context = {**context, "event": "pull_request", "branch": "12/merge"}
     provider_head = "2" * 40
     for row in rows:
         row["workflow_run"]["head_sha"] = provider_head
-    assert (
-        len(w.fetch_current_summaries(context, "test-token", tmp_path / "pr-merge"))
-        == 3
-    )
+    assert len(
+        w.fetch_current_summaries(context, "test-token", tmp_path / "pr-merge")
+    ) == len(w.RUNTIMES)
     rows[0]["digest"] = "sha256:" + "0" * 64
     with pytest.raises(ValueError, match="identity mismatch"):
         w.fetch_current_summaries(context, "test-token", tmp_path / "bad")
@@ -1192,7 +1192,8 @@ def test_cost_needs_the_qualified_job_as_a_path_of_its_own():
     cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 9)], ci.POLICY)
     assert cost["complete"] and cost["longest_dependency_path_job_seconds"] == 540
     cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0)], ci.POLICY)
-    assert cost["longest_dependency_path_job_seconds"] == 180
+    # The native completion's path starts with the Linux wheel: four jobs.
+    assert cost["longest_dependency_path_job_seconds"] == 240
     # A package job is on its Python's path to the aggregate; each Windows
     # shard is a path alone.
     for windows, path in ((7, 480), (9, 540)):

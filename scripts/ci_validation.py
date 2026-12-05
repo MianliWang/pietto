@@ -151,7 +151,8 @@ def runtime_context(
 ) -> dict[str, object]:
     if (
         platform.python_implementation() != "CPython"
-        or python != f"{sys.version_info.major}.{sys.version_info.minor}"
+        or workloads.minor(python)
+        != f"{sys.version_info.major}.{sys.version_info.minor}"
     ):
         raise ValueError("wrong primary Python runtime")
     actual = subprocess.check_output(
@@ -245,7 +246,7 @@ def verify_report(
             for v in domain
         )
         or len({tuple(v) for v in domain}) != len(domain)
-        or [int(v) for v in context["python"].split(".")] not in domain
+        or [int(v) for v in workloads.minor(context["python"]).split(".")] not in domain
     ):
         raise ValueError("invalid interpreter domain")
     requirements = report["requirements"]
@@ -706,7 +707,12 @@ def check_product(path, context):
     probe = importlib.import_module("_pietto_results_product")
     if path is None:
         raise ValueError("missing required installed product evidence")
-    return probe.verify_report(read_report(path), context, probe.input_closure(ROOT))
+    # As verify_readiness: the consumer names its interpreter's minor. Only the native
+    # context's product loads the extension, whose bytes its installed RECORD holds.
+    native = context["python"] == workloads.NATIVE
+    context = {**context, "python": workloads.minor(context["python"])}
+    report = read_report(path)
+    return probe.verify_report(report, context, probe.input_closure(ROOT), native)
 
 
 def check_qualified(junit: Path | None) -> None:
@@ -850,12 +856,12 @@ def complete_health(args, context):
             + json.dumps(facts, ensure_ascii=True)
         )
     expected_names = {
-        health_name({**context, "python": py}, "summary") for py in workloads.PYTHONS
+        health_name({**context, "python": py}, "summary") for py in workloads.RUNTIMES
     }
     if {p.name for p in args.health_dir.iterdir()} != expected_names:
         raise ValueError("missing or foreign runtime summary files")
     runtimes = {}
-    for py in workloads.PYTHONS:
+    for py in workloads.RUNTIMES:
         value = workloads.read_json(
             args.health_dir / health_name({**context, "python": py}, "summary")
         )
@@ -867,7 +873,10 @@ def complete_health(args, context):
         if (
             value["context"] != expected
             or type(expected["python_version"]) is not str
-            or re.fullmatch(re.escape(py) + r"\.[0-9]+", expected["python_version"])
+            or re.fullmatch(
+                re.escape(workloads.minor(py)) + r"\.[0-9]+",
+                expected["python_version"],
+            )
             is None
         ):
             raise ValueError("foreign runtime health context")
@@ -959,7 +968,7 @@ def main(argv: list[str] | None = None) -> int:
             "health",
         ),
     )
-    parser.add_argument("--python", choices=workloads.PYTHONS, required=True)
+    parser.add_argument("--python", choices=workloads.RUNTIMES, required=True)
     parser.add_argument("--common", action="store_true")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--health", type=Path)
@@ -985,7 +994,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--junit", type=Path)
     args = parser.parse_args(argv)
     try:
-        if args.python != f"{sys.version_info.major}.{sys.version_info.minor}":
+        if (
+            workloads.minor(args.python)
+            != f"{sys.version_info.major}.{sys.version_info.minor}"
+        ):
             raise ValueError("wrong primary Python runtime")
         if args.action == "gates":
             print(
@@ -1109,6 +1121,13 @@ def main(argv: list[str] | None = None) -> int:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         if os.environ.get("PYTEST_ADDOPTS") or os.environ.get("PYTEST_PLUGINS"):
             raise ValueError("ambient pytest selection/plugins are not allowed")
+        from pietto import _dispatch
+
+        # Coverage binds its runtime: only the native context runs a native install.
+        if (_dispatch.implementation() == "native") != (
+            args.python == workloads.NATIVE
+        ):
+            raise ValueError("wrong installed pietto implementation")
         if args.action == "run" and args.partition is None:
             raise ValueError("missing partition")
         if args.nodes_file is not None and args.action != "run":

@@ -481,7 +481,7 @@ def test_static_boundaries_and_witness_matrices_are_zero_delta() -> None:
     assert validate.PYTEST_MAX_RESOURCE_WORKERS == 20
 
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    assert workflow.count("uv run python scripts/ci_validation.py run") == 3
+    assert workflow.count("uv run python scripts/ci_validation.py run") == 4
     for override in ("--pytest-workers", "--pytest-dist", "--pytest-maxprocesses"):
         assert override not in workflow
 

@@ -1,5 +1,5 @@
 version = 1
-topology_version = 3
+topology_version = 4
 
 [thresholds]
 imbalance_watch = 1.25

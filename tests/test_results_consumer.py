@@ -358,7 +358,7 @@ def test_aggregate_replay_is_required_after_original_strict_and_keeps_topology()
     assert "_pietto_results_product.py" not in aggregate
     assert "_pietto_results_arrow_compatibility.py" not in aggregate
     assert (
-        "needs: [python_twelve, python_thirteen, python_fourteen, target_conformance]"
+        "needs: [python_twelve, python_thirteen, python_fourteen, native_thirteen, target_conformance]"
         in aggregate
     )
 

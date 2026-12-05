@@ -77,6 +77,18 @@ setup/call/teardown秒数之和）最大的单元，未估计文件保持xdist�
 现有`tests/test_*.py`，畸形或重复即拒绝。health只能建议review，估计只经普通reviewed commit维护。load分片不变。
 拓扑版本为3（owner 2026-12-03要求进一步拆分并行，缩短CI时长，[PL.128](../decisions.md)）：general-runtime拆成五份、两个portability分片合一后的分区ID与历史不同，health把这一差异作为拓扑差异呈现，不与旧分区数值硬比。
 拆分前的run没有`Compiler`、`Package`与Windows分片这些job名，成本不完整，history在有三次新拓扑的run之前保持INSUFFICIENT_EVIDENCE。
+拓扑版本为4（PL.121 (2)，Phase90 L1）：第四个completion context `3.13-native`，即在3.13的locked环境上以`--no-deps --reinstall`装入
+`Native / wheel linux-x86_64`构建的原生wheel，复用上表七个placement ID（`Native 3.13 / <分片>`），同一个U：没有只属于原生的family或分片，
+原生见证是各owner里按已装实现（`pietto._dispatch.implementation()`）分支的普通测试，不另设marker或能力。`ci_validation.py collect|run`只在已装实现与context一致时运行
+（`3.13-native`要求`pietto._dispatch.implementation() == "native"`，其余context要求`"python"`）；`Native 3.13 / package`
+（needs该wheel）做独立full collection与3.13 `Package`的installed检查（`package_smoke.py --native-wheel`），`Native 3.13`
+（needs package与七个分片）按本节规则核对其disjoint union=U并写第四份runtime summary，aggregate needs它。另有不进coverage的原生Rust job：
+`Native / Rust checks`（fmt、clippy `-D warnings`、`pietto-native`的单元测试、`scripts/crate_graph.py`）、三个非x86-64平台的`Native / wheel <平台>`与四个
+`Native / tests <平台>`（`cargo test --workspace`，不等wheel），runner为钉住的`ubuntu-24.04`、`ubuntu-24.04-arm`、`macos-15`、
+`windows-2025`（编译器进入捆绑SQLite的身份）；它们只缓存依赖构建（`actions/cache`，键为`rust-toolchain.toml`与`rust/Cargo.lock`）。
+共61个realized job，48个想在t=0启动，超过40的部分排队；health成本把原生completion链（Linux wheel、package与分片之最、completion）
+记为一条依赖路径，其余原生job各为独立路径。workflow汇总的上限随四份runtime summary变为5MiB。之前的run缺这些job，history在有三次
+拓扑4的run之前保持INSUFFICIENT_EVIDENCE。
 
 ## managed locality与观察
 
@@ -88,8 +100,8 @@ runtime及明确standalone/forward/reverse/native目的不是重复。只有acqu
 
 ## advisory health、历史与信任
 
-partition与runtime health v1每份≤1MiB；workflow汇总逐字包含各Python的runtime summary，上限是它们的上限之和
-再加1MiB（共4MiB）。30日retention，独立于coverage/receipts。包含context、policy/topology、patch、
+partition与runtime health v1每份≤1MiB；workflow汇总逐字包含各runtime的summary，上限是它们的上限之和
+再加1MiB（拓扑4共5MiB）。30日retention，独立于coverage/receipts。包含context、policy/topology、patch、
 实际可用child-domain、runner image/OS/arch、worker数、node/group counts、scheduler、elapsed/startup、
 worker phase sums/finish spread、bounded slow nodes/groups、managed production与完整性。可选CPU/memory缺失为null。
 phase时长包含等待/child/preparation，不当CPU；finish spread只筛查，必须同时呈现粒度和任务数。

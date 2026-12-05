@@ -25,18 +25,31 @@ READINESS_FORMAT = "pietto.arrow-readiness.v1"
 MAX_HEALTH_BYTES = 1024 * 1024
 # The CPython runtimes of natural CI, each with its own completion context.
 PYTHONS = ("3.12", "3.13", "3.14")
+# The fourth completion context (topology 4, PL.121 (2)): CPython 3.13 with the
+# native wheel installed over the locked environment, on the same shards.
+NATIVE = "3.13-native"
+RUNTIMES = (*PYTHONS, NATIVE)
+# Natural CI's native platforms, in ci.yml's matrix order.
+NATIVE_PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64")
 # A workflow report holds each runtime's summary verbatim, each within
 # MAX_HEALTH_BYTES, and its own assessment and history within one more.
-MAX_WORKFLOW_HEALTH_BYTES = (len(PYTHONS) + 1) * MAX_HEALTH_BYTES
+MAX_WORKFLOW_HEALTH_BYTES = (len(RUNTIMES) + 1) * MAX_HEALTH_BYTES
 # Natural CI's job on uv's CPython 3.13.13 under the qualified classes
 # (PL.108); it needs no job and no job needs it.
 QUALIFIED_JOB = "Qualified 3.13"
 # Natural CI's Windows shards of each runtime, in ci.yml's matrix order.
 WINDOWS_SHARDS = ("sql-a-f-and-areas", "sql-g-and-semantic", "sql-h-z")
-# One hosted job per runtime shard and Python: with this ceiling a run starts
-# 39 jobs at once, within the account's 40 concurrent hosted jobs.
+# One hosted job per runtime shard and Python: with this ceiling the pure jobs
+# start 39 at once, within the account's 40 concurrent hosted jobs.
 MAX_RUNTIME_SHARDS = 7
 KINDS = ("shared-acquisition", "process-portability", "general-runtime")
+
+
+def minor(runtime: str) -> str:
+    """The CPython minor a runtime context runs on."""
+    return runtime.removesuffix("-native")
+
+
 FIELDS = ("kind", "family", "acquisition_group", "dependency_profile")
 CASES = (
     "types",
@@ -717,9 +730,10 @@ def health_shape(value):
     )
     require(
         re.fullmatch(r"[0-9a-f]{40}", context["checkout"])
-        and context["python"] in PYTHONS
+        and context["python"] in RUNTIMES
         and re.fullmatch(
-            re.escape(context["python"]) + r"\.[0-9]+", context["python_version"]
+            re.escape(minor(context["python"])) + r"\.[0-9]+",
+            context["python_version"],
         ),
         "invalid runtime context",
     )
@@ -751,7 +765,7 @@ def health_shape(value):
         )
         and domain == sorted(domain)
         and len({tuple(v) for v in domain if type(v) is list}) == len(domain)
-        and [int(v) for v in context["python"].split(".")] in domain,
+        and [int(v) for v in minor(context["python"]).split(".")] in domain,
         "invalid interpreter domain",
     )
     selection = exact(value["selection"], {"count", "sha256"}, "selection")
@@ -1016,6 +1030,9 @@ def verify_shard_health(value, policy, coverage):
 
 
 def verify_readiness(value, context, script_sha, requirements_sha):
+    # The isolated consumer names its interpreter's minor; the native context's
+    # artifact names and its job bind the native install.
+    context = {**context, "python": minor(context["python"])}
     exact(
         value,
         {
@@ -1458,6 +1475,15 @@ def natural_jobs(policy: dict[str, Any]) -> set[str]:
         "Target postgres",
         "Target mysql",
         "Target conformance aggregate",
+        "Native / Rust checks",
+        *(
+            f"Native / {job} {p}"
+            for job in ("wheel", "tests")
+            for p in NATIVE_PLATFORMS
+        ),
+        *(f"Native 3.13 / {s['id']}" for s in policy["shards"]),
+        "Native 3.13 / package",
+        "Native 3.13",
     }
 
 
@@ -1496,13 +1522,28 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
             + durations["Python " + p]
             for p in PYTHONS
         ]
-        # The Windows and qualified jobs need nothing and nothing needs them:
-        # paths of their own.
+        # The native completion waits for the Linux wheel's package and shards.
+        branches.append(
+            durations["Native / wheel linux-x86_64"]
+            + max(
+                durations["Native 3.13 / package"],
+                *(durations[f"Native 3.13 / {s['id']}"] for s in policy["shards"]),
+            )
+            + durations["Native 3.13"]
+        )
+        # The Windows, qualified and other native jobs need nothing and nothing
+        # needs them: paths of their own.
         critical = max(
             max(*branches, durations["Target postgres"], durations["Target mysql"])
             + durations["Target conformance aggregate"],
             *(durations[f"Windows {p} / {s}"] for p in PYTHONS for s in WINDOWS_SHARDS),
             durations[QUALIFIED_JOB],
+            durations["Native / Rust checks"],
+            *(
+                durations[f"Native / {job} {p}"]
+                for job in ("wheel", "tests")
+                for p in NATIVE_PLATFORMS
+            ),
         )
     return {
         "complete": complete,
@@ -1581,7 +1622,7 @@ def verify_workflow_health(value, expected_context=None):
         "invalid policy digest",
     )
     require(
-        type(value["runtimes"]) is dict and set(value["runtimes"]) == set(PYTHONS),
+        type(value["runtimes"]) is dict and set(value["runtimes"]) == set(RUNTIMES),
         "missing runtime health",
     )
     partition_ids = None
@@ -2140,7 +2181,7 @@ def fetch_current_summaries(context, token, directory: Path):
     )
     names = {
         f"ci-health-{context['run_id']}-{context['run_attempt']}-{py}-summary.json"
-        for py in PYTHONS
+        for py in RUNTIMES
     }
     directory.mkdir(parents=True, exist_ok=True)
     require(not list(directory.iterdir()), "current health download root must be fresh")

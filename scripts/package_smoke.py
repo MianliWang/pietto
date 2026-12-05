@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import Counter
 from contextlib import redirect_stdout
 import configparser
+import csv
 import hashlib
 import importlib
 import importlib.metadata
@@ -580,7 +582,19 @@ def _dependency(value: str) -> tuple[str, tuple[str, ...], str, str, str | None]
     return re.sub(r"[-_.]+", "-", name).lower(), extras, operator, spec[2:], extra
 
 
-def _validate_core_metadata(metadata_bytes: bytes, contract: ProjectContract) -> None:
+# The README's Markdown metadata as each build backend writes it, by whether the artifact
+# is the native wheel, with the bytes its body adds after the README: uv_build (the pure
+# artifacts) writes the README as is; maturin (the native wheel) names Markdown's default
+# charset and variant and ends the body with one more newline.
+README_SPELLINGS = {
+    False: ("text/markdown", b""),
+    True: ("text/markdown; charset=UTF-8; variant=GFM", b"\n"),
+}
+
+
+def _validate_core_metadata(
+    metadata_bytes: bytes, contract: ProjectContract, native: bool = False
+) -> None:
     metadata = BytesParser(policy=policy.default).parsebytes(metadata_bytes)
     expected = {
         "Name": contract.name,
@@ -637,16 +651,44 @@ def _validate_core_metadata(metadata_bytes: bytes, contract: ProjectContract) ->
         raise SmokeFailure("artifact URL, classifier or keyword metadata differs")
 
     if contract.readme is not None:
-        if metadata.get_all("Description-Content-Type") != ["text/markdown"]:
+        spelling, tail = README_SPELLINGS[native]
+        if metadata.get_all("Description-Content-Type") != [spelling]:
             raise SmokeFailure("artifact metadata is missing Markdown README metadata")
+        body = (REPO_ROOT / contract.readme).read_bytes().replace(b"\r\n", b"\n")
         payload = metadata.get_payload(decode=True)
         if not isinstance(payload, bytes) or payload.replace(b"\r\n", b"\n") != (
-            REPO_ROOT / contract.readme
-        ).read_bytes().replace(b"\r\n", b"\n"):
+            body + tail
+        ):
             raise SmokeFailure("artifact metadata is missing the declared README body")
 
 
-def _inspect_wheel(wheel: Path, contract: ProjectContract) -> None:
+def _require_native_files(
+    archive: zipfile.ZipFile, dist_info: str, inventory: set[str]
+) -> None:
+    """The native wheel carries the implementation marker and one extension, each a
+    RECORD row with its bytes' sha256, as a native install's identity requires."""
+    native = sorted(filter(NATIVE_FILE.fullmatch, inventory))
+    extensions = [m for m in native if m != "pietto/_native.marker"]
+    if (
+        "pietto/_native.marker" not in native
+        or len(extensions) != 1
+        or not extensions[0].startswith("pietto/_native.")
+    ):
+        raise SmokeFailure(
+            f"native wheel lacks its marker or one extension: {', '.join(native)}"
+        )
+    record = archive.read(f"{dist_info}/RECORD").decode("utf-8").splitlines()
+    rows = {row[0]: row[1] for row in csv.reader(record) if len(row) == 3}
+    for member in native:
+        digest = hashlib.sha256(archive.read(member)).digest()
+        field = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+        if rows.get(member) != "sha256=" + field:
+            raise SmokeFailure(f"native wheel RECORD does not hold {member}")
+
+
+def _inspect_wheel(
+    wheel: Path, contract: ProjectContract, native: bool = False
+) -> None:
     dist_info = f"{contract.name.replace('-', '_')}-{contract.version}.dist-info"
     metadata_path = f"{dist_info}/METADATA"
     entry_points_path = f"{dist_info}/entry_points.txt"
@@ -663,7 +705,10 @@ def _inspect_wheel(wheel: Path, contract: ProjectContract) -> None:
                 raise SmokeFailure(
                     f"wheel is missing required files: {', '.join(missing)}"
                 )
-            _refuse_native_files("wheel", inventory)
+            if native:
+                _require_native_files(archive, dist_info, inventory)
+            else:
+                _refuse_native_files("wheel", inventory)
             for member, path in licenses.items():
                 if archive.read(member) != (REPO_ROOT / path).read_bytes():
                     raise SmokeFailure(f"wheel license file differs: {path}")
@@ -672,7 +717,7 @@ def _inspect_wheel(wheel: Path, contract: ProjectContract) -> None:
     except (OSError, UnicodeError, zipfile.BadZipFile, KeyError) as error:
         raise SmokeFailure(f"cannot inspect wheel {wheel.name}: {error}") from error
 
-    _validate_core_metadata(metadata_bytes, contract)
+    _validate_core_metadata(metadata_bytes, contract, native)
     parser = configparser.ConfigParser()
     try:
         parser.read_string(entry_points_text)
@@ -1719,6 +1764,8 @@ def _installed_check(wheel: Path, extra: str) -> None:
         _validate_core_metadata(
             archive.read(f"{contract.name}-{contract.version}.dist-info/METADATA"),
             contract,
+            # _inspect_wheel already refused a native file in the pure wheel.
+            "pietto/_native.marker" in archive.namelist(),
         )
     direct = json.loads(distribution.read_text("direct_url.json") or "null")
     url = direct.get("url") if isinstance(direct, dict) else None
@@ -2106,6 +2153,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--installed-check", choices=("core", *EXTRA_CELLS))
     parser.add_argument("--wheel", type=Path)
+    # The native context smokes the native wheel CI built instead of building one.
+    parser.add_argument("--native-wheel", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.installed_check:
@@ -2129,24 +2178,29 @@ def main(argv: list[str] | None = None) -> int:
             dist_dir.mkdir()
             scratch_dir.mkdir()
 
-            _run_command(
-                "build sdist and wheel",
-                (
-                    "uv",
-                    "build",
-                    "--sdist",
-                    "--wheel",
-                    "--out-dir",
-                    str(dist_dir),
-                ),
-                cwd=REPO_ROOT,
-            )
-            sdist, wheel = _find_artifacts(dist_dir)
-            print(f"[package-smoke] built sdist: {sdist.name}")
-            print(f"[package-smoke] built wheel: {wheel.name}")
-
-            _inspect_sdist(sdist, contract)
-            _inspect_wheel(wheel, contract)
+            if args.native_wheel is not None:
+                if not args.native_wheel.is_file() or args.native_wheel.is_symlink():
+                    raise SmokeFailure("native wheel is not a regular file")
+                wheel = Path(shutil.copy2(args.native_wheel, dist_dir))
+                print(f"[package-smoke] native wheel: {wheel.name}")
+            else:
+                _run_command(
+                    "build sdist and wheel",
+                    (
+                        "uv",
+                        "build",
+                        "--sdist",
+                        "--wheel",
+                        "--out-dir",
+                        str(dist_dir),
+                    ),
+                    cwd=REPO_ROOT,
+                )
+                sdist, wheel = _find_artifacts(dist_dir)
+                print(f"[package-smoke] built sdist: {sdist.name}")
+                print(f"[package-smoke] built wheel: {wheel.name}")
+                _inspect_sdist(sdist, contract)
+            _inspect_wheel(wheel, contract, args.native_wheel is not None)
             print("[package-smoke] artifact inventory and metadata verified")
 
             _run_command(

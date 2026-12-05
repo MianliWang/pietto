@@ -1,7 +1,9 @@
 """Ordinary Arrow-free tests: real authored roots and independent boundary damage."""
 
+import base64
 from dataclasses import FrozenInstanceError, fields, replace
 from decimal import Decimal
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -225,6 +227,58 @@ def test_exit_zero_does_not_supply_product_evidence():
         )
 
 
+def test_installed_origins_admit_the_extension_only_on_a_native_install():
+    """A source module is the checkout's file; the extension, which only a
+    native install loads, is the file its installed RECORD row holds."""
+    inputs = probe.input_closure(Path(__file__).resolve().parents[1])
+    prefix = "/env"
+    site = prefix + "/lib/python3.13/site-packages/"
+    origins = {}
+    for name in sorted(
+        {"pietto._project." + product for product in probe.PRODUCTS}
+        | {
+            "pietto._project.check",
+            "pietto._project.project_sql_emission",
+            "pietto._project.project_sql_plan_verification",
+        }
+    ):
+        member = name.replace(".", "/") + ".py"
+        origins[name] = {
+            "path": site + member,
+            "member": member,
+            "sha256": inputs["src/" + member],
+        }
+    digest = hashlib.sha256(b"\x7fELF native").digest()
+    extension = {
+        "path": site + "pietto/_native.abi3.so",
+        "member": "pietto/_native.abi3.so",
+        "sha256": digest.hex(),
+        "record": "sha256=" + base64.urlsafe_b64encode(digest).rstrip(b"=").decode(),
+    }
+    native = {**origins, "pietto._native": extension}
+    probe.verify_origins(origins, prefix, inputs)
+    probe.verify_origins(native, prefix, inputs, native=True)
+    for bad, kind in (
+        (native, False),
+        (origins, True),
+        ({**origins, "pietto._native": {**extension, "record": "sha256=0"}}, True),
+        ({**origins, "pietto._native": {**extension, "record": None}}, True),
+        (
+            {
+                **origins,
+                "pietto._native": {
+                    **extension,
+                    "path": site + "pietto/_native.marker",
+                    "member": "pietto/_native.marker",
+                },
+            },
+            True,
+        ),
+    ):
+        with pytest.raises(ValueError):
+            probe.verify_origins(bad, prefix, inputs, kind)
+
+
 def test_private_product_does_not_change_public_api_or_core_dependencies():
     import pietto
 
@@ -270,14 +324,28 @@ def test_optional_boundary_rejects_malformed_roots(bad):
         a.build_owned_batch(bad, [])
 
 
-def test_ci_requires_separate_installed_product_evidence():
+def test_ci_requires_separate_installed_product_evidence(monkeypatch):
     from scripts import ci_validation as ci
 
     with pytest.raises(ValueError, match="missing required installed product"):
         ci.check_product(None, {})
+    # Only the native context's product is checked as a native install's.
+    checked = []
+    monkeypatch.setattr(ci, "read_report", lambda path: {})
+    monkeypatch.setattr(
+        probe,
+        "verify_report",
+        lambda report, context, inputs, native: checked.append(
+            (context["python"], native)
+        ),
+    )
+    for runtime in ("3.13", "3.13-native"):
+        ci.check_product(Path("product.json"), {"python": runtime})
+    assert checked == [("3.13", False), ("3.13", True)]
     workflow = (
         Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
     ).read_text()
-    assert workflow.count("Run installed result product consumer") == 3
-    assert workflow.count("Download required installed result product evidence") == 3
-    assert workflow.count('--product "$RUNNER_TEMP/product-reports/') == 3
+    # Package and completion of each Python, and of the native context.
+    assert workflow.count("Run installed result product consumer") == 4
+    assert workflow.count("Download required installed result product evidence") == 4
+    assert workflow.count('--product "$RUNNER_TEMP/product-reports/') == 4
