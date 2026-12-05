@@ -3,7 +3,7 @@
 //! | Python (191f0eed) | Rust |
 //! |---|---|
 //! | `pietto/errors.py` | [`errors`] |
-//! | the name tables and rule FIRST sets of `pietto/generated/PiettoParser.py` (`tools/diag/gen_parser_tables.py`) | [`generated::pietto_parser`] |
+//! | the name tables and rule FIRST sets of `pietto/generated/PiettoParser.py` (`scripts/gen_parser_tables.py`) | [`generated::pietto_parser`] |
 
 #![forbid(unsafe_code)]
 

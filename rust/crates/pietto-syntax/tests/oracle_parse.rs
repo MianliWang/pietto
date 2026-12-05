@@ -1,7 +1,9 @@
-//! Differential test against the oracle parser: for every source in
-//! `PIETTO_PARSE_ORACLE` (`tools/syntax/dump_parse.py` output: files and their
-//! line mutants, under each reading), the AST's pietto-ast-1 bytes, the
+//! Differential test against the oracle parser, the parser ANTLR generates
+//! from `grammar/Pietto.g4`: for every source in `PIETTO_PARSE_ORACLE`
+//! (`scripts/dump_parse.py` output: the repository's sources and their
+//! mutants, under each reading), the AST's pietto-ast-1 bytes, the
 //! diagnostics' `repr`s and, when dumped, the retained tree equal the oracle's.
+//! CI runs it with `-- --ignored`.
 
 use pietto_diag::errors::StrOrPath;
 use pietto_syntax::cst::Ch;
@@ -118,7 +120,7 @@ fn run(oracle: &str) -> (usize, Vec<String>) {
 }
 
 #[test]
-#[ignore = "needs PIETTO_PARSE_ORACLE, the output of tools/syntax/dump_parse.py"]
+#[ignore = "needs PIETTO_PARSE_ORACLE, the output of scripts/dump_parse.py"]
 fn corpus_matches_the_oracle() {
     let oracle = std::env::var("PIETTO_PARSE_ORACLE").expect("PIETTO_PARSE_ORACLE");
     // Deep expressions recurse; the oracle parses on a 512 MiB stack too.
