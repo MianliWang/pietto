@@ -1106,6 +1106,40 @@ def _refuse_unsafe_source(path: Path) -> None:
         raise ValueError("source file must be a regular file")
 
 
+def _run_native_file(
+    key: str,
+    seam: str,
+    path: Path,
+    option: str,
+    output_path: Path | None,
+    check_mode: semantic_api.CheckMode | None,
+    settings: Sequence[tuple[str, str]],
+) -> int | None:
+    """Run a single-file entry in the extension when this build claims key, else None.
+
+    The extension returns the entry's stderr and stdout bytes; they are written here, stderr
+    first as the entry writes them, so closed and failing streams behave as in Python.
+    """
+
+    from pietto import _dispatch
+
+    if not _dispatch.claimed(key):
+        return None
+    exit_code, stdout, stderr = _dispatch.native().run_file(
+        seam,
+        str(path),
+        option,
+        None if output_path is None else str(output_path),
+        None if check_mode is None else check_mode.value,
+        list(settings),
+    )
+    if stderr:
+        _write_stderr(stderr.decode("utf-8", "surrogatepass"))
+    if stdout:
+        _write_stdout(stdout.decode("utf-8", "surrogatepass"))
+    return exit_code
+
+
 def _run_check(
     path: Path,
     *,
@@ -1115,6 +1149,11 @@ def _run_check(
 ) -> int:
     """Parse and semantically analyze one Pietto source file."""
 
+    native = _run_native_file(
+        "file.check", "check", path, output_format, None, check_mode, settings
+    )
+    if native is not None:
+        return native
     try:
         parse_result = parser_api.parse_file(path)
     except (OSError, UnicodeError) as error:
@@ -1227,6 +1266,11 @@ def _run_explain(
 ) -> int:
     """Build and render Semantic Metadata Artifact v1 for one Pietto file."""
 
+    native = _run_native_file(
+        "file.explain", "explain", path, output_format, None, check_mode, settings
+    )
+    if native is not None:
+        return native
     try:
         parse_result = parser_api.parse_file(path)
     except (OSError, UnicodeError) as error:
@@ -1492,6 +1536,17 @@ def _run_emit_sql_json(
 ) -> int:
     """Compile one file and render the ordered emit-sql JSON result."""
 
+    native = _run_native_file(
+        "file.emit-sql." + dialect,
+        "emit-sql-json",
+        path,
+        dialect,
+        output_path,
+        check_mode,
+        settings,
+    )
+    if native is not None:
+        return native
     output = _unwritten_output(output_path)
     if output_path is not None:
         try:
@@ -1712,6 +1767,17 @@ def _run_emit_sql(
 ) -> int:
     """Compile one Pietto file with the explicitly selected SQL backend."""
 
+    native = _run_native_file(
+        "file.emit-sql." + dialect,
+        "emit-sql",
+        path,
+        dialect,
+        output_path,
+        check_mode,
+        settings,
+    )
+    if native is not None:
+        return native
     emitter = _select_sql_emitter(dialect)
     if emitter is None:
         _print_cli_error(path, f"unsupported SQL dialect: {dialect}")
