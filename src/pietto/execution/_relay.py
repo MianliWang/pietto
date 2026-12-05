@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 
+from pietto import _dispatch
 from pietto._project import project_job_runtime as runtime
 from pietto._project import project_job_sink as private_sink
 from pietto._project import project_job_store as store
@@ -16,8 +17,9 @@ from pietto.execution._errors import (
     sink_failure,
     workspace_failure,
 )
-from pietto.execution._saved import _checked_request, _collection_entry
-from pietto.execution._workspace import WorkspaceRef, _reply, operation_result
+from pietto.execution._query import CompiledQuery
+from pietto.execution._saved import _checked_request, _collection_entry, _native_saved
+from pietto.execution._workspace import WorkspaceRef, _native, _reply, operation_result
 
 __all__ = ["RelayCloseHandle", "RelayReply", "relay_live"]
 
@@ -40,6 +42,8 @@ class RelayCloseHandle:
         refusal = None
         try:
             self._pending.close()
+        except RequestRejected:  # the extension's cleanup refuses as workspace_failure
+            raise
         except Exception as caught:
             refusal = workspace_failure(caught)
         else:
@@ -164,6 +168,39 @@ def relay_live(
     """Start one fresh live capture/relay; prior saved results are not inputs.
 
     ``parameters`` binds a query's declared parameters by name."""
+    if (
+        type(query) is CompiledQuery
+        and _dispatch.implementation() == "native"
+        and type(query._template) is _dispatch.native().CompiledTemplate
+        and _dispatch.claimed("api.execution")
+    ):
+        from pietto.execution._saved import supported_compatibility
+
+        return _native_saved(
+            RelayReply,
+            RelayCloseHandle,
+            _native(
+                "relay_live",
+                workspace,
+                query,
+                operation,
+                route,
+                access,
+                premise,
+                sink_root,
+                expected_sink_identity,
+                sink_namespace,
+                sink_epoch,
+                sink_retention,
+                sink_budget_bytes,
+                sink_busy_seconds,
+                limits,
+                isolation,
+                values,
+                parameters,
+                supported_compatibility,
+            ),
+        )
     if limits is None:
         from pietto.execution._access import ExecutionLimits
 
