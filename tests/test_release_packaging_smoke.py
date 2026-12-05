@@ -4,6 +4,7 @@ import ast
 import inspect
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -116,26 +117,72 @@ def test_wheel_and_sdist_inventory_metadata_and_entry_point_are_checked(
             b"[console_scripts]\npietto = pietto.cli:main\n",
         )
 
-    with tarfile.open(sdist, mode="w:gz") as archive:
-        licenses = {f"{sdist_prefix}/{p}": c for p, c in license_members().items()}
-        names = smoke._required_runtime_files(f"{sdist_prefix}/src/pietto") | {
-            f"{sdist_prefix}/PKG-INFO",
-            f"{sdist_prefix}/pyproject.toml",
-            f"{sdist_prefix}/README.md",
-            *licenses,
-        }
-        for name in names:
-            content = metadata if name.endswith("PKG-INFO") else b""
-            if name.endswith("pyproject.toml"):
-                content = (REPO_ROOT / "pyproject.toml").read_bytes()
-            elif name.endswith("README.md"):
-                content = (REPO_ROOT / "README.md").read_bytes()
-            elif name in licenses:
-                content = licenses[name]
-            info = tarfile.TarInfo(name)
-            info.size = len(content)
-            archive.addfile(info, io.BytesIO(content))
+    def write_sdist(*extra: str) -> None:
+        with tarfile.open(sdist, mode="w:gz") as archive:
+            licenses = {f"{sdist_prefix}/{p}": c for p, c in license_members().items()}
+            names = smoke._required_runtime_files(f"{sdist_prefix}/src/pietto") | {
+                f"{sdist_prefix}/PKG-INFO",
+                f"{sdist_prefix}/pyproject.toml",
+                f"{sdist_prefix}/README.md",
+                *licenses,
+                *extra,
+            }
+            for name in names:
+                content = metadata if name.endswith("PKG-INFO") else b""
+                if name.endswith("pyproject.toml"):
+                    content = (REPO_ROOT / "pyproject.toml").read_bytes()
+                elif name.endswith("README.md"):
+                    content = (REPO_ROOT / "README.md").read_bytes()
+                elif name in licenses:
+                    content = licenses[name]
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                archive.addfile(info, io.BytesIO(content))
 
+    write_sdist()
+    smoke._inspect_wheel(wheel, contract)
+    smoke._inspect_sdist(sdist, contract)
+
+    # The pure-wheel guard: a native build's file fails either pure artifact.
+    with zipfile.ZipFile(wheel, mode="a") as archive:
+        archive.writestr("pietto/_native.abi3.so", b"")
+    with pytest.raises(smoke.SmokeFailure, match="pure wheel carries native files"):
+        smoke._inspect_wheel(wheel, contract)
+    write_sdist(f"{sdist_prefix}/src/pietto/_native.marker")
+    with pytest.raises(smoke.SmokeFailure, match="pure sdist carries native files"):
+        smoke._inspect_sdist(sdist, contract)
+
+
+def test_pure_artifacts_leave_out_a_native_build_left_in_the_source(
+    tmp_path: Path,
+) -> None:
+    """The pure-wheel guard: [tool.uv.build-backend] keeps the extension, under
+    each platform's suffix, and the implementation marker that a native build
+    leaves in src/pietto out of the pure sdist and wheel."""
+    source = tmp_path / "source"
+    for path in ("pyproject.toml", "README.md", *LICENSE_FILES):
+        (source / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO_ROOT / path, source / path)
+    shutil.copytree(
+        REPO_ROOT / "src", source / "src", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    for name in (
+        "_native.abi3.so",
+        "_native.cpython-313-x86_64-linux-gnu.so",
+        "_native.cp313-win_amd64.pyd",
+        "_native.abi3.dylib",
+        "_native.marker",
+    ):
+        (source / "src/pietto" / name).write_bytes(b"native")
+    dist = tmp_path / "dist"
+    subprocess.run(
+        ("uv", "build", "--offline", "--sdist", "--wheel", "--out-dir", str(dist)),
+        cwd=source,
+        check=True,
+        capture_output=True,
+    )
+    sdist, wheel = smoke._find_artifacts(dist)
+    contract = smoke._project_contract()
     smoke._inspect_wheel(wheel, contract)
     smoke._inspect_sdist(sdist, contract)
 

@@ -1,0 +1,183 @@
+//! Replays the oracle's `SyntaxErrorReporter` calls (`tools/diag/dump_reporter.py`)
+//! on the Rust reporter: every call must append the same `(token index,
+//! repr(diagnostic))` pairs and leave the same recovery mode.
+//!
+//! `tests/fixtures/reporter.trace.jsonl` always runs; a full dump runs with
+//! `PIETTO_DIAG_TRACE=<file> cargo test -p pietto-diag -- --include-ignored`.
+
+use pietto_diag::errors::{Recognizer, StrOrPath, SyntaxErrorReporter, Token, TokenSet};
+use pyvalue::PyStr;
+use pyvalue::json::Value;
+use pyvalue::json_read::{Hooks, loads};
+
+struct Recorded {
+    rule: usize,
+    parent: Option<usize>,
+    expected: TokenSet,
+    current: Token,
+}
+
+impl Recognizer for Recorded {
+    fn rule_index(&self) -> usize {
+        self.rule
+    }
+    fn parent_rule_index(&self) -> Option<usize> {
+        self.parent
+    }
+    fn expected_tokens(&self) -> TokenSet {
+        self.expected.clone()
+    }
+    fn current_token(&self) -> Token {
+        self.current.clone()
+    }
+}
+
+fn items(value: &Value) -> &[Value] {
+    match value {
+        Value::Array(items) => items,
+        other => panic!("not an array: {other:?}"),
+    }
+}
+
+fn int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Null => None,
+        Value::Int(number) => Some(number.decimal_unlimited().parse().expect("small int")),
+        other => panic!("not an int: {other:?}"),
+    }
+}
+
+fn text(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::Str(text) => Some(text.as_str().expect("no surrogates").to_owned()),
+        other => panic!("not a str: {other:?}"),
+    }
+}
+
+fn boolean(value: &Value) -> bool {
+    match value {
+        Value::Bool(flag) => *flag,
+        other => panic!("not a bool: {other:?}"),
+    }
+}
+
+fn token(value: &Value) -> Token {
+    let fields = items(value);
+    Token {
+        token_type: int(&fields[0]).expect("type") as i32,
+        text: text(&fields[1]),
+        line: int(&fields[2]).expect("line"),
+        column: int(&fields[3]).expect("column"),
+        token_index: int(&fields[4]),
+    }
+}
+
+/// Replays one trace line; returns (calls, mismatches as text).
+fn replay(line: &str) -> (usize, Vec<String>) {
+    let document = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
+    let fields = items(&document);
+    let source = text(&fields[0]).expect("source");
+    let mode = text(&fields[1]).expect("mode");
+    let path = text(&fields[3]);
+    let tokens: Vec<Token> = items(&fields[4]).iter().map(token).collect();
+    let mut reporter = SyntaxErrorReporter::new(path.as_deref().map(StrOrPath::Str), &tokens);
+    let mut mismatches = Vec::new();
+    let calls = items(&fields[5]);
+    for (number, call) in calls.iter().enumerate() {
+        let call = items(call);
+        let method = text(&call[0]).expect("method");
+        if boolean(&call[3]) {
+            reporter.begin_error_condition();
+        } else {
+            reporter.end_error_condition();
+        }
+        let offending = token(&call[4]);
+        let expected: Option<TokenSet> = match &call[6] {
+            Value::Null => None,
+            set => Some(
+                items(set)
+                    .iter()
+                    .map(|item| int(item).expect("token type") as i32)
+                    .collect(),
+            ),
+        };
+        let recognizer = Recorded {
+            rule: int(&call[1]).unwrap_or(0) as usize,
+            parent: int(&call[2]).map(|rule| rule as usize),
+            expected: expected.clone().unwrap_or_default(),
+            current: offending.clone(),
+        };
+        let before = reporter.errors.len();
+        match method.as_str() {
+            "no_viable" => {
+                let start = token(&call[5]);
+                reporter.report_no_viable_alternative(&recognizer, &start, &offending)
+            }
+            "input_mismatch" => reporter.report_input_mismatch(
+                &recognizer,
+                &offending,
+                expected.as_ref().expect("e.getExpectedTokens()"),
+            ),
+            "failed_predicate" => reporter.report_failed_predicate(&recognizer, &offending),
+            "unwanted" => reporter.report_unwanted_token(&recognizer),
+            "missing" => reporter.report_missing_token(&recognizer),
+            "out_of_order" => reporter.report_out_of_order(&offending),
+            other => panic!("unknown method {other}"),
+        }
+        let got: Vec<(i64, String)> = reporter.errors[before..]
+            .iter()
+            .map(|(index, item)| (*index, item.repr()))
+            .collect();
+        let want: Vec<(i64, String)> = items(&call[7])
+            .iter()
+            .map(|pair| {
+                let pair = items(pair);
+                (int(&pair[0]).expect("index"), text(&pair[1]).expect("repr"))
+            })
+            .collect();
+        if got != want || reporter.in_error_recovery_mode() != boolean(&call[8]) {
+            mismatches.push(format!(
+                "{source} [{mode}] call {number} ({method}):\n  want {want:?} mode {}\n  got  {got:?} mode {}",
+                boolean(&call[8]),
+                reporter.in_error_recovery_mode()
+            ));
+        }
+    }
+    (calls.len(), mismatches)
+}
+
+fn replay_file(path: &str) {
+    let text = std::fs::read_to_string(path).expect("trace file");
+    let (mut calls, mut traces, mut mismatches) = (0, 0, Vec::new());
+    for line in text.lines() {
+        let (count, found) = replay(line);
+        calls += count;
+        traces += 1;
+        mismatches.extend(found);
+    }
+    eprintln!(
+        "{path}: {traces} traces, {calls} calls, {} mismatches",
+        mismatches.len()
+    );
+    for item in mismatches.iter().take(20) {
+        eprintln!("{item}");
+    }
+    assert!(mismatches.is_empty());
+    assert!(calls > 0);
+}
+
+#[test]
+fn committed_trace_replays_byte_equal() {
+    replay_file(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/reporter.trace.jsonl"
+    ));
+}
+
+#[test]
+#[ignore = "needs PIETTO_DIAG_TRACE (tools/diag/dump_reporter.py output)"]
+fn full_trace_replays_byte_equal() {
+    let path = std::env::var("PIETTO_DIAG_TRACE").expect("PIETTO_DIAG_TRACE");
+    replay_file(&path);
+}

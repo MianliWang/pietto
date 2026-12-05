@@ -445,6 +445,17 @@ def _run_command(
     )
 
 
+# A native build's files, which [tool.uv.build-backend] keeps out of the pure artifacts: an
+# extension under any platform's suffix and the implementation marker.
+NATIVE_FILE = re.compile(r"(?:.*/)?(?:[^/]*\.(?:so|pyd|dylib)|_native\.marker)")
+
+
+def _refuse_native_files(artifact: str, inventory: set[str]) -> None:
+    native = sorted(filter(NATIVE_FILE.fullmatch, inventory))
+    if native:
+        raise SmokeFailure(f"pure {artifact} carries native files: {', '.join(native)}")
+
+
 def _find_artifacts(dist_dir: Path) -> tuple[Path, Path]:
     sdists = tuple(sorted(dist_dir.glob("*.tar.gz")))
     wheels = tuple(sorted(dist_dir.glob("*.whl")))
@@ -652,6 +663,7 @@ def _inspect_wheel(wheel: Path, contract: ProjectContract) -> None:
                 raise SmokeFailure(
                     f"wheel is missing required files: {', '.join(missing)}"
                 )
+            _refuse_native_files("wheel", inventory)
             for member, path in licenses.items():
                 if archive.read(member) != (REPO_ROOT / path).read_bytes():
                     raise SmokeFailure(f"wheel license file differs: {path}")
@@ -702,6 +714,7 @@ def _inspect_sdist(sdist: Path, contract: ProjectContract) -> None:
                 raise SmokeFailure(
                     f"sdist is missing required files: {', '.join(missing)}"
                 )
+            _refuse_native_files("sdist", inventory)
             for member, path in licenses.items():
                 if _read_tar_member(archive, member) != (REPO_ROOT / path).read_bytes():
                     raise SmokeFailure(f"sdist license file differs: {path}")

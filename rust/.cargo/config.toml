@@ -1,0 +1,8 @@
+# The bundled SQLite 3.53.1 is the Rust implementation's qualified engine
+# identity (owner, 2026-12-02): its compile options equal the qualified
+# build's except COMPILER=, which records the real toolchain. Undo
+# libsqlite3-sys's extra defaults and add the qualified features. One SQLite
+# is linked per binary, so this is a workspace property; a build without it
+# fails closed (WORKSPACE_PROFILE_SQLITE, sqlite_file not qualified).
+[env]
+LIBSQLITE3_FLAGS = { force = true, value = "-USQLITE_DEFAULT_FOREIGN_KEYS -USQLITE_ENABLE_API_ARMOR -USQLITE_ENABLE_COLUMN_METADATA -USQLITE_ENABLE_LOAD_EXTENSION -USQLITE_ENABLE_MEMORY_MANAGEMENT -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX -USQLITE_USE_URI -UHAVE_ISNAN -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_GEOPOLY -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_PERCENTILE" }

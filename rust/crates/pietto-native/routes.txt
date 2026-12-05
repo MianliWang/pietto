@@ -1,0 +1,2 @@
+# Build-time route table of pietto._native (r19 2.2, G1): one claimed route key per line, sorted.
+# A key goes live only when its corpus family is 100% equal on the native build.

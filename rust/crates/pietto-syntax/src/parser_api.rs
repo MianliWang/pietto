@@ -1,0 +1,1133 @@
+//! Mirror of `pietto.parser_api` (`src/pietto/parser_api.py`, Pietto 191f0eed):
+//! the token pipeline of `_parse_source` (budgets, lexical diagnostics,
+//! parenthesis joining, INDENT/DEDENT injection, constant marking), then the
+//! parse, the first error per declaration, misplaced steps, header and
+//! modern-spelling refusals, the AST build and the PIE-P1009 warnings.
+//!
+//! The parser is the hand-written route (spike b1 with H1, `probes/h1`): it
+//! reproduces ANTLR's tokens, trees and recovery diagnostics, not its mechanics.
+
+use crate::ast_builder::B;
+use crate::cst::{Ch, Cst, NO_PARENT, Node};
+use crate::indentation::{
+    IndentationResult, find_leading_tab_diagnostics, inject_indentation, join_parenthesized_lines,
+};
+use crate::json::J;
+use crate::lexer::{Tok, lex};
+use crate::parser::{Fail, FailKind, parse, parse_h1};
+use crate::sets::NAME;
+use crate::tokens::*;
+use std::sync::Arc;
+
+use pietto_ast::ast_nodes::{Ast, Id, Script};
+use pietto_diag::errors::{
+    Diagnostic, Recognizer, Severity, SourceLocation, StrOrPath, SyntaxErrorReporter, Token,
+    TokenSet, source_path,
+};
+use pietto_diag::generated::pietto_parser as p;
+
+/// py: `parser_api.py:45`
+pub const _MAX_SOURCE_UTF8_BYTES: usize = 1_048_576;
+/// py: `parser_api.py:46`
+pub const _MAX_NON_EOF_TOKENS: usize = 200_000;
+
+/// py: `parser_api.py:75` — the AST and structured diagnostics of a parse.
+///
+/// `nodes` is the arena `ast` names (blueprint 3.6). `source` is the text
+/// `parse_file` read; like Python's `compare=False` field it is not part of
+/// the result's identity.
+#[derive(Debug)]
+pub struct ParseResult {
+    pub ast: Option<Id<Script>>,
+    pub nodes: Ast,
+    pub diagnostics: Vec<Arc<Diagnostic>>,
+    pub source: Option<String>,
+}
+
+/// Why `parse_file` read no source: `OSError` or `UnicodeDecodeError`, whose
+/// `str()` the CLI prints.
+#[derive(Debug)]
+pub enum ReadError {
+    Os(std::io::Error),
+    Decode(pyvalue::PyError),
+}
+
+/// The keyword arguments of `_parse_contained` that choose a reading:
+/// `modern` (else the 0.1.4 legacy reader), `admit` (refuse retired spellings
+/// and warn on `--`; it applies to a modern reading only) and `header` (py:
+/// `header_lines` given: admit the retired header lines, which only `migrate`
+/// reads; a successful parse's tree carries them as [`ParseTree::headers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reading {
+    pub modern: bool,
+    pub admit: bool,
+    pub header: bool,
+}
+
+impl Reading {
+    /// `parse_source`'s reading.
+    pub const MODERN: Reading = Reading {
+        modern: true,
+        admit: true,
+        header: false,
+    };
+    /// `_parse_legacy_source`'s reading.
+    pub const LEGACY: Reading = Reading {
+        modern: false,
+        admit: true,
+        header: false,
+    };
+}
+
+/// A successful parse's tree (py: the `ParserRuleContext` `_parse_contained`
+/// appends to `trees`), with the parser's tokens it indexes (after INDENT and
+/// DEDENT injection and constant marking; offsets in code points) and the
+/// source without its BOM. The root is node [`ParseTree::ROOT`].
+#[derive(Debug)]
+pub struct ParseTree {
+    pub nodes: Vec<Node>,
+    pub tokens: Vec<Tok>,
+    pub source: String,
+    /// py: `header_lines`: the keyword and value token of each retired header
+    /// line, which `_take_header_lines` removed from `tokens`.
+    pub headers: Vec<(Tok, Tok)>,
+}
+
+impl ParseTree {
+    pub const ROOT: u32 = 1;
+    pub fn cst(&self) -> Cst<'_> {
+        Cst {
+            nodes: &self.nodes,
+            t: &self.tokens,
+            src: &self.source,
+        }
+    }
+}
+
+/// py: `parser_api.py:85` — parse modern source.
+pub fn parse_source(source: &str, path: Option<StrOrPath<'_>>) -> ParseResult {
+    _parse_contained(source, path, Reading::MODERN, None)
+}
+
+/// py: `parser_api.py:91` — read old spelling only for migration and precise
+/// refusal diagnostics.
+pub fn _parse_legacy_source(source: &str, path: Option<StrOrPath<'_>>) -> ParseResult {
+    _parse_contained(source, path, Reading::LEGACY, None)
+}
+
+/// py: `parser_api.py:97` — the successful legacy (or, with `modern`, modern
+/// unadmitted) tree with its original token offsets.
+pub fn _parse_migration_source(
+    source: &str,
+    path: Option<StrOrPath<'_>>,
+    modern: bool,
+) -> (ParseResult, Option<ParseTree>) {
+    let mut trees = Vec::new();
+    let reading = Reading {
+        modern,
+        admit: false,
+        header: false,
+    };
+    let result = _parse_contained(source, path, reading, Some(&mut trees));
+    let tree = trees.pop().filter(|_| result.ast.is_some());
+    (result, tree)
+}
+
+/// py: `parser_api.py:113` — the parse under `reading`; a successful parse
+/// appends its tree to `trees`.
+pub fn _parse_contained(
+    source: &str,
+    path: Option<StrOrPath<'_>>,
+    reading: Reading,
+    trees: Option<&mut Vec<ParseTree>>,
+) -> ParseResult {
+    contained(source, source_path(path), reading, trees)
+}
+
+/// py: `parser_api.py:892` — read and parse a UTF-8 Pietto source file; the
+/// path is a `pathlib.Path` built from `path`.
+pub fn parse_file(path: &str) -> Result<ParseResult, ReadError> {
+    let Some(source) = read_bounded(path)? else {
+        return Ok(size_failure_result(path));
+    };
+    let path = source_path(Some(StrOrPath::Path(path)));
+    let mut parsed = contained(&source, path, Reading::MODERN, None);
+    parsed.source = Some(source);
+    Ok(parsed)
+}
+
+/// The bounded UTF-8 read that `parse_file`, `format_file` and `migrate_file`
+/// share: `None` when the file holds more than `_MAX_SOURCE_UTF8_BYTES`.
+pub fn read_bounded(path: &str) -> Result<Option<String>, ReadError> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(_MAX_SOURCE_UTF8_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(ReadError::Os)?;
+    if bytes.len() > _MAX_SOURCE_UTF8_BYTES {
+        return Ok(None);
+    }
+    String::from_utf8(bytes).map(Some).map_err(|error| {
+        let bytes = error.into_bytes();
+        ReadError::Decode(
+            pyvalue::codec::decode_utf8(&bytes, pyvalue::codec::Errors::Strict)
+                .expect_err("std and CPython agree on UTF-8 validity"),
+        )
+    })
+}
+
+/// py: `_budget_failure(code="PIE-P1006", ...)` for the file at `path` (a `pathlib.Path`).
+pub fn size_failure_result(path: &str) -> ParseResult {
+    result(
+        Outcome::failed(vec![size_failure()]),
+        source_path(Some(StrOrPath::Path(path))),
+    )
+}
+
+fn size_failure() -> Diag {
+    Diag::err(
+        "PIE-P1006",
+        format!(
+            "Source exceeds the maximum supported size of {_MAX_SOURCE_UTF8_BYTES} UTF-8 bytes."
+        ),
+        1,
+        1,
+    )
+}
+
+/// `_parse_contained` once the path is `source_path`'s. A Rust `str` holds no
+/// lone surrogate, so its UTF-8 length is the `surrogatepass` count.
+fn contained(
+    source: &str,
+    path: Option<String>,
+    reading: Reading,
+    trees: Option<&mut Vec<ParseTree>>,
+) -> ParseResult {
+    if source.len() > _MAX_SOURCE_UTF8_BYTES {
+        return result(Outcome::failed(vec![size_failure()]), path);
+    }
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let parse = move || {
+        let mut outcome = _parse_source(path.as_deref(), source.to_owned(), true, reading);
+        if let (Some(trees), Some(nodes)) = (trees, outcome.tree.take()) {
+            trees.push(ParseTree {
+                nodes,
+                tokens: outcome.ptoks.take().expect("a tree has its tokens"),
+                source: std::mem::take(&mut outcome.src),
+                headers: std::mem::take(&mut outcome.headers),
+            });
+        }
+        result(outcome, path)
+    };
+    // py: the parse runs on a fresh thread, so the depth it reaches never
+    // depends on the caller's stack; with no thread, on the caller's own.
+    let parse = std::sync::Mutex::new(Some(parse));
+    let run = || parse.lock().expect("one parse").take().map(|parse| parse());
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(PARSE_STACK_BYTES);
+        match thread.spawn_scoped(scope, run) {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(_) => run(),
+        }
+        .expect("the parse ran once")
+    })
+}
+
+/// The parse thread's stack: room for [`crate::parser::MAX_RULE_DEPTH`] and for
+/// the AST writer and codec, which recurse with the AST's depth (a 200,000-token
+/// `x + x + ...` folds to about 100,000 levels).
+const PARSE_STACK_BYTES: usize = 512 << 20;
+
+fn result(outcome: Outcome, path: Option<String>) -> ParseResult {
+    let diagnostics = outcome
+        .diags
+        .iter()
+        .map(|d| {
+            let end = d
+                .end
+                .map(|(line, column)| (i64::from(line), i64::from(column)));
+            Arc::new(Diagnostic::new(
+                d.code,
+                if d.warning {
+                    Severity::Warning
+                } else {
+                    Severity::Error
+                },
+                d.message.clone(),
+                Arc::new(SourceLocation::new(
+                    path.clone(),
+                    i64::from(d.line),
+                    i64::from(d.column),
+                    end.map(|e| e.0),
+                    end.map(|e| e.1),
+                )),
+                d.suggestion.clone(),
+            ))
+        })
+        .collect();
+    // shortcut: the builder writes a pietto-ast-1 document value and the codec reads it into the arena; build the arena directly when parse time matters.
+    let (nodes, root) = match &outcome.ast {
+        None => (Ast::new(), None),
+        Some(tree) => {
+            let (nodes, root) = pietto_ast::codec::decode_value(&crate::json::ast_value(tree))
+                .expect("the builder writes nodes their __post_init__ accepts");
+            (nodes, root)
+        }
+    };
+    let ast = root.map(|raw| nodes.cast::<Script>(raw).expect("the root is a Script"));
+    ParseResult {
+        ast,
+        nodes,
+        diagnostics,
+        source: None,
+    }
+}
+
+/// A diagnostic before its path is attached (`Diagnostic` less the location's path).
+#[derive(Clone, Debug)]
+pub struct Diag {
+    pub code: &'static str,
+    pub warning: bool,
+    pub message: String,
+    pub line: u32,
+    pub column: u32,
+    pub end: Option<(u32, u32)>,
+    pub suggestion: Option<String>,
+}
+
+impl Diag {
+    pub fn err(code: &'static str, message: impl Into<String>, line: u32, column: u32) -> Diag {
+        Diag {
+            code,
+            warning: false,
+            message: message.into(),
+            line,
+            column,
+            end: None,
+            suggestion: None,
+        }
+    }
+    pub fn at(code: &'static str, message: impl Into<String>, t: &Tok) -> Diag {
+        Diag::err(code, message, t.line, t.col + 1)
+    }
+    pub fn with_suggestion(mut self, s: impl Into<String>) -> Diag {
+        self.suggestion = Some(s.into());
+        self
+    }
+}
+
+/// One parse's stages: raw tokens, the parser's token list, the AST tree
+/// and the diagnostics.
+pub struct Outcome {
+    /// Raw lexer tokens (None when nothing was lexed) and the budget flag.
+    pub lex: Option<Vec<Tok>>,
+    pub budget_exceeded: bool,
+    /// The parser's token list, when the parse reached the parser.
+    pub ptoks: Option<Vec<Tok>>,
+    /// The retired header lines taken from the front of `ptoks`.
+    pub headers: Vec<(Tok, Tok)>,
+    pub src: String,
+    pub ast: Option<J>,
+    /// The parse tree, once the AST is built.
+    pub tree: Option<Vec<Node>>,
+    pub diags: Vec<Diag>,
+}
+
+impl Outcome {
+    fn failed(diags: Vec<Diag>) -> Outcome {
+        Outcome {
+            lex: None,
+            budget_exceeded: false,
+            ptoks: None,
+            headers: Vec::new(),
+            src: String::new(),
+            ast: None,
+            tree: None,
+            diags,
+        }
+    }
+}
+
+/// py: `parser_api.py:881` — order by line, column and code (a stable sort).
+pub fn source_ordered(mut d: Vec<Diag>) -> Vec<Diag> {
+    d.sort_by(|a, b| (a.line, a.column, a.code).cmp(&(b.line, b.column, b.code)));
+    d
+}
+
+pub fn is_layout(ty: u16) -> bool {
+    ty == EOF || ty == NEWLINE || ty == INDENT || ty == DEDENT
+}
+
+fn is_zs(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x20 | 0xA0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000
+    )
+}
+
+/// py: `parser_api.py:806`
+pub fn is_indentation_character(t: &Tok, src: &str) -> bool {
+    if t.ty != UNKNOWN {
+        return false;
+    }
+    let c = t
+        .text(src)
+        .chars()
+        .next()
+        .expect("an UNKNOWN token has one character");
+    c == '\u{b}' || c == '\u{c}' || is_zs(c)
+}
+
+/// py: `parser_api.py:237`; without `build` it stops once the parser has its tokens.
+pub fn _parse_source(path: Option<&str>, src: String, build: bool, reading: Reading) -> Outcome {
+    let lexed = lex(&src, _MAX_NON_EOF_TOKENS);
+    if let Some(t) = lexed.over_budget {
+        return Outcome {
+            lex: Some(Vec::new()),
+            budget_exceeded: true,
+            ptoks: None,
+            headers: Vec::new(),
+            ast: None,
+            tree: None,
+            diags: vec![Diag::at(
+                "PIE-P1007",
+                format!(
+                    "Token count exceeds the maximum supported limit of {} non-EOF tokens.",
+                    _MAX_NON_EOF_TOKENS
+                ),
+                &t,
+            )],
+            src,
+        };
+    }
+    let mut raw = lexed.tokens;
+    if !reading.modern {
+        for t in raw.iter_mut() {
+            if matches!(
+                t.text(&src),
+                "None" | "True" | "False" | "having" | "any" | "for"
+            ) {
+                t.ty = IDENTIFIER;
+            }
+        }
+    }
+    let mut diagnostics = find_leading_tab_diagnostics(&src);
+    let mut causes: Vec<Diag> = Vec::new();
+    for t in &raw {
+        if t.ty == LBRACE || t.ty == RBRACE {
+            causes.push(
+                Diag::at(
+                    "PIE-P1005",
+                    "Braces are not supported as Pietto block delimiters.",
+                    t,
+                )
+                .with_suggestion("Use a colon followed by an indented block."),
+            );
+        }
+    }
+    for (i, t) in raw.iter().enumerate() {
+        if is_indentation_character(t, &src) && (i == 0 || raw[i - 1].ty == NEWLINE) {
+            let c = t.text(&src).chars().next().unwrap() as u32;
+            causes.push(Diag::at(
+                "PIE-P1000",
+                format!(
+                    "Unexpected character U+{:04X} in indentation; indent with spaces.",
+                    c
+                ),
+                t,
+            ));
+        }
+    }
+    let mut work = raw.clone();
+    let mut unterminated: Vec<(u32, u32)> = Vec::new();
+    for t in work.iter_mut() {
+        if t.ty == UNTERMINATED_STRING {
+            causes.push(Diag::at(
+                "PIE-P1000",
+                "Unterminated string literal; close it with a matching quote on the same line.",
+                t,
+            ));
+            unterminated.push((t.line, t.col));
+            t.ty = STRING;
+        }
+    }
+    let IndentationResult {
+        tokens: joined,
+        diagnostics: jdiags,
+    } = join_parenthesized_lines(&work);
+    if !jdiags.is_empty() {
+        let mut all = diagnostics;
+        all.extend(causes);
+        for d in jdiags {
+            let blocked = unterminated
+                .iter()
+                .any(|&(l, c)| (l, c + 1) > (d.line, d.column) && l == d.line);
+            if !blocked {
+                all.push(d);
+            }
+        }
+        return Outcome {
+            lex: Some(raw),
+            budget_exceeded: false,
+            ptoks: None,
+            headers: Vec::new(),
+            ast: None,
+            tree: None,
+            diags: source_ordered(all),
+            src,
+        };
+    }
+    let IndentationResult {
+        tokens: mut out,
+        diagnostics: indentation,
+    } = inject_indentation(&joined, &src);
+    causes.extend(indentation);
+    diagnostics.extend(causes.iter().cloned());
+    let headers = _take_header_lines(&mut out, &src);
+    // declaration starts and constant names
+    let starts: Vec<usize> = (0..out.len())
+        .filter(|&i| {
+            let t = &out[i];
+            t.col == 0
+                && !is_layout(t.ty)
+                && !is_indentation_character(t, &src)
+                && (i == 0 || is_layout(out[i - 1].ty))
+        })
+        .collect();
+    for &s in &starts {
+        if out[s].ty != IDENTIFIER || out[s + 1].ty != COLON {
+            continue;
+        }
+        let mut i = s + 2;
+        let mut depth = 0i64;
+        while !is_layout(out[i].ty) {
+            let k = out[i].ty;
+            depth += (k == LPAREN) as i64 - (k == RPAREN) as i64;
+            if k == ASSIGN && depth == 0 {
+                out[s].ty = CONSTANT_NAME;
+                break;
+            }
+            i += 1;
+        }
+    }
+    let mut outcome = Outcome {
+        lex: Some(raw),
+        budget_exceeded: false,
+        ptoks: Some(out),
+        headers,
+        ast: None,
+        tree: None,
+        diags: Vec::new(),
+        src,
+    };
+    if build {
+        finish(path, &mut outcome, diagnostics, causes, starts, reading);
+    } else {
+        outcome.diags = source_ordered(diagnostics);
+    }
+    outcome
+}
+
+// ---- misplaced steps (parser_api._misplaced_steps) --------------------------
+fn _misplaced_steps(c: &Cst, root: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut pending = vec![root];
+    while let Some(n) = pending.pop() {
+        let r = c.rule_of(n);
+        if r == RULE_tableBody {
+            if c.rule(n, RULE_letClause).is_none()
+                && c.rule(n, RULE_groupByClause).is_none()
+                && c.rule(n, RULE_selectClause).is_none()
+            {
+                continue;
+            }
+            let mut steps: Vec<u32> = Vec::new();
+            for s in c.rules(n, RULE_relationStep) {
+                if steps.is_empty() || c.n(s).start > c.n(*steps.last().unwrap()).start {
+                    steps.push(s);
+                }
+            }
+            let joined: Vec<usize> = (0..steps.len())
+                .filter(|&i| c.rule(steps[i], RULE_joinClause).is_some())
+                .collect();
+            let window = (0..steps.len())
+                .find(|&i| c.rule(steps[i], RULE_namedWindowDeclaration).is_some())
+                .unwrap_or(steps.len());
+            if let Some(&last) = joined.last()
+                && window < last
+            {
+                let k = joined.iter().find(|&&i| i > window).unwrap();
+                out.push(c.n(steps[*k]).start);
+                continue;
+            }
+            let mut where_ = false;
+            let mut broke = false;
+            let from = joined.last().map(|j| j + 1).unwrap_or(0);
+            for &s in &steps[from..] {
+                if where_ {
+                    out.push(c.n(s).start);
+                    broke = true;
+                    break;
+                }
+                where_ = c.rule(s, RULE_whereClause).is_some();
+            }
+            if !broke
+                && where_
+                && let Some(l) = c.rule(n, RULE_letClause)
+            {
+                out.push(c.n(l).start);
+            }
+        } else if matches!(
+            r,
+            RULE_script
+                | RULE_definition
+                | RULE_tableDefinition
+                | RULE_queryDefinition
+                | RULE_letRelationDefinition
+        ) {
+            for k in c.n(n).kids.iter().rev() {
+                if let Ch::N(x) = k {
+                    pending.push(*x);
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---- modern spelling admission (_syntax_admission.modern_spelling_diagnostics) ----
+fn _first_parenthesis(c: &Cst, n: Option<u32>) -> Option<u32> {
+    let mut pending = match n {
+        None => vec![],
+        Some(n) => vec![n],
+    };
+    while let Some(x) = pending.pop() {
+        let node = c.n(x);
+        if node.rule == RULE_primaryExpression
+            && let Some(Ch::T(k)) = node.kids.first()
+            && c.tk_text(*k) == "("
+        {
+            return Some(*k);
+        }
+        for k in node.kids.iter().rev() {
+            if let Ch::N(y) = k {
+                pending.push(*y);
+            }
+        }
+    }
+    None
+}
+fn is_root(c: &Cst, n: u32) -> bool {
+    n == NO_PARENT || c.n(n).rule == u16::MAX
+}
+fn _retired_literal_suggestion(c: &Cst, n: u32, literal: &str) -> String {
+    if literal != "null" {
+        return format!("Use {}.", if literal == "true" { "True" } else { "False" });
+    }
+    let mut comp = c.n(n).parent;
+    while !is_root(c, comp) {
+        let r = c.rule_of(comp);
+        if r == RULE_comparisonExpression || r == RULE_qualifyComparisonExpression {
+            break;
+        }
+        comp = c.n(comp).parent;
+    }
+    if is_root(c, comp) {
+        return "Use None.".into();
+    }
+    let lit = c.n(n).start;
+    let operators = c.rules(comp, RULE_comparisonOperator);
+    let operands = if c.rule_of(comp) == RULE_comparisonExpression {
+        c.rules(comp, RULE_additiveExpression)
+    } else {
+        c.rules(comp, RULE_qualifyAdditiveExpression)
+    };
+    let matches = operands
+        .iter()
+        .any(|&o| c.n(o).start == lit && c.n(o).end == lit + 1);
+    if operators.len() != 1 || !matches {
+        return "Use None.".into();
+    }
+    match c.text(operators[0]).as_str() {
+        "==" => "Write 'is None'.".into(),
+        "!=" => "Write 'is not None'.".into(),
+        _ => "Use None.".into(),
+    }
+}
+
+fn modern_spelling_diagnostics(c: &Cst, root: u32) -> Vec<Diag> {
+    let mut out: Vec<Diag> = Vec::new();
+    let mut pending = vec![root];
+    while let Some(n) = pending.pop() {
+        let node = c.n(n);
+        let kind = node.rule;
+        let terms: Vec<(u32, &str)> = c.toks_text(n);
+        let text: Vec<&str> = terms.iter().map(|(_, s)| *s).collect();
+        let find = |w: &str| terms.iter().find(|(_, s)| *s == w).map(|(k, _)| *k);
+        let start = node.start;
+        let mut found: Option<(u32, String)> = None;
+        match kind {
+            RULE_sourceDefinition if text.contains(&"is") => found = Some((find("is").unwrap(), "Bind the source with '=' instead of 'is'.".into())),
+            RULE_nullabilityModifier => {
+                let owner = c.n(c.n(n).parent).parent;
+                let owner_rule = if is_root(c, owner) { u16::MAX } else { c.rule_of(owner) };
+                if text.contains(&"not") {
+                    found = Some((terms[0].0, "Write 'T' instead of 'T not null'; a bare type is never None.".into()));
+                } else if owner_rule == RULE_typeDefinition {
+                    found = Some((terms[0].0, "Declare 'type Name = T' and write 'Name | None' where a value may be None.".into()));
+                } else if text.contains(&"nullable") {
+                    found = Some((terms[0].0, "Write 'T | None' instead of 'T nullable'.".into()));
+                }
+            }
+            RULE_literal if !text.is_empty() && ["true", "false", "null"].contains(&text[0]) => {
+                found = Some((terms[0].0, _retired_literal_suggestion(c, n, text[0])))
+            }
+            RULE_comparisonExpression | RULE_qualifyComparisonExpression => {
+                if text.contains(&"between") {
+                    found = Some((find("between").unwrap(), "Write 'lower <= value <= upper' instead of 'value between lower and upper'.".into()));
+                } else if text.contains(&"null") {
+                    found = Some((find("null").unwrap(), "Write 'is None' or 'is not None'.".into()));
+                }
+            }
+            RULE_primaryExpression | RULE_qualifyPrimaryExpression if text.contains(&"cast") => {
+                found = Some((find("cast").unwrap(), "Use 'Float(value)' for the supported Int-to-Float conversion; other conversions remain unsupported.".into()))
+            }
+            RULE_constraintBody | RULE_deriveBody if !text.contains(&"return") => found = Some((start, "Add 'return' before the body expression.".into())),
+            RULE_uniqueDefinition | RULE_indexDefinition | RULE_checkDefinition if !text.contains(&"=") => {
+                found = Some((start, "Use 'name = unique(fields)', 'name = index(fields)', or 'name = check(predicate)'.".into()))
+            }
+            RULE_importStatement if !text.is_empty() && text[0] == "import" => {
+                found = Some((start, "Write from \"path\" import kind Name, retaining each explicit declaration kind.".into()))
+            }
+            RULE_exportStatement if text.contains(&":") => {
+                found = Some((find(":").unwrap(), "Write 'export kind Name' or a parenthesized list with explicit kinds.".into()))
+            }
+            RULE_relationshipDefinition => {
+                found = Some((
+                    start,
+                    "Declare a shape-typed 'relationship Name(role: Shape, ...):' predicate; source-bound metadata requires an explicit migration review.".into(),
+                ))
+            }
+            RULE_joinClause if c.tok(n, ASOF).is_some() => {
+                if let Some(p) = _first_parenthesis(c, c.rule(n, RULE_expression)) {
+                    found = Some((p, "Write the asof `on` on one line without parentheses.".into()));
+                }
+            }
+            RULE_joinClause if ["semi", "anti"].contains(&c.tk_text(start)) => {
+                let join = c.tk_text(start);
+                let ids = c.rules(n, RULE_identifier);
+                let target = c.text(ids[0]);
+                let negation = if join == "anti" { "not " } else { "" };
+                if text.contains(&"as") {
+                    let alias = c.text(ids[1]);
+                    found = Some((find("as").unwrap(), format!("Write 'where {}any(predicate for {} in {})' instead of '{} join {} as {}'; relationship traversal requires an explicit migration review.", negation, alias, target, join, target, alias)));
+                } else {
+                    found = Some((start, format!("Write 'where {}any(predicate for {} in {})' instead of '{} join {} on predicate'.", negation, target, target, join, target)));
+                }
+            }
+            RULE_joinClause if text.contains(&"as") => {
+                let join = c.tk_text(start);
+                let rewrite = if join == "cross" { "join alias" } else { "join alias on predicate" };
+                found = Some((find("as").unwrap(), format!("Name the input with 'let alias = relation', then write '{} {}'; relationship traversal requires an explicit migration review.", join, rewrite)));
+            }
+            RULE_enumDefinition if !text.contains(&":") => {
+                let l = c.rule(n, RULE_enumLine).unwrap();
+                found = Some((c.n(l).start, "Write ':' after the enum name, as in 'enum Status: active, suspended'.".into()))
+            }
+            RULE_letClause => found = Some((start, "Write each new query name as 'let name = expression'.".into())),
+            RULE_satisfyingClause if text.contains(&"satisfying") => {
+                found = Some((start, "Use 'having predicate', or 'having:' followed by an indented block.".into()))
+            }
+            RULE_namedWindowDeclaration if text.is_empty() || text[0] != "let" => {
+                found = Some((start, "Name the window with 'let name = window(...)' among the lets after FROM and every JOIN, before 'where', 'group by' and 'select'.".into()))
+            }
+            RULE_namedWindowDeclaration if c.rule_of(node.parent) == RULE_tableBody => {
+                found = Some((start, "Move the window before 'select', among the lets after FROM and every JOIN, before 'where' and 'group by'.".into()))
+            }
+            RULE_windowSpec | RULE_qualifyInlineWindowSpec if text.contains(&":") => {
+                found = Some((find(":").unwrap(), "Use 'window(partition by ... order by ...)' with parentheses.".into()))
+            }
+            RULE_groupByClause | RULE_selectClause | RULE_orderByClause | RULE_partitionByClause | RULE_whereClause | RULE_satisfyingClause
+                if text.contains(&":") =>
+            {
+                let colon = find(":").unwrap();
+                let colon_tok = c.tk(colon);
+                let following = node.kids.iter().find_map(|k| match k {
+                    Ch::N(x) if c.tk(c.n(*x).start).start > colon_tok.start => Some(c.n(*x).start),
+                    _ => None,
+                });
+                if let Some(f) = following
+                    && c.tk(f).line == colon_tok.line && !c.tk_text(f).trim().is_empty() {
+                        found = Some((colon, "Omit ':' for a single-line clause; keep ':' before an indented block.".into()));
+                    }
+            }
+            _ => {}
+        }
+        if let Some((t, suggestion)) = found {
+            let tk = c.tk(t);
+            out.push(
+                Diag::err(
+                    "PIE-P1000",
+                    format!(
+                        "This spelling is not accepted by the modern syntax. {}",
+                        suggestion
+                    ),
+                    tk.line,
+                    tk.col + 1,
+                )
+                .with_suggestion(suggestion),
+            );
+        }
+        for k in node.kids.iter().rev() {
+            if let Ch::N(x) = k {
+                pending.push(*x);
+            }
+        }
+    }
+    out.sort_by_key(|d| (d.line, d.column));
+    out
+}
+
+// The retired header lines, read before the grammar exactly as its former
+// `header` rule read them: after blank lines, at most one each of `pietto
+// NUMBER`, `mode loose|checked|strict`, `dialect NAME` and `encoding NAME`,
+// in this order, where NAME is no header word.
+const _HEADER_KEYWORDS: [&str; 4] = ["pietto", "mode", "dialect", "encoding"];
+const _HEADER_MODES: [&str; 3] = ["loose", "checked", "strict"];
+
+/// py: `parser_api.py:482` — remove the header lines from the start of
+/// `tokens`; return the keyword and value token of each.
+fn _take_header_lines(tokens: &mut Vec<Tok>, src: &str) -> Vec<(Tok, Tok)> {
+    let mut lines = Vec::new();
+    let first = tokens
+        .iter()
+        .position(|token| token.ty != NEWLINE)
+        .unwrap_or(tokens.len());
+    let mut end = first;
+    for keyword in _HEADER_KEYWORDS {
+        if let [word, value, newline, ..] = &tokens[end.min(tokens.len())..]
+            && word.ty == IDENTIFIER
+            && word.text(src) == keyword
+            && newline.ty == NEWLINE
+            && _header_value(keyword, value, src)
+        {
+            lines.push((word.clone(), value.clone()));
+            end += 3;
+        }
+    }
+    tokens.drain(first..end);
+    lines
+}
+
+/// py: `parser_api.py:509`
+fn _header_value(keyword: &str, value: &Tok, src: &str) -> bool {
+    let text = value.text(src);
+    match keyword {
+        "pietto" => value.ty == NUMBER,
+        "mode" => value.ty == IDENTIFIER && _HEADER_MODES.contains(&text),
+        _ => {
+            NAME.has(value.ty)
+                && !_HEADER_KEYWORDS.contains(&text)
+                && !_HEADER_MODES.contains(&text)
+        }
+    }
+}
+
+/// py: `parser_api.py:517` — PIE-P1000 at each header line.
+fn _header_refusals(lines: &[(Tok, Tok)], src: &str) -> Vec<Diag> {
+    let mut out = Vec::new();
+    for (keyword_token, value_token) in lines {
+        let st = keyword_token;
+        let keyword = keyword_token.text(src).to_string();
+        let value = value_token.text(src).to_string();
+        let what = format!("the header line `{} {}`", keyword, value);
+        let hint = if keyword == "mode" && value != "checked" {
+            format!(
+                "Delete {}; in a single file pass `--check-mode {}` instead; a project never applied it.",
+                what, value
+            )
+        } else if keyword == "dialect" && ["postgres", "mysql", "sqlite"].contains(&value.as_str())
+        {
+            format!(
+                "Delete {}; it has no effect; `emit-sql` takes `--dialect {}`.",
+                what, value
+            )
+        } else {
+            format!("Delete {}; it has no effect.", what)
+        };
+        out.push(
+            Diag::err(
+                "PIE-P1000",
+                format!(
+                    "This spelling is not accepted by the modern syntax. {}",
+                    hint
+                ),
+                st.line,
+                st.col + 1,
+            )
+            .with_suggestion(hint),
+        );
+    }
+    out
+}
+
+fn _double_minus_warnings(raw: &[Tok]) -> Vec<Diag> {
+    const MSG: &str = "`--` is not a comment in Pietto: it is two minus signs, so `a -- b` is `a - (-b)`; start a comment with `#`, or write `- -b` for the minus signs";
+    let mut out = Vec::new();
+    let mut reported = false;
+    for w in raw.windows(2) {
+        let (p, t) = (&w[0], &w[1]);
+        if t.ty == MINUS && p.ty == MINUS && p.stop + 1 == t.start {
+            if !reported {
+                let mut d = Diag::err("PIE-P1009", MSG, p.line, p.col + 1);
+                d.warning = true;
+                d.end = Some((t.line, t.col + 2));
+                out.push(d);
+            }
+            reported = true;
+        } else {
+            reported = false;
+        }
+    }
+    out
+}
+
+/// `_parse_source` from the parse on: the H1 recovering pass reports every
+/// error as `DefaultErrorStrategy` does, then the misplaced steps of the
+/// recovered tree.
+pub fn finish(
+    path: Option<&str>,
+    out: &mut Outcome,
+    mut diagnostics: Vec<Diag>,
+    causes: Vec<Diag>,
+    starts: Vec<usize>,
+    reading: Reading,
+) {
+    let tokens = out
+        .ptoks
+        .as_ref()
+        .expect("finish runs once the parser has its tokens");
+    let src = out.src.as_str();
+    let (nodes, fail, ok) = parse(tokens, 0, true);
+    if let Some(f) = fail.as_ref().filter(|f| f.kind == FailKind::TooDeep) {
+        out.diags = vec![_recursion_diagnostic(Some(&tokens[f.at]), &starts, tokens)];
+        return;
+    }
+    let reported = diag_tokens(tokens, src);
+    let mut reporter = SyntaxErrorReporter::new(None, &reported);
+    let steps_of = |c: &Cst, root: u32, reporter: &mut SyntaxErrorReporter| {
+        for k in _misplaced_steps(c, root) {
+            reporter.report_out_of_order(&reported[k as usize]);
+        }
+    };
+    if ok {
+        let c = Cst {
+            nodes: &nodes,
+            t: tokens,
+            src,
+        };
+        steps_of(&c, 1, &mut reporter);
+    } else {
+        let (recovered, fails, _) = parse_h1(tokens);
+        if let Some(f) = fails.iter().find(|f| f.kind == FailKind::TooDeep) {
+            out.diags = vec![_recursion_diagnostic(Some(&tokens[f.at]), &starts, tokens)];
+            return;
+        }
+        for f in &fails {
+            report(&mut reporter, &reported, f);
+        }
+        steps_of(
+            &Cst {
+                nodes: &recovered,
+                t: tokens,
+                src,
+            },
+            1,
+            &mut reporter,
+        );
+        assert!(
+            !reporter.errors.is_empty(),
+            "a failed fast parse has a recovering-pass error"
+        );
+    }
+    let root = 1u32;
+    let mut errors: Vec<(usize, Diag)> = reporter
+        .errors
+        .iter()
+        .map(|(index, d)| {
+            debug_assert_eq!(d.code, "PIE-P1000");
+            let at = (d.location.line as u32, d.location.column as u32);
+            (
+                *index as usize,
+                Diag::err("PIE-P1000", d.message.clone(), at.0, at.1),
+            )
+        })
+        .collect();
+    if !errors.is_empty() {
+        let start_lines: Vec<u32> = starts.iter().map(|&i| tokens[i].line).collect();
+        let blocked: Vec<usize> = causes
+            .iter()
+            .map(|d| start_lines.partition_point(|&l| l <= d.line))
+            .collect();
+        errors.sort_by_key(|e| e.0);
+        let mut seen: Vec<usize> = Vec::new();
+        for (index, d) in errors {
+            let owner = starts.partition_point(|&s| s <= index);
+            if seen.contains(&owner) || blocked.contains(&owner) {
+                continue;
+            }
+            seen.push(owner);
+            diagnostics.push(d);
+        }
+    }
+    let ordered = source_ordered(diagnostics);
+    if ordered.iter().any(|d| !d.warning) {
+        out.diags = ordered;
+        return;
+    }
+    let c = Cst {
+        nodes: &nodes,
+        t: tokens,
+        src,
+    };
+    let modern_admitted = reading.modern && reading.admit;
+    if modern_admitted {
+        // The header lines come first in a file, so these stay in source order.
+        let mut spelling = if reading.header {
+            Vec::new()
+        } else {
+            _header_refusals(&out.headers, src)
+        };
+        spelling.extend(modern_spelling_diagnostics(&c, root));
+        if !spelling.is_empty() {
+            out.diags = spelling;
+            return;
+        }
+    }
+    let mut b = B::new(&c, path, !reading.modern);
+    let built = b.script(root);
+    if let Some(deepest) = b.deep {
+        out.diags = vec![_recursion_diagnostic(
+            Some(&tokens[deepest as usize]),
+            &starts,
+            tokens,
+        )];
+        return;
+    }
+    match built {
+        Ok(ast) => {
+            let mut d = ordered;
+            if modern_admitted {
+                d.extend(_double_minus_warnings(out.lex.as_ref().unwrap()));
+            }
+            out.diags = source_ordered(d);
+            out.ast = Some(ast);
+            out.tree = Some(nodes);
+        }
+        Err(e) => {
+            let mut d = ordered;
+            d.push(Diag::err("PIE-P1000", e.message, e.line, e.column));
+            out.diags = source_ordered(d);
+        }
+    }
+}
+
+/// py: `parser_api.py:841` — recursion exhaustion at the start of the
+/// top-level declaration holding the deepest token reached (else 1:1).
+fn _recursion_diagnostic(deepest: Option<&Tok>, starts: &[usize], tokens: &[Tok]) -> Diag {
+    let mut start: Option<&Tok> = None;
+    if let Some(deepest) = deepest {
+        for &i in starts {
+            let candidate = &tokens[i];
+            if (candidate.line, candidate.col) > (deepest.line, deepest.col) {
+                break;
+            }
+            start = Some(candidate);
+        }
+    }
+    let (line, column) = start.map_or((1, 1), |t| (t.line, t.col + 1));
+    Diag::err(
+        "PIE-P1000",
+        "Parser recursion limit exceeded while processing source.",
+        line,
+        column,
+    )
+}
+
+/// The parser's token list as `errors.py` reads it: a token's index is its
+/// position, a synthetic token's text is what `Tok::text` gives.
+fn diag_tokens(tokens: &[Tok], src: &str) -> Vec<Token> {
+    tokens
+        .iter()
+        .enumerate()
+        .map(|(index, t)| Token {
+            token_type: if t.ty == EOF { p::EOF } else { i32::from(t.ty) },
+            text: Some(t.text(src).to_owned()),
+            line: i64::from(t.line),
+            column: i64::from(t.col),
+            token_index: Some(index as i64),
+        })
+        .collect()
+}
+
+/// The recognizer state at one H1 failure, as `errors.py` reads it.
+struct At<'t> {
+    fail: &'t Fail,
+    token: &'t Token,
+}
+
+impl Recognizer for At<'_> {
+    fn rule_index(&self) -> usize {
+        usize::from(self.fail.ctx)
+    }
+    fn parent_rule_index(&self) -> Option<usize> {
+        let parent = usize::from(self.fail.parent_ctx);
+        (parent < RULES.len()).then_some(parent)
+    }
+    fn expected_tokens(&self) -> TokenSet {
+        self.fail
+            .expected
+            .members()
+            .into_iter()
+            .map(|t| if t == EOF { p::EOF } else { i32::from(t) })
+            .collect()
+    }
+    fn current_token(&self) -> Token {
+        self.token.clone()
+    }
+}
+
+/// One error the H1 pass decided, reported as `DefaultErrorStrategy` reports
+/// it (the pass already chose deletion or insertion, so the recovery mode is
+/// reset before each report).
+fn report(reporter: &mut SyntaxErrorReporter, tokens: &[Token], f: &Fail) {
+    let at = At {
+        fail: f,
+        token: &tokens[f.at],
+    };
+    reporter.end_error_condition();
+    match f.kind {
+        FailKind::NoViable => {
+            reporter.report_no_viable_alternative(&at, &tokens[f.start], &tokens[f.at])
+        }
+        FailKind::Mismatch => {
+            reporter.report_input_mismatch(&at, &tokens[f.at], &at.expected_tokens())
+        }
+        FailKind::Unwanted => reporter.report_unwanted_token(&at),
+        FailKind::Missing => reporter.report_missing_token(&at),
+        FailKind::TooDeep => unreachable!("a parse too deep reports PIE-P1000 alone"),
+    }
+}
+
+/// py: `parser_api.py:913` — whether `source` declares a callable `concat`
+/// (`errors.declares_concat` over its raw tokens; none past the token budget).
+pub fn source_declares_concat(source: &str) -> bool {
+    let lexed = lex(source, _MAX_NON_EOF_TOKENS);
+    lexed.over_budget.is_none()
+        && pietto_diag::errors::declares_concat(&diag_tokens(&lexed.tokens, source))
+}

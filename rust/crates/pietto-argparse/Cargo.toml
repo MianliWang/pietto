@@ -1,0 +1,13 @@
+[package]
+name = "pietto-argparse"
+description = "CPython 3.13.13 argparse, textwrap and shutil.get_terminal_size as Pietto's CLI uses them (plain, never coloured)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pyvalue = { path = "../pyvalue" }

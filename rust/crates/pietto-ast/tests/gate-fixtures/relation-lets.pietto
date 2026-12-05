@@ -1,0 +1,279 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+query q(cutoff: Int):
+    let p0:
+        from rows
+        select:
+            id
+    let p1:
+        from rows
+        select:
+            id
+    let p2:
+        from rows
+        select:
+            id
+    let p3:
+        from rows
+        select:
+            id
+    let p4:
+        from rows
+        select:
+            id
+    let p5:
+        from rows
+        select:
+            id
+    let p6:
+        from rows
+        select:
+            id
+    let p7:
+        from rows
+        select:
+            id
+    let p8:
+        from rows
+        select:
+            id
+    let p9:
+        from rows
+        select:
+            id
+    let p10:
+        from rows
+        select:
+            id
+    let p11:
+        from rows
+        select:
+            id
+    let p12:
+        from rows
+        select:
+            id
+    let p13:
+        from rows
+        select:
+            id
+    let p14:
+        from rows
+        select:
+            id
+    let p15:
+        from rows
+        select:
+            id
+    let p16:
+        from rows
+        select:
+            id
+    let p17:
+        from rows
+        select:
+            id
+    let p18:
+        from rows
+        select:
+            id
+    let p19:
+        from rows
+        select:
+            id
+    let p20:
+        from rows
+        select:
+            id
+    let p21:
+        from rows
+        select:
+            id
+    let p22:
+        from rows
+        select:
+            id
+    let p23:
+        from rows
+        select:
+            id
+    let p24:
+        from rows
+        select:
+            id
+    let p25:
+        from rows
+        select:
+            id
+    let p26:
+        from rows
+        select:
+            id
+    let p27:
+        from rows
+        select:
+            id
+    let p28:
+        from rows
+        select:
+            id
+    let p29:
+        from rows
+        select:
+            id
+    let p30:
+        from rows
+        select:
+            id
+    let p31:
+        from rows
+        select:
+            id
+    let p32:
+        from rows
+        select:
+            id
+    let p33:
+        from rows
+        select:
+            id
+    let p34:
+        from rows
+        select:
+            id
+    let p35:
+        from rows
+        select:
+            id
+    let p36:
+        from rows
+        select:
+            id
+    let p37:
+        from rows
+        select:
+            id
+    let p38:
+        from rows
+        select:
+            id
+    let p39:
+        from rows
+        select:
+            id
+    let p40:
+        from rows
+        select:
+            id
+    let p41:
+        from rows
+        select:
+            id
+    let p42:
+        from rows
+        select:
+            id
+    let p43:
+        from rows
+        select:
+            id
+    let p44:
+        from rows
+        select:
+            id
+    let p45:
+        from rows
+        select:
+            id
+    let p46:
+        from rows
+        select:
+            id
+    let p47:
+        from rows
+        select:
+            id
+    let p48:
+        from rows
+        select:
+            id
+    let p49:
+        from rows
+        select:
+            id
+    let p50:
+        from rows
+        select:
+            id
+    let p51:
+        from rows
+        select:
+            id
+    let p52:
+        from rows
+        select:
+            id
+    let p53:
+        from rows
+        select:
+            id
+    let p54:
+        from rows
+        select:
+            id
+    let p55:
+        from rows
+        select:
+            id
+    let p56:
+        from rows
+        select:
+            id
+    let p57:
+        from rows
+        select:
+            id
+    let p58:
+        from rows
+        select:
+            id
+    let p59:
+        from rows
+        select:
+            id
+    let p60:
+        from rows
+        select:
+            id
+    let p61:
+        from rows
+        select:
+            id
+    let p62:
+        from rows
+        select:
+            id
+    let p63:
+        from rows
+        select:
+            id
+    let p64:
+        from rows
+        select:
+            id
+    let p65:
+        from rows
+        select:
+            id
+    from p0
+    where id > cutoff
+    select:
+        id
+query t(limit_to: Int):
+    from generate_series(1, 5, 1, order by id) as gs
+    let o = unnest(gs.items)
+    cross join o
+    select:
+        n = collect(rows)
+        m = collect rows

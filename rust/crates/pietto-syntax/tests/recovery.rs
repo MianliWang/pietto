@@ -1,0 +1,614 @@
+//! Error recovery where ANTLR's adaptive prediction decides the path, against the
+//! diagnostics the oracle printed (Pietto 191f0eed, CPython 3.13.13) for minimal
+//! sources taken from the line-mutant fuzz sets.
+
+use pietto_syntax::parser_api::parse_source;
+
+fn check(source: &str, expected: &[&str]) {
+    let actual: Vec<String> = parse_source(source, None)
+        .diagnostics
+        .iter()
+        .map(|d| d.repr())
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn export_item_keeps_newline() {
+    check(
+        r#"export shape U
+a <> b
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'a'; expected ',' or end of line.", location=SourceLocation(path=None, line=2, column=1, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn export_item_before_bare_def() {
+    check(
+        r#"export def pos
+def
+    return x > 0
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'def'; expected ',' or end of line.", location=SourceLocation(path=None, line=2, column=1, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn import_item_before_declaration() {
+    check(
+        r#"from "a.pietto" import table T
+table U:
+    from T
+    select:
+        x
+"#,
+        &[],
+    );
+}
+
+#[test]
+fn scalar_prediction_reads_on() {
+    check(
+        r#"query q:
+    from rows
+    select:
+        scalar desc
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'desc'; expected ',' or end of line.", location=SourceLocation(path=None, line=4, column=16, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn select_item_ended_its_rule() {
+    check(
+        r#"query q:
+    from rows
+    select id, region values(1, 2)
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'values'; expected ',' or end of line.", location=SourceLocation(path=None, line=3, column=23, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn order_by_block_skipped() {
+    check(
+        r#"query q:
+    from rows
+    select:
+        id
+    order by id
+        limit limit_n
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Unexpected indentation.', location=SourceLocation(path=None, line=6, column=9, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn enum_line_two_token_decision() {
+    check(
+        r#"enum A: a, b, (with x as y)
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '('.", location=SourceLocation(path=None, line=1, column=15, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn set_quantifier_reading() {
+    check(
+        r#"query u:
+    union all
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Unexpected end of line.', location=SourceLocation(path=None, line=2, column=14, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn table_body_loop_back() {
+    check(
+        r#"query pending:
+    from rows
+
+        id
+        amount
+    select:
+        id
+        amount
+query result:
+    from pending
+    select:
+        id
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Unexpected indentation.', location=SourceLocation(path=None, line=4, column=9, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn query_header_recovers_in_place() {
+    check(
+        r#"query q():
+from rows
+    select:
+        id
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected ')'; expected a name.", location=SourceLocation(path=None, line=1, column=9, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Clause `from` is out of order or repeated; a relation body lists from, joins, let, where, group by, select, having, qualify, order by and limit in that order.', location=SourceLocation(path=None, line=2, column=1, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn capture_loop_back() {
+    check(
+        r#"table t:
+    let m1:
+        capture lhs
+
+        where rhs.key == lhs.key
+        select:
+            id
+    from lhs
+    select:
+        id
+query result:
+    from t
+    select:
+        id
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Clause `where` is out of order or repeated; a relation body lists from, joins, let, where, group by, select, having, qualify, order by and limit in that order.', location=SourceLocation(path=None, line=5, column=9, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unknown clause 'query'; a relation body lists from, joins, let, where, group by, select, having, qualify, order by and limit in that order.", location=SourceLocation(path=None, line=11, column=1, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn return_decided_by_antlr() {
+    check(
+        r#"derive d(return: Int, a: Int) -> Int:
+    return - a qualify: x
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'qualify'.", location=SourceLocation(path=None, line=2, column=16, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn cast_and_call_both_die() {
+    check(
+        r#"type T = Bool ensure (cast(
+    asof left join t as p on a
+    as Float) between (1 + 2) and 10)
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'left'.", location=SourceLocation(path=None, line=2, column=10, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn import_list_loop_back() {
+    check(
+        r#"from "a.pietto" import def pos, source rows values(1, 2)
+export def neg
+def neg(x: Int) -> Bool:
+    return pos(0 - x)
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'values'; expected ',' or end of line.", location=SourceLocation(path=None, line=1, column=45, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'def'; expected ',' or end of line.", location=SourceLocation(path=None, line=2, column=8, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn block_open_reports_again() {
+    check(
+        r#"shape A:
+  
+$
+shape B:
+    id: Int
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Expected an indented block after ':'.", location=SourceLocation(path=None, line=3, column=1, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Expected an indented block after ':'.", location=SourceLocation(path=None, line=4, column=1, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn shape_body_entry_deletion() {
+    check(
+        r#"shape Order:
+    :status Text
+    amount: Int
+
+asof left join t as p on a
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected ':'; expected a name or end of line.", location=SourceLocation(path=None, line=2, column=5, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'asof'; expected a declaration, end of file or end of line.", location=SourceLocation(path=None, line=5, column=1, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn not_after_operand() {
+    check(
+        r#"query q:
+    from t
+    select:
+        f = None not
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Unexpected end of line.', location=SourceLocation(path=None, line=4, column=21, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn import_body_entry_sync() {
+    check(
+        r#"import a.b: *
+    one
+export (
+    type Shared)
+"#,
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'a'; expected a string.", location=SourceLocation(path=None, line=1, column=8, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '('; expected end of block.", location=SourceLocation(path=None, line=3, column=8, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn import_body_sync_raises() {
+    check(
+        "import a.b: *\n    from input_relation\nselect:\n        total = 1\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'a'; expected a string.", location=SourceLocation(path=None, line=1, column=8, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Unexpected indentation.', location=SourceLocation(path=None, line=4, column=9, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn derive_body_frame() {
+    check(
+        "derive normalized(x: Text) -> Text:\n    return lower(x) where a = 1\ngroup by f(x)\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'where'; expected end of line.", location=SourceLocation(path=None, line=2, column=21, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'group'; expected a declaration, end of file or end of line.", location=SourceLocation(path=None, line=3, column=1, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn relationship_parameter_list_no_viable() {
+    check(
+        "relationship match(\n):\n):\n    a.id == b.id\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected ')'; expected a name.", location=SourceLocation(path=None, line=2, column=1, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected ')'; expected a declaration, end of file or end of line.", location=SourceLocation(path=None, line=3, column=1, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn call_arguments_comma_no_viable() {
+    check(
+        "query q:\n    from t\n    where matches(self,> \"x\")\n    select:\n        x\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '>'.", location=SourceLocation(path=None, line=3, column=24, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn select_list_comma_no_viable() {
+    check(
+        "query q:\n    from t\n    select:\n        rid, = id\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '='.", location=SourceLocation(path=None, line=4, column=14, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn shape_body_loop_back_sync() {
+    check(
+        "shape A:\n  \"  id Int\nexport (\n    shape A)\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Unterminated string literal; close it with a matching quote on the same line.', location=SourceLocation(path=None, line=2, column=3, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn set_operation_list_sync() {
+    check(
+        "table n:\n    except dis tinct:\n        from other\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'tinct'; expected ','.", location=SourceLocation(path=None, line=2, column=16, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn scalar_before_identifier() {
+    check(
+        "query q:\n    from t\n    where scalar ma - 1\n    select:\n        x\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '-'; expected '.'.", location=SourceLocation(path=None, line=3, column=21, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn frame_bound_no_viable() {
+    check(
+        "query q:\n    from t\n    let w = window(order by id rows between current rw and current row)\n    select:\n        x\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'rw'.", location=SourceLocation(path=None, line=3, column=53, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn relationship_block_sync() {
+    check(
+        "relationship B(row: Row):/\n    row.m > 0\nquery q:\n    from rows\n    select:\n        x\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '/'; expected an expression or end of line.", location=SourceLocation(path=None, line=1, column=26, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn list_body_newlines() {
+    check(
+        "query result:\n    from orders\n    group by:\n       \" note\n<    select:\n        note\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Unterminated string literal; close it with a matching quote on the same line.', location=SourceLocation(path=None, line=4, column=8, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '<'; expected a declaration, end of file or end of line.", location=SourceLocation(path=None, line=5, column=1, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn capture_clause_frame() {
+    check(
+        "query c:\n    let l:\n        capture rows (select 1 from t)\n        from others\n        where same(rows.id)\n        select:\nid\n    from rows\n    where exists l\n    select:\n        id\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '('; expected end of line.", location=SourceLocation(path=None, line=3, column=22, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn query_let_loop_back() {
+    check(
+        "query q:\n    let recent:\n        from rows\n        select:\n            id\n            n = row_number() window w select *\nlet w = window(order by id)\n    from recent\n    select:\n        id\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'select'.", location=SourceLocation(path=None, line=6, column=39, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'window'; expected an expression. A named window is a `let` among the lets after FROM and every JOIN, before `where`, `group by` and `select`.", location=SourceLocation(path=None, line=7, column=9, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn list_site_recovery_key() {
+    check(
+        "query q:\n    from t\n    select:\n        shadowed = any(any(buyer.id > 0 for buyer in] orders) for buyer in customers)\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'for'; expected ',' or end of line.", location=SourceLocation(path=None, line=4, column=41, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn return_ambiguity_converges_1() {
+    check(
+        "from \"a.pietto\" import (source customers)\nconstraint Act(c: customers) -> Bool:\n    return -c == cshape T:\n    id: Int\n    c: customers\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'T'; expected end of line.", location=SourceLocation(path=None, line=3, column=25, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn return_ambiguity_converges_2() {
+    check(
+        "from \"a.pietto\" import (source customers)\nconstraint Act(c: customers) -> Bool:\n    return (x) T\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'T'; expected end of line.", location=SourceLocation(path=None, line=3, column=16, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn return_ambiguity_no_viable_1() {
+    check(
+        "from \"a.pietto\" import (source customers)\nconstraint Act(c: customers) -> Bool:\n    return - c T\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'T'.", location=SourceLocation(path=None, line=3, column=16, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn return_ambiguity_no_viable_2() {
+    check(
+        "from \"a.pietto\" import (source customers)\nconstraint Act(c: customers) -> Bool:\n    return -c * d T\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'T'.", location=SourceLocation(path=None, line=3, column=19, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn type_body_frame() {
+    check(
+        "type Age = Int:\n\tensre self >= 0\n)",
+        &[
+            r#"Diagnostic(code='PIE-P1004', severity=<Severity.ERROR: 'error'>, message='Tabs are not allowed in leading indentation.', location=SourceLocation(path=None, line=2, column=1, end_line=None, end_column=None), suggestion='Use spaces for indentation.')"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'ensre'; expected 'ensure' or end of line.", location=SourceLocation(path=None, line=2, column=2, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected ')'; expected a declaration, end of file or end of line.", location=SourceLocation(path=None, line=3, column=1, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn comparison_loop_takes_not() {
+    check(
+        "relationship match(\n    a: Row, a: Row, b: Row,\n):\n    a.id == b.id and (aregion == b.regionor not b.active)\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Missing 'like' before 'b'.", location=SourceLocation(path=None, line=4, column=49, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn script_start_mismatch_recovers_to_the_end() {
+    // Pietto 10d55d6c: no header rule, so `/` before a name is a mismatch at the first
+    // NEWLINE* loop entry, and the recovery consumes the rest of the file.
+    check(
+        "/pietto 0.9\nmode checked\ndial ect postgres\nencoding utf8\n\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '/'; expected a declaration, end of file or end of line.", location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn table_let_loop_back() {
+    check(
+        "source tags: Item = postgres.table(\"fixture.tags\")\ntable flagged_items:\n    let tagged:\n        from tags\n        select:\n           tag_id = id\n  [  from items\n    where id not in tagged\n    select:\n]        id = items.id\n",
+        &[
+            r#"Diagnostic(code='PIE-P1003', severity=<Severity.ERROR: 'error'>, message='Indentation does not match an outer block.', location=SourceLocation(path=None, line=7, column=3, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected ']'; expected a declaration, end of file or end of line.", location=SourceLocation(path=None, line=10, column=1, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn body_start_sync_1() {
+    check(
+        "type Email = Text\n\nenum Status:\n    active\n    inactive\n\nconstraint valid_email(value: Text) -> Bool:\n  /  return value is not None\n\n;derive normalized_email(value: Text) -> Text:\n    return loer(trim(value))\n\nshape User:\n    id: UUID\n    email: Text\n    active: Bool\n\nsource users: User = mysql.table(\"app.users\")\n\ntable FirstRelation:\n    from users\n    where active == True\n    select:\n        id\n          email\n\nquery SecondRelation:\n    from FirstRelation\n    select:\n        normalized_email = lower(trim(email))\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '/'; expected an expression or end of line.", location=SourceLocation(path=None, line=8, column=3, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected ';'; expected a declaration, end of file or end of line. Lines do not end with `;`.", location=SourceLocation(path=None, line=10, column=1, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Unexpected indentation.', location=SourceLocation(path=None, line=25, column=11, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn body_start_sync_2() {
+    check(
+        "def f(x: Int) -> Int:\n  /  x\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '/'; expected 'return' or end of line.", location=SourceLocation(path=None, line=2, column=3, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn select_distinct_prediction_1() {
+    check(
+        "query stats:\n    from parent\n    select distinct+:\n      @  id\n\n    order by lenparent.xs)\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected ':'.", location=SourceLocation(path=None, line=3, column=21, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn select_distinct_prediction_2() {
+    check(
+        "query stats:\n    from parent\n    select distinct ]\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected ']'. A clause lists its items on its header line, or in an indented block after ':'.", location=SourceLocation(path=None, line=3, column=21, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn window_modifier_sync() {
+    check(
+        "source rows: Row = postg0res.table(\"r?ows\")\nquery result:\n    from rows\n    select:\n        result = nth_value(value, 2) from first respet nulls window(partition by category order by id desc groups between 1 preceding and current row exclude ties)\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'respet'; expected 'window', 'respect' or 'ignore'.", location=SourceLocation(path=None, line=5, column=49, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn qualify_window_spec_no_viable() {
+    check(
+        "query q:\n    from lhs\n    select:\n       id\n    qualify:\n        row_number() window-(\n            order by\n               id\n        ) <= 3 and exists rhs\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '-'.", location=SourceLocation(path=None, line=6, column=28, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn source_type_name_follow() {
+    check(
+        "shape Row:\n    d: Int\n    a: Int | None\nsource s1: Row = pos-tgres.table(\"s1\")\nsource s:2: Row = postgres.table(\"s2\")\nquery q:\n    from s1\n    let o = s2\n    inner join o on s1.id == o.id\n{tail}",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '2'; expected a name.", location=SourceLocation(path=None, line=5, column=10, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Missing `select:` clause; a relation body lists from, joins, let, where, group by, select, having, qualify, order by and limit in that order.', location=SourceLocation(path=None, line=9, column=34, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1005', severity=<Severity.ERROR: 'error'>, message='Braces are not supported as Pietto block delimiters.', location=SourceLocation(path=None, line=10, column=1, end_line=None, end_column=None), suggestion='Use a colon followed by an indented block.')"#,
+            r#"Diagnostic(code='PIE-P1005', severity=<Severity.ERROR: 'error'>, message='Braces are not supported as Pietto block delimiters.', location=SourceLocation(path=None, line=10, column=6, end_line=None, end_column=None), suggestion='Use a colon followed by an indented block.')"#,
+        ],
+    );
+}
+
+#[test]
+fn argument_order_by_or_name() {
+    check(
+        "query q:\n    from sales\n    where first(plant, order y id) == \"x\"\n    select:\n        id\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'y'.", location=SourceLocation(path=None, line=3, column=30, end_line=None, end_column=None), suggestion=None)"#,
+        ],
+    );
+}
+
+#[test]
+fn distinct_names_a_call() {
+    check(
+        "query stats:\n    from parent\n    select distinct(a, b)\n",
+        &[],
+    );
+}
+
+#[test]
+fn return_names_a_call() {
+    check(
+        "from \"a.pietto\" import (source customers)\nconstraint Act(c: customers) -> Bool:\n    return(a, b)\n",
+        &[
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="This spelling is not accepted by the modern syntax. Add 'return' before the body expression.", location=SourceLocation(path=None, line=3, column=5, end_line=None, end_column=None), suggestion="Add 'return' before the body expression.")"#,
+        ],
+    );
+}

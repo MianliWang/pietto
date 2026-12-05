@@ -1,0 +1,14 @@
+[package]
+name = "pietto-toml"
+description = "CPython 3.13.13's tomllib (TOML 1.0) and Pietto's toml_text boundary, byte for byte."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = "=2.14.2"
+pyvalue = { path = "../pyvalue" }

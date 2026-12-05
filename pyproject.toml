@@ -105,3 +105,28 @@ extend-exclude = ["src/pietto/generated", "*.md"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]
+
+[tool.uv.build-backend]
+# A `maturin develop` extension left in src/pietto never reaches the pure artifacts.
+# So does the implementation marker its build script writes beside them.
+source-exclude = ["*.so", "*.pyd", "*.dylib", "_native.marker"]
+wheel-exclude = ["*.so", "*.pyd", "*.dylib", "_native.marker"]
+
+# Second build entry (r19 6.3, variant B): `maturin build`, run directly, packs src/pietto
+# and the extension pietto._native into one native wheel. The default build stays uv_build.
+# maturin itself comes from ci/maturin-requirements.txt, by hash.
+[tool.maturin]
+manifest-path = "rust/crates/pietto-native/Cargo.toml"
+python-source = "src"
+module-name = "pietto._native"
+bindings = "pyo3"
+# The implementation marker build.rs writes (the code identity, lead ruling R-W9-33); it is
+# gitignored, which maturin's walk of python-source honours, so it is named here.
+include = [{ path = "src/pietto/_native.marker", format = "wheel" }]
+# Cargo reads rust/.cargo/config.toml (the qualified SQLite's LIBSQLITE3_FLAGS) only from a
+# working directory under rust/; maturin runs it from here.
+config = ["rust/.cargo/config.toml"]
+
+[tool.maturin.sbom]
+# The Rust SBOM records absolute build paths, so the native wheel would not reproduce.
+rust = false

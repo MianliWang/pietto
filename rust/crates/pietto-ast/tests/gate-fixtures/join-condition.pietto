@@ -1,0 +1,12 @@
+shape Row:
+    id: Int
+    k: Int
+source rows: Row = postgres.table("rows")
+source other: Row = postgres.table("other")
+query q:
+    from rows
+    let o = other
+    inner join o on o.id == rows.id and o.k < now()
+    where rows.k > 1
+    select:
+        n = sum(rows.k, order by rows.id)

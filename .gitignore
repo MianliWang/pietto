@@ -21,6 +21,8 @@ env/
 # Build artifacts
 build/
 dist/
+target/
+src/pietto/_native.marker
 *.egg-info/
 
 # OS / editor

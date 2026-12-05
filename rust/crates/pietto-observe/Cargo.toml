@@ -1,0 +1,14 @@
+[package]
+name = "pietto-observe"
+description = "Pietto's pure-boundary evaluators: portable records in, canonical bytes or one rejection out."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = "=2.14.2"
+pyvalue = { path = "../pyvalue" }

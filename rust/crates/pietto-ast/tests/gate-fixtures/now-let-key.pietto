@@ -1,0 +1,11 @@
+shape Row:
+    id: Int
+    k: Int
+source rows: Row = postgres.table("rows")
+query q:
+    from rows
+    let x = now()
+    select:
+        x
+        k
+    order by x

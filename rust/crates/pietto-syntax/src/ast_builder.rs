@@ -1,0 +1,2748 @@
+#![allow(clippy::wrong_self_convention, clippy::type_complexity)] // AstBuilder's method names
+//! Mirror of `pietto.ast_builder` (`src/pietto/ast_builder.py`, Pietto 191f0eed):
+//! `AstBuilder` over the CST. It writes the dataclass tree as a generic [`J`]
+//! (`$type`, `$enum`, `$float`), which `json::ast_value` turns into pietto-ast-1.
+
+use crate::cst::{Ch, Cst};
+use crate::json::{J, py_float_repr};
+use crate::tokens::*;
+
+pub struct BuildError {
+    pub message: String,
+    pub line: u32,
+    pub column: u32,
+}
+type BR<T> = Result<T, BuildError>;
+
+/// The most Python frames the oracle's builder may stand at when it visits a
+/// node (blueprint 3.5): past it, the visit stops the build, as the oracle
+/// runs out of frames (calibrated by tools/syntax/depth_probe.py).
+pub const MAX_VISIT_FRAMES: usize = 972;
+
+/// The most Python frames from the oracle's visit of a context of `rule`
+/// (after its stepping) to a nested visit, over the corpus
+/// (tools/syntax/depth_frames.py on 191f0eed); a rule the corpus never
+/// nested a visit under counts the largest.
+/// shortcut: a per-rule maximum, so the build over-refuses where a rule's path to a nested visit is shorter (R-CPY); model each path when question 4.1 asks for exact depth.
+fn frames_to_nested_visit(rule: u16) -> usize {
+    match rule {
+        RULE_anyExpression
+        | RULE_checkDefinition
+        | RULE_constantDefinition
+        | RULE_definition
+        | RULE_ensureClause
+        | RULE_fieldEnsureClause
+        | RULE_frameBound
+        | RULE_functionDefinition
+        | RULE_indexDefinition
+        | RULE_joinClause
+        | RULE_limitClause
+        | RULE_moduleStatement
+        | RULE_parameter
+        | RULE_queryLetDeclaration
+        | RULE_script
+        | RULE_selectItem
+        | RULE_selectWindowItem
+        | RULE_shapeItem
+        | RULE_sourceDefinition
+        | RULE_typeArgument
+        | RULE_unaryExpression => 3,
+        RULE_additiveExpression
+        | RULE_andExpression
+        | RULE_conditionalExpression
+        | RULE_exportStatement
+        | RULE_fieldDefinition
+        | RULE_fromClause
+        | RULE_groupByClause
+        | RULE_importStatement
+        | RULE_multiplicativeExpression
+        | RULE_notExpression
+        | RULE_orExpression
+        | RULE_orderByClause
+        | RULE_orderItem
+        | RULE_qualifyAdditiveExpression
+        | RULE_qualifyAndExpression
+        | RULE_qualifyClause
+        | RULE_qualifyConditionalExpression
+        | RULE_qualifyNotExpression
+        | RULE_qualifyOrExpression
+        | RULE_relationshipTemplate
+        | RULE_setOperationBody
+        | RULE_shapeDefinition
+        | RULE_typeDefinition
+        | RULE_valuesBody
+        | RULE_valuesRow => 4,
+        RULE_comparisonExpression
+        | RULE_constraintDefinition
+        | RULE_deriveDefinition
+        | RULE_qualifyComparisonExpression
+        | RULE_qualifyPrimaryExpression
+        | RULE_satisfyingClause
+        | RULE_typeExpression
+        | RULE_whereClause => 5,
+        RULE_namedWindowDeclaration | RULE_qualifyInlineWindowSpec | RULE_windowSpec => 6,
+        RULE_letRelationDefinition
+        | RULE_primaryExpression
+        | RULE_qualifyWindowExpression
+        | RULE_windowExpression => 7,
+        _ => 8,
+    }
+}
+
+const HEADER_LINE_THEN_BLOCK: &str = "This clause already has its content on the header line after ':'; an indented block cannot follow it.";
+const WHERE_LINE_THEN_BLOCK: &str = "A `where` condition ends with its line; write one condition per line in a `where:` block, or continue a condition inside parentheses.";
+const TRAILING_COMMA: &str =
+    "A trailing comma does not continue a list on the next line; remove the comma.";
+const WINDOW_ITEM_LINE: &str = "A window item must be on its own line in a `select:` block.";
+const COMPOUND_SAME_LINE: &str = "A compound clause cannot follow ':' on the same line; put the window clauses in an indented block.";
+const PREDICATE_LINE_OPERATOR: &str = "A condition line cannot start with `and` or `or`; the lines of a condition block are joined with `and`, and parentheses continue one condition across lines.";
+
+fn obj(ty: &'static str, mut fields: Vec<(&'static str, J)>) -> J {
+    fields.insert(0, ("$type", J::s(ty)));
+    J::Obj(fields)
+}
+fn en(class: &'static str, name: &str, value: &str) -> J {
+    J::Obj(vec![
+        ("$enum", J::s(class)),
+        ("name", J::s(name)),
+        ("value", J::s(value)),
+    ])
+}
+fn upper(v: &str) -> String {
+    v.to_ascii_uppercase()
+}
+fn module_kind(v: &str) -> J {
+    en("ModuleDeclarationKind", &upper(v), v)
+}
+fn opt(v: Option<J>) -> J {
+    v.unwrap_or(J::Null)
+}
+fn get<'j>(j: &'j J, key: &str) -> Option<&'j J> {
+    match j {
+        J::Obj(f) => f.iter().find(|(k, _)| *k == key).map(|(_, v)| v),
+        _ => None,
+    }
+}
+fn type_of(j: &J) -> &str {
+    match get(j, "$type") {
+        Some(J::Str(s)) => s,
+        _ => "",
+    }
+}
+fn clone_j(j: &J) -> J {
+    match j {
+        J::Null => J::Null,
+        J::Bool(b) => J::Bool(*b),
+        J::Int(s) => J::Int(s.clone()),
+        J::Str(s) => J::Str(s.clone()),
+        J::Arr(a) => J::Arr(a.iter().map(clone_j).collect()),
+        J::Obj(f) => J::Obj(f.iter().map(|(k, v)| (*k, clone_j(v))).collect()),
+    }
+}
+fn span_start(span: &J) -> (u32, u32) {
+    let n = |k| match get(span, k) {
+        Some(J::Int(s)) => s.parse().unwrap(),
+        _ => 0,
+    };
+    (n("line"), n("column"))
+}
+
+struct Param {
+    ordinal: usize,
+    type_name: String,
+    nullability: J,
+}
+
+pub struct B<'c, 'a> {
+    c: &'c Cst<'a>,
+    path: Option<String>,
+    header: Vec<(String, Param)>,
+    captures: Vec<(String, usize)>,
+    occurrence: u64,
+    copies: u64,
+    /// The private 0.1.4 reader: a bare type is IMPLICIT and a `def` type states it.
+    legacy: bool,
+    /// The oracle's Python frames at the visit being built (3 at the root's).
+    frames: usize,
+    /// The start token of the visit that passed [`MAX_VISIT_DEPTH`]
+    /// (py: `deepest` when the build raised `RecursionError`); the build failed.
+    pub deep: Option<u32>,
+}
+
+impl<'c, 'a> B<'c, 'a> {
+    pub fn new(c: &'c Cst<'a>, path: Option<&str>, legacy: bool) -> Self {
+        B {
+            c,
+            legacy,
+            frames: 3,
+            deep: None,
+            path: path.map(str::to_owned),
+            header: Vec::new(),
+            captures: Vec::new(),
+            occurrence: 0,
+            copies: 0,
+        }
+    }
+
+    // ---- spans -----------------------------------------------------------
+    fn end_position(&self, k: u32) -> (u32, u32) {
+        let t = self.c.tk(k);
+        let text = self.c.tk_text(k);
+        let breaks = text.matches('\n').count() as u32;
+        if breaks > 0 {
+            let tail = text.rsplit('\n').next().unwrap();
+            (t.line + breaks, tail.chars().count() as u32 + 1)
+        } else {
+            (t.line, t.col + text.chars().count() as u32 + 1)
+        }
+    }
+    fn span_j(&self, line: u32, column: u32, end: (u32, u32), occurrence: u64) -> J {
+        obj(
+            "Span",
+            vec![
+                ("path", J::opt_s(self.path.clone())),
+                ("line", J::int(line)),
+                ("column", J::int(column)),
+                ("end_line", J::int(end.0)),
+                ("end_column", J::int(end.1)),
+                ("occurrence", J::int(occurrence)),
+            ],
+        )
+    }
+    fn span(&self, n: u32) -> J {
+        let st = self.c.tk(self.c.n(n).start);
+        let end = match self.c.last_sig(n) {
+            None => (st.line, st.col + 1),
+            Some(k) => self.end_position(k),
+        };
+        self.span_j(st.line, st.col + 1, end, self.occurrence)
+    }
+    fn span_between(&self, a: u32, b: u32) -> J {
+        self.span_from_token(self.c.n(a).start, b)
+    }
+    fn span_from_token(&self, k: u32, b: u32) -> J {
+        let st = self.c.tk(k);
+        let end = self.end_position(self.c.last_sig(b).unwrap());
+        self.span_j(st.line, st.col + 1, end, self.occurrence)
+    }
+    fn err(&self, message: &str, k: u32) -> BuildError {
+        let t = self.c.tk(k);
+        BuildError {
+            message: message.to_string(),
+            line: t.line,
+            column: t.col + 1,
+        }
+    }
+
+    // ---- small accessors ----------------------------------------------------
+    fn r(&self, n: u32, rule: u16) -> Option<u32> {
+        self.c.rule(n, rule)
+    }
+    fn rs(&self, n: u32, rule: u16) -> Vec<u32> {
+        self.c.rules(n, rule)
+    }
+    fn t(&self, n: u32, ty: u16) -> Option<u32> {
+        self.c.tok(n, ty)
+    }
+    fn text(&self, n: u32) -> String {
+        self.c.text(n)
+    }
+    fn kid(&self, n: u32, i: usize) -> Ch {
+        self.c.n(n).kids[i]
+    }
+    /// Python's (getChild(count - 2), getChild(count - 1)) filtered to terminals.
+    fn last_two_terminals(&self, n: u32) -> Vec<u32> {
+        let kids = &self.c.n(n).kids;
+        let count = kids.len() as isize;
+        [count - 2, count - 1]
+            .iter()
+            .filter_map(|&i| {
+                let j = if i < 0 { i + count } else { i };
+                if j < 0 || j >= count {
+                    return None;
+                }
+                match kids[j as usize] {
+                    Ch::T(k) => Some(k),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+    fn kid_node(&self, n: u32, i: usize) -> u32 {
+        match self.kid(n, i) {
+            Ch::N(k) => k,
+            Ch::T(_) => panic!("expected a node child"),
+        }
+    }
+
+    // ---- script --------------------------------------------------------------
+    pub fn script(&mut self, n: u32) -> BR<J> {
+        let mut defs = Vec::new();
+        let mut rels = Vec::new();
+        let mut tmpls = Vec::new();
+        let mut mods = Vec::new();
+        let mut consts = Vec::new();
+        for ch in self.c.n(n).kids.clone() {
+            if let Ch::N(k) = ch {
+                match self.c.rule_of(k) {
+                    RULE_definition => defs.push(self.definition(k)?),
+                    RULE_relationshipDefinition => rels.push(self.relationship_definition(k)?),
+                    RULE_relationshipTemplate => tmpls.push(self.relationship_template(k)?),
+                    RULE_moduleStatement => mods.push(self.module_statement(k)?),
+                    RULE_constantDefinition => consts.push(self.constant_definition(k)?),
+                    _ => {}
+                }
+            }
+        }
+        Ok(obj(
+            "Script",
+            vec![
+                ("span", self.span(n)),
+                ("definitions", J::Arr(defs)),
+                ("relationships", J::Arr(rels)),
+                ("module_statements", J::Arr(mods)),
+                ("relationship_templates", J::Arr(tmpls)),
+                ("constants", J::Arr(consts)),
+            ],
+        ))
+    }
+    fn constant_definition(&mut self, n: u32) -> BR<J> {
+        let span = self.span(n);
+        let name = self
+            .c
+            .tk_text(self.t(n, CONSTANT_NAME).unwrap())
+            .to_string();
+        let ty = self.type_expression(self.r(n, RULE_typeExpression).unwrap())?;
+        let value = self.visit(self.r(n, RULE_expression).unwrap())?;
+        Ok(obj(
+            "ConstantDef",
+            vec![
+                ("span", span),
+                ("name", J::s(name)),
+                ("type", ty),
+                ("value", value),
+            ],
+        ))
+    }
+    fn module_statement(&mut self, n: u32) -> BR<J> {
+        if let Some(i) = self.r(n, RULE_importStatement) {
+            return self.import_statement(i);
+        }
+        self.export_statement(self.r(n, RULE_exportStatement).unwrap())
+    }
+    fn import_statement(&mut self, n: u32) -> BR<J> {
+        let target = self.r(n, RULE_importTarget).unwrap();
+        let span = self.span(n);
+        let target_text = self.decode_string(self.t(target, STRING).unwrap())?;
+        let target_span = self.span(target);
+        let items = match self.r(n, RULE_importBody) {
+            Some(b) => self.rs(b, RULE_importItem),
+            None => self.rs(n, RULE_importItem),
+        };
+        let mut built = Vec::new();
+        for i in items {
+            built.push(self.import_item(i));
+        }
+        Ok(obj(
+            "ImportStatement",
+            vec![
+                ("span", span),
+                ("target", J::s(target_text)),
+                ("target_span", target_span),
+                ("items", J::Arr(built)),
+            ],
+        ))
+    }
+    fn import_item(&mut self, n: u32) -> J {
+        let ids = self.rs(n, RULE_identifier);
+        let has_as = self.t(n, AS).is_some();
+        let kind = self.r(n, RULE_moduleDeclarationKind).unwrap();
+        obj(
+            "ImportItem",
+            vec![
+                ("span", self.span(n)),
+                ("declaration_kind", module_kind(&self.text(kind))),
+                ("exported_name", J::s(self.text(ids[0]))),
+                (
+                    "local_name",
+                    if has_as {
+                        J::s(self.text(ids[1]))
+                    } else {
+                        J::Null
+                    },
+                ),
+                ("declaration_kind_span", self.span(kind)),
+                ("exported_name_span", self.span(ids[0])),
+                (
+                    "local_name_span",
+                    if has_as { self.span(ids[1]) } else { J::Null },
+                ),
+            ],
+        )
+    }
+    fn export_statement(&mut self, n: u32) -> BR<J> {
+        let items = match self.r(n, RULE_exportBody) {
+            Some(b) => self.rs(b, RULE_exportItem),
+            None => self.rs(n, RULE_exportItem),
+        };
+        let span = self.span(n);
+        let built: Vec<J> = items
+            .into_iter()
+            .map(|i| {
+                let id = self.r(i, RULE_identifier).unwrap();
+                let kind = self.r(i, RULE_moduleDeclarationKind).unwrap();
+                obj(
+                    "ExportItem",
+                    vec![
+                        ("span", self.span(i)),
+                        ("declaration_kind", module_kind(&self.text(kind))),
+                        ("local_name", J::s(self.text(id))),
+                        ("declaration_kind_span", self.span(kind)),
+                        ("local_name_span", self.span(id)),
+                    ],
+                )
+            })
+            .collect();
+        Ok(obj(
+            "ExportStatement",
+            vec![("span", span), ("items", J::Arr(built))],
+        ))
+    }
+
+    fn definition(&mut self, n: u32) -> BR<J> {
+        let k = self.kid_node(n, 0);
+        match self.c.rule_of(k) {
+            RULE_typeDefinition => self.type_definition(k),
+            RULE_enumDefinition => self.enum_definition(k),
+            RULE_constraintDefinition => {
+                self.body_def(k, "ConstraintDef", Some(RULE_constraintBody))
+            }
+            RULE_deriveDefinition => self.body_def(k, "DeriveDef", Some(RULE_deriveBody)),
+            RULE_shapeDefinition => self.shape_definition(k),
+            RULE_sourceDefinition => self.source_definition(k),
+            RULE_tableDefinition => {
+                let id = self.r(k, RULE_identifier).unwrap();
+                self.relation_definition(k, "table", id, Vec::new())
+            }
+            RULE_functionDefinition => self.function_definition(k),
+            _ => self.query_definition(k),
+        }
+    }
+    fn type_definition(&mut self, n: u32) -> BR<J> {
+        let base = self.type_expression(self.r(n, RULE_typeExpression).unwrap())?;
+        let mut ensures = Vec::new();
+        if let Some(e) = self.r(n, RULE_expression) {
+            let expression = self.visit(e)?;
+            ensures.push(obj(
+                "EnsureClause",
+                vec![("span", self.span(e)), ("expression", expression)],
+            ));
+        }
+        if let Some(b) = self.r(n, RULE_typeBody) {
+            for e in self.rs(b, RULE_ensureClause) {
+                let span = self.span(e);
+                let expression = self.visit(self.r(e, RULE_expression).unwrap())?;
+                ensures.push(obj(
+                    "EnsureClause",
+                    vec![("span", span), ("expression", expression)],
+                ));
+            }
+        }
+        Ok(obj(
+            "TypeDef",
+            vec![
+                ("span", self.span(n)),
+                ("name", J::s(self.text(self.r(n, RULE_identifier).unwrap()))),
+                ("base", base),
+                ("ensures", J::Arr(ensures)),
+            ],
+        ))
+    }
+    fn nullability(&self, m: Option<u32>) -> J {
+        match m {
+            Some(m) if self.t(m, NULLABLE).is_some() || self.t(m, PIPE).is_some() => {
+                en("Nullability", "NULLABLE", "nullable")
+            }
+            Some(_) => en("Nullability", "NOT_NULL", "not_null"),
+            None if self.legacy => en("Nullability", "IMPLICIT", "implicit"),
+            None => en("Nullability", "NOT_NULL", "not_null"),
+        }
+    }
+    /// py: `AstBuilder._require_nullability` (only the legacy reader builds IMPLICIT).
+    fn require_nullability(type_expr: &J, role: &str) -> BR<()> {
+        let implicit = matches!(
+            get(type_expr, "nullability").and_then(|n| get(n, "name")),
+            Some(J::Str(name)) if name == "IMPLICIT"
+        );
+        if !implicit {
+            return Ok(());
+        }
+        let (line, column) = span_start(get(type_expr, "span").expect("a TypeExpr has a span"));
+        Err(BuildError {
+            message: format!(
+                "A `def` {role} must state its nullability: write nullable or not null after the type."
+            ),
+            line,
+            column,
+        })
+    }
+    fn type_expression(&mut self, n: u32) -> BR<J> {
+        let reference = self.r(n, RULE_typeReference).unwrap();
+        let nullability = self.nullability(self.r(n, RULE_nullabilityModifier));
+        let mut arguments = Vec::new();
+        if let Some(a) = self.r(reference, RULE_typeArguments) {
+            for item in self.rs(a, RULE_typeArgument) {
+                let span = self.span(item);
+                let name = if self.t(item, ASSIGN).is_some() {
+                    J::s(self.text(self.r(item, RULE_typeArgumentName).unwrap()))
+                } else {
+                    J::Null
+                };
+                let value = self.visit(self.r(item, RULE_expression).unwrap())?;
+                arguments.push(obj(
+                    "TypeArgument",
+                    vec![("span", span), ("name", name), ("value", value)],
+                ));
+            }
+        }
+        Ok(obj(
+            "TypeExpr",
+            vec![
+                ("span", self.span(n)),
+                (
+                    "name",
+                    J::s(self.text(self.r(reference, RULE_identifier).unwrap())),
+                ),
+                ("arguments", J::Arr(arguments)),
+                ("nullability", nullability),
+            ],
+        ))
+    }
+    /// ast_builder._clause_lines: the header line or the block lines, with the
+    /// trailing-comma and header-then-block refusals raised after each line.
+    fn clause_lines(
+        &mut self,
+        n: u32,
+        line_rule: u16,
+        body_rule: u16,
+        mut each: impl FnMut(&mut Self, u32) -> BR<()>,
+    ) -> BR<()> {
+        let header = self.r(n, line_rule);
+        let body = self.r(n, body_rule);
+        let lines = match header {
+            Some(h) => vec![h],
+            None => self.rs(body.unwrap(), line_rule),
+        };
+        for line in lines {
+            each(self, line)?;
+            let toks = self.last_two_terminals(line);
+            if toks.len() == 2 && self.c.tk(toks[0]).ty == COMMA && self.c.tk(toks[1]).ty == NEWLINE
+            {
+                return Err(self.err(TRAILING_COMMA, toks[0]));
+            }
+        }
+        if header.is_some() && body.is_some() {
+            return Err(self.err(HEADER_LINE_THEN_BLOCK, self.t(n, INDENT).unwrap()));
+        }
+        Ok(())
+    }
+    fn enum_definition(&mut self, n: u32) -> BR<J> {
+        let span = self.span(n);
+        let name = self.text(self.r(n, RULE_identifier).unwrap());
+        let mut members = Vec::new();
+        self.clause_lines(n, RULE_enumLine, RULE_enumBody, |b, line| {
+            for id in b.rs(line, RULE_identifier) {
+                members.push(J::s(b.text(id)));
+            }
+            Ok(())
+        })?;
+        Ok(obj(
+            "EnumDef",
+            vec![
+                ("span", span),
+                ("name", J::s(name)),
+                ("members", J::Arr(members)),
+            ],
+        ))
+    }
+    fn parameter(&mut self, p: u32, ty: &'static str) -> BR<J> {
+        let span = self.span(p);
+        let name = self.text(self.r(p, RULE_fieldName).unwrap());
+        let t = self.type_expression(self.r(p, RULE_typeExpression).unwrap())?;
+        Ok(obj(
+            ty,
+            vec![("span", span), ("name", J::s(name)), ("type", t)],
+        ))
+    }
+    fn body_def(&mut self, n: u32, ty: &'static str, body_rule: Option<u16>) -> BR<J> {
+        let span = self.span(n);
+        let name = self.text(self.r(n, RULE_identifier).unwrap());
+        // A `def` checks each type as it is built, so errors come in source order.
+        let def = ty == "FunctionDef";
+        let mut parameters = Vec::new();
+        if let Some(l) = self.r(n, RULE_parameterList) {
+            for p in self.rs(l, RULE_parameter) {
+                let parameter = self.parameter(p, "Parameter")?;
+                if def {
+                    Self::require_nullability(get(&parameter, "type").unwrap(), "parameter")?;
+                }
+                parameters.push(parameter);
+            }
+        }
+        let return_type = self.type_expression(self.r(n, RULE_typeExpression).unwrap())?;
+        if def {
+            Self::require_nullability(&return_type, "return type")?;
+        }
+        let owner = body_rule.and_then(|r| self.r(n, r)).unwrap_or(n);
+        let body = self.visit(self.r(owner, RULE_expression).unwrap())?;
+        Ok(obj(
+            ty,
+            vec![
+                ("span", span),
+                ("name", J::s(name)),
+                ("parameters", J::Arr(parameters)),
+                ("return_type", return_type),
+                ("body", body),
+            ],
+        ))
+    }
+    fn function_definition(&mut self, n: u32) -> BR<J> {
+        self.body_def(n, "FunctionDef", Some(RULE_functionBody))
+    }
+    fn shape_definition(&mut self, n: u32) -> BR<J> {
+        let span = self.span(n);
+        let name = self.text(self.r(n, RULE_identifier).unwrap());
+        let body = self.r(n, RULE_shapeBody).unwrap();
+        let mut items = Vec::new();
+        for item in self.rs(body, RULE_shapeItem) {
+            let k = self.kid_node(item, 0);
+            items.push(match self.c.rule_of(k) {
+                RULE_fieldDefinition => self.field_definition(k)?,
+                RULE_checkDefinition => self.check_definition(k)?,
+                RULE_uniqueDefinition => self.unique_definition(k, "UniqueDef")?,
+                _ => self.unique_definition(k, "IndexDef")?,
+            });
+        }
+        Ok(obj(
+            "ShapeDef",
+            vec![
+                ("span", span),
+                ("name", J::s(name)),
+                ("items", J::Arr(items)),
+            ],
+        ))
+    }
+    fn field_definition(&mut self, n: u32) -> BR<J> {
+        let span = self.span(n);
+        let name = self.text(self.r(n, RULE_fieldName).unwrap());
+        let type_expr = self.type_expression(self.r(n, RULE_typeExpression).unwrap())?;
+        let derive = match self.r(n, RULE_fieldDeriveClause) {
+            Some(d) => self.visit(self.r(d, RULE_expression).unwrap())?,
+            None => J::Null,
+        };
+        let modifiers = self.rs(n, RULE_fieldModifier);
+        let mut annotations = Vec::new();
+        for m in &modifiers {
+            if let Some(a) = self.r(*m, RULE_annotation) {
+                annotations.push(obj(
+                    "Annotation",
+                    vec![
+                        ("span", self.span(a)),
+                        ("name", J::s(self.text(self.r(a, RULE_identifier).unwrap()))),
+                    ],
+                ));
+            }
+        }
+        let mut ensures = Vec::new();
+        for m in &modifiers {
+            if let Some(e) = self.r(*m, RULE_fieldEnsureClause) {
+                let span = self.span(e);
+                let expression = self.visit(self.r(e, RULE_expression).unwrap())?;
+                ensures.push(obj(
+                    "EnsureClause",
+                    vec![("span", span), ("expression", expression)],
+                ));
+            }
+        }
+        Ok(obj(
+            "FieldDef",
+            vec![
+                ("span", span),
+                ("name", J::s(name)),
+                ("type_expr", type_expr),
+                ("derive_expression", derive),
+                ("annotations", J::Arr(annotations)),
+                ("ensure_clauses", J::Arr(ensures)),
+            ],
+        ))
+    }
+    fn check_definition(&mut self, n: u32) -> BR<J> {
+        let span = self.span(n);
+        let name = self.text(self.r(n, RULE_identifier).unwrap());
+        let expression = match self.r(n, RULE_predicateSuite) {
+            Some(s) => self.predicate_suite(s)?,
+            None => self.visit(self.r(n, RULE_expression).unwrap())?,
+        };
+        Ok(obj(
+            "CheckDef",
+            vec![
+                ("span", span),
+                ("name", J::s(name)),
+                ("expression", expression),
+            ],
+        ))
+    }
+    fn unique_definition(&mut self, n: u32, ty: &'static str) -> BR<J> {
+        let span = self.span(n);
+        let name = self.text(self.r(n, RULE_identifier).unwrap());
+        let fields: Vec<J> = self
+            .rs(n, RULE_fieldName)
+            .into_iter()
+            .map(|f| J::s(self.text(f)))
+            .collect();
+        let mut out = vec![
+            ("span", span),
+            ("name", J::s(name)),
+            ("field_names", J::Arr(fields)),
+        ];
+        if ty == "IndexDef" {
+            let predicate = match self.r(n, RULE_expression) {
+                Some(e) => self.visit(e)?,
+                None => J::Null,
+            };
+            out.push(("predicate", predicate));
+        }
+        Ok(obj(ty, out))
+    }
+    fn source_definition(&mut self, n: u32) -> BR<J> {
+        let ids = self.rs(n, RULE_identifier);
+        let span = self.span(n);
+        let shape = if self.t(n, COLON).is_some() {
+            J::s(self.text(ids[1]))
+        } else {
+            J::Null
+        };
+        let connector = self.visit(self.r(n, RULE_expression).unwrap())?;
+        Ok(obj(
+            "SourceDef",
+            vec![
+                ("span", span),
+                ("name", J::s(self.text(ids[0]))),
+                ("shape_name", shape),
+                ("connector", connector),
+            ],
+        ))
+    }
+    fn relationship_template(&mut self, n: u32) -> BR<J> {
+        let span = self.span(n);
+        let name = self.text(self.r(n, RULE_identifier).unwrap());
+        let mut params = Vec::new();
+        for p in self.rs(n, RULE_relationshipParameter) {
+            params.push(obj(
+                "RelationshipParameter",
+                vec![
+                    ("span", self.span(p)),
+                    ("name", J::s(self.text(self.r(p, RULE_fieldName).unwrap()))),
+                    (
+                        "shape_name",
+                        J::s(self.text(self.r(p, RULE_identifier).unwrap())),
+                    ),
+                ],
+            ));
+        }
+        let body = self.visit(self.r(n, RULE_expression).unwrap())?;
+        Ok(obj(
+            "RelationshipTemplate",
+            vec![
+                ("span", span),
+                ("name", J::s(name)),
+                ("parameters", J::Arr(params)),
+                ("body", body),
+            ],
+        ))
+    }
+    /// py: `visitRelationshipDefinition` (retired: only an unadmitted or legacy read builds it).
+    fn relationship_definition(&mut self, n: u32) -> BR<J> {
+        let Some(body) = self.r(n, RULE_relationshipBody) else {
+            return self.one_line_relationship(n);
+        };
+        let mut endpoints = Vec::new();
+        for e in self.rs(body, RULE_relationshipEndpoint) {
+            let ids = self.rs(e, RULE_identifier);
+            endpoints.push(obj(
+                "RelationshipEndpoint",
+                vec![
+                    ("span", self.span(e)),
+                    ("local_name", J::s(self.text(ids[0]))),
+                    ("relation_name", J::s(self.text(ids[1]))),
+                ],
+            ));
+        }
+        assert_eq!(endpoints.len(), 2, "the grammar gives two endpoints");
+        let base_match = match self.r(body, RULE_relationshipMatchClause) {
+            None => J::Null,
+            Some(m) => {
+                let span = self.span(m);
+                let expression = self.visit(self.r(m, RULE_expression).unwrap())?;
+                obj(
+                    "RelationshipMatchClause",
+                    vec![("span", span), ("expression", expression)],
+                )
+            }
+        };
+        Ok(obj(
+            "RelationshipMetadata",
+            vec![
+                ("span", self.span(n)),
+                ("name", J::s(self.text(self.r(n, RULE_identifier).unwrap()))),
+                ("endpoints", J::Arr(endpoints)),
+                ("base_match", base_match),
+            ],
+        ))
+    }
+    /// py: `_one_line_relationship` — `relationship r: a.x == b.y and ...` as its
+    /// endpoint block, each role its relation name at its first occurrence.
+    fn one_line_relationship(&mut self, n: u32) -> BR<J> {
+        let expression = self.visit(self.r(n, RULE_expression).unwrap())?;
+        let shape_error = |span: &J| {
+            let (line, column) = span_start(span);
+            BuildError {
+                message: "A one-line relationship compares fields of two different relations with `==`, joined by `and`, as in `a.x == b.y`; use the endpoint block form for any other match.".into(),
+                line,
+                column,
+            }
+        };
+        let mut first_seen: Vec<(String, J)> = Vec::new();
+        let mut pending = vec![&expression];
+        while let Some(item) = pending.pop() {
+            let operator = match get(item, "operator") {
+                Some(J::Str(s)) => s.as_str(),
+                _ => "",
+            };
+            if type_of(item) == "BinaryExpr" && operator == "and" {
+                pending.push(get(item, "right").unwrap());
+                pending.push(get(item, "left").unwrap());
+                continue;
+            }
+            let sides: Vec<&J> = if type_of(item) == "ComparisonExpr" && operator == "==" {
+                vec![get(item, "left").unwrap(), get(item, "right").unwrap()]
+            } else {
+                Vec::new()
+            };
+            let names: Vec<(&J, String)> = sides
+                .iter()
+                .filter_map(|side| match get(side, "parts") {
+                    Some(J::Arr(parts))
+                        if type_of(side) == "DottedNameExpr" && parts.len() == 2 =>
+                    {
+                        match &parts[0] {
+                            J::Str(name) => Some((*side, name.clone())),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .collect();
+            let item_span = get(item, "span").unwrap();
+            if names.len() != 2 || names[0].1 == names[1].1 {
+                return Err(shape_error(item_span));
+            }
+            for (side, name) in names {
+                if first_seen.iter().any(|(seen, _)| *seen == name) {
+                    continue;
+                }
+                let (line, column) = span_start(get(side, "span").unwrap());
+                let end_column = column + name.chars().count() as u32;
+                let span = obj(
+                    "Span",
+                    vec![
+                        ("path", J::opt_s(self.path.clone())),
+                        ("line", J::int(line)),
+                        ("column", J::int(column)),
+                        ("end_line", J::int(line)),
+                        ("end_column", J::int(end_column)),
+                        ("occurrence", J::int(0u64)),
+                    ],
+                );
+                first_seen.push((name, span));
+            }
+            if first_seen.len() > 2 {
+                return Err(shape_error(item_span));
+            }
+        }
+        let expression_span = clone_j(get(&expression, "span").unwrap());
+        if first_seen.len() != 2 {
+            return Err(shape_error(&expression_span));
+        }
+        let endpoints = first_seen
+            .into_iter()
+            .map(|(name, span)| {
+                obj(
+                    "RelationshipEndpoint",
+                    vec![
+                        ("span", span),
+                        ("local_name", J::s(name.clone())),
+                        ("relation_name", J::s(name)),
+                    ],
+                )
+            })
+            .collect();
+        Ok(obj(
+            "RelationshipMetadata",
+            vec![
+                ("span", self.span(n)),
+                ("name", J::s(self.text(self.r(n, RULE_identifier).unwrap()))),
+                ("endpoints", J::Arr(endpoints)),
+                (
+                    "base_match",
+                    obj(
+                        "RelationshipMatchClause",
+                        vec![("span", expression_span), ("expression", expression)],
+                    ),
+                ),
+            ],
+        ))
+    }
+
+    // ---- relations -------------------------------------------------------
+    fn query_definition(&mut self, n: u32) -> BR<J> {
+        let header = self.r(n, RULE_queryHeader).unwrap();
+        let mut parameters = Vec::new();
+        if let Some(list) = self.r(header, RULE_parameterList) {
+            for p in self.rs(list, RULE_parameter) {
+                parameters.push(self.parameter(p, "QueryParameter")?);
+            }
+        }
+        for (ordinal, p) in parameters.iter().enumerate() {
+            let name = match get(p, "name") {
+                Some(J::Str(s)) => s.clone(),
+                _ => unreachable!(),
+            };
+            if self.header.iter().any(|(k, _)| *k == name) {
+                continue;
+            }
+            let t = get(p, "type").unwrap();
+            let type_name = match get(t, "name") {
+                Some(J::Str(s)) => s.clone(),
+                _ => unreachable!(),
+            };
+            let nullability = clone_j(get(t, "nullability").unwrap());
+            self.header.push((
+                name,
+                Param {
+                    ordinal,
+                    type_name,
+                    nullability,
+                },
+            ));
+        }
+        let id = self.r(header, RULE_identifier).unwrap();
+        let r = self.relation_definition(n, "query", id, parameters);
+        self.header.clear();
+        r
+    }
+    fn relation_definition(
+        &mut self,
+        n: u32,
+        kind: &str,
+        name_ctx: u32,
+        parameters: Vec<J>,
+    ) -> BR<J> {
+        let name = self.text(name_ctx);
+        let mut lets = Vec::new();
+        for l in self.rs(n, RULE_letRelationDefinition) {
+            lets.push(self.let_relation_definition(l)?);
+        }
+        let body = self.relation_body_node(n)?;
+        let kind_j = module_kind(kind);
+        if lets.is_empty() {
+            if type_of(&body) == "SetOperationBody" && parameters.is_empty() {
+                return Ok(obj(
+                    "SetRelationDef",
+                    vec![
+                        ("span", self.span(n)),
+                        ("name", J::s(name)),
+                        ("kind", kind_j),
+                        ("body", body),
+                    ],
+                ));
+            }
+            if type_of(&body) == "SelectBody"
+                && type_of(get(&body, "from_clause").unwrap()) == "FromClause"
+            {
+                let fields = match body {
+                    J::Obj(f) => f,
+                    _ => unreachable!(),
+                };
+                let take = |key: &str| -> J {
+                    let v = fields
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, v)| clone_j(v));
+                    v.unwrap()
+                };
+                let mut out = vec![
+                    ("span", self.span(n)),
+                    ("name", J::s(name)),
+                    ("from_clause", take("from_clause")),
+                    ("where_clause", take("where_clause")),
+                    ("group_by_clause", take("group_by_clause")),
+                    ("select_items", take("select_items")),
+                    ("order_by_clause", take("order_by_clause")),
+                    ("limit_clause", take("limit_clause")),
+                    ("satisfying_clause", take("satisfying_clause")),
+                    ("qualify_clause", take("qualify_clause")),
+                    ("let_clause", take("let_clause")),
+                    ("named_windows", take("named_windows")),
+                    ("join_clauses", take("join_clauses")),
+                    ("distinct_clause", take("distinct_clause")),
+                    ("naming_declarations", take("naming_declarations")),
+                    ("join_filters", take("join_filters")),
+                ];
+                if kind == "table" {
+                    return Ok(obj("TableDef", out));
+                }
+                out.push(("parameters", J::Arr(parameters)));
+                return Ok(obj("QueryDef", out));
+            }
+        }
+        Ok(obj(
+            "BlockRelationDef",
+            vec![
+                ("span", self.span(n)),
+                ("name", J::s(name)),
+                ("kind", kind_j),
+                ("parameters", J::Arr(parameters)),
+                ("let_relations", J::Arr(lets)),
+                ("body", body),
+            ],
+        ))
+    }
+    fn let_relation_definition(&mut self, n: u32) -> BR<J> {
+        let mut captures = Vec::new();
+        for c in self.rs(n, RULE_captureClause) {
+            captures.push(obj(
+                "CaptureClause",
+                vec![
+                    ("span", self.span(c)),
+                    ("name", J::s(self.text(self.r(c, RULE_identifier).unwrap()))),
+                ],
+            ));
+        }
+        for (ordinal, c) in captures.iter().enumerate() {
+            let name = match get(c, "name") {
+                Some(J::Str(s)) => s.clone(),
+                _ => unreachable!(),
+            };
+            if !self.captures.iter().any(|(k, _)| *k == name) {
+                self.captures.push((name, ordinal));
+            }
+        }
+        let body = self.relation_body_node(n);
+        self.captures.clear();
+        let body = body?;
+        Ok(obj(
+            "LetRelationDef",
+            vec![
+                ("span", self.span(n)),
+                ("name", J::s(self.text(self.r(n, RULE_identifier).unwrap()))),
+                ("captures", J::Arr(captures)),
+                ("body", body),
+            ],
+        ))
+    }
+    fn relation_body_node(&mut self, n: u32) -> BR<J> {
+        if let Some(s) = self.r(n, RULE_setOperationBody) {
+            return self.set_operation_body(s);
+        }
+        if let Some(v) = self.r(n, RULE_valuesBody) {
+            return self.values_body(v);
+        }
+        let body = self.r(n, RULE_tableBody).unwrap();
+        let parts = self.relation_body(body)?;
+        let from = self.r(body, RULE_fromClause).unwrap();
+        let span = self.span_between(from, body);
+        let distinct = self.distinct_clause(body);
+        let mut lets = Vec::new();
+        let mut let_nodes = self.rs(body, RULE_queryLetDeclaration);
+        for step in self.rs(body, RULE_relationStep) {
+            if let Some(l) = self.r(step, RULE_queryLetDeclaration) {
+                let_nodes.push(l);
+            }
+        }
+        for l in let_nodes {
+            lets.push(self.query_let(l)?);
+        }
+        let [
+            from_clause,
+            join_clauses,
+            join_filters,
+            let_clause,
+            where_clause,
+            group_by,
+            select_items,
+            named_windows,
+            satisfying,
+            qualify,
+            order_by,
+            limit,
+        ] = parts;
+        Ok(obj(
+            "SelectBody",
+            vec![
+                ("span", span),
+                ("from_clause", from_clause),
+                ("where_clause", where_clause),
+                ("group_by_clause", group_by),
+                ("select_items", select_items),
+                ("order_by_clause", order_by),
+                ("limit_clause", limit),
+                ("satisfying_clause", satisfying),
+                ("qualify_clause", qualify),
+                ("let_clause", let_clause),
+                ("named_windows", named_windows),
+                ("join_clauses", join_clauses),
+                ("distinct_clause", distinct),
+                ("naming_declarations", J::Arr(lets)),
+                ("join_filters", join_filters),
+            ],
+        ))
+    }
+    fn query_let(&mut self, n: u32) -> BR<J> {
+        let span = self.span(n);
+        let f = self.r(n, RULE_fieldName).unwrap();
+        let name = self.text(f);
+        let expression = self.visit(self.r(n, RULE_expression).unwrap())?;
+        Ok(obj(
+            "QueryLetDeclaration",
+            vec![
+                ("span", span),
+                ("name", J::s(name)),
+                ("expression", expression),
+                ("name_span", self.span(f)),
+            ],
+        ))
+    }
+    fn values_body(&mut self, n: u32) -> BR<J> {
+        let span = self.span_from_token(self.t(n, VALUES).unwrap(), n);
+        let list = self.r(n, RULE_parameterList).unwrap();
+        let mut columns = Vec::new();
+        for p in self.rs(list, RULE_parameter) {
+            columns.push(self.parameter(p, "ValuesColumn")?);
+        }
+        let mut rows = Vec::new();
+        for row in self.rs(n, RULE_valuesRow) {
+            let span = self.span(row);
+            let mut values = Vec::new();
+            for e in self.rs(row, RULE_expression) {
+                values.push(self.visit(e)?);
+            }
+            rows.push(obj(
+                "ValuesRow",
+                vec![("span", span), ("values", J::Arr(values))],
+            ));
+        }
+        Ok(obj(
+            "ValuesBody",
+            vec![
+                ("span", span),
+                ("columns", J::Arr(columns)),
+                ("rows", J::Arr(rows)),
+            ],
+        ))
+    }
+    fn from_clause(&mut self, n: u32) -> BR<J> {
+        let ids = self.rs(n, RULE_identifier);
+        if let Some(cs) = self.r(n, RULE_callSuffix) {
+            let function = ids[0];
+            let span = self.span(n);
+            let call_span = self.span_between(function, cs);
+            let callee = obj(
+                "NameExpr",
+                vec![
+                    ("span", self.span(function)),
+                    ("name", J::s(self.text(function))),
+                ],
+            );
+            let mut args = Vec::new();
+            for e in self.rs(cs, RULE_expression) {
+                args.push(self.visit(e)?);
+            }
+            let call = obj(
+                "CallExpr",
+                vec![
+                    ("span", call_span),
+                    ("callee", callee),
+                    ("arguments", J::Arr(args)),
+                    ("aggregate_order_by", J::Arr(vec![])),
+                ],
+            );
+            return Ok(obj(
+                "TableFunctionFromClause",
+                vec![
+                    ("span", span),
+                    ("call", call),
+                    ("binding_name", J::s(self.text(ids[1]))),
+                ],
+            ));
+        }
+        Ok(obj(
+            "FromClause",
+            vec![
+                ("span", self.span(n)),
+                ("source_name", J::s(self.text(ids[0]))),
+                ("binding_name", J::Null),
+            ],
+        ))
+    }
+    fn distinct_clause(&self, body: u32) -> J {
+        let select = self.r(body, RULE_selectClause).unwrap();
+        match self.t(select, DISTINCT) {
+            None => J::Null,
+            Some(k) => {
+                let st = self.c.tk(k);
+                let end = self.end_position(k);
+                obj(
+                    "DistinctClause",
+                    vec![("span", self.span_j(st.line, st.col + 1, end, 0))],
+                )
+            }
+        }
+    }
+    fn join_clause(&mut self, n: u32) -> BR<J> {
+        let ids = self.rs(n, RULE_identifier);
+        let body = self.r(n, RULE_joinBody);
+        let inline = self.r(n, RULE_joinInlineStep);
+        let (source, steps, on_clause) = if let Some(b) = body {
+            (
+                self.r(b, RULE_identifier),
+                self.rs(b, RULE_joinTraversalStep),
+                self.r(b, RULE_joinOnClause),
+            )
+        } else if let Some(i) = inline {
+            (
+                self.r(i, RULE_identifier),
+                self.rs(i, RULE_joinTraversalStep),
+                self.r(i, RULE_joinOnClause),
+            )
+        } else {
+            (None, Vec::new(), None)
+        };
+        if self.t(n, AS).is_none() {
+            let kind_text = self.text(self.r(n, RULE_joinKind).unwrap());
+            let span = self.span(n);
+            let on = match self.r(n, RULE_expression) {
+                None => J::Null,
+                Some(e) => {
+                    let on_span = self.span_from_token(self.t(n, ON).unwrap(), e);
+                    let expression = self.visit(e)?;
+                    obj(
+                        "JoinOnClause",
+                        vec![("span", on_span), ("expression", expression)],
+                    )
+                }
+            };
+            return Ok(obj(
+                "JoinClause",
+                vec![
+                    ("span", span),
+                    (
+                        "kind",
+                        en("AuthoredJoinKind", &upper(&kind_text), &kind_text),
+                    ),
+                    ("target_relation_name", J::s(self.text(ids[0]))),
+                    ("target_binding_name", J::s(self.text(ids[0]))),
+                    ("source_binding_name", J::Null),
+                    ("traversal_steps", J::Arr(vec![])),
+                    ("on_clause", on),
+                    ("target_binding_span", self.span(ids[0])),
+                    ("uses_named_input", J::Bool(true)),
+                    ("asof", J::Bool(self.t(n, ASOF).is_some())),
+                ],
+            ));
+        }
+        let kind_text = self.c.tk_text(self.c.n(n).start).to_string();
+        let span = self.span(n);
+        let mut built_steps = Vec::new();
+        for s in steps {
+            let sids = self.rs(s, RULE_identifier);
+            built_steps.push(obj(
+                "JoinTraversalStep",
+                vec![
+                    ("span", self.span(s)),
+                    ("relationship_name", J::s(self.text(sids[0]))),
+                    (
+                        "source_endpoint_role",
+                        if sids.len() > 1 {
+                            J::s(self.text(sids[1]))
+                        } else {
+                            J::Null
+                        },
+                    ),
+                    (
+                        "target_endpoint_role",
+                        if sids.len() > 2 {
+                            J::s(self.text(sids[2]))
+                        } else {
+                            J::Null
+                        },
+                    ),
+                ],
+            ));
+        }
+        let on = match on_clause {
+            None => J::Null,
+            Some(o) => {
+                let s = self.span(o);
+                let e = self.visit(self.r(o, RULE_expression).unwrap())?;
+                obj("JoinOnClause", vec![("span", s), ("expression", e)])
+            }
+        };
+        Ok(obj(
+            "JoinClause",
+            vec![
+                ("span", span),
+                (
+                    "kind",
+                    en("AuthoredJoinKind", &upper(&kind_text), &kind_text),
+                ),
+                ("target_relation_name", J::s(self.text(ids[0]))),
+                ("target_binding_name", J::s(self.text(ids[1]))),
+                (
+                    "source_binding_name",
+                    source.map(|s| J::s(self.text(s))).unwrap_or(J::Null),
+                ),
+                ("traversal_steps", J::Arr(built_steps)),
+                ("on_clause", on),
+                ("target_binding_span", self.span(ids[1])),
+                ("uses_named_input", J::Bool(false)),
+                ("asof", J::Bool(false)),
+            ],
+        ))
+    }
+    fn set_operation_body(&mut self, n: u32) -> BR<J> {
+        let operator = self.r(n, RULE_setOperationKind).unwrap();
+        let quantifier = self.r(n, RULE_setQuantifier);
+        let span = self.span_between(operator, n);
+        let op = self.text(operator);
+        let operands: Vec<J> = if self.t(n, COLON).is_some() {
+            self.rs(n, RULE_setOperand)
+                .into_iter()
+                .map(|o| {
+                    obj(
+                        "SetOperand",
+                        vec![
+                            ("span", self.span(o)),
+                            (
+                                "relation_name",
+                                J::s(self.text(self.r(o, RULE_identifier).unwrap())),
+                            ),
+                        ],
+                    )
+                })
+                .collect()
+        } else {
+            self.rs(n, RULE_identifier)
+                .into_iter()
+                .map(|o| {
+                    obj(
+                        "SetOperand",
+                        vec![
+                            ("span", self.span(o)),
+                            ("relation_name", J::s(self.text(o))),
+                        ],
+                    )
+                })
+                .collect()
+        };
+        Ok(obj(
+            "SetOperationBody",
+            vec![
+                ("span", span),
+                ("kind", en("SetOperationKind", &upper(&op), &op)),
+                ("operator_span", self.span(operator)),
+                (
+                    "quantifier",
+                    quantifier
+                        .map(|q| {
+                            let t = self.text(q);
+                            en("SetOperationQuantifier", &upper(&t), &t)
+                        })
+                        .unwrap_or(J::Null),
+                ),
+                (
+                    "quantifier_span",
+                    quantifier.map(|q| self.span(q)).unwrap_or(J::Null),
+                ),
+                ("operands", J::Arr(operands)),
+            ],
+        ))
+    }
+    fn where_clause(&mut self, n: u32) -> BR<J> {
+        let expression = if self.t(n, COLON).is_some() {
+            self.predicate_suite(self.r(n, RULE_predicateSuite).unwrap())?
+        } else if self.r(n, RULE_predicateBody).is_some() {
+            return Err(self.err(WHERE_LINE_THEN_BLOCK, self.t(n, INDENT).unwrap()));
+        } else {
+            self.visit(self.r(n, RULE_expression).unwrap())?
+        };
+        Ok(obj(
+            "WhereClause",
+            vec![("span", self.span(n)), ("expression", expression)],
+        ))
+    }
+    fn let_clause(&mut self, n: u32) -> BR<J> {
+        let span = self.span(n);
+        let mut bindings = Vec::new();
+        self.clause_lines(n, RULE_letLine, RULE_letBody, |b, line| {
+            for item in b.rs(line, RULE_letBinding) {
+                let span = b.span(item);
+                let name = b.text(b.r(item, RULE_fieldName).unwrap());
+                let e = b.visit(b.r(item, RULE_expression).unwrap())?;
+                bindings.push(obj(
+                    "LetBinding",
+                    vec![("span", span), ("name", J::s(name)), ("expression", e)],
+                ));
+            }
+            Ok(())
+        })?;
+        Ok(obj(
+            "LetClause",
+            vec![("span", span), ("bindings", J::Arr(bindings))],
+        ))
+    }
+    fn group_by_clause(&mut self, n: u32) -> BR<J> {
+        let span = self.span(n);
+        let mut items = Vec::new();
+        self.clause_lines(n, RULE_groupByLine, RULE_groupByBody, |b, line| {
+            for item in b.rs(line, RULE_groupByItem) {
+                if let Some(k) = b.t(item, NUMBER) {
+                    return Err(b.err("Ordinal GROUP BY expressions are not supported.", k));
+                }
+                let span = b.span(item);
+                let key = b.dotted_name_expr(b.r(item, RULE_dottedName).unwrap());
+                items.push(obj("GroupByItem", vec![("span", span), ("key", key)]));
+            }
+            Ok(())
+        })?;
+        Ok(obj(
+            "GroupByClause",
+            vec![("span", span), ("items", J::Arr(items))],
+        ))
+    }
+    fn select_items(&mut self, n: u32) -> BR<J> {
+        let header = self.r(n, RULE_selectLine);
+        let mut items = Vec::new();
+        self.clause_lines(n, RULE_selectLine, RULE_selectBody, |b, line| {
+            let window = b.r(line, RULE_selectWindowItem);
+            if let Some(w) = window
+                && Some(line) == header
+            {
+                let we = b.r(w, RULE_windowExpression).unwrap();
+                let spec = b.r(we, RULE_windowSpec).unwrap();
+                if b.t(spec, LPAREN).is_none() {
+                    return Err(b.err(WINDOW_ITEM_LINE, b.c.n(w).start));
+                }
+            }
+            for item in b.rs(line, RULE_selectItem) {
+                let built = b.select_item(item)?;
+                items.push(built);
+            }
+            if let Some(w) = window {
+                let span = b.span(w);
+                let alias = b.text(b.r(w, RULE_fieldName).unwrap());
+                let e = b.window_expression(b.r(w, RULE_windowExpression).unwrap())?;
+                items.push(obj(
+                    "SelectItem",
+                    vec![("span", span), ("alias", J::s(alias)), ("expression", e)],
+                ));
+            }
+            Ok(())
+        })?;
+        Ok(J::Arr(items))
+    }
+    fn select_item(&mut self, n: u32) -> BR<J> {
+        let expression = if let Some(c) = self.t(n, COLLECT) {
+            let id = self.r(n, RULE_identifier).unwrap();
+            obj(
+                "CollectRelationExpr",
+                vec![
+                    ("span", self.span_from_token(c, id)),
+                    ("relation_name", J::s(self.text(id))),
+                ],
+            )
+        } else {
+            self.visit(self.r(n, RULE_expression).unwrap())?
+        };
+        let alias = if self.t(n, ASSIGN).is_some() {
+            J::s(self.text(self.r(n, RULE_fieldName).unwrap()))
+        } else {
+            J::Null
+        };
+        Ok(obj(
+            "SelectItem",
+            vec![
+                ("span", self.span(n)),
+                ("alias", alias),
+                ("expression", expression),
+            ],
+        ))
+    }
+    fn window_expression(&mut self, n: u32) -> BR<J> {
+        let use_ = self.r(n, RULE_windowSpec).unwrap();
+        let identifier = self.r(use_, RULE_identifier);
+        let base = identifier.map(|i| {
+            obj(
+                "NamedWindowReference",
+                vec![("span", self.span(i)), ("name", J::s(self.text(i)))],
+            )
+        });
+        let use_kind = if base.is_none() {
+            ("INLINE", "inline")
+        } else if self.r(use_, RULE_windowSpecBody).is_none() && self.t(use_, LPAREN).is_none() {
+            ("NAMED_DIRECT", "named_direct")
+        } else {
+            ("NAMED_EXTENDED", "named_extended")
+        };
+        self.window_expr_common(n, use_, use_kind, base)
+    }
+    fn window_expr_common(
+        &mut self,
+        n: u32,
+        spec_ctx: u32,
+        use_kind: (&str, &str),
+        base: Option<J>,
+    ) -> BR<J> {
+        let call = self.call_expr(
+            self.r(n, RULE_dottedName).unwrap(),
+            self.r(n, RULE_callSuffix).unwrap(),
+            true,
+        )?;
+        let callee = get(&call, "callee").unwrap();
+        let parts: Vec<String> = match type_of(callee) {
+            "NameExpr" => match get(callee, "name") {
+                Some(J::Str(s)) => vec![s.clone()],
+                _ => unreachable!(),
+            },
+            _ => match get(callee, "parts") {
+                Some(J::Arr(a)) => a
+                    .iter()
+                    .map(|x| {
+                        if let J::Str(s) = x {
+                            s.clone()
+                        } else {
+                            unreachable!()
+                        }
+                    })
+                    .collect(),
+                _ => unreachable!(),
+            },
+        };
+        let nth = self.r(n, RULE_nthValueDirection).map(|d| {
+            let first = self.t(d, FIRST).is_some();
+            obj(
+                "AuthoredWindowNthDirection",
+                vec![
+                    ("span", self.span(d)),
+                    (
+                        "kind",
+                        if first {
+                            en("WindowNthDirectionKind", "FIRST", "first")
+                        } else {
+                            en("WindowNthDirectionKind", "LAST", "last")
+                        },
+                    ),
+                ],
+            )
+        });
+        let nulls = self.r(n, RULE_nullTreatment).map(|d| {
+            let respect = self.t(d, RESPECT).is_some();
+            obj(
+                "AuthoredWindowNullTreatment",
+                vec![
+                    ("span", self.span(d)),
+                    (
+                        "kind",
+                        if respect {
+                            en("WindowNullTreatmentKind", "RESPECT", "respect")
+                        } else {
+                            en("WindowNullTreatmentKind", "IGNORE", "ignore")
+                        },
+                    ),
+                ],
+            )
+        });
+        if self.c.rule_of(spec_ctx) == RULE_windowSpec {
+            self.reject_inline_window_clause(spec_ctx)?;
+        }
+        let spec = if self.c.rule_of(spec_ctx) == RULE_windowSpec {
+            self.window_spec(spec_ctx)?
+        } else {
+            self.qualify_inline_window_spec(spec_ctx)?
+        };
+        let namespace: Vec<J> = parts[..parts.len() - 1]
+            .iter()
+            .map(|s| J::s(s.clone()))
+            .collect();
+        let identity = obj(
+            "WindowFunctionIdentity",
+            vec![
+                ("namespace", J::Arr(namespace)),
+                ("name", J::s(parts.last().unwrap().clone())),
+                (
+                    "role",
+                    en("WindowFunctionRole", "WINDOW_FUNCTION", "window_function"),
+                ),
+            ],
+        );
+        Ok(obj(
+            "WindowExpr",
+            vec![
+                ("span", self.span(n)),
+                ("call", call),
+                ("spec", spec),
+                ("identity", identity),
+                ("use_kind", en("WindowUseKind", use_kind.0, use_kind.1)),
+                ("base", opt(base)),
+                ("nth_direction", opt(nth)),
+                ("null_treatment", opt(nulls)),
+            ],
+        ))
+    }
+    fn reject_inline_window_clause(&self, n: u32) -> BR<()> {
+        if let Some(i) = self.r(n, RULE_windowInlineClause) {
+            return Err(self.err(COMPOUND_SAME_LINE, self.c.n(i).start));
+        }
+        Ok(())
+    }
+    fn window_spec(&mut self, n: u32) -> BR<J> {
+        let body = self.r(n, RULE_windowSpecBody);
+        if self.t(n, LPAREN).is_some() {
+            let span = self.span(n);
+            return self.compact_window_spec(self.r(n, RULE_compactWindowSpec), span);
+        }
+        match body {
+            None => Ok(obj(
+                "WindowSpec",
+                vec![
+                    ("span", self.span(n)),
+                    ("partition_by", J::Arr(vec![])),
+                    ("order_by", J::Arr(vec![])),
+                    ("frame", omitted_frame()),
+                ],
+            )),
+            Some(b) => {
+                let span = self.span(n);
+                self.window_spec_from_body(b, span)
+            }
+        }
+    }
+    fn qualify_inline_window_spec(&mut self, n: u32) -> BR<J> {
+        let span = self.span(n);
+        if self.t(n, LPAREN).is_some() {
+            return self.compact_window_spec(self.r(n, RULE_compactWindowSpec), span);
+        }
+        self.window_spec_from_body(self.r(n, RULE_windowSpecBody).unwrap(), span)
+    }
+    fn named_window_declaration(&mut self, n: u32) -> BR<J> {
+        self.reject_inline_window_clause(n)?;
+        let ids = self.rs(n, RULE_identifier);
+        let base = if ids.len() == 1 {
+            J::Null
+        } else {
+            obj(
+                "NamedWindowReference",
+                vec![
+                    ("span", self.span(ids[1])),
+                    ("name", J::s(self.text(ids[1]))),
+                ],
+            )
+        };
+        let body = self.r(n, RULE_windowSpecBody);
+        let span = self.span(n);
+        let spec = if self.t(n, LPAREN).is_some() {
+            let s = self.span(n);
+            self.compact_window_spec(self.r(n, RULE_compactWindowSpec), s)?
+        } else if let Some(b) = body {
+            let s = self.span(b);
+            self.window_spec_from_body(b, s)?
+        } else {
+            J::Null
+        };
+        Ok(obj(
+            "NamedWindowDeclaration",
+            vec![
+                ("span", span),
+                ("name", J::s(self.text(ids[0]))),
+                ("base", base),
+                ("spec", spec),
+            ],
+        ))
+    }
+    fn compact_window_spec(&mut self, n: Option<u32>, span: J) -> BR<J> {
+        let n = match n {
+            None => {
+                return Ok(obj(
+                    "WindowSpec",
+                    vec![
+                        ("span", span),
+                        ("partition_by", J::Arr(vec![])),
+                        ("order_by", J::Arr(vec![])),
+                        ("frame", omitted_frame()),
+                    ],
+                ));
+            }
+            Some(n) => n,
+        };
+        let frame = self.r(n, RULE_compactWindowFrame);
+        let mut partition = Vec::new();
+        for e in self.rs(n, RULE_expression) {
+            partition.push(self.visit(e)?);
+        }
+        let mut order = Vec::new();
+        for o in self.rs(n, RULE_orderItem) {
+            order.push(self.order_item(o, false)?);
+        }
+        let frame = match frame {
+            None => omitted_frame(),
+            Some(f) => self.window_frame(f)?,
+        };
+        Ok(obj(
+            "WindowSpec",
+            vec![
+                ("span", span),
+                ("partition_by", J::Arr(partition)),
+                ("order_by", J::Arr(order)),
+                ("frame", frame),
+            ],
+        ))
+    }
+    fn window_spec_from_body(&mut self, body: u32, span: J) -> BR<J> {
+        let partition_clause = self.r(body, RULE_partitionByClause);
+        let order_clause = self.r(body, RULE_orderByClause);
+        let mut partition = Vec::new();
+        if let Some(pc) = partition_clause {
+            self.clause_lines(
+                pc,
+                RULE_windowPartitionLine,
+                RULE_windowPartitionBody,
+                |b, line| {
+                    for item in b.rs(line, RULE_windowPartitionItem) {
+                        let e = b.visit(b.r(item, RULE_expression).unwrap())?;
+                        partition.push(e);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        let mut order = Vec::new();
+        if let Some(oc) = order_clause {
+            let mut items = Vec::new();
+            self.clause_lines(oc, RULE_orderByLine, RULE_orderByBody, |b, line| {
+                for item in b.rs(line, RULE_orderItem) {
+                    items.push(b.order_item(item, false)?);
+                }
+                Ok(())
+            })?;
+            order = items;
+        }
+        let frame = match self.r(body, RULE_windowFrameClause) {
+            None => omitted_frame(),
+            Some(f) => self.window_frame(f)?,
+        };
+        Ok(obj(
+            "WindowSpec",
+            vec![
+                ("span", span),
+                ("partition_by", J::Arr(partition)),
+                ("order_by", J::Arr(order)),
+                ("frame", frame),
+            ],
+        ))
+    }
+    fn window_frame(&mut self, n: u32) -> BR<J> {
+        let mut bounds = Vec::new();
+        for b in self.rs(n, RULE_frameBound) {
+            bounds.push(self.frame_bound(b)?);
+        }
+        let unit = if self.t(n, ROWS).is_some() {
+            ("ROWS", "rows")
+        } else if self.t(n, RANGE).is_some() {
+            ("RANGE", "range")
+        } else {
+            ("GROUPS", "groups")
+        };
+        let exclusion = if self.t(n, EXCLUDE).is_none() {
+            ("OMITTED", "omitted")
+        } else if self.t(n, NO).is_some() {
+            ("NO_OTHERS", "no_others")
+        } else if self.t(n, CURRENT).is_some() {
+            ("CURRENT_ROW", "current_row")
+        } else if self.t(n, GROUP).is_some() {
+            ("GROUP", "group")
+        } else {
+            ("TIES", "ties")
+        };
+        let unit_j = en("WindowFrameUnit", unit.0, unit.1);
+        let excl = en("AuthoredWindowFrameExclusion", exclusion.0, exclusion.1);
+        let mut it = bounds.into_iter();
+        if self.t(n, BETWEEN).is_none() {
+            return Ok(obj_plain(vec![
+                (
+                    "kind",
+                    en("AuthoredWindowFrameKind", "SHORTHAND", "shorthand"),
+                ),
+                ("unit", unit_j),
+                ("start", it.next().unwrap()),
+                ("end", J::Null),
+                ("exclusion", excl),
+            ]));
+        }
+        Ok(obj_plain(vec![
+            ("kind", en("AuthoredWindowFrameKind", "BETWEEN", "between")),
+            ("unit", unit_j),
+            ("start", it.next().unwrap()),
+            ("end", it.next().unwrap()),
+            ("exclusion", excl),
+        ]))
+    }
+    fn frame_bound(&mut self, n: u32) -> BR<J> {
+        let bound = |kind: (&str, &str), offset: J| {
+            let mut f = vec![
+                ("kind", en("WindowFrameBoundKind", kind.0, kind.1)),
+                ("offset", offset),
+            ];
+            f.insert(0, ("$type", J::s("WindowFrameBound")));
+            J::Obj(f)
+        };
+        if self.t(n, UNBOUNDED).is_some() {
+            let k = if self.t(n, PRECEDING).is_some() {
+                ("UNBOUNDED_PRECEDING", "unbounded_preceding")
+            } else {
+                ("UNBOUNDED_FOLLOWING", "unbounded_following")
+            };
+            return Ok(bound(k, J::Null));
+        }
+        if self.t(n, CURRENT).is_some() {
+            return Ok(bound(("CURRENT_ROW", "current_row"), J::Null));
+        }
+        let k = if self.t(n, PRECEDING).is_some() {
+            ("OFFSET_PRECEDING", "offset_preceding")
+        } else {
+            ("OFFSET_FOLLOWING", "offset_following")
+        };
+        let offset = self.visit(self.r(n, RULE_expression).unwrap())?;
+        Ok(bound(k, offset))
+    }
+    fn satisfying_clause(&mut self, n: u32) -> BR<J> {
+        let expression = match self.r(n, RULE_predicateSuite) {
+            Some(s) => self.predicate_suite(s)?,
+            None => self.visit(self.r(n, RULE_expression).unwrap())?,
+        };
+        Ok(obj(
+            "SatisfyingClause",
+            vec![("span", self.span(n)), ("expression", expression)],
+        ))
+    }
+    fn qualify_clause(&mut self, n: u32) -> BR<J> {
+        let expression = match self.r(n, RULE_qualifyBody) {
+            None => self.visit(self.r(n, RULE_qualifyExpression).unwrap())?,
+            Some(b) => {
+                let lines = self.rs(b, RULE_qualifyLine);
+                self.joined_lines(lines.into_iter().map(Ok).collect(), RULE_qualifyExpression)?
+            }
+        };
+        Ok(obj(
+            "QualifyClause",
+            vec![("span", self.span(n)), ("expression", expression)],
+        ))
+    }
+    fn order_by_clause(&mut self, n: u32) -> BR<J> {
+        let span = self.span(n);
+        let mut items = Vec::new();
+        self.clause_lines(n, RULE_orderByLine, RULE_orderByBody, |b, line| {
+            for item in b.rs(line, RULE_orderItem) {
+                items.push(b.order_item(item, true)?);
+            }
+            Ok(())
+        })?;
+        Ok(obj(
+            "OrderByClause",
+            vec![("span", span), ("items", J::Arr(items))],
+        ))
+    }
+    fn predicate_suite(&mut self, n: u32) -> BR<J> {
+        // _clause_lines(predicateLine, predicateBody) feeding _joined_lines lazily.
+        let header = self.r(n, RULE_predicateLine);
+        let body = self.r(n, RULE_predicateBody);
+        let lines = match header {
+            Some(h) => vec![h],
+            None => self.rs(body.unwrap(), RULE_predicateLine),
+        };
+        let mut seq: Vec<BR<u32>> = Vec::new();
+        for line in lines {
+            seq.push(Ok(line));
+            let toks = self.last_two_terminals(line);
+            if toks.len() == 2 && self.c.tk(toks[0]).ty == COMMA && self.c.tk(toks[1]).ty == NEWLINE
+            {
+                seq.push(Err(self.err(TRAILING_COMMA, toks[0])));
+                break;
+            }
+        }
+        if header.is_some() && body.is_some() {
+            seq.push(Err(
+                self.err(HEADER_LINE_THEN_BLOCK, self.t(n, INDENT).unwrap())
+            ));
+        }
+        self.joined_lines(seq, RULE_expression)
+    }
+    fn joined_lines(&mut self, lines: Vec<BR<u32>>, expression_rule: u16) -> BR<J> {
+        let mut first: Option<u32> = None;
+        let mut result: Option<J> = None;
+        for line in lines {
+            let line = line?;
+            let op = self.t(line, AND).or_else(|| self.t(line, OR));
+            if let Some(o) = op {
+                return Err(self.err(PREDICATE_LINE_OPERATOR, o));
+            }
+            let operand = self.visit(self.r(line, expression_rule).unwrap())?;
+            match (first, result.take()) {
+                (Some(f), Some(r)) => {
+                    let span = self.span_between(f, line);
+                    result = Some(obj(
+                        "BinaryExpr",
+                        vec![
+                            ("span", span),
+                            ("left", r),
+                            ("operator", J::s("and")),
+                            ("right", operand),
+                        ],
+                    ));
+                }
+                _ => {
+                    first = Some(line);
+                    result = Some(operand);
+                }
+            }
+        }
+        Ok(result.unwrap())
+    }
+    fn order_item(&mut self, n: u32, reject_ordinal: bool) -> BR<J> {
+        let expression = self.visit(self.r(n, RULE_expression).unwrap())?;
+        if reject_ordinal
+            && type_of(&expression) == "LiteralExpr"
+            && let Some(J::Int(_)) = get(&expression, "value")
+        {
+            let (line, column) = span_start(get(&expression, "span").unwrap());
+            return Err(BuildError {
+                message: "Ordinal ORDER BY expressions are not supported.".into(),
+                line,
+                column,
+            });
+        }
+        let direction = if self.t(n, ASC).is_some() {
+            J::s("asc")
+        } else if self.t(n, DESC).is_some() {
+            J::s("desc")
+        } else {
+            J::Null
+        };
+        Ok(obj(
+            "OrderItem",
+            vec![
+                ("span", self.span(n)),
+                ("expression", expression),
+                ("direction", direction),
+            ],
+        ))
+    }
+    #[allow(clippy::type_complexity)]
+    fn relation_body(&mut self, n: u32) -> BR<[J; 12]> {
+        let from = self.from_clause(self.r(n, RULE_fromClause).unwrap())?;
+        let steps = self.rs(n, RULE_relationStep);
+        let joined: Vec<usize> = (0..steps.len())
+            .filter(|&i| self.r(steps[i], RULE_joinClause).is_some())
+            .collect();
+        let tail = joined.last().map(|j| j + 1).unwrap_or(0);
+        let mut joins = Vec::new();
+        let mut filters = Vec::new();
+        for &step in &steps[..tail] {
+            if let Some(j) = self.r(step, RULE_joinClause) {
+                joins.push(self.join_clause(j)?);
+            } else if let Some(w) = self.r(step, RULE_whereClause) {
+                let f = self.join_filter(w, joins.len())?;
+                filters.push(f);
+            }
+        }
+        let where_ = steps[tail..]
+            .iter()
+            .find_map(|&s| self.r(s, RULE_whereClause))
+            .or_else(|| self.r(n, RULE_whereClause));
+        let let_clause = match self.r(n, RULE_letClause) {
+            Some(l) => self.let_clause(l)?,
+            None => J::Null,
+        };
+        let where_j = match where_ {
+            Some(w) => self.where_clause(w)?,
+            None => J::Null,
+        };
+        let group = match self.r(n, RULE_groupByClause) {
+            Some(g) => self.group_by_clause(g)?,
+            None => J::Null,
+        };
+        let select = self.select_items(self.r(n, RULE_selectClause).unwrap())?;
+        let mut windows = Vec::new();
+        let mut wnodes: Vec<u32> = steps
+            .iter()
+            .filter_map(|&s| self.r(s, RULE_namedWindowDeclaration))
+            .collect();
+        wnodes.extend(self.rs(n, RULE_namedWindowDeclaration));
+        for w in wnodes {
+            windows.push(self.named_window_declaration(w)?);
+        }
+        let satisfying = match self.r(n, RULE_satisfyingClause) {
+            Some(s) => self.satisfying_clause(s)?,
+            None => J::Null,
+        };
+        let qualify = match self.r(n, RULE_qualifyClause) {
+            Some(q) => self.qualify_clause(q)?,
+            None => J::Null,
+        };
+        let order = match self.r(n, RULE_orderByClause) {
+            Some(o) => self.order_by_clause(o)?,
+            None => J::Null,
+        };
+        let limit = match self.r(n, RULE_limitClause) {
+            Some(l) => {
+                let span = self.span(l);
+                let e = self.visit(self.r(l, RULE_expression).unwrap())?;
+                obj("LimitClause", vec![("span", span), ("expression", e)])
+            }
+            None => J::Null,
+        };
+        Ok([
+            from,
+            J::Arr(joins),
+            J::Arr(filters),
+            let_clause,
+            where_j,
+            group,
+            select,
+            J::Arr(windows),
+            satisfying,
+            qualify,
+            order,
+            limit,
+        ])
+    }
+    fn join_filter(&mut self, w: u32, ordinal: usize) -> BR<J> {
+        let clause = self.where_clause(w)?;
+        let expression = get(&clause, "expression").unwrap();
+        let mut pending = vec![expression];
+        while let Some(e) = pending.pop() {
+            let t = type_of(e);
+            let op = match get(e, "operator") {
+                Some(J::Str(s)) => s.as_str(),
+                _ => "",
+            };
+            if t == "BinaryExpr" && op == "and" {
+                pending.push(get(e, "right").unwrap());
+                pending.push(get(e, "left").unwrap());
+            } else if !(t == "AnyExpr"
+                || (t == "UnaryExpr"
+                    && op == "not"
+                    && type_of(get(e, "operand").unwrap()) == "AnyExpr"))
+            {
+                return Err(self.err(
+                    "A WHERE before a later JOIN accepts only conjunctions of any(...) or not any(...); put ordinary row filters after the JOINs.",
+                    self.c.n(w).start,
+                ));
+            }
+        }
+        let span = clone_j(get(&clause, "span").unwrap());
+        let expression = clone_j(expression);
+        Ok(obj(
+            "JoinFilterClause",
+            vec![
+                ("span", span),
+                ("expression", expression),
+                ("preceding_join_count", J::int(ordinal)),
+            ],
+        ))
+    }
+
+    // ---- expressions -------------------------------------------------------
+    /// py: `AstBuilder.visit`; `frames` counts the oracle's Python frames at
+    /// this visit, and past [`MAX_VISIT_FRAMES`] the build stops.
+    pub fn visit(&mut self, mut n: u32) -> BR<J> {
+        if self.frames > MAX_VISIT_FRAMES {
+            self.deep = Some(self.c.n(n).start);
+            return Err(self.err("", self.c.n(n).start));
+        }
+        loop {
+            let r = self.c.rule_of(n);
+            let count = self.c.kid_count(n);
+            if is_pass_through(r) && count == 1 {
+                n = self.kid_node(n, 0);
+            } else if (r == RULE_primaryExpression || r == RULE_qualifyPrimaryExpression)
+                && count == 3
+                && self.t(n, LPAREN).is_some()
+            {
+                n = self.kid_node(n, 1);
+            } else {
+                break;
+            }
+        }
+        let weight = frames_to_nested_visit(self.c.rule_of(n));
+        self.frames += weight;
+        let built = self.visit_stepped(n);
+        self.frames -= weight;
+        built
+    }
+    fn visit_stepped(&mut self, n: u32) -> BR<J> {
+        match self.c.rule_of(n) {
+            RULE_conditionalExpression | RULE_qualifyConditionalExpression => {
+                let ors = self.rs(
+                    n,
+                    if self.c.rule_of(n) == RULE_conditionalExpression {
+                        RULE_orExpression
+                    } else {
+                        RULE_qualifyOrExpression
+                    },
+                );
+                let when_false = self.kid_node(n, 4);
+                let span = self.span(n);
+                let when_true = self.visit(ors[0])?;
+                let condition = self.visit(ors[1])?;
+                let wf = self.visit(when_false)?;
+                Ok(obj(
+                    "ConditionalExpr",
+                    vec![
+                        ("span", span),
+                        ("when_true", when_true),
+                        ("condition", condition),
+                        ("when_false", wf),
+                    ],
+                ))
+            }
+            RULE_orExpression
+            | RULE_qualifyOrExpression
+            | RULE_andExpression
+            | RULE_qualifyAndExpression
+            | RULE_additiveExpression
+            | RULE_qualifyAdditiveExpression
+            | RULE_multiplicativeExpression
+            | RULE_qualifyMultiplicativeExpression => self.fold_binary(n),
+            RULE_notExpression | RULE_qualifyNotExpression => {
+                let span = self.span(n);
+                let operand = self.visit(self.kid_node(n, 1))?;
+                Ok(obj(
+                    "UnaryExpr",
+                    vec![
+                        ("span", span),
+                        ("operator", J::s("not")),
+                        ("operand", operand),
+                    ],
+                ))
+            }
+            RULE_comparisonExpression | RULE_qualifyComparisonExpression => self.comparison(n),
+            RULE_unaryExpression | RULE_qualifyUnaryExpression => {
+                let span = self.span(n);
+                let op = match self.kid(n, 0) {
+                    Ch::T(k) => self.c.tk_text(k).to_string(),
+                    _ => unreachable!(),
+                };
+                let operand = self.visit(self.kid_node(n, 1))?;
+                Ok(obj(
+                    "UnaryExpr",
+                    vec![("span", span), ("operator", J::s(op)), ("operand", operand)],
+                ))
+            }
+            RULE_primaryExpression | RULE_qualifyPrimaryExpression => self.primary(n),
+            RULE_literal => self.literal(n),
+            RULE_anyExpression => self.any_expression(n),
+            RULE_windowExpression => self.window_expression(n),
+            RULE_qualifyWindowExpression => {
+                let spec = self.r(n, RULE_qualifyInlineWindowSpec).unwrap();
+                self.window_expr_common(n, spec, ("INLINE", "inline"), None)
+            }
+            RULE_expression | RULE_qualifyExpression => {
+                let k = self.kid_node(n, 0);
+                self.visit(k)
+            }
+            r => panic!("visit: unexpected rule {}", RULES[r as usize]),
+        }
+    }
+    fn fold_binary(&mut self, n: u32) -> BR<J> {
+        let kids = self.c.n(n).kids.clone();
+        let first = match kids[0] {
+            Ch::N(k) => k,
+            _ => unreachable!(),
+        };
+        let mut result = self.visit(first)?;
+        if kids.len() == 1 {
+            return Ok(result);
+        }
+        let span = self.span(n);
+        let mut i = 1;
+        while i < kids.len() {
+            let op = match kids[i] {
+                Ch::T(k) => self.c.tk_text(k).to_string(),
+                _ => unreachable!(),
+            };
+            let right = match kids[i + 1] {
+                Ch::N(k) => self.visit(k)?,
+                _ => unreachable!(),
+            };
+            result = obj(
+                "BinaryExpr",
+                vec![
+                    ("span", clone_j(&span)),
+                    ("left", result),
+                    ("operator", J::s(op)),
+                    ("right", right),
+                ],
+            );
+            i += 2;
+        }
+        Ok(result)
+    }
+    fn copy(&mut self, n: u32) -> BR<J> {
+        let outer = self.occurrence;
+        self.copies += 1;
+        self.occurrence = self.copies;
+        let r = self.visit(n);
+        self.occurrence = outer;
+        r
+    }
+    fn comparison(&mut self, n: u32) -> BR<J> {
+        let q = self.c.rule_of(n) == RULE_qualifyComparisonExpression;
+        let operands = self.rs(
+            n,
+            if q {
+                RULE_qualifyAdditiveExpression
+            } else {
+                RULE_additiveExpression
+            },
+        );
+        let left = self.visit(operands[0])?;
+        let operators = self.rs(n, RULE_comparisonOperator);
+        if !operators.is_empty() {
+            let mut values = vec![left];
+            for &o in &operands[1..] {
+                values.push(self.visit(o)?);
+            }
+            if operators.len() == 2 && operators.iter().all(|&o| self.text(o) == "<=") {
+                let mut it = values.into_iter();
+                let (lower, value, upper) =
+                    (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+                return Ok(obj(
+                    "BetweenExpr",
+                    vec![
+                        ("span", self.span(n)),
+                        ("value", value),
+                        ("lower", lower),
+                        ("upper", upper),
+                    ],
+                ));
+            }
+            let mut values: Vec<Option<J>> = values.into_iter().map(Some).collect();
+            let mut comparisons = Vec::new();
+            for (index, &op) in operators.iter().enumerate() {
+                let span = self.span_between(operands[index], operands[index + 1]);
+                let left = if index == 0 {
+                    values[0].take().unwrap()
+                } else {
+                    self.copy(operands[index])?
+                };
+                let text = self.text(op);
+                let operator = if text == "notlike" {
+                    "not like".to_string()
+                } else {
+                    text
+                };
+                let right = values[index + 1].take().unwrap();
+                comparisons.push(obj(
+                    "ComparisonExpr",
+                    vec![
+                        ("span", span),
+                        ("left", left),
+                        ("operator", J::s(operator)),
+                        ("right", right),
+                    ],
+                ));
+            }
+            let mut it = comparisons.into_iter();
+            let mut result = it.next().unwrap();
+            for c in it {
+                result = obj(
+                    "BinaryExpr",
+                    vec![
+                        ("span", self.span(n)),
+                        ("left", result),
+                        ("operator", J::s("and")),
+                        ("right", c),
+                    ],
+                );
+            }
+            return Ok(result);
+        }
+        if self.t(n, BETWEEN).is_some() {
+            let span = self.span(n);
+            let lower = self.visit(operands[1])?;
+            let upper = self.visit(operands[2])?;
+            return Ok(obj(
+                "BetweenExpr",
+                vec![
+                    ("span", span),
+                    ("value", left),
+                    ("lower", lower),
+                    ("upper", upper),
+                ],
+            ));
+        }
+        if self.t(n, IS).is_some() {
+            return Ok(obj(
+                "IsNullExpr",
+                vec![
+                    ("span", self.span(n)),
+                    ("value", left),
+                    ("negated", J::Bool(self.t(n, NOT).is_some())),
+                ],
+            ));
+        }
+        if self.t(n, IN).is_some() {
+            if let Some(id) = self.r(n, RULE_identifier) {
+                return Ok(obj(
+                    "RelationMembershipExpr",
+                    vec![
+                        ("span", self.span(n)),
+                        ("value", left),
+                        ("relation_name", J::s(self.text(id))),
+                        ("negated", J::Bool(self.t(n, NOT).is_some())),
+                    ],
+                ));
+            }
+            let span = self.span(n);
+            let mut options = Vec::new();
+            for o in self.rs(
+                n,
+                if q {
+                    RULE_qualifyExpression
+                } else {
+                    RULE_expression
+                },
+            ) {
+                options.push(self.visit(o)?);
+            }
+            return Ok(obj(
+                "MembershipExpr",
+                vec![
+                    ("span", span),
+                    ("value", left),
+                    ("options", J::Arr(options)),
+                    ("negated", J::Bool(self.t(n, NOT).is_some())),
+                ],
+            ));
+        }
+        Ok(left)
+    }
+    fn primary(&mut self, n: u32) -> BR<J> {
+        let q = self.c.rule_of(n) == RULE_qualifyPrimaryExpression;
+        if let Some(a) = self.r(n, RULE_anyExpression) {
+            return self.any_expression(a);
+        }
+        if q && let Some(w) = self.r(n, RULE_qualifyWindowExpression) {
+            return self.visit(w);
+        }
+        if let Some(l) = self.r(n, RULE_literal) {
+            return self.literal(l);
+        }
+        let expr_rule = if q {
+            RULE_qualifyExpression
+        } else {
+            RULE_expression
+        };
+        if self.t(n, CAST).is_some() {
+            let span = self.span(n);
+            let value = self.visit(self.r(n, expr_rule).unwrap())?;
+            let target = self.type_expression(self.r(n, RULE_typeExpression).unwrap())?;
+            return Ok(obj(
+                "CastExpr",
+                vec![("span", span), ("value", value), ("target", target)],
+            ));
+        }
+        if let Some(e) = self.r(n, expr_rule) {
+            return self.visit(e);
+        }
+        if self.t(n, EXISTS).is_some() {
+            return Ok(obj(
+                "RelationExistsExpr",
+                vec![
+                    ("span", self.span(n)),
+                    (
+                        "relation_name",
+                        J::s(self.text(self.r(n, RULE_identifier).unwrap())),
+                    ),
+                ],
+            ));
+        }
+        if self.t(n, SCALAR).is_some() {
+            return Ok(obj(
+                "RelationScalarExpr",
+                vec![
+                    ("span", self.span(n)),
+                    (
+                        "relation_name",
+                        J::s(self.text(self.r(n, RULE_identifier).unwrap())),
+                    ),
+                    (
+                        "column_name",
+                        J::s(self.text(self.r(n, RULE_fieldName).unwrap())),
+                    ),
+                ],
+            ));
+        }
+        let dotted = self.r(n, RULE_dottedName).unwrap();
+        let callee = self.dotted_name_expr(dotted);
+        if q {
+            return match self.r(n, RULE_qualifyCallSuffix) {
+                None => Ok(self.value_name(callee)),
+                Some(cs) => {
+                    let span = self.span_between(dotted, cs);
+                    let mut args = Vec::new();
+                    for e in self.rs(cs, RULE_qualifyExpression) {
+                        args.push(self.visit(e)?);
+                    }
+                    Ok(obj(
+                        "CallExpr",
+                        vec![
+                            ("span", span),
+                            ("callee", callee),
+                            ("arguments", J::Arr(args)),
+                            ("aggregate_order_by", J::Arr(vec![])),
+                        ],
+                    ))
+                }
+            };
+        }
+        let arguments = match self.r(n, RULE_callArguments) {
+            None => return Ok(self.value_name(callee)),
+            Some(a) => a,
+        };
+        if self.r(arguments, RULE_generatorTail).is_some() {
+            let span = self.span_between(dotted, arguments);
+            let generator = self.generator(arguments)?;
+            return Ok(obj(
+                "CallExpr",
+                vec![
+                    ("span", span),
+                    ("callee", callee),
+                    ("arguments", J::Arr(vec![generator])),
+                    ("aggregate_order_by", J::Arr(vec![])),
+                ],
+            ));
+        }
+        self.call_expr(dotted, arguments, false)
+    }
+    fn call_expr(&mut self, dotted: u32, suffix: u32, _window: bool) -> BR<J> {
+        let span = self.span_between(dotted, suffix);
+        let callee = self.dotted_name_expr(dotted);
+        let mut args = Vec::new();
+        for e in self.rs(suffix, RULE_expression) {
+            args.push(self.visit(e)?);
+        }
+        let mut order = Vec::new();
+        for o in self.rs(suffix, RULE_orderItem) {
+            order.push(self.order_item(o, true)?);
+        }
+        Ok(obj(
+            "CallExpr",
+            vec![
+                ("span", span),
+                ("callee", callee),
+                ("arguments", J::Arr(args)),
+                ("aggregate_order_by", J::Arr(order)),
+            ],
+        ))
+    }
+    fn hide(&mut self, name: &str) -> (Vec<(String, Param)>, Vec<(String, usize)>) {
+        let header = std::mem::take(&mut self.header);
+        let captures = std::mem::take(&mut self.captures);
+        self.header = header
+            .iter()
+            .filter(|(k, _)| k != name)
+            .map(|(k, p)| {
+                (
+                    k.clone(),
+                    Param {
+                        ordinal: p.ordinal,
+                        type_name: p.type_name.clone(),
+                        nullability: clone_j(&p.nullability),
+                    },
+                )
+            })
+            .collect();
+        self.captures = captures
+            .iter()
+            .filter(|(k, _)| k != name)
+            .cloned()
+            .collect();
+        (header, captures)
+    }
+    fn generator(&mut self, args: u32) -> BR<J> {
+        let tail = self.r(args, RULE_generatorTail).unwrap();
+        let body = self.r(args, RULE_expression).unwrap();
+        let binding = self.r(tail, RULE_fieldName).unwrap();
+        let source = self.r(tail, RULE_dottedName).unwrap();
+        let test = self.r(tail, RULE_orExpression);
+        let name = self.text(binding);
+        let saved = self.hide(&name);
+        let built = self.visit(body);
+        let condition = match (&built, test) {
+            (Ok(_), Some(t)) => Some(self.visit(t)),
+            _ => None,
+        };
+        self.header = saved.0;
+        self.captures = saved.1;
+        let built = built?;
+        let condition = match condition {
+            Some(c) => c?,
+            None => J::Null,
+        };
+        let parts: Vec<J> = self
+            .rs(source, RULE_namePart)
+            .into_iter()
+            .map(|p| J::s(self.text(p)))
+            .collect();
+        let read = self.dotted_name_expr(source);
+        let source_read = if type_of(&read) == "DottedNameExpr" {
+            read
+        } else {
+            J::Null
+        };
+        Ok(obj(
+            "GeneratorExpr",
+            vec![
+                ("span", self.span_between(body, tail)),
+                ("body", built),
+                ("binding_name", J::s(name)),
+                ("binding_span", self.span(binding)),
+                ("source", J::Arr(parts)),
+                ("source_span", self.span(source)),
+                ("condition", condition),
+                ("source_read", source_read),
+            ],
+        ))
+    }
+    fn any_expression(&mut self, n: u32) -> BR<J> {
+        let binding = self.r(n, RULE_fieldName).unwrap();
+        let relation = self.r(n, RULE_identifier).unwrap();
+        let name = self.text(binding);
+        let saved = self.hide(&name);
+        let predicate = self.visit(self.r(n, RULE_expression).unwrap());
+        self.header = saved.0;
+        self.captures = saved.1;
+        let predicate = predicate?;
+        Ok(obj(
+            "AnyExpr",
+            vec![
+                ("span", self.span(n)),
+                ("predicate", predicate),
+                ("binding_name", J::s(name)),
+                ("binding_span", self.span(binding)),
+                ("relation_name", J::s(self.text(relation))),
+                ("relation_span", self.span(relation)),
+            ],
+        ))
+    }
+    fn value_name(&self, name: J) -> J {
+        if type_of(&name) == "DottedNameExpr"
+            && let Some(J::Arr(parts)) = get(&name, "parts")
+            && parts.len() == 2
+            && let (J::Str(a), J::Str(b)) = (&parts[0], &parts[1])
+            && let Some((_, ordinal)) = self.captures.iter().find(|(k, _)| k == a)
+        {
+            return obj(
+                "CapturedFieldExpr",
+                vec![
+                    ("span", clone_j(get(&name, "span").unwrap())),
+                    ("capture", J::s(a.clone())),
+                    ("field", J::s(b.clone())),
+                    ("ordinal", J::int(*ordinal)),
+                ],
+            );
+        }
+        if type_of(&name) != "NameExpr" {
+            return name;
+        }
+        let n = match get(&name, "name") {
+            Some(J::Str(s)) => s.clone(),
+            _ => unreachable!(),
+        };
+        match self.header.iter().find(|(k, _)| *k == n) {
+            None => name,
+            Some((_, p)) => obj(
+                "ParameterRefExpr",
+                vec![
+                    ("span", clone_j(get(&name, "span").unwrap())),
+                    ("name", J::s(n.clone())),
+                    ("ordinal", J::int(p.ordinal)),
+                    ("type_name", J::s(p.type_name.clone())),
+                    ("nullability", clone_j(&p.nullability)),
+                ],
+            ),
+        }
+    }
+    fn dotted_name_expr(&self, n: u32) -> J {
+        let parts: Vec<String> = self
+            .rs(n, RULE_namePart)
+            .into_iter()
+            .map(|p| self.text(p))
+            .collect();
+        if parts.len() == 1 {
+            return obj(
+                "NameExpr",
+                vec![("span", self.span(n)), ("name", J::s(parts[0].clone()))],
+            );
+        }
+        obj(
+            "DottedNameExpr",
+            vec![
+                ("span", self.span(n)),
+                ("parts", J::Arr(parts.into_iter().map(J::s).collect())),
+            ],
+        )
+    }
+    fn literal(&mut self, n: u32) -> BR<J> {
+        let value = if let Some(k) = self.t(n, STRING) {
+            J::s(self.decode_string(k)?)
+        } else if let Some(k) = self.t(n, NUMBER) {
+            self.decode_number(k)?
+        } else if self.t(n, TRUE).is_some() {
+            J::Bool(true)
+        } else if self.t(n, FALSE).is_some() {
+            J::Bool(false)
+        } else {
+            J::Null
+        };
+        Ok(obj(
+            "LiteralExpr",
+            vec![("span", self.span(n)), ("value", value)],
+        ))
+    }
+    fn decode_string(&self, k: u32) -> BR<String> {
+        let t = self.c.tk(k);
+        let text = self.c.tk_text(k);
+        let chars: Vec<char> = text.chars().collect();
+        let body = &chars[1..chars.len() - 1];
+        let mut out = String::with_capacity(body.len());
+        let mut i = 0;
+        while i < body.len() {
+            let c = body[i];
+            if c != '\\' {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            if i + 1 >= body.len() {
+                return Err(BuildError {
+                    message: "String literal ends with an incomplete escape sequence.".into(),
+                    line: t.line,
+                    column: t.col + i as u32 + 2,
+                });
+            }
+            let e = body[i + 1];
+            let r = match e {
+                '\\' => '\\',
+                '"' => '"',
+                '\'' => '\'',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                _ => {
+                    return Err(BuildError {
+                        message: format!("Unsupported string escape \"\\{}\".", e),
+                        line: t.line,
+                        column: t.col + i as u32 + 2,
+                    });
+                }
+            };
+            out.push(r);
+            i += 2;
+        }
+        Ok(out)
+    }
+    fn decode_number(&self, k: u32) -> BR<J> {
+        let t = self.c.tk(k);
+        let text = self.c.tk_text(k);
+        let e = |m: &str| BuildError {
+            message: m.to_string(),
+            line: t.line,
+            column: t.col + 1,
+        };
+        if text.chars().count() > 4096 {
+            return Err(e(
+                "Numeric literal exceeds the maximum supported length of 4096 characters.",
+            ));
+        }
+        let clean: String = text.chars().filter(|c| *c != '_').collect();
+        if clean.contains('.') {
+            let v: f64 = clean
+                .parse()
+                .map_err(|_| e("Numeric literal cannot be represented safely."))?;
+            if !v.is_finite() {
+                return Err(e("Numeric literal must be finite."));
+            }
+            return Ok(J::Obj(vec![("$float", J::s(py_float_repr(v)))]));
+        }
+        let trimmed = clean.trim_start_matches('0');
+        Ok(J::Int(if trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }))
+    }
+}
+
+fn omitted_frame() -> J {
+    obj_plain(vec![
+        ("kind", en("AuthoredWindowFrameKind", "OMITTED", "omitted")),
+        ("unit", J::Null),
+        ("start", J::Null),
+        ("end", J::Null),
+        (
+            "exclusion",
+            en("AuthoredWindowFrameExclusion", "OMITTED", "omitted"),
+        ),
+    ])
+}
+fn obj_plain(mut fields: Vec<(&'static str, J)>) -> J {
+    fields.insert(0, ("$type", J::s("AuthoredWindowFrame")));
+    J::Obj(fields)
+}
+fn is_pass_through(r: u16) -> bool {
+    matches!(
+        r,
+        RULE_expression
+            | RULE_conditionalExpression
+            | RULE_orExpression
+            | RULE_andExpression
+            | RULE_notExpression
+            | RULE_comparisonExpression
+            | RULE_additiveExpression
+            | RULE_multiplicativeExpression
+            | RULE_unaryExpression
+            | RULE_qualifyExpression
+            | RULE_qualifyConditionalExpression
+            | RULE_qualifyOrExpression
+            | RULE_qualifyAndExpression
+            | RULE_qualifyNotExpression
+            | RULE_qualifyComparisonExpression
+            | RULE_qualifyAdditiveExpression
+            | RULE_qualifyMultiplicativeExpression
+            | RULE_qualifyUnaryExpression
+    )
+}

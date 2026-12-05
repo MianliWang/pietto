@@ -1,0 +1,32 @@
+[package]
+name = "pietto-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# The extension module pietto._native (maturin module-name); the PyO3 shell and composition root.
+name = "_native"
+crate-type = ["cdylib"]
+# Python tests drive the shell from an installed wheel. Its one unit test, identity.rs's (a copy of
+# pietto-execution's until L3), runs with `cargo test -p pietto-native --lib`, which CI's Rust
+# checks run on Linux.
+test = false
+doctest = false
+
+[dependencies]
+# The only crate that depends on PyO3 (blueprint 2.2); exact pin per the crate policy.
+# extension-module: never link libpython (maturin sets the same through PYO3_BUILD_EXTENSION_MODULE),
+# so `cargo test --workspace --all-targets` links this lib's test harness without libpython.
+pyo3 = { version = "=0.30.1", default-features = false, features = ["macros", "abi3-py312", "extension-module"] }
+# The code identity's RECORD checks hash with pyvalue's sha256.
+pyvalue = { path = "../pyvalue" }
+
+[build-dependencies]
+# build.rs: the code identity's digest (pyvalue's sha256) over the manifests' dependency closure.
+pietto-toml = { path = "../pietto-toml" }
+pyvalue = { path = "../pyvalue" }
+
+[lints]
+workspace = true

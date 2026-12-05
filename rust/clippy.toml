@@ -1,0 +1,6 @@
+# Identity-hashed (ptr Hash/Eq, Python object identity) types whose lazy caches or locks never change a key.
+ignore-interior-mutability = [
+    "pietto_semantic::semantic::expressions::LetValues",
+    "pietto_project_core::_project::project_current_joins::ProjectCurrentBinaryJoin",
+    "pietto_project_core::_project::project_current_join_inputs::ProjectCurrentMaterializedInput",
+]

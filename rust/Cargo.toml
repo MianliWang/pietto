@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.0.0"
+publish = false
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[profile.release]
+panic = "unwind"
+# The code identity hashes the loaded _native on every call (R-W9-33); no symbols keeps it small (R-W9-46).
+strip = "symbols"
+
+[profile.dev]
+panic = "unwind"

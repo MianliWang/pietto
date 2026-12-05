@@ -1,0 +1,196 @@
+{
+ "parse": [
+  [
+   "encoding: Int = 1\ntype mode = Int\nenum strict: loose, checked\nshape dialect:\n    pietto: mode\ndef checked(x: Int) -> Int: return x\n",
+   [],
+   true
+  ],
+  [
+   "dialect mode\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'dialect'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion=None)"
+   ],
+   false
+  ],
+  [
+   "encoding strict\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'encoding'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion=None)"
+   ],
+   false
+  ],
+  [
+   "dialect sqlite\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='This spelling is not accepted by the modern syntax. Delete the header line `dialect sqlite`; it has no effect; `emit-sql` takes `--dialect sqlite`.', location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion='Delete the header line `dialect sqlite`; it has no effect; `emit-sql` takes `--dialect sqlite`.')"
+   ],
+   false
+  ],
+  [
+   "dialect oracle\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='This spelling is not accepted by the modern syntax. Delete the header line `dialect oracle`; it has no effect.', location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion='Delete the header line `dialect oracle`; it has no effect.')"
+   ],
+   false
+  ],
+  [
+   "dialect order\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='This spelling is not accepted by the modern syntax. Delete the header line `dialect order`; it has no effect.', location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion='Delete the header line `dialect order`; it has no effect.')"
+   ],
+   false
+  ],
+  [
+   "mode checked\nmode strict\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'mode'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=2, column=1, end_line=None, end_column=None), suggestion=None)"
+   ],
+   false
+  ],
+  [
+   "encoding utf8\nmode checked\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'mode'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=2, column=1, end_line=None, end_column=None), suggestion=None)"
+   ],
+   false
+  ],
+  [
+   "mode fast\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'mode'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion=None)"
+   ],
+   false
+  ],
+  [
+   "Mode loose\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'Mode'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion=None)"
+   ],
+   false
+  ],
+  [
+   "pietto 1 2\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'pietto'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion=None)"
+   ],
+   false
+  ],
+  [
+   "foo\nfoo\nfoo\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'foo'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion=None)",
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'foo'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=2, column=1, end_line=None, end_column=None), suggestion=None)",
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'foo'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=3, column=1, end_line=None, end_column=None), suggestion=None)"
+   ],
+   false
+  ],
+  [
+   "\nfoo\nshape A:\n    id: Int\nbaz\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'foo'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=2, column=1, end_line=None, end_column=None), suggestion=None)",
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'baz'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=5, column=1, end_line=None, end_column=None), suggestion=None)"
+   ],
+   false
+  ],
+  [
+   "foo bar\nqux x\nshape A:\n    id: Int\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'foo'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion=None)"
+   ],
+   false
+  ],
+  [
+   "mode fast\npietto x\nshape A:\n    id: Int\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'mode'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion=None)"
+   ],
+   false
+  ],
+  [
+   "mode\ndialect postgres\nshape A:\n    id: Int\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'mode'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion=None)",
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected 'dialect'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=2, column=1, end_line=None, end_column=None), suggestion=None)"
+   ],
+   false
+  ],
+  [
+   "/pietto 0.9\nmode checked\ndial ect postgres\nencoding utf8\n\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected '/'; expected a declaration, end of file or end of line.\", location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion=None)"
+   ],
+   false
+  ],
+  [
+   "\n\npietto 0.2\nmode checked\ndialect postgres\nencoding utf8\nshape A:\n    id: Int\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='This spelling is not accepted by the modern syntax. Delete the header line `pietto 0.2`; it has no effect.', location=SourceLocation(path=None, line=3, column=1, end_line=None, end_column=None), suggestion='Delete the header line `pietto 0.2`; it has no effect.')",
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='This spelling is not accepted by the modern syntax. Delete the header line `mode checked`; it has no effect.', location=SourceLocation(path=None, line=4, column=1, end_line=None, end_column=None), suggestion='Delete the header line `mode checked`; it has no effect.')",
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='This spelling is not accepted by the modern syntax. Delete the header line `dialect postgres`; it has no effect; `emit-sql` takes `--dialect postgres`.', location=SourceLocation(path=None, line=5, column=1, end_line=None, end_column=None), suggestion='Delete the header line `dialect postgres`; it has no effect; `emit-sql` takes `--dialect postgres`.')",
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='This spelling is not accepted by the modern syntax. Delete the header line `encoding utf8`; it has no effect.', location=SourceLocation(path=None, line=6, column=1, end_line=None, end_column=None), suggestion='Delete the header line `encoding utf8`; it has no effect.')"
+   ],
+   false
+  ],
+  [
+   "pietto 1_0\nshape A:\n    id: Int\n",
+   [
+    "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='This spelling is not accepted by the modern syntax. Delete the header line `pietto 1_0`; it has no effect.', location=SourceLocation(path=None, line=1, column=1, end_line=None, end_column=None), suggestion='Delete the header line `pietto 1_0`; it has no effect.')"
+   ],
+   false
+  ],
+  [
+   "x: Decimal(encoding = 1) = 1\n",
+   [],
+   true
+  ]
+ ],
+ "migrate": [
+  [
+   "dialect True\nshape S:\n    id: Int not null\n",
+   null,
+   [
+    "Diagnostic(code='PIE-P1011', severity=<Severity.ERROR: 'error'>, message=\"Legacy identifier 'True' needs manual migration because it is a literal keyword in modern syntax. Confirm the intended meaning and rename any legacy identifier and its references explicitly; no migrated source was emitted.\", location=SourceLocation(path=None, line=1, column=9, end_line=1, end_column=13), suggestion='Rewrite this declaration explicitly, preserving its identities and metadata.')"
+   ]
+  ],
+  [
+   "encoding None\nshape S:\n    id: Int not null\n",
+   null,
+   [
+    "Diagnostic(code='PIE-P1011', severity=<Severity.ERROR: 'error'>, message=\"Legacy identifier 'None' needs manual migration because it is a literal keyword in modern syntax. Confirm the intended meaning and rename any legacy identifier and its references explicitly; no migrated source was emitted.\", location=SourceLocation(path=None, line=1, column=10, end_line=1, end_column=14), suggestion='Rewrite this declaration explicitly, preserving its identities and metadata.')"
+   ]
+  ],
+  [
+   "pietto 1_0\nshape User:\n    id: Int\n",
+   "shape User:\n    id: Int\n",
+   []
+  ],
+  [
+   "pietto 0.2\nmode checked\ndialect postgres  # c\nencoding utf8\r\nshape User:\n    id: Int not null\n",
+   "# c\nshape User:\n    id: Int\n",
+   []
+  ],
+  [
+   "mode strict\nshape S:\n    a: Int\n",
+   null,
+   [
+    "Diagnostic(code='PIE-P1011', severity=<Severity.ERROR: 'error'>, message='The header line `mode strict` needs manual migration, as it sets the check mode. Delete it; in a single file pass `--check-mode strict` instead; a project never applied it. No migrated source was emitted.', location=SourceLocation(path=None, line=1, column=1, end_line=1, end_column=12), suggestion='Delete it; in a single file pass `--check-mode strict` instead; a project never applied it.')",
+    "Diagnostic(code='PIE-P1011', severity=<Severity.ERROR: 'error'>, message=\"Bare type 'Int' needs manual migration because 0.1.4 reads it as unknown nullability and modern syntax as never None. Write 'Int | None' where a value may be None; a source already written in modern syntax needs no migration. No migrated source was emitted.\", location=SourceLocation(path=None, line=3, column=8, end_line=3, end_column=11), suggestion='Rewrite this declaration explicitly, preserving its identities and metadata.')"
+   ]
+  ],
+  [
+   "mode loose\nshape S:\n    a: Int\n",
+   null,
+   [
+    "Diagnostic(code='PIE-P1011', severity=<Severity.ERROR: 'error'>, message='The header line `mode loose` needs manual migration, as it sets the check mode. Delete it; in a single file pass `--check-mode loose` instead; a project never applied it. No migrated source was emitted.', location=SourceLocation(path=None, line=1, column=1, end_line=1, end_column=11), suggestion='Delete it; in a single file pass `--check-mode loose` instead; a project never applied it.')",
+    "Diagnostic(code='PIE-P1011', severity=<Severity.ERROR: 'error'>, message=\"Bare type 'Int' needs manual migration because 0.1.4 reads it as unknown nullability and modern syntax as never None. Write 'Int | None' where a value may be None; a source already written in modern syntax needs no migration. No migrated source was emitted.\", location=SourceLocation(path=None, line=3, column=8, end_line=3, end_column=11), suggestion='Rewrite this declaration explicitly, preserving its identities and metadata.')"
+   ]
+  ],
+  [
+   "﻿pietto 1\nshape S:\n    a: Int\n",
+   null,
+   [
+    "Diagnostic(code='PIE-P1011', severity=<Severity.ERROR: 'error'>, message=\"Bare type 'Int' needs manual migration because 0.1.4 reads it as unknown nullability and modern syntax as never None. Write 'Int | None' where a value may be None; a source already written in modern syntax needs no migration. No migrated source was emitted.\", location=SourceLocation(path=None, line=3, column=8, end_line=3, end_column=11), suggestion='Rewrite this declaration explicitly, preserving its identities and metadata.')"
+   ]
+  ]
+ ]
+}

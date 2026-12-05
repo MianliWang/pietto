@@ -1,0 +1,19 @@
+shape Row:
+    id: Int
+    k: Int
+    ts: Timestamp
+    d: Timestamp derive now()
+source rows: Row = postgres.table("rows")
+cutoff: Int = 3
+query q:
+    from rows
+    let g = now()
+    let h = now()
+    group by g
+    select:
+        g
+        n = count(k, order by id) window(order by k)
+        f = first(k, order by id) window(order by k)
+        w = row_number() window(order by now())
+        z = now()
+    order by z

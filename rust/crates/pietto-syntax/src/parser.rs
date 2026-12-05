@@ -1,0 +1,4365 @@
+#![allow(
+    clippy::result_unit_err,
+    clippy::too_many_arguments,
+    clippy::wrong_self_convention
+)] // `R` fails with the reason in the parser state; rule helpers keep ANTLR's arguments and names
+//! Recursive-descent parser for grammar/Pietto.g4 that builds an ANTLR-shaped CST.
+//! Multi-alternative rules whose ANTLR decision needs long lookahead are decided by
+//! speculative parsing of every alternative (`choose`): the alternative that gets
+//! furthest wins, a tie of failures is a no-viable-alternative error at that token.
+
+use crate::cst::{Ch, NO_PARENT, Node};
+use crate::follow::call_follow;
+use crate::lexer::Tok;
+use crate::sets::*;
+use crate::tokens::*;
+
+pub type R = Result<(), ()>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FailKind {
+    /// match/sync failure: "Unexpected X; expected ...".
+    Mismatch,
+    /// adaptivePredict failure.
+    NoViable,
+    /// H1: DefaultErrorStrategy.reportUnwantedToken (single-token deletion, loop-back sync).
+    Unwanted,
+    /// H1: DefaultErrorStrategy.reportMissingToken (single-token insertion).
+    Missing,
+    /// The rule nesting passed [`MAX_RULE_DEPTH`] at token `at`: the parse
+    /// stops (py: `RecursionError` in the parser, PIE-P1000).
+    TooDeep,
+}
+
+/// The deepest rule nesting the parser enters (blueprint 3.5): the parse
+/// stops past it, as the oracle's parser runs out of Python frames.
+/// shortcut: a fixed bound calibrated by tools/syntax/depth_probe.py, which only over-refuses (R-CPY); model the oracle's frames when question 4.1 asks for exact depth.
+pub const MAX_RULE_DEPTH: usize = 872;
+
+/// H1 counters: where the probe's imitation of DefaultErrorStrategy is known to be
+/// inexact, and how often the pass restarted to learn an insertion decision.
+pub const ST_INLINE_FRAMES: usize = 0;
+pub const ST_NO_DELETION: usize = 1;
+pub const ST_DELETION_SKIPPED: usize = 2;
+pub const ST_RESTARTS: usize = 3;
+
+#[derive(Clone, Debug)]
+pub struct Fail {
+    pub kind: FailKind,
+    /// Offending token index.
+    pub at: usize,
+    /// Decision start token (NoViable only).
+    pub start: usize,
+    pub expected: TS,
+    pub ctx: u16,
+    pub parent_ctx: u16,
+    /// The failure is a token or token-set match (ANTLR recoverInline), not a sync.
+    pub matched: bool,
+    /// Which decision of `ctx` failed, where recovery must tell two apart (ANTLR keys
+    /// `lastErrorStates` by ATN state): 0, or [`SITE_LIST`].
+    pub site: u16,
+}
+
+/// [`Fail::site`] of a `(COMMA item)* COMMA? end` decision.
+pub const SITE_LIST: u16 = 1;
+
+pub struct P<'a> {
+    pub t: &'a [Tok],
+    pub pos: usize,
+    pub nodes: Vec<Node>,
+    stack: Vec<u32>,
+    spec: u32,
+    spec_fail: usize,
+    /// While predicting: the furthest token a failing inner alternative reached.  ANTLR's
+    /// prediction follows every inner path, so the enclosing alternative lives that long.
+    spec_far: usize,
+    /// While predicting: (rule depth, token) where an alternative ended its rule and
+    /// the token there could not follow it.
+    spec_ended: Option<(usize, usize)>,
+    cand: TS,
+    first: Vec<(usize, TS)>,
+    pub fail: Option<Fail>,
+    /// Fast pass: ordered choice, no error records; a failing source is parsed again slowly.
+    pub fast: bool,
+    /// Token index where the expression of an orderItem starts: there `exists asc`
+    /// is the name `exists` sorted ascending (ANTLR's lowest ambiguous alternative).
+    order_item_start: usize,
+    /// Depth of slow-pass prediction (speculation that stands for ANTLR's adaptivePredict).
+    predicting: u32,
+    /// The next `choose` is `WORD? tail`, WORD also a name that may start the tail
+    /// (`RETURN? expression`, `DISTINCT? COLON? selectLine`): both alternatives reach
+    /// the one tail state, so their prediction can converge inside it.
+    word_tail: bool,
+    /// H1: the recovering pass, which imitates ANTLR's DefaultErrorStrategy: every rule
+    /// catches, reports unless in error-recovery mode, consumes until the recovery set
+    /// and returns normally; match does single-token deletion and insertion.
+    pub rec: bool,
+    /// DefaultErrorStrategy.errorRecoveryMode, lastErrorIndex, lastErrorStates (a rule
+    /// number stands for the ATN state).
+    err_mode: bool,
+    last_err_index: Option<usize>,
+    last_err_states: Vec<(u16, u16)>,
+    /// H1: every error reported, in report order (SyntaxErrorReporter.errors).
+    pub errors: Vec<Fail>,
+    /// H1: single-token insertion decisions (position, rule, viable), learnt by restarts.
+    pub ins: Vec<(usize, u16, bool)>,
+    /// H1: an insertion taken on trust; the next action at that position proves it.
+    pending_ins: Option<(usize, u16)>,
+    /// H1: an insertion turned out not viable; the pass restarts with what it learnt.
+    pub abort: bool,
+    /// H1: single-token deletions at a decision the method has already passed: (position,
+    /// rule, expected set), learnt by restarts and applied when the parse reaches the
+    /// position in that rule again, as the sync before the decision does.
+    pub del: Vec<(usize, u16, usize, TS)>,
+    del_done: Vec<usize>,
+    pub stats: [u32; 4],
+    /// The token where the rule nesting passed [`MAX_RULE_DEPTH`]; from then on
+    /// every lookahead is EOF, so the parse unwinds without going deeper.
+    deep: Option<usize>,
+}
+
+struct Mark {
+    pos: usize,
+    nodes: usize,
+    stack: usize,
+    kids: usize,
+}
+
+impl<'a> P<'a> {
+    pub fn new(t: &'a [Tok]) -> P<'a> {
+        P {
+            t,
+            pos: 0,
+            nodes: Vec::with_capacity(t.len()),
+            stack: Vec::new(),
+            spec: 0,
+            spec_fail: 0,
+            spec_far: 0,
+            spec_ended: None,
+            cand: TS::EMPTY,
+            first: Vec::new(),
+            fail: None,
+            fast: true,
+            order_item_start: usize::MAX,
+            predicting: 0,
+            word_tail: false,
+            rec: false,
+            err_mode: false,
+            last_err_index: None,
+            last_err_states: Vec::new(),
+            errors: Vec::new(),
+            ins: Vec::new(),
+            pending_ins: None,
+            abort: false,
+            del: Vec::new(),
+            del_done: Vec::new(),
+            stats: [0; 4],
+            deep: None,
+        }
+    }
+
+    // ---- H1: DefaultErrorStrategy -------------------------------------
+    #[inline]
+    fn live(&self) -> bool {
+        self.rec && self.spec == 0
+    }
+    /// reportError / reportUnwantedToken / reportMissingToken: nothing in error-recovery
+    /// mode, else beginErrorCondition and record.
+    fn report(&mut self, f: Fail) {
+        if self.err_mode {
+            return;
+        }
+        self.err_mode = true;
+        self.errors.push(f);
+    }
+    /// reportMatch / endErrorCondition.
+    fn end_error_condition(&mut self) {
+        self.err_mode = false;
+        self.last_err_index = None;
+        self.last_err_states.clear();
+    }
+    fn fail_here(&self, kind: FailKind, expected: TS) -> Fail {
+        let (ctx, parent_ctx) = self.ctx_rules();
+        Fail {
+            kind,
+            at: self.pos,
+            start: self.pos,
+            expected,
+            ctx,
+            parent_ctx,
+            matched: false,
+            site: 0,
+        }
+    }
+    /// An error at the position of an insertion taken on trust: the token there did not
+    /// fit what follows the inserted one, so the insertion was not viable.
+    fn pending_error(&mut self) -> bool {
+        if let Some((p, r)) = self.pending_ins
+            && p == self.pos
+        {
+            self.ins.push((p, r, false));
+            self.pending_ins = None;
+            self.abort = true;
+            return true;
+        }
+        false
+    }
+    /// getErrorRecoverySet: what follows each rule invocation on the stack.  stack[0] is
+    /// the virtual root and stack[1] is `script`, whose invokingState is -1.
+    fn recovery_set(&self) -> TS {
+        let mut s = TS::EMPTY;
+        for i in 2..self.stack.len() {
+            let parent = &self.nodes[self.stack[i - 1] as usize];
+            let child = self.nodes[self.stack[i] as usize].rule;
+            s.add_set(match (parent.rule, child) {
+                // The one-line and parenthesized lists call the item with different
+                // follows (ANTLR's set is per call site).
+                (RULE_importStatement, RULE_importItem)
+                | (RULE_exportStatement, RULE_exportItem) => {
+                    let paren = parent
+                        .kids
+                        .iter()
+                        .any(|k| matches!(k, Ch::T(t) if self.t[*t as usize].ty == LPAREN));
+                    TS::of(&[COMMA, if paren { RPAREN } else { NEWLINE }])
+                }
+                // The type name after COLON is not followed by another COLON.
+                (RULE_sourceDefinition, RULE_identifier) => {
+                    let typed = parent
+                        .kids
+                        .iter()
+                        .any(|k| matches!(k, Ch::T(t) if self.t[*t as usize].ty == COLON));
+                    let follow = TS::of(&[IS, ASSIGN]);
+                    if typed {
+                        follow
+                    } else {
+                        follow.union(TS::of(&[COLON]))
+                    }
+                }
+                (parent, child) => call_follow(parent, child),
+            });
+        }
+        s
+    }
+    fn consume_until(&mut self, s: TS) {
+        while self.la(1) != EOF && !s.has(self.la(1)) {
+            self.pos += 1;
+        }
+        self.cand = TS::EMPTY;
+    }
+    /// The catch block of a generated rule, for the innermost method holding an open
+    /// frame (`d` is the stack depth before it entered its rule).
+    fn catch(&mut self, d: usize, r: R, retry: impl Fn(&mut P<'a>) -> R) -> R {
+        if self.spec > 0 || self.abort || self.stack.len() <= d {
+            return r;
+        }
+        let f = match self.fail.take() {
+            Some(f) => f,
+            None => return r,
+        };
+        let frame = self.stack[d] as usize;
+        let la2 = self.la(2);
+        if !f.matched
+            && !self.err_mode
+            && f.at == self.pos
+            && (f.expected.has(la2) || self.at_loop_back(f.ctx))
+            && self.la(1) != EOF
+        {
+            if self.nodes[frame].start as usize == self.pos {
+                // sync at the decision that starts this rule: singleTokenDeletion, then
+                // the decision again with the next token.
+                let mut del = f.clone();
+                del.kind = FailKind::Unwanted;
+                self.report(del);
+                self.pos += 1;
+                self.end_error_condition();
+                self.nodes.truncate(frame);
+                self.stack.truncate(d);
+                self.cand = TS::EMPTY;
+                return retry(self);
+            }
+            // ANTLR deletes the token at this decision and decides again; the method has
+            // already consumed tokens, so learn the deletion and parse again.
+            if self.learn_deletion(f.ctx, f.expected) {
+                return Err(());
+            }
+            self.stats[ST_NO_DELETION] += 1;
+        }
+        let state = (f.ctx, f.site);
+        self.report(f);
+        // recover
+        if self.last_err_index == Some(self.pos)
+            && self.last_err_states.contains(&state)
+            && self.la(1) != EOF
+        {
+            self.pos += 1;
+        }
+        self.last_err_index = Some(self.pos);
+        self.last_err_states.push(state);
+        let set = self.recovery_set();
+        self.consume_until(set);
+        if self.stack.len() > d + 1 {
+            // An inline frame (a rule this method enters itself) would return to its
+            // parent here; the probe leaves the whole method instead.
+            self.stats[ST_INLINE_FRAMES] += 1;
+        }
+        while self.stack.len() > d {
+            self.exit();
+        }
+        Ok(())
+    }
+    /// `(COMMA item)* COMMA? end`, `first` starting an item: ANTLR predicts the loop on
+    /// two tokens, so a COMMA before neither is NoViable at the second; in error-recovery
+    /// mode the sync before the loop does nothing, so a token that is neither COMMA nor
+    /// `end` is NoViable at once (no single-token deletion as a match makes).
+    /// `Ok(true)`: another item follows the COMMA.
+    fn list_next(&mut self, first: TS, end: u16) -> Result<bool, ()> {
+        let ends = TS::of(&[COMMA, end]);
+        let start = self.pos;
+        if self.is(COMMA) {
+            if self.la(2) == end {
+                return Ok(false);
+            }
+            if first.has(self.la(2)) {
+                return Ok(true);
+            }
+            return self.list_no_viable(start, start + 1, ends);
+        }
+        if self.err_mode && !self.is_in(ends) {
+            return self.list_no_viable(start, start, ends);
+        }
+        Ok(false)
+    }
+    fn list_no_viable(&mut self, start: usize, at: usize, ends: TS) -> Result<bool, ()> {
+        let r = self.no_viable(start, at, ends);
+        if let Some(f) = self.fail.as_mut()
+            && f.kind == FailKind::NoViable
+            && (f.start, f.at) == (start, at)
+        {
+            f.site = SITE_LIST;
+        }
+        r.map(|()| false)
+    }
+    /// sync before a block whose alternatives start with `expected`: a single-token
+    /// deletion when the token after is expected, else a mismatch in this rule.
+    fn sync_block(&mut self, expected: TS) -> R {
+        if !self.live() || self.abort || self.err_mode || self.is_in(expected) {
+            return Ok(());
+        }
+        if self.pending_error() {
+            return Err(());
+        }
+        self.cand = expected;
+        if self.la(1) == EOF || !expected.has(self.la(2)) {
+            return self.mismatch();
+        }
+        let f = self.fail_here(FailKind::Unwanted, expected);
+        self.report(f);
+        self.pos += 1;
+        self.end_error_condition();
+        self.cand = TS::EMPTY;
+        Ok(())
+    }
+    /// A rule entered by `body` (its first action), recovering in its own frame as a
+    /// generated rule method does.
+    fn framed(&mut self, body: fn(&mut P<'a>) -> R) -> R {
+        let d = self.stack.len();
+        let r = body(self);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, body)
+    }
+    /// The failure sits right after a NEWLINE that a `NEWLINE*` loop of `rule` matched:
+    /// the sync there is at a loop back, which reports and resyncs without needing a
+    /// deletion.
+    fn at_loop_back(&self, rule: u16) -> bool {
+        let top = &self.nodes[*self.stack.last().unwrap() as usize];
+        let token = |ch: &Ch, ty: u16| matches!(ch, Ch::T(k) if self.t[*k as usize].ty == ty);
+        let after_newline = top.kids.last().is_some_and(|ch| token(ch, NEWLINE));
+        let looped = match rule {
+            // Every NEWLINE of tableBody is a `NEWLINE*` loop's.
+            RULE_tableBody => after_newline,
+            // After the block opens, a NEWLINE is `(captureClause NEWLINE*)*`'s.
+            RULE_letRelationDefinition => {
+                after_newline && top.kids.iter().any(|ch| token(ch, INDENT))
+            }
+            // After a let, `letRelationDefinition*` loops back.
+            RULE_queryDefinition | RULE_tableDefinition => top
+                .kids
+                .last()
+                .is_some_and(|ch| matches!(ch, Ch::N(n) if self.nodes[*n as usize].rule == RULE_letRelationDefinition)),
+            // An item after a COMMA ends an iteration of `(COMMA item)*` or `+`.
+            _ => {
+                let n = top.kids.len();
+                n >= 2 && matches!(top.kids[n - 1], Ch::N(_)) && token(&top.kids[n - 2], COMMA)
+            }
+        };
+        looped && top.rule == rule
+    }
+    fn learn_deletion(&mut self, rule: u16, expected: TS) -> bool {
+        let pos = self.pos;
+        let kids = self.nodes[*self.stack.last().unwrap() as usize].kids.len();
+        if self
+            .del
+            .iter()
+            .any(|e| e.0 == pos && e.1 == rule && e.2 == kids)
+        {
+            return false;
+        }
+        self.del.push((pos, rule, kids, expected));
+        self.abort = true;
+        true
+    }
+    /// The parse has reached a new position in a rule: apply a learnt deletion there.
+    fn reach(&mut self) {
+        if !self.live() || self.abort || self.del.is_empty() {
+            return;
+        }
+        loop {
+            let node = &self.nodes[*self.stack.last().unwrap() as usize];
+            let (top, kids) = (node.rule, node.kids.len());
+            let pos = self.pos;
+            let i = match self
+                .del
+                .iter()
+                .position(|e| e.0 == pos && e.1 == top && e.2 == kids)
+            {
+                Some(i) if !self.del_done.contains(&i) => i,
+                _ => return,
+            };
+            self.del_done.push(i);
+            if self.err_mode {
+                // sync does nothing in error-recovery mode
+                return;
+            }
+            if self.pending_error() {
+                return;
+            }
+            let f = self.fail_here(FailKind::Unwanted, self.del[i].3);
+            if self.at_loop_back(top) {
+                // reportUnwantedToken, then consume until what follows the iteration or
+                // the rule; no deletion.
+                self.report(f);
+                let set = self.del[i].3.union(self.recovery_set());
+                self.consume_until(set);
+                return;
+            }
+            self.report(f);
+            self.pos += 1;
+            self.end_error_condition();
+            self.cand = TS::EMPTY;
+        }
+    }
+    fn newlines_n(&mut self) -> usize {
+        let mut n = 0;
+        while self.is(NEWLINE) {
+            self.tok();
+            n += 1;
+        }
+        n
+    }
+
+    // ---- token access -------------------------------------------------
+    #[inline]
+    fn la(&self, k: usize) -> u16 {
+        if self.deep.is_some() {
+            return EOF;
+        }
+        let i = self.pos + k - 1;
+        if i < self.t.len() { self.t[i].ty } else { EOF }
+    }
+    #[inline]
+    fn note(&mut self, s: TS) {
+        self.cand.add_set(s);
+        if let Some(f) = self.first.last_mut()
+            && f.0 == self.pos
+        {
+            f.1.add_set(s);
+        }
+    }
+    #[inline]
+    fn is(&mut self, ty: u16) -> bool {
+        self.note(TS::of(&[ty]));
+        self.la(1) == ty
+    }
+    #[inline]
+    fn is_in(&mut self, s: TS) -> bool {
+        self.note(s);
+        s.has(self.la(1))
+    }
+    #[inline]
+    fn tok(&mut self) {
+        let top = *self.stack.last().unwrap();
+        self.nodes[top as usize].kids.push(Ch::T(self.pos as u32));
+        if self.live() {
+            // reportMatch; a token matched where an insertion was taken proves it viable.
+            if let Some((p, r)) = self.pending_ins
+                && p == self.pos
+            {
+                self.ins.push((p, r, true));
+                self.pending_ins = None;
+            }
+            self.end_error_condition();
+        }
+        self.pos += 1;
+        self.cand = TS::EMPTY;
+        self.reach();
+    }
+    fn expect(&mut self, ty: u16) -> R {
+        self.expect_in(TS::of(&[ty]))
+    }
+    fn expect_in(&mut self, s: TS) -> R {
+        if self.is_in(s) {
+            self.tok();
+            Ok(())
+        } else {
+            let pure = self.cand == s;
+            if self.live() && !self.abort {
+                // recoverInline (a pure match) or sync at the block before it.
+                if self.pending_error() {
+                    return Err(());
+                }
+                let la2 = self.la(2);
+                let expected = self.cand;
+                if expected.has(la2) && self.la(1) != EOF {
+                    if s.has(la2) {
+                        // singleTokenDeletion
+                        let f = self.fail_here(FailKind::Unwanted, expected);
+                        self.report(f);
+                        self.pos += 1;
+                        self.end_error_condition();
+                        self.tok();
+                        return Ok(());
+                    }
+                    // The token after the extra one starts an optional element this method
+                    // has already decided against: learn the deletion and parse again.
+                    let rule = self.ctx_rules().0;
+                    if !self.err_mode && self.learn_deletion(rule, expected) {
+                        return Err(());
+                    }
+                    self.stats[ST_DELETION_SKIPPED] += 1;
+                } else if pure {
+                    // singleTokenInsertion: taken on trust, proved by the next action here.
+                    let rule = self.ctx_rules().0;
+                    let pos = self.pos;
+                    let known = self
+                        .ins
+                        .iter()
+                        .find(|e| e.0 == pos && e.1 == rule)
+                        .map(|e| e.2);
+                    if known != Some(false) {
+                        if known.is_none() {
+                            self.pending_ins = Some((pos, rule));
+                        }
+                        let f = self.fail_here(FailKind::Missing, s);
+                        self.report(f);
+                        return Ok(());
+                    }
+                }
+            }
+            let r = self.mismatch();
+            if pure
+                && self.spec == 0
+                && let Some(f) = self.fail.as_mut()
+                && f.at == self.pos
+                && f.kind == FailKind::Mismatch
+            {
+                f.matched = true;
+            }
+            r
+        }
+    }
+    fn opt(&mut self, ty: u16) {
+        if self.is(ty) {
+            self.tok();
+        }
+    }
+    /// `NEWLINE*` before a block body's first item (`first` starts one), with ANTLR's
+    /// sync: at the loop entry a single-token deletion, else a mismatch the body's own
+    /// frame recovers from; at a loop back a report and a resync on what may follow.
+    fn body_newlines(&mut self, first: TS) -> R {
+        let expected = first.union(TS::of(&[NEWLINE]));
+        let mut back = false;
+        loop {
+            if self.is(NEWLINE) {
+                self.tok();
+                back = true;
+                continue;
+            }
+            if self.is_in(first) || !self.live() || self.abort || self.err_mode {
+                return Ok(());
+            }
+            if back {
+                let f = self.fail_here(FailKind::Unwanted, expected);
+                self.report(f);
+                let set = expected.union(self.recovery_set());
+                self.consume_until(set);
+                if !self.is(NEWLINE) {
+                    return Ok(());
+                }
+            } else if self.la(1) != EOF && expected.has(self.la(2)) && !self.pending_error() {
+                let f = self.fail_here(FailKind::Unwanted, expected);
+                self.report(f);
+                self.pos += 1;
+                self.end_error_condition();
+            } else {
+                self.cand = expected;
+                return self.mismatch();
+            }
+        }
+    }
+    fn newlines(&mut self) {
+        while self.is(NEWLINE) {
+            self.tok();
+        }
+    }
+
+    // ---- tree building ------------------------------------------------
+    fn enter(&mut self, rule: u16) {
+        if self.stack.len() > MAX_RULE_DEPTH && self.deep.is_none() {
+            self.deep = Some(self.pos);
+        }
+        let parent = self.stack.last().copied().unwrap_or(NO_PARENT);
+        self.nodes.push(Node {
+            rule,
+            start: self.pos as u32,
+            end: self.pos as u32,
+            parent,
+            kids: Vec::new(),
+        });
+        self.stack.push((self.nodes.len() - 1) as u32);
+        // A deletion learnt at the start of a rule its caller entered inline.
+        self.reach();
+    }
+    fn exit(&mut self) {
+        let me = self.stack.pop().unwrap();
+        self.nodes[me as usize].end = self.pos as u32;
+        if let Some(&p) = self.stack.last() {
+            self.nodes[p as usize].kids.push(Ch::N(me));
+        }
+        self.cand = TS::EMPTY;
+        self.reach();
+    }
+    fn mark(&self) -> Mark {
+        let top = *self.stack.last().unwrap();
+        Mark {
+            pos: self.pos,
+            nodes: self.nodes.len(),
+            stack: self.stack.len(),
+            kids: self.nodes[top as usize].kids.len(),
+        }
+    }
+    fn reset(&mut self, m: &Mark) {
+        self.pos = m.pos;
+        self.nodes.truncate(m.nodes);
+        self.stack.truncate(m.stack);
+        let top = *self.stack.last().unwrap();
+        self.nodes[top as usize].kids.truncate(m.kids);
+        self.cand = TS::EMPTY;
+    }
+
+    // ---- errors ---------------------------------------------------------
+    fn too_deep(&self, at: usize) -> Fail {
+        Fail {
+            kind: FailKind::TooDeep,
+            at,
+            start: at,
+            expected: TS::EMPTY,
+            ctx: u16::MAX,
+            parent_ctx: u16::MAX,
+            matched: false,
+            site: 0,
+        }
+    }
+    fn ctx_rules(&self) -> (u16, u16) {
+        let n = self.stack.len();
+        let r = |i: usize| self.nodes[self.stack[i] as usize].rule;
+        (r(n - 1), if n >= 2 { r(n - 2) } else { u16::MAX })
+    }
+    fn mismatch(&mut self) -> R {
+        if self.spec > 0 {
+            self.spec_fail = self.pos;
+        } else if self.fail.is_none() {
+            if self.rec && self.pending_error() {
+                return Err(());
+            }
+            let (ctx, parent_ctx) = self.ctx_rules();
+            self.fail = Some(Fail {
+                kind: FailKind::Mismatch,
+                at: self.pos,
+                start: self.pos,
+                expected: self.cand,
+                ctx,
+                parent_ctx,
+                matched: false,
+                site: 0,
+            });
+        }
+        Err(())
+    }
+    fn no_viable(&mut self, start: usize, at: usize, expected: TS) -> R {
+        if self.spec > 0 {
+            self.spec_fail = at;
+        } else if self.fail.is_none() {
+            // Prediction consumed the token after an insertion taken on trust: it is in
+            // the LL(1) set singleTokenInsertion checks, so the insertion was viable.
+            if at > start
+                && let Some((p, r)) = self.pending_ins
+                && p == start
+            {
+                self.ins.push((p, r, true));
+                self.pending_ins = None;
+            }
+            if self.rec && self.pending_error() {
+                return Err(());
+            }
+            let (ctx, parent_ctx) = self.ctx_rules();
+            self.fail = Some(Fail {
+                kind: FailKind::NoViable,
+                at,
+                start,
+                expected,
+                ctx,
+                parent_ctx,
+                matched: false,
+                site: 0,
+            });
+        }
+        Err(())
+    }
+    /// Inside a speculative alternative: the rule must be followed by one of `s`.
+    fn follow(&mut self, s: TS) -> R {
+        if self.predicting > 0 && !s.has(self.la(1)) {
+            self.spec_ended = Some((self.stack.len(), self.pos));
+            return self.mismatch();
+        }
+        Ok(())
+    }
+    /// While predicting: an inner alternative this method decided against without
+    /// parsing it dies at token `at`.
+    fn path_dies_at(&mut self, at: usize) {
+        if self.predicting > 0 {
+            self.spec_far = self.spec_far.max(at);
+        }
+    }
+    /// Each token the alternative parsed since `m` consumed: the rules from the one that
+    /// holds it up to the deciding rule (ANTLR's stack once the token is matched), each
+    /// with its start (`MAX` at `tail`, where the alternatives' shared tail begins;
+    /// `MAX - 1` at the token itself).  Rules that end with the token, having nothing
+    /// that may follow it (a closing parenthesis, a unary operand), are left out: the
+    /// configurations leave them at once.
+    fn consumed_paths(&self, m: &Mark, tail: usize) -> Vec<(u32, Vec<(u16, u32)>)> {
+        let top = self.stack[m.stack - 1];
+        let open = &self.stack[m.stack..];
+        let mut out = Vec::new();
+        for (i, node) in self.nodes.iter().enumerate().skip(m.nodes) {
+            for kid in &node.kids {
+                let &Ch::T(t) = kid else { continue };
+                let mut n = i as u32;
+                let mut child = None;
+                while n != top {
+                    let node = &self.nodes[n as usize];
+                    let done = node.end == t + 1
+                        && !open.contains(&n)
+                        && match (node.rule, child) {
+                            (RULE_primaryExpression | RULE_callArguments, None) => {
+                                self.t[t as usize].ty == RPAREN
+                            }
+                            (RULE_primaryExpression, Some(RULE_callArguments)) => true,
+                            (RULE_unaryExpression, Some(_)) => true,
+                            _ => false,
+                        };
+                    if !done {
+                        break;
+                    }
+                    child = Some(node.rule);
+                    n = node.parent;
+                }
+                let mut path = Vec::new();
+                while n != top {
+                    let node = &self.nodes[n as usize];
+                    let at = match node.start {
+                        s if s as usize == tail => u32::MAX,
+                        s if s == t => u32::MAX - 1,
+                        s => s,
+                    };
+                    path.push((node.rule, at));
+                    n = node.parent;
+                }
+                out.push((t, path));
+            }
+        }
+        out
+    }
+    /// An LL(1) decision with no viable alternative at the current token.
+    fn no_viable_here(&mut self, expected: TS) -> R {
+        self.note(expected);
+        let p = self.pos;
+        let e = self.cand;
+        self.no_viable(p, p, e)
+    }
+
+    /// Decide among the alternatives of the current rule by parsing each speculatively.
+    fn choose(&mut self, n: usize, f: impl Fn(&mut P<'a>, usize) -> R) -> Result<usize, ()> {
+        if self.fast {
+            for k in 0..n {
+                let m = self.mark();
+                self.spec += 1;
+                let r = f(self, k);
+                self.spec -= 1;
+                if r.is_ok() {
+                    return Ok(k);
+                }
+                self.reset(&m);
+            }
+            return Err(());
+        }
+        let word_tail = std::mem::take(&mut self.word_tail);
+        let m = self.mark();
+        let start = self.pos;
+        let mut reach = Vec::with_capacity(n);
+        let mut paths = Vec::new();
+        self.spec += 1;
+        self.predicting += 1;
+        self.first.push((start, TS::EMPTY));
+        let outer_far = self.spec_far;
+        let depth = self.stack.len();
+        let mut ended = Vec::with_capacity(n);
+        for k in 0..n {
+            self.spec_far = 0;
+            self.spec_ended = None;
+            let r = f(self, k);
+            reach.push(if r.is_ok() {
+                usize::MAX
+            } else {
+                self.spec_fail.max(self.spec_far)
+            });
+            ended.push(r.is_err() && self.spec_ended == Some((depth, reach[k])));
+            if word_tail {
+                // WORD (k = 0) is one token before the tail.
+                paths.push(self.consumed_paths(&m, start + 1 - k));
+            }
+            self.reset(&m);
+        }
+        let (_, first) = self.first.pop().unwrap();
+        self.predicting -= 1;
+        self.spec -= 1;
+        self.spec_far = outer_far;
+        if self.predicting > 0 {
+            let failed = reach.iter().filter(|&&x| x != usize::MAX);
+            self.spec_far = failed.fold(self.spec_far, |a, &x| a.max(x));
+        }
+        let best = *reach.iter().max().unwrap();
+        let winners: Vec<usize> = (0..n).filter(|&k| reach[k] == best).collect();
+        if best == usize::MAX || winners.len() == 1 {
+            return f(self, winners[0]).map(|_| winners[0]);
+        }
+        // SLL and then full LL find every configuration of both alternatives in one ATN
+        // state and stack after some token: an ambiguity, resolved to the first.
+        if word_tail && paths[0].iter().any(|p| paths[1].contains(p)) {
+            return f(self, 0).map(|_| 0);
+        }
+        // All die on one token: getAltThatFinishedDecisionEntryRule takes the first
+        // alternative that had already ended the rule, and the caller meets the token.
+        if let Some(&k) = winners.iter().find(|&&k| ended[k]) {
+            return f(self, k).map(|_| k);
+        }
+        let expected = first;
+        self.note(expected);
+        self.no_viable(start, best, expected).map(|_| 0)
+    }
+
+    // ---- script ---------------------------------------------------------
+    pub fn script(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.script_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.script_hb())
+    }
+    fn script_hb(&mut self) -> R {
+        self.enter(RULE_script);
+        // H1: whether the last sync point is a NEWLINE* loop-back state (297 or 310 in
+        // the ATN) rather than a loop entry (295, 308 or 313).
+        let mut back = self.newlines_n() > 0;
+        loop {
+            let t = self.la(1);
+            if t == EOF {
+                self.note(TS::of(&[EOF]));
+                break;
+            }
+            match t {
+                TYPE | ENUM | CONSTRAINT | DERIVE | SHAPE | SOURCE | TABLE | QUERY | DEF => {
+                    self.definition()?
+                }
+                RELATIONSHIP => {
+                    self.choose(2, |p, k| {
+                        if k == 0 {
+                            p.relationship_definition()
+                        } else {
+                            p.relationship_template()
+                        }
+                    })?;
+                }
+                IMPORT | FROM | EXPORT => self.module_statement()?,
+                CONSTANT_NAME => self.constant_definition()?,
+                _ => {
+                    let expecting = DECLARATION.union(TS::of(&[CONSTANT_NAME, NEWLINE, EOF]));
+                    self.note(expecting);
+                    if !self.live() || self.abort {
+                        return self.mismatch();
+                    }
+                    if self.pending_error() {
+                        return Err(());
+                    }
+                    if self.err_mode {
+                        // sync does nothing in error-recovery mode: both loops end and
+                        // `EOF` is matched (recoverInline).
+                        self.cand = TS::EMPTY;
+                        break;
+                    }
+                    let f = self.fail_here(FailKind::Unwanted, self.cand);
+                    if back {
+                        // STAR_LOOP_BACK: reportUnwantedToken, then consume until what
+                        // may follow the loop iteration (script's own recovery set is empty).
+                        self.report(f);
+                        self.consume_until(expecting);
+                    } else if expecting.has(self.la(2)) {
+                        // STAR_LOOP_ENTRY: singleTokenDeletion.
+                        self.report(f);
+                        self.pos += 1;
+                        self.end_error_condition();
+                    } else {
+                        // InputMismatchException, caught by script: recovery consumes to EOF.
+                        return self.mismatch();
+                    }
+                    back = self.newlines_n() > 0;
+                    continue;
+                }
+            }
+            back = self.newlines_n() > 0;
+        }
+        self.expect(EOF)?;
+        self.exit();
+        Ok(())
+    }
+
+    fn definition(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.definition_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.definition_hb())
+    }
+    fn definition_hb(&mut self) -> R {
+        self.enter(RULE_definition);
+        match self.la(1) {
+            TYPE => self.type_definition()?,
+            ENUM => self.enum_definition()?,
+            CONSTRAINT => self.body_definition(RULE_constraintDefinition, RULE_constraintBody)?,
+            DERIVE => self.body_definition(RULE_deriveDefinition, RULE_deriveBody)?,
+            SHAPE => self.shape_definition()?,
+            SOURCE => self.source_definition()?,
+            TABLE | QUERY => self.relation_definition()?,
+            _ => self.function_definition()?,
+        }
+        self.exit();
+        Ok(())
+    }
+
+    fn constant_definition(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.constant_definition_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.constant_definition_hb())
+    }
+    fn constant_definition_hb(&mut self) -> R {
+        self.enter(RULE_constantDefinition);
+        self.tok();
+        self.expect(COLON)?;
+        self.type_expression()?;
+        self.expect(ASSIGN)?;
+        self.expression()?;
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+
+    fn block_open(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.block_open_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.block_open_hb())
+    }
+    fn block_open_hb(&mut self) -> R {
+        // NEWLINE NEWLINE* INDENT
+        self.expect(NEWLINE)?;
+        let looped = self.is(NEWLINE);
+        self.newlines();
+        if self.is(INDENT) || !self.live() || self.abort || !(looped || self.err_mode) {
+            // Not looped and not recovering: sync at the loop entry raises InputMismatch.
+            return self.expect(INDENT);
+        }
+        if self.pending_error() {
+            return Err(());
+        }
+        if !self.err_mode {
+            // sync at the loop back: reportUnwantedToken, then consumeUntil what may follow.
+            let expected = TS::of(&[NEWLINE, INDENT]);
+            loop {
+                let f = self.fail_here(FailKind::Unwanted, expected);
+                self.report(f);
+                let set = expected.union(self.recovery_set());
+                self.consume_until(set);
+                // A NEWLINE matched ends the error condition; the next sync reports again.
+                if self.newlines_n() == 0 || self.is(INDENT) {
+                    break;
+                }
+            }
+            if self.is(INDENT) {
+                self.tok();
+                return Ok(());
+            }
+        }
+        // match(INDENT) -> recoverInline: singleTokenInsertion (its report is suppressed in
+        // error-recovery mode), taken on trust as `expect_in` takes one.
+        let (pos, rule) = (self.pos, self.ctx_rules().0);
+        let known = self
+            .ins
+            .iter()
+            .find(|e| e.0 == pos && e.1 == rule)
+            .map(|e| e.2);
+        if known == Some(false) {
+            return self.expect(INDENT);
+        }
+        if known.is_none() {
+            self.pending_ins = Some((pos, rule));
+        }
+        Ok(())
+    }
+
+    // relationshipDefinition
+    fn relationship_definition(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.relationship_definition_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.relationship_definition_hb())
+    }
+    fn relationship_definition_hb(&mut self) -> R {
+        self.enter(RULE_relationshipDefinition);
+        self.choose(2, |p, k| {
+            p.expect(RELATIONSHIP)?;
+            p.identifier()?;
+            p.expect(COLON)?;
+            if k == 0 {
+                p.block_open()?;
+                p.relationship_body()?;
+                p.expect(DEDENT)
+            } else {
+                p.expression()?;
+                p.expect(NEWLINE)
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn relationship_body(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.relationship_body_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.relationship_body_hb())
+    }
+    fn relationship_body_hb(&mut self) -> R {
+        self.enter(RULE_relationshipBody);
+        self.newlines();
+        if !self.is(ENDPOINT) {
+            return self.mismatch();
+        }
+        self.relationship_endpoint()?;
+        self.newlines();
+        if !self.is(ENDPOINT) {
+            return self.mismatch();
+        }
+        self.relationship_endpoint()?;
+        self.newlines();
+        if self.is(ON) {
+            self.enter(RULE_relationshipMatchClause);
+            self.tok();
+            self.expression()?;
+            self.expect(NEWLINE)?;
+            self.exit();
+            self.newlines();
+        }
+        self.exit();
+        Ok(())
+    }
+    fn relationship_endpoint(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.relationship_endpoint_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.relationship_endpoint_hb())
+    }
+    fn relationship_endpoint_hb(&mut self) -> R {
+        self.enter(RULE_relationshipEndpoint);
+        self.expect(ENDPOINT)?;
+        self.identifier()?;
+        self.expect(COLON)?;
+        self.identifier()?;
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+    fn relationship_template(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.relationship_template_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.relationship_template_hb())
+    }
+    fn relationship_template_hb(&mut self) -> R {
+        self.enter(RULE_relationshipTemplate);
+        self.tok();
+        self.identifier()?;
+        self.expect(LPAREN)?;
+        self.relationship_parameter()?;
+        while self.list_next(NAME, RPAREN)? {
+            self.tok();
+            self.relationship_parameter()?;
+        }
+        self.opt(COMMA);
+        self.expect(RPAREN)?;
+        self.expect(COLON)?;
+        self.sync_block(EXPR.union(TS::of(&[NEWLINE])))?;
+        if self.is(NEWLINE) {
+            self.block_open()?;
+            self.expression()?;
+            self.expect(NEWLINE)?;
+            self.newlines();
+            self.expect(DEDENT)?;
+        } else {
+            self.expression()?;
+            self.expect(NEWLINE)?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn relationship_parameter(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.relationship_parameter_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.relationship_parameter_hb())
+    }
+    fn relationship_parameter_hb(&mut self) -> R {
+        self.enter(RULE_relationshipParameter);
+        self.field_name()?;
+        self.expect(COLON)?;
+        self.identifier()?;
+        self.exit();
+        Ok(())
+    }
+
+    // ---- modules --------------------------------------------------------
+    fn module_statement(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.module_statement_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.module_statement_hb())
+    }
+    fn module_statement_hb(&mut self) -> R {
+        self.enter(RULE_moduleStatement);
+        if self.la(1) == EXPORT {
+            self.export_statement()?;
+        } else {
+            self.import_statement()?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn import_statement(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.import_statement_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.import_statement_hb())
+    }
+    fn import_statement_hb(&mut self) -> R {
+        self.enter(RULE_importStatement);
+        self.choose(3, |p, k| {
+            if k == 0 {
+                p.expect(IMPORT)?;
+                p.import_target()?;
+                p.expect(COLON)?;
+                p.block_open()?;
+                p.import_body()?;
+                p.expect(DEDENT)
+            } else {
+                p.expect(FROM)?;
+                p.import_target()?;
+                p.expect(IMPORT)?;
+                if k == 2 {
+                    p.expect(LPAREN)?;
+                }
+                p.import_item(false)?;
+                while p.is(COMMA) && !(k == 2 && p.la(2) == RPAREN) {
+                    if k == 2 && !DECL_KINDS.has(p.la(2)) {
+                        // ANTLR decides `(COMMA item)* COMMA? RPAREN` on two tokens.
+                        let start = p.pos;
+                        return p.no_viable(start, start + 1, TS::of(&[COMMA, RPAREN]));
+                    }
+                    p.tok();
+                    p.import_item(false)?;
+                }
+                if k == 2 {
+                    p.opt(COMMA);
+                    p.expect(RPAREN)?;
+                }
+                p.expect(NEWLINE)
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn import_body(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.module_body(RULE_importBody);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.module_body(RULE_importBody))
+    }
+    fn export_body(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.module_body(RULE_exportBody);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.module_body(RULE_exportBody))
+    }
+    /// importBody / exportBody: `NEWLINE* item (item | NEWLINE)*`.
+    fn module_body(&mut self, rule: u16) -> R {
+        let item = |p: &mut P<'a>| {
+            if rule == RULE_importBody {
+                p.import_item(true)
+            } else {
+                p.export_item(true)
+            }
+        };
+        self.enter(rule);
+        self.body_newlines(DECL_KINDS)?;
+        item(self)?;
+        loop {
+            if self.is(NEWLINE) {
+                self.tok();
+            } else if self.is_in(DECL_KINDS) {
+                item(self)?;
+            } else {
+                break;
+            }
+        }
+        self.exit();
+        Ok(())
+    }
+    fn import_target(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.import_target_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.import_target_hb())
+    }
+    fn import_target_hb(&mut self) -> R {
+        self.enter(RULE_importTarget);
+        self.expect(STRING)?;
+        self.exit();
+        Ok(())
+    }
+    fn import_item(&mut self, body: bool) -> R {
+        let d = self.stack.len();
+        let r = self.import_item_hb(body);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.import_item_hb(body))
+    }
+    fn import_item_hb(&mut self, body: bool) -> R {
+        self.enter(RULE_importItem);
+        self.module_declaration_kind()?;
+        self.identifier()?;
+        if self.is(AS) {
+            self.tok();
+            self.identifier()?;
+        }
+        if self.item_newline(body, true) {
+            self.tok();
+        }
+        self.exit();
+        Ok(())
+    }
+    /// The `NEWLINE?` ending an import or export item. ANTLR's SLL prediction chases
+    /// every caller of the item (the block form too), so on a one-line statement it
+    /// keeps the NEWLINE unless the next line can still begin a declaration: when
+    /// both readings fail on the same token it takes the first alternative.
+    fn item_newline(&mut self, body: bool, import: bool) -> bool {
+        if !self.is(NEWLINE) {
+            return false;
+        }
+        let next = self.la(2);
+        if body || matches!(next, NEWLINE | COMMA | RPAREN) {
+            return true;
+        }
+        if !DECL_KINDS.has(next) {
+            return !(matches!(next, EOF | DEDENT | CONSTANT_NAME) || DECLARATION.has(next));
+        }
+        // `kind name` reads both as a block item and as a declaration.
+        if !IDENT.has(self.la(3)) {
+            return true;
+        }
+        let item = if import {
+            TS::of(&[AS, NEWLINE, DEDENT])
+        } else {
+            TS::of(&[NEWLINE, DEDENT])
+        };
+        let declaration = match next {
+            TYPE => TS::of(&[ASSIGN]),
+            ENUM => IDENT.union(TS::of(&[COLON])),
+            SOURCE => TS::of(&[COLON, IS, ASSIGN]),
+            QUERY | RELATIONSHIP => TS::of(&[COLON, LPAREN]),
+            DEF => TS::of(&[LPAREN]),
+            _ => TS::of(&[COLON]),
+        };
+        // shortcut: a fourth token both readings accept (`enum E def ...`) counts as
+        // viable without looking further; model deeper if a mutant needs it.
+        !(item.union(DECL_KINDS).union(declaration).has(self.la(4)))
+    }
+    fn module_declaration_kind(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.module_declaration_kind_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.module_declaration_kind_hb())
+    }
+    fn module_declaration_kind_hb(&mut self) -> R {
+        self.enter(RULE_moduleDeclarationKind);
+        self.expect_in(DECL_KINDS)?;
+        self.exit();
+        Ok(())
+    }
+    fn export_statement(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.export_statement_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.export_statement_hb())
+    }
+    fn export_statement_hb(&mut self) -> R {
+        self.enter(RULE_exportStatement);
+        self.choose(3, |p, k| {
+            p.expect(EXPORT)?;
+            if k == 0 {
+                p.expect(COLON)?;
+                p.block_open()?;
+                p.export_body()?;
+                p.expect(DEDENT)
+            } else {
+                if k == 2 {
+                    p.expect(LPAREN)?;
+                }
+                p.export_item(false)?;
+                while p.is(COMMA) && !(k == 2 && p.la(2) == RPAREN) {
+                    if k == 2 && !DECL_KINDS.has(p.la(2)) {
+                        // ANTLR decides `(COMMA item)* COMMA? RPAREN` on two tokens.
+                        let start = p.pos;
+                        return p.no_viable(start, start + 1, TS::of(&[COMMA, RPAREN]));
+                    }
+                    p.tok();
+                    p.export_item(false)?;
+                }
+                if k == 2 {
+                    p.opt(COMMA);
+                    p.expect(RPAREN)?;
+                }
+                p.expect(NEWLINE)
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn export_item(&mut self, body: bool) -> R {
+        let d = self.stack.len();
+        let r = self.export_item_hb(body);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.export_item_hb(body))
+    }
+    fn export_item_hb(&mut self, body: bool) -> R {
+        self.enter(RULE_exportItem);
+        self.module_declaration_kind()?;
+        self.identifier()?;
+        if self.item_newline(body, false) {
+            self.tok();
+        }
+        self.exit();
+        Ok(())
+    }
+
+    // ---- types ------------------------------------------------------------
+    fn type_definition(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.type_definition_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.type_definition_hb())
+    }
+    fn type_definition_hb(&mut self) -> R {
+        self.enter(RULE_typeDefinition);
+        self.choose(3, |p, k| {
+            p.expect(TYPE)?;
+            p.identifier()?;
+            p.expect(ASSIGN)?;
+            p.type_expression()?;
+            match k {
+                0 => p.expect(NEWLINE),
+                1 => {
+                    p.expect(ENSURE)?;
+                    p.expression()?;
+                    p.expect(NEWLINE)
+                }
+                _ => {
+                    p.expect(COLON)?;
+                    p.block_open()?;
+                    p.framed(Self::type_body_hb)?;
+                    p.expect(DEDENT)
+                }
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn type_body_hb(&mut self) -> R {
+        self.enter(RULE_typeBody);
+        let mut n = 0;
+        loop {
+            if self.is(ENSURE) {
+                self.framed(|p| {
+                    p.enter(RULE_ensureClause);
+                    p.tok();
+                    p.expression()?;
+                    p.expect(NEWLINE)?;
+                    p.exit();
+                    Ok(())
+                })?;
+            } else if self.is(NEWLINE) {
+                self.tok();
+            } else if n == 0 {
+                return self.mismatch();
+            } else {
+                break;
+            }
+            n += 1;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn type_expression(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.type_expression_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.type_expression_hb())
+    }
+    fn type_expression_hb(&mut self) -> R {
+        self.enter(RULE_typeExpression);
+        self.enter(RULE_typeReference);
+        self.identifier()?;
+        if self.is(LPAREN) {
+            self.type_arguments()?;
+        }
+        self.exit();
+        if self.is_in(TS::of(&[NULLABLE, PIPE, NOT])) {
+            self.enter(RULE_nullabilityModifier);
+            match self.la(1) {
+                NULLABLE => self.tok(),
+                PIPE => {
+                    self.tok();
+                    self.expect(NONE)?;
+                }
+                _ => {
+                    self.tok();
+                    self.expect(NULL)?;
+                }
+            }
+            self.exit();
+        }
+        self.exit();
+        Ok(())
+    }
+    fn type_arguments(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.type_arguments_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.type_arguments_hb())
+    }
+    fn type_arguments_hb(&mut self) -> R {
+        self.enter(RULE_typeArguments);
+        self.tok();
+        if !self.is(RPAREN) {
+            self.type_argument()?;
+            while self.list_next(EXPR, RPAREN)? {
+                self.tok();
+                self.type_argument()?;
+            }
+            self.opt(COMMA);
+        }
+        self.expect(RPAREN)?;
+        self.exit();
+        Ok(())
+    }
+    fn type_argument(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.type_argument_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.type_argument_hb())
+    }
+    fn type_argument_hb(&mut self) -> R {
+        self.enter(RULE_typeArgument);
+        if IDENT.has(self.la(1)) && self.la(2) == ASSIGN {
+            self.enter(RULE_typeArgumentName);
+            self.identifier()?;
+            self.exit();
+            self.tok();
+            self.expression()?;
+        } else {
+            self.expression()?;
+        }
+        self.exit();
+        Ok(())
+    }
+
+    fn enum_definition(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.enum_definition_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.enum_definition_hb())
+    }
+    fn enum_definition_hb(&mut self) -> R {
+        self.enter(RULE_enumDefinition);
+        self.choose(2, |p, k| {
+            p.expect(ENUM)?;
+            p.identifier()?;
+            if k == 0 {
+                p.expect(COLON)?;
+                p.block_open()?;
+                p.enum_body()?;
+                p.expect(DEDENT)
+            } else {
+                p.opt(COLON);
+                p.enum_line()?;
+                if p.is(INDENT) {
+                    p.tok();
+                    p.enum_body()?;
+                    p.expect(DEDENT)?;
+                }
+                Ok(())
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn enum_body(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.enum_body_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.enum_body_hb())
+    }
+    fn enum_body_hb(&mut self) -> R {
+        self.enter(RULE_enumBody);
+        let mut n = 0;
+        loop {
+            if self.is(NEWLINE) {
+                self.tok();
+            } else if self.is_in(IDENT) {
+                self.enum_line()?;
+            } else if n == 0 {
+                return self.mismatch();
+            } else {
+                break;
+            }
+            n += 1;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn enum_line(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.enum_line_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.enum_line_hb())
+    }
+    fn enum_line_hb(&mut self) -> R {
+        self.enter(RULE_enumLine);
+        self.identifier()?;
+        while self.is(COMMA) && self.la(2) != NEWLINE {
+            if !IDENT.has(self.la(2)) {
+                // ANTLR decides `(COMMA identifier)* COMMA? NEWLINE` on two tokens.
+                let start = self.pos;
+                return self.no_viable(start, start + 1, TS::of(&[COMMA, NEWLINE]));
+            }
+            self.tok();
+            self.identifier()?;
+        }
+        self.opt(COMMA);
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+
+    fn parameter_list(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.parameter_list_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.parameter_list_hb())
+    }
+    fn parameter_list_hb(&mut self) -> R {
+        self.enter(RULE_parameterList);
+        self.parameter()?;
+        // When both continuations fail, ANTLR takes the one that already ended the
+        // decision's rule (the trailing comma), so iterate only before a name.
+        while self.is(COMMA) && NAME.has(self.la(2)) {
+            self.tok();
+            self.parameter()?;
+        }
+        self.opt(COMMA);
+        self.exit();
+        Ok(())
+    }
+    fn parameter(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.parameter_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.parameter_hb())
+    }
+    fn parameter_hb(&mut self) -> R {
+        self.enter(RULE_parameter);
+        self.field_name()?;
+        self.expect(COLON)?;
+        self.type_expression()?;
+        self.exit();
+        Ok(())
+    }
+    fn signature(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.signature_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.signature_hb())
+    }
+    fn signature_hb(&mut self) -> R {
+        // identifier LPAREN parameterList? RPAREN ARROW typeExpression COLON
+        self.identifier()?;
+        self.expect(LPAREN)?;
+        if self.is_in(NAME) {
+            self.parameter_list()?;
+        }
+        self.expect(RPAREN)?;
+        self.expect(ARROW)?;
+        self.type_expression()?;
+        self.expect(COLON)
+    }
+    /// constraintDefinition / deriveDefinition: one alternative with an inner block choice.
+    fn body_definition(&mut self, rule: u16, body: u16) -> R {
+        let d = self.stack.len();
+        let r = self.body_definition_hb(rule, body);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.body_definition_hb(rule, body))
+    }
+    fn body_definition_hb(&mut self, rule: u16, body: u16) -> R {
+        self.enter(rule);
+        self.tok();
+        self.signature()?;
+        if self.is(NEWLINE) {
+            self.block_open()?;
+            self.body(body)?;
+            self.expect(DEDENT)?;
+        } else {
+            self.expect(RETURN)?;
+            self.expression()?;
+            self.expect(NEWLINE)?;
+        }
+        self.exit();
+        Ok(())
+    }
+    /// constraintBody / deriveBody (`NEWLINE* RETURN? expression NEWLINE NEWLINE*`) and
+    /// functionBody (`RETURN` required), each recovering in its own frame.
+    fn body(&mut self, rule: u16) -> R {
+        let d = self.stack.len();
+        let r = self.body_hb(rule);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.body_hb(rule))
+    }
+    fn body_hb(&mut self, rule: u16) -> R {
+        self.enter(rule);
+        self.body_newlines(if rule == RULE_functionBody {
+            TS::of(&[RETURN])
+        } else {
+            EXPR.union(TS::of(&[RETURN]))
+        })?;
+        if rule == RULE_functionBody {
+            self.expect(RETURN)?;
+            self.expression()?;
+            self.expect(NEWLINE)?;
+        } else if self.is(RETURN) {
+            // `RETURN?`: the keyword or the name `return` (a call `return(a, b)`).
+            self.word_tail = !self.fast;
+            self.choose(2, |p, k| {
+                if k == 0 {
+                    p.tok();
+                }
+                p.expression()?;
+                p.expect(NEWLINE)
+            })?;
+        } else {
+            self.expression()?;
+            self.expect(NEWLINE)?;
+        }
+        self.newlines();
+        self.exit();
+        Ok(())
+    }
+    fn function_definition(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.function_definition_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.function_definition_hb())
+    }
+    fn function_definition_hb(&mut self) -> R {
+        self.enter(RULE_functionDefinition);
+        self.choose(2, |p, k| {
+            p.expect(DEF)?;
+            p.signature()?;
+            if k == 0 {
+                p.block_open()?;
+                p.body(RULE_functionBody)?;
+                p.expect(DEDENT)
+            } else {
+                p.expect(RETURN)?;
+                p.expression()?;
+                p.expect(NEWLINE)
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+
+    // ---- shapes -----------------------------------------------------------
+    fn shape_definition(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.shape_definition_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.shape_definition_hb())
+    }
+    fn shape_definition_hb(&mut self) -> R {
+        self.enter(RULE_shapeDefinition);
+        self.tok();
+        self.identifier()?;
+        self.expect(COLON)?;
+        self.block_open()?;
+        self.framed(|p| {
+            p.enter(RULE_shapeBody);
+            p.body_newlines(NAME)?;
+            p.shape_item()?;
+            loop {
+                if p.is(NEWLINE) {
+                    p.tok();
+                } else if p.is_in(NAME) {
+                    p.shape_item()?;
+                } else {
+                    break;
+                }
+            }
+            p.exit();
+            Ok(())
+        })?;
+        self.expect(DEDENT)?;
+        self.exit();
+        Ok(())
+    }
+    fn shape_item(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.shape_item_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.shape_item_hb())
+    }
+    fn shape_item_hb(&mut self) -> R {
+        self.enter(RULE_shapeItem);
+        let start = self.pos;
+        let saved = self.fail.take();
+        let r = self.choose(4, |p, k| match k {
+            0 => p.field_definition(),
+            1 => p.check_definition(),
+            2 => p.unique_definition(RULE_uniqueDefinition, UNIQUE),
+            _ => p.unique_definition(RULE_indexDefinition, INDEX),
+        });
+        if r.is_err() && !self.fast && self.predicting == 0 && !self.abort {
+            // _PiettoSimulator: a name followed by neither ':' nor '=' is predicted a field.
+            if let Some(f) = &self.fail
+                && f.kind == FailKind::NoViable
+                && f.start == start
+                && f.at == start + 1
+                && IDENT.has(self.t[start].ty)
+            {
+                self.fail = saved;
+                self.pos = start;
+                self.field_definition()?;
+                self.exit();
+                return Ok(());
+            }
+        }
+        if self.fail.is_none() {
+            self.fail = saved;
+        }
+        r?;
+        self.exit();
+        Ok(())
+    }
+    fn field_definition(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.field_definition_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.field_definition_hb())
+    }
+    fn field_definition_hb(&mut self) -> R {
+        self.enter(RULE_fieldDefinition);
+        self.field_name()?;
+        self.expect(COLON)?;
+        self.type_expression()?;
+        if self.is(DERIVE) {
+            self.enter(RULE_fieldDeriveClause);
+            self.tok();
+            self.expression()?;
+            self.exit();
+        }
+        loop {
+            if self.is(AT) {
+                self.enter(RULE_fieldModifier);
+                self.enter(RULE_annotation);
+                self.tok();
+                self.identifier()?;
+                self.exit();
+                self.exit();
+            } else if self.is(ENSURE) {
+                self.enter(RULE_fieldModifier);
+                self.enter(RULE_fieldEnsureClause);
+                self.tok();
+                self.expression()?;
+                self.exit();
+                self.exit();
+            } else {
+                break;
+            }
+        }
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+    fn check_definition(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.check_definition_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.check_definition_hb())
+    }
+    fn check_definition_hb(&mut self) -> R {
+        self.enter(RULE_checkDefinition);
+        if self.la(1) == CHECK {
+            self.tok();
+            self.identifier()?;
+            self.expect(COLON)?;
+            self.predicate_suite()?;
+        } else {
+            self.identifier()?;
+            self.expect(ASSIGN)?;
+            self.expect(CHECK)?;
+            self.expect(LPAREN)?;
+            self.expression()?;
+            self.expect(RPAREN)?;
+            self.expect(NEWLINE)?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn field_names(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.field_names_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.field_names_hb())
+    }
+    fn field_names_hb(&mut self) -> R {
+        self.field_name()?;
+        while self.is(COMMA) {
+            self.tok();
+            self.field_name()?;
+        }
+        Ok(())
+    }
+    fn unique_definition(&mut self, rule: u16, word: u16) -> R {
+        let d = self.stack.len();
+        let r = self.unique_definition_hb(rule, word);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| {
+            p.unique_definition_hb(rule, word)
+        })
+    }
+    fn unique_definition_hb(&mut self, rule: u16, word: u16) -> R {
+        self.enter(rule);
+        if self.la(1) == word {
+            self.tok();
+            self.identifier()?;
+            self.expect(ON)?;
+            self.field_names()?;
+        } else {
+            self.identifier()?;
+            self.expect(ASSIGN)?;
+            self.expect(word)?;
+            self.expect(LPAREN)?;
+            self.field_names()?;
+            self.expect(RPAREN)?;
+        }
+        if word == INDEX && self.is(WHEN) {
+            self.tok();
+            self.expression()?;
+        }
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+    fn source_definition(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.source_definition_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.source_definition_hb())
+    }
+    fn source_definition_hb(&mut self) -> R {
+        self.enter(RULE_sourceDefinition);
+        self.tok();
+        self.identifier()?;
+        if self.is(COLON) {
+            self.tok();
+            self.identifier()?;
+        }
+        self.expect_in(TS::of(&[IS, ASSIGN]))?;
+        self.expression()?;
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+
+    // ---- relations ----------------------------------------------------------
+    fn relation_definition(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.relation_definition_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.relation_definition_hb())
+    }
+    fn relation_definition_hb(&mut self) -> R {
+        let table = self.la(1) == TABLE;
+        self.enter(if table {
+            RULE_tableDefinition
+        } else {
+            RULE_queryDefinition
+        });
+        self.tok();
+        if table {
+            self.identifier()?;
+        } else {
+            self.query_header()?;
+        }
+        self.expect(COLON)?;
+        self.block_open()?;
+        loop {
+            if self.la(1) != LET {
+                self.relation_body()?;
+                self.expect(DEDENT)?;
+                break;
+            }
+            // letRelationDefinition* : another relation let, or the body's own lets.
+            let k = self.choose(2, |p, k| {
+                if k == 0 {
+                    p.let_relation_definition()
+                } else {
+                    p.relation_body()?;
+                    p.expect(DEDENT)
+                }
+            })?;
+            if k == 1 {
+                break;
+            }
+        }
+        self.exit();
+        Ok(())
+    }
+    fn query_header(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.query_header_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.query_header_hb())
+    }
+    fn query_header_hb(&mut self) -> R {
+        self.enter(RULE_queryHeader);
+        self.identifier()?;
+        if self.is(LPAREN) {
+            self.tok();
+            self.parameter_list()?;
+            self.expect(RPAREN)?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn relation_body(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.relation_body_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.relation_body_hb())
+    }
+    fn relation_body_hb(&mut self) -> R {
+        if !self.is_in(TS::of(&[LET, FROM, UNION, INTERSECT, EXCEPT, VALUES])) {
+            return self.mismatch();
+        }
+        if self.is_in(TS::of(&[UNION, INTERSECT, EXCEPT])) {
+            self.set_operation_body()
+        } else if self.is(VALUES) {
+            self.values_body()
+        } else {
+            self.table_body()
+        }
+    }
+    fn let_relation_definition(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.let_relation_definition_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.let_relation_definition_hb())
+    }
+    fn let_relation_definition_hb(&mut self) -> R {
+        self.enter(RULE_letRelationDefinition);
+        self.expect(LET)?;
+        self.identifier()?;
+        self.expect(COLON)?;
+        self.block_open()?;
+        while self.is(CAPTURE) {
+            self.framed(|p| {
+                p.enter(RULE_captureClause);
+                p.expect(CAPTURE)?;
+                p.identifier()?;
+                p.expect(NEWLINE)?;
+                p.exit();
+                Ok(())
+            })?;
+            self.newlines();
+        }
+        self.relation_body()?;
+        self.expect(DEDENT)?;
+        self.exit();
+        Ok(())
+    }
+    fn values_body(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.values_body_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.values_body_hb())
+    }
+    fn values_body_hb(&mut self) -> R {
+        self.enter(RULE_valuesBody);
+        self.tok();
+        self.expect(LPAREN)?;
+        self.parameter_list()?;
+        self.expect(RPAREN)?;
+        if self.is(COLON) {
+            self.tok();
+            self.block_open()?;
+            self.values_row()?;
+            loop {
+                if self.is(NEWLINE) {
+                    self.tok();
+                } else if self.is_in(EXPR) {
+                    self.values_row()?;
+                } else {
+                    break;
+                }
+            }
+            self.expect(DEDENT)?;
+        } else {
+            self.expect(NEWLINE)?;
+            self.newlines();
+        }
+        self.exit();
+        Ok(())
+    }
+    fn values_row(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.values_row_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.values_row_hb())
+    }
+    fn values_row_hb(&mut self) -> R {
+        self.enter(RULE_valuesRow);
+        self.expression()?;
+        while self.is(COMMA) {
+            self.tok();
+            self.expression()?;
+        }
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+    fn set_operation_body(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.set_operation_body_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.set_operation_body_hb())
+    }
+    fn set_operation_body_hb(&mut self) -> R {
+        self.enter(RULE_setOperationBody);
+        self.choose(2, |p, k| {
+            p.enter(RULE_setOperationKind);
+            p.expect_in(TS::of(&[UNION, INTERSECT, EXCEPT]))?;
+            p.exit();
+            if p.is_in(TS::of(&[ALL, DISTINCT])) {
+                if p.la(2) == COLON || IDENT.has(p.la(2)) {
+                    p.enter(RULE_setQuantifier);
+                    p.tok();
+                    p.exit();
+                } else {
+                    // The quantifier reading lives one token longer.
+                    p.path_dies_at(p.pos + 1);
+                }
+            }
+            if k == 0 {
+                p.expect(COLON)?;
+                p.block_open()?;
+                p.set_operand()?;
+                loop {
+                    if p.is(NEWLINE) {
+                        p.tok();
+                    } else if p.is(FROM) {
+                        p.set_operand()?;
+                    } else {
+                        break;
+                    }
+                }
+                p.expect(DEDENT)
+            } else {
+                p.identifier()?;
+                if !p.is(COMMA) && !p.err_mode && p.la(2) != COMMA {
+                    // `(COMMA identifier)+` opens with a sync, which never conjures the COMMA.
+                    return p.mismatch();
+                }
+                p.expect(COMMA)?;
+                p.identifier()?;
+                while p.is(COMMA) {
+                    p.tok();
+                    p.identifier()?;
+                }
+                p.expect(NEWLINE)?;
+                p.newlines();
+                Ok(())
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn set_operand(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.set_operand_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.set_operand_hb())
+    }
+    fn set_operand_hb(&mut self) -> R {
+        self.enter(RULE_setOperand);
+        self.expect(FROM)?;
+        self.identifier()?;
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+
+    fn table_body(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.table_body_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.table_body_hb())
+    }
+    fn table_body_hb(&mut self) -> R {
+        self.enter(RULE_tableBody);
+        while self.is(LET) {
+            self.query_let_declaration()?;
+            self.newlines();
+        }
+        if !self.is(FROM) && !self.err_mode {
+            return self.mismatch();
+        }
+        // In error-recovery mode the sync does nothing: fromClause's match recovers.
+        self.from_clause()?;
+        self.newlines();
+        loop {
+            let a = self.la(1);
+            self.note(TS::of(&[LET, WINDOW, WHERE, ASOF]).union(JOIN_KINDS));
+            if a == LET {
+                // (relationStep NEWLINE*)* or the `let:` clause after the steps.
+                let k = self.choose(2, |p, k| {
+                    if k == 0 {
+                        p.relation_step()
+                    } else {
+                        p.table_body_rest()
+                    }
+                })?;
+                if k == 1 {
+                    self.exit();
+                    return Ok(());
+                }
+                self.newlines();
+                continue;
+            }
+            let step = matches!(a, WINDOW | WHERE | ASOF) || JOIN_KINDS.has(a);
+            if !step {
+                break;
+            }
+            self.relation_step()?;
+            self.newlines();
+        }
+        self.table_body_rest()?;
+        self.exit();
+        Ok(())
+    }
+    /// tableBody after its relation steps: `(letClause ...)? (groupByClause ...)? selectClause ...`.
+    fn table_body_rest(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.table_body_rest_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.table_body_rest_hb())
+    }
+    fn table_body_rest_hb(&mut self) -> R {
+        if self.is(LET) {
+            self.let_clause()?;
+            self.newlines();
+            if self.is(WHERE) {
+                self.where_clause()?;
+                self.newlines();
+            }
+        }
+        if self.is(GROUP) {
+            self.group_by_clause()?;
+            self.newlines();
+        }
+        if !self.is(SELECT) {
+            return self.mismatch();
+        }
+        self.select_clause()?;
+        self.newlines();
+        while self.is_in(TS::of(&[WINDOW, LET])) {
+            self.named_window_declaration()?;
+            self.newlines();
+        }
+        if self.is_in(TS::of(&[SATISFYING, HAVING])) {
+            self.satisfying_clause()?;
+            self.newlines();
+        }
+        if self.is(QUALIFY) {
+            self.qualify_clause()?;
+            self.newlines();
+        }
+        if self.is(ORDER) {
+            self.order_by_clause()?;
+            self.newlines();
+        }
+        if self.is(LIMIT) {
+            self.enter(RULE_limitClause);
+            self.tok();
+            self.expression()?;
+            self.expect(NEWLINE)?;
+            self.exit();
+            self.newlines();
+        }
+        Ok(())
+    }
+    fn relation_step(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.relation_step_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.relation_step_hb())
+    }
+    fn relation_step_hb(&mut self) -> R {
+        self.enter(RULE_relationStep);
+        self.choose(4, |p, k| match k {
+            0 => p.query_let_declaration(),
+            1 => p.named_window_declaration(),
+            2 => p.where_clause(),
+            _ => p.join_clause(),
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn query_let_declaration(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.query_let_declaration_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.query_let_declaration_hb())
+    }
+    fn query_let_declaration_hb(&mut self) -> R {
+        self.enter(RULE_queryLetDeclaration);
+        self.expect(LET)?;
+        self.field_name()?;
+        self.expect(ASSIGN)?;
+        self.expression()?;
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+    fn from_clause(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.from_clause_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.from_clause_hb())
+    }
+    fn from_clause_hb(&mut self) -> R {
+        self.enter(RULE_fromClause);
+        self.expect(FROM)?;
+        self.identifier()?;
+        if self.is(NEWLINE) {
+            self.tok();
+        } else if self.is(LPAREN) {
+            self.call_suffix()?;
+            self.expect(AS)?;
+            self.identifier()?;
+            self.expect(NEWLINE)?;
+        } else {
+            return self.mismatch();
+        }
+        self.exit();
+        Ok(())
+    }
+    fn join_kind(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.join_kind_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.join_kind_hb())
+    }
+    fn join_kind_hb(&mut self) -> R {
+        self.enter(RULE_joinKind);
+        self.expect_in(JOIN_KINDS)?;
+        self.exit();
+        Ok(())
+    }
+    fn join_clause(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.join_clause_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.join_clause_hb())
+    }
+    fn join_clause_hb(&mut self) -> R {
+        self.enter(RULE_joinClause);
+        self.choose(5, |p, k| {
+            if k == 4 {
+                p.expect(ASOF)?;
+            }
+            p.join_kind()?;
+            p.expect(JOIN)?;
+            p.identifier()?;
+            match k {
+                0..=2 => {
+                    p.expect(AS)?;
+                    p.identifier()?;
+                    if k == 1 {
+                        return p.expect(NEWLINE);
+                    }
+                    p.expect(COLON)?;
+                    if k == 0 {
+                        p.block_open()?;
+                        p.join_body()?;
+                        p.expect(DEDENT)
+                    } else {
+                        p.join_inline_step()
+                    }
+                }
+                _ => {
+                    if p.is(ON) {
+                        p.tok();
+                        p.expression()?;
+                    }
+                    p.expect(NEWLINE)
+                }
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn join_inline_step(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.join_inline_step_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.join_inline_step_hb())
+    }
+    fn join_inline_step_hb(&mut self) -> R {
+        self.enter(RULE_joinInlineStep);
+        if self.is(FROM) {
+            self.tok();
+            self.identifier()?;
+            self.expect(NEWLINE)?;
+        } else if self.is(VIA) {
+            self.join_traversal_step()?;
+        } else if self.is(ON) {
+            self.join_on_clause()?;
+        } else {
+            return self.no_viable_here(TS::of(&[FROM, VIA, ON]));
+        }
+        self.exit();
+        Ok(())
+    }
+    fn join_body(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.join_body_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.join_body_hb())
+    }
+    fn join_body_hb(&mut self) -> R {
+        self.enter(RULE_joinBody);
+        self.newlines();
+        if self.is(FROM) {
+            self.tok();
+            self.identifier()?;
+            self.expect(NEWLINE)?;
+            self.newlines();
+        }
+        while self.is(VIA) {
+            self.join_traversal_step()?;
+            self.newlines();
+        }
+        if self.is(ON) {
+            self.join_on_clause()?;
+            self.newlines();
+        }
+        self.exit();
+        Ok(())
+    }
+    fn join_traversal_step(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.join_traversal_step_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.join_traversal_step_hb())
+    }
+    fn join_traversal_step_hb(&mut self) -> R {
+        self.enter(RULE_joinTraversalStep);
+        self.tok();
+        self.identifier()?;
+        if self.is(COLON) {
+            self.tok();
+            self.identifier()?;
+            self.expect(ARROW)?;
+            self.identifier()?;
+        }
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+    fn join_on_clause(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.join_on_clause_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.join_on_clause_hb())
+    }
+    fn join_on_clause_hb(&mut self) -> R {
+        self.enter(RULE_joinOnClause);
+        self.tok();
+        self.expression()?;
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+
+    /// One alternative of a list clause: `WORDS DISTINCT? COLON NEWLINE block` (k = 0)
+    /// or `WORDS DISTINCT? COLON? line (INDENT block DEDENT)?` (k = 1).
+    fn list_alt(
+        &mut self,
+        k: usize,
+        words: &[u16],
+        distinct: bool,
+        colon_required: bool,
+        body_rule: u16,
+        line: fn(&mut P<'a>) -> R,
+        line_first: TS,
+    ) -> R {
+        let d = self.stack.len();
+        let r = self.list_alt_hb(
+            k,
+            words,
+            distinct,
+            colon_required,
+            body_rule,
+            line,
+            line_first,
+        );
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| {
+            p.list_alt_hb(
+                k,
+                words,
+                distinct,
+                colon_required,
+                body_rule,
+                line,
+                line_first,
+            )
+        })
+    }
+    fn list_alt_hb(
+        &mut self,
+        k: usize,
+        words: &[u16],
+        distinct: bool,
+        colon_required: bool,
+        body_rule: u16,
+        line: fn(&mut P<'a>) -> R,
+        line_first: TS,
+    ) -> R {
+        for &w in words {
+            self.expect(w)?;
+        }
+        let rest =
+            move |p: &mut P<'a>| p.list_alt_rest(k, colon_required, body_rule, line, line_first);
+        if distinct && self.is(DISTINCT) {
+            // `DISTINCT?`: the keyword or the name `distinct` (a call `distinct(a, b)`).
+            self.word_tail = !self.fast;
+            self.choose(2, |p, j| {
+                if j == 0 {
+                    p.tok();
+                }
+                rest(p)
+            })?;
+            return Ok(());
+        }
+        rest(self)
+    }
+    fn list_alt_rest(
+        &mut self,
+        k: usize,
+        colon_required: bool,
+        body_rule: u16,
+        line: fn(&mut P<'a>) -> R,
+        line_first: TS,
+    ) -> R {
+        if k == 0 {
+            self.expect(COLON)?;
+            self.block_open()?;
+            self.list_body(body_rule, line, line_first)?;
+            self.expect(DEDENT)
+        } else {
+            if colon_required {
+                self.expect(COLON)?;
+            } else {
+                self.opt(COLON);
+            }
+            line(self)?;
+            if self.is(INDENT) && (body_rule != RULE_orderByBody || self.order_block_enters()) {
+                self.tok();
+                self.list_body(body_rule, line, line_first)?;
+                self.expect(DEDENT)?;
+            }
+            Ok(())
+        }
+    }
+    /// `(INDENT orderByBody DEDENT)?` after a one-line `order by`: SLL also reads on
+    /// past the clause, which can end a window item on a select header line, into that
+    /// line's `(INDENT selectBody DEDENT)?`; a block that fails no later than that
+    /// reading is skipped (the reading dies last or ended the rule).
+    fn order_block_enters(&mut self) -> bool {
+        if self.predicting > 0 {
+            return true;
+        }
+        let m = self.mark();
+        let outer_far = self.spec_far;
+        self.spec += 1;
+        self.predicting += 1;
+        let reach = |p: &mut Self, select: bool| {
+            p.spec_far = 0;
+            p.tok();
+            let r = if select {
+                p.list_body(RULE_selectBody, P::select_line, EXPR)
+            } else {
+                p.list_body(RULE_orderByBody, P::order_by_line, EXPR)
+                    .and_then(|()| p.expect(DEDENT))
+            };
+            let at = if r.is_ok() {
+                usize::MAX
+            } else {
+                p.spec_fail.max(p.spec_far)
+            };
+            p.reset(&m);
+            at
+        };
+        let block = reach(self, false);
+        let select = reach(self, true);
+        self.predicting -= 1;
+        self.spec -= 1;
+        self.spec_far = outer_far;
+        block == usize::MAX || block > select
+    }
+    fn list_body(&mut self, body_rule: u16, line: fn(&mut P<'a>) -> R, line_first: TS) -> R {
+        let d = self.stack.len();
+        let r = self.list_body_hb(body_rule, line, line_first);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| {
+            p.list_body_hb(body_rule, line, line_first)
+        })
+    }
+    fn list_body_hb(&mut self, body_rule: u16, line: fn(&mut P<'a>) -> R, line_first: TS) -> R {
+        self.enter(body_rule);
+        self.body_newlines(line_first)?;
+        line(self)?;
+        loop {
+            if self.is(NEWLINE) {
+                self.tok();
+            } else if self.is_in(line_first) {
+                line(self)?;
+            } else {
+                break;
+            }
+        }
+        self.exit();
+        Ok(())
+    }
+    fn let_clause(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.let_clause_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.let_clause_hb())
+    }
+    fn let_clause_hb(&mut self) -> R {
+        self.enter(RULE_letClause);
+        self.choose(2, |p, k| {
+            p.list_alt(k, &[LET], false, true, RULE_letBody, P::let_line, NAME)
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn let_line(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.let_line_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.let_line_hb())
+    }
+    fn let_line_hb(&mut self) -> R {
+        self.enter(RULE_letLine);
+        self.let_binding()?;
+        while self.list_next(NAME, NEWLINE)? {
+            self.tok();
+            self.let_binding()?;
+        }
+        self.opt(COMMA);
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+    fn let_binding(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.let_binding_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.let_binding_hb())
+    }
+    fn let_binding_hb(&mut self) -> R {
+        self.enter(RULE_letBinding);
+        self.field_name()?;
+        self.expect(ASSIGN)?;
+        self.expression()?;
+        self.exit();
+        Ok(())
+    }
+    fn where_clause(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.where_clause_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.where_clause_hb())
+    }
+    fn where_clause_hb(&mut self) -> R {
+        self.enter(RULE_whereClause);
+        self.choose(2, |p, k| {
+            p.expect(WHERE)?;
+            if k == 0 {
+                p.expression()?;
+                p.expect(NEWLINE)?;
+                if p.is(INDENT) {
+                    p.tok();
+                    p.predicate_body()?;
+                    p.expect(DEDENT)?;
+                }
+                Ok(())
+            } else {
+                p.expect(COLON)?;
+                p.predicate_suite()
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn predicate_suite(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.predicate_suite_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.predicate_suite_hb())
+    }
+    fn predicate_suite_hb(&mut self) -> R {
+        self.enter(RULE_predicateSuite);
+        if !self.is_in(EXPR.union(TS::of(&[NEWLINE, AND, OR]))) {
+            return self.no_viable_here(TS::EMPTY);
+        }
+        if self.is(NEWLINE) {
+            self.block_open()?;
+            self.predicate_body()?;
+            self.expect(DEDENT)?;
+        } else {
+            self.predicate_line()?;
+            if self.is(INDENT) {
+                self.tok();
+                self.predicate_body()?;
+                self.expect(DEDENT)?;
+            }
+        }
+        self.exit();
+        Ok(())
+    }
+    fn predicate_body(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.predicate_body_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.predicate_body_hb())
+    }
+    fn predicate_body_hb(&mut self) -> R {
+        self.list_body(
+            RULE_predicateBody,
+            P::predicate_line,
+            EXPR.union(TS::of(&[AND, OR])),
+        )
+    }
+    fn predicate_line(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.predicate_line_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.predicate_line_hb())
+    }
+    fn predicate_line_hb(&mut self) -> R {
+        self.enter(RULE_predicateLine);
+        if self.is_in(TS::of(&[AND, OR])) {
+            self.tok();
+        }
+        self.expression()?;
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+    fn group_by_clause(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.group_by_clause_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.group_by_clause_hb())
+    }
+    fn group_by_clause_hb(&mut self) -> R {
+        self.enter(RULE_groupByClause);
+        self.choose(2, |p, k| {
+            p.list_alt(
+                k,
+                &[GROUP, BY],
+                false,
+                false,
+                RULE_groupByBody,
+                P::group_by_line,
+                NAME.union(TS::of(&[NUMBER])),
+            )
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn group_by_line(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.group_by_line_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.group_by_line_hb())
+    }
+    fn group_by_line_hb(&mut self) -> R {
+        self.enter(RULE_groupByLine);
+        self.group_by_item()?;
+        while self.list_next(NAME.union(TS::of(&[NUMBER])), NEWLINE)? {
+            self.tok();
+            self.group_by_item()?;
+        }
+        self.opt(COMMA);
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+    fn group_by_item(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.group_by_item_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.group_by_item_hb())
+    }
+    fn group_by_item_hb(&mut self) -> R {
+        self.enter(RULE_groupByItem);
+        if self.is(NUMBER) {
+            self.tok();
+        } else if self.is_in(NAME) {
+            self.dotted_name()?;
+        } else {
+            return self.no_viable_here(NAME.union(TS::of(&[NUMBER])));
+        }
+        self.exit();
+        Ok(())
+    }
+    fn select_clause(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.select_clause_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.select_clause_hb())
+    }
+    fn select_clause_hb(&mut self) -> R {
+        self.enter(RULE_selectClause);
+        self.choose(2, |p, k| {
+            p.list_alt(
+                k,
+                &[SELECT],
+                true,
+                false,
+                RULE_selectBody,
+                P::select_line,
+                EXPR,
+            )
+        })?;
+        self.exit();
+        Ok(())
+    }
+    /// After `name =` at `at`: a dotted call whose `)` a window part follows.
+    fn window_call_at(&self, mut i: usize) -> bool {
+        let ty = |i: usize| if i < self.t.len() { self.t[i].ty } else { EOF };
+        if !NAME.has(ty(i)) {
+            return false;
+        }
+        i += 1;
+        while ty(i) == DOT && NAME.has(ty(i + 1)) {
+            i += 2;
+        }
+        if ty(i) != LPAREN {
+            return false;
+        }
+        let mut depth = 0i64;
+        while i < self.t.len() {
+            let k = ty(i);
+            depth += (k == LPAREN) as i64 - (k == RPAREN) as i64;
+            if depth == 0 {
+                return WINDOW_TAIL.has(ty(i + 1));
+            }
+            if is_layout_ty(k) {
+                return false;
+            }
+            i += 1;
+        }
+        false
+    }
+    fn select_line(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.select_line_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.select_line_hb())
+    }
+    fn select_line_hb(&mut self) -> R {
+        self.enter(RULE_selectLine);
+        self.choose(2, |p, k| {
+            if k == 0 {
+                if p.fast && !p.window_call_at(p.pos + 2) {
+                    return p.mismatch();
+                }
+                p.enter(RULE_selectWindowItem);
+                p.field_name()?;
+                p.expect(ASSIGN)?;
+                p.window_expression()?;
+                p.exit();
+                Ok(())
+            } else {
+                p.select_item()?;
+                while p.list_next(EXPR, NEWLINE)? {
+                    p.tok();
+                    p.select_item()?;
+                }
+                p.opt(COMMA);
+                p.expect(NEWLINE)
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn select_item(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.select_item_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.select_item_hb())
+    }
+    fn select_item_hb(&mut self) -> R {
+        self.enter(RULE_selectItem);
+        let collect = NAME.has(self.la(1))
+            && self.la(2) == ASSIGN
+            && self.la(3) == COLLECT
+            && IDENT.has(self.la(4));
+        if self.predicting == 0 && collect {
+            // ANTLR predicts `name = collect relation`; _PiettoSimulator keeps it only
+            // when the item ends there, else it is `name = expression`.
+            self.field_name()?;
+            self.expect(ASSIGN)?;
+            if matches!(self.la(3), COMMA | NEWLINE) {
+                self.expect(COLLECT)?;
+                self.identifier()?;
+            } else {
+                self.expression()?;
+            }
+            self.exit();
+            return Ok(());
+        }
+        self.choose(3, |p, k| match k {
+            0 => {
+                p.field_name()?;
+                p.expect(ASSIGN)?;
+                p.expect(COLLECT)?;
+                p.identifier()?;
+                p.follow(TS::of(&[COMMA, NEWLINE]))
+            }
+            1 => {
+                p.field_name()?;
+                p.expect(ASSIGN)?;
+                p.expression()?;
+                p.follow(TS::of(&[COMMA, NEWLINE]))
+            }
+            _ => {
+                p.expression()?;
+                p.follow(TS::of(&[COMMA, NEWLINE]))
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn window_expression(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.window_expression_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.window_expression_hb())
+    }
+    fn window_expression_hb(&mut self) -> R {
+        self.enter(RULE_windowExpression);
+        self.dotted_name()?;
+        self.call_suffix()?;
+        self.window_modifiers()?;
+        self.window_spec()?;
+        self.exit();
+        Ok(())
+    }
+    fn window_modifiers(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.window_modifiers_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.window_modifiers_hb())
+    }
+    fn window_modifiers_hb(&mut self) -> R {
+        // A window spec starts with WINDOW.
+        self.sync_block(TS::of(&[FROM, RESPECT, IGNORE, WINDOW]))?;
+        if self.is(FROM) {
+            self.enter(RULE_nthValueDirection);
+            self.tok();
+            self.expect_in(TS::of(&[FIRST, LAST]))?;
+            self.exit();
+        }
+        self.sync_block(TS::of(&[RESPECT, IGNORE, WINDOW]))?;
+        if self.is_in(TS::of(&[RESPECT, IGNORE])) {
+            self.enter(RULE_nullTreatment);
+            self.tok();
+            self.expect(NULLS)?;
+            self.exit();
+        }
+        Ok(())
+    }
+    fn window_spec(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.window_spec_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.window_spec_hb())
+    }
+    fn window_spec_hb(&mut self) -> R {
+        self.enter(RULE_windowSpec);
+        self.choose(5, |p, k| {
+            p.expect(WINDOW)?;
+            match k {
+                0 => {
+                    p.expect(COLON)?;
+                    p.block_open()?;
+                    p.window_spec_body()?;
+                    p.expect(DEDENT)
+                }
+                1 => {
+                    p.identifier()?;
+                    p.expect(NEWLINE)
+                }
+                2 => {
+                    p.identifier()?;
+                    p.expect(COLON)?;
+                    p.block_open()?;
+                    p.window_spec_body()?;
+                    p.expect(DEDENT)
+                }
+                3 => {
+                    if p.is_in(IDENT) {
+                        p.identifier()?;
+                    }
+                    p.expect(COLON)?;
+                    p.window_inline_clause()
+                }
+                _ => {
+                    if p.is_in(IDENT) {
+                        p.identifier()?;
+                    }
+                    p.compact_parens()?;
+                    p.expect(NEWLINE)
+                }
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn compact_parens(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.compact_parens_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.compact_parens_hb())
+    }
+    fn compact_parens_hb(&mut self) -> R {
+        self.expect(LPAREN)?;
+        if self.is_in(TS::of(&[PARTITION, ORDER, ROWS, RANGE, GROUPS])) {
+            self.compact_window_spec()?;
+        }
+        self.expect(RPAREN)
+    }
+    fn qualify_inline_window_spec(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.qualify_inline_window_spec_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.qualify_inline_window_spec_hb())
+    }
+    fn qualify_inline_window_spec_hb(&mut self) -> R {
+        self.enter(RULE_qualifyInlineWindowSpec);
+        if self.is(WINDOW) && !matches!(self.la(2), COLON | LPAREN) {
+            // Both alternatives start with WINDOW: ANTLR decides on the second token.
+            let start = self.pos;
+            return self.no_viable(start, start + 1, TS::of(&[COLON, LPAREN]));
+        }
+        self.expect(WINDOW)?;
+        if self.is(COLON) {
+            self.tok();
+            self.block_open()?;
+            self.window_spec_body()?;
+            self.expect(DEDENT)?;
+        } else {
+            self.compact_parens()?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn named_window_declaration(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.named_window_declaration_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.named_window_declaration_hb())
+    }
+    fn named_window_declaration_hb(&mut self) -> R {
+        self.enter(RULE_namedWindowDeclaration);
+        self.choose(5, |p, k| {
+            if k <= 2 {
+                p.expect(WINDOW)?;
+                p.identifier()?;
+                if p.is(ASSIGN) {
+                    p.tok();
+                    p.identifier()?;
+                }
+                match k {
+                    0 => p.expect(NEWLINE),
+                    1 => {
+                        p.expect(COLON)?;
+                        p.block_open()?;
+                        p.window_spec_body()?;
+                        p.expect(DEDENT)
+                    }
+                    _ => {
+                        p.expect(COLON)?;
+                        p.window_inline_clause()
+                    }
+                }
+            } else {
+                p.expect(LET)?;
+                p.identifier()?;
+                p.expect(ASSIGN)?;
+                p.expect(WINDOW)?;
+                if k == 3 {
+                    if p.is_in(IDENT) {
+                        p.identifier()?;
+                    }
+                    p.compact_parens()?;
+                } else {
+                    p.identifier()?;
+                }
+                p.expect(NEWLINE)
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn order_items(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.order_items_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.order_items_hb())
+    }
+    fn order_items_hb(&mut self) -> R {
+        self.order_item()?;
+        while self.is(COMMA) {
+            self.tok();
+            self.order_item()?;
+        }
+        Ok(())
+    }
+    fn compact_window_spec(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.compact_window_spec_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.compact_window_spec_hb())
+    }
+    fn compact_window_spec_hb(&mut self) -> R {
+        self.enter(RULE_compactWindowSpec);
+        if self.is(PARTITION) {
+            self.tok();
+            self.expect(BY)?;
+            self.expression()?;
+            while self.is(COMMA) {
+                self.tok();
+                self.expression()?;
+            }
+            if self.is(ORDER) {
+                self.tok();
+                self.expect(BY)?;
+                self.order_items()?;
+            }
+            if self.is_in(TS::of(&[ROWS, RANGE, GROUPS])) {
+                self.window_frame(RULE_compactWindowFrame, false)?;
+            }
+        } else if self.is(ORDER) {
+            self.tok();
+            self.expect(BY)?;
+            self.order_items()?;
+            if self.is_in(TS::of(&[ROWS, RANGE, GROUPS])) {
+                self.window_frame(RULE_compactWindowFrame, false)?;
+            }
+        } else {
+            self.window_frame(RULE_compactWindowFrame, false)?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn window_frame(&mut self, rule: u16, newline: bool) -> R {
+        let d = self.stack.len();
+        let r = self.window_frame_hb(rule, newline);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.window_frame_hb(rule, newline))
+    }
+    fn window_frame_hb(&mut self, rule: u16, newline: bool) -> R {
+        self.enter(rule);
+        self.expect_in(TS::of(&[ROWS, RANGE, GROUPS]))?;
+        if self.is(BETWEEN) {
+            self.tok();
+            self.frame_bound()?;
+            self.expect(AND)?;
+            self.frame_bound()?;
+        } else {
+            self.frame_bound()?;
+        }
+        if self.is(EXCLUDE) {
+            self.tok();
+            match self.la(1) {
+                NO => {
+                    self.tok();
+                    self.expect(OTHERS)?;
+                }
+                CURRENT => {
+                    self.tok();
+                    self.expect(ROW)?;
+                }
+                GROUP | TIES => self.tok(),
+                _ => return self.no_viable_here(TS::of(&[NO, CURRENT, GROUP, TIES])),
+            }
+        }
+        if newline {
+            self.expect(NEWLINE)?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn frame_bound(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.frame_bound_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.frame_bound_hb())
+    }
+    fn frame_bound_hb(&mut self) -> R {
+        // What ANTLR's prediction takes after a one-name expression in frameBound
+        // (tools/syntax/look_after_name.py).
+        const BOUND_NAME_NEXT: TS = TS::of(&[
+            AND, BETWEEN, DOT, EQ, FOLLOWING, GE, GT, IF, IN, IS, LE, LIKE, LPAREN, LT, MINUS, NE,
+            NOT, OR, PERCENT, PLUS, PRECEDING, SLASH, STAR,
+        ]);
+        self.enter(RULE_frameBound);
+        if (self.la(1) == UNBOUNDED && matches!(self.la(2), PRECEDING | FOLLOWING))
+            || (self.la(1) == CURRENT && self.la(2) == ROW)
+        {
+            self.tok();
+            self.tok();
+        } else if matches!(self.la(1), UNBOUNDED | CURRENT) && !BOUND_NAME_NEXT.has(self.la(2)) {
+            // The keyword reading and the name reading both die on the second token.
+            let start = self.pos;
+            return self.no_viable(start, start + 1, EXPR);
+        } else {
+            self.expression()?;
+            self.expect_in(TS::of(&[PRECEDING, FOLLOWING]))?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn window_inline_clause(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.window_inline_clause_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.window_inline_clause_hb())
+    }
+    fn window_inline_clause_hb(&mut self) -> R {
+        self.enter(RULE_windowInlineClause);
+        if self.is(PARTITION) {
+            self.partition_by_clause()?;
+        } else if self.is(ORDER) {
+            self.order_by_clause()?;
+        } else if self.is_in(TS::of(&[ROWS, RANGE, GROUPS])) {
+            self.window_frame(RULE_windowFrameClause, true)?;
+        } else {
+            return self.no_viable_here(TS::of(&[PARTITION, ORDER, ROWS, RANGE, GROUPS]));
+        }
+        self.exit();
+        Ok(())
+    }
+    fn window_spec_body(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.window_spec_body_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.window_spec_body_hb())
+    }
+    fn window_spec_body_hb(&mut self) -> R {
+        self.enter(RULE_windowSpecBody);
+        self.newlines();
+        if self.is(PARTITION) {
+            self.partition_by_clause()?;
+            self.newlines();
+            if self.is(ORDER) {
+                self.order_by_clause()?;
+                self.newlines();
+            }
+            if self.is_in(TS::of(&[ROWS, RANGE, GROUPS])) {
+                self.window_frame(RULE_windowFrameClause, true)?;
+                self.newlines();
+            }
+        } else if self.is(ORDER) {
+            self.order_by_clause()?;
+            self.newlines();
+            if self.is_in(TS::of(&[ROWS, RANGE, GROUPS])) {
+                self.window_frame(RULE_windowFrameClause, true)?;
+                self.newlines();
+            }
+        } else if self.is_in(TS::of(&[ROWS, RANGE, GROUPS])) {
+            self.window_frame(RULE_windowFrameClause, true)?;
+            self.newlines();
+        } else {
+            return self.no_viable_here(TS::of(&[PARTITION, ORDER, ROWS, RANGE, GROUPS]));
+        }
+        self.exit();
+        Ok(())
+    }
+    fn partition_by_clause(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.partition_by_clause_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.partition_by_clause_hb())
+    }
+    fn partition_by_clause_hb(&mut self) -> R {
+        self.enter(RULE_partitionByClause);
+        self.choose(2, |p, k| {
+            p.list_alt(
+                k,
+                &[PARTITION, BY],
+                false,
+                false,
+                RULE_windowPartitionBody,
+                P::window_partition_line,
+                EXPR,
+            )
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn window_partition_line(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.window_partition_line_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.window_partition_line_hb())
+    }
+    fn window_partition_line_hb(&mut self) -> R {
+        self.enter(RULE_windowPartitionLine);
+        self.window_partition_item()?;
+        while self.list_next(EXPR, NEWLINE)? {
+            self.tok();
+            self.window_partition_item()?;
+        }
+        self.opt(COMMA);
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+    fn window_partition_item(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.window_partition_item_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.window_partition_item_hb())
+    }
+    fn window_partition_item_hb(&mut self) -> R {
+        self.enter(RULE_windowPartitionItem);
+        self.expression()?;
+        self.exit();
+        Ok(())
+    }
+    fn satisfying_clause(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.satisfying_clause_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.satisfying_clause_hb())
+    }
+    fn satisfying_clause_hb(&mut self) -> R {
+        self.enter(RULE_satisfyingClause);
+        self.choose(2, |p, k| {
+            if k == 0 {
+                p.expect_in(TS::of(&[SATISFYING, HAVING]))?;
+                p.expect(COLON)?;
+                p.predicate_suite()
+            } else {
+                p.expect(HAVING)?;
+                p.expression()?;
+                p.expect(NEWLINE)
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn qualify_clause(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.qualify_clause_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.qualify_clause_hb())
+    }
+    fn qualify_clause_hb(&mut self) -> R {
+        self.enter(RULE_qualifyClause);
+        self.choose(2, |p, k| {
+            p.expect(QUALIFY)?;
+            if k == 0 {
+                p.expect(COLON)?;
+                p.block_open()?;
+                p.list_body(
+                    RULE_qualifyBody,
+                    P::qualify_line,
+                    EXPR.union(TS::of(&[AND, OR])),
+                )?;
+                p.expect(DEDENT)
+            } else {
+                p.qexpression()?;
+                p.expect(NEWLINE)
+            }
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn qualify_line(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.qualify_line_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.qualify_line_hb())
+    }
+    fn qualify_line_hb(&mut self) -> R {
+        self.enter(RULE_qualifyLine);
+        if self.is_in(TS::of(&[AND, OR])) {
+            self.tok();
+        }
+        self.qexpression()?;
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+    fn order_by_clause(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.order_by_clause_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.order_by_clause_hb())
+    }
+    fn order_by_clause_hb(&mut self) -> R {
+        self.enter(RULE_orderByClause);
+        self.choose(2, |p, k| {
+            p.list_alt(
+                k,
+                &[ORDER, BY],
+                false,
+                false,
+                RULE_orderByBody,
+                P::order_by_line,
+                EXPR,
+            )
+        })?;
+        self.exit();
+        Ok(())
+    }
+    fn order_by_line(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.order_by_line_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.order_by_line_hb())
+    }
+    fn order_by_line_hb(&mut self) -> R {
+        self.enter(RULE_orderByLine);
+        self.order_item()?;
+        while self.list_next(EXPR, NEWLINE)? {
+            self.tok();
+            self.order_item()?;
+        }
+        self.opt(COMMA);
+        self.expect(NEWLINE)?;
+        self.exit();
+        Ok(())
+    }
+    fn order_item(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.order_item_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.order_item_hb())
+    }
+    fn order_item_hb(&mut self) -> R {
+        self.enter(RULE_orderItem);
+        self.order_item_start = self.pos;
+        self.expression()?;
+        if self.is_in(TS::of(&[ASC, DESC])) {
+            self.tok();
+        }
+        self.exit();
+        Ok(())
+    }
+
+    // ---- expressions (q = the qualify copy of the expression rules) ------
+    pub fn expression(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.expression_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.expression_hb())
+    }
+    fn expression_hb(&mut self) -> R {
+        self.enter(RULE_expression);
+        self.conditional(false)?;
+        self.exit();
+        Ok(())
+    }
+    fn qexpression(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.qexpression_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.qexpression_hb())
+    }
+    fn qexpression_hb(&mut self) -> R {
+        self.enter(RULE_qualifyExpression);
+        self.conditional(true)?;
+        self.exit();
+        Ok(())
+    }
+    fn conditional(&mut self, q: bool) -> R {
+        let d = self.stack.len();
+        let r = self.conditional_hb(q);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.conditional_hb(q))
+    }
+    fn conditional_hb(&mut self, q: bool) -> R {
+        self.enter(if q {
+            RULE_qualifyConditionalExpression
+        } else {
+            RULE_conditionalExpression
+        });
+        self.or_expr(q)?;
+        if self.is(IF) {
+            self.tok();
+            self.or_expr(q)?;
+            self.expect(ELSE)?;
+            self.conditional(q)?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn or_expr(&mut self, q: bool) -> R {
+        let d = self.stack.len();
+        let r = self.or_expr_hb(q);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.or_expr_hb(q))
+    }
+    fn or_expr_hb(&mut self, q: bool) -> R {
+        self.enter(if q {
+            RULE_qualifyOrExpression
+        } else {
+            RULE_orExpression
+        });
+        self.and_expr(q)?;
+        while self.is(OR) {
+            self.tok();
+            self.and_expr(q)?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn and_expr(&mut self, q: bool) -> R {
+        let d = self.stack.len();
+        let r = self.and_expr_hb(q);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.and_expr_hb(q))
+    }
+    fn and_expr_hb(&mut self, q: bool) -> R {
+        self.enter(if q {
+            RULE_qualifyAndExpression
+        } else {
+            RULE_andExpression
+        });
+        self.not_expr(q)?;
+        while self.is(AND) {
+            self.tok();
+            self.not_expr(q)?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn not_expr(&mut self, q: bool) -> R {
+        let d = self.stack.len();
+        let r = self.not_expr_hb(q);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.not_expr_hb(q))
+    }
+    fn not_expr_hb(&mut self, q: bool) -> R {
+        self.enter(if q {
+            RULE_qualifyNotExpression
+        } else {
+            RULE_notExpression
+        });
+        if self.is(NOT) {
+            self.tok();
+            self.not_expr(q)?;
+        } else if self.is_in(OPERAND) {
+            self.comparison(q)?;
+        } else {
+            return self.no_viable_here(EXPR);
+        }
+        self.exit();
+        Ok(())
+    }
+    fn comparison(&mut self, q: bool) -> R {
+        let d = self.stack.len();
+        let r = self.comparison_hb(q);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.comparison_hb(q))
+    }
+    fn comparison_hb(&mut self, q: bool) -> R {
+        self.enter(if q {
+            RULE_qualifyComparisonExpression
+        } else {
+            RULE_comparisonExpression
+        });
+        self.additive(q)?;
+        self.note(COMPARE_OPS.union(TS::of(&[NOT, BETWEEN, IS, IN])));
+        let a = self.la(1);
+        if COMPARE_OPS.has(a) || (a == NOT && self.la(2) == LIKE) {
+            // The loop back predicts on NOT alone: nothing after the loop starts with it.
+            while COMPARE_OPS.has(self.la(1)) || self.la(1) == NOT {
+                self.framed(|p| {
+                    p.enter(RULE_comparisonOperator);
+                    if p.is(NOT) {
+                        p.tok();
+                        p.expect(LIKE)?;
+                    } else {
+                        p.tok();
+                    }
+                    p.exit();
+                    Ok(())
+                })?;
+                self.additive(q)?;
+            }
+        } else if a == BETWEEN {
+            self.tok();
+            self.additive(q)?;
+            self.expect(AND)?;
+            self.additive(q)?;
+        } else if a == IS {
+            self.tok();
+            self.opt(NOT);
+            self.expect_in(TS::of(&[NULL, NONE]))?;
+        } else if a == IN || (a == NOT && self.la(2) == IN) {
+            self.opt(NOT);
+            self.expect(IN)?;
+            if self.is(LPAREN) {
+                self.tok();
+                if !self.is(RPAREN) {
+                    self.expr_q(q)?;
+                    while self.list_next(EXPR, RPAREN)? {
+                        self.tok();
+                        self.expr_q(q)?;
+                    }
+                    self.opt(COMMA);
+                }
+                self.expect(RPAREN)?;
+            } else if self.is_in(IDENT) {
+                self.identifier()?;
+            } else {
+                return self.no_viable_here(IDENT.union(TS::of(&[LPAREN])));
+            }
+        } else if a == NOT {
+            // `NOT LIKE` and `NOT IN` read the NOT and die on the next token; nothing
+            // else follows an operand with NOT.
+            let start = self.pos;
+            return self.no_viable(start, start + 1, TS::of(&[LIKE, IN]));
+        }
+        self.exit();
+        Ok(())
+    }
+    fn expr_q(&mut self, q: bool) -> R {
+        let d = self.stack.len();
+        let r = self.expr_q_hb(q);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.expr_q_hb(q))
+    }
+    fn expr_q_hb(&mut self, q: bool) -> R {
+        if q {
+            self.qexpression()
+        } else {
+            self.expression()
+        }
+    }
+    fn additive(&mut self, q: bool) -> R {
+        let d = self.stack.len();
+        let r = self.additive_hb(q);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.additive_hb(q))
+    }
+    fn additive_hb(&mut self, q: bool) -> R {
+        self.enter(if q {
+            RULE_qualifyAdditiveExpression
+        } else {
+            RULE_additiveExpression
+        });
+        self.multiplicative(q)?;
+        while self.is_in(TS::of(&[PLUS, MINUS])) {
+            self.tok();
+            self.multiplicative(q)?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn multiplicative(&mut self, q: bool) -> R {
+        let d = self.stack.len();
+        let r = self.multiplicative_hb(q);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.multiplicative_hb(q))
+    }
+    fn multiplicative_hb(&mut self, q: bool) -> R {
+        self.enter(if q {
+            RULE_qualifyMultiplicativeExpression
+        } else {
+            RULE_multiplicativeExpression
+        });
+        self.unary(q)?;
+        while self.is_in(TS::of(&[STAR, SLASH, PERCENT])) {
+            self.tok();
+            self.unary(q)?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn unary(&mut self, q: bool) -> R {
+        let d = self.stack.len();
+        let r = self.unary_hb(q);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.unary_hb(q))
+    }
+    fn unary_hb(&mut self, q: bool) -> R {
+        self.enter(if q {
+            RULE_qualifyUnaryExpression
+        } else {
+            RULE_unaryExpression
+        });
+        if self.is_in(TS::of(&[PLUS, MINUS])) {
+            self.tok();
+            self.unary(q)?;
+        } else if self.is_in(PRIMARY) {
+            self.primary(q)?;
+        } else {
+            return self.no_viable_here(OPERAND);
+        }
+        self.exit();
+        Ok(())
+    }
+    fn primary(&mut self, q: bool) -> R {
+        let d = self.stack.len();
+        let r = self.primary_hb(q);
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.primary_hb(q))
+    }
+    fn primary_hb(&mut self, q: bool) -> R {
+        self.enter(if q {
+            RULE_qualifyPrimaryExpression
+        } else {
+            RULE_primaryExpression
+        });
+        let (a, b, c) = (self.la(1), self.la(2), self.la(3));
+        // ANTLR reads both `CAST LPAREN ...` and the call `cast(...)` to where they die.
+        let (cast, call) = if a == CAST && b == LPAREN {
+            self.cast_call_reach(q)
+        } else {
+            (0, usize::MAX)
+        };
+        // Likewise `any(...)` and the call `any(...)`: the one read further is predicted.
+        let (any, call) = if a == ANY && b == LPAREN {
+            self.any_call_reach()
+        } else {
+            (0, call)
+        };
+        if LITERALS.has(a) {
+            self.enter(RULE_literal);
+            self.tok();
+            self.exit();
+        } else if a == LPAREN {
+            self.tok();
+            self.expr_q(q)?;
+            self.expect(RPAREN)?;
+        } else if a == ANY && b == LPAREN && (any > call || any == usize::MAX) {
+            self.any_expression()?;
+        } else if a == ANY && b == LPAREN && any == call {
+            // ANTLR's prediction reads both alternatives on and both die on one token.
+            let start = self.pos;
+            return self.no_viable(start, any, PRIMARY);
+        } else if a == CAST && b == LPAREN && cast == call {
+            let start = self.pos;
+            return self.no_viable(start, cast, PRIMARY);
+        } else if a == CAST && b == LPAREN && cast > call {
+            self.tok();
+            self.tok();
+            self.expr_q(q)?;
+            self.expect(AS)?;
+            self.type_expression()?;
+            self.expect(RPAREN)?;
+        } else if a == EXISTS
+            && IDENT.has(b)
+            && !(self.order_item_start == self.pos
+                && matches!(b, ASC | DESC)
+                && matches!(c, NEWLINE | COMMA | RPAREN | ROWS | RANGE | GROUPS))
+        {
+            self.tok();
+            self.identifier()?;
+        } else if a == SCALAR && IDENT.has(b) && (c == DOT || b == IDENTIFIER) {
+            // No IDENTIFIER follows a primary anywhere, so `scalar name` is this alternative.
+            self.tok();
+            self.identifier()?;
+            self.expect(DOT)?;
+            self.field_name()?;
+        } else if q && NAME.has(a) && !self.fast {
+            if a == SCALAR && IDENT.has(b) {
+                self.path_dies_at(self.pos + 2);
+            }
+            self.choose(2, |p, k| {
+                if k == 0 {
+                    p.enter(RULE_qualifyWindowExpression);
+                    p.dotted_name()?;
+                    p.call_suffix()?;
+                    p.window_modifiers()?;
+                    p.qualify_inline_window_spec()?;
+                    p.exit();
+                } else {
+                    p.dotted_name()?;
+                    if p.is(LPAREN) {
+                        p.qualify_call_suffix()?;
+                    }
+                    // ANTLR's prediction reads on into what follows the primary.
+                    if p.predicting > 0 && WINDOW_TAIL.has(p.la(1)) {
+                        return p.mismatch();
+                    }
+                }
+                Ok(())
+            })?;
+        } else if q && NAME.has(a) && self.window_call_at(self.pos) {
+            self.enter(RULE_qualifyWindowExpression);
+            self.dotted_name()?;
+            self.call_suffix()?;
+            self.window_modifiers()?;
+            self.qualify_inline_window_spec()?;
+            self.exit();
+        } else if NAME.has(a) {
+            if a == SCALAR && IDENT.has(b) {
+                // `SCALAR identifier DOT fieldName` reads on to the missing DOT.
+                self.path_dies_at(self.pos + 2);
+            }
+            self.dotted_name()?;
+            if self.is(LPAREN) {
+                if q {
+                    self.qualify_call_suffix()?;
+                } else {
+                    self.call_arguments()?;
+                }
+            }
+        } else {
+            return self.no_viable_here(PRIMARY);
+        }
+        self.exit();
+        Ok(())
+    }
+    /// How far `any(...)` and the call `any(...)` read (`usize::MAX`: it parses).
+    fn any_call_reach(&mut self) -> (usize, usize) {
+        let m = self.mark();
+        self.spec += 1;
+        let any = match self.any_expression() {
+            Ok(()) => usize::MAX,
+            Err(()) => self.spec_fail,
+        };
+        self.reset(&m);
+        let call = match self.dotted_name() {
+            Ok(()) => self.call_arguments(),
+            failed => failed,
+        };
+        let call = if call.is_ok() {
+            usize::MAX
+        } else {
+            self.spec_fail
+        };
+        self.spec -= 1;
+        self.reset(&m);
+        (any, call)
+    }
+    /// How far the cast and the call `cast(...)` read (`usize::MAX`: the cast parses,
+    /// and the call is not tried).
+    fn cast_call_reach(&mut self, q: bool) -> (usize, usize) {
+        let m = self.mark();
+        self.spec += 1;
+        let cast = match (|| -> R {
+            self.tok();
+            self.tok();
+            self.expr_q(q)?;
+            self.expect(AS)?;
+            self.type_expression()?;
+            self.expect(RPAREN)
+        })() {
+            Ok(()) => usize::MAX,
+            Err(()) => self.spec_fail,
+        };
+        self.reset(&m);
+        let call = if cast == usize::MAX {
+            0
+        } else {
+            let call = match self.dotted_name() {
+                Ok(()) => self.call_arguments(),
+                failed => failed,
+            };
+            self.reset(&m);
+            if call.is_ok() {
+                usize::MAX
+            } else {
+                self.spec_fail
+            }
+        };
+        self.spec -= 1;
+        (cast, call)
+    }
+    fn any_expression(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.any_expression_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.any_expression_hb())
+    }
+    fn any_expression_hb(&mut self) -> R {
+        self.enter(RULE_anyExpression);
+        self.expect(ANY)?;
+        self.expect(LPAREN)?;
+        self.expression()?;
+        self.expect(FOR)?;
+        self.field_name()?;
+        self.expect(IN)?;
+        self.identifier()?;
+        self.expect(RPAREN)?;
+        self.exit();
+        Ok(())
+    }
+    fn call_arguments(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.call_arguments_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.call_arguments_hb())
+    }
+    fn call_arguments_hb(&mut self) -> R {
+        self.enter(RULE_callArguments);
+        self.tok();
+        if !self.is(RPAREN) {
+            self.expression()?;
+            if self.is(FOR) {
+                self.enter(RULE_generatorTail);
+                self.tok();
+                self.field_name()?;
+                self.expect(IN)?;
+                self.dotted_name()?;
+                if self.is(IF) {
+                    self.tok();
+                    self.or_expr(false)?;
+                }
+                self.exit();
+            } else if self.is(COMMA) {
+                if self.la(2) == RPAREN {
+                    self.tok();
+                } else {
+                    while self.list_next(EXPR, RPAREN)? {
+                        self.tok();
+                        self.call_argument_tail()?;
+                    }
+                    self.opt(COMMA);
+                }
+            }
+        }
+        self.expect(RPAREN)?;
+        self.exit();
+        Ok(())
+    }
+    fn call_argument_tail(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.call_argument_tail_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.call_argument_tail_hb())
+    }
+    fn call_argument_tail_hb(&mut self) -> R {
+        if self.la(1) != ORDER || self.fast {
+            return if self.la(1) == ORDER && self.la(2) == BY {
+                self.argument_order_by()
+            } else {
+                self.expression()
+            };
+        }
+        // `order` is also a name: ANTLR predicts on into what follows the argument.
+        self.choose(2, |p, k| {
+            if k == 0 {
+                p.argument_order_by()?;
+            } else {
+                p.expression()?;
+            }
+            if p.predicting > 0 && !p.is_in(TS::of(&[COMMA, RPAREN])) {
+                return p.mismatch();
+            }
+            Ok(())
+        })
+        .map(|_| ())
+    }
+    fn argument_order_by(&mut self) -> R {
+        self.expect(ORDER)?;
+        self.expect(BY)?;
+        self.order_item()?;
+        while self.is(COMMA) && self.la(2) != RPAREN {
+            self.tok();
+            self.order_item()?;
+        }
+        Ok(())
+    }
+    fn call_suffix(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.call_suffix_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.call_suffix_hb())
+    }
+    fn call_suffix_hb(&mut self) -> R {
+        self.enter(RULE_callSuffix);
+        self.expect(LPAREN)?;
+        if !self.is(RPAREN) {
+            self.expression()?;
+            while self.list_next(EXPR, RPAREN)? {
+                self.tok();
+                self.call_argument_tail()?;
+            }
+            self.opt(COMMA);
+        }
+        self.expect(RPAREN)?;
+        self.exit();
+        Ok(())
+    }
+    fn qualify_call_suffix(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.qualify_call_suffix_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.qualify_call_suffix_hb())
+    }
+    fn qualify_call_suffix_hb(&mut self) -> R {
+        self.enter(RULE_qualifyCallSuffix);
+        self.tok();
+        if !self.is(RPAREN) {
+            self.qexpression()?;
+            while self.list_next(EXPR, RPAREN)? {
+                self.tok();
+                self.qexpression()?;
+            }
+            self.opt(COMMA);
+        }
+        self.expect(RPAREN)?;
+        self.exit();
+        Ok(())
+    }
+    fn dotted_name(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.dotted_name_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.dotted_name_hb())
+    }
+    fn dotted_name_hb(&mut self) -> R {
+        self.enter(RULE_dottedName);
+        self.name_part()?;
+        while self.is(DOT) {
+            self.tok();
+            self.name_part()?;
+        }
+        self.exit();
+        Ok(())
+    }
+    fn name_part(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.name_part_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.name_part_hb())
+    }
+    fn name_part_hb(&mut self) -> R {
+        self.enter(RULE_namePart);
+        if self.is_in(IDENT) {
+            self.identifier()?;
+        } else if self.is_in(SOFT) {
+            self.enter(RULE_softKeyword);
+            self.tok();
+            self.exit();
+        } else {
+            return self.no_viable_here(NAME);
+        }
+        self.exit();
+        Ok(())
+    }
+    fn field_name(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.field_name_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.field_name_hb())
+    }
+    fn field_name_hb(&mut self) -> R {
+        self.enter(RULE_fieldName);
+        self.name_part()?;
+        self.exit();
+        Ok(())
+    }
+    fn identifier(&mut self) -> R {
+        let d = self.stack.len();
+        let r = self.identifier_hb();
+        if r.is_ok() || !self.rec {
+            return r;
+        }
+        self.catch(d, r, move |p: &mut P<'a>| p.identifier_hb())
+    }
+    fn identifier_hb(&mut self) -> R {
+        self.enter(RULE_identifier);
+        self.expect_in(IDENT)?;
+        self.exit();
+        Ok(())
+    }
+}
+
+#[inline]
+fn is_layout_ty(t: u16) -> bool {
+    LAYOUT.has(t)
+}
+
+/// Parse the parser token list into a CST from token `from` (a declaration start);
+/// on failure return the first error, from the faithful slow pass.
+pub fn parse(t: &[Tok], from: usize, fast: bool) -> (Vec<Node>, Option<Fail>, bool) {
+    let mut p = P::new(t);
+    p.fast = fast;
+    p.pos = from;
+    // A virtual root lets `script` attach to something.
+    p.nodes.push(Node {
+        rule: u16::MAX,
+        start: 0,
+        end: 0,
+        parent: NO_PARENT,
+        kids: Vec::new(),
+    });
+    p.stack.push(0);
+    let ok = p.script().is_ok() && p.deep.is_none();
+    let fail = match p.deep {
+        Some(at) => Some(p.too_deep(at)),
+        None if ok => None,
+        None => p.fail.take(),
+    };
+    (p.nodes, fail, ok)
+}
+
+/// H1: the recovering pass over a failing source.  Returns the recovered CST, every
+/// reported error in report order, and the probe counters.  A pass that took a
+/// single-token insertion which the next action disproved starts again, keeping the
+/// insertion decisions it learnt (the parse is deterministic up to that point).
+pub fn parse_h1(t: &[Tok]) -> (Vec<Node>, Vec<Fail>, [u32; 4]) {
+    let mut ins: Vec<(usize, u16, bool)> = Vec::new();
+    let mut del: Vec<(usize, u16, usize, TS)> = Vec::new();
+    let mut restarts = 0u32;
+    loop {
+        let mut p = P::new(t);
+        p.fast = false;
+        p.rec = true;
+        p.ins = std::mem::take(&mut ins);
+        p.del = std::mem::take(&mut del);
+        p.nodes.push(Node {
+            rule: u16::MAX,
+            start: 0,
+            end: 0,
+            parent: NO_PARENT,
+            kids: Vec::new(),
+        });
+        p.stack.push(0);
+        let _ = p.script();
+        if let Some(at) = p.deep {
+            let f = p.too_deep(at);
+            return (p.nodes, vec![f], p.stats);
+        }
+        if let Some((pos, rule)) = p.pending_ins.take() {
+            // Nothing matched the token after the inserted one: not viable.
+            p.ins.push((pos, rule, false));
+            p.abort = true;
+        }
+        if p.abort && restarts < 10_000 {
+            ins = std::mem::take(&mut p.ins);
+            del = std::mem::take(&mut p.del);
+            restarts += 1;
+            continue;
+        }
+        p.stats[ST_RESTARTS] = restarts;
+        return (p.nodes, p.errors, p.stats);
+    }
+}
