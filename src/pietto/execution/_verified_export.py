@@ -6,13 +6,14 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
+from pietto import _dispatch
 from pietto._project import project_job_workspace as private_workspace
 from pietto._project import project_public_verified_export as composition
 from pietto.execution._errors import RequestRejected, failure, workspace_failure
 from pietto.execution._handle import ResultBatch, _batch
 from pietto.execution._saved import _parameters
 from pietto.execution._saved_read import _compatibility
-from pietto.execution._workspace import WorkspaceRef
+from pietto.execution._workspace import WorkspaceRef, _native
 
 __all__ = ["VerifiedExport", "verified_export"]
 
@@ -145,6 +146,29 @@ def verified_export(
 
     ``values`` and ``parameters`` restate the saved binding as for
     open_saved_read()."""
+    if _dispatch.claimed("api.execution"):
+        from pietto._project.project_compiled_loading import supported_compatibility
+
+        (export,) = _native(
+            "verified_export",
+            workspace,
+            job,
+            generation,
+            checkpoint,
+            scope,
+            extent,
+            purpose,
+            route,
+            values,
+            expected_pin,
+            accepted_producer,
+            accepted_compatibility,
+            seconds,
+            batch_rows,
+            parameters,
+            supported_compatibility,
+        )
+        return export
     if type(workspace) is not WorkspaceRef:
         raise RequestRejected(failure("PIE-R1002", "PUBLIC_WORKSPACE_REFERENCE"))
     named = _parameters(parameters)
