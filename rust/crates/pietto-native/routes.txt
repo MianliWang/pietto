@@ -6,5 +6,11 @@ file.emit-sql.mysql
 file.emit-sql.postgres
 file.emit-sql.sqlite
 file.explain
+file.fmt
+file.migrate
+project.check.check
+project.check.fmt
+project.check.relation-columns
+project.emit.explain
 project.emit.mysql
 project.emit.postgres
