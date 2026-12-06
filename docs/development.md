@@ -332,26 +332,57 @@ hand-written parser, in development and in natural CI. Gate 2 runs both with
 the native checks. `scripts/privacy_scan.py`, `scripts/dump_parse.py` and
 `scripts/gen_parser_tables.py` land with L1.
 
+Two generators, which land with L2, keep the Rust copies of Python tables
+equal to them. `scripts/gen_capability_tables.py` writes
+`rust/crates/pietto-semantic/src/generated/capability_tables.rs` from the
+`pietto.semantic.capability_*` table modules, and
+`scripts/gen_portable_records.py` writes
+`rust/crates/pietto-plan/src/_project/project_sql_plan_portable/records.rs`
+from the portable plan's adapters, enums and record rules and the crates'
+mirrors of them. They are those files' documented generation, outside
+`rustfmt`, and regenerating them must give the same bytes; Gate 2 and
+natural CI's `Native / Rust checks` run each with `--check`.
+`pietto-ir`'s `oracle_codec.rs` and the `record_refs` function of
+`pietto-emit`'s `project_scalar_meaning.rs`, which a tool once generated
+from other Rust, say so in a comment and are kept by hand with the code
+they mirror (PL.144 (9)).
+
 Their input closure is `rust/`; the second build entry, with
 `ci/maturin-requirements.txt` and the root `rust-toolchain.toml`;
 `src/pietto/**/*.py`, which the native build hashes into its code identity;
 and the checks' own tools, `scripts/crate_graph.py`,
-`scripts/privacy_scan.py`, `scripts/dump_parse.py` and
-`scripts/gen_parser_tables.py`. As the generated, golden and package checks
+`scripts/privacy_scan.py`, `scripts/dump_parse.py`,
+`scripts/gen_parser_tables.py`, `scripts/gen_capability_tables.py` and
+`scripts/gen_portable_records.py`. As the generated, golden and package checks
 do, they join the one authoritative validation on the integration host, with
 the Rust toolchain that `rust-toolchain.toml` pins and a C/C++ compiler,
 whenever a candidate changes that closure, whether it is a landing, a Python
 repair or a `0.2.x` release batch; a candidate that changes nothing in it runs
 none of them. Natural CI runs every native check but the privacy scan, plus
 every crate's tests on four platforms and the 3.13 partitions on the Linux
-x86-64 native wheel.
+x86-64 native wheel, the latter in `windows.yml` from topology 6, and from L2
+the parity harness on those native shards and the in-tree comparison on each
+platform's native wheel.
+
+From L2 a landing's Gate 2 also runs the full-corpus comparison on the
+host, with the Rust stage's sandbox pools paused: the candidate's native
+wheel, installed in a clean environment of CPython 3.13.13 with every call
+traced to its route key, must give the stored bytes of `0.2.3` on every
+corpus cell outside the candidate's divergence register,
+`tests/conformance/register.toml`, and each key that the wheel claims must
+have run natively
+([Phase90 route](phases/phase-90/route.md#batches-and-pushes)); an
+unregistered difference fails the Gate 2. The comparison's tool and the
+stored bytes come from the sandbox at a commit that the Gate 2 records,
+and a local change to them there fails the comparison.
 
 The crate graph layers the crates: base crates depend only on base crates,
 compile crates also on compile crates, runtime crates also on runtime crates,
 nothing depends on the shell `pietto-native`, and only the shell depends on
 pyo3. Pietto's own crates forbid `unsafe` except at reviewed FFI sites:
-`pietto-native`, `pietto-winfs` and `pietto-adbc` deny it instead, and each
-site allows it itself with a `SAFETY:` comment. Third-party `unsafe` and
+`pietto-winfs` and `pietto-adbc` deny it instead, and each site allows it
+itself with a `SAFETY:` comment; `pietto-native` forbids it, though the
+crate graph lets it deny it (R-W9-27). Third-party `unsafe` and
 bundled C/C++ fall under the crate policy: every registry requirement is
 exact; every locked package is a member, a crates.io package with a checksum
 or a vendored crate at `rust/vendor/<name>` with its reviewed patch; and each
