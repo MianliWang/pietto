@@ -1,9 +1,10 @@
 """Which implementation runs a route key: the installed artifact decides (r19 2.2).
 
 A native wheel records `pietto/_native.*` in its RECORD and the extension carries
-the build-time route table. A claimed key runs native. A recorded or present
-extension that fails to import, or that is not the recorded file, refuses every
-call; nothing falls back to Python and no environment variable selects anything.
+the build-time route table. A claimed key runs native, `api.lsp` only for a stdin
+that reads descriptor 0 (PL.144 (9)). A recorded or present extension that fails
+to import, or that is not the recorded file, refuses every call; nothing falls
+back to Python and no environment variable selects anything.
 """
 
 import csv
