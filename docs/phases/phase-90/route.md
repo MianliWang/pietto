@@ -18,8 +18,8 @@ and natural CI.
 Its Gate 1 is the owner's answers already given, which the
 [Gate 1 record](#gate-1-record) cites by their rows, the owner's answers
 of 2026-12-04 that PL.138 records, the lead's rulings and readings that
-PL.139 records, the owner's answers of 2026-12-05 and the lead's rulings
-at L2 that PL.141–PL.144 record, and the decisions this route marks lead.
+PL.139 records, the owner's answers of 2026-12-05 and 2026-12-06 and the
+lead's rulings at L2 that PL.141–PL.145 record, and the decisions this route marks lead.
 The start pack (the start gate, the Gate 0 prefill, the Gate 1 decisions
 and dialogs, the landing plan and the risk register), the sandbox's
 records and the lead's records are owner-held working records outside
@@ -138,7 +138,8 @@ those it left open, the owner answered r19's 3.1 and 3.5 and whether
 release wheels leave per-push `main` CI on 2026-12-05 (PL.141), with the
 `90-SW` decision sheet's items that could be asked that day (PL.143),
 and r19's 4.2 stays open; PL.142 widens Teach's development work, and
-PL.144 records the lead's rulings while L2 was prepared. The rows below
+PL.144 records the lead's rulings while L2 was prepared; PL.145 takes the
+native 3.13 context off every push. The rows below
 that cite them are DERIVED_MECHANICAL from those rows. A class names
 `AGENTS.md`'s classes: USER for USER_DECISION_REQUIRED, ARCH for
 ARCHITECTURE_DECISION and IMPL for IMPLEMENTATION_FREEDOM; "default"
@@ -175,6 +176,7 @@ marks a USER question whose fail-closed default holds.
 | PL.142 | USER | Teach takes development work only, within PL.11's one job of at most 40 cores and 4 hours: candidate native wheels, the pinned Rust toolchain with maturin and the public crates, and the corpus comparison's inputs may be uploaded; never part of Gate 2 or CI | L2–L5 |
 | PL.143; PL.144 (6) | USER; ARCH | The `90-SW` sheet's first answers: five KNOWN_DIFFERENCE rows, the native TLS refusals of `postgres_rows` and `mysql_rows`, `VerifiedExport`'s object surface and the code identity's cases 1 and 2, which L3 carries with tests on `main` as reproducers; the digest-pinned `manylinux_2_28` image pulled and run on the host only to build and compare Linux wheels, Gate 2's qualified wheel from L3 among them; `grammar/vocabulary.json` also in the wheel, an alpha surface; `0.4.0` the next breaking release, `0.3.x` keeping `0.2.x`'s rules; no sdist for `0.3.0`; the PACKAGE_ROOT `def` and `relationship` items opened in the first `0.3.x` after `0.3.0` by the package-compilation work package PC, outside Phase90, so that `0.3.0` stays the equivalence switch; after the switch Teach runs its Gate 2 subset on the wheel that Gate 2 built, sent by sha256; one PL.07 reading by the owner before L5's acquisition consolidation | L3–L5 |
 | PL.144 | ARCH; IMPL | The lead's rulings at L2: R-W9-54 and the identity's cases 3 and 4 aligned with the pure build; R-W9-55, path values as `PyStr` by type; the register's MASKED category with RG-0001 and its R-REPAIR rows; stop point 9's reading; rehearsals of the native platform jobs only; a register row's reproducer in the tree; CI installing the built wheel in L4's rehearsal; the generators' names, the test helper over `_PYTHON_ONLY` and the conditions on `project.emit.sqlite` and `project.emit.duckdb` | L2–L4 |
+| PL.145 | USER, with the lead's reading | CI topology 6 after L2's projection: the native 3.13 context's nine jobs off every push, in `windows.yml` with its own Linux x86-64 wheel, each day and on the release commit, which `scripts/publish_release.py` requires green with 19 jobs; 43 jobs per push, job 2's A/B subset again, the cache measure viii | L2 |
 | The `90-SW` decision sheet; PL.117 (iv) | USER, open | Before the `90-SW` landing: `0.3.0`'s approval with its breaking list; r19's 8.2, native release trust restated after PL.121 (1), but for PL.143 (4); the CI topology's fold under its own authority; any change of `AGENTS.md` that the switch needs; L5's and `0.3.0`'s ledger figure; the optional-dependency law's wording at the switch, with the extras and pins (PL.141 (1)); the support matrix for `0.3.0`; and, before L3, whether job storage's native refusal on linux-aarch64 is admitted | L3; L5 |
 | This route (lead) | ARCH | Five landings along the crate graph's clean cuts (base, compile side, runtime side, surfaces, switch); crate-local vectors in their crates and the cross-implementation corpus in `tests/conformance/`; the 18 jobs' shape and levers within PL.121 (2) and PL.138 (10); test and harness placement by the deepest product layer; one divergence register on `main`, written by the lead, who adds on its own only masked identity-field rows (PL.125 (1), PL.138 (8)), the registered repairs that PL.109 (5) itself asks for and rows that a Gate 1 row or its holding default already admits (R-CPY under r19's 4.1, R-LAG under the roadmap's lag rule), any other row that departs from byte parity going to the owner, as PL.138 (9) did; each landing's Gate 2; the native toolchain in the host's environment record | All |
 
@@ -458,7 +460,17 @@ commit, which `scripts/publish_release.py` requires green, as it does
 rule allows at about 22.5: where L2's rehearsal or a measurement confirms
 a wall over 20 minutes for any push, the lead asks the owner before L2's
 push, with those shards, a cache measure and taking the native 3.13
-context off every push as the options (PL.144 (4)).
+context off every push as the options (PL.144 (4)). The owner, asked on
+the lanes' projection, took the native 3.13 context off every push,
+topology 6 (PL.145): jobs 7–14 and
+18 move into `windows.yml`, which gains its own job 2 and runs each day
+and once on the release commit, `scripts/publish_release.py` requiring
+its 19 jobs green; each push keeps 43 jobs, job 2 runs the A/B subset
+again, and after an exact cache hit `rust/`'s sources are dated back so
+that only the extension crate rebuilds (viii). The lanes project a push
+that changes `rust/` at 19.0 minutes, set by `Native / tests
+macos-arm64`, and one that does not at 18.1; L2's rehearsal and natural
+CI measure both.
 
 The numbers it rested on before L1: the 43 jobs take 16.0–19.8 minutes today, 39 of
 them at once under the account's limit of about 40 concurrent jobs; nine
@@ -574,8 +586,10 @@ The workflow scripts carry these.
    release wheels stay off per-push `main` CI (PL.141 (3)). After each
    landing the measured Linux wheel and Rust checks decide whether
    PL.140's queue-order gate stays. L1 satisfies it with topology 5
-   (natural CI `47496834917`, 18.7 minutes); before L2's push, a measured
-   wall over 20 minutes for any push goes to the owner (PL.144 (4)).
+   (natural CI `47496834917`, 18.7 minutes); before L2's push the owner
+   was asked on the lanes' projection (PL.144 (4)) and answered with
+   topology 6 (PL.145); where L2's rehearsal or natural CI still measures
+   over 20 minutes, the lead asks the owner again.
 10. A trust, data-loss or product-semantics question that no row answers,
     such as a crate outside PL.120 (11), a new public refusal or a
     register row other than a masked identity field or a registered
@@ -608,7 +622,7 @@ and the qualified identity on the release recipe's wheel (R3, R17).
 | R4 | `winapi-util` 0.1.11 (Unlicense OR MIT, taken as MIT) | Admitted (R-W9-31); dropped by lane `l2supply`, `pietto-winfs` making its one call through `windows-sys`, so neither L2's lock nor L3's holds it | Done | Lead | L2 |
 | R5 | Unpinned build tools | Done in the sandbox (`hashpins`): maturin, ANTLR's runtime and `uv_build` by hash; the native wheel built offline from them | Land with 0001; the rehearsal checks the other platforms' hashes | Lead | L1 |
 | R6 | Wheels not publishable | Validation wheels carry runner tags; `relwheels` drafted the release recipe, recommending `+crt-static` on Windows and r19's 8.1 B, which the owner chose: no sdist (PL.143 (7)); the recipe's two linux-x86_64 replicas byte-identical (run `47547729685`) and its four-platform rehearsal run `47567965169` a success, its macOS check and Windows smoke failing on branch defects since fixed | L4's recipe, off per-push CI and green on the release commit (PL.141 (3)); r19's 8.2 restated on the `90-SW` sheet, its sub-question (iii) answered (PL.143 (4)) | Lead; owner | L4; L5 |
-| R7 | CI wall and concurrency | The 43 jobs took 16.0–19.8 minutes; L1's 61 jobs took 21.4 and 20.75 minutes, set by a queue of 48 jobs against about 40 slots; full `cargo test` 50.6–62.7 minutes and wheels up to 47.5 minutes cold; release wheels kept off every push (PL.141 (3)); after L2 a push that changes `rust/` projected at about 23.5 minutes and every push at about 26 as `ci-l2` stood before topology 6 | The levers from L1, sharding past 20 minutes, the wall reported after each landing; topology 5 (PL.140), 52 jobs per push, expected about 19 minutes; stop point 9, with the owner asked before L2's push where a measurement confirms the projection (PL.144 (4)) | Lead; owner | Each landing; L2's push |
+| R7 | CI wall and concurrency | The 43 jobs took 16.0–19.8 minutes; L1's 61 jobs took 21.4 and 20.75 minutes, set by a queue of 48 jobs against about 40 slots; full `cargo test` 50.6–62.7 minutes and wheels up to 47.5 minutes cold; release wheels kept off every push (PL.141 (3)); after L2 a push that changes `rust/` projected at about 23.5 minutes and every push at about 26 as `ci-l2` stood before topology 6 | The levers from L1, sharding past 20 minutes, the wall reported after each landing; topology 5 (PL.140), 52 jobs per push, expected about 19 minutes; stop point 9, with the owner asked before L2's push where a measurement confirms the projection (PL.144 (4)); topology 6 (PL.145), the owner's answer when asked on the lanes' projection, the native 3.13 context off every push, 43 jobs, projected at 19.0 minutes for a push that changes `rust/` and 18.1 for one that does not | Lead; owner | Each landing; L2's push |
 | R8 | Sandbox-only test data | None left in L1's crates (`l1tests`); the L2 and L3 classes listed; two product tables and a test pin the host's `COMPILER=gcc-15.2.0` | Move data in tree, give gated tests a pinned oracle, or delete them, before each crate lands; PL.138 (8)'s identity replaces the host pin | Sandbox lanes | L2; L3 |
 | R9 | Candidate drift | The series' base is still `191f0eed`, its wheel named 0.2.2, and is to move to the Gate 0 head; the twin of `6e2883f3` done | Rebuild on `main` from the series and one snapshot before each Gate 2; stop point 3 | Integrator; lead | Each landing |
 | R10 | Public exposure and size | `rust/` about 226 MB unpacked at `78e73021`, most of it fixtures; earlier scrubs found host paths | A privacy scan in every landing's Gate 2; fixtures land per landing | Lead | Each landing |
