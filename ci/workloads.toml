@@ -24,6 +24,15 @@ family = "compiler-differential"
 acquisition_group = "compiler-differential"
 dependency_profile = "core"
 
+# The parity harness (tests/test_harness_conformance.py) materializes its pack once per
+# module and runs its cells serially; it joins the one managed group's shard, since the
+# registry has one managed observer (scripts/ci_workloads.py).
+[[requirements]]
+kind = "shared-acquisition"
+family = "conformance"
+acquisition_group = "compiler-differential"
+dependency_profile = "core"
+
 [[requirements]]
 kind = "process-portability"
 family = "plan"
@@ -62,6 +71,11 @@ whole_files = [
 [[placements]]
 kind = "shared-acquisition"
 family = "compiler-differential"
+shards = ["shared-acquisition"]
+
+[[placements]]
+kind = "shared-acquisition"
+family = "conformance"
 shards = ["shared-acquisition"]
 
 [[placements]]
@@ -139,6 +153,10 @@ seconds = 390
 [[file_costs]]
 path = "tests/test_harness_plan_conformance.py"
 seconds = 360
+
+[[file_costs]]
+path = "tests/test_harness_conformance.py"
+seconds = 280
 
 [[file_costs]]
 path = "tests/test_harness_target_conformance.py"
