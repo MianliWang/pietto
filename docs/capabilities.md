@@ -326,6 +326,14 @@ claims, and this page stays a hand-kept snapshot.
 | `duckdb_arrow` route with the `execute-duckdb` extra (alpha) | qualified: CPython 3.13.13 and 3.12.13 with `duckdb==2.0.1` (the published `0.2.2`: `2.0.0`) and `pyarrow==26.0.1`, glibc 2.28 or later; CI runs the request checks and seven real queries | not claimed: not qualified | not claimed: not qualified | [Support matrix](execution.md#support-matrix), [DuckDB native qualification](development.md#duckdb-native-qualification) |
 | `pietto.interop` with an `interop-*` extra beside `arrow` (alpha) | qualified: only the pins of its table with `pyarrow==26.0.1`, CPython 3.12 and 3.13, glibc 2.28 or later | not claimed: not qualified; CI runs only the interop tests that need no PyArrow | not claimed: not qualified | [Installing](interop.md#installing), the [CI workflow](../.github/workflows/ci.yml) |
 
+- Every row describes the default install, the Python implementation. A
+  native build, which a checkout makes through its second build entry and
+  which no release ships before `0.3.0`, gives the same bytes in `check`,
+  `emit-sql` for PostgreSQL and MySQL and of single SQLite files, `fmt`,
+  `migrate`, `explain`, `pietto.compiler` for PostgreSQL and MySQL and
+  `pietto lsp`;
+  this page claims nothing for it
+  ([Native validation](development.md#native-validation)).
 - CPython 3.14 is claimed only in the compiler and CLI row, and not in
   `0.2.2`; its extras, its
   SQLite build, `save` and R2 are stated only as measured in the
