@@ -19,9 +19,17 @@ from scripts import publish_release
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = REPO_ROOT / ".github/workflows/ci.yml"
-# Natural CI's Windows jobs, off every push since topology 5 (PL.140).
+# Natural CI's Windows jobs, off every push since topology 5 (PL.140), and the
+# native 3.13 context's, since topology 6 (SW-19), behind a Linux wheel of its own.
 WINDOWS_PATH = REPO_ROOT / ".github/workflows/windows.yml"
 WINDOWS_JOBS = ("windows_twelve", "windows_thirteen", "windows_fourteen")
+DAILY_NATIVE_JOBS = (
+    "native_wheel_linux",
+    "native_runtime_thirteen",
+    "native_package_thirteen",
+    "native_thirteen",
+)
+DAILY_JOBS = (*WINDOWS_JOBS, *DAILY_NATIVE_JOBS)
 WINDOWS_SHARDS = ("sql-a-f-and-areas", "sql-g-and-semantic", "sql-h-z")
 PYTHON_VERSION_PATH = REPO_ROOT / ".python-version"
 PRIMARY = (("3.12", "twelve"), ("3.13", "thirteen"), ("3.14", "fourteen"))
@@ -48,17 +56,14 @@ EXPECTED_JOBS = (
             "native_wheel_linux",
             "native_wheel",
             "native_tests",
-            "native_runtime_thirteen",
-            "native_package_thirteen",
-            "native_thirteen",
         )
     ),
     "target_conformance",
     "target_conformance_aggregate",
 )
 # The native Rust jobs run on the pinned images of the wheel platforms, since
-# the compiler enters the bundled SQLite's identity; the native 3.13 jobs run
-# where the pure 3.13 jobs run.
+# the compiler enters the bundled SQLite's identity; windows.yml's native 3.13
+# jobs run where the pure 3.13 jobs run.
 NATIVE_RUNNERS = {
     "native_checks": "ubuntu-24.04",
     "native_wheel_linux": "ubuntu-24.04",
@@ -67,10 +72,11 @@ NATIVE_RUNNERS = {
 }
 # 3.12 security releases ship no Windows build (actions/python-versions stops
 # at 3.12.10); the Windows jobs produce no reports, so no family mixes patches.
-# The target jobs run on 3.13; the qualified job's CPython comes from uv.
+# The target jobs run on 3.13; the qualified job's CPython comes from uv. Both
+# Linux wheel jobs are native_wheel_linux, and are the same up to their last step.
 EXPECTED_PINS = {
     job: [SETUP_PATCH[next((p for p, w in PRIMARY if job.endswith("_" + w)), "3.13")]]
-    for job in (*EXPECTED_JOBS, *WINDOWS_JOBS)
+    for job in (*EXPECTED_JOBS, *DAILY_JOBS)
 } | {
     "windows_twelve": ["3.12.10"],
     "qualified_thirteen": [],
@@ -104,7 +110,7 @@ def _setup_pins(workflow: str, jobs=EXPECTED_JOBS) -> dict[str, list[str]]:
 
 
 def _all_setup_pins(ci: str, windows: str) -> dict[str, list[str]]:
-    return _setup_pins(ci) | _setup_pins(windows, WINDOWS_JOBS)
+    return _setup_pins(ci) | _setup_pins(windows, DAILY_JOBS)
 
 
 def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
@@ -140,17 +146,16 @@ def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
         assert "needs:" not in runtime
         assert "include:" not in runtime and "exclude:" not in runtime
     # Three seven-way runtime matrices and the two-target matrix: 34 pure jobs
-    # once topology 5 took the nine Windows jobs off the push, and the 18 native
-    # jobs of topology 4. The completions and the aggregate wait for their jobs,
-    # the native 3.13 jobs for the Linux wheel, and the Compiler and target jobs,
-    # for queue order only, for it and the Rust checks: a run starts 34 jobs at
-    # once, and the native 3.13 jobs queue before those five.
+    # once topology 5 took the nine Windows jobs off the push, and the 9 native
+    # Rust jobs that topology 6 left on it. The completions and the aggregate wait
+    # for their jobs, and the Compiler and target jobs, for queue order only, for
+    # the Linux wheel and the Rust checks: a run starts 34 jobs at once.
     realized = _realized_job_names(workflow)
     assert sorted(realized) == sorted(ci.workloads.natural_jobs(ci.POLICY))
-    assert len(realized) == 52
+    assert len(realized) == 43
     waiting = [job for job in EXPECTED_JOBS if "\n    needs: " in _job(workflow, job)]
-    assert len(_realized_job_names(workflow, waiting)) == 18
-    assert len(realized) - 18 == 34
+    assert len(_realized_job_names(workflow, waiting)) == 9
+    assert len(realized) - 9 == 34
     gate = (
         "\n    needs: [native_wheel_linux, native_checks]\n"
         "    if: ${{ !cancelled() }}\n"
@@ -169,9 +174,6 @@ def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
         "Target postgres",
         "Target mysql",
     ]
-    native = _job(workflow, "native_runtime_thirteen")
-    assert re.findall(r"(?m)^          - ([\w-]+)$", native) == list(ci.PARTITIONS)
-    assert "needs: native_wheel_linux\n" in native
 
 
 def test_native_jobs_install_the_toolchain_the_repository_pins() -> None:
@@ -187,6 +189,9 @@ def test_native_jobs_install_the_toolchain_the_repository_pins() -> None:
     for job in NATIVE_RUNNERS:
         assert _job(workflow, job).count(install) == 1
     assert workflow.count("rustup toolchain install") == len(NATIVE_RUNNERS)
+    windows = WINDOWS_PATH.read_text(encoding="utf-8")
+    assert _job(windows, "native_wheel_linux").count(install) == 1
+    assert windows.count("rustup toolchain install") == 1
 
 
 def test_native_checks_regenerate_the_parser_tables_and_run_the_parse_oracle() -> None:
@@ -194,6 +199,9 @@ def test_native_checks_regenerate_the_parser_tables_and_run_the_parse_oracle() -
     checks = _job(workflow, "native_checks")
     for command in (
         "run: uv run python scripts/gen_parser_tables.py --check\n",
+        "uv run python scripts/gen_capability_tables.py --check\n",
+        "uv run python scripts/gen_portable_records.py --check\n",
+        "run: cargo test --locked -p pietto-cli-core --test portable_paths\n",
         'uv run python scripts/dump_parse.py "$RUNNER_TEMP/parse-oracle.jsonl"\n',
         'PIETTO_PARSE_ORACLE="$RUNNER_TEMP/parse-oracle.jsonl" cargo test --locked '
         "-p pietto-syntax --test oracle_parse -- --ignored\n",
@@ -213,6 +221,65 @@ def test_each_native_wheel_smoke_checks_the_build_identity() -> None:
     for job in ("native_wheel_linux", "native_wheel"):
         assert _job(workflow, job).count(identity) == 1
     assert workflow.count(identity) == 2
+    windows = WINDOWS_PATH.read_text(encoding="utf-8")
+    assert _job(windows, "native_wheel_linux").count(identity) == 1
+    assert windows.count(identity) == 1
+
+
+def test_native_caches_follow_the_tree_and_every_push_wheel_compares() -> None:
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    windows = WINDOWS_PATH.read_text(encoding="utf-8")
+    # Each wheel of a push runs the in-tree A/B on itself; the daily Linux wheel's
+    # native 3.13 shards run the parity harness instead.
+    compare = "python -I tests/_pietto_harness_conformance_ab.py "
+    for job in ("native_wheel_linux", "native_wheel"):
+        assert _job(workflow, job).count(compare) == 1
+    assert workflow.count(compare) == 2 and compare not in windows
+    # Each native cache is keyed by rust/ and restores the job's latest one for the same
+    # lock, else any, so a push rebuilds only the crates it changed. rust/ is hashed in a
+    # step before the cache's: the cache's post step evaluates its key again after the
+    # build, and hashFiles fails on a dangling symbolic link a test leaves under
+    # rust/target. On an exact hit rust/ is that build's own, so its files are dated
+    # back for cargo to reuse it.
+    hash_rust = (
+        "      - name: Hash rust/ before the build\n"
+        "(?:        #.*\n)+"
+        "        id: key\n"
+        + re.escape(
+            '        run: echo "rust=${{ hashFiles(\'rust/**\') }}" >> "$GITHUB_OUTPUT"\n'
+        )
+        + "      - name: Restore the dependency build cache\n"
+    )
+    viii = (
+        "      - name: Date rust/ back on an exact cache hit\n"
+        "(?:        #.*\n)+"
+        "        if: steps.cache.outputs.cache-hit == 'true'\n"
+        "        run: find rust -path rust/target -prune -o -exec touch -t 200001010000 \\{\\} \\+\n"
+    )
+    for text, jobs in (
+        (workflow, ("checks", "wheel", "wheel", "tests")),
+        (windows, ("wheel",)),
+    ):
+        keys = re.findall(
+            r"(?m)^"
+            + hash_rust
+            + r"        id: cache\n        uses: actions/cache@.*\n        with:\n"
+            r"(?:          .*\n)+?"
+            r"          key: (native-[a-z]+-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-)"
+            r"(\$\{\{ hashFiles\('rust-toolchain\.toml', 'rust/Cargo\.lock'\) \}\}-)"
+            r"\$\{\{ steps\.key\.outputs\.rust \}\}\n"
+            r"          restore-keys: \|\n            (.*)\n            (.*)\n" + viii,
+            text,
+        )
+        assert [prefix for prefix, *_ in keys] == [
+            f"native-{job}-${{{{ runner.os }}}}-${{{{ runner.arch }}}}-" for job in jobs
+        ]
+        assert all(
+            same == prefix + lock and other == prefix
+            for prefix, lock, same, other in keys
+        )
+        assert text.count("actions/cache@") == text.count("cache-hit") == len(keys)
+        assert text.count("rust/**") == len(keys)
 
 
 def _realized_job_names(workflow: str, jobs=EXPECTED_JOBS) -> list[str]:
@@ -348,16 +415,15 @@ def test_windows_jobs_run_the_platform_neutral_areas_outside_coverage() -> None:
         for first in "abcdefghijklmnopqrstuvwxyz0123456789_":
             name = f"tests/test_sql_{first}x.py"
             assert sum(fnmatch.fnmatchcase(name, p) for p in sql) == 1
-    assert "needs:" not in workflow
     # Goldens and fixtures are compared as bytes, so a Windows checkout keeps LF.
     attributes = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
     assert attributes.startswith("* text=auto eol=lf\n")
 
 
-def test_windows_jobs_run_each_day_and_on_dispatch_but_on_no_push() -> None:
+def test_daily_jobs_run_each_day_and_on_dispatch_but_on_no_push() -> None:
     windows = WINDOWS_PATH.read_text(encoding="utf-8")
-    # Topology 5 (PL.140): each day on main's head and, dispatched, on a release
-    # commit, with the read-only token of natural CI.
+    # Topology 5 (PL.140) and 6 (SW-19): each day on main's head and, dispatched,
+    # on a release commit, with the read-only token of natural CI.
     assert re.search(
         r'(?m)^on:\n  schedule:\n    - cron: "\d+ \d+ \* \* \*"\n  workflow_dispatch:\n\n'
         r"permissions:\n  contents: read\n\njobs:\n",
@@ -365,17 +431,24 @@ def test_windows_jobs_run_each_day_and_on_dispatch_but_on_no_push() -> None:
     )
     assert (
         tuple(re.findall(r"(?m)^  ([a-z_]+):$", windows.split("jobs:\n", 1)[1]))
-        == WINDOWS_JOBS
+        == DAILY_JOBS
     )
     for job in WINDOWS_JOBS:
         assert _job(windows, job).count("runs-on: windows-latest") == 1
-    assert windows.count("runs-on:") == len(WINDOWS_JOBS)
-    assert windows.count("persist-credentials: false") == len(WINDOWS_JOBS)
+    for job in DAILY_NATIVE_JOBS:
+        runner = NATIVE_RUNNERS.get(job, "ubuntu-latest")
+        assert _job(windows, job).count(f"runs-on: {runner}") == 1
+    assert windows.count("runs-on:") == len(DAILY_JOBS)
+    assert windows.count("persist-credentials: false") == len(DAILY_JOBS)
     lowered = windows.lower()
     assert not [f for f in FORBIDDEN if f != "workflow_dispatch:" and f in lowered]
-    realized = _realized_job_names(windows, WINDOWS_JOBS)
+    realized = _realized_job_names(windows, DAILY_JOBS)
     assert realized == [
-        f"Windows {p} / {s}" for p, _ in PRIMARY for s in WINDOWS_SHARDS
+        *(f"Windows {p} / {s}" for p, _ in PRIMARY for s in WINDOWS_SHARDS),
+        "Native / wheel linux-x86_64",
+        *(f"Native 3.13 / {partition}" for partition in ci.PARTITIONS),
+        "Native 3.13 / package",
+        "Native 3.13",
     ]
     # The release script requires each of them green on the release commit.
     assert len(realized) == publish_release.WINDOWS_JOBS
@@ -384,7 +457,26 @@ def test_windows_jobs_run_each_day_and_on_dispatch_but_on_no_push() -> None:
         == WINDOWS_PATH.relative_to(REPO_ROOT).as_posix()
     )
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-    assert not [n for n in _realized_job_names(workflow) if n.startswith("Windows")]
+    assert not [
+        n
+        for n in _realized_job_names(workflow)
+        if n.startswith(("Windows", "Native 3.13"))
+    ]
+    # The native 3.13 context waits for a Linux wheel of its own, the push's up to
+    # the last step, which uploads the wheel where the push's compares it.
+    for job in ("native_runtime_thirteen", "native_package_thirteen"):
+        assert "\n    needs: native_wheel_linux\n" in _job(windows, job)
+    assert (
+        "\n    needs: [native_package_thirteen, native_runtime_thirteen]\n"
+        "    if: always()\n"
+    ) in _job(windows, "native_thirteen")
+    daily, push = (
+        _job(text, "native_wheel_linux").split("\n      - name: ")
+        for text in (windows, workflow)
+    )
+    assert daily[:-1] == push[:-1]
+    assert daily[-1].startswith("Upload the native wheel for the native 3.13 jobs\n")
+    assert push[-1].startswith("Compare the native wheel with its Python path ")
 
 
 def test_ci_invokes_only_the_accepted_release_readiness_commands() -> None:
@@ -426,8 +518,7 @@ def test_every_action_is_pinned_to_a_reviewed_full_sha(path: Path) -> None:
     )
     assert len(uses) == workflow.count("uses:")
     used = {repository for repository, _, _ in uses}
-    # The Windows jobs use only checkout, setup-python and setup-uv.
-    assert used == set(ACTIONS) if path == WORKFLOW_PATH else used < set(ACTIONS)
+    assert used == set(ACTIONS)
     for repository, sha, version in uses:
         assert (sha, version) == ACTIONS[repository]
     assert not re.search(
@@ -582,12 +673,12 @@ def test_two_target_cells_and_strict_always_aggregate_are_explicit() -> None:
     assert "fail-fast: false" in target
     assert "exclude:" not in target and "include:" not in target
     assert (
-        "needs: [python_twelve, python_thirteen, python_fourteen, native_thirteen, target_conformance]"
+        "needs: [python_twelve, python_thirteen, python_fourteen, target_conformance]"
         in aggregate
     )
     assert "if: always()" in aggregate
     assert (
-        "COMPILER_STATUS: ${{ needs.python_twelve.result == 'success' && needs.python_thirteen.result == 'success' && needs.python_fourteen.result == 'success' && needs.native_thirteen.result == 'success' && 'success' || 'failure' }}"
+        "COMPILER_STATUS: ${{ needs.python_twelve.result == 'success' && needs.python_thirteen.result == 'success' && needs.python_fourteen.result == 'success' && 'success' || 'failure' }}"
         in aggregate
     )
     assert "TARGET_STATUS: ${{ needs.target_conformance.result }}" in aggregate

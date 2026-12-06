@@ -75,8 +75,8 @@ commands, diagnostics, and commit messages in English.
   Current CI may own independent auxiliary checks as specified by the active
   dispatch. Publication/Git infrastructure needs a depth-one validation.
   Natural CI owns final Python 3.12, 3.13 and 3.14 coverage in two workflows:
-  `ci.yml` on each push, and `windows.yml`, its Windows jobs, each day and on
-  each release commit; no runner report stands in for either.
+  `ci.yml` on each push, and `windows.yml`, its Windows and native 3.13 jobs,
+  each day and on each release commit; no runner report stands in for either.
 
 ## Decisions and authority
 

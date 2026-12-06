@@ -11,9 +11,9 @@ take, reads no credential and opens no network connection.
 GITHUB_ACTIONS is set: CI runs only the dry run and the self-tests. Otherwise
 it performs the actions in this order, stopping at the first failure:
 remote state, natural CI of the commit and its Windows run, tag, GitHub
-pre-release, PyPI upload, channel checks. The Windows workflow runs on no push
-(topology 5, PL.140): the operator dispatches it on main once main is the
-commit, and --execute needs that one run green, all its jobs successful, and
+pre-release, PyPI upload, channel checks. The Windows workflow, which also holds
+the native 3.13 context from topology 6, runs on no push (topology 5, PL.140):
+the operator dispatches it on main once main is the commit, and --execute needs that one run green, all its jobs successful, and
 every other Windows run on the commit, a daily one, green on attempt 1. It
 reads the tokens only from the environment variables
 PIETTO_RELEASE_GH_TOKEN and PIETTO_PYPI_TOKEN and never prints them; set them
@@ -78,9 +78,10 @@ TOKEN_VARIABLES = ("PIETTO_RELEASE_GH_TOKEN", "PIETTO_PYPI_TOKEN")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{20,}")
 CI_VARIABLES = ("CI", "GITHUB_ACTIONS")
 # Natural CI's nine Windows jobs, three shards of each Python, in a workflow of
-# their own since topology 5 (PL.140).
+# their own since topology 5 (PL.140), joined by topology 6 (SW-19) by the native
+# 3.13 context's ten: the Linux wheel, its package and seven shards, and its completion.
 WINDOWS_WORKFLOW = ".github/workflows/windows.yml"
-WINDOWS_JOBS = 9
+WINDOWS_JOBS = 19
 # git grep -E patterns that the tag would freeze, with the paths each reads (between releases only the third
 # matches: README's links to main, which `release_prep.py bump` pins): a fill
 # placeholder or the rehearsal's stand-in for one, a candidate's <FACT-NAME> placeholder, a README link to main

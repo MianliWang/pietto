@@ -681,7 +681,7 @@ def complete_history_fixture(run="37"):
     from _pietto_ci_coverage import _reports
 
     runtimes = {}
-    for py in w.RUNTIMES:
+    for py in w.PYTHONS:
         collection, reports = _reports()
         context = {
             **collection["context"],
@@ -1026,7 +1026,7 @@ def test_mandatory_current_raw_transport_fails_on_digest_or_context_drift(
     value = complete_history_fixture()
     rows = []
     payloads = {}
-    for index, py in enumerate(w.RUNTIMES, 1):
+    for index, py in enumerate(w.PYTHONS, 1):
         data = w.canonical(value["runtimes"][py])
         payloads[index] = data
         rows.append(
@@ -1062,7 +1062,7 @@ def test_mandatory_current_raw_transport_fails_on_digest_or_context_drift(
     provider_head = context["checkout"]
     monkeypatch.setattr(w, "github_bytes", get)
     facts = w.fetch_current_summaries(context, "test-token", tmp_path / "valid")
-    assert len(facts) == len(w.RUNTIMES) and {
+    assert len(facts) == len(w.PYTHONS) and {
         p.name for p in (tmp_path / "valid").iterdir()
     } == {r["name"] for r in rows}
     context = {**context, "event": "pull_request", "branch": "12/merge"}
@@ -1071,7 +1071,7 @@ def test_mandatory_current_raw_transport_fails_on_digest_or_context_drift(
         row["workflow_run"]["head_sha"] = provider_head
     assert len(
         w.fetch_current_summaries(context, "test-token", tmp_path / "pr-merge")
-    ) == len(w.RUNTIMES)
+    ) == len(w.PYTHONS)
     rows[0]["digest"] = "sha256:" + "0" * 64
     with pytest.raises(ValueError, match="identity mismatch"):
         w.fetch_current_summaries(context, "test-token", tmp_path / "bad")
@@ -1192,7 +1192,7 @@ def test_cost_needs_the_qualified_job_as_a_path_of_its_own():
     cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 9)], ci.POLICY)
     assert cost["complete"] and cost["longest_dependency_path_job_seconds"] == 540
     cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0)], ci.POLICY)
-    # The native completion's path starts with the Linux wheel: four jobs.
+    # The gated paths start with the Linux wheel and the Rust checks: four jobs.
     assert cost["longest_dependency_path_job_seconds"] == 240
     # A run of topology 4, with a Windows job, is not a run of this topology.
     windows = job("Windows 3.13 / sql-h-z", 1)

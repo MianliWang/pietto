@@ -856,12 +856,12 @@ def complete_health(args, context):
             + json.dumps(facts, ensure_ascii=True)
         )
     expected_names = {
-        health_name({**context, "python": py}, "summary") for py in workloads.RUNTIMES
+        health_name({**context, "python": py}, "summary") for py in workloads.PYTHONS
     }
     if {p.name for p in args.health_dir.iterdir()} != expected_names:
         raise ValueError("missing or foreign runtime summary files")
     runtimes = {}
-    for py in workloads.RUNTIMES:
+    for py in workloads.PYTHONS:
         value = workloads.read_json(
             args.health_dir / health_name({**context, "python": py}, "summary")
         )

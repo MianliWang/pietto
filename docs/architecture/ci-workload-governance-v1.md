@@ -48,8 +48,8 @@ placement以`shards`列出目标；列出多个shard时，可选的`whole_files`
 installed product）、七个runtime分片与一个completion job，加两个target job与target aggregate，PL.50 Q2 A；再加`Qualified 3.13`，PL.108）；
 每个Python的三个Windows分片自拓扑5起在独立的Windows workflow中（下表）。
 保留三个Python completion contexts与strict target aggregate：completion needs该Python的Compiler、Package与runtime jobs，两个checks job都成功
-才把checks status记为success。拓扑5的run先同时启动34个job（25个纯job与9个原生job），Linux wheel结束时放出8个原生3.13 job，
-`Native / Rust checks`结束时放出排队顺序门控的5个job，峰值约40，即账户的40个并发托管job（2026-11-30三个PR run重叠时实测
+才把checks status记为success。拓扑6的run先同时启动34个job（25个纯job与9个原生Rust job），Linux wheel与
+`Native / Rust checks`都结束时放出排队顺序门控的5个job，至多39个，在账户的40个并发托管job之内（2026-11-30三个PR run重叠时实测
 同时运行的上限为40）；runtime分片数上限`MAX_RUNTIME_SHARDS`为7即由此而来，再加job会排队而不是缩短wall time（拓扑4的实测见下文）。
 plan与emission两个portability family因此合用一个load分片：六个standalone节点在4个worker上两轮跑完，仍短于最长的general-runtime分片。
 aggregate必须等三个completion：它的verdict要求三者与两个target都成功，health还要读三份completion summary；它自身约1分钟。
@@ -59,7 +59,7 @@ aggregate必须等三个completion：它的verdict要求三者与两个target都
 
 | job | runner | 范围 | coverage/health |
 | --- | --- | --- | --- |
-| Windows 3.12 / 3.13 / 3.14 | 自拓扑5起在`.github/workflows/windows.yml`：每日在`main`的head上运行，并以`workflow_dispatch`在每个发布提交上运行；windows-latest；确切setup-python补丁pin：3.13、3.14与Linux同为3.13.15、3.14.10，3.12安全补丁无Windows构建，固定为最后一个有Windows构建的3.12.10 | parser、semantic、ir、plan、sql、project、cli、results八个area的`tests/test_<area>_*.py`，加SQLite文件路由的`tests/test_execution_api_sqlite_file.py`（原生格在此断言路由自身的拒绝后跳过，PL.59）；每个Python分成三个分片：`sql-a-f-and-areas`（`tests/test_sql_[a-f]*.py`、parser、ir、plan、project、cli、results六个area与SQLite文件路由）、`sql-g-and-semantic`（`tests/test_sql_g*.py`与semantic area，使三片本地时长相近）、`sql-h-z`（`tests/test_sql_[!a-g]*.py`），未知分片名直接失败；各`-n 4 --dist=worksteal`，按测试而不按文件发放，因为`tests/test_sql_grouped.py`一个文件约占这些area三分之一的时间，loadfile下它独占一个worker，是此前Windows job时长的下限；`tests/test_ci_workflow.py`展开三组glob，证明每个文件恰在一个分片，任何`test_sql_`新文件也恰落入一个；无extra的installed wheel smoke每个Python只在`sql-g-and-semantic`分片跑一次 | 不进exact v2 coverage、partition health与health成本：它们不在per-push的run中；`scripts/publish_release.py`要求发布提交上恰有该workflow的一个dispatch run，attempt 1，9个job全部success，且该提交上该workflow的每个run（含每日run）都已完成、success、attempt 1 |
+| Windows 3.12 / 3.13 / 3.14 | 自拓扑5起在`.github/workflows/windows.yml`：每日在`main`的head上运行，并以`workflow_dispatch`在每个发布提交上运行；windows-latest；确切setup-python补丁pin：3.13、3.14与Linux同为3.13.15、3.14.10，3.12安全补丁无Windows构建，固定为最后一个有Windows构建的3.12.10 | parser、semantic、ir、plan、sql、project、cli、results八个area的`tests/test_<area>_*.py`，加SQLite文件路由的`tests/test_execution_api_sqlite_file.py`（原生格在此断言路由自身的拒绝后跳过，PL.59）；每个Python分成三个分片：`sql-a-f-and-areas`（`tests/test_sql_[a-f]*.py`、parser、ir、plan、project、cli、results六个area与SQLite文件路由）、`sql-g-and-semantic`（`tests/test_sql_g*.py`与semantic area，使三片本地时长相近）、`sql-h-z`（`tests/test_sql_[!a-g]*.py`），未知分片名直接失败；各`-n 4 --dist=worksteal`，按测试而不按文件发放，因为`tests/test_sql_grouped.py`一个文件约占这些area三分之一的时间，loadfile下它独占一个worker，是此前Windows job时长的下限；`tests/test_ci_workflow.py`展开三组glob，证明每个文件恰在一个分片，任何`test_sql_`新文件也恰落入一个；无extra的installed wheel smoke每个Python只在`sql-g-and-semantic`分片跑一次 | 不进exact v2 coverage、partition health与health成本：它们不在per-push的run中；`scripts/publish_release.py`要求发布提交上恰有该workflow的一个dispatch run，attempt 1，19个job（这九个与下文拓扑6移入的九个原生3.13 job及其自己的Linux wheel job）全部success，且该提交上该workflow的每个run（含每日run）都已完成、success、attempt 1 |
 | Qualified 3.13 | ubuntu-latest；不用setup-python，uv 0.11.19安装的CPython 3.13.13（集成主机的补丁）；不needs任何job，也不被needs | 一个带`arrow` extra的locked环境：应用存储类或SQLite类的全部测试文件，`--pietto-storage-class=qualified --pietto-sqlite-class=qualified`，`-n 4 --dist=loadfile`；测试前`scripts/ci_validation.py check-qualified`核对补丁、临时根上的存储profile与`sqlite_file`路由的构建，测试后只容许`QUALIFIED_SKIPS`列出的跳过（所列测试函数的每个cell，各带其原因），且清单中每个文件都要有运行过的case；然后Phase70联合验收的`param_r2`形状在PostgreSQL 18.6上跑`postgres_rows`与`postgres_adbc`（镜像按pins文件的digest拉取），checker只答MATCHED | 不进exact v2 coverage与partition health；health成本把它记为必需job与独立路径；结果只是Gate 3证据 |
 
 Windows分片不needs其他job，也不被needs；失败即该Windows run失败：每日run的失败是`main`的head上的失败，发布提交上的失败阻止发布，二者都像natural CI失败一样保留并在child提交中修复，不重新dispatch。POSIX专属测试以自身的skipif/importorskip跳过，
@@ -86,9 +86,9 @@ setup/call/teardown秒数之和）最大的单元，未估计文件保持xdist�
 （`3.13-native`要求`pietto._dispatch.implementation() == "native"`，其余context要求`"python"`）；`Native 3.13 / package`
 （needs该wheel）做独立full collection与3.13 `Package`的installed检查（`package_smoke.py --native-wheel`），`Native 3.13`
 （needs package与七个分片）按本节规则核对其disjoint union=U并写第四份runtime summary，aggregate needs它。另有不进coverage的原生Rust job：
-`Native / Rust checks`（fmt、clippy `-D warnings`、`pietto-native`的单元测试、`scripts/crate_graph.py`）、三个非x86-64平台的`Native / wheel <平台>`与四个
+`Native / Rust checks`（fmt、clippy `-D warnings`、`pietto-native`的单元测试、`pietto-cli-core`的`portable_paths`、`scripts/crate_graph.py`、三张生成表的`--check`）、三个非x86-64平台的`Native / wheel <平台>`与四个
 `Native / tests <平台>`（`cargo test --workspace`，不等wheel），runner为钉住的`ubuntu-24.04`、`ubuntu-24.04-arm`、`macos-15`、
-`windows-2025`（编译器进入捆绑SQLite的身份）；它们只缓存依赖构建（`actions/cache`，键为`rust-toolchain.toml`与`rust/Cargo.lock`）。
+`windows-2025`（编译器进入捆绑SQLite的身份）；它们缓存构建目录（`actions/cache`，键为`rust-toolchain.toml`与`rust/Cargo.lock`的哈希，加上构建之前一步对`rust/`求的哈希（那时还没有`rust/target`：缓存的post步在构建之后再求一次键，那时对`rust/`求hashFiles会在测试留在`rust/target`下的条目上失败）；未命中时取同一job与runner同一把锁最近的一份，再不然任一把锁最近的一份；拓扑6起精确命中时把`rust/`的文件日期改回旧时刻，见拓扑6一段）。四个平台的wheel job都在本平台wheel上跑in-tree A/B（`tests/_pietto_harness_conformance_ab.py --ci-subset`，Windows不含lsp格）。
 共61个realized job，48个想在t=0启动，超过40的部分排队；health成本把原生completion链（Linux wheel、package与分片之最、completion）
 记为一条依赖路径，其余原生job各为独立路径。workflow汇总的上限随四份runtime summary变为5MiB。之前的run缺这些job，history在有三次
 拓扑4的run之前保持INSUFFICIENT_EVIDENCE。
@@ -107,6 +107,19 @@ checks的结束时间和原生3.13 job的起跑时间，由它决定门控是否
 实测时长）给出均值18.9、p90 19.9，8%超过20分钟（拓扑4为23.1、p90 25.9，96%）；它系统性偏高：拓扑3高0.4（18.1对实测均值17.7），按两次L1
 run各自实测时长回放高1.3与1.35（22.7对21.4，22.1对20.75）。同样回放到拓扑5，两次L1 run都是18.2分钟。模型、回放脚本与数据是lead在Git之外的
 工作记录（w82）。
+拓扑版本为6（owner 2026-12-06，SW-19，与PL.140 (2)、PL.138 (5)的答复同类）：L2起Linux wheel要重编crate链（约8分钟），原生3.13链
+（wheel、package与七个分片之最、completion、aggregate）使每次push的投影约26分钟。三处改动：(1) 原生3.13 context的九个job（七个分片、
+package与completion，job名、步骤、pin与分片不变）离开每次push与pull request，移入`.github/workflows/windows.yml`，等该workflow自己的
+`Native / wheel linux-x86_64`：它与`ci.yml`的同名job到smoke为止逐字相同，最后一步上传wheel而不跑A/B（分片上的parity harness做同一比较）。
+发布提交上的那次dispatch run因此有19个job，`scripts/publish_release.py`的Windows规则照旧适用。per-push的natural CI为43个job；aggregate不再
+needs原生completion，workflow health只读三个Python的summary（上限4MiB）；`3.13-native`仍是completion context，只在`windows.yml`里核对。
+代价：原生的完整Python套件（原生wheel上跑全部测试）发现的问题至多晚一天。(2) 每个原生缓存步精确命中时把`rust/`（`rust/target`除外）
+的文件日期改为2000-01-01（lane l3ci的手段viii）：cargo按文件日期判断path crate是否要重编，checkout使每个文件都是新的；精确命中说明
+`rust/`与存缓存时逐字节相同，旧日期为真，于是只有build script读`src/pietto`的`pietto-native`重编；部分命中或未命中时不动。
+(3) Linux wheel job在smoke之后重新跑in-tree A/B，与另三个平台相同。health成本：原生completion链不再是路径；之前的run多九个原生3.13
+job，成本不完整，history在有三次拓扑6的run之前保持INSUFFICIENT_EVIDENCE。预期wall（同一模型，L2的原生job时长在runner实测前是估计）：
+改`rust/`的push p50 19.0，3%超过20分钟，由`Native / tests macos-arm64`的估计19分钟定（乘1.2即22.8）；不改`rust/`的push p50 18.1，
+2%超过20分钟，由纯路径定；门控与job 2的A/B各自对两者的影响都在0.1分钟以内。门控按PL.140的规则保留：拓扑6起它只让这5个job等到Linux wheel与Rust checks结束，由二者实测的结束时间决定它是否保留。
 
 ## managed locality与观察
 
@@ -119,7 +132,7 @@ runtime及明确standalone/forward/reverse/native目的不是重复。只有acqu
 ## advisory health、历史与信任
 
 partition与runtime health v1每份≤1MiB；workflow汇总逐字包含各runtime的summary，上限是它们的上限之和
-再加1MiB（拓扑4共5MiB）。30日retention，独立于coverage/receipts。包含context、policy/topology、patch、
+再加1MiB（拓扑4共5MiB，拓扑6起三份summary共4MiB）。30日retention，独立于coverage/receipts。包含context、policy/topology、patch、
 实际可用child-domain、runner image/OS/arch、worker数、node/group counts、scheduler、elapsed/startup、
 worker phase sums/finish spread、bounded slow nodes/groups、managed production与完整性。可选CPU/memory缺失为null。
 phase时长包含等待/child/preparation，不当CPU；finish spread只筛查，必须同时呈现粒度和任务数。

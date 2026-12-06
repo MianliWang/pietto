@@ -577,12 +577,6 @@ def _natural_ci_job_names() -> tuple[str, ...]:
                         "windows-x86_64",
                     )
                 },
-                *{
-                    f"Native 3.13 / {partition}"
-                    for partition in ci_validation.PARTITIONS
-                },
-                "Native 3.13 / package",
-                "Native 3.13",
             }
         )
     )

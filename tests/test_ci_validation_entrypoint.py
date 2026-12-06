@@ -830,12 +830,16 @@ def test_ci_keeps_three_jobs_and_uses_the_same_default_resource_policy() -> None
     assert workflow.count("    name: Python 3.12\n") == 1
     assert workflow.count("    name: Python 3.13\n") == 1
     assert workflow.count("    name: Python 3.14\n") == 1
-    assert workflow.count("    name: Native 3.13\n") == 1
-    assert workflow.count("uv run python scripts/ci_validation.py run") == 4
+    assert workflow.count("uv run python scripts/ci_validation.py run") == 3
+    # The native 3.13 context's, each day and on the release commit (SW-19).
+    daily = (REPO_ROOT / ".github/workflows/windows.yml").read_text(encoding="utf-8")
+    assert daily.count("    name: Native 3.13\n") == 1
+    assert daily.count("uv run python scripts/ci_validation.py run") == 1
     runner = (REPO_ROOT / "scripts/ci_validation.py").read_text(encoding="utf-8")
     assert "validate._pytest_command(args, parser)" in runner
-    assert "--pytest-workers" not in workflow
-    assert "--pytest-maxprocesses" not in workflow
+    for text in (workflow, daily):
+        assert "--pytest-workers" not in text
+        assert "--pytest-maxprocesses" not in text
 
 
 def test_slice5_resource_evidence_and_handoff_are_exact() -> None:

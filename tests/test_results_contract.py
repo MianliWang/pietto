@@ -343,10 +343,14 @@ def test_ci_requires_separate_installed_product_evidence(monkeypatch):
     for runtime in ("3.13", "3.13-native"):
         ci.check_product(Path("product.json"), {"python": runtime})
     assert checked == [("3.13", False), ("3.13", True)]
-    workflow = (
-        Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
-    ).read_text()
-    # Package and completion of each Python, and of the native context.
-    assert workflow.count("Run installed result product consumer") == 4
-    assert workflow.count("Download required installed result product evidence") == 4
-    assert workflow.count('--product "$RUNNER_TEMP/product-reports/') == 4
+    workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+    # Package and completion of each Python, and of the native context, which
+    # runs each day and on the release commit (SW-19).
+    for name, count in (("ci.yml", 3), ("windows.yml", 1)):
+        workflow = (workflows / name).read_text()
+        assert workflow.count("Run installed result product consumer") == count
+        assert (
+            workflow.count("Download required installed result product evidence")
+            == count
+        )
+        assert workflow.count('--product "$RUNNER_TEMP/product-reports/') == count
