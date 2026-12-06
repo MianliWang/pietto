@@ -5477,7 +5477,8 @@ def test_a_join_past_a_refused_let_misses_k_none_errors_outside_let_values(
     order: str,
     missing: tuple[str, ...],
 ) -> None:
-    """Pins a known limitation (docs/release-notes.d/82-f04-f5f7.md): past a
+    """Pins a known limitation (docs/release-notes.md
+    #a-project-join-relation-is-checked-past-a-refused-where-or-let): past a
     refused `let:` clause, a project reads a binding without an error of its
     own that the clause does not admit (`k0 = None`) as written only where it
     reads a `let` value. In QUALIFY, an aggregate window's argument and an
