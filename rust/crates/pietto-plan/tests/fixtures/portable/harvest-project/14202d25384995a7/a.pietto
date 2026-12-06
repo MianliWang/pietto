@@ -1,0 +1,11 @@
+shape Row:
+    id: Int
+    name: Text | None
+source rows: Row = postgres.table("public.users")
+table first:
+    from rows
+    select:
+        a = name
+        b = name
+        key = id
+export table first

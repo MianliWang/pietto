@@ -1,0 +1,40 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+query result:
+    from lhs
+    let l0 = id
+    let l1 = coalesce(l0, 1)
+    let l2 = coalesce(l1, 1)
+    let l3 = coalesce(l2, 1)
+    let l4 = coalesce(l3, 1)
+    let l5 = coalesce(l4, 1)
+    let l6 = coalesce(l5, 1)
+    let l7 = coalesce(l6, 1)
+    let l8 = coalesce(l7, 1)
+    let l9 = coalesce(l8, 1)
+    let l10 = coalesce(l9, 1)
+    let l11 = coalesce(l10, 1)
+    let l12 = coalesce(l11, 1)
+    let l13 = coalesce(l12, 1)
+    let l14 = coalesce(l13, 1)
+    let l15 = coalesce(l14, 1)
+    let l16 = coalesce(l15, 1)
+    let l17 = coalesce(l16, 1)
+    let l18 = coalesce(l17, 1)
+    let l19 = coalesce(l18, 1)
+    let l20 = coalesce(l19, 1)
+    let l21 = coalesce(l20, 1)
+    let l22 = coalesce(l21, 1)
+    let l23 = coalesce(l22, 1)
+    let l24 = coalesce(l23, 1)
+    let l25 = coalesce(l24, 1)
+    let l26 = coalesce(l25, 1)
+    let l27 = coalesce(l26, 1)
+    let l28 = coalesce(l27, 1)
+    let l29 = coalesce(l28, 1)
+    select:
+        id
+        w = l29

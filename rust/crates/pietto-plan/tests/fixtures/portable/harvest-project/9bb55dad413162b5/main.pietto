@@ -1,0 +1,11 @@
+shape Row:
+    id: Int
+    active: Bool | None
+source records: Row = postgres.table("records")
+relationship Same(a: Row, b: Row):
+    a.id == b.id and a.active
+query output:
+    let row = records
+    from row
+    where Same(row, row) or not Same(row, row)
+    select outcome = not Same(row, row)

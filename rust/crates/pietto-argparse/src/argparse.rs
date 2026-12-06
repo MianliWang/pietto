@@ -69,6 +69,43 @@ fn char_len(s: &str) -> i64 {
     i64::try_from(s.chars().count()).unwrap_or(i64::MAX)
 }
 
+/// 3.12's `re.findall(r'\(.*?\)+(?=\s|$)|\[.*?\]+(?=\s|$)|\S+', usage)` (N1): a bracketed run
+/// that ends before whitespace or the end is one part, else each run of non-space.
+fn usage_regexp_parts(usage: &str) -> Vec<String> {
+    let chars: Vec<char> = usage.chars().collect();
+    let ends_part = |i: usize| chars.get(i).is_none_or(|c| c.is_whitespace());
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let close = match chars[i] {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        let mut end = None;
+        let mut j = i + 1;
+        // `.*?` grows one character (never a newline) at a time; `\)+` then takes the whole run.
+        while let (Some(close), None, Some(&c)) = (close, end, chars.get(j)) {
+            if c == close {
+                let run = j + chars[j..].iter().take_while(|&&d| d == close).count();
+                end = ends_part(run).then_some(run);
+            }
+            if c == '\n' {
+                break;
+            }
+            j += 1;
+        }
+        let end = end.unwrap_or_else(|| i + chars[i..].iter().take_while(|c| !c.is_whitespace()).count());
+        parts.push(chars[i..end].iter().collect());
+        i = end;
+    }
+    parts
+}
+
 const DASH: u32 = '-' as u32;
 const EQUALS: u32 = '=' as u32;
 
@@ -1423,8 +1460,14 @@ impl<'a> HelpFormatter<'a> {
                 [prog, action_usage.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
             let text_width = self.width - self.current_indent;
             if char_len(prefix) + char_len(&usage) > text_width {
-                let (parts, pos_start) = self.usage_parts(parser, &ordered, Some(optionals.len()));
-                let pos_start = pos_start.unwrap_or(parts.len());
+                let (mut parts, pos_start) = self.usage_parts(parser, &ordered, Some(optionals.len()));
+                let mut pos_start = pos_start.unwrap_or(parts.len());
+                if self.python.splits_usage_by_regexp() {
+                    let opt_parts = usage_regexp_parts(&self.usage_parts(parser, &optionals, None).0.join(" "));
+                    pos_start = opt_parts.len();
+                    let pos_usage = self.usage_parts(parser, &positionals, None).0.join(" ");
+                    parts = [opt_parts, usage_regexp_parts(&pos_usage)].concat();
+                }
                 let (opt_parts, pos_parts) = parts.split_at(pos_start);
                 let get_lines = |parts: &[String], indent: &str, prefix: Option<&str>| {
                     let mut lines: Vec<String> = Vec::new();
@@ -1481,6 +1524,87 @@ impl<'a> HelpFormatter<'a> {
         format!("{prefix}{usage}\n\n")
     }
 
+    /// One action's usage part: a positional in a group loses its outer `[]`, an optional not
+    /// required (by itself or its group) nor in a group gains them.
+    fn action_usage(&self, action: &Action, in_group: bool, group_required: bool) -> String {
+        if action.option_strings.is_empty() {
+            let part = self.format_args(action, action.dest.as_deref().unwrap_or_default());
+            return if in_group && part.starts_with('[') && part.ends_with(']') {
+                part[1..part.len() - 1].to_owned()
+            } else {
+                part
+            };
+        }
+        let option = &action.option_strings[0];
+        let part = if action.nargs == Nargs::Exactly(0) {
+            option.clone()
+        } else {
+            format!("{option} {}", self.format_args(action, &default_optional_metavar(action)))
+        };
+        if action.required || group_required || in_group { part } else { format!("[{part}]") }
+    }
+
+    /// `_get_actions_usage_parts` from 3.14.3 (N1): each mutually exclusive group whole at its
+    /// first member, the optionals' entries first, then each positional with its group's
+    /// options in front; `pos_start` is always given.
+    fn regrouped_usage_parts(&self, parser: &ArgumentParser, actions: &[usize]) -> (Vec<String>, Option<usize>) {
+        // `action_groups`: each action with the last group that lists it, popped as it is taken.
+        let mut free: Vec<(usize, Option<&MutexGroup>)> = actions
+            .iter()
+            .map(|&a| (a, parser.mutex_groups.iter().rev().find(|group| group.actions.contains(&a))))
+            .collect();
+        fn take<'g>(free: &mut Vec<(usize, Option<&'g MutexGroup>)>, action: usize) -> Option<Option<&'g MutexGroup>> {
+            free.iter().position(|&(a, _)| a == action).map(|i| free.remove(i).1)
+        }
+        let is_option = |a: usize| !parser.actions[a].option_strings.is_empty();
+        let gather = |free: &mut Vec<(usize, Option<&MutexGroup>)>, group: &MutexGroup| {
+            let mut members = Vec::new();
+            for &other in &group.actions {
+                if is_option(other) && take(free, other).flatten().is_some() {
+                    members.push(other);
+                }
+            }
+            members
+        };
+        let mut positionals: Vec<(bool, Vec<usize>)> = Vec::new();
+        for &action in actions.iter().filter(|&&a| !is_option(a)) {
+            match take(&mut free, action).flatten() {
+                Some(group) => positionals.push((group.required, [gather(&mut free, group), vec![action]].concat())),
+                None => positionals.push((false, vec![action])),
+            }
+        }
+        let mut optionals: Vec<(bool, Vec<usize>)> = Vec::new();
+        for &action in actions.iter().filter(|&&a| is_option(a)) {
+            match take(&mut free, action) {
+                Some(Some(group)) => {
+                    optionals.push((group.required, [vec![action], gather(&mut free, group)].concat()))
+                }
+                Some(None) => optionals.push((false, vec![action])),
+                None => {}
+            }
+        }
+        let optional_count = optionals.len();
+        let (mut parts, mut pos_start) = (Vec::<String>::new(), None);
+        for (i, (required, group)) in optionals.into_iter().chain(positionals).enumerate() {
+            let start = parts.len();
+            if i == optional_count {
+                pos_start = Some(start);
+            }
+            let in_group = group.len() > 1;
+            parts.extend(group.iter().map(|&a| self.action_usage(&parser.actions[a], in_group, required)));
+            if in_group {
+                parts[start].insert_str(0, if required { "(" } else { "[" });
+                let last = parts.len() - 1;
+                for part in &mut parts[start..last] {
+                    part.push_str(" |");
+                }
+                parts[last].push_str(if required { ")" } else { "]" });
+            }
+        }
+        let pos_start = pos_start.unwrap_or(parts.len());
+        (parts, Some(pos_start))
+    }
+
     /// `_get_actions_usage_parts_with_split`.
     fn usage_parts(
         &self,
@@ -1488,6 +1612,9 @@ impl<'a> HelpFormatter<'a> {
         actions: &[usize],
         opt_count: Option<usize>,
     ) -> (Vec<String>, Option<usize>) {
+        if self.python.regroups_usage() {
+            return self.regrouped_usage_parts(parser, actions);
+        }
         let mut group_actions: Vec<usize> = Vec::new();
         let mut inserts: BTreeMap<(usize, usize), &MutexGroup> = BTreeMap::new();
         for group in &parser.mutex_groups {
@@ -1501,24 +1628,7 @@ impl<'a> HelpFormatter<'a> {
         }
         let mut parts: Vec<Option<String>> = Vec::new();
         for &index in actions {
-            let action = &parser.actions[index];
-            let in_group = group_actions.contains(&index);
-            let part = if action.option_strings.is_empty() {
-                let part = self.format_args(action, action.dest.as_deref().unwrap_or_default());
-                if in_group && part.starts_with('[') && part.ends_with(']') {
-                    part[1..part.len() - 1].to_owned()
-                } else {
-                    part
-                }
-            } else {
-                let option = &action.option_strings[0];
-                let part = if action.nargs == Nargs::Exactly(0) {
-                    option.clone()
-                } else {
-                    format!("{option} {}", self.format_args(action, &default_optional_metavar(action)))
-                };
-                if !action.required && !in_group { format!("[{part}]") } else { part }
-            };
+            let part = self.action_usage(&parser.actions[index], group_actions.contains(&index), false);
             parts.push(Some(part));
         }
         let mut separated: Vec<usize> = Vec::new();

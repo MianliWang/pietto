@@ -1,0 +1,73 @@
+shape Row:
+    id: Int
+    n: Int | None
+    text: Text
+    row_key = unique(id)
+shape Other:
+    id: Int
+    row_id: Int
+    label: Text | None
+source rows: Row = postgres.table("rows")
+source others: Other = postgres.table("others")
+def pos(x: Int) -> Bool | None: return x > 0
+def idi(x: Int) -> Int: return x
+def idt(x: Text) -> Text: return x
+def bb(x: Bool) -> Bool: return x is None
+query w:
+    from rows
+    let b2 = id + None > 1
+    where bb(b2)
+    select:
+        id
+query s:
+    from rows
+    let nill = None
+    let j = coalesce(nill, n)
+    select:
+        id
+        a = idi(j)
+query jl:
+    from rows
+    let p = others
+    inner join p on p.row_id == rows.id
+    let m = p.id + None > 1
+    let m2 = m
+    let c = bb(m2)
+    select:
+        k = rows.id
+query jw:
+    from rows
+    let p = others
+    inner join p on p.row_id == rows.id
+    let m = p.id + None > 1
+    let m2 = m
+    where bb(m)
+    select:
+        k = rows.id
+query js:
+    from rows
+    let p = others
+    inner join p on p.row_id == rows.id
+    let m = p.id + None > 1
+    let m2 = m
+    select:
+        k = rows.id
+        a = bb(m2)
+query jo:
+    from rows
+    let p = others
+    inner join p on p.row_id == rows.id
+    let m = p.id + None > 1
+    let m2 = m
+    select:
+        k = rows.id
+    order by bb(not m)
+query jt:
+    from rows
+    let p = others
+    inner join p on p.row_id == rows.id
+    let m = p.id + None > 1
+    let m2 = m
+    select:
+        k = rows.id
+        a = bb(p.id + None > 1)

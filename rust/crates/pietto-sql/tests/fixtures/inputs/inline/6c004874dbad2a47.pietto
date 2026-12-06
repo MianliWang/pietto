@@ -1,0 +1,13 @@
+shape Row:
+    id: Int
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+source last: Row = postgres.table("last")
+source candidates: Row = postgres.table("candidates")
+relationship Same(a: Row, b: Row):
+    a.id == b.id
+query result:
+    from lhs
+    left join rhs on lhs.id == rhs.id
+    inner join last on any(Same(rhs, candidate) for candidate in candidates) or last.id == lhs.id
+    select id = lhs.id

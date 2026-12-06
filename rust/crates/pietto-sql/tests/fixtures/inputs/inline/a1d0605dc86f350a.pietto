@@ -1,0 +1,7 @@
+# already migrated
+shape Maybe:
+    value: Int | None
+source data = postgres.table("data")
+query q:
+    from data
+    select amount = 1_000, missing = None, valid = True, invalid = False

@@ -1,0 +1,13 @@
+shape Item:
+    id: Int
+    label: Text
+
+source items: Item = postgres.table("fixture.items")
+
+table active_items:
+    from items
+    select:
+        label
+        normalized = upper(label)
+    order by:
+        upper(label)

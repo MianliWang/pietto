@@ -1,0 +1,12 @@
+shape Row:
+    id: UUID
+source input: Row = postgres.table("input")
+table projected:
+    from input
+    where matches("value", "value")
+    select:
+        computed = lower("value")
+query output:
+    from projected
+    select:
+        recomputed = trim("value")

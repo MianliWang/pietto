@@ -1,0 +1,13 @@
+from "facade.pietto" import table Public as Input
+table next:
+    from Input
+    where again > 2
+    select:
+        renamed = first + again
+        key = third
+query result:
+    from next
+    let computed = renamed + key
+    select:
+        final = computed
+        repeat = computed

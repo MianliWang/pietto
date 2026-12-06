@@ -60,5 +60,5 @@ pub mod uuid;
 
 pub use error::{PyError, PyErrorKind};
 pub use int::PyInt;
-pub use pystr::{CodePoints, PyStr};
+pub use pystr::{CodePoints, PyPiece, PyStr};
 pub use unicode_tables::{CPYTHON_VERSION, UNIDATA_VERSION};

@@ -1,0 +1,37 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+table seeded:
+    from rows
+    select:
+        record_id = id
+        r = ratio
+table seeded_negatives:
+    from seeded
+    where record_id > 1
+    select:
+        n = r
+query result:
+    from seeded
+    select:
+        record_id
+        r
+        eq = r == 0.0
+        eq_negative = r == -0.0
+        ne = r != 0.0
+        lt = r < 0.0
+        le = r <= -0.0
+        gt = r > -0.0
+        ge = r >= 0.0
+        listed = r in (-0.0)
+        unlisted = r not in (-0.0)
+        member = r in seeded_negatives
+        outsider = r not in seeded_negatives
+        unless_zero = nullif(r, 0.0)
+        unless_negative_zero = nullif(r, -0.0)
+        widened = Float(record_id)
+        widened_big = Float(record_id) == 9007199254740992.0

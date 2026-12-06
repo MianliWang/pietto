@@ -1,0 +1,8 @@
+shape User:
+    email: Text | None
+source users: User = postgres.table("users")
+table matching_users:
+    from users
+    where email == "\\'; DROP TABLE users; --"
+    select:
+        email

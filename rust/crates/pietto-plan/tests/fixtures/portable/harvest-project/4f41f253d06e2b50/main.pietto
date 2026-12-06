@@ -1,0 +1,4 @@
+query q:
+    from generate_series(1, 3, 1) as n
+    let chosen = n
+    select chosen

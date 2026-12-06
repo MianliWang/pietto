@@ -1,0 +1,4 @@
+query loop:
+    from loop
+    select:
+        id

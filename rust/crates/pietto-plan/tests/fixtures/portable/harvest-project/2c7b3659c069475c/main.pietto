@@ -1,0 +1,25 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+query result:
+    from rows
+    select:
+        record_id = id
+        rn = row_number() window(order by flag)
+        previous = lag(id, 1, 9007199254740995) window(order by flag)
+        peer_rank = rank() window(order by flag)
+        fraction = percent_rank() window(order by flag)
+        cumulative = cume_dist() window(order by flag)
+        bucket = ntile(3) window(order by flag)
+        rows_first = first_value(id) window(
+            order by flag rows between 1 preceding and current row
+        )
+        peer_last = last_value(id) window(order by flag)
+    qualify lead(id) window(order by flag) is not None or rn == 4
+    order by:
+        rn
+    limit 4

@@ -1,0 +1,16 @@
+enum Grade:
+    low
+    high
+shape Pot:
+    id: Int
+    shop_id: Int
+    plant: Text
+    grade: Grade
+    pot_key = unique(id)
+source pots: Pot = postgres.table("nursery.pots")
+query q:
+    from pots
+    group by shop_id
+    select:
+        shop_id
+        a = first(plant, order by grade, id)

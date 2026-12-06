@@ -1,0 +1,11 @@
+shape Row:
+    id: Int
+    key: Int | None
+    flag: Bool | None
+source lhs: Row = mysql.table("lhs")
+relationship Positive(r: Row):
+    r.flag and r.flag
+query result:
+    from lhs
+    select:
+        total = count(Positive(lhs))

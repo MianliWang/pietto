@@ -1,0 +1,105 @@
+//! Mirror of `pietto.semantic.catalog` (`src/pietto/semantic/catalog.py`, 95 lines; Pietto 191f0eed).
+
+use std::sync::{Arc, LazyLock};
+
+use indexmap::IndexMap;
+
+/// py: `semantic/catalog.py:7` (a frozenset: membership only)
+pub const BUILTIN_TYPE_NAMES: &[&str] = &[
+    "Any",
+    "Bool",
+    "Bytes",
+    "Date",
+    "Decimal",
+    "Float",
+    "Int",
+    "Json",
+    "Text",
+    "Timestamp",
+    "UUID",
+];
+
+/// py: `semantic/catalog.py:25`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BuiltinFunction {
+    pub name: String,
+    pub parameter_types: Vec<String>,
+    pub return_type: String,
+}
+
+impl BuiltinFunction {
+    fn of(name: &str, parameter_types: &[&str], return_type: &str) -> Arc<Self> {
+        Arc::new(Self {
+            name: name.to_owned(),
+            parameter_types: parameter_types.iter().map(|&t| t.to_owned()).collect(),
+            return_type: return_type.to_owned(),
+        })
+    }
+}
+
+/// py: `semantic/catalog.py:33`
+pub static BUILTIN_FUNCTIONS: LazyLock<IndexMap<String, Arc<BuiltinFunction>>> =
+    LazyLock::new(|| {
+        [
+            BuiltinFunction::of("lower", &["Text"], "Text"),
+            BuiltinFunction::of("upper", &["Text"], "Text"),
+            BuiltinFunction::of("trim", &["Text"], "Text"),
+            BuiltinFunction::of("len", &["Text"], "Int"),
+            BuiltinFunction::of("substr", &["Text", "Int", "Int"], "Text"),
+            BuiltinFunction::of("replace", &["Text", "Text", "Text"], "Text"),
+            BuiltinFunction::of("lpad", &["Text", "Int", "Text"], "Text"),
+            BuiltinFunction::of("contains", &["Text", "Text"], "Bool"),
+            BuiltinFunction::of("starts_with", &["Text", "Text"], "Bool"),
+            BuiltinFunction::of("ends_with", &["Text", "Text"], "Bool"),
+            BuiltinFunction::of("abs", &["Decimal"], "Decimal"),
+            BuiltinFunction::of("date_of", &["Timestamp"], "Date"),
+            BuiltinFunction::of("hour", &["Timestamp"], "Int"),
+            BuiltinFunction::of("minute", &["Timestamp"], "Int"),
+            BuiltinFunction::of("add_months", &["Date", "Int"], "Date"),
+            BuiltinFunction::of("matches", &["Text", "Text"], "Bool"),
+        ]
+        .into_iter()
+        .map(|function| (function.name.clone(), function))
+        .collect()
+    });
+
+/// py: `semantic/catalog.py:60` (a frozenset: membership only)
+pub const SPECIAL_BUILTIN_FUNCTION_NAMES: &[&str] = &[
+    "coalesce",
+    "nullif",
+    "sign",
+    "year",
+    "month",
+    "day",
+    "round",
+    "date_trunc",
+    "concat",
+    "same_value",
+    "now",
+];
+
+/// py: `semantic/catalog.py:77`
+pub static _NOW: LazyLock<Arc<BuiltinFunction>> =
+    LazyLock::new(|| BuiltinFunction::of("now", &[], "Timestamp"));
+
+/// py: `semantic/catalog.py:80` — the closed signature of a call of `name`
+/// with `arity` arguments.
+pub fn builtin_signature(name: &str, arity: i64) -> Option<Arc<BuiltinFunction>> {
+    if name == "now" {
+        return Some(_NOW.clone());
+    }
+    if name == "concat" {
+        let arity = usize::try_from(arity).ok().filter(|&arity| arity >= 2)?;
+        return Some(Arc::new(BuiltinFunction {
+            name: name.to_owned(),
+            parameter_types: vec!["Text".to_owned(); arity],
+            return_type: "Text".to_owned(),
+        }));
+    }
+    BUILTIN_FUNCTIONS.get(name).cloned()
+}
+
+/// py: `semantic/catalog.py:92`
+pub fn is_builtin_function_name(name: &str) -> bool {
+    BUILTIN_FUNCTIONS.contains_key(name) || SPECIAL_BUILTIN_FUNCTION_NAMES.contains(&name)
+}

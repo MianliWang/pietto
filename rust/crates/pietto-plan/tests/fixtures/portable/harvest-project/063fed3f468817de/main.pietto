@@ -1,0 +1,11 @@
+shape Row:
+    id: Int
+    a: Int | None
+source s1: Row = postgres.table("s1")
+source s2: Row = postgres.table("s2")
+query q:
+    from s1
+    let o = s2
+    inner join o on s1.id == o.id
+    select:
+        v = first_value(o.a) window(order by o.id)

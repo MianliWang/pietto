@@ -1,0 +1,13 @@
+shape Row:
+    always = check(True)
+shape Item:
+    id: Int
+source rows: Row = postgres.table("rows.locator")
+source rows2: Row = postgres.table("rows2.locator")
+source items: Item = postgres.table("items.locator")
+query result:
+    from rows
+    let r = rows2
+    cross join r
+    select:
+        n = count()

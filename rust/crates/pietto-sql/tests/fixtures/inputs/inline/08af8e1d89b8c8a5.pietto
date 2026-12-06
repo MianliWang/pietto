@@ -1,0 +1,17 @@
+shape Row:
+    value: Int
+    category: Int
+    peer_key: Int
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    group by category, peer_key
+    select:
+        category
+        grouped_peer = peer_key
+        total = sum(value)
+    qualify:
+        sum(total) window(order by grouped_peer) > 6 and first_value(total) window(order by grouped_peer rows current row) > 0 and sum(total + 1) window(order by grouped_peer) > 0
+    order by:
+        total desc
+    limit 2

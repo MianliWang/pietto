@@ -16,7 +16,8 @@ all = { level = "deny", priority = -1 }
 
 [profile.release]
 panic = "unwind"
-# The code identity hashes the loaded _native on every call (R-W9-33); no symbols keeps it small (R-W9-46).
+# The code identity is the build-time digest (R-W9-52), not a hash of the loaded _native on
+# every call (R-W9-33); no symbols keeps the extension small (R-W9-46).
 strip = "symbols"
 
 [profile.dev]

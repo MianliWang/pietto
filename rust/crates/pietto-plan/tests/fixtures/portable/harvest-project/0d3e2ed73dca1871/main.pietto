@@ -1,0 +1,32 @@
+shape Row:
+    id: Int
+    shop: Int
+    a: Int | None
+    b: Int | None
+    t: Text | None
+    v_int: Int | None
+    v_float: Float | None
+    v_text: Text | None
+    v_decimal: Decimal(65, 30) | None
+    v_bool: Bool | None
+    v_date: Date | None
+    v_ts: Timestamp | None
+    v_uuid: UUID | None
+    n_int: Int
+    n_float: Float
+    n_text: Text
+    v_name: Text | None
+    n_small: Int
+    v_dec9: Decimal(9, 2) | None
+    v_wide: Text | None
+    row_key = unique(id)
+source rows: Row = mysql.table("opaque.locator.not.sql")
+query result:
+    from rows
+    where a is not None and b is not None
+    group by shop
+    select:
+        shop
+        fi = first(v_int, order by a, b desc, id)
+        lt = last(v_text, order by a, b desc, id)
+    order by shop

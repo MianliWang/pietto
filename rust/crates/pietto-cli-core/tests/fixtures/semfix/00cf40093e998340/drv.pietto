@@ -1,0 +1,13 @@
+shape Row2:
+    id: Int
+    a: Text
+    b: Text
+source rows2: Row2 = postgres.table("rows2")
+derive concat(x: Text, y: Text) -> Text:
+    return x
+query q2:
+    from rows2
+    select:
+        v = concat(a, b)
+        w = a + b
+export shape Row2, source rows2

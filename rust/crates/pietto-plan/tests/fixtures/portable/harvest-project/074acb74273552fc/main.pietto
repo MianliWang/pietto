@@ -1,0 +1,57 @@
+shape AccountRow:
+    id: Int
+    dimension_id: Int
+    metric: Int
+    label: Text
+    account_key = unique(id)
+    account_dimension_key = unique(dimension_id)
+shape DimensionRow:
+    id: Int
+    dimension_key = unique(id)
+shape EventRow:
+    id: Int
+    account_id: Int
+    dimension_id: Int
+    parent_id: Int
+    metric: Int | None
+    label: Text
+    event_key = unique(id)
+shape SignalRow:
+    id: Int
+    dimension_id: Int
+    metric: Int | None
+    label: Text
+    signal_key = unique(id)
+source accounts: AccountRow = postgres.table("accounts")
+source dimensions: DimensionRow = postgres.table("dimensions")
+source events: EventRow = postgres.table("events")
+source signals: SignalRow = postgres.table("signals")
+relationship account_dimension(account: AccountRow, dimension: DimensionRow):
+    account.dimension_id == dimension.id
+relationship account_events(account: AccountRow, event: EventRow):
+    account.id == event.account_id
+relationship dimension_signals(dimension: DimensionRow, signal: SignalRow):
+    dimension.id == signal.dimension_id
+relationship event_parent(child: EventRow, parent: EventRow):
+    child.parent_id == parent.id
+query composed:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let bucket = abs(accounts.id)
+    where False
+    group by:
+        accounts.id
+        event.id
+        bucket
+    select:
+        shifted = bucket + 1
+        total = coalesce(sum(event.metric), 0)
+        repeated = coalesce(sum(event.metric), 0) + coalesce(sum(event.metric), 0)
+        ratio = sum(event.metric) * 100 / count()
+        literal = 7
+        direct = count()
+        both = coalesce(sum(accounts.metric), 0) + coalesce(sum(event.metric), 0)
+    having:
+        total >= 0
+    order by total

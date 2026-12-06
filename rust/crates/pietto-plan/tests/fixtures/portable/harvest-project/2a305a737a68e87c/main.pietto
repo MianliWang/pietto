@@ -1,0 +1,9 @@
+shape Row:
+    id: Int
+source orders: Row = postgres.table("orders")
+source customers: Row = postgres.table("customers")
+query result:
+    from orders
+    let floor = orders.id
+    where any(any(other.id > floor and other.id == buyer.id for other in customers) for buyer in customers)
+    select id = orders.id

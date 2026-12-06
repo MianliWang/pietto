@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
-use crate::PyStr;
+use crate::{PyError, PyStr};
 
 /// `pathlib.PurePath` of the running platform: [`PureWindowsPath`] on Windows,
 /// [`PurePosixPath`] elsewhere.
@@ -137,21 +137,18 @@ impl PurePosixPath {
         self.is_relative_to(other).then_some(Self { root: "", tail })
     }
 
-    /// `p.as_uri()`, `None` for a relative path (Python's `ValueError`); `os.fsencode` is
-    /// UTF-8 with `surrogateescape`, and a lone surrogate it refuses is U+FFFD.
-    #[must_use]
-    pub fn as_uri(&self) -> Option<PyStr> {
+    /// `p.as_uri()`; `os.fsencode` is [`crate::os::fs_codec`] with `surrogateescape`.
+    ///
+    /// # Errors
+    /// Python's `ValueError` for a relative path, and `os.fsencode`'s `UnicodeEncodeError`.
+    pub fn as_uri(&self) -> Result<PyStr, PyError> {
         if !self.is_absolute() {
-            return None;
+            return Err(relative_uri());
         }
-        let text = self.to_pystr();
-        let bytes = crate::codec::encode_utf8(&text, crate::codec::Errors::SurrogateEscape).unwrap_or_else(|_| {
-            let lossy: String = text.code_points().map(|cp| char::from_u32(cp).unwrap_or('\u{FFFD}')).collect();
-            lossy.into_bytes()
-        });
+        let bytes = crate::os::fs_codec().encode(&self.to_pystr())?;
         let mut uri = String::from("file://");
         quote_path(&bytes, &mut uri);
-        Some(PyStr::from(uri))
+        Ok(PyStr::from(uri))
     }
 }
 
@@ -198,6 +195,11 @@ pub struct PureWindowsPath {
 }
 
 const BACKSLASH: u32 = 0x5C;
+
+/// `PurePath.as_uri`'s `ValueError` for a relative path.
+fn relative_uri() -> PyError {
+    PyError::new(crate::PyErrorKind::ValueError, "relative path can't be expressed as a file URI")
+}
 
 /// `ntpath.splitroot` of a path whose `/` are already `\`.
 fn nt_splitroot(p: &[u32]) -> (&[u32], &[u32], &[u32]) {
@@ -287,6 +289,20 @@ pub fn ntpath_normpath(text: &PyStr) -> PyStr {
 pub fn ntpath_join(path: &PyStr, segment: &PyStr) -> PyStr {
     let (path, segment): (Vec<u32>, Vec<u32>) = (path.code_points().collect(), segment.code_points().collect());
     PyStr::from_code_points(nt_join(&path, &segment)).unwrap_or_default()
+}
+
+/// `pathlib.Path.joinpath(part)` for one part of a `/`-split relative path: `ntpath.join` on
+/// Windows, where a part with a drive but no root on the path's own drive (`c:x` under
+/// `C:\pkg`) continues the path (`c:\pkg\x`) and `PathBuf::push` would replace it; elsewhere
+/// `Path::join` of the part's `os.fsencode`.
+///
+/// # Errors
+/// The `UnicodeEncodeError` of `os.fsencode(part)` (never on Windows).
+pub fn joinpath(path: &std::path::Path, part: &PyStr) -> Result<std::path::PathBuf, crate::PyError> {
+    #[cfg(windows)]
+    return crate::os::fsencode(&ntpath_join(&crate::os::fsdecode(path.as_os_str()), part));
+    #[cfg(not(windows))]
+    Ok(path.join(crate::os::fsencode(part)?))
 }
 
 /// `ntpath.split(path)`: the head, its trailing separators dropped, and the last component.
@@ -441,12 +457,13 @@ impl PureWindowsPath {
         self.is_relative_to(other).then(|| Self::from_parts(Vec::new(), false, tail))
     }
 
-    /// `p.as_uri()`, `None` for a relative path (Python's `ValueError`); `os.fsencode` is
-    /// Windows' UTF-8 with `surrogatepass`.
-    #[must_use]
-    pub fn as_uri(&self) -> Option<PyStr> {
+    /// `p.as_uri()`; `os.fsencode` is Windows' UTF-8 with `surrogatepass`, which never fails.
+    ///
+    /// # Errors
+    /// Python's `ValueError` for a relative path.
+    pub fn as_uri(&self) -> Result<PyStr, PyError> {
         if !self.is_absolute() {
-            return None;
+            return Err(relative_uri());
         }
         let local = self.drive.len() == 2 && self.drive[1] == u32::from(b':');
         // 'file:///c:' + quoted 'as_posix()[2:]' on a drive, else 'file:' + quoted 'as_posix()'.
@@ -464,7 +481,7 @@ impl PureWindowsPath {
             &mut quoted,
         );
         uri.push_str(&quoted);
-        Some(uri)
+        Ok(uri)
     }
 }
 
@@ -504,4 +521,22 @@ impl PartialOrd for PureWindowsPath {
 #[must_use]
 pub fn path_str(text: &PyStr) -> PyStr {
     if cfg!(windows) { PureWindowsPath::new(text).to_pystr() } else { PurePosixPath::new(text).to_pystr() }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::path::Path;
+
+    /// `PureWindowsPath(r"C:\pkg\dir").joinpath(part)` (CPython 3.13.13): a part on the path's
+    /// own drive continues it under the part's spelling, another drive replaces it (lane
+    /// winparity, w84 TRUST-6).
+    #[test]
+    fn joinpath_continues_the_path_for_a_part_on_its_own_drive() {
+        let root = Path::new(r"C:\pkg\dir");
+        for (part, joined) in
+            [("c:x.pietto", r"c:\pkg\dir\x.pietto"), ("d:x.pietto", "d:x.pietto"), ("x.pietto", r"C:\pkg\dir\x.pietto")]
+        {
+            assert_eq!(super::joinpath(root, &crate::PyStr::from(part)).unwrap().as_os_str(), joined, "{part}");
+        }
+    }
 }

@@ -1,0 +1,2 @@
+type Label = Text
+export type Label

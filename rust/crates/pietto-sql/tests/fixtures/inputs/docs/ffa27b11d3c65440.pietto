@@ -1,0 +1,105 @@
+# rides.pietto: one month of an invented bike-share
+month_start: Date = "2024-03-01"
+
+short_ride_minutes: Int = 15
+
+shape Member:
+    id: Int
+    member_no: Int
+    name: Text
+    joined_on: Date
+    paused_until: Timestamp | None
+
+shape Ride:
+    id: Int
+    member_id: Int
+    station_id: Int
+    started_on: Date
+    minutes: Int
+    fee_cents: Int
+    late: Bool
+    ride_key = unique(id)
+
+shape Repair:
+    id: Int
+    ride_id: Int
+
+source members: Member = postgres.table("bikes.members")
+
+source rides: Ride = postgres.table("bikes.rides")
+
+source repairs: Repair = postgres.table("bikes.repairs")
+
+def length_band(minutes: Int) -> Int: return 1 if minutes <= 30 else 2
+
+query active_members:
+    from members
+    where paused_until is None or paused_until <= now()
+    select:
+        id
+        name
+        card_no = lpad(Text(member_no), 6, "0")
+        renews_on = add_months(joined_on, 12)
+        checked_at = now()
+
+query month_rides:
+    from rides
+    where month_start <= started_on < add_months(month_start, 1)
+    select:
+        id
+        member_id
+        station_id
+        minutes
+        fee_cents
+        late
+        billed_minutes = max(minutes, short_ride_minutes)
+
+query station_month:
+    from month_rides
+    group by station_id
+    select:
+        station_id
+        rides_count = count()
+        late_rides = sum(1 for r in group if r.late)
+        late_fee_cents = sum(r.fee_cents for r in group if r.late)
+        typical_minutes = median(minutes)
+        slow_minutes = quantile(minutes, 0.9)
+
+query ride_places:
+    from month_rides
+    let band = length_band(minutes)
+    let by_length = window(partition by station_id order by band, id)
+    select:
+        id
+        station_id
+        place = row_number() window by_length
+
+query ride_repairs:
+    from rides
+    let repair = repairs
+    left join repair on repair.ride_id == rides.id
+    where month_start <= rides.started_on < add_months(month_start, 1)
+    group by rides.id, rides.member_id, rides.fee_cents
+    select:
+        id = rides.id
+        member_id = rides.member_id
+        fee_cents = rides.fee_cents
+        repairs = count(repair.id)
+
+query member_month:
+    from ride_repairs
+    group by member_id
+    select member_id, rides_count = count(), fee_cents = sum(fee_cents), repairs = sum(repairs)
+
+query member_report:
+    from member_month
+    let member = active_members
+    inner join member on member.id == member_month.member_id
+    select:
+        card_no = member.card_no
+        name = member.name
+        rides_count
+        fee_cents
+        repairs
+        renews_on = member.renews_on
+    order by fee_cents desc

@@ -1,0 +1,20 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source agg: Agg = mysql.table("aggregate.locator.not.sql")
+query result:
+    from agg
+    let bucket = 1 if key > 1 else 0
+    let weight = 2 if value > 15 else 1
+    group by:
+        bucket
+    select:
+        b = bucket
+        total = count()
+        top = max(weight)

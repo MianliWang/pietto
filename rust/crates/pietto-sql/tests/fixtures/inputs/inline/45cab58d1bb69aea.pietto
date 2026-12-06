@@ -1,0 +1,11 @@
+source events = postgres.table("events")
+table projected:
+    from events
+    select:
+        id
+        amount
+query totals:
+    from projected
+    select:
+        total = sum(amount)
+        n = count(id)

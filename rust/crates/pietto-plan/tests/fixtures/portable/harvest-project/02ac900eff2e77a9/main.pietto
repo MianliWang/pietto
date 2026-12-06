@@ -1,0 +1,21 @@
+shape Customer:
+    id: Int
+    code: Int
+shape Order:
+    id: Int
+    customer_id: Int
+    amount: Int
+source customers: Customer = postgres.table("customers")
+source orders: Order = postgres.table("orders")
+query order_view:
+    from orders
+    select id, a = customer_id, b = customer_id
+relationship order_customer(order: Order, customer: Customer):
+    order.customer_id == customer.id and order.customer_id == customer.id
+query q:
+    from orders
+    let cust = customers
+    where any(order_customer(orders, cust) and orders.id == cust.id for cust in cust)
+    let later = customers
+    cross join later
+    select key = orders.id

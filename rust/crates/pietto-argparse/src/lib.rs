@@ -42,6 +42,12 @@ impl Version {
     /// The parity anchor, CPython 3.13.13.
     pub const ANCHOR: Self = Self(3, 13, 13);
 
+    /// The micros of each minor whose `argparse.py` and `textwrap.py` this table was read from,
+    /// first and last. Another micro reads as its branch unverified: a new CPython release is
+    /// an R-LAG row until it is read (`api.cli`'s micro guard).
+    pub const READ: [(Self, Self); 3] =
+        [(Self(3, 12, 8), Self(3, 12, 16)), (Self(3, 13, 12), Self(3, 13, 18)), (Self(3, 14, 0), Self(3, 14, 10))];
+
     /// A1: `_check_value` lists the choices as `repr(str(choice))` (3.13.14,
     /// 3.14.5; never on 3.12) where older ones print `str(choice)`.
     #[must_use]
@@ -64,6 +70,22 @@ impl Version {
     #[must_use]
     pub fn breaks_only_with_space_left(self) -> bool {
         self >= Self(3, 14, 1) || (Self(3, 13, 10)..Self(3, 14, 0)).contains(&self)
+    }
+
+    /// N1 (3.12): a usage too long for the line is split for wrapping by
+    /// `_format_usage`'s `part_regexp` over the optionals' and the
+    /// positionals' usage text (3.13.0 split it into per-action parts).
+    #[must_use]
+    pub fn splits_usage_by_regexp(self) -> bool {
+        self < Self(3, 13, 0)
+    }
+
+    /// N1 (3.14.3): `_get_actions_usage_parts` lists each mutually exclusive
+    /// group whole at its first member: the optionals' groups first, then the
+    /// positionals, each with its group's options in front.
+    #[must_use]
+    pub fn regroups_usage(self) -> bool {
+        self >= Self(3, 14, 3)
     }
 }
 

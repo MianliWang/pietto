@@ -1,0 +1,23 @@
+shape Row:
+    id: Int
+    n: Int | None
+    text: Text
+    row_key = unique(id)
+shape Other:
+    id: Int
+    row_id: Int
+    label: Text | None
+source rows: Row = postgres.table("rows")
+source others: Other = postgres.table("others")
+def pos(x: Int) -> Bool | None: return x > 0
+def idi(x: Int) -> Int: return x
+def idt(x: Text) -> Text: return x
+def blank(x: Text | None) -> Bool | None: return x is None or x == ''
+def same(x: Bool | None) -> Bool | None: return x
+def twice(x: Int) -> Bool | None: return x <= 2 and x <= 3
+query q:
+    from rows
+    select:
+        id
+    qualify:
+        twice(row_number() window(order by id))

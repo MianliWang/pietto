@@ -1,0 +1,4 @@
+query q(a: Int, a: Int, b: Decimal(65, 30), c: Decimal(1, 0), d: Decimal(0, 0), e: Decimal(66, 0), f: Decimal(2, 3), g: Decimal(31, 31), h: Decimal(10), i: Bool, j: Date, k: Timestamp, l: UUID, m: Float, n: Text):
+    from rows
+    select:
+        id

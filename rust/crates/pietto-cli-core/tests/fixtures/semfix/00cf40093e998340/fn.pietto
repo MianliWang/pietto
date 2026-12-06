@@ -1,0 +1,12 @@
+shape Row5:
+    id: Int
+    a: Text
+    b: Text
+source rows5: Row5 = postgres.table("rows5")
+def concat(x: Text, y: Text) -> Int: return len(x) + len(y)
+query q5:
+    from rows5
+    select:
+        v = concat(a, b) + 1
+        w = a + b
+        u = CONCAT(a, b)

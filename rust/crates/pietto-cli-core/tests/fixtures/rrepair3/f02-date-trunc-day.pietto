@@ -1,0 +1,10 @@
+shape Order:
+    seen: Timestamp
+    maybe: Timestamp | None
+source orders: Order = mysql.table("orders")
+table order_days:
+    from orders
+    select:
+        d = date_trunc("day", seen)
+        n = date_trunc("hour", maybe)
+        dm = date_trunc("day", date_trunc("minute", seen))

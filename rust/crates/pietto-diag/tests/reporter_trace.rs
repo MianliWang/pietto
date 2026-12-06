@@ -81,7 +81,8 @@ fn replay(line: &str) -> (usize, Vec<String>) {
     let mode = text(&fields[1]).expect("mode");
     let path = text(&fields[3]);
     let tokens: Vec<Token> = items(&fields[4]).iter().map(token).collect();
-    let mut reporter = SyntaxErrorReporter::new(path.as_deref().map(StrOrPath::Str), &tokens);
+    let path = path.map(PyStr::from);
+    let mut reporter = SyntaxErrorReporter::new(path.as_ref().map(StrOrPath::Str), &tokens);
     let mut mismatches = Vec::new();
     let calls = items(&fields[5]);
     for (number, call) in calls.iter().enumerate() {

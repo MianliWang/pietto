@@ -1,0 +1,1370 @@
+//! Mirror of `pietto.semantic.emission_warnings` (`src/pietto/semantic/emission_warnings.py`, 940 lines; Pietto 191f0eed).
+//!
+//! Single-file warnings (PIE-S2385) for completed facts that cannot emit.
+#![allow(clippy::too_many_arguments, clippy::type_complexity)] // Python signatures kept (RS-6)
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use pietto_ast::ast_nodes::{
+    Ast, AuthoredJoinKind, Definition, Expr, FieldValue, FromClause, Id, LetBinding, LiteralValue,
+    NodeId, NodeKind, Script, SourceDef, Span, TypeExpr, WindowExpr, WindowFrameBound,
+    WindowFrameUnit,
+};
+use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
+use pyvalue::PyInt;
+
+use crate::py::{
+    SourceDefOrTableDefOrQueryDef, TableDefOrQueryDef, ValidatedFrameOrValidatedFrameNotApplicable,
+};
+use crate::semantic::aggregates::{child_expressions, has_unknown_field_reference};
+use crate::semantic::expressions::{_canonical_resolved_type, _relation_projection_output_name};
+use crate::semantic::joins::_conjuncts;
+use crate::semantic::model::{
+    LetScopeSemanticInfo, RelationJoinsInfo, RelationshipCallInfo, ResolvedType, TypeKind,
+    ValueType,
+};
+use crate::semantic::relations::RelationDefinition;
+use crate::semantic::window_semantics::{
+    AggregateWindowAnalysis, WindowExpressionAnalysis, WindowNthDirection, WindowNullTreatment,
+};
+
+type TypeExpansions = IndexMap<Id<TypeExpr>, Arc<ResolvedType>>;
+type ValueTypes = IndexMap<Expr, Arc<ValueType>>;
+type Lets = IndexMap<String, Id<LetBinding>>;
+
+/// `definition.<field>` of a `TableDef` or `QueryDef`.
+macro_rules! of_definition {
+    ($ast:expr, $definition:expr, |$b:ident| $e:expr) => {
+        match $definition {
+            TableDefOrQueryDef::TableDef(id) => {
+                let $b = $ast.get(id);
+                $e
+            }
+            TableDefOrQueryDef::QueryDef(id) => {
+                let $b = $ast.get(id);
+                $e
+            }
+        }
+    };
+}
+
+fn definitions(ast: &Ast, script: Id<Script>) -> Vec<TableDefOrQueryDef> {
+    ast.get(script)
+        .definitions
+        .iter()
+        .filter_map(|item| TableDefOrQueryDef::of(*item))
+        .collect()
+}
+
+fn relation_raw(relation: &RelationDefinition) -> NodeId {
+    match relation {
+        RelationDefinition::SourceDef(id) => id.raw(),
+        RelationDefinition::TableDef(id) => id.raw(),
+        RelationDefinition::QueryDef(id) => id.raw(),
+    }
+}
+
+fn input_relation(relation: &SourceDefOrTableDefOrQueryDef) -> RelationDefinition {
+    match relation {
+        SourceDefOrTableDefOrQueryDef::SourceDef(id) => RelationDefinition::SourceDef(*id),
+        SourceDefOrTableDefOrQueryDef::TableDef(id) => RelationDefinition::TableDef(*id),
+        SourceDefOrTableDefOrQueryDef::QueryDef(id) => RelationDefinition::QueryDef(*id),
+    }
+}
+
+fn owner_of(relation: &RelationDefinition) -> Option<TableDefOrQueryDef> {
+    match relation {
+        RelationDefinition::SourceDef(_) => None,
+        RelationDefinition::TableDef(id) => Some(TableDefOrQueryDef::TableDef(*id)),
+        RelationDefinition::QueryDef(id) => Some(TableDefOrQueryDef::QueryDef(*id)),
+    }
+}
+
+/// An int literal's value; one beyond `i128` saturates.
+///
+/// shortcut: a literal beyond i128 saturates, which only range membership
+/// reads (the 32-bit bounds); keep it while no caller needs the exact value.
+fn int_value(value: &PyInt) -> i128 {
+    let text = value.decimal_unlimited();
+    text.parse().unwrap_or(if text.starts_with('-') {
+        i128::MIN
+    } else {
+        i128::MAX
+    })
+}
+
+/// py: `semantic/emission_warnings.py:61` — PIE-S2385 from complete
+/// semantic window, JOIN and expression facts only.
+pub fn emission_warnings(
+    ast: &Ast,
+    script: Id<Script>,
+    window_expression_analyses: &IndexMap<Id<WindowExpr>, Arc<WindowExpressionAnalysis>>,
+    aggregate_window_analyses: &IndexMap<Id<WindowExpr>, Arc<AggregateWindowAnalysis>>,
+    relation_joins: &IndexMap<TableDefOrQueryDef, Arc<RelationJoinsInfo>>,
+    let_scopes: &IndexMap<TableDefOrQueryDef, Arc<LetScopeSemanticInfo>>,
+    type_expansions: &TypeExpansions,
+    expression_value_types: &ValueTypes,
+    from_resolutions: &IndexMap<Id<FromClause>, RelationDefinition>,
+    relationship_calls: &[Arc<RelationshipCallInfo>],
+    reported: &[Arc<Diagnostic>],
+) -> Vec<Arc<Diagnostic>> {
+    let errors: Vec<Arc<SourceLocation>> = reported
+        .iter()
+        .filter(|item| item.severity == Severity::Error)
+        .map(|item| item.location.clone())
+        .collect();
+    let windows: Vec<WindowWarningFacts> = window_expression_analyses
+        .values()
+        .map(|analysis| {
+            let modifiers = analysis
+                .navigation_fact
+                .as_ref()
+                .map(|fact| fact.modifiers.clone())
+                .or_else(|| {
+                    analysis
+                        .frame_value_fact
+                        .as_ref()
+                        .map(|fact| fact.modifiers.clone())
+                });
+            WindowWarningFacts {
+                span: crate::py::span(ast, analysis.semantic_fact.expression.raw()).clone(),
+                modifiers: Some(
+                    modifiers.map(|modifiers| (modifiers.null_treatment, modifiers.nth_direction)),
+                ),
+                frame: frame_facts(ast, &analysis.validated_specification.frame),
+            }
+        })
+        .chain(
+            aggregate_window_analyses
+                .values()
+                .map(|analysis| WindowWarningFacts {
+                    span: crate::py::span(ast, analysis.semantic_fact.expression.raw()).clone(),
+                    modifiers: None,
+                    frame: frame_facts(ast, &analysis.validated_specification.frame),
+                }),
+        )
+        .collect();
+    let mut found = _window_warnings(&windows, &errors);
+    for definition in definitions(ast, script) {
+        if let Some(info) = relation_joins.get(&definition) {
+            found.extend(_full_join_warnings(
+                ast,
+                info,
+                relationship_calls,
+                type_expansions,
+                expression_value_types,
+            ));
+        }
+    }
+    let mysql = _mysql_readers(ast, script, from_resolutions);
+    found.extend(_all_null_relation_reads(
+        ast,
+        script,
+        relation_joins,
+        let_scopes,
+        from_resolutions,
+        &mysql,
+        reported,
+    ));
+    found.extend(_expression_warnings(
+        ast,
+        script,
+        let_scopes,
+        &mysql,
+        expression_value_types,
+        type_expansions,
+        &errors,
+    ));
+    found.extend(_hidden_table_warnings(
+        ast,
+        script,
+        relation_joins,
+        let_scopes,
+        from_resolutions,
+        &mysql,
+        &errors,
+    ));
+    found
+}
+
+/// py: `semantic/emission_warnings.py:147` — mirror PostgreSQL's FULL JOIN
+/// rule (sql/joins.py): no `where [not] any(...)` filter may be pending
+/// before it, and each `and` conjunct of its `on`, a relationship call read
+/// as its body, must equate an Int field of the target with an Int field of
+/// an earlier input.
+pub fn _full_join_warnings(
+    ast: &Ast,
+    info: &Arc<RelationJoinsInfo>,
+    relationship_calls: &[Arc<RelationshipCallInfo>],
+    type_expansions: &TypeExpansions,
+    expression_value_types: &ValueTypes,
+) -> Vec<Arc<Diagnostic>> {
+    let expanded: HashMap<NodeId, Expr> = relationship_calls
+        .iter()
+        .map(|call| (call.call.raw(), call.expanded))
+        .collect();
+    let mut found = Vec::new();
+    let mut pending = false;
+    for join in &info.joins {
+        if matches!(join.kind, AuthoredJoinKind::Semi | AuthoredJoinKind::Anti) {
+            // A `where [not] any(...)` before a later JOIN; a RIGHT JOIN takes
+            // it into its ON, a FULL JOIN cannot.
+            pending = true;
+            continue;
+        }
+        if join.kind == AuthoredJoinKind::Right {
+            pending = false;
+        }
+        if join.kind != AuthoredJoinKind::Full {
+            continue;
+        }
+        if pending {
+            found.push(_warning(
+                ast,
+                join.clause.raw(),
+                "a `where any(...)` or `where not any(...)` filter comes before this FULL JOIN",
+            ));
+        }
+        let equality_ids: HashSet<NodeId> = join
+            .equalities
+            .iter()
+            .map(|item| item.comparison.raw())
+            .collect();
+        for equality in &join.equalities {
+            if !(_canonical_int(ast, Some(&equality.left_type), type_expansions)
+                && _canonical_int(ast, Some(&equality.right_type), type_expansions))
+            {
+                found.push(_warning(ast, equality.comparison.raw(), _FULL_TYPES));
+            }
+        }
+        let conditions = join
+            .condition
+            .map(|condition| _conjuncts(ast, condition))
+            .unwrap_or_default();
+        for condition in conditions {
+            if equality_ids.contains(&condition.raw()) {
+                continue;
+            }
+            let parts = match expanded.get(&condition.raw()) {
+                Some(expansion) => _conjuncts(ast, *expansion),
+                None => vec![condition],
+            };
+            let detail = parts.into_iter().find_map(|part| {
+                _full_conjunct_detail(
+                    ast,
+                    part,
+                    join.target_input,
+                    info,
+                    type_expansions,
+                    expression_value_types,
+                )
+            });
+            if let Some(detail) = detail {
+                found.push(_warning(ast, condition.raw(), &detail));
+            }
+        }
+    }
+    found
+}
+
+/// py: `semantic/emission_warnings.py:209`
+pub const _FULL_TYPES: &str = "this FULL JOIN equality is not between canonical Int fields";
+
+/// py: `semantic/emission_warnings.py:210`
+pub const _FULL_FORM: &str =
+    "this FULL JOIN condition is not an equality between Int fields of its two sides";
+
+/// py: `semantic/emission_warnings.py:215`
+pub fn _full_conjunct_detail(
+    ast: &Ast,
+    condition: Expr,
+    target: i64,
+    info: &Arc<RelationJoinsInfo>,
+    type_expansions: &TypeExpansions,
+    expression_value_types: &ValueTypes,
+) -> Option<String> {
+    let Expr::ComparisonExpr(id) = condition else {
+        return Some(_FULL_FORM.to_owned());
+    };
+    let comparison = ast.get(id);
+    if comparison.operator != "==" {
+        return Some(_FULL_FORM.to_owned());
+    }
+    let (Some(left), Some(right)) = (
+        info.field_reads.get(&comparison.left),
+        info.field_reads.get(&comparison.right),
+    ) else {
+        return Some(_FULL_FORM.to_owned());
+    };
+    if [left.input, right.input]
+        .iter()
+        .filter(|input| **input == target)
+        .count()
+        != 1
+    {
+        return Some(_FULL_FORM.to_owned());
+    }
+    if !(_canonical_int(
+        ast,
+        expression_value_types.get(&comparison.left),
+        type_expansions,
+    ) && _canonical_int(
+        ast,
+        expression_value_types.get(&comparison.right),
+        type_expansions,
+    )) {
+        return Some(_FULL_TYPES.to_owned());
+    }
+    None
+}
+
+/// py: `semantic/emission_warnings.py:237` — PostgreSQL types a CASE,
+/// COALESCE or NULLIF of only NULL values as text.
+pub const _TEXT_NULL: &str =
+    "PostgreSQL types a CASE, coalesce or nullif of only None values as text";
+
+/// py: `semantic/emission_warnings.py:239` — functions whose PostgreSQL
+/// forms take no text (sql/expressions.py).
+pub const _NON_TEXT_FUNCTIONS: &[&str] = &[
+    "abs",
+    "sign",
+    "year",
+    "month",
+    "day",
+    "hour",
+    "minute",
+    "add_months",
+];
+
+/// py: `semantic/emission_warnings.py:242`
+pub const _INT32: std::ops::Range<i128> = -(1 << 31)..(1 << 31);
+
+/// The state `_expression_warnings` keeps for one relation.
+struct Relation<'a> {
+    ast: &'a Ast,
+    lets: Lets,
+    all_null: HashMap<NodeId, bool>,
+    seen: HashSet<NodeId>,
+    found: &'a mut Vec<Arc<Diagnostic>>,
+    errors: &'a [Arc<SourceLocation>],
+    expression_value_types: &'a ValueTypes,
+    type_expansions: &'a TypeExpansions,
+}
+
+impl Relation<'_> {
+    fn value(&self, node: Expr) -> Expr {
+        let mut node = node;
+        let mut active: HashSet<String> = HashSet::new();
+        while let Expr::NameExpr(id) = node {
+            let name = &self.ast.get(id).name;
+            let Some(binding) = self.lets.get(name) else {
+                break;
+            };
+            if !active.insert(name.clone()) {
+                break;
+            }
+            node = self.ast.get(*binding).expression;
+        }
+        node
+    }
+
+    fn null(&self, node: Expr) -> bool {
+        matches!(self.value(node), Expr::LiteralExpr(id)
+            if matches!(self.ast.get(id).value, LiteralValue::None))
+    }
+
+    /// A CASE, coalesce or nullif of only None values (is_untyped_null in
+    /// sql/expressions.py), which PostgreSQL types as text.
+    fn text_null(&mut self, node: Expr) -> bool {
+        let ast = self.ast;
+        let node = self.value(node);
+        if matches!(node, Expr::LiteralExpr(_)) {
+            return false;
+        }
+        let mut visiting: HashSet<NodeId> = HashSet::new();
+        let mut pending = vec![node];
+        while let Some(&item) = pending.last() {
+            if self.all_null.contains_key(&item.raw()) {
+                pending.pop();
+                continue;
+            }
+            let children: Vec<Expr> = match item {
+                Expr::ConditionalExpr(id) => vec![ast.get(id).when_true, ast.get(id).when_false],
+                Expr::CallExpr(id)
+                    if matches!(ast.get(id).callee, pietto_ast::ast_nodes::NameOrDotted::NameExpr(callee)
+                        if matches!(ast.get(callee).name.as_str(), "coalesce" | "nullif"))
+                        && !ast.get(id).arguments.is_empty() =>
+                {
+                    ast.get(id).arguments.clone()
+                }
+                _ => {
+                    let null = matches!(item, Expr::LiteralExpr(id)
+                        if matches!(ast.get(id).value, LiteralValue::None));
+                    self.all_null.insert(item.raw(), null);
+                    pending.pop();
+                    continue;
+                }
+            };
+            let values: Vec<Expr> = children
+                .into_iter()
+                .map(|child| self.value(child))
+                .collect();
+            let waiting: Vec<Expr> = values
+                .iter()
+                .copied()
+                .filter(|child| {
+                    !self.all_null.contains_key(&child.raw()) && !visiting.contains(&child.raw())
+                })
+                .collect();
+            if !waiting.is_empty() && !visiting.contains(&item.raw()) {
+                visiting.insert(item.raw());
+                pending.extend(waiting);
+                continue;
+            }
+            let all = values
+                .iter()
+                .all(|child| self.all_null.get(&child.raw()).copied().unwrap_or(false));
+            self.all_null.insert(item.raw(), all);
+            visiting.remove(&item.raw());
+            pending.pop();
+        }
+        self.all_null[&node.raw()]
+    }
+
+    /// The type name of an operand PostgreSQL cannot read as text.
+    fn typed(&self, node: Expr) -> Option<String> {
+        if self.null(node) {
+            return None;
+        }
+        let value_type = self
+            .expression_value_types
+            .get(&self.value(node))
+            .or_else(|| self.expression_value_types.get(&node))?;
+        let resolved = _canonical_resolved_type(self.ast, value_type, Some(self.type_expansions))?;
+        if matches!(resolved.kind, TypeKind::Enum | TypeKind::Unknown)
+            || (resolved.kind == TypeKind::Builtin
+                && matches!(resolved.name.as_str(), "Text" | "Any"))
+        {
+            return None;
+        }
+        Some(resolved.name.clone())
+    }
+
+    fn beside_typed(&mut self, node: Expr, construct: &str, operands: &[Expr]) {
+        let mut any_null = false;
+        for item in operands {
+            if self.text_null(*item) {
+                any_null = true;
+                break;
+            }
+        }
+        if any_null && let Some(name) = operands.iter().find_map(|item| self.typed(*item)) {
+            self.report(
+                node.raw(),
+                &format!("{_TEXT_NULL}, and {construct} has no common type for text and {name}"),
+            );
+        }
+    }
+
+    fn any_text_null(&mut self, operands: &[Expr]) -> bool {
+        for item in operands {
+            if self.text_null(*item) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn report(&mut self, node: NodeId, detail: &str) {
+        // Not beside an error of the node or of an expression around it.
+        let span = crate::py::span(self.ast, node);
+        if !self.seen.contains(&node)
+            && !self
+                .errors
+                .iter()
+                .any(|item| _holds_span(span, item) || _inside(span, item))
+        {
+            self.seen.insert(node);
+            self.found.push(_warning(self.ast, node, detail));
+        }
+    }
+}
+
+/// py: `semantic/emission_warnings.py:245` — mirror the PostgreSQL
+/// expression refusals (sql/expressions.py) on each expression a relation's
+/// SQL renders, a `let:` name read as its value. A relation that reads a
+/// MySQL table is left to that target.
+pub fn _expression_warnings(
+    ast: &Ast,
+    script: Id<Script>,
+    let_scopes: &IndexMap<TableDefOrQueryDef, Arc<LetScopeSemanticInfo>>,
+    mysql: &HashSet<NodeId>,
+    expression_value_types: &ValueTypes,
+    type_expansions: &TypeExpansions,
+    errors: &[Arc<SourceLocation>],
+) -> Vec<Arc<Diagnostic>> {
+    use pietto_ast::ast_nodes::NameOrDotted;
+    let mut found: Vec<Arc<Diagnostic>> = Vec::new();
+    let mut seen: HashSet<NodeId> = HashSet::new();
+    for definition in definitions(ast, script) {
+        // A relation with an error emits nothing; it gets no warning either.
+        if mysql.contains(&definition.raw())
+            || errors
+                .iter()
+                .any(|item| _holds(ast, definition.raw(), item))
+        {
+            continue;
+        }
+        let mut relation = Relation {
+            ast,
+            lets: _let_values(ast, let_scopes.get(&definition)),
+            all_null: HashMap::new(),
+            seen: std::mem::take(&mut seen),
+            found: &mut found,
+            errors,
+            expression_value_types,
+            type_expansions,
+        };
+        for node in _rendered_nodes(ast, &definition, &relation.lets) {
+            match node {
+                Expr::UnaryExpr(id) => {
+                    let unary = ast.get(id);
+                    if unary.operator == "-" && relation.null(unary.operand) {
+                        relation.report(
+                            node.raw(),
+                            "PostgreSQL cannot type operator - when every operand is None",
+                        );
+                    } else if relation.text_null(unary.operand) {
+                        relation.report(
+                            node.raw(),
+                            &format!(
+                                "{_TEXT_NULL}, which operator {} does not take",
+                                unary.operator
+                            ),
+                        );
+                    }
+                }
+                Expr::BinaryExpr(id) => {
+                    let binary = ast.get(id);
+                    if !matches!(binary.operator.as_str(), "and" | "or")
+                        && relation.null(binary.left)
+                        && relation.null(binary.right)
+                    {
+                        relation.report(
+                            node.raw(),
+                            &format!(
+                                "PostgreSQL cannot type operator {} when every operand is None",
+                                binary.operator
+                            ),
+                        );
+                    } else if relation.text_null(binary.left) || relation.text_null(binary.right) {
+                        relation.report(
+                            node.raw(),
+                            &format!(
+                                "{_TEXT_NULL}, which operator {} does not take",
+                                binary.operator
+                            ),
+                        );
+                    }
+                }
+                Expr::ComparisonExpr(id) => {
+                    let comparison = ast.get(id);
+                    if !matches!(comparison.operator.as_str(), "like" | "not like") {
+                        relation.beside_typed(
+                            node,
+                            &format!("operator {}", comparison.operator),
+                            &[comparison.left, comparison.right],
+                        );
+                    }
+                }
+                Expr::BetweenExpr(id) => {
+                    let between = ast.get(id);
+                    relation.beside_typed(
+                        node,
+                        "operator between",
+                        &[between.value, between.lower, between.upper],
+                    );
+                }
+                Expr::MembershipExpr(id) => {
+                    let membership = ast.get(id);
+                    if !membership.options.is_empty() {
+                        let mut operands = vec![membership.value];
+                        operands.extend(membership.options.iter().copied());
+                        relation.beside_typed(
+                            node,
+                            if membership.negated {
+                                "operator not in"
+                            } else {
+                                "operator in"
+                            },
+                            &operands,
+                        );
+                    }
+                }
+                Expr::ConditionalExpr(id) => {
+                    let conditional = ast.get(id);
+                    if relation.text_null(conditional.condition) {
+                        relation.report(
+                            node.raw(),
+                            &format!("{_TEXT_NULL}, which a condition does not take"),
+                        );
+                    } else {
+                        relation.beside_typed(
+                            node,
+                            "a conditional",
+                            &[conditional.when_true, conditional.when_false],
+                        );
+                    }
+                }
+                Expr::CallExpr(id) => {
+                    let call = ast.get(id);
+                    let NameOrDotted::NameExpr(callee) = call.callee else {
+                        continue;
+                    };
+                    let name = ast.get(callee).name.as_str();
+                    let arguments = &call.arguments;
+                    if matches!(name, "coalesce" | "nullif" | "same_value") {
+                        relation.beside_typed(node, name, arguments);
+                    } else if name == "count" && arguments.len() == 1 {
+                        let argument = arguments[0];
+                        let counted = expression_value_types
+                            .get(&relation.value(argument))
+                            .or_else(|| expression_value_types.get(&argument));
+                        let resolved = counted.and_then(|counted| {
+                            _canonical_resolved_type(ast, counted, Some(type_expansions))
+                        });
+                        if resolved.is_some_and(|resolved| resolved.kind == TypeKind::Shape) {
+                            relation.report(
+                                node.raw(),
+                                "PostgreSQL emission counts only a field of a built-in type, not \
+                                 one of a shape",
+                            );
+                        }
+                    } else if _NON_TEXT_FUNCTIONS.contains(&name)
+                        && relation.any_text_null(arguments)
+                    {
+                        relation.report(
+                            node.raw(),
+                            &format!("{_TEXT_NULL}, which function {name} does not take"),
+                        );
+                    } else if name == "lpad"
+                        && relation.any_text_null(arguments.get(1..2).unwrap_or_default())
+                    {
+                        relation.report(
+                            node.raw(),
+                            &format!("{_TEXT_NULL}, which function lpad does not take"),
+                        );
+                    } else if name == "lpad"
+                        && arguments.get(1..2).unwrap_or_default().iter().any(|item| {
+                            // A width that is not a literal is left to run time.
+                            !_INT32.contains(
+                                &_signed_int_literal(ast, *item, &|expression| {
+                                    relation.value(expression)
+                                })
+                                .unwrap_or(0),
+                            )
+                        })
+                    {
+                        relation.report(
+                            node.raw(),
+                            "this lpad width is outside PostgreSQL's 32-bit integer range",
+                        );
+                    } else if name == "substr"
+                        && arguments
+                            .get(1..)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|item| _int_literal_outside(ast, *item, &_INT32))
+                    {
+                        relation.report(
+                            node.raw(),
+                            "this substr index is outside PostgreSQL's 32-bit integer range",
+                        );
+                    }
+                }
+                Expr::CastExpr(id) => {
+                    let value = ast.get(id).value;
+                    // A field of unknown type is left to gradual typing.
+                    if !_canonical_int(
+                        ast,
+                        expression_value_types
+                            .get(&relation.value(value))
+                            .or_else(|| expression_value_types.get(&value)),
+                        type_expansions,
+                    ) && !has_unknown_field_reference(ast, value, Some(expression_value_types))
+                    {
+                        relation.report(
+                            node.raw(),
+                            "PostgreSQL emission converts only a value known to be Int to Float \
+                             or Text",
+                        );
+                    }
+                }
+                Expr::WindowExpr(id) => {
+                    let window = ast.get(id);
+                    let name = window.identity.name.as_str();
+                    let position = usize::from(name != "ntile");
+                    let arguments = &ast.get(window.call).arguments;
+                    if matches!(name, "ntile" | "lag" | "lead" | "nth_value")
+                        && position < arguments.len()
+                        && _int_literal_outside(ast, arguments[position], &(0..(1 << 31)))
+                    {
+                        relation.report(
+                            node.raw(),
+                            &format!(
+                                "this {name} integer argument is outside PostgreSQL's 32-bit \
+                                 integer range"
+                            ),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (where_clause, joins, qualify_clause, select_items) =
+            of_definition!(ast, definition, |b| (
+                b.where_clause.map(|clause| ast.get(clause).expression),
+                b.join_clauses.clone(),
+                b.qualify_clause.map(|clause| ast.get(clause).expression),
+                b.select_items.clone(),
+            ));
+        let clauses: Vec<Option<Expr>> = std::iter::once(where_clause)
+            .chain(
+                joins
+                    .iter()
+                    .map(|join| ast.get(*join).on_clause.map(|on| ast.get(on).expression)),
+            )
+            .chain(std::iter::once(qualify_clause))
+            .collect();
+        for expression in clauses.into_iter().flatten() {
+            if relation.text_null(expression) {
+                relation.report(
+                    expression.raw(),
+                    &format!("{_TEXT_NULL}, which a condition does not take"),
+                );
+            }
+        }
+        if let Some(qualify) = qualify_clause {
+            // QUALIFY reads the SELECT outputs through a derived table, whose NULL
+            // outputs PostgreSQL types as text, as it does a CTE's.
+            let mut read: HashSet<String> = HashSet::new();
+            let mut pending = vec![qualify];
+            while let Some(node) = pending.pop() {
+                match node {
+                    Expr::NameExpr(id) => {
+                        read.insert(ast.get(id).name.clone());
+                    }
+                    Expr::AnyExpr(_) | Expr::WindowExpr(_) => {}
+                    _ => pending.extend(child_expressions(ast, node)),
+                }
+            }
+            for item in select_items {
+                let name = _relation_projection_output_name(ast, item);
+                let expression = ast.get(item).expression;
+                if let Some(name) = name
+                    && read.contains(&name)
+                    && !relation.lets.contains_key(&name)
+                    && _untyped_all_null_output(ast, expression, &relation.lets, errors)
+                {
+                    relation.report(
+                        expression.raw(),
+                        &format!(
+                            "`{name}` is an untyped all-None output that its QUALIFY stage reads"
+                        ),
+                    );
+                }
+            }
+        }
+        seen = std::mem::take(&mut relation.seen);
+    }
+    found.sort_by_key(|item| (item.location.line, item.location.column));
+    found
+}
+
+/// What a relation reads: a relation, or nothing (`None`).
+type Read = Option<RelationDefinition>;
+
+/// py: `semantic/emission_warnings.py:532` — mirror the PostgreSQL CTE rule
+/// (sql/relations.py): a CTE takes the place of a table named without a
+/// schema in the CTEs after it and in the main SELECT. A relation with an
+/// error emits nothing; it gets no warning either.
+pub fn _hidden_table_warnings(
+    ast: &Ast,
+    script: Id<Script>,
+    relation_joins: &IndexMap<TableDefOrQueryDef, Arc<RelationJoinsInfo>>,
+    let_scopes: &IndexMap<TableDefOrQueryDef, Arc<LetScopeSemanticInfo>>,
+    from_resolutions: &IndexMap<Id<FromClause>, RelationDefinition>,
+    mysql: &HashSet<NodeId>,
+    errors: &[Arc<SourceLocation>],
+) -> Vec<Arc<Diagnostic>> {
+    let mut named: HashMap<String, RelationDefinition> = HashMap::new();
+    for item in &ast.get(script).definitions {
+        let relation = match *item {
+            Definition::SourceDef(id) => RelationDefinition::SourceDef(id),
+            Definition::TableDef(id) => RelationDefinition::TableDef(id),
+            Definition::QueryDef(id) => RelationDefinition::QueryDef(id),
+            _ => continue,
+        };
+        let name = match relation {
+            RelationDefinition::SourceDef(id) => ast.get(id).name.clone(),
+            RelationDefinition::TableDef(id) => ast.get(id).name.clone(),
+            RelationDefinition::QueryDef(id) => ast.get(id).name.clone(),
+        };
+        named.insert(name, relation);
+    }
+    // Only a relation named as a table a source names without a schema can
+    // hide it; most files have none, and need no walk of each statement.
+    if !ast.get(script).definitions.iter().any(|item| match item {
+        Definition::SourceDef(id) => named
+            .get(&_table_name(ast, *id))
+            .is_some_and(|relation| owner_of(relation).is_some()),
+        _ => false,
+    }) {
+        return Vec::new();
+    }
+
+    let mut cached: HashMap<NodeId, Arc<Vec<Read>>> = HashMap::new();
+    // What the relation reads, in order: FROM, each JOIN input, each ANY.
+    let mut reads = |relation: TableDefOrQueryDef| -> Arc<Vec<Read>> {
+        cached
+            .entry(relation.raw())
+            .or_insert_with(|| {
+                let lets = _let_values(ast, let_scopes.get(&relation));
+                let from = of_definition!(ast, relation, |b| b.from_clause);
+                let mut found: Vec<Read> = vec![from_resolutions.get(&from).cloned()];
+                if let Some(info) = relation_joins.get(&relation) {
+                    found.extend(
+                        info.inputs
+                            .iter()
+                            .skip(1)
+                            .map(|item| Some(input_relation(&item.relation))),
+                    );
+                }
+                for node in _rendered_nodes(ast, &relation, &lets) {
+                    if let Expr::AnyExpr(id) = node {
+                        let target = &ast.get(id).relation_name;
+                        let value = lets.get(target).map(|binding| ast.get(*binding).expression);
+                        let name = match value {
+                            Some(Expr::NameExpr(name)) => ast.get(name).name.clone(),
+                            _ => target.clone(),
+                        };
+                        found.push(named.get(&name).cloned());
+                    }
+                }
+                Arc::new(found)
+            })
+            .clone()
+    };
+
+    let mut found = Vec::new();
+    for relation in definitions(ast, script) {
+        if mysql.contains(&relation.raw())
+            || errors.iter().any(|item| _holds(ast, relation.raw(), item))
+        {
+            continue;
+        }
+        let mut order: Vec<TableDefOrQueryDef> = Vec::new();
+        let mut active: HashSet<NodeId> = HashSet::from([relation.raw()]);
+        let mut stack: Vec<(Arc<Vec<Read>>, usize)> = vec![(reads(relation), 0)];
+        let mut parents: Vec<TableDefOrQueryDef> = Vec::new();
+        while let Some((items, position)) = stack.last_mut() {
+            let next = items[*position..]
+                .iter()
+                .enumerate()
+                .find_map(|(offset, child)| {
+                    child
+                        .as_ref()
+                        .and_then(owner_of)
+                        .filter(|child| !active.contains(&child.raw()))
+                        .map(|child| (offset, child))
+                });
+            match next {
+                Some((offset, child)) => {
+                    // Each relation is defined once, after the ones it reads.
+                    *position += offset + 1;
+                    active.insert(child.raw());
+                    parents.push(child);
+                    let child_reads = reads(child);
+                    stack.push((child_reads, 0));
+                }
+                None => {
+                    stack.pop();
+                    if let Some(parent) = parents.pop() {
+                        order.push(parent);
+                    }
+                }
+            }
+        }
+        // The first CTE of each name, by its place in the statement.
+        let mut first: HashMap<String, usize> = HashMap::new();
+        for (index, item) in order.iter().enumerate() {
+            let name = of_definition!(ast, *item, |b| b.name.clone());
+            first.entry(name).or_insert(index);
+        }
+        let readers: Vec<TableDefOrQueryDef> = order
+            .iter()
+            .copied()
+            .chain(std::iter::once(relation))
+            .collect();
+        let mut hidden: Option<String> = None;
+        'search: for (index, reader) in readers.into_iter().enumerate() {
+            for target in reads(reader).iter() {
+                let Some(RelationDefinition::SourceDef(source)) = target else {
+                    continue;
+                };
+                let table = _table_name(ast, *source);
+                if !table.contains('.') && first.get(&table).copied().unwrap_or(index) < index {
+                    hidden = Some(table);
+                    break 'search;
+                }
+            }
+        }
+        if let Some(table) = hidden {
+            found.push(_warning(
+                ast,
+                relation.raw(),
+                &format!(
+                    "its SQL defines relation {table} as a CTE, which would hide table {table} \
+                     read in the same SQL"
+                ),
+            ));
+        }
+    }
+    found
+}
+
+/// py: `semantic/emission_warnings.py:635`
+pub fn _table_name(ast: &Ast, source: Id<SourceDef>) -> String {
+    if let Expr::CallExpr(call) = ast.get(source).connector
+        && let Some(Expr::LiteralExpr(first)) = ast.get(call).arguments.first()
+        && let LiteralValue::Str(value) = &ast.get(*first).value
+    {
+        return value.clone();
+    }
+    ".".to_owned()
+}
+
+/// py: `semantic/emission_warnings.py:647`
+pub fn _int_literal_outside(ast: &Ast, expression: Expr, allowed: &std::ops::Range<i128>) -> bool {
+    matches!(expression, Expr::LiteralExpr(id)
+        if matches!(&ast.get(id).value, LiteralValue::Int(value) if !allowed.contains(&int_value(value))))
+}
+
+/// py: `semantic/emission_warnings.py:655` — the value of an Int literal
+/// under unary signs, such as `-3000000000`, a `let:` name read as its
+/// value (`_signed_int_literal` in sql/expressions.py).
+pub fn _signed_int_literal(
+    ast: &Ast,
+    expression: Expr,
+    value: &dyn Fn(Expr) -> Expr,
+) -> Option<i128> {
+    let mut sign: i128 = 1;
+    let mut expression = value(expression);
+    while let Expr::UnaryExpr(id) = expression {
+        let unary = ast.get(id);
+        match unary.operator.as_str() {
+            "-" => sign = -sign,
+            "+" => {}
+            _ => break,
+        }
+        expression = value(unary.operand);
+    }
+    match expression {
+        Expr::LiteralExpr(id) => match &ast.get(id).value {
+            LiteralValue::Int(literal) => Some(int_value(literal).saturating_mul(sign)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// py: `semantic/emission_warnings.py:672` — each expression node the
+/// relation's SQL renders, in source order: every clause but the `let:`
+/// clause, whose names stand for their values where they are read. A
+/// value's nodes are the same at each read, so a `let:` name is followed at
+/// its first read only.
+pub fn _rendered_nodes(ast: &Ast, definition: &TableDefOrQueryDef, lets: &Lets) -> Vec<Expr> {
+    let mut found = Vec::new();
+    let mut pending: Vec<FieldValue> = ast
+        .fields(definition.raw())
+        .into_iter()
+        .filter(|(name, _)| !matches!(*name, "let_clause" | "naming_declarations"))
+        .map(|(_, value)| value)
+        .rev()
+        .collect();
+    let mut expanded: HashSet<String> = HashSet::new();
+    while let Some(item) = pending.pop() {
+        let raw = match item {
+            FieldValue::Leaf => continue,
+            FieldValue::Tuple(items) => {
+                pending.extend(items.into_iter().rev());
+                continue;
+            }
+            FieldValue::Node(raw) => raw,
+        };
+        if ast.kind(raw) == NodeKind::TypeExpr {
+            continue;
+        }
+        if let Some(expression) = Expr::of(ast, raw) {
+            found.push(expression);
+            if let Expr::NameExpr(id) = expression {
+                let name = &ast.get(id).name;
+                if let Some(binding) = lets.get(name) {
+                    if expanded.insert(name.clone()) {
+                        pending.push(FieldValue::Node(ast.get(*binding).expression.raw()));
+                    }
+                    continue;
+                }
+            }
+        }
+        pending.extend(ast.fields(raw).into_iter().map(|(_, value)| value).rev());
+    }
+    found
+}
+
+/// py: `semantic/emission_warnings.py:707` — each relation whose FROM chain
+/// ends at a `mysql.table` source, by identity; each chain is walked once,
+/// so a long chain of relations stays linear.
+pub fn _mysql_readers(
+    ast: &Ast,
+    script: Id<Script>,
+    from_resolutions: &IndexMap<Id<FromClause>, RelationDefinition>,
+) -> HashSet<NodeId> {
+    let mut found: IndexMap<NodeId, bool> = IndexMap::new();
+    for item in &ast.get(script).definitions {
+        let mut chain: Vec<NodeId> = Vec::new();
+        let mut relation: Read = match *item {
+            Definition::SourceDef(id) => Some(RelationDefinition::SourceDef(id)),
+            Definition::TableDef(id) => Some(RelationDefinition::TableDef(id)),
+            Definition::QueryDef(id) => Some(RelationDefinition::QueryDef(id)),
+            _ => None,
+        };
+        while let Some(owner) = relation.as_ref().and_then(owner_of)
+            && !found.contains_key(&owner.raw())
+            && !chain.contains(&owner.raw())
+        {
+            chain.push(owner.raw());
+            let from = of_definition!(ast, owner, |b| b.from_clause);
+            relation = from_resolutions.get(&from).cloned();
+        }
+        let mysql = relation
+            .as_ref()
+            .is_some_and(|relation| found.get(&relation_raw(relation)).copied().unwrap_or(false))
+            || matches!(relation, Some(RelationDefinition::SourceDef(id))
+                if matches!(ast.get(id).connector, Expr::CallExpr(call)
+                    if matches!(ast.get(call).callee, pietto_ast::ast_nodes::NameOrDotted::DottedNameExpr(callee)
+                        if ast.get(callee).parts.first().is_some_and(|part| part == "mysql"))));
+        for raw in chain {
+            found.insert(raw, mysql);
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(raw, mysql)| mysql.then_some(raw))
+        .collect()
+}
+
+/// The facts of one window analysis that PIE-S2385 reads.
+#[derive(Debug, Clone)]
+pub struct WindowWarningFacts {
+    /// The span of `analysis.semantic_fact.expression`.
+    pub span: Span,
+    /// A window expression analysis's `(null_treatment, nth_direction)` of
+    /// its navigation or frame-value modifiers, if any; `None` for an
+    /// aggregate window analysis.
+    pub modifiers: Option<Option<(Option<WindowNullTreatment>, Option<WindowNthDirection>)>>,
+    /// A `ValidatedFrame`'s resolved unit and whether its start and its
+    /// end have an offset; `None` for another frame.
+    pub frame: Option<(Option<WindowFrameUnit>, bool, bool)>,
+}
+
+fn frame_facts(
+    ast: &Ast,
+    frame: &ValidatedFrameOrValidatedFrameNotApplicable,
+) -> Option<(Option<WindowFrameUnit>, bool, bool)> {
+    let offset = |bound: Option<Id<WindowFrameBound>>| {
+        bound.is_some_and(|bound| ast.get(bound).offset.is_some())
+    };
+    match frame {
+        ValidatedFrameOrValidatedFrameNotApplicable::ValidatedFrame(frame) => Some((
+            frame.resolved.unit,
+            offset(frame.resolved.start),
+            offset(frame.resolved.end),
+        )),
+        ValidatedFrameOrValidatedFrameNotApplicable::ValidatedFrameNotApplicable(_) => None,
+    }
+}
+
+/// The window part of `emission_warnings`: a RANGE offset of each window
+/// expression and aggregate window analysis, then IGNORE NULLS and FROM
+/// LAST of each window expression analysis.
+pub fn _window_warnings(
+    windows: &[WindowWarningFacts],
+    errors: &[Arc<SourceLocation>],
+) -> Vec<Arc<Diagnostic>> {
+    let mut found: Vec<Arc<Diagnostic>> = windows
+        .iter()
+        .filter_map(|window| _range_offset_warning(window, errors))
+        .collect();
+    for window in windows {
+        let Some(Some((null_treatment, nth_direction))) = window.modifiers else {
+            continue;
+        };
+        if null_treatment == Some(WindowNullTreatment::IgnoreNulls) {
+            found.push(warning_at(&window.span, "this window uses IGNORE NULLS"));
+        }
+        if nth_direction == Some(WindowNthDirection::FromLast) {
+            found.push(warning_at(&window.span, "this window uses FROM LAST"));
+        }
+    }
+    found
+}
+
+/// py: `semantic/emission_warnings.py:734`
+pub fn _range_offset_warning(
+    window: &WindowWarningFacts,
+    errors: &[Arc<SourceLocation>],
+) -> Option<Arc<Diagnostic>> {
+    if errors.iter().any(|error| _holds_span(&window.span, error)) {
+        return None;
+    }
+    let (unit, start, end) = window.frame?;
+    (unit == Some(WindowFrameUnit::Range) && (start || end))
+        .then(|| warning_at(&window.span, "this RANGE window frame has an offset"))
+}
+
+/// py: `semantic/emission_warnings.py:759` — warn when an untyped all-NULL
+/// output has any downstream relation reader.
+///
+/// PostgreSQL emission refuses such a read; MySQL emission refuses it only
+/// after a FULL JOIN, which this does not see, so a relation that reads a
+/// MySQL table is left to that target.
+pub fn _all_null_relation_reads(
+    ast: &Ast,
+    script: Id<Script>,
+    relation_joins: &IndexMap<TableDefOrQueryDef, Arc<RelationJoinsInfo>>,
+    let_scopes: &IndexMap<TableDefOrQueryDef, Arc<LetScopeSemanticInfo>>,
+    from_resolutions: &IndexMap<Id<FromClause>, RelationDefinition>,
+    mysql: &HashSet<NodeId>,
+    reported: &[Arc<Diagnostic>],
+) -> Vec<Arc<Diagnostic>> {
+    let errors: Vec<Arc<SourceLocation>> = reported
+        .iter()
+        .filter(|item| item.severity == Severity::Error)
+        .map(|item| item.location.clone())
+        .collect();
+    let mut outputs: Vec<(NodeId, String, Expr)> = Vec::new();
+    for definition in definitions(ast, script) {
+        if mysql.contains(&definition.raw()) {
+            continue;
+        }
+        let lets = _let_values(ast, let_scopes.get(&definition));
+        for item in of_definition!(ast, definition, |b| b.select_items.clone()) {
+            let expression = ast.get(item).expression;
+            if let Some(name) = _relation_projection_output_name(ast, item)
+                && _untyped_all_null_output(ast, expression, &lets, &errors)
+            {
+                outputs.push((definition.raw(), name, expression));
+            }
+        }
+    }
+    let mut readers: HashSet<NodeId> = HashSet::new();
+    for definition in definitions(ast, script) {
+        let from = of_definition!(ast, definition, |b| b.from_clause);
+        if let Some(relation) = from_resolutions.get(&from) {
+            readers.insert(relation_raw(relation));
+        }
+        if let Some(info) = relation_joins.get(&definition) {
+            readers.extend(
+                info.inputs
+                    .iter()
+                    .map(|item| relation_raw(&input_relation(&item.relation))),
+            );
+        }
+    }
+    let mut found = Vec::new();
+    for (relation, name, expression) in outputs {
+        if !readers.contains(&relation)
+            || errors
+                .iter()
+                .any(|error| _holds(ast, expression.raw(), error))
+        {
+            continue;
+        }
+        found.push(_warning(
+            ast,
+            expression.raw(),
+            &format!("`{name}` is an untyped all-None output that another relation reads"),
+        ));
+    }
+    found
+}
+
+/// py: `semantic/emission_warnings.py:812` — whether the complete semantic
+/// value is one PostgreSQL leaves untyped.
+pub fn _untyped_all_null_output(
+    ast: &Ast,
+    expression: Expr,
+    lets: &Lets,
+    errors: &[Arc<SourceLocation>],
+) -> bool {
+    use pietto_ast::ast_nodes::NameOrDotted;
+    if _has_error_dependency(ast, expression, lets, errors) {
+        return false;
+    }
+    let mut pending: Vec<(Expr, BTreeSet<String>)> = vec![(expression, BTreeSet::new())];
+    while let Some((node, active)) = pending.pop() {
+        match node {
+            Expr::LiteralExpr(id) => {
+                if !matches!(ast.get(id).value, LiteralValue::None) {
+                    return false;
+                }
+            }
+            Expr::ConditionalExpr(id) => {
+                let conditional = ast.get(id);
+                pending.push((conditional.when_true, active.clone()));
+                pending.push((conditional.when_false, active));
+            }
+            Expr::CallExpr(id)
+                if matches!(ast.get(id).callee, NameOrDotted::NameExpr(callee)
+                    if matches!(ast.get(callee).name.as_str(), "coalesce" | "nullif"))
+                    && !ast.get(id).arguments.is_empty() =>
+            {
+                pending.extend(
+                    ast.get(id)
+                        .arguments
+                        .iter()
+                        .map(|argument| (*argument, active.clone())),
+                );
+            }
+            Expr::NameExpr(id)
+                if lets.contains_key(&ast.get(id).name) && !active.contains(&ast.get(id).name) =>
+            {
+                let name = &ast.get(id).name;
+                let mut next = active.clone();
+                next.insert(name.clone());
+                pending.push((ast.get(lets[name]).expression, next));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// py: `semantic/emission_warnings.py:843`
+pub fn _let_values(ast: &Ast, scope: Option<&Arc<LetScopeSemanticInfo>>) -> Lets {
+    let Some(scope) = scope else {
+        return IndexMap::new();
+    };
+    scope
+        .bindings
+        .iter()
+        .filter(|binding| scope.value_types.contains_key(&ast.get(**binding).name))
+        .map(|binding| (ast.get(*binding).name.clone(), *binding))
+        .collect()
+}
+
+/// py: `semantic/emission_warnings.py:853`
+pub fn _has_error_dependency(
+    ast: &Ast,
+    expression: Expr,
+    lets: &Lets,
+    errors: &[Arc<SourceLocation>],
+) -> bool {
+    let mut pending: Vec<(Expr, BTreeSet<String>)> = vec![(expression, BTreeSet::new())];
+    while let Some((node, active)) = pending.pop() {
+        if errors.iter().any(|error| _holds(ast, node.raw(), error)) {
+            return true;
+        }
+        if let Expr::NameExpr(id) = node
+            && let Some(binding) = lets.get(&ast.get(id).name)
+        {
+            let name = &ast.get(id).name;
+            if active.contains(name) {
+                continue;
+            }
+            let binding_span = &ast.get(*binding).span;
+            if errors.iter().any(|error| _holds_span(binding_span, error)) {
+                return true;
+            }
+            let mut next = active.clone();
+            next.insert(name.clone());
+            pending.push((ast.get(*binding).expression, next));
+            continue;
+        }
+        pending.extend(
+            child_expressions(ast, node)
+                .into_iter()
+                .map(|child| (child, active.clone())),
+        );
+    }
+    false
+}
+
+/// py: `semantic/emission_warnings.py:875`
+pub fn _holds(ast: &Ast, node: NodeId, location: &Arc<SourceLocation>) -> bool {
+    _holds_span(crate::py::span(ast, node), location)
+}
+
+/// py: `semantic/emission_warnings.py:879` — whether `span` lies in the
+/// located expression.
+pub fn _inside(span: &Span, location: &SourceLocation) -> bool {
+    let (Some(end_line), Some(end_column)) = (location.end_line, location.end_column) else {
+        return false;
+    };
+    location.path.as_ref() == span.path.as_deref()
+        && (location.line, location.column) <= (i64::from(span.line), i64::from(span.column))
+        && (i64::from(span.end_line), i64::from(span.end_column)) <= (end_line, end_column)
+}
+
+/// py: `semantic/emission_warnings.py:893`
+pub fn _holds_span(span: &Span, location: &SourceLocation) -> bool {
+    if location.path.as_ref() != span.path.as_deref()
+        || (location.line, location.column) < (i64::from(span.line), i64::from(span.column))
+    {
+        return false;
+    }
+    // `location.end_line or location.line`: 0 is falsy.
+    let end = (
+        location
+            .end_line
+            .filter(|value| *value != 0)
+            .unwrap_or(location.line),
+        location
+            .end_column
+            .filter(|value| *value != 0)
+            .unwrap_or(location.column),
+    );
+    end <= (i64::from(span.end_line), i64::from(span.end_column))
+}
+
+/// py: `semantic/emission_warnings.py:909`
+pub fn _canonical_int(
+    ast: &Ast,
+    value: Option<&Arc<ValueType>>,
+    type_expansions: &TypeExpansions,
+) -> bool {
+    value
+        .and_then(|value| _canonical_resolved_type(ast, value, Some(type_expansions)))
+        .is_some_and(|resolved| resolved.kind == TypeKind::Builtin && resolved.name == "Int")
+}
+
+/// py: `semantic/emission_warnings.py:923`
+pub fn _warning(ast: &Ast, node: NodeId, detail: &str) -> Arc<Diagnostic> {
+    warning_at(crate::py::span(ast, node), detail)
+}
+
+fn warning_at(span: &Span, detail: &str) -> Arc<Diagnostic> {
+    Arc::new(crate::py::diagnostic(
+        span,
+        "PIE-S2385",
+        Severity::Warning,
+        format!(
+            "Single-file SQL emission is unavailable because {detail}; this warning does not \
+             change check's exit status, but emit-sql will refuse this relation."
+        ),
+        None,
+    ))
+}

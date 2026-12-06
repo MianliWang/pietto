@@ -247,6 +247,12 @@ def case(tag: str, payload: str) -> list[str]:
     if tag == "Q":
         text, other, exps = payload.split(" ")
         return decimal_case(unhx(text), unhx(other), [int(e) for e in exps.split(",")])
+    if tag == "FS":
+        codec, data, text = payload.split(" ")
+        return [
+            run(lambda: bytes.fromhex(data).decode(codec, "surrogateescape")),
+            run(lambda: unhx(text).encode(codec, "surrogateescape")),
+        ]
     if tag == "T":
         s = unhx(payload)
         return [

@@ -1,0 +1,23 @@
+[package]
+name = "pietto-project-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = "=2.14.2"
+pietto-observe = { path = "../pietto-observe" }
+pietto-ast = { path = "../pietto-ast" }
+pietto-semantic = { path = "../pietto-semantic" }
+pietto-project-base = { path = "../pietto-project-base" }
+pietto-diag = { path = "../pietto-diag" }
+pyvalue = { path = "../pyvalue" }
+sha2 = { version = "=0.11.1", default-features = false }
+
+[features]
+# The derive differential test (`tests/derive_compiled.rs`): its port stub follows the trait.
+oracle-derive = []

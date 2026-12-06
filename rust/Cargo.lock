@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "bitflags"
+version = "2.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
 name = "block-buffer"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -50,6 +56,16 @@ name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
 
 [[package]]
 name = "getrandom"
@@ -101,6 +117,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -122,6 +144,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "pietto-capability"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "pietto-observe",
+ "pietto-package",
+ "pietto-project-core",
+ "pietto-semantic",
+ "pyvalue",
+ "sha2",
+]
+
+[[package]]
+name = "pietto-cli-core"
+version = "0.0.0"
+dependencies = [
+ "pietto-argparse",
+ "pietto-ast",
+ "pietto-cli-text",
+ "pietto-diag",
+ "pietto-emit",
+ "pietto-explain",
+ "pietto-ir",
+ "pietto-lsp",
+ "pietto-metadata",
+ "pietto-package",
+ "pietto-project",
+ "pietto-project-base",
+ "pietto-project-core",
+ "pietto-semantic",
+ "pietto-sql",
+ "pietto-syntax",
+ "pietto-toml",
+ "pyvalue",
+ "rustix",
+]
+
+[[package]]
+name = "pietto-cli-text"
+version = "0.0.0"
+dependencies = [
+ "pietto-argparse",
+ "pietto-diag",
+ "pietto-ir",
+ "pietto-sql",
+ "pietto-winfs",
+ "pyvalue",
+ "rustix",
+ "sha2",
+]
+
+[[package]]
 name = "pietto-diag"
 version = "0.0.0"
 dependencies = [
@@ -129,9 +203,88 @@ dependencies = [
 ]
 
 [[package]]
+name = "pietto-emit"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "pietto-argparse",
+ "pietto-ast",
+ "pietto-cli-text",
+ "pietto-diag",
+ "pietto-ir",
+ "pietto-observe",
+ "pietto-plan",
+ "pietto-project",
+ "pietto-project-base",
+ "pietto-project-core",
+ "pietto-qbir",
+ "pietto-semantic",
+ "pietto-syntax",
+ "pyvalue",
+ "sha2",
+]
+
+[[package]]
+name = "pietto-explain"
+version = "0.0.0"
+dependencies = [
+ "pietto-capability",
+ "pietto-cli-text",
+ "pietto-diag",
+ "pietto-package",
+ "pietto-project-core",
+ "pietto-semantic",
+ "pyvalue",
+]
+
+[[package]]
+name = "pietto-ir"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "pietto-ast",
+ "pietto-diag",
+ "pietto-semantic",
+ "pyvalue",
+]
+
+[[package]]
+name = "pietto-lsp"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "pietto-diag",
+ "pietto-package",
+ "pietto-project",
+ "pietto-project-base",
+ "pietto-semantic",
+ "pietto-syntax",
+ "pyvalue",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "pietto-metadata"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "pietto-ast",
+ "pietto-cli-text",
+ "pietto-diag",
+ "pietto-ir",
+ "pietto-semantic",
+ "pyvalue",
+]
+
+[[package]]
 name = "pietto-native"
 version = "0.0.0"
 dependencies = [
+ "pietto-argparse",
+ "pietto-cli-core",
+ "pietto-emit",
+ "pietto-lsp",
+ "pietto-project-base",
  "pietto-toml",
  "pyo3",
  "pyvalue",
@@ -143,6 +296,122 @@ version = "0.0.0"
 dependencies = [
  "indexmap",
  "pyvalue",
+]
+
+[[package]]
+name = "pietto-package"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "pietto-ast",
+ "pietto-diag",
+ "pietto-observe",
+ "pietto-project-base",
+ "pietto-project-core",
+ "pietto-semantic",
+ "pietto-syntax",
+ "pietto-toml",
+ "pyvalue",
+ "sha2",
+]
+
+[[package]]
+name = "pietto-plan"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "pietto-ast",
+ "pietto-capability",
+ "pietto-diag",
+ "pietto-ir",
+ "pietto-observe",
+ "pietto-project",
+ "pietto-project-base",
+ "pietto-project-core",
+ "pietto-qbir",
+ "pietto-semantic",
+ "pyvalue",
+]
+
+[[package]]
+name = "pietto-project"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "pietto-ast",
+ "pietto-cli-text",
+ "pietto-diag",
+ "pietto-package",
+ "pietto-project-base",
+ "pietto-project-core",
+ "pietto-semantic",
+ "pietto-syntax",
+ "pyvalue",
+]
+
+[[package]]
+name = "pietto-project-base"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "pietto-ast",
+ "pietto-winfs",
+ "pyvalue",
+ "rustix",
+ "sha2",
+]
+
+[[package]]
+name = "pietto-project-core"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "pietto-ast",
+ "pietto-diag",
+ "pietto-observe",
+ "pietto-project-base",
+ "pietto-semantic",
+ "pyvalue",
+ "sha2",
+]
+
+[[package]]
+name = "pietto-qbir"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "pietto-ast",
+ "pietto-diag",
+ "pietto-observe",
+ "pietto-project-base",
+ "pietto-project-core",
+ "pietto-semantic",
+ "pyvalue",
+]
+
+[[package]]
+name = "pietto-semantic"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "pietto-ast",
+ "pietto-diag",
+ "pietto-observe",
+ "pyvalue",
+ "sha2",
+]
+
+[[package]]
+name = "pietto-sql"
+version = "0.0.0"
+dependencies = [
+ "indexmap",
+ "pietto-ast",
+ "pietto-diag",
+ "pietto-ir",
+ "pietto-semantic",
+ "pyvalue",
+ "sha2",
 ]
 
 [[package]]
@@ -160,6 +429,13 @@ version = "0.0.0"
 dependencies = [
  "indexmap",
  "pyvalue",
+]
+
+[[package]]
+name = "pietto-winfs"
+version = "0.0.0"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]
@@ -258,6 +534,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys",
+]
+
+[[package]]
 name = "sha2"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -286,6 +575,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -298,12 +593,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
 name = "wasip2"
 version = "1.0.4+wasi-0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
+]
+
+[[package]]
+name = "windows-link"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link",
 ]
 
 [[package]]

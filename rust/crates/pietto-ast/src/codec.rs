@@ -448,7 +448,9 @@ impl<T: Field> Field for [T; 2] {
 impl Field for Span {
     fn encode(&self, _: &mut Encoder<'_>) -> Value {
         Value::Array(vec![
-            self.path.as_deref().map_or(Value::Null, text),
+            self.path
+                .as_deref()
+                .map_or(Value::Null, |path| Value::Str(path.clone())),
             Value::Int(self.line.into()),
             Value::Int(self.column.into()),
             Value::Int(self.end_line.into()),
@@ -464,7 +466,8 @@ impl Field for Span {
         Ok(Self {
             path: match path {
                 Value::Null => None,
-                other => Some(Arc::from(as_text(other)?)),
+                Value::Str(text) => Some(Arc::new(text.clone())),
+                _ => return Err(CodecError::new("expected a string")),
             },
             line: int(line)?,
             column: int(column)?,

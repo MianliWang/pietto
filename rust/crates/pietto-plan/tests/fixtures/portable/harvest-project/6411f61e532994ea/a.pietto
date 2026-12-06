@@ -1,0 +1,19 @@
+shape Order:
+    id: Int
+    amount: Int
+    price: Decimal(10, 2)
+    rate: Float
+    label: Text
+source orders: Order = postgres.table("orders")
+table t0:
+    from orders
+    select:
+        id
+        o = same_value(coalesce(None, None), amount)
+table t1:
+    from orders
+    select:
+        id
+        o = amount > 1
+query u:
+    union all t0, t1

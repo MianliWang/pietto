@@ -72,7 +72,8 @@ fn run(oracle: &str) -> (usize, Vec<String>) {
         let entry = loads(&PyStr::from(line), &mut Hooks::default()).expect("a JSON line");
         let source = text(field(&entry, "src")).expect("a source");
         let path = text(field(&entry, "path"));
-        let path = path.as_deref().map(StrOrPath::Str);
+        let path = path.map(PyStr::from);
+        let path = path.as_ref().map(StrOrPath::Str);
         let formatted = caught(|| match format_source(&source, path) {
             Ok(result) => ok(result.source, &result.diagnostics),
             Err(refused) => vec![Some("refused".to_owned()), Some(refused.0)],

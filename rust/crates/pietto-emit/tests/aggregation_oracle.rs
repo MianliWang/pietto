@@ -1,0 +1,525 @@
+//! Differential test of the aggregation and window carrier laws and the rows Realization helpers against
+//! the oracle dump (`tools/emit2/dump_aggregation.py`): every recorded call gives the same value
+//! (dict insertion order included), or panics where the oracle raises.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+use pietto_ast::ast_nodes::{AuthoredJoinKind, SetOperationKind, SetOperationQuantifier};
+use pietto_emit::_project::project_sql_emission_aggregation as agg;
+use pietto_emit::_project::project_sql_emission_joins as joins;
+use pietto_emit::_project::project_sql_emission_rows::{self as rows, Dict, Realization};
+use pietto_emit::_project::project_sql_emission_sets as sets;
+use pietto_emit::_project::project_sql_emission_windows as win;
+use pietto_emit::py::BoolOrStr;
+use pietto_project_core::_project::project_row_equivalence::ProjectRowEquivalenceReason;
+use pyvalue::json::{Key, Value};
+use pyvalue::{PyInt, PyStr};
+
+fn set_kind(value: &Value) -> SetOperationKind {
+    *SetOperationKind::ALL
+        .iter()
+        .find(|k| k.value() == text(value))
+        .unwrap()
+}
+
+fn join_kind(value: &Value) -> AuthoredJoinKind {
+    *AuthoredJoinKind::ALL
+        .iter()
+        .find(|k| k.value() == text(value))
+        .unwrap()
+}
+
+fn s(text: &str) -> Value {
+    Value::Str(PyStr::from(text))
+}
+
+fn text(value: &Value) -> String {
+    match value {
+        Value::Str(s) => s.as_str().unwrap().to_owned(),
+        other => panic!("not a str: {other:?}"),
+    }
+}
+
+fn opt_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        other => Some(text(other)),
+    }
+}
+
+fn flag(value: &Value) -> bool {
+    match value {
+        Value::Bool(b) => *b,
+        other => panic!("not a bool: {other:?}"),
+    }
+}
+
+fn int(value: &Value) -> i64 {
+    match value {
+        Value::Int(n) => n.decimal_unlimited().parse().unwrap(),
+        other => panic!("not an int: {other:?}"),
+    }
+}
+
+fn items(value: &Value) -> &[Value] {
+    match value {
+        Value::Array(items) => items,
+        other => panic!("not a list: {other:?}"),
+    }
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
+    let Value::Object(pairs) = value else {
+        panic!("not a dict")
+    };
+    &pairs
+        .iter()
+        .find(|(k, _)| matches!(k, Key::Str(s) if s.as_str() == Some(key)))
+        .unwrap()
+        .1
+}
+
+fn dict(value: &Value) -> Dict {
+    let Value::Object(pairs) = value else {
+        panic!("not a dict")
+    };
+    pairs
+        .iter()
+        .map(|(k, v)| match k {
+            Key::Str(k) => (k.as_str().unwrap().to_owned(), v.clone()),
+            other => panic!("key {other:?}"),
+        })
+        .collect()
+}
+
+fn nullable(value: &Value) -> BoolOrStr {
+    match value {
+        Value::Bool(b) => BoolOrStr::Bool(*b),
+        other => BoolOrStr::Str(text(other)),
+    }
+}
+
+fn decode(value: &Value) -> Realization {
+    let proven = match field(value, "proven") {
+        Value::Null => None,
+        pair => Some((int(&items(pair)[0]), int(&items(pair)[1]))),
+    };
+    let mut r = Realization::new(
+        &text(field(value, "tag")),
+        dict(field(value, "storage")),
+        nullable(field(value, "nullable")),
+        dict(field(value, "domain")),
+        proven,
+    );
+    r.binding = flag(field(value, "binding"));
+    r.obligation = opt_text(field(value, "obligation"));
+    r
+}
+
+fn encode_dict(d: &Dict) -> Value {
+    Value::Object(
+        d.iter()
+            .map(|(k, v)| (Key::Str(PyStr::from(k.as_str())), v.clone()))
+            .collect(),
+    )
+}
+
+fn encode(r: Option<&Realization>) -> Value {
+    let Some(r) = r else { return Value::Null };
+    let pair = |(a, b): (i64, i64)| {
+        Value::Array(vec![Value::Int(PyInt::from(a)), Value::Int(PyInt::from(b))])
+    };
+    let key = |k: &str| Key::Str(PyStr::from(k));
+    Value::Object(vec![
+        (key("tag"), s(&r.tag)),
+        (key("storage"), encode_dict(&r.storage)),
+        (
+            key("nullable"),
+            match &r.nullable {
+                BoolOrStr::Bool(b) => Value::Bool(*b),
+                BoolOrStr::Str(t) => s(t),
+            },
+        ),
+        (key("domain"), encode_dict(&r.domain)),
+        (key("proven"), r.proven_int_range.map_or(Value::Null, pair)),
+        (key("binding"), Value::Bool(r.binding)),
+        (
+            key("obligation"),
+            r.obligation.as_deref().map_or(Value::Null, s),
+        ),
+    ])
+}
+
+fn problem(p: agg::Problem) -> Value {
+    p.map_or(Value::Null, |(code, detail)| {
+        Value::Array(vec![s(&code), s(&detail)])
+    })
+}
+
+fn opt_str(v: Option<String>) -> Value {
+    v.as_deref().map_or(Value::Null, s)
+}
+
+/// The dump's `[role, read, literal]` window arguments: a null read is no read, -1 a read
+/// without a scalar realization.
+#[allow(clippy::arc_with_non_send_sync)] // the plan nodes are `Arc`s, as the library holds them
+fn window_arguments(spec: &Value, catalog: &[Realization]) -> Vec<Arc<win::WindowArgument>> {
+    use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
+    items(spec)
+        .iter()
+        .enumerate()
+        .map(|(position, item)| {
+            let item = items(item);
+            let read = (item[1] != Value::Null).then(|| {
+                let i = int(&item[1]);
+                Arc::new(rows::StageColumn {
+                    position: 0,
+                    name: "c0".to_owned(),
+                    terminal: rows::PlanRef::Compiled(Arc::new(CompiledIRReference {
+                        scope: pietto_project_core::py::Object,
+                        kind: "port".to_owned(),
+                        position: 0,
+                    })),
+                    realization: (i >= 0)
+                        .then(|| Arc::new(catalog[usize::try_from(i).unwrap()].clone())),
+                    field: None,
+                    source_port: None,
+                    literal: None,
+                    scope: None,
+                    aggregate: None,
+                    window: None,
+                })
+            });
+            Arc::new(win::WindowArgument {
+                position: position as i64,
+                role: text(&item[0]),
+                read,
+                literal: opt_text(&item[2]),
+                parameter: None,
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn aggregation_laws_match_the_oracle() {
+    let data = include_str!("fixtures/aggregation.vectors");
+    let read = |raw: &str| {
+        pyvalue::json_read::loads(&PyStr::from(raw), &mut pyvalue::json_read::Hooks::default())
+            .unwrap()
+    };
+    let mut lines = data.lines();
+    let catalog_line = read(lines.next().unwrap());
+    let catalog: Vec<Realization> = items(field(&catalog_line, "catalog"))
+        .iter()
+        .map(decode)
+        .collect();
+    let real = |v: &Value| {
+        let i = int(v);
+        (i >= 0).then(|| &catalog[usize::try_from(i).unwrap()])
+    };
+    let mut cases = 0;
+    for raw in lines {
+        let line = read(raw);
+        let (name, args, want) = (
+            text(&items(&line)[0]),
+            items(&items(&line)[1]),
+            &items(&line)[2],
+        );
+        let loud = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let got = catch_unwind(AssertUnwindSafe(|| match name.as_str() {
+            "grouping_problem" => problem(agg::grouping_problem(real(&args[0]).unwrap())),
+            "group_key_problem" => problem(agg::group_key_problem(
+                real(&args[0]).unwrap(),
+                flag(&args[1]),
+                flag(&args[2]),
+            )),
+            "float_carrier" => Value::Bool(rows::float_carrier(
+                real(&args[0]).unwrap(),
+                opt_text(&args[1]).as_deref(),
+                flag(&args[2]),
+            )),
+            "ranked_value" => Value::Bool(agg::ranked_value(real(&args[0]))),
+            "ranked_key" => Value::Bool(agg::ranked_key(real(&args[0]), flag(&args[1]))),
+            "string_agg_argument_problem" => {
+                problem(agg::string_agg_argument_problem(real(&args[0]).unwrap()))
+            }
+            "mysql_s03_operand" => Value::Bool(rows::mysql_s03_operand(real(&args[0]).unwrap())),
+            "proven_int_bounds" => rows::proven_int_bounds(real(&args[0]).unwrap())
+                .map_or(Value::Null, |(a, b)| {
+                    Value::Array(vec![Value::Int(PyInt::from(a)), Value::Int(PyInt::from(b))])
+                }),
+            "source_realization" => {
+                let r = Arc::new(real(&args[0]).unwrap().clone());
+                encode(rows::source_realization(&r).as_deref())
+            }
+            "decimal_sum_realization" => encode(
+                rows::decimal_sum_realization(
+                    &text(&args[0]),
+                    real(&args[1]).unwrap(),
+                    &BoolOrStr::Bool(true),
+                )
+                .as_deref(),
+            ),
+            "mysql_float_argument_problem" => problem(agg::mysql_float_argument_problem(
+                &text(&args[0]),
+                real(&args[1]).unwrap(),
+            )),
+            "spelling" => s(&agg::spelling(&text(&args[0]), &text(&args[1]))),
+            "rooted" => Value::Bool(agg::rooted(&text(&args[0]), &text(&args[1]))),
+            "rendered_direction" => {
+                let (a, b) = agg::rendered_direction(&text(&args[0]), &text(&args[1]));
+                Value::Array(vec![s(&a), s(&b)])
+            }
+            "signature_arity" => Value::Bool(agg::signature_arity(&text(&args[0]), int(&args[1]))),
+            "aggregate_evidence" => Value::Array(
+                agg::aggregate_evidence(&text(&args[0]), opt_text(&args[1]).as_deref())
+                    .iter()
+                    .map(|e| s(e))
+                    .collect(),
+            ),
+            "unsupported_function" => {
+                let (a, b) = agg::unsupported_function(Some(&text(&args[0])));
+                Value::Array(vec![s(&a), s(&b)])
+            }
+            "resolved_argument_problem" => problem(agg::resolved_argument_problem(
+                &text(&args[0]),
+                flag(&args[1]),
+                real(&args[2]),
+                &text(&args[3]),
+                flag(&args[4]),
+                flag(&args[5]),
+                flag(&args[6]),
+                flag(&args[7]),
+                flag(&args[8]),
+            )),
+            "result_realization" => {
+                let retained = items(&args[3]);
+                let (r, p) = agg::result_realization(
+                    &text(&args[0]),
+                    &text(&args[1]),
+                    real(&args[2]),
+                    &(text(&retained[0]), nullable(&retained[1])),
+                    flag(&args[4]),
+                );
+                Value::Array(vec![encode(r.as_deref()), problem(p)])
+            }
+            "mysql_widened_extremum" => Value::Bool(agg::mysql_widened_extremum(
+                &text(&args[0]),
+                &text(&args[1]),
+                real(&args[2]),
+                flag(&args[3]),
+            )),
+            "argument_cast" => opt_str(agg::argument_cast(
+                &text(&args[0]),
+                &text(&args[1]),
+                real(&args[2]),
+            )),
+            "result_cast" => opt_str(agg::result_cast(
+                &text(&args[0]),
+                &text(&args[1]),
+                real(&args[2]),
+                flag(&args[3]),
+            )),
+            "resolved_filtered_problem" => {
+                let inputs: Vec<(String, Option<Arc<Realization>>)> = items(&args[1])
+                    .iter()
+                    .map(|pair| {
+                        (
+                            text(&items(pair)[0]),
+                            real(&items(pair)[1]).cloned().map(Arc::new),
+                        )
+                    })
+                    .collect();
+                problem(agg::resolved_filtered_problem(
+                    &text(&args[0]),
+                    &inputs,
+                    &text(&args[2]),
+                    flag(&args[3]),
+                    flag(&args[4]),
+                    flag(&args[5]),
+                ))
+            }
+            "order_key_admitted" => Value::Bool(win::order_key_admitted(
+                real(&args[0]).unwrap(),
+                &text(&args[1]),
+            )),
+            "partition_key_admitted" => Value::Bool(win::partition_key_admitted(
+                real(&args[0]).unwrap(),
+                &text(&args[1]),
+            )),
+            "count_realization" => encode(
+                win::count_realization(
+                    &text(&args[0]),
+                    &text(&args[1]),
+                    flag(&args[2]),
+                    match &args[3] {
+                        Value::Null => None,
+                        v => int(v).into(),
+                    },
+                )
+                .as_deref(),
+            ),
+            "text_default_width" => {
+                win::text_default_width(opt_text(&args[0]).as_deref(), &text(&args[1]))
+                    .map_or(Value::Null, |w| Value::Int(PyInt::from(w)))
+            }
+            "resolved_value_result" => {
+                let retained = items(&args[4]);
+                let (r, p) = win::resolved_value_result(
+                    &text(&args[0]),
+                    real(&args[1]).unwrap(),
+                    &text(&args[2]),
+                    opt_text(&args[3]).as_deref(),
+                    &(text(&retained[0]), nullable(&retained[1])),
+                );
+                Value::Array(vec![encode(r.as_deref()), problem(p)])
+            }
+            "resolved_integer_value_result" => {
+                let (r, p) = win::resolved_integer_value_result(
+                    &text(&args[0]),
+                    real(&args[1]).unwrap(),
+                    &text(&args[2]),
+                    opt_text(&args[3]).as_deref(),
+                );
+                let r = r.map_or(Value::Null, |(storage, domain)| {
+                    Value::Array(vec![encode_dict(&storage), encode_dict(&domain)])
+                });
+                Value::Array(vec![r, problem(p)])
+            }
+            "set_nullability" => {
+                let states: Vec<BoolOrStr> = items(&args[1]).iter().map(nullable).collect();
+                match sets::nullability(set_kind(&args[0]), &states) {
+                    BoolOrStr::Bool(b) => Value::Bool(b),
+                    BoolOrStr::Str(t) => s(&t),
+                }
+            }
+            "set_column_realization" => {
+                let inputs: Vec<&Realization> =
+                    items(&args[3]).iter().map(|i| real(i).unwrap()).collect();
+                let reasons: Vec<_> = items(&args[4])
+                    .iter()
+                    .map(|r| (*r != Value::Null).then_some(ProjectRowEquivalenceReason::ALL[0]))
+                    .collect();
+                let quantifier = *SetOperationQuantifier::ALL
+                    .iter()
+                    .find(|q| q.value() == text(&args[1]))
+                    .unwrap();
+                match sets::resolved_column_realization(
+                    set_kind(&args[0]),
+                    quantifier,
+                    &nullable(&args[2]),
+                    &inputs,
+                    &reasons,
+                ) {
+                    Ok(r) => Value::Array(vec![encode(Some(&r)), Value::Null]),
+                    Err((code, detail)) => {
+                        Value::Array(vec![Value::Null, Value::Array(vec![s(code), s(detail)])])
+                    }
+                }
+            }
+            "join_rule" => s(joins::join_rule(join_kind(&args[0]))),
+            "join_demand_rule" => joins::demand_rule(&text(&args[0])).map_or(Value::Null, s),
+            "resolved_port_realization" => {
+                match joins::resolved_port_realization(
+                    &text(&args[0]),
+                    &nullable(&args[1]),
+                    real(&args[2]).unwrap(),
+                    flag(&args[3]),
+                    flag(&args[4]),
+                ) {
+                    Ok(r) => Value::Array(vec![encode(Some(&r)), Value::Null]),
+                    Err((code, detail)) => {
+                        Value::Array(vec![Value::Null, Value::Array(vec![s(code), s(detail)])])
+                    }
+                }
+            }
+            "resolved_null_rejected_ports" => {
+                let equalities: Vec<(i64, i64)> = items(&args[1])
+                    .iter()
+                    .map(|e| (int(&items(e)[0]), int(&items(e)[1])))
+                    .collect();
+                let root = (args[2] != Value::Null).then(|| int(&args[2]) as usize);
+                let nodes: std::collections::HashMap<usize, joins::ConditionNode<i64>> =
+                    items(&args[3])
+                        .iter()
+                        .map(|pair| {
+                            let (address, node) =
+                                (int(&items(pair)[0]) as usize, items(&items(pair)[1]));
+                            let operands =
+                                items(&node[2]).iter().map(|a| int(a) as usize).collect();
+                            let port = (node[3] != Value::Null).then(|| int(&node[3]));
+                            (
+                                address,
+                                (text(&node[0]), opt_text(&node[1]), operands, port),
+                            )
+                        })
+                        .collect();
+                let mut proved: Vec<i64> = joins::resolved_null_rejected_ports(
+                    join_kind(&args[0]),
+                    &equalities,
+                    root,
+                    &nodes,
+                )
+                .into_iter()
+                .collect();
+                proved.sort_unstable();
+                Value::Array(
+                    proved
+                        .into_iter()
+                        .map(|p| Value::Int(PyInt::from(p)))
+                        .collect(),
+                )
+            }
+            "demand_rules" => {
+                let (family, kind) = (text(&args[0]), text(&args[1]));
+                let rule = |r: Option<&str>| r.map_or(Value::Null, s);
+                Value::Array(vec![
+                    rule(win::demand_rule(&family, &kind)),
+                    rule(agg::demand_rule(&family, &kind)),
+                    rule(sets::demand_rule(&family)),
+                ])
+            }
+            "window_result_realization" => {
+                let retained = items(&args[3]);
+                let (r, p) = win::result_realization(
+                    &text(&args[0]),
+                    &text(&args[1]),
+                    &window_arguments(&args[2], &catalog),
+                    &(text(&retained[0]), nullable(&retained[1])),
+                );
+                Value::Array(vec![encode(r.as_deref()), problem(p)])
+            }
+            "window_aggregate_argument_problem" => problem(win::aggregate_argument_problem(
+                &text(&args[0]),
+                &text(&args[1]),
+                &window_arguments(&args[2], &catalog),
+            )),
+            "window_aggregate_casts" => {
+                let (a, r) = win::aggregate_casts(
+                    &text(&args[0]),
+                    &text(&args[1]),
+                    &window_arguments(&args[2], &catalog),
+                );
+                Value::Array(vec![opt_str(a), opt_str(r)])
+            }
+            "window_aggregate_evidence" => Value::Array(
+                win::aggregate_evidence(&text(&args[0]), &window_arguments(&args[1], &catalog))
+                    .iter()
+                    .map(|e| s(e))
+                    .collect(),
+            ),
+            other => panic!("unknown fn {other}"),
+        }));
+        std::panic::set_hook(loud);
+        let raised = matches!(want, Value::Object(pairs) if pairs.len() == 1 && matches!(&pairs[0].0, Key::Str(k) if k.as_str() == Some("raise")));
+        match got {
+            Ok(got) => assert!(!raised && got == *want, "{raw}\n got {got:?}"),
+            Err(_) => assert!(raised, "{raw}\n panicked"),
+        }
+        cases += 1;
+    }
+    assert!(cases > 80_000, "{cases}");
+}

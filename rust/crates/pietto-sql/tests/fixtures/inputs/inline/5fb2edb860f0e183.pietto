@@ -1,0 +1,18 @@
+shape T:
+    id: Int
+    n: Int | None
+source src: T = postgres.table("src")
+source d: T = postgres.table("d")
+query kinds:
+    from src
+    where any(x.id == src.id for x in d)
+    let r = d
+    right join r on src.id == r.id
+    let c = d
+    cross join c
+    let f = d
+    full join f on src.id == f.id
+    where not any(y.n == src.n for y in d)
+    select:
+        id = src.id
+        found = any(any(z.id == w.id for z in d) for w in d)

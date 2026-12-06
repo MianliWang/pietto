@@ -1,0 +1,6 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    select found = any(None for candidate in rows)

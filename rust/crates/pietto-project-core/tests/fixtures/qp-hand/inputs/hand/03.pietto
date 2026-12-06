@@ -1,0 +1,21 @@
+query block(a: Int, k: Text):
+    let inner:
+        from rows
+        where id > a
+        select:
+            id
+            k = a
+    let other:
+        from inner
+        select:
+            id
+            z = a + 1
+    from inner
+    let w = a * 2
+    group by:
+        w
+    select:
+        w
+        c = count(w)
+        d = avg(w)
+        e = min(id)

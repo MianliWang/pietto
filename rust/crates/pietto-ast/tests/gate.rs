@@ -69,6 +69,14 @@ fn text(value: &Value) -> Option<String> {
     }
 }
 
+fn py_text(value: &Value) -> Option<PyStr> {
+    match value {
+        Value::Str(text) => Some(text.clone()),
+        Value::Null => None,
+        _ => panic!("expected a string or null"),
+    }
+}
+
 fn int(value: &Value) -> Option<i64> {
     match value {
         Value::Int(value) => Some(value.decimal_unlimited().parse().expect("i64")),
@@ -111,13 +119,13 @@ fn diagnostic(row: &Value) -> Arc<Diagnostic> {
         severity,
         text(message).expect("message"),
         Arc::new(SourceLocation::new(
-            text(path),
+            py_text(path),
             int(line).expect("line"),
             int(column).expect("column"),
             int(end_line),
             int(end_column),
         )),
-        text(suggestion),
+        py_text(suggestion),
     ))
 }
 
@@ -128,13 +136,13 @@ fn row(item: &Diagnostic) -> Value {
     Value::Array(vec![
         string(&item.code),
         string(item.severity.value()),
-        string(&item.message),
-        item.location.path.as_deref().map_or(Value::Null, string),
+        Value::Str(item.message.clone()),
+        item.location.path.clone().map_or(Value::Null, Value::Str),
         Value::Int(PyInt::from(item.location.line)),
         Value::Int(PyInt::from(item.location.column)),
         optional(item.location.end_line),
         optional(item.location.end_column),
-        item.suggestion.as_deref().map_or(Value::Null, string),
+        item.suggestion.clone().map_or(Value::Null, Value::Str),
     ])
 }
 

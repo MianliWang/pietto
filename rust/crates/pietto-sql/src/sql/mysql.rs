@@ -1,0 +1,88 @@
+//! Mirror of `pietto.sql.mysql` (`src/pietto/sql/mysql.py`, 122 lines; Pietto 191f0eed).
+
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
+use pietto_ir::ir::model::{DefinitionIR, ScriptIR};
+
+use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
+use crate::sql::mysql_relations::{MySqlEmission, render_mysql_relation};
+use crate::sql::postgres::definition_facts;
+use crate::sql::relations::{Relations, Sources};
+use crate::sql::render::{SqlErrorKind, SqlResultOf};
+
+// py: `sql/mysql.py:24`-`32` `_EMITTING_DEFINITION_TYPES` (RelationIR) and
+// `_NON_EMITTING_DEFINITION_TYPES` (every other definition) split `DefinitionIR` whole, so the
+// emitter's third branch (an unsupported definition type) has no Rust case; `:35`
+// `_DiagnosticDefinition` is `postgres::definition_facts`.
+
+/// py: `sql/mysql.py:45`: emit approved MySQL relations, skip metadata, and fail closed. An
+/// error other than `MySqlRenderError` is an exception Python does not catch.
+/// `asof_beside_full` is `joins.ASOF_BESIDE_FULL`, which only `mysql_paired` sets.
+pub fn emit_mysql_sql(script_ir: &ScriptIR, asof_beside_full: bool) -> SqlResultOf<SqlResult> {
+    let mut sources: Sources = IndexMap::new();
+    let mut relations: Relations = IndexMap::new();
+    for definition in &script_ir.definitions {
+        match definition {
+            DefinitionIR::SourceIR(source) => {
+                sources.insert(source.symbol.clone(), source.clone());
+            }
+            DefinitionIR::RelationIR(relation) => {
+                relations.insert(relation.symbol.clone(), relation.clone());
+            }
+            _ => {}
+        }
+    }
+    let mut emission = MySqlEmission::new(asof_beside_full);
+    let mut artifacts = Vec::new();
+    let mut diagnostics = Vec::new();
+    for definition in &script_ir.definitions {
+        let DefinitionIR::RelationIR(relation) = definition else {
+            continue;
+        };
+        match render_mysql_relation(relation, &sources, &relations, &mut emission, true, None) {
+            Ok(sql) => artifacts.push(Arc::new(SqlArtifact {
+                name: relation.name.clone(),
+                kind: SqlArtifactKind::Relation,
+                sql,
+            })),
+            Err(error) if error.kind == SqlErrorKind::MySqlRenderError => {
+                diagnostics.push(_unsupported_definition_diagnostic(
+                    definition,
+                    Some(&error.message),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(SqlResult {
+        artifacts,
+        diagnostics,
+    })
+}
+
+/// py: `sql/mysql.py:96`: one unsupported MySQL emission target at its IR span.
+pub fn _unsupported_definition_diagnostic(
+    definition: &DefinitionIR,
+    reason: Option<&str>,
+) -> Arc<Diagnostic> {
+    let (class, name, span) = definition_facts(definition);
+    let mut message = format!("MySQL SQL emission is not implemented for {class}: {name}");
+    if let Some(reason) = reason {
+        message = format!("{message}. {reason}");
+    }
+    Arc::new(Diagnostic {
+        code: "PIE-B1000".to_owned(),
+        severity: Severity::Error,
+        message: message.into(),
+        location: Arc::new(SourceLocation {
+            path: span.path.clone(),
+            line: span.line,
+            column: span.column,
+            end_line: Some(span.end_line),
+            end_column: Some(span.end_column),
+        }),
+        suggestion: None,
+    })
+}

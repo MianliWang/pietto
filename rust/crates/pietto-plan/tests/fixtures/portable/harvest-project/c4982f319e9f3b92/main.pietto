@@ -1,0 +1,20 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = mysql.table("lhs")
+source rhs: Row = mysql.table("rhs")
+relationship Active(l: Row, r: Row):
+    l.id == r.id and r.id > 0
+relationship Either(l: Row, r: Row):
+    l.id == r.id or l.key == r.key
+query result:
+    from lhs
+    inner join rhs on Active(lhs, rhs) and (Either(lhs, rhs) or not Active(lhs, rhs))
+    where Active(lhs, rhs)
+    select:
+        id = lhs.id
+        flag = Active(lhs, rhs)
+        coalesced = coalesce(rhs.key, lhs.id)
+        conditional = lhs.id if rhs.key is None else rhs.key
+        membership = lhs.id in (1, 2)
+        floating = Float(lhs.id)

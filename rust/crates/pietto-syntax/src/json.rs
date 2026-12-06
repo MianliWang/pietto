@@ -9,6 +9,8 @@ pub enum J {
     /// An integer already rendered in decimal (Python ints are exact).
     Int(String),
     Str(String),
+    /// A Python `str` that may hold a lone surrogate (a source path).
+    Path(pyvalue::PyStr),
     Arr(Vec<J>),
     Obj(Vec<(&'static str, J)>),
 }
@@ -25,6 +27,9 @@ impl J {
             Some(s) => J::Str(s),
             None => J::Null,
         }
+    }
+    pub fn opt_path(v: Option<pyvalue::PyStr>) -> J {
+        v.map_or(J::Null, J::Path)
     }
 }
 
@@ -104,6 +109,7 @@ fn node_value(v: &J) -> Value {
             Value::Int(PyInt::from_decimal(negative, digits).expect("a decimal int"))
         }
         J::Str(text) => Value::Str(PyStr::from(text.as_str())),
+        J::Path(text) => Value::Str(text.clone()),
         J::Arr(items) => Value::Array(items.iter().map(node_value).collect()),
         J::Obj(fields) => match fields.first() {
             Some(("$type", J::Str(class))) if class == "Span" => Value::Array(

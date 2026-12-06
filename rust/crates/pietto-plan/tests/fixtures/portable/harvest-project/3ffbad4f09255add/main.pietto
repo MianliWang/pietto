@@ -1,0 +1,15 @@
+shape Row:
+    id: Int
+source records: Row = postgres.table("records")
+relationship Positive(row: Row):
+    row.id > 0
+query output:
+    let local:
+        from records
+        where Positive(records)
+        select id
+    let nested:
+        from local
+        select id
+    from nested
+    select id

@@ -1,0 +1,185 @@
+//! Mirror of `pietto._flat_relational_admission` (`src/pietto/_flat_relational_admission.py`, 180 lines; Pietto 191f0eed).
+
+use std::sync::Arc;
+
+use indexmap::IndexSet;
+use pietto_ast::ast_nodes::{
+    Ast, AuthoredJoinKind, Definition, Id, JoinClause, NameOrDotted, Script, Span,
+};
+use pietto_ast::syntax_admission::source_order;
+use pietto_diag::errors::{Diagnostic, Severity};
+
+use crate::py::JoinClauseOrAnyExprOrCallExpr;
+
+/// py: `_flat_relational_admission.py:27`
+pub const _EXPLICIT_MODULES: &str = "an EXPLICIT_MODULES project (schema version 2)";
+
+/// py: `_flat_relational_admission.py:29` (`_KNOWN_DEFINITIONS`): every `Definition` class but `BlockRelationDef` and `FunctionDef`.
+pub fn _known_definition(definition: Definition) -> bool {
+    !matches!(
+        definition,
+        Definition::BlockRelationDef(_) | Definition::FunctionDef(_)
+    )
+}
+
+/// py: `_flat_relational_admission.py:44`
+pub fn unsupported_join(ast: &Ast, clause: Id<JoinClause>) -> bool {
+    let clause = ast.get(clause);
+    clause.on_clause.is_some()
+        || !matches!(
+            clause.kind,
+            AuthoredJoinKind::Inner | AuthoredJoinKind::Left
+        )
+}
+
+/// py: `_flat_relational_admission.py:51` — PIE-S2334 at `span`.
+pub fn availability_diagnostic(span: &Span, message: impl Into<pyvalue::PyStr>) -> Arc<Diagnostic> {
+    Arc::new(crate::py::diagnostic(
+        span,
+        "PIE-S2334",
+        Severity::Error,
+        message,
+        None,
+    ))
+}
+
+fn simple_callee(ast: &Ast, call: Id<pietto_ast::ast_nodes::CallExpr>) -> Option<&str> {
+    match ast.get(call).callee {
+        NameOrDotted::NameExpr(name) => Some(&ast.get(name).name),
+        NameOrDotted::DottedNameExpr(_) => None,
+    }
+}
+
+/// py: `_flat_relational_admission.py:66` — each JOIN, `any(...)`, `count_distinct`
+/// of several columns and `first(...)`/`last(...)` of a LEGACY_FLAT project's script.
+pub fn legacy_flat_refused(ast: &Ast, script: Id<Script>) -> Vec<JoinClauseOrAnyExprOrCallExpr> {
+    crate::semantic::inline_functions::_tree_nodes(ast, script.raw())
+        .into_iter()
+        .filter_map(|raw| {
+            if let Some(clause) = ast.cast::<JoinClause>(raw) {
+                return Some(JoinClauseOrAnyExprOrCallExpr::JoinClause(clause));
+            }
+            if let Some(any) = ast.cast(raw) {
+                return Some(JoinClauseOrAnyExprOrCallExpr::AnyExpr(any));
+            }
+            let call = ast.cast(raw)?;
+            let refused = match simple_callee(ast, call) {
+                Some("count_distinct") => ast.get(call).arguments.len() > 1,
+                Some("first" | "last") => true,
+                _ => false,
+            };
+            refused.then_some(JoinClauseOrAnyExprOrCallExpr::CallExpr(call))
+        })
+        .collect()
+}
+
+/// py: `_flat_relational_admission.py:92` — PIE-S2334 of each node `legacy_flat_refused`
+/// finds, once each in source order.
+pub fn legacy_flat_refusals(ast: &Ast, script: Id<Script>) -> Vec<Arc<Diagnostic>> {
+    let mut found: IndexSet<Arc<Diagnostic>> = IndexSet::new();
+    for node in legacy_flat_refused(ast, script) {
+        let diagnostic = match node {
+            JoinClauseOrAnyExprOrCallExpr::JoinClause(id) => {
+                let clause = ast.get(id);
+                let span = match clause.on_clause {
+                    None => &clause.span,
+                    Some(on) => &ast.get(on).span,
+                };
+                availability_diagnostic(
+                    span,
+                    format!(
+                        "JOIN {}: a schema_version = 1 project has no JOIN in the current syntax; set schema_version \
+                         = 2 to check it.",
+                        clause.target_binding_name
+                    ),
+                )
+            }
+            JoinClauseOrAnyExprOrCallExpr::CallExpr(id)
+                if simple_callee(ast, id) == Some("count_distinct") =>
+            {
+                availability_diagnostic(
+                    &ast.get(id).span,
+                    "count_distinct(a, b, ...): a schema_version = 1 project has no count_distinct of several \
+                     columns in the current syntax; set schema_version = 2 to check it.",
+                )
+            }
+            JoinClauseOrAnyExprOrCallExpr::CallExpr(id) => {
+                let name = simple_callee(ast, id).expect("a first(...) or last(...) call");
+                availability_diagnostic(
+                    &ast.get(id).span,
+                    format!(
+                        "{name}(...): a schema_version = 1 project has no {name}(...) in the current syntax; set \
+                         schema_version = 2 to check it."
+                    ),
+                )
+            }
+            JoinClauseOrAnyExprOrCallExpr::AnyExpr(id) => availability_diagnostic(
+                &ast.get(id).span,
+                "any(...): a schema_version = 1 project has no any(...) in the current syntax; set schema_version = \
+                 2 to check it.",
+            ),
+        };
+        found.insert(diagnostic);
+    }
+    let mut found: Vec<Arc<Diagnostic>> = found.into_iter().collect();
+    found.sort_by(|left, right| source_order(left).cmp(&source_order(right)));
+    found
+}
+
+/// py: `_flat_relational_admission.py:135`
+pub fn syntax_diagnostics(
+    ast: &Ast,
+    definition: Definition,
+    allow_distinct: bool,
+    allow_joins: bool,
+) -> Vec<Arc<Diagnostic>> {
+    if !_known_definition(definition) {
+        return vec![availability_diagnostic(
+            crate::py::span(ast, definition.raw()),
+            "Definition semantics are not implemented.",
+        )];
+    }
+    let (join_clauses, distinct_clause) = match definition {
+        Definition::SetRelationDef(id) => {
+            let body = ast.get(ast.get(id).body);
+            return vec![availability_diagnostic(
+                &body.operator_span,
+                format!(
+                    "Set operations are available only when {_EXPLICIT_MODULES} completes them."
+                ),
+            )];
+        }
+        Definition::TableDef(id) => (&ast.get(id).join_clauses, ast.get(id).distinct_clause),
+        Definition::QueryDef(id) => (&ast.get(id).join_clauses, ast.get(id).distinct_clause),
+        _ => return vec![],
+    };
+    let mut diagnostics = Vec::new();
+    for &clause in if allow_joins { &[][..] } else { join_clauses } {
+        let clause = ast.get(clause);
+        if !matches!(
+            clause.kind,
+            AuthoredJoinKind::Inner | AuthoredJoinKind::Left
+        ) {
+            diagnostics.push(availability_diagnostic(
+                &clause.span,
+                format!(
+                    "{} JOIN is available only when {_EXPLICIT_MODULES} completes it.",
+                    clause.kind.value().to_uppercase()
+                ),
+            ));
+        }
+        if let Some(on) = clause.on_clause {
+            diagnostics.push(availability_diagnostic(
+                &ast.get(on).span,
+                format!("JOIN-local ON is available only when {_EXPLICIT_MODULES} completes it."),
+            ));
+        }
+    }
+    if let Some(distinct) = distinct_clause.filter(|_| !allow_distinct) {
+        diagnostics.push(availability_diagnostic(
+            &ast.get(distinct).span,
+            format!("SELECT DISTINCT is available only when {_EXPLICIT_MODULES} completes it."),
+        ));
+    }
+    diagnostics
+}

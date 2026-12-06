@@ -73,10 +73,6 @@ fn repr_str(text: &str) -> String {
     pyvalue::repr::repr_str(&PyStr::from(text))
 }
 
-fn repr_opt_str(text: Option<&str>) -> String {
-    text.map_or_else(|| "None".to_owned(), repr_str)
-}
-
 fn repr_opt_int(value: Option<i64>) -> String {
     value.map_or_else(|| "None".to_owned(), |value| value.to_string())
 }
@@ -85,7 +81,7 @@ fn repr_opt_int(value: Option<i64>) -> String {
 /// end coordinates.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceLocation {
-    pub path: Option<String>,
+    pub path: Option<PyStr>,
     pub line: i64,
     pub column: i64,
     pub end_line: Option<i64>,
@@ -94,7 +90,7 @@ pub struct SourceLocation {
 
 impl SourceLocation {
     pub fn new(
-        path: Option<String>,
+        path: Option<PyStr>,
         line: i64,
         column: i64,
         end_line: Option<i64>,
@@ -113,7 +109,9 @@ impl SourceLocation {
     pub fn repr(&self) -> String {
         format!(
             "SourceLocation(path={}, line={}, column={}, end_line={}, end_column={})",
-            repr_opt_str(self.path.as_deref()),
+            self.path
+                .as_ref()
+                .map_or_else(|| "None".to_owned(), pyvalue::repr::repr_str),
             self.line,
             self.column,
             repr_opt_int(self.end_line),
@@ -127,18 +125,18 @@ impl SourceLocation {
 pub struct Diagnostic {
     pub code: String,
     pub severity: Severity,
-    pub message: String,
+    pub message: PyStr,
     pub location: Arc<SourceLocation>,
-    pub suggestion: Option<String>,
+    pub suggestion: Option<PyStr>,
 }
 
 impl Diagnostic {
     pub fn new(
         code: impl Into<String>,
         severity: Severity,
-        message: impl Into<String>,
+        message: impl Into<PyStr>,
         location: Arc<SourceLocation>,
-        suggestion: Option<String>,
+        suggestion: Option<PyStr>,
     ) -> Self {
         Self {
             code: code.into(),
@@ -155,9 +153,11 @@ impl Diagnostic {
             "Diagnostic(code={}, severity={}, message={}, location={}, suggestion={})",
             repr_str(&self.code),
             self.severity.repr(),
-            repr_str(&self.message),
+            pyvalue::repr::repr_str(&self.message),
             self.location.repr(),
-            repr_opt_str(self.suggestion.as_deref()),
+            self.suggestion
+                .as_ref()
+                .map_or_else(|| "None".to_owned(), pyvalue::repr::repr_str),
         )
     }
 }
@@ -213,23 +213,18 @@ impl std::error::Error for AstBuildError {}
 /// A `str | Path` argument: `str()` keeps a `str` and normalizes a `Path`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrOrPath<'a> {
-    Str(&'a str),
+    Str(&'a PyStr),
     /// A `pathlib.Path` built from this text.
-    // shortcut: text only; a non-UTF-8 path (surrogateescape in Python) needs PyStr here.
-    Path(&'a str),
+    Path(&'a PyStr),
 }
 
 /// `str(pathlib.Path(text))` on CPython 3.13: on Windows `PureWindowsPath`'s, elsewhere
 /// `posixpath.splitroot`, then the parts without empty and `.` ones.
-pub fn path_str(text: &str) -> String {
+pub fn path_str(text: &PyStr) -> PyStr {
     if cfg!(windows) {
-        return pyvalue::path::PureWindowsPath::new(&pyvalue::PyStr::from(text))
-            .to_pystr()
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        return pyvalue::path::PureWindowsPath::new(text).to_pystr();
     }
-    posix_path_str(text)
+    pyvalue::path::PurePosixPath::new(text).to_pystr()
 }
 
 /// `str(pathlib.PurePosixPath(text))` on CPython 3.13: `posixpath.splitroot`,
@@ -254,9 +249,9 @@ pub fn posix_path_str(text: &str) -> String {
 
 /// py: `errors.py:65` — normalize an optional path for public diagnostic and
 /// AST values.
-pub fn source_path(path: Option<StrOrPath<'_>>) -> Option<String> {
+pub fn source_path(path: Option<StrOrPath<'_>>) -> Option<PyStr> {
     path.map(|path| match path {
-        StrOrPath::Str(text) => text.to_owned(),
+        StrOrPath::Str(text) => text.clone(),
         StrOrPath::Path(text) => path_str(text),
     })
 }
@@ -265,7 +260,7 @@ pub fn source_path(path: Option<StrOrPath<'_>>) -> Option<String> {
 /// diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticErrorListener {
-    pub path: Option<String>,
+    pub path: Option<PyStr>,
     pub diagnostics: Vec<Arc<Diagnostic>>,
 }
 
@@ -555,7 +550,8 @@ pub fn with_unjoined_pipe_hints(diagnostics: &[Arc<Diagnostic>]) -> Vec<Arc<Diag
         .map(|item| match item.message.strip_suffix(PIPE_HINT) {
             Some(head) if item.code == "PIE-P1000" => {
                 let mut replaced = Diagnostic::clone(item);
-                replaced.message = format!("{head}{UNJOINED_PIPE_HINT}");
+                replaced.message = head;
+                replaced.message.push_str(UNJOINED_PIPE_HINT);
                 Arc::new(replaced)
             }
             _ => Arc::clone(item),
@@ -693,7 +689,7 @@ pub enum RecognitionException {
 /// last source token before it.
 #[derive(Debug, Clone)]
 pub struct SyntaxErrorReporter<'a> {
-    pub path: Option<String>,
+    pub path: Option<PyStr>,
     /// The parsed token list; a stream token's index is its position here.
     pub tokens: &'a [Token],
     pub errors: Vec<(i64, Arc<Diagnostic>)>,
@@ -1441,13 +1437,7 @@ mod tests {
 
     #[test]
     fn reprs_match_the_oracle() {
-        let location = Arc::new(SourceLocation::new(
-            Some("a/b".to_owned()),
-            1,
-            2,
-            None,
-            Some(5),
-        ));
+        let location = Arc::new(SourceLocation::new(Some("a/b".into()), 1, 2, None, Some(5)));
         let diagnostic = Diagnostic::new(
             "PIE-P1000",
             Severity::Error,
@@ -1490,7 +1480,9 @@ mod tests {
         ] {
             let path = if cfg!(windows) { windows } else { posix };
             assert_eq!(
-                source_path(Some(StrOrPath::Path(text))).as_deref(),
+                source_path(Some(StrOrPath::Path(&PyStr::from(text))))
+                    .as_ref()
+                    .and_then(PyStr::as_str),
                 Some(path),
                 "{text:?}"
             );
@@ -1498,7 +1490,9 @@ mod tests {
             let pure = pyvalue::path::PureWindowsPath::new(&pyvalue::PyStr::from(text));
             assert_eq!(pure.to_pystr().as_str(), Some(windows), "{text:?}");
             assert_eq!(
-                source_path(Some(StrOrPath::Str(text))).as_deref(),
+                source_path(Some(StrOrPath::Str(&PyStr::from(text))))
+                    .as_ref()
+                    .and_then(PyStr::as_str),
                 Some(text)
             );
         }
@@ -1507,7 +1501,7 @@ mod tests {
 
     #[test]
     fn helpers_match_the_oracle() {
-        let location = Arc::new(SourceLocation::new(Some("p".to_owned()), 1, 1, None, None));
+        let location = Arc::new(SourceLocation::new(Some("p".into()), 1, 1, None, None));
         let diagnostic = |code: &str, severity, message: String| {
             Arc::new(Diagnostic::new(
                 code,
@@ -1527,7 +1521,10 @@ mod tests {
             diagnostic("PIE-P1000", Severity::Warning, format!("{PIPE_HINT} z")),
             diagnostic("PIE-P1000", Severity::Warning, PIPE_HINT.to_owned()),
         ]);
-        let messages: Vec<&str> = replaced.iter().map(|item| item.message.as_str()).collect();
+        let messages: Vec<&str> = replaced
+            .iter()
+            .map(|item| item.message.as_str().unwrap())
+            .collect();
         assert_eq!(
             messages,
             [
@@ -1541,7 +1538,8 @@ mod tests {
             quoted_source_text("a\tb\n\r\u{0}\u{1f}\u{7f}\u{80}\u{9f}\u{200e}\u{feff}\u{a0}é😀"),
             "'a\\tb\\n\\r\\x00\\x1f\\x7f\\u0080\\u009f\\u200e\\ufeff\u{a0}é😀'"
         );
-        let mut listener = DiagnosticErrorListener::new(Some(StrOrPath::Str("f.pietto")));
+        let mut listener =
+            DiagnosticErrorListener::new(Some(StrOrPath::Str(&PyStr::from("f.pietto"))));
         listener.syntax_error(3, 4, "token recognition error at: '$'");
         assert_eq!(
             listener.diagnostics[0].repr(),

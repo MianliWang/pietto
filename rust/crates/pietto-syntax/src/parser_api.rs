@@ -50,6 +50,8 @@ pub struct ParseResult {
 pub enum ReadError {
     Os(std::io::Error),
     Decode(pyvalue::PyError),
+    /// `os.fsencode`'s `UnicodeEncodeError` for the path.
+    Encode(pyvalue::PyError),
 }
 
 /// The keyword arguments of `_parse_contained` that choose a reading:
@@ -146,7 +148,7 @@ pub fn _parse_contained(
 
 /// py: `parser_api.py:892` — read and parse a UTF-8 Pietto source file; the
 /// path is a `pathlib.Path` built from `path`.
-pub fn parse_file(path: &str) -> Result<ParseResult, ReadError> {
+pub fn parse_file(path: &pyvalue::PyStr) -> Result<ParseResult, ReadError> {
     let Some(source) = read_bounded(path)? else {
         return Ok(size_failure_result(path));
     };
@@ -158,10 +160,10 @@ pub fn parse_file(path: &str) -> Result<ParseResult, ReadError> {
 
 /// The bounded UTF-8 read that `parse_file`, `format_file` and `migrate_file`
 /// share: `None` when the file holds more than `_MAX_SOURCE_UTF8_BYTES`.
-pub fn read_bounded(path: &str) -> Result<Option<String>, ReadError> {
+pub fn read_bounded(path: &pyvalue::PyStr) -> Result<Option<String>, ReadError> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
+    std::fs::File::open(pyvalue::os::fsencode(path).map_err(ReadError::Encode)?)
         .and_then(|file| {
             file.take(_MAX_SOURCE_UTF8_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)
@@ -180,7 +182,7 @@ pub fn read_bounded(path: &str) -> Result<Option<String>, ReadError> {
 }
 
 /// py: `_budget_failure(code="PIE-P1006", ...)` for the file at `path` (a `pathlib.Path`).
-pub fn size_failure_result(path: &str) -> ParseResult {
+pub fn size_failure_result(path: &pyvalue::PyStr) -> ParseResult {
     result(
         Outcome::failed(vec![size_failure()]),
         source_path(Some(StrOrPath::Path(path))),
@@ -202,7 +204,7 @@ fn size_failure() -> Diag {
 /// lone surrogate, so its UTF-8 length is the `surrogatepass` count.
 fn contained(
     source: &str,
-    path: Option<String>,
+    path: Option<pyvalue::PyStr>,
     reading: Reading,
     trees: Option<&mut Vec<ParseTree>>,
 ) -> ParseResult {
@@ -211,7 +213,7 @@ fn contained(
     }
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let parse = move || {
-        let mut outcome = _parse_source(path.as_deref(), source.to_owned(), true, reading);
+        let mut outcome = _parse_source(path.as_ref(), source.to_owned(), true, reading);
         if let (Some(trees), Some(nodes)) = (trees, outcome.tree.take()) {
             trees.push(ParseTree {
                 nodes,
@@ -243,7 +245,7 @@ fn contained(
 /// `x + x + ...` folds to about 100,000 levels).
 const PARSE_STACK_BYTES: usize = 512 << 20;
 
-fn result(outcome: Outcome, path: Option<String>) -> ParseResult {
+fn result(outcome: Outcome, path: Option<pyvalue::PyStr>) -> ParseResult {
     let diagnostics = outcome
         .diags
         .iter()
@@ -266,7 +268,7 @@ fn result(outcome: Outcome, path: Option<String>) -> ParseResult {
                     end.map(|e| e.0),
                     end.map(|e| e.1),
                 )),
-                d.suggestion.clone(),
+                d.suggestion.clone().map(pyvalue::PyStr::from),
             ))
         })
         .collect();
@@ -293,7 +295,7 @@ fn result(outcome: Outcome, path: Option<String>) -> ParseResult {
 pub struct Diag {
     pub code: &'static str,
     pub warning: bool,
-    pub message: String,
+    pub message: pyvalue::PyStr,
     pub line: u32,
     pub column: u32,
     pub end: Option<(u32, u32)>,
@@ -301,7 +303,12 @@ pub struct Diag {
 }
 
 impl Diag {
-    pub fn err(code: &'static str, message: impl Into<String>, line: u32, column: u32) -> Diag {
+    pub fn err(
+        code: &'static str,
+        message: impl Into<pyvalue::PyStr>,
+        line: u32,
+        column: u32,
+    ) -> Diag {
         Diag {
             code,
             warning: false,
@@ -312,7 +319,7 @@ impl Diag {
             suggestion: None,
         }
     }
-    pub fn at(code: &'static str, message: impl Into<String>, t: &Tok) -> Diag {
+    pub fn at(code: &'static str, message: impl Into<pyvalue::PyStr>, t: &Tok) -> Diag {
         Diag::err(code, message, t.line, t.col + 1)
     }
     pub fn with_suggestion(mut self, s: impl Into<String>) -> Diag {
@@ -384,7 +391,12 @@ pub fn is_indentation_character(t: &Tok, src: &str) -> bool {
 }
 
 /// py: `parser_api.py:237`; without `build` it stops once the parser has its tokens.
-pub fn _parse_source(path: Option<&str>, src: String, build: bool, reading: Reading) -> Outcome {
+pub fn _parse_source(
+    path: Option<&pyvalue::PyStr>,
+    src: String,
+    build: bool,
+    reading: Reading,
+) -> Outcome {
     let lexed = lex(&src, _MAX_NON_EOF_TOKENS);
     if let Some(t) = lexed.over_budget {
         return Outcome {
@@ -901,7 +913,7 @@ fn _double_minus_warnings(raw: &[Tok]) -> Vec<Diag> {
 /// error as `DefaultErrorStrategy` does, then the misplaced steps of the
 /// recovered tree.
 pub fn finish(
-    path: Option<&str>,
+    path: Option<&pyvalue::PyStr>,
     out: &mut Outcome,
     mut diagnostics: Vec<Diag>,
     causes: Vec<Diag>,

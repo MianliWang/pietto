@@ -1,0 +1,14 @@
+type A = Int
+type B = A
+shape Left:
+    id: Int
+shape Right:
+    other: B | None
+source lhs: Left = postgres.table("lhs")
+source rhs: Right = postgres.table("rhs")
+table combined:
+    union all lhs, rhs
+query result:
+    from combined
+    select:
+        id

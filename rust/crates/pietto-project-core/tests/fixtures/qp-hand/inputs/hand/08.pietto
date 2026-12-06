@@ -1,0 +1,10 @@
+query block(a: Int):
+    let inner:
+        from rows
+        select:
+            id
+    from inner
+    inner join other on inner.id == other.id
+    select:
+        id
+        v = a

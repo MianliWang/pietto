@@ -1,0 +1,8 @@
+shape Row:
+    amount: Int
+source rows: Row = postgres.table("rows")
+table extrema:
+    from rows
+    select:
+        smallest = min(amount)
+        largest = max(amount)

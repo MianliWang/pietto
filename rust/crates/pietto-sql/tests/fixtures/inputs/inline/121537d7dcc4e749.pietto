@@ -1,0 +1,22 @@
+shape Item:
+    id: Int
+    category: Text
+    value: Int | None
+
+    item_id = unique(id)
+
+source items: Item = postgres.table("items")
+
+query windowed:
+    from items
+    let base = window(partition by category order by id rows between unbounded preceding and current row)
+    select:
+        id
+        position = row_number() window(order by id)
+        running = sum(value) window base
+        a = last_value(value) window(order by id range between unbounded preceding and unbounded following)
+        b = nth_value(value, 2) from last ignore nulls window(order by id groups between 1 preceding and current row exclude current row)
+        c = nth_value(value, 2) from first respect nulls window(order by id desc groups between 1 preceding and 1 following exclude ties)
+        d = first_value(value) window(order by id rows between 1 preceding and current row exclude no others)
+        e = first_value(value) window(order by id range current row exclude group)
+    qualify position <= 3

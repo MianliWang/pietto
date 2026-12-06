@@ -1,0 +1,21 @@
+[package]
+name = "pietto-lsp"
+description = "`pietto lsp` (_lsp.py, _editor_completion.py): the editor session over the Language Server Protocol."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pietto-diag = { path = "../pietto-diag" }
+pietto-semantic = { path = "../pietto-semantic" }
+pietto-syntax = { path = "../pietto-syntax" }
+pietto-project-base = { path = "../pietto-project-base" }
+pietto-project = { path = "../pietto-project" }
+pietto-package = { path = "../pietto-package" }
+indexmap = "=2.14.2"
+unicode-normalization = "=0.1.26"
+pyvalue = { path = "../pyvalue" }

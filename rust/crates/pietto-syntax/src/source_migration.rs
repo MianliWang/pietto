@@ -38,7 +38,7 @@ type Clashes = HashMap<(u32, u32), &'static str>;
 
 /// py: `source_migration.py:44` — read a bounded UTF-8 input (a `pathlib.Path`) without changing
 /// it.
-pub fn migrate_file(path: &str) -> Result<MigrationResult, ReadError> {
+pub fn migrate_file(path: &pyvalue::PyStr) -> Result<MigrationResult, ReadError> {
     let Some(source) = parser_api::read_bounded(path)? else {
         return Ok(MigrationResult {
             source: None,
@@ -334,7 +334,7 @@ pub fn _header(lines: &[(Tok, Tok)], body: &str, path: Path<'_>) -> _Header {
                 ),
                 Some((value, value_text)),
             );
-            Arc::make_mut(&mut refusal).suggestion = Some(hint);
+            Arc::make_mut(&mut refusal).suggestion = Some(hint.into());
             manual.push(refusal);
         } else {
             let end = header_line_end(body, value.b1 as usize);
@@ -540,10 +540,9 @@ pub fn _manual(
             end.map(|(end, _)| i64::from(end.line)),
             end.map(|(end, text)| i64::from(end.col) + text.chars().count() as i64 + 1),
         )),
-        Some(
-            "Rewrite this declaration explicitly, preserving its identities and metadata."
-                .to_owned(),
-        ),
+        Some(pyvalue::PyStr::from(
+            "Rewrite this declaration explicitly, preserving its identities and metadata.",
+        )),
     ))
 }
 

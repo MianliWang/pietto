@@ -1,0 +1,24 @@
+shape Row:
+    id: Int
+    key: Int | None
+    allow_any: Bool | None
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+relationship Link(l: Row, r: Row):
+    l.id == r.id
+table upstream:
+    from lhs
+    let r = rhs
+    inner join r on lhs.id == r.id
+    select:
+        id = lhs.id
+        rn = row_number() window(order by lhs.id)
+    qualify:
+        rn <= 2
+query result:
+    from lhs
+    let u = upstream
+    full join u on u.rn > 0
+    select:
+        id = lhs.id
+        incoming = u.rn

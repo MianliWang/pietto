@@ -1,0 +1,18 @@
+type Money = Decimal(12, 2)
+type Label = Text:
+    ensure self != "café é"
+shape Row:
+    id: Int
+    label: Label | None
+    amount: Money | None
+    second: Money
+source rows: Row = postgres.table("rows")
+table result:
+    from rows
+    select:
+        id
+        label
+        amount
+        second
+    order by:
+        id desc

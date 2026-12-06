@@ -1,0 +1,27 @@
+shape Customer:
+    id: Int
+    name: Text
+shape Order:
+    id: Int
+    customer_id: Int
+    total: Int
+source customers: Customer = postgres.table("customers")
+source orders: Order = postgres.table("orders")
+query parent:
+    let all_orders:
+        from orders
+        select:
+            id
+            total
+        order by id
+    from customers
+    select:
+        id
+        nested = collect all_orders
+query expanded:
+    from parent
+    let o = unnest(parent.nested)
+    cross join o
+    select:
+        id = parent.id
+    qualify row_number() window(order by parent.id) == 1

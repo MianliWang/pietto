@@ -141,7 +141,7 @@ pub(crate) use str_enum;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Span {
     /// The source path as the parser was given it (`source_path`).
-    pub path: Option<Arc<str>>,
+    pub path: Option<Arc<pyvalue::PyStr>>,
     /// First line, 1-based.
     pub line: u32,
     /// First column, 1-based.

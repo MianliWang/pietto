@@ -1,0 +1,9 @@
+from "b.pietto" import table Public as Local
+table nested:
+    union all:
+        from Local
+        from Local
+query final:
+    from nested
+    select distinct:
+        id

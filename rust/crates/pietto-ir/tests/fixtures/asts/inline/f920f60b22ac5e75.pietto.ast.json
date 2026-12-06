@@ -1,0 +1,1 @@
+{"pietto-ast":1,"root":{"$":"Script","span":["inline/f920f60b22ac5e75.pietto",1,1,2,8,0],"header":null,"definitions":[{"$":"EnumDef","span":["inline/f920f60b22ac5e75.pietto",1,1,2,8,0],"name":"B","members":["ONE"]}],"relationships":[],"module_statements":[],"relationship_templates":[],"constants":[]}}

@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+    key: Int | None
+    flag: Bool | None
+source rows: Row = postgres.table("rows")
+table first:
+    from rows
+    let a = rows.id + 1
+    let b = a * 2
+    where b > 0 and flag
+    select:
+        first = b + a
+        again = b
+        third = b
+        literal = 5
+export table first

@@ -1,0 +1,12 @@
+shape Row:
+    always = check(True)
+shape Item:
+    id: Int
+source rows: Row = mysql.table("rows.locator")
+source rows2: Row = mysql.table("rows2.locator")
+source items: Item = mysql.table("items.locator")
+query result:
+    from rows
+    where 1 == 1
+    select:
+        k = 9223372036854775807 + 1

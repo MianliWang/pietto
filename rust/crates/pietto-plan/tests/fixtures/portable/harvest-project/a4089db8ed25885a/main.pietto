@@ -1,0 +1,21 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+query result:
+    let top:
+        from rhs
+        select:
+            id
+        order by:
+            id desc
+        limit 2
+    from lhs
+    where lhs.id in top
+    select:
+        a = lhs.id
+        b = lhs.key
+    order by:
+        lhs.id
+    limit 3

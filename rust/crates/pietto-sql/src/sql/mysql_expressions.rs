@@ -1,0 +1,1596 @@
+//! Mirror of `pietto.sql.mysql_expressions` (`src/pietto/sql/mysql_expressions.py`, 1407 lines; Pietto 191f0eed).
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::new_without_default
+)] // Python signatures kept (RS-6)
+#![allow(
+    clippy::should_implement_trait,
+    clippy::wrong_self_convention,
+    clippy::upper_case_acronyms,
+    clippy::enum_variant_names
+)] // Python names kept (RS-6)
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use pietto_ir::ir::model::{
+    AggregateCallIR, AggregateWindowCallIR, CallIR, ExpressionIR, NullabilityIR, OrderDirectionIR,
+    StaticValue, SymbolId, SymbolNamespace, TypeKindIR, WindowCallIR, WindowFrameBoundIR,
+    WindowFrameBoundKindIR, WindowFrameExclusionIR, WindowFrameIR, WindowFrameUnitIR,
+    WindowFunctionRoleIR, WindowOrderItemIR, aggregate_call_contract,
+};
+
+use crate::sql::expressions::{
+    _approved_round_scale, _builtin_type_name, _has_builtin_type, _same_value_type,
+    null_number_operand_sql, one_character_text_literal, render_group_test,
+};
+use crate::sql::mysql_render::{mysql_error, quote, quote_qualified_identifier, render_literal};
+use crate::sql::relations::source_order;
+use crate::sql::render::SqlResultOf;
+use crate::sql::window_strategy::{
+    MYSQL_EXCLUDE_REFUSAL, MYSQL_GROUPS_OFFSET_REFUSAL, WindowTargetDialect,
+    decide_inline_window_target, range_offset_refusal,
+};
+
+/// py: `sql/mysql_expressions.py:65`
+pub const _COMPARISON_OPERATORS: &[(&str, &str)] = &[
+    ("==", "="),
+    ("!=", "<>"),
+    ("<", "<"),
+    ("<=", "<="),
+    (">", ">"),
+    (">=", ">="),
+    ("like", "LIKE"),
+    ("not like", "NOT LIKE"),
+];
+
+/// py: `sql/mysql_expressions.py:75`
+pub const _BINARY_OPERATORS: &[(&str, &str)] = &[
+    ("and", "AND"),
+    ("or", "OR"),
+    ("+", "+"),
+    ("-", "-"),
+    ("*", "*"),
+    ("/", "/"),
+    ("%", "%"),
+];
+
+/// py: `sql/mysql_expressions.py:84`
+pub const _UNARY_OPERATORS: &[(&str, &str)] = &[("+", "+"), ("-", "-"), ("not", "NOT ")];
+
+/// py: `sql/mysql_expressions.py:89`
+pub const _FUNCTION_NAMES: &[(&str, &str)] = &[
+    ("lower", "LOWER"),
+    ("upper", "UPPER"),
+    ("trim", "TRIM"),
+    ("len", "CHAR_LENGTH"),
+    ("replace", "REPLACE"),
+    ("abs", "ABS"),
+    ("sign", "SIGN"),
+];
+
+/// py: `sql/mysql_expressions.py:98`
+pub const _FUNCTION_ARITIES: &[(&str, i64)] = &[
+    ("lower", 1),
+    ("upper", 1),
+    ("trim", 1),
+    ("len", 1),
+    ("nullif", 2),
+    ("substr", 3),
+    ("replace", 3),
+    ("contains", 2),
+    ("starts_with", 2),
+    ("ends_with", 2),
+    ("abs", 1),
+    ("sign", 1),
+    ("date_of", 1),
+    ("year", 1),
+    ("month", 1),
+    ("day", 1),
+    ("hour", 1),
+    ("minute", 1),
+    ("lpad", 3),
+    ("add_months", 2),
+];
+
+/// py: `sql/mysql_expressions.py:120`
+pub const _NUMERIC_AGGREGATE_NAMES: &[(&str, &str)] = &[("sum", "SUM"), ("avg", "AVG")];
+
+/// py: `sql/mysql_expressions.py:124`
+pub const _SUPPORTED_NUMERIC_AGGREGATE_ARGUMENT_TYPES: &[&str] = &["Int", "Float", "Decimal"];
+
+/// py: `sql/mysql_expressions.py:125`
+pub const _EXTREMA_AGGREGATE_NAMES: &[(&str, &str)] = &[("min", "MIN"), ("max", "MAX")];
+
+/// py: `sql/mysql_expressions.py:129`
+pub const _SUPPORTED_EXTREMA_AGGREGATE_ARGUMENT_TYPES: &[&str] =
+    &["Int", "Float", "Decimal", "Date", "Timestamp"];
+
+/// py: `sql/mysql_expressions.py:132`
+pub const _SUPPORTED_COUNT_DISTINCT_ARGUMENT_TYPES: &[&str] = &[
+    "Bool",
+    "Int",
+    "Float",
+    "Decimal",
+    "Text",
+    "Date",
+    "Timestamp",
+    "UUID",
+];
+
+/// py: `sql/mysql_expressions.py:135`
+pub const _COUNT_DISTINCT_TRANSFORM_NAMES: &[&str] = &["lower", "trim"];
+
+/// py: `sql/mysql_expressions.py:136`
+pub const _COUNT_EXPRESSION_CALL_NAMES: &[&str] = &["lower", "trim", "len"];
+
+/// py: `sql/mysql_expressions.py:137`
+pub const _WINDOW_FUNCTION_NAMES: &[(&str, &str)] = &[
+    ("row_number", "ROW_NUMBER"),
+    ("rank", "RANK"),
+    ("dense_rank", "DENSE_RANK"),
+    ("percent_rank", "PERCENT_RANK"),
+    ("cume_dist", "CUME_DIST"),
+    ("ntile", "NTILE"),
+    ("lag", "LAG"),
+    ("lead", "LEAD"),
+    ("first_value", "FIRST_VALUE"),
+    ("last_value", "LAST_VALUE"),
+    ("nth_value", "NTH_VALUE"),
+];
+
+/// py: `sql/mysql_expressions.py:150`
+pub const _ZERO_ARGUMENT_WINDOW_FUNCTIONS: &[&str] = &[
+    "row_number",
+    "rank",
+    "dense_rank",
+    "percent_rank",
+    "cume_dist",
+];
+
+/// py: `sql/mysql_expressions.py:153`
+pub const _SIGNED_WINDOW_FUNCTIONS: &[&str] = &["row_number", "rank", "dense_rank", "ntile"];
+
+/// py: `sql/mysql_expressions.py:154`
+pub const _DATE_PARTS: &[&str] = &["year", "month", "day", "hour", "minute"];
+
+/// py: `sql/mysql_expressions.py:155`
+pub const _COMPOUND_CALLS: &[&str] = &["contains", "starts_with", "ends_with"];
+
+/// py: `sql/mysql_expressions.py:303`
+pub const _NUMBER_SQL_TYPES: &[(&str, &str)] = &[
+    ("Int", "SIGNED"),
+    ("Decimal", "DECIMAL"),
+    ("Float", "DOUBLE"),
+];
+
+fn lookup<T: Copy>(table: &[(&str, T)], key: &str) -> Option<T> {
+    table
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| *value)
+}
+
+fn int_literal(expression: &ExpressionIR) -> Option<i64> {
+    match expression {
+        ExpressionIR::LiteralIR(literal) => match literal.value {
+            StaticValue::Int(value) => Some(value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn callable_symbol(callee: &str) -> SymbolId {
+    SymbolId {
+        namespace: SymbolNamespace::Callable,
+        name: callee.to_owned(),
+    }
+}
+
+fn is_builtin(expression: &ExpressionIR, name: &str) -> bool {
+    _builtin_type_name(expression) == Some(name)
+}
+
+/// py: `sql/mysql_expressions.py:158`: one supported Semantic IR expression as MySQL SQL.
+pub fn render_mysql_expression(expression: &ExpressionIR) -> SqlResultOf<String> {
+    _render_mysql_expression(expression, false)
+}
+
+/// py: `sql/mysql_expressions.py:164`
+pub fn _render_mysql_expression(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
+    let sql = match expression {
+        ExpressionIR::AnyFieldIR(field) => {
+            return quote_qualified_identifier(&[field.binding.clone(), field.name.clone()]);
+        }
+        ExpressionIR::ExistsIR(exists) => {
+            let parts = match &exists.connector {
+                None => vec![exists.target.name.clone()],
+                Some(connector) => {
+                    let table = match connector.arguments.as_slice() {
+                        [StaticValue::Str(table)]
+                            if connector.name == "mysql.table" && !table.is_empty() =>
+                        {
+                            table
+                        }
+                        _ => return Err(mysql_error("Scalar ANY requires mysql.table(Text)")),
+                    };
+                    let parts: Vec<String> = table.split('.').map(str::to_owned).collect();
+                    if parts.len() > 2 || parts.iter().any(String::is_empty) {
+                        return Err(mysql_error(
+                            "Scalar ANY table name must be <table> or <schema>.<table>",
+                        ));
+                    }
+                    parts
+                }
+            };
+            let predicate = _render_mysql_expression(&exists.predicate, false)?;
+            return Ok(format!(
+                "EXISTS (SELECT 1 FROM {} AS {} WHERE {predicate})",
+                quote_qualified_identifier(&parts)?,
+                quote(&exists.binding, "relation identifier")?
+            ));
+        }
+        ExpressionIR::LiteralIR(literal) => return render_literal(&literal.value),
+        ExpressionIR::FieldRefIR(field) => {
+            if field.qualifier.is_empty() {
+                return quote(&field.name, "column identifier");
+            }
+            let mut parts = field.qualifier.clone();
+            parts.push(field.name.clone());
+            return quote_qualified_identifier(&parts);
+        }
+        ExpressionIR::AggregateCallIR(call) => return _render_aggregate_call(call, false),
+        ExpressionIR::AggregateWindowCallIR(call) => {
+            if nested {
+                return Err(mysql_error(
+                    "MySQL aggregate windows are direct projections",
+                ));
+            }
+            return render_mysql_aggregate_window_call(call, None);
+        }
+        ExpressionIR::WindowCallIR(call) => {
+            if nested {
+                return Err(mysql_error(
+                    "MySQL window calls are supported only as direct projections",
+                ));
+            }
+            return render_mysql_window_call(call, None);
+        }
+        ExpressionIR::CallIR(call) => {
+            let sql = _render_call(call)?;
+            return Ok(
+                if nested && _COMPOUND_CALLS.contains(&call.callee.as_str()) {
+                    format!("({sql})")
+                } else {
+                    sql
+                },
+            );
+        }
+        ExpressionIR::ConditionalIR(conditional) => {
+            let condition = _render_mysql_expression(&conditional.condition, true)?;
+            let when_true = _render_mysql_expression(&conditional.when_true, true)?;
+            let when_false = _render_mysql_expression(&conditional.when_false, true)?;
+            format!(
+                "CASE WHEN {condition} THEN {} ELSE {} END",
+                _number_operand(expression, &conditional.when_true, when_true),
+                _number_operand(expression, &conditional.when_false, when_false)
+            )
+        }
+        ExpressionIR::MembershipIR(membership) => {
+            let value_sql = _render_mysql_expression(&membership.value, true)?;
+            if membership.options.is_empty() {
+                return Ok(if membership.negated { "TRUE" } else { "FALSE" }.to_owned());
+            }
+            let operator = if membership.negated { "NOT IN" } else { "IN" };
+            let options = membership
+                .options
+                .iter()
+                .map(|option| _render_mysql_expression(option, true))
+                .collect::<SqlResultOf<Vec<_>>>()?
+                .join(", ");
+            format!("{value_sql} {operator} ({options})")
+        }
+        ExpressionIR::CastIR(cast) => {
+            let from_int = is_builtin(&cast.value, "Int");
+            let target = &cast.target;
+            let to = |name: &str| {
+                target.canonical_kind == TypeKindIR::Builtin && target.canonical_name == name
+            };
+            if from_int && to("Float") {
+                format!(
+                    "CAST({} AS DOUBLE)",
+                    _render_mysql_expression(&cast.value, true)?
+                )
+            } else if from_int && to("Text") {
+                format!(
+                    "CAST({} AS CHAR)",
+                    _render_mysql_expression(&cast.value, true)?
+                )
+            } else {
+                return Err(mysql_error(
+                    "MySQL supports only explicit Int to Float or Text casts",
+                ));
+            }
+        }
+        ExpressionIR::ComparisonIR(comparison) => {
+            let operator =
+                _supported_operator(_COMPARISON_OPERATORS, &comparison.operator, "comparison")?;
+            let mut sql = format!(
+                "{} {operator} {}",
+                _render_mysql_expression(&comparison.left, true)?,
+                _render_mysql_expression(&comparison.right, true)?
+            );
+            if matches!(comparison.operator.as_str(), "like" | "not like") {
+                sql.push_str(" ESCAPE '!'");
+            }
+            sql
+        }
+        ExpressionIR::IsNullIR(test) => {
+            let operator = if test.negated {
+                "IS NOT NULL"
+            } else {
+                "IS NULL"
+            };
+            format!(
+                "{} {operator}",
+                _render_mysql_expression(&test.value, true)?
+            )
+        }
+        ExpressionIR::BetweenIR(between) => format!(
+            "{} BETWEEN {} AND {}",
+            _render_mysql_expression(&between.value, true)?,
+            _render_mysql_expression(&between.lower, true)?,
+            _render_mysql_expression(&between.upper, true)?
+        ),
+        ExpressionIR::UnaryIR(unary) => {
+            let operator = _supported_operator(_UNARY_OPERATORS, &unary.operator, "unary")?;
+            let mut operand = _render_mysql_expression(&unary.operand, true)?;
+            // A negative literal gets parentheses: `--` may start a comment.
+            if operand.starts_with(['-', '+']) {
+                operand = format!("({operand})");
+            }
+            format!("{operator}{operand}")
+        }
+        ExpressionIR::BinaryIR(binary) => {
+            if binary.operator == "%" && is_builtin(expression, "Float") {
+                return Err(mysql_error("MySQL Float remainder is not qualified"));
+            }
+            let mut operator = _supported_operator(_BINARY_OPERATORS, &binary.operator, "binary")?;
+            if _is_integer_division(expression) {
+                // MySQL `/` of integers is DECIMAL; DIV truncates toward zero as
+                // PostgreSQL's integer `/` does.
+                operator = "DIV";
+            }
+            let left = _render_mysql_expression(&binary.left, true)?;
+            let right = _render_mysql_expression(&binary.right, true)?;
+            format!(
+                "{} {operator} {}",
+                _number_operand(expression, &binary.left, left),
+                _number_operand(expression, &binary.right, right)
+            )
+        }
+        ExpressionIR::ExpressionIRBase(_) => {
+            return Err(mysql_error(format!(
+                "Unsupported MySQL expression IR node: {}",
+                expression.class_name()
+            )));
+        }
+    };
+    Ok(if nested { format!("({sql})") } else { sql })
+}
+
+/// py: `sql/mysql_expressions.py:306`: `rendered` with an always-null number typed as Pietto
+/// types it (D-12).
+pub fn _number_operand(parent: &ExpressionIR, operand: &ExpressionIR, rendered: String) -> String {
+    null_number_operand_sql(parent, operand, rendered, _NUMBER_SQL_TYPES)
+}
+
+/// py: `sql/mysql_expressions.py:314`: whether `/` divides an Int by an Int into an Int.
+pub fn _is_integer_division(expression: &ExpressionIR) -> bool {
+    let ExpressionIR::BinaryIR(binary) = expression else {
+        return false;
+    };
+    binary.operator == "/"
+        && [expression, &binary.left, &binary.right]
+            .iter()
+            .all(|part| is_builtin(part, "Int"))
+}
+
+/// py: `sql/mysql_expressions.py:324`: one independently validated private-MySQL window call
+/// (the exact-type checks are the Rust types').
+pub fn render_mysql_window_call(
+    expression: &Arc<WindowCallIR>,
+    over_sql: Option<&str>,
+) -> SqlResultOf<String> {
+    let identity = &expression.identity;
+    if !identity.namespace.is_empty() {
+        return Err(mysql_error(
+            "MySQL window identity requires an empty namespace",
+        ));
+    }
+    let name = identity.name.as_str();
+    let Some(function) = lookup(_WINDOW_FUNCTION_NAMES, name) else {
+        return Err(mysql_error("MySQL window identity is unsupported"));
+    };
+    if identity.role != WindowFunctionRoleIR::WindowFunction {
+        return Err(mysql_error(
+            "MySQL window identity requires the window role",
+        ));
+    }
+    let arguments = &expression.arguments;
+    let valid_arity = if _ZERO_ARGUMENT_WINDOW_FUNCTIONS.contains(&name) {
+        arguments.is_empty()
+    } else if matches!(name, "ntile" | "first_value" | "last_value") {
+        arguments.len() == 1
+    } else if name == "nth_value" {
+        arguments.len() == 2
+    } else {
+        (1..=3).contains(&arguments.len())
+    };
+    if !valid_arity {
+        return Err(mysql_error(format!(
+            "MySQL window function {name} has invalid arity"
+        )));
+    }
+    if arguments
+        .iter()
+        .any(|argument| matches!(argument, ExpressionIR::WindowCallIR(_)))
+    {
+        return Err(mysql_error(
+            "MySQL window arguments contain an invalid expression",
+        ));
+    }
+    let spec = &expression.spec;
+    if spec.order_by.is_empty() {
+        return Err(mysql_error(
+            "MySQL window specification requires local ORDER BY",
+        ));
+    }
+    if spec
+        .partition_by
+        .iter()
+        .any(|partition| matches!(partition, ExpressionIR::WindowCallIR(_)))
+    {
+        return Err(mysql_error(
+            "MySQL window partition contains an invalid expression",
+        ));
+    }
+    _validate_mysql_window_order_items(&spec.order_by)?;
+    let decision = decide_inline_window_target(expression, WindowTargetDialect::Mysql)?;
+    if !decision.supported() {
+        return Err(mysql_error(decision.failure_reason().unwrap_or_default()));
+    }
+    let null_treatment = expression.null_treatment;
+    let nth_direction = expression.nth_direction;
+    if matches!(
+        name,
+        "lag" | "lead" | "first_value" | "last_value" | "nth_value"
+    ) {
+        if null_treatment.is_none() {
+            return Err(mysql_error("MySQL value window requires NULL treatment"));
+        }
+    } else if null_treatment.is_some() {
+        return Err(mysql_error("MySQL function forbids NULL treatment"));
+    }
+    if name == "nth_value" {
+        if nth_direction.is_none() {
+            return Err(mysql_error("MySQL nth_value requires a direction"));
+        }
+    } else if nth_direction.is_some() {
+        return Err(mysql_error("MySQL non-nth function forbids FROM direction"));
+    }
+    let argument_sql = arguments
+        .iter()
+        .map(|argument| _render_mysql_expression(argument, true))
+        .collect::<SqlResultOf<Vec<_>>>()?
+        .join(", ");
+    let over_sql = match over_sql {
+        Some(over_sql) => over_sql.to_owned(),
+        None => format!(
+            "({})",
+            render_mysql_window_components(
+                &spec.partition_by,
+                &spec.order_by,
+                spec.frame.as_ref()
+            )?
+            .join(" ")
+        ),
+    };
+    if over_sql.is_empty() {
+        return Err(mysql_error("MySQL window OVER SQL must be nonempty"));
+    }
+    let mut modifiers = Vec::new();
+    if name == "nth_value" && expression.nth_direction_is_explicit {
+        modifiers.push("FROM FIRST");
+    }
+    if null_treatment.is_some() && expression.null_treatment_is_explicit {
+        modifiers.push("RESPECT NULLS");
+    }
+    let suffix = if modifiers.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", modifiers.join(" "))
+    };
+    let sql = format!("{function}({argument_sql}){suffix} OVER {over_sql}");
+    if _SIGNED_WINDOW_FUNCTIONS.contains(&name) {
+        // MySQL returns a rank or bucket as BIGINT UNSIGNED, which a binary operation over it
+        // keeps (error 1690 below zero) and a set beside a signed operand makes DECIMAL;
+        // project SQL casts it the same way.
+        return Ok(format!("CAST({sql} AS SIGNED)"));
+    }
+    Ok(sql)
+}
+
+/// py: `sql/mysql_expressions.py:429`: the five admitted aggregate windows.
+pub fn render_mysql_aggregate_window_call(
+    expression: &Arc<AggregateWindowCallIR>,
+    over_sql: Option<&str>,
+) -> SqlResultOf<String> {
+    let aggregate = Arc::new(AggregateCallIR {
+        span: expression.span.clone(),
+        value_type: expression.value_type.clone(),
+        function: expression.function.clone(),
+        arguments: expression.arguments.clone(),
+        order_by: Vec::new(),
+    });
+    let aggregate_sql = _render_aggregate_call(&aggregate, true)?;
+    let spec = &expression.spec;
+    let over_sql = match over_sql {
+        Some(over_sql) => over_sql.to_owned(),
+        None => format!(
+            "({})",
+            render_mysql_window_components(
+                &spec.partition_by,
+                &spec.order_by,
+                spec.frame.as_ref()
+            )?
+            .join(" ")
+        ),
+    };
+    if over_sql.is_empty() {
+        return Err(mysql_error(
+            "MySQL aggregate window OVER SQL must be nonempty",
+        ));
+    }
+    Ok(format!("{aggregate_sql} OVER {over_sql}"))
+}
+
+/// py: `sql/mysql_expressions.py:459`
+pub fn render_mysql_window_components(
+    partition_by: &[ExpressionIR],
+    order_by: &[Arc<WindowOrderItemIR>],
+    frame: Option<&Arc<WindowFrameIR>>,
+) -> SqlResultOf<Vec<String>> {
+    _validate_mysql_window_order_items(order_by)?;
+    // A computed Text key (a `let` key) may take the connection collation, not a column's;
+    // no differential has witnessed one yet.
+    if partition_by
+        .iter()
+        .chain(order_by.iter().map(|item| &item.expression))
+        .any(|key| !matches!(key, ExpressionIR::FieldRefIR(_)) && is_builtin(key, "Text"))
+    {
+        return Err(mysql_error(
+            "MySQL does not support a computed Text window key",
+        ));
+    }
+    let mut clauses = Vec::new();
+    if !partition_by.is_empty() {
+        let partitions = partition_by
+            .iter()
+            .map(|partition| _render_mysql_expression(partition, true))
+            .collect::<SqlResultOf<Vec<_>>>()?;
+        clauses.push(format!("PARTITION BY {}", partitions.join(", ")));
+    }
+    if !order_by.is_empty() {
+        let items = order_by
+            .iter()
+            .map(|item| _render_mysql_window_order_item(item))
+            .collect::<SqlResultOf<Vec<_>>>()?;
+        clauses.push(format!("ORDER BY {}", items.join(", ")));
+    }
+    if let Some(frame) = frame {
+        clauses.push(_render_mysql_window_frame(frame)?);
+    }
+    Ok(clauses)
+}
+
+/// py: `sql/mysql_expressions.py:497`
+pub fn _render_mysql_window_frame(frame: &WindowFrameIR) -> SqlResultOf<String> {
+    let offset_bounds: Vec<&Arc<WindowFrameBoundIR>> = [&frame.start, &frame.end]
+        .into_iter()
+        .filter(|bound| {
+            matches!(
+                bound.kind,
+                WindowFrameBoundKindIR::OffsetPreceding | WindowFrameBoundKindIR::OffsetFollowing
+            )
+        })
+        .collect();
+    if frame.unit == WindowFrameUnitIR::Groups && !offset_bounds.is_empty() {
+        return Err(mysql_error(MYSQL_GROUPS_OFFSET_REFUSAL));
+    }
+    if frame.unit == WindowFrameUnitIR::Range && !offset_bounds.is_empty() {
+        return Err(mysql_error(range_offset_refusal("MySQL")));
+    }
+    if offset_bounds.iter().any(|bound| {
+        bound
+            .offset
+            .as_ref()
+            .and_then(int_literal)
+            .is_none_or(|value| value < 0)
+    }) {
+        return Err(mysql_error(
+            "MySQL frame offsets require nonnegative Int literals",
+        ));
+    }
+    // MySQL frames never exclude a row, which is EXCLUDE NO OTHERS, and MySQL refuses an
+    // EXCLUDE clause, so the clause is left out.
+    if frame.exclusion != WindowFrameExclusionIR::NoOthers {
+        return Err(mysql_error(MYSQL_EXCLUDE_REFUSAL));
+    }
+    let start = _render_mysql_window_frame_bound(&frame.start)?;
+    let end = _render_mysql_window_frame_bound(&frame.end)?;
+    // Without an offset a GROUPS bound is the current row's peer group or a partition end, as
+    // the same RANGE bound is; MySQL refuses GROUPS.
+    let unit = if frame.unit == WindowFrameUnitIR::Groups {
+        "RANGE"
+    } else {
+        frame.unit.value()
+    };
+    if frame.frame_is_explicit && !frame.end_is_explicit {
+        return Ok(format!("{unit} {start}"));
+    }
+    Ok(format!("{unit} BETWEEN {start} AND {end}"))
+}
+
+/// py: `sql/mysql_expressions.py:536`
+pub fn _render_mysql_window_frame_bound(bound: &WindowFrameBoundIR) -> SqlResultOf<String> {
+    let suffix = match bound.kind {
+        WindowFrameBoundKindIR::OffsetPreceding => "PRECEDING",
+        WindowFrameBoundKindIR::OffsetFollowing => "FOLLOWING",
+        kind => return Ok(kind.value().to_owned()),
+    };
+    let offset = bound
+        .offset
+        .as_ref()
+        .expect("an offset bound has an offset");
+    Ok(format!(
+        "{} {suffix}",
+        _render_mysql_expression(offset, true)?
+    ))
+}
+
+/// py: `sql/mysql_expressions.py:548` (the exact-type checks are the Rust types').
+pub fn _validate_mysql_window_order_items(order_by: &[Arc<WindowOrderItemIR>]) -> SqlResultOf<()> {
+    for item in order_by {
+        if matches!(item.expression, ExpressionIR::WindowCallIR(_)) {
+            return Err(mysql_error(
+                "MySQL window order contains an invalid expression",
+            ));
+        }
+        if !item.direction_is_explicit && item.direction != OrderDirectionIR::Asc {
+            return Err(mysql_error(
+                "MySQL omitted window order direction must resolve to ASC",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// py: `sql/mysql_expressions.py:575`
+pub fn _render_mysql_window_order_item(item: &WindowOrderItemIR) -> SqlResultOf<String> {
+    Ok(format!(
+        "{} {}",
+        _render_mysql_expression(&item.expression, true)?,
+        item.direction.value()
+    ))
+}
+
+fn contract(expression: &AggregateCallIR) -> bool {
+    aggregate_call_contract(
+        &expression.function,
+        &expression.arguments,
+        &expression.value_type,
+        &[],
+        false,
+    )
+}
+
+/// py: `sql/mysql_expressions.py:582`
+pub fn _render_aggregate_call(
+    expression: &Arc<AggregateCallIR>,
+    allow_grouped_aggregate: bool,
+) -> SqlResultOf<String> {
+    let function = expression.function.as_str();
+    match function {
+        "string_agg" => return Err(mysql_error("MySQL aggregate string_agg is not supported")),
+        // MySQL SUM of an integer is DECIMAL, not a checked bigint; a later MySQL catch-up
+        // owns it.
+        "filtered_sum" => {
+            return Err(mysql_error(
+                "MySQL conditional sum of an Int argument is not supported",
+            ));
+        }
+        "filtered_count" => {
+            // COUNT is a BIGINT on MySQL too; a NULL test takes no branch, so it matches no
+            // row (Phase73 differential on both targets).
+            if !contract(expression) {
+                return Err(mysql_error(
+                    "MySQL conditional count violates its IR contract",
+                ));
+            }
+            return Ok(format!(
+                "COUNT(CASE WHEN {} THEN 1 END)",
+                _render_mysql_expression(&expression.arguments[0], false)?
+            ));
+        }
+        "group_any" | "group_all" => {
+            // The PostgreSQL form, which a two-engine differential matched: an integer 0/1,
+            // the computed-Bool wire type; a NULL test takes no `WHEN` branch.
+            if !contract(expression) {
+                return Err(mysql_error(
+                    "MySQL test of a group violates its IR contract",
+                ));
+            }
+            return Ok(render_group_test(
+                function,
+                &_render_mysql_expression(&expression.arguments[0], false)?,
+            ));
+        }
+        // A window in a derived table is the planned MySQL route.
+        "first" | "last" => {
+            return Err(mysql_error(
+                "MySQL has no ordered first or last yet; emit with --dialect postgres",
+            ));
+        }
+        // MySQL 8.4 has no PERCENTILE_CONT or other interpolated percentile.
+        "median" | "quantile" => {
+            return Err(mysql_error(format!(
+                "MySQL aggregate {function} is not supported: MySQL has no interpolated percentile; emit this relation for PostgreSQL"
+            )));
+        }
+        _ => {}
+    }
+    let sql = if function == "count_distinct_tuple" {
+        _render_count_distinct_tuple_aggregate(expression)?
+    } else if function == "count" {
+        _render_count_aggregate(expression, allow_grouped_aggregate)?
+    } else if function == "count_distinct" {
+        _render_count_distinct_aggregate(expression)?
+    } else if lookup(_SPREAD_AGGREGATES, function).is_some() {
+        _render_spread_aggregate(expression)?
+    } else if let Some(function_name) = lookup(_EXTREMA_AGGREGATE_NAMES, function) {
+        _render_extrema_aggregate(expression, function_name, allow_grouped_aggregate)?
+    } else {
+        let Some(function_name) = lookup(_NUMERIC_AGGREGATE_NAMES, function) else {
+            return Err(mysql_error(format!(
+                "Unsupported MySQL aggregate call: {function}"
+            )));
+        };
+        _render_numeric_aggregate(expression, function_name, allow_grouped_aggregate)?
+    };
+    if !aggregate_call_contract(
+        function,
+        &expression.arguments,
+        &expression.value_type,
+        &expression.order_by,
+        allow_grouped_aggregate,
+    ) {
+        return Err(mysql_error("MySQL aggregate call violates its IR contract"));
+    }
+    Ok(sql)
+}
+
+/// py: `sql/mysql_expressions.py:670`
+pub fn _render_count_aggregate(
+    expression: &AggregateCallIR,
+    allow_grouped_aggregate: bool,
+) -> SqlResultOf<String> {
+    if !_has_builtin_type(&expression.value_type, "Int", NullabilityIR::NonNull) {
+        return Err(mysql_error(
+            "MySQL aggregate count expects Int non-null result",
+        ));
+    }
+    if expression.arguments.is_empty() {
+        return Ok("COUNT(*)".to_owned());
+    }
+    if expression.arguments.len() != 1 {
+        return Err(mysql_error(
+            "MySQL aggregate count expects 0 or 1 argument(s)",
+        ));
+    }
+    let argument = &expression.arguments[0];
+    if let ExpressionIR::FieldRefIR(field) = argument
+        && field.field.is_some()
+        && !(field.value_type.canonical_kind == TypeKindIR::Builtin
+            && field.value_type.canonical_name != "Any")
+    {
+        return Err(mysql_error(
+            "MySQL aggregate count supports only concrete non-Any field arguments",
+        ));
+    }
+    if !_is_count_argument_expression(argument, allow_grouped_aggregate) {
+        return Err(mysql_error(
+            "MySQL aggregate count expects a direct field argument or approved field-bearing expression argument",
+        ));
+    }
+    Ok(format!(
+        "COUNT({})",
+        _render_mysql_expression(argument, true)?
+    ))
+}
+
+/// py: `sql/mysql_expressions.py:703`
+pub fn _render_count_distinct_aggregate(expression: &AggregateCallIR) -> SqlResultOf<String> {
+    if !_has_builtin_type(&expression.value_type, "Int", NullabilityIR::NonNull) {
+        return Err(mysql_error(
+            "MySQL aggregate count_distinct expects Int non-null result",
+        ));
+    }
+    if expression.arguments.len() != 1 {
+        return Err(mysql_error(
+            "MySQL aggregate count_distinct expects 1 argument(s)",
+        ));
+    }
+    let argument = &expression.arguments[0];
+    if let ExpressionIR::FieldRefIR(field) = argument {
+        if field.field.is_none() {
+            return Err(mysql_error(
+                "MySQL aggregate count_distinct expects a resolved field argument",
+            ));
+        }
+        if field.value_type.canonical_kind != TypeKindIR::Builtin
+            || !_SUPPORTED_COUNT_DISTINCT_ARGUMENT_TYPES
+                .contains(&field.value_type.canonical_name.as_str())
+        {
+            return Err(mysql_error(
+                "MySQL aggregate count_distinct supports only Bool, Int, Float, Decimal, Text, Date, Timestamp, or UUID field arguments",
+            ));
+        }
+    } else if !_is_count_distinct_text_transform_argument(argument) {
+        return Err(mysql_error(
+            "MySQL aggregate count_distinct expects a direct field or lower/trim Text transform argument",
+        ));
+    }
+    Ok(format!(
+        "COUNT(DISTINCT {})",
+        _render_mysql_expression(argument, true)?
+    ))
+}
+
+/// py: `sql/mysql_expressions.py:735`: native COUNT(DISTINCT a, b), which a two-engine
+/// differential matched to PostgreSQL's record count.
+pub fn _render_count_distinct_tuple_aggregate(expression: &AggregateCallIR) -> SqlResultOf<String> {
+    if !contract(expression) {
+        return Err(mysql_error(
+            "MySQL aggregate count_distinct_tuple violates its IR contract",
+        ));
+    }
+    let arguments = expression
+        .arguments
+        .iter()
+        .map(|argument| _render_mysql_expression(argument, true))
+        .collect::<SqlResultOf<Vec<_>>>()?;
+    Ok(format!("COUNT(DISTINCT {})", arguments.join(", ")))
+}
+
+/// py: `sql/mysql_expressions.py:755`
+pub fn _render_numeric_aggregate(
+    expression: &AggregateCallIR,
+    function_name: &str,
+    allow_grouped_aggregate: bool,
+) -> SqlResultOf<String> {
+    let function = &expression.function;
+    if expression.arguments.len() != 1 {
+        return Err(mysql_error(format!(
+            "MySQL aggregate {function} expects 1 argument(s)"
+        )));
+    }
+    let argument = &expression.arguments[0];
+    let Some(argument_type) = _numeric_aggregate_argument_type(argument, allow_grouped_aggregate)
+    else {
+        return Err(mysql_error(format!(
+            "MySQL aggregate {function} expects a field-only Int, Float, or Decimal expression argument"
+        )));
+    };
+    let expected_result_type = if argument_type == "Decimal" {
+        "Decimal"
+    } else if function == "sum" && argument_type == "Int" {
+        "Int"
+    } else {
+        "Float"
+    };
+    if !_has_builtin_type(
+        &expression.value_type,
+        expected_result_type,
+        NullabilityIR::Nullable,
+    ) {
+        return Err(mysql_error(format!(
+            "MySQL aggregate {function} result type does not match approved logical shape"
+        )));
+    }
+    let mut argument_sql = _render_mysql_expression(argument, true)?;
+    if function == "avg" && argument_type == "Int" {
+        // MySQL AVG of an integer is an exact decimal; Pietto says Float.
+        argument_sql = format!("CAST({argument_sql} AS DOUBLE)");
+    }
+    Ok(format!("{function_name}({argument_sql})"))
+}
+
+/// py: `sql/mysql_expressions.py:797`
+pub fn _numeric_aggregate_argument_type(
+    expression: &ExpressionIR,
+    allow_grouped_aggregate: bool,
+) -> Option<String> {
+    let (expression_type, has_field, has_literal) =
+        _numeric_aggregate_argument_shape(expression, allow_grouped_aggregate);
+    let expression_type = expression_type?;
+    if has_literal && (!has_field || !matches!(expression_type.as_str(), "Int" | "Float")) {
+        return None;
+    }
+    Some(expression_type)
+}
+
+/// py: `sql/mysql_expressions.py:812`: (builtin type, has resolved field, has Int/Float literal).
+pub fn _numeric_aggregate_argument_shape(
+    expression: &ExpressionIR,
+    allow_grouped_aggregate: bool,
+) -> (Option<String>, bool, bool) {
+    const NONE: (Option<String>, bool, bool) = (None, false, false);
+    let Some(expression_type) = _builtin_type_name(expression)
+        .filter(|name| _SUPPORTED_NUMERIC_AGGREGATE_ARGUMENT_TYPES.contains(name))
+    else {
+        return NONE;
+    };
+    let typed = Some(expression_type.to_owned());
+    match expression {
+        ExpressionIR::FieldRefIR(field) => {
+            if field.field.is_none() {
+                return NONE;
+            }
+            (typed, true, false)
+        }
+        ExpressionIR::AggregateCallIR(_) if allow_grouped_aggregate => (typed, true, false),
+        ExpressionIR::LiteralIR(literal) => match literal.value {
+            StaticValue::Int(_) if expression_type == "Int" => (typed, false, true),
+            StaticValue::Float(_) if expression_type == "Float" => (typed, false, true),
+            _ => NONE,
+        },
+        ExpressionIR::UnaryIR(unary) => {
+            if lookup(_UNARY_OPERATORS, &unary.operator).is_none() {
+                return NONE;
+            }
+            let (operand_type, has_field, has_literal) =
+                _numeric_aggregate_argument_shape(&unary.operand, allow_grouped_aggregate);
+            if operand_type.as_deref() != Some(expression_type) {
+                return NONE;
+            }
+            (typed, has_field, has_literal)
+        }
+        ExpressionIR::BinaryIR(binary) => {
+            if !matches!(binary.operator.as_str(), "+" | "-" | "*") {
+                return NONE;
+            }
+            let (left_type, left_has_field, left_has_literal) =
+                _numeric_aggregate_argument_shape(&binary.left, allow_grouped_aggregate);
+            let (right_type, right_has_field, right_has_literal) =
+                _numeric_aggregate_argument_shape(&binary.right, allow_grouped_aggregate);
+            let (Some(left_type), Some(right_type)) = (left_type, right_type) else {
+                return NONE;
+            };
+            let combined = (
+                typed,
+                left_has_field || right_has_field,
+                left_has_literal || right_has_literal,
+            );
+            let operands = [left_type.as_str(), right_type.as_str()];
+            match expression_type {
+                "Decimal" => {
+                    if operands
+                        .iter()
+                        .any(|item| !matches!(*item, "Decimal" | "Int"))
+                        || !operands.contains(&"Decimal")
+                    {
+                        return NONE;
+                    }
+                    combined
+                }
+                "Int" if operands == ["Int", "Int"] => combined,
+                "Float" if operands.iter().all(|item| matches!(*item, "Int" | "Float")) => combined,
+                _ => NONE,
+            }
+        }
+        _ => NONE,
+    }
+}
+
+/// py: `sql/mysql_expressions.py:892`
+pub fn _is_count_distinct_text_transform_argument(expression: &ExpressionIR) -> bool {
+    let ExpressionIR::CallIR(call) = expression else {
+        return false;
+    };
+    if !is_builtin(expression, "Text")
+        || !_COUNT_DISTINCT_TRANSFORM_NAMES.contains(&call.callee.as_str())
+        || call.callee_symbol.as_deref() != Some(&callable_symbol(&call.callee))
+        || call.arguments.len() != 1
+    {
+        return false;
+    }
+    let argument = &call.arguments[0];
+    if let ExpressionIR::FieldRefIR(field) = argument {
+        return field.field.is_some() && is_builtin(argument, "Text");
+    }
+    _is_count_distinct_text_transform_argument(argument)
+}
+
+/// py: `sql/mysql_expressions.py:910`
+pub fn _is_count_argument_expression(
+    expression: &ExpressionIR,
+    allow_grouped_aggregate: bool,
+) -> bool {
+    let (is_valid, has_field) =
+        _count_argument_expression_shape(expression, allow_grouped_aggregate);
+    is_valid && has_field
+}
+
+/// py: `sql/mysql_expressions.py:921`: (valid shape, has resolved field leaf).
+pub fn _count_argument_expression_shape(
+    expression: &ExpressionIR,
+    allow_grouped_aggregate: bool,
+) -> (bool, bool) {
+    if matches!(_builtin_type_name(expression), None | Some("Any")) {
+        return (false, false);
+    }
+    match expression {
+        ExpressionIR::FieldRefIR(field) => (field.field.is_some(), field.field.is_some()),
+        ExpressionIR::AggregateCallIR(_) if allow_grouped_aggregate => (true, true),
+        ExpressionIR::LiteralIR(_) => (true, false),
+        ExpressionIR::UnaryIR(unary) => {
+            if lookup(_UNARY_OPERATORS, &unary.operator).is_none() {
+                return (false, false);
+            }
+            _count_argument_expression_shape(&unary.operand, allow_grouped_aggregate)
+        }
+        ExpressionIR::BinaryIR(binary) => {
+            if !matches!(
+                binary.operator.as_str(),
+                "+" | "-" | "*" | "%" | "and" | "or"
+            ) {
+                return (false, false);
+            }
+            let (left_valid, left_has_field) =
+                _count_argument_expression_shape(&binary.left, allow_grouped_aggregate);
+            let (right_valid, right_has_field) =
+                _count_argument_expression_shape(&binary.right, allow_grouped_aggregate);
+            (left_valid && right_valid, left_has_field || right_has_field)
+        }
+        ExpressionIR::CallIR(call) => {
+            if !_COUNT_EXPRESSION_CALL_NAMES.contains(&call.callee.as_str())
+                || call.callee_symbol.as_deref() != Some(&callable_symbol(&call.callee))
+                || call.arguments.len() != 1
+            {
+                return (false, false);
+            }
+            _count_argument_expression_shape(&call.arguments[0], allow_grouped_aggregate)
+        }
+        _ => (false, false),
+    }
+}
+
+/// py: `sql/mysql_expressions.py:973`
+pub fn _render_extrema_aggregate(
+    expression: &AggregateCallIR,
+    function_name: &str,
+    allow_grouped_aggregate: bool,
+) -> SqlResultOf<String> {
+    let function = &expression.function;
+    if expression.arguments.len() != 1 {
+        return Err(mysql_error(format!(
+            "MySQL aggregate {function} expects 1 argument(s)"
+        )));
+    }
+    let argument = &expression.arguments[0];
+    // An ordinary call also reads the value of a whole `let:` name written in (PL.48 (3)),
+    // which its IR contract checks; a window reads a field.
+    if allow_grouped_aggregate
+        && !(matches!(argument, ExpressionIR::FieldRefIR(field) if field.field.is_some())
+            || matches!(argument, ExpressionIR::AggregateCallIR(_)))
+    {
+        return Err(mysql_error(format!(
+            "MySQL aggregate {function} expects a direct field argument"
+        )));
+    }
+    let argument_type = argument.value_type();
+    if argument_type.canonical_kind != TypeKindIR::Builtin
+        || !_SUPPORTED_EXTREMA_AGGREGATE_ARGUMENT_TYPES
+            .contains(&argument_type.canonical_name.as_str())
+    {
+        return Err(mysql_error(format!(
+            "MySQL aggregate {function} supports only Int, Float, Decimal, Date, or Timestamp field arguments"
+        )));
+    }
+    if !_has_builtin_type(
+        &expression.value_type,
+        &argument_type.canonical_name,
+        NullabilityIR::Nullable,
+    ) {
+        return Err(mysql_error(format!(
+            "MySQL aggregate {function} result type does not match approved logical shape"
+        )));
+    }
+    Ok(format!(
+        "{function_name}({})",
+        _render_mysql_expression(argument, true)?
+    ))
+}
+
+/// py: `sql/mysql_expressions.py:1015`: the sample (SAMP) and population (POP) forms of the
+/// variance aggregates; MySQL's STD, STDDEV and VARIANCE are never emitted.
+pub const _SPREAD_AGGREGATES: &[(&str, &str)] = &[
+    ("stddev", "STDDEV_SAMP"),
+    ("variance", "VAR_SAMP"),
+    ("pvariance", "VAR_POP"),
+    ("pstdev", "STDDEV_POP"),
+];
+
+/// py: `sql/mysql_expressions.py:1023`
+pub fn _render_spread_aggregate(expression: &AggregateCallIR) -> SqlResultOf<String> {
+    let function = expression.function.as_str();
+    if !contract(expression) {
+        return Err(mysql_error(format!(
+            "MySQL aggregate {function} violates its IR contract"
+        )));
+    }
+    let argument = &expression.arguments[0];
+    if argument.value_type().canonical_name != "Float" {
+        // MySQL computes BIGINT input in DOUBLE, which loses Int accuracy. `stddev` keeps its
+        // earlier text.
+        return Err(mysql_error(format!(
+            "MySQL aggregate {function} of an Int argument is not supported{}",
+            if function == "stddev" {
+                ""
+            } else {
+                "; emit with --dialect postgres"
+            }
+        )));
+    }
+    Ok(format!(
+        "{}({})",
+        lookup(_SPREAD_AGGREGATES, function).expect("a spread aggregate"),
+        _render_mysql_expression(argument, true)?
+    ))
+}
+
+/// py: `sql/mysql_expressions.py:1055`
+pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
+    let callee = expression.callee.as_str();
+    let whole = ExpressionIR::CallIR(expression.clone());
+    if callee == "matches" {
+        return Err(mysql_error("Unsupported MySQL function call: matches"));
+    }
+    if expression.callee_symbol.as_deref() != Some(&callable_symbol(callee)) {
+        return Err(mysql_error(format!(
+            "Unsupported MySQL function identity: {callee}"
+        )));
+    }
+    if matches!(callee, "coalesce" | "concat") {
+        if expression.arguments.len() < 2 {
+            return Err(mysql_error(format!(
+                "MySQL function {callee} expects at least 2 argument(s)"
+            )));
+        }
+        let arguments = expression
+            .arguments
+            .iter()
+            .map(|argument| {
+                Ok(_number_operand(
+                    &whole,
+                    argument,
+                    _render_mysql_expression(argument, true)?,
+                ))
+            })
+            .collect::<SqlResultOf<Vec<_>>>()?;
+        return Ok(format!(
+            "{}({})",
+            callee.to_ascii_uppercase(),
+            arguments.join(", ")
+        ));
+    }
+    match callee {
+        "round" => return _render_round_call(expression),
+        "date_trunc" => return _render_date_trunc_call(expression),
+        "same_value" => {
+            if expression.arguments.len() != 2 {
+                return Err(mysql_error(
+                    "MySQL function same_value expects 2 argument(s)",
+                ));
+            }
+            let left = _render_mysql_expression(&expression.arguments[0], true)?;
+            let right = _render_mysql_expression(&expression.arguments[1], true)?;
+            return Ok(format!("({left} <=> {right})"));
+        }
+        "now" => {
+            if !expression.arguments.is_empty() {
+                return Err(mysql_error("MySQL function now expects 0 argument(s)"));
+            }
+            // The statement's start as a UTC civil Timestamp with microseconds in every
+            // session time zone, as PostgreSQL's form is.
+            return Ok("UTC_TIMESTAMP(6)".to_owned());
+        }
+        _ => {}
+    }
+    let Some(expected_arity) = lookup(_FUNCTION_ARITIES, callee) else {
+        return Err(mysql_error(format!(
+            "Unsupported MySQL function call: {callee}"
+        )));
+    };
+    if expression.arguments.len() as i64 != expected_arity {
+        return Err(mysql_error(format!(
+            "MySQL function {callee} expects {expected_arity} argument(s)"
+        )));
+    }
+    let arguments = expression
+        .arguments
+        .iter()
+        .map(|argument| _render_mysql_expression(argument, true))
+        .collect::<SqlResultOf<Vec<_>>>()?;
+    Ok(match callee {
+        "nullif" => {
+            let mut operands = expression
+                .arguments
+                .iter()
+                .zip(arguments)
+                .map(|(argument, sql)| _number_operand(&whole, argument, sql));
+            let (first, second) = (operands.next().unwrap(), operands.next().unwrap());
+            // MySQL types a temporal NULLIF as VARCHAR, and reads it as a number,
+            // losing digits, where a temporal is needed; cast its text instead.
+            match _builtin_type_name(&whole) {
+                Some("Timestamp") => {
+                    format!("CAST(CAST(NULLIF({first}, {second}) AS CHAR) AS DATETIME(6))")
+                }
+                Some("Date") => format!("CAST(CAST(NULLIF({first}, {second}) AS CHAR) AS DATE)"),
+                _ => format!("NULLIF({first}, {second})"),
+            }
+        }
+        "substr" => format!(
+            "SUBSTRING({}, {}, {})",
+            arguments[0], arguments[1], arguments[2]
+        ),
+        "replace" => format!(
+            "REPLACE({}, {}, {})",
+            arguments[0], arguments[1], arguments[2]
+        ),
+        "contains" => format!("INSTR({}, {}) > 0", arguments[0], arguments[1]),
+        "starts_with" => format!(
+            "LEFT({}, CHAR_LENGTH({})) = {}",
+            arguments[0], arguments[1], arguments[1]
+        ),
+        "ends_with" => format!(
+            "RIGHT({}, CHAR_LENGTH({})) = {}",
+            arguments[0], arguments[1], arguments[1]
+        ),
+        "date_of" => format!("DATE({})", arguments[0]),
+        "lpad" => {
+            if !one_character_text_literal(&expression.arguments[2]) {
+                return Err(mysql_error(
+                    "MySQL function lpad needs a one-character Text literal fill",
+                ));
+            }
+            // MySQL LPAD truncates a longer text and is NULL for a negative width; Pietto's
+            // lpad keeps the text.
+            let (text, width, fill) = (&arguments[0], &arguments[1], &arguments[2]);
+            format!(
+                "CASE WHEN CHAR_LENGTH({text}) >= {width} THEN {text} ELSE LPAD({text}, {width}, {fill}) END"
+            )
+        }
+        // MySQL clamps the day to the end of a shorter month.
+        "add_months" => format!(
+            "DATE_ADD({}, INTERVAL {} MONTH)",
+            arguments[0], arguments[1]
+        ),
+        // MySQL types YEAR(x) as its unsigned YEAR (1901-2155), which a table
+        // cannot store for other years; project SQL casts it the same way.
+        "year" => format!("CAST(YEAR({}) AS SIGNED)", arguments[0]),
+        _ if _DATE_PARTS.contains(&callee) => {
+            format!("{}({})", callee.to_ascii_uppercase(), arguments[0])
+        }
+        _ => format!(
+            "{}({})",
+            lookup(_FUNCTION_NAMES, callee).expect("every other arity entry has a name"),
+            arguments[0]
+        ),
+    })
+}
+
+/// py: `sql/mysql_expressions.py:1148`
+pub fn _render_round_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
+    if !matches!(expression.arguments.len(), 1 | 2) {
+        return Err(mysql_error(
+            "MySQL function round expects 1 or 2 argument(s)",
+        ));
+    }
+    let whole = ExpressionIR::CallIR(expression.clone());
+    let value = &expression.arguments[0];
+    let value_kind = _builtin_type_name(value);
+    if !matches!(value_kind, Some("Decimal" | "Float")) || !_same_value_type(&whole, value) {
+        return Err(mysql_error(
+            "MySQL supports round only for Decimal and Float",
+        ));
+    }
+    if value_kind == Some("Float") {
+        if expression.arguments.len() != 1 {
+            return Err(mysql_error(
+                "MySQL function round(Float) expects 1 argument",
+            ));
+        }
+        if has_inexact_float_arithmetic(value) {
+            return Err(mysql_error(
+                "MySQL function round(Float) supports Float arithmetic only with a DOUBLE operand",
+            ));
+        }
+        // MySQL ROUND of a DOUBLE follows the C library, which may round half to even; this is
+        // PostgreSQL's half away from zero, on the same value.
+        let value_sql = _render_mysql_expression(value, true)?;
+        let trunc_sql = format!("TRUNCATE({value_sql}, 0)");
+        return Ok(format!(
+            "CASE WHEN ABS({value_sql} - {trunc_sql}) >= 0.5 THEN {trunc_sql} + CASE WHEN {value_sql} < 0 THEN -1.0 ELSE 1.0 END ELSE {trunc_sql} END"
+        ));
+    }
+    if expression.arguments.len() == 1 {
+        return Ok(format!("ROUND({})", _render_mysql_expression(value, true)?));
+    }
+    let scale = &expression.arguments[1];
+    if !_approved_round_scale(scale) {
+        return Err(mysql_error(
+            "MySQL function round scale must be an Int literal from -30 to 30",
+        ));
+    }
+    Ok(format!(
+        "ROUND({}, {})",
+        _render_mysql_expression(value, true)?,
+        _render_mysql_expression(scale, true)?
+    ))
+}
+
+/// The address of an expression node, Python's `id()` of it.
+fn node_id(expression: &ExpressionIR) -> usize {
+    match expression {
+        ExpressionIR::AggregateCallIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::LiteralIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::FieldRefIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::AnyFieldIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::ExistsIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::CallIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::UnaryIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::ConditionalIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::MembershipIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::CastIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::BinaryIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::ComparisonIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::BetweenIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::IsNullIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::WindowCallIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::AggregateWindowCallIR(node) => Arc::as_ptr(node).addr(),
+        ExpressionIR::ExpressionIRBase(node) => Arc::as_ptr(node).addr(),
+    }
+}
+
+/// py: `sql/mysql_expressions.py:1187`: whether a Float `+`, `-`, `*` or `/` in an expression
+/// has no DOUBLE operand (PostgreSQL computes it as an exact `numeric`, MySQL as a DECIMAL).
+pub fn has_inexact_float_arithmetic(expression: &ExpressionIR) -> bool {
+    let mut decided: HashMap<usize, bool> = HashMap::new();
+    _ir_nodes(vec![expression.clone()]).iter().any(|node| {
+        let ExpressionIR::BinaryIR(binary) = node else {
+            return false;
+        };
+        is_builtin(node, "Float")
+            && !(_is_mysql_double(&binary.left, &mut decided)
+                || _is_mysql_double(&binary.right, &mut decided))
+    })
+}
+
+/// py: `sql/mysql_expressions.py:1209`: whether PostgreSQL and MySQL both hold a Float value as
+/// a DOUBLE.
+pub fn is_mysql_double(expression: &ExpressionIR) -> bool {
+    _is_mysql_double(expression, &mut HashMap::new())
+}
+
+/// py: `sql/mysql_expressions.py:1220`: `is_mysql_double`, recording each node it decides in
+/// `decided` by identity, on an explicit stack.
+pub fn _is_mysql_double(expression: &ExpressionIR, decided: &mut HashMap<usize, bool>) -> bool {
+    let mut pending = vec![expression.clone()];
+    while let Some(node) = pending.last().cloned() {
+        if decided.contains_key(&node_id(&node)) {
+            pending.pop();
+            continue;
+        }
+        let parts = match _mysql_double_parts(&node) {
+            Ok(value) => {
+                decided.insert(node_id(&node), value);
+                pending.pop();
+                continue;
+            }
+            Err(parts) => parts,
+        };
+        let undecided: Vec<ExpressionIR> = parts
+            .iter()
+            .filter(|part| !decided.contains_key(&node_id(part)))
+            .cloned()
+            .collect();
+        if !undecided.is_empty() {
+            pending.extend(undecided);
+            continue;
+        }
+        pending.pop();
+        let value = parts.iter().any(|part| decided[&node_id(part)]);
+        decided.insert(node_id(&node), value);
+    }
+    decided[&node_id(expression)]
+}
+
+/// py: `sql/mysql_expressions.py:1248`: whether a node is a DOUBLE (`Ok`), or the parts of
+/// which any one makes it one (`Err`).
+pub fn _mysql_double_parts(expression: &ExpressionIR) -> Result<bool, Vec<ExpressionIR>> {
+    if !is_builtin(expression, "Float") {
+        return Ok(false);
+    }
+    match expression {
+        ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_) | ExpressionIR::CastIR(_) => {
+            Ok(true)
+        }
+        ExpressionIR::UnaryIR(unary) => Err(vec![unary.operand.clone()]),
+        ExpressionIR::BinaryIR(binary) => Err(vec![binary.left.clone(), binary.right.clone()]),
+        ExpressionIR::ConditionalIR(conditional) => Err(vec![
+            conditional.when_true.clone(),
+            conditional.when_false.clone(),
+        ]),
+        ExpressionIR::CallIR(call)
+            if matches!(call.callee.as_str(), "abs" | "coalesce" | "round") =>
+        {
+            Err(call.arguments.clone())
+        }
+        ExpressionIR::CallIR(call) if call.callee == "nullif" => {
+            Err(call.arguments.iter().take(1).cloned().collect())
+        }
+        ExpressionIR::AggregateCallIR(_) | ExpressionIR::AggregateWindowCallIR(_) => {
+            let arguments = match expression {
+                ExpressionIR::AggregateCallIR(call) => &call.arguments,
+                ExpressionIR::AggregateWindowCallIR(call) => &call.arguments,
+                _ => unreachable!(),
+            };
+            // Both targets read the Int of an avg as a DOUBLE.
+            if arguments.iter().any(|part| is_builtin(part, "Int")) {
+                return Ok(true);
+            }
+            Err(arguments.clone())
+        }
+        ExpressionIR::WindowCallIR(call) => {
+            if matches!(call.identity.name.as_str(), "percent_rank" | "cume_dist") {
+                return Ok(true);
+            }
+            Err(call.arguments.iter().take(1).cloned().collect())
+        }
+        _ => Ok(false),
+    }
+}
+
+/// py: `sql/mysql_expressions.py:1281`: each Float field that a round(Float) call in the IR
+/// values `roots` reads.
+pub fn mysql_rounded_float_fields(roots: Vec<ExpressionIR>) -> Vec<ExpressionIR> {
+    let mut found = Vec::new();
+    for node in _ir_nodes(roots) {
+        if let ExpressionIR::CallIR(call) = &node
+            && call.callee == "round"
+            && is_builtin(&node, "Float")
+            && let Some(first) = call.arguments.first()
+        {
+            found.extend(mysql_float_fields(first));
+        }
+    }
+    found
+}
+
+/// py: `sql/mysql_expressions.py:1294`: each Float field in an IR value, in pre-order.
+pub fn mysql_float_fields(value: &ExpressionIR) -> Vec<ExpressionIR> {
+    _ir_nodes(vec![value.clone()])
+        .into_iter()
+        .filter(|node| {
+            matches!(
+                node,
+                ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_)
+            ) && is_builtin(node, "Float")
+        })
+        .collect()
+}
+
+/// py: `sql/mysql_expressions.py:1305`: the IR values `roots` and each expression inside them,
+/// in pre-order.
+pub fn _ir_nodes(roots: Vec<ExpressionIR>) -> Vec<ExpressionIR> {
+    source_order(roots)
+}
+
+/// py: `sql/mysql_expressions.py:1320`: truncate a civil Date or Timestamp to the start of its
+/// unit, rebuilding the value from its parts (MySQL has no date_trunc).
+pub fn _render_date_trunc_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
+    if expression.arguments.len() != 2 {
+        return Err(mysql_error(
+            "MySQL function date_trunc expects 2 argument(s)",
+        ));
+    }
+    let (unit, value) = (&expression.arguments[0], &expression.arguments[1]);
+    let unit = match unit {
+        ExpressionIR::LiteralIR(literal) if is_builtin(unit, "Text") => match &literal.value {
+            StaticValue::Str(unit) => unit.as_str(),
+            _ => {
+                return Err(mysql_error(
+                    "MySQL function date_trunc unit must be a Text literal",
+                ));
+            }
+        },
+        _ => {
+            return Err(mysql_error(
+                "MySQL function date_trunc unit must be a Text literal",
+            ));
+        }
+    };
+    let whole = ExpressionIR::CallIR(expression.clone());
+    let value_kind = _builtin_type_name(value);
+    if !matches!(value_kind, Some("Date" | "Timestamp")) || !_same_value_type(&whole, value) {
+        return Err(mysql_error(
+            "MySQL function date_trunc has an invalid typed shape",
+        ));
+    }
+    let date = value_kind == Some("Date");
+    let units: &[&str] = if date {
+        &["year", "month", "day"]
+    } else {
+        &["year", "month", "day", "hour", "minute"]
+    };
+    if !units.contains(&unit) {
+        return Err(mysql_error("MySQL function date_trunc unit is unsupported"));
+    }
+    // Each unit but day repeats the value, so a date_trunc inside it would grow the SQL
+    // exponentially with nesting.
+    if unit != "day"
+        && _ir_nodes(vec![value.clone()])
+            .iter()
+            .any(|node| matches!(node, ExpressionIR::CallIR(call) if call.callee == "date_trunc"))
+    {
+        return Err(mysql_error(format!(
+            "MySQL function date_trunc with unit {unit} repeats its value, which must not hold another date_trunc"
+        )));
+    }
+    let x = _render_mysql_expression(value, true)?;
+    let day = if date {
+        x.clone()
+    } else {
+        format!("DATE({x})")
+    };
+    let date_sql = match unit {
+        "year" => format!("DATE_SUB({day}, INTERVAL (DAYOFYEAR({x}) - 1) DAY)"),
+        "month" => format!("DATE_SUB({day}, INTERVAL (DAYOFMONTH({x}) - 1) DAY)"),
+        "day" => day,
+        "hour" => format!("{day}, MAKETIME(HOUR({x}), 0, 0)"),
+        _ => format!("{day}, MAKETIME(HOUR({x}), MINUTE({x}), 0)"),
+    };
+    Ok(if date {
+        date_sql
+    } else {
+        // TIMESTAMP() alone has no fractional digits; a Timestamp is DATETIME(6).
+        format!("CAST(TIMESTAMP({date_sql}) AS DATETIME(6))")
+    })
+}
+
+// py: `sql/mysql_expressions.py:1373` `_approved_round_scale`, `:1391` `_same_value_type` and
+// `:967` `_builtin_type_name` are the PostgreSQL module's, line for line; this module uses those.
+
+/// py: `sql/mysql_expressions.py:1400`
+pub fn _supported_operator(
+    supported: &[(&str, &'static str)],
+    operator: &str,
+    kind: &str,
+) -> SqlResultOf<&'static str> {
+    lookup(supported, operator)
+        .ok_or_else(|| mysql_error(format!("Unsupported MySQL {kind} operator: {operator}")))
+}

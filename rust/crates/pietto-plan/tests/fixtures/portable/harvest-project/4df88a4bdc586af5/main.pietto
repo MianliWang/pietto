@@ -1,0 +1,12 @@
+shape Row:
+    id: Int
+    value: Int | None
+    flag: Bool | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    select:
+        id
+        w = row_number() window(order by id)
+    qualify:
+        w > 0 and w <= 3

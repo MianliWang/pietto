@@ -1,0 +1,17 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = mysql.table("lhs")
+source rhs: Row = mysql.table("rhs")
+query result:
+    let n:
+        from rhs
+        select:
+            key
+        order by:
+            id desc
+        limit 2
+    from lhs
+    select:
+        a = lhs.id
+        k = scalar n.key

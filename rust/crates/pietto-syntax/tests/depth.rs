@@ -48,7 +48,10 @@ fn source(expression: &str) -> String {
 }
 
 fn refused(expression: &str) -> bool {
-    let result = parse_source(&source(expression), Some(StrOrPath::Str("probe.pietto")));
+    let result = parse_source(
+        &source(expression),
+        Some(StrOrPath::Str(&pyvalue::PyStr::from("probe.pietto"))),
+    );
     match result.diagnostics.as_slice() {
         [only] if only.message == RECURSION => {
             assert_eq!((only.location.line, only.location.column), (4, 1));
@@ -100,7 +103,10 @@ fn a_long_flat_chain_parses() {
         99_000
     };
     let chain = format!("{}x", "x + ".repeat(terms));
-    let result = parse_source(&source(&chain), Some(StrOrPath::Str("probe.pietto")));
+    let result = parse_source(
+        &source(&chain),
+        Some(StrOrPath::Str(&pyvalue::PyStr::from("probe.pietto"))),
+    );
     assert!(result.ast.is_some(), "{:?}", result.diagnostics);
 }
 

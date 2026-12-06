@@ -1,0 +1,13 @@
+shape Row:
+    id: Int
+    value: Int | None
+    flag: Bool | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    let declared = window(order by id)
+    select:
+        id
+        w = lag(value, 1, id) window declared
+    qualify:
+        row_number() window(order by id) <= 3 and w <= 2

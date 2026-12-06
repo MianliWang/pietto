@@ -1,0 +1,11 @@
+shape Item:
+    id: Int
+source a: Item = postgres.table("a")
+source b: Item = postgres.table("b")
+def dbl(v: Int) -> Int | None: return v + v
+query q:
+    from a
+    select:
+        id = a.id
+    qualify:
+        0 < row_number() window(order by a.id) < 3

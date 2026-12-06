@@ -1,0 +1,60 @@
+//! Differential test of `project_sql_emission_suggestions` against the oracle dump
+//! (`tools/emit2/dump_suggestions.py`): every (code, detail, family) gives the same text, or
+//! panics where the oracle raises, with the same message.
+
+use pietto_emit::_project::project_sql_emission_suggestions::blocker_suggestion;
+use pyvalue::PyStr;
+use pyvalue::json::{Key, Value as Json};
+
+fn get<'a>(line: &'a Json, key: &str) -> Option<&'a Json> {
+    let Json::Object(pairs) = line else {
+        return None;
+    };
+    pairs
+        .iter()
+        .find(|(k, _)| matches!(k, Key::Str(s) if s.as_str() == Some(key)))
+        .map(|(_, v)| v)
+}
+
+fn text(value: Option<&Json>) -> Option<String> {
+    match value? {
+        Json::Str(s) => Some(s.as_str().unwrap().to_owned()),
+        Json::Null => None,
+        other => panic!("not a str: {other:?}"),
+    }
+}
+
+#[test]
+fn blocker_suggestions_match_the_oracle() {
+    let data = include_str!("fixtures/suggestions.vectors");
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut cases = 0;
+    for raw in data.lines() {
+        let line =
+            pyvalue::json_read::loads(&PyStr::from(raw), &mut pyvalue::json_read::Hooks::default())
+                .unwrap();
+        let code = text(get(&line, "code")).unwrap();
+        let detail = text(get(&line, "detail")).unwrap();
+        let family = text(get(&line, "family"));
+        let got =
+            std::panic::catch_unwind(|| blocker_suggestion(&code, &detail, family.as_deref()))
+                .map_err(|payload| {
+                    payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                        .unwrap()
+                });
+        match (text(get(&line, "ok")), got) {
+            (Some(want), Ok(got)) => assert_eq!(got, want, "{code}/{detail}/{family:?}"),
+            (None, Err(message)) => assert_eq!(
+                Some(message),
+                text(get(&line, "message")),
+                "{code}/{detail}/{family:?}"
+            ),
+            (want, got) => panic!("{code}/{detail}/{family:?}: want {want:?}, got {got:?}"),
+        }
+        cases += 1;
+    }
+    assert!(cases > 4_000, "{cases}");
+}

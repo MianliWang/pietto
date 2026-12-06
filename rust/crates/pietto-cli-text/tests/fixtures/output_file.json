@@ -1,0 +1,342 @@
+{
+ "uid": -1,
+ "gid": -1,
+ "records": [
+  {
+   "name": "absent",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "644"
+  },
+  {
+   "name": "absent",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "644"
+  },
+  {
+   "name": "file-600",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "600"
+  },
+  {
+   "name": "file-600",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "600"
+  },
+  {
+   "name": "file-640",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "640"
+  },
+  {
+   "name": "file-640",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "640"
+  },
+  {
+   "name": "file-644",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "644"
+  },
+  {
+   "name": "file-644",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "644"
+  },
+  {
+   "name": "file-664",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "664"
+  },
+  {
+   "name": "file-664",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "664"
+  },
+  {
+   "name": "file-666",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "666"
+  },
+  {
+   "name": "file-666",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "666"
+  },
+  {
+   "name": "file-700",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "700"
+  },
+  {
+   "name": "file-700",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "700"
+  },
+  {
+   "name": "file-750",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "750"
+  },
+  {
+   "name": "file-750",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "750"
+  },
+  {
+   "name": "file-755",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "755"
+  },
+  {
+   "name": "file-755",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "755"
+  },
+  {
+   "name": "file-777",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "777"
+  },
+  {
+   "name": "file-777",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "777"
+  },
+  {
+   "name": "file-400",
+   "form": "path",
+   "read_only": true,
+   "other_user": false,
+   "replacement": "400"
+  },
+  {
+   "name": "file-400",
+   "form": "dir_fd",
+   "read_only": true,
+   "other_user": false,
+   "replacement": "400"
+  },
+  {
+   "name": "file-444",
+   "form": "path",
+   "read_only": true,
+   "other_user": false,
+   "replacement": "444"
+  },
+  {
+   "name": "file-444",
+   "form": "dir_fd",
+   "read_only": true,
+   "other_user": false,
+   "replacement": "444"
+  },
+  {
+   "name": "file-4755",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "755"
+  },
+  {
+   "name": "file-4755",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "755"
+  },
+  {
+   "name": "file-2750",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "750"
+  },
+  {
+   "name": "file-2750",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "750"
+  },
+  {
+   "name": "file-1777",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "777"
+  },
+  {
+   "name": "file-1777",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "777"
+  },
+  {
+   "name": "file-0",
+   "form": "path",
+   "read_only": true,
+   "other_user": false,
+   "replacement": "0"
+  },
+  {
+   "name": "file-0",
+   "form": "dir_fd",
+   "read_only": true,
+   "other_user": false,
+   "replacement": "0"
+  },
+  {
+   "name": "fifo-600",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "600"
+  },
+  {
+   "name": "fifo-600",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "600"
+  },
+  {
+   "name": "fifo-644",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "600"
+  },
+  {
+   "name": "fifo-644",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "600"
+  },
+  {
+   "name": "fifo-666",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "600"
+  },
+  {
+   "name": "fifo-666",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "600"
+  },
+  {
+   "name": "fifo-755",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "600"
+  },
+  {
+   "name": "fifo-755",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "600"
+  },
+  {
+   "name": "link-file",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "640"
+  },
+  {
+   "name": "link-file",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "600"
+  },
+  {
+   "name": "dangling",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "644"
+  },
+  {
+   "name": "dangling",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "644"
+  },
+  {
+   "name": "directory",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "644"
+  },
+  {
+   "name": "directory",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "644"
+  },
+  {
+   "name": "notdir",
+   "form": "path",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "errno 20"
+  },
+  {
+   "name": "notdir",
+   "form": "dir_fd",
+   "read_only": false,
+   "other_user": false,
+   "replacement": "errno 20"
+  }
+ ]
+}

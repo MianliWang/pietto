@@ -1,0 +1,28 @@
+shape Row:
+    id: Int
+    key: Int | None
+    allow_any: Bool | None
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+relationship Link(l: Row, r: Row):
+    l.id == r.id
+query left_global:
+    from lhs
+    let left_input = rhs
+    inner join left_input on True
+    select:
+        total = count()
+query right_global:
+    from rhs
+    let right_input = lhs
+    inner join right_input on True
+    select:
+        total = count()
+query result:
+    from left_global
+    let r = right_global
+    where not any(False for r in r)
+    let later = rhs
+    cross join later
+    select:
+        total = left_global.total

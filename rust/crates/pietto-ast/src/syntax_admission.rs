@@ -533,23 +533,23 @@ fn diagnostic(code: &str, message: &str, span: &Span, suggestion: Option<&str>) 
         Severity::Error,
         message,
         Arc::new(SourceLocation::new(
-            span.path.as_deref().map(str::to_owned),
+            span.path.as_deref().cloned(),
             span.line.into(),
             span.column.into(),
             Some(span.end_line.into()),
             Some(span.end_column.into()),
         )),
-        suggestion.map(str::to_owned),
+        suggestion.map(pyvalue::PyStr::from),
     ))
 }
 
 /// `source_order`: the `(path, line, column, code, end)` order of
 /// pre-admission diagnostics.
 #[must_use]
-pub fn source_order(item: &Diagnostic) -> (&str, i64, i64, &str, i64, i64) {
+pub fn source_order(item: &Diagnostic) -> (pyvalue::PyStr, i64, i64, &str, i64, i64) {
     let location = &item.location;
     (
-        location.path.as_deref().unwrap_or(""),
+        location.path.clone().unwrap_or_default(),
         location.line,
         location.column,
         &item.code,

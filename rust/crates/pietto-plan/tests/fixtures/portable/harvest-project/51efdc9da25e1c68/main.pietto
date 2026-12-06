@@ -1,0 +1,10 @@
+from "data.pietto" import source rows as orders
+query candidates:
+    from orders
+    where orders.id > 0
+    select id = orders.id
+query output:
+    let local_rows = candidates
+    from orders
+    where any(buyer.id == orders.id for buyer in local_rows) or orders.id > 5
+    select matched = any(buyer.id == orders.id for buyer in local_rows)

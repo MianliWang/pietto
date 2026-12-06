@@ -1,0 +1,12 @@
+shape Row:
+    id: Int
+    value: Int | None
+    category: Text | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    let unused = window(order by value)
+    let framed = window base
+    let base = window(partition by category order by id rows current row exclude ties)
+    select:
+        result = first_value(value) ignore nulls window framed

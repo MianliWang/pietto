@@ -1,0 +1,4 @@
+source items = postgres.table("items")
+query q:
+    from items
+    select c = count(x % 2.5)

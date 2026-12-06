@@ -142,3 +142,59 @@ fn u2_a_unicode_16_digit_is_a_number_on_3_14() {
     assert_eq!(parse(name(), &["--name", "-\u{10D41}"], Version::ANCHOR), expected);
     assert_eq!(parse(name(), &["--name", "-\u{10D41}"], Version(3, 14, 5)), Ok(Some(s("-\u{10D41}"))));
 }
+
+/// `pietto fmt`'s two groups (a required one with a positional) beside a required option and a
+/// `+` positional, as `tmp/l4cli-n1.py` builds them.
+fn grouped() -> ArgumentParser {
+    let mut parser = ArgumentParser::new("t");
+    let input = parser.add_mutually_exclusive_group(true);
+    parser.add_group_argument(input, Arg::positional("path").nargs(Nargs::Optional));
+    parser.add_group_argument(input, Arg::option(&["--project"]));
+    let mode = parser.add_mutually_exclusive_group(false);
+    parser.add_group_argument(mode, Arg::option(&["--check"]).store_true());
+    parser.add_group_argument(mode, Arg::option(&["--write"]).store_true());
+    parser.add_argument(Arg::option(&["--dialect"]).required().choices(&["postgres", "mysql"]));
+    parser.add_argument(Arg::positional("rest").nargs(Nargs::OneOrMore));
+    parser
+}
+
+#[test]
+fn n1_usage_parts_follow_each_branch() {
+    let long_312 =
+        "usage: t [-h] [--project PROJECT] [--check | --write] --dialect {postgres,mysql} [path] rest [rest ...]\n";
+    let long_314 =
+        "usage: t [-h] [--check | --write] --dialect {postgres,mysql} (--project PROJECT | path) rest [rest ...]\n";
+    let cases = [
+        (
+            Version(3, 12, 13),
+            long_312,
+            "usage: t [-h] [--project PROJECT]\n         [--check | --write] --dialect\n         {postgres,mysql}\n         [path] rest [rest ...]\n",
+        ),
+        (
+            Version::ANCHOR,
+            long_312,
+            "usage: t [-h] [--project PROJECT]\n         [--check | --write]\n         --dialect {postgres,mysql}\n         [path] rest [rest ...]\n",
+        ),
+        (
+            Version(3, 14, 2),
+            long_312,
+            "usage: t [-h] [--project PROJECT]\n         [--check | --write]\n         --dialect {postgres,mysql}\n         [path] rest [rest ...]\n",
+        ),
+        (
+            Version(3, 14, 4),
+            long_314,
+            "usage: t [-h] [--check | --write]\n         --dialect {postgres,mysql}\n         (--project PROJECT | path)\n         rest [rest ...]\n",
+        ),
+        (
+            Version(3, 14, 5),
+            long_314,
+            "usage: t [-h] [--check | --write]\n         --dialect {postgres,mysql}\n         (--project PROJECT | path)\n         rest [rest ...]\n",
+        ),
+    ];
+    for (python, long, narrow) in cases {
+        let mut parser = grouped();
+        parser.set_python(python);
+        assert_eq!(parser.format_usage(200), long, "{python:?}");
+        assert_eq!(parser.format_usage(40), narrow, "{python:?}");
+    }
+}

@@ -1,0 +1,12 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+source others: Row = postgres.table("others")
+relationship Same(a: Row, b: Row):
+    a.id == b.id
+def Twice(value: Bool) -> Bool | None:
+    return value and value
+query result:
+    from rows
+    select:
+        accepted = Twice(any(Same(rows, item) for item in others))

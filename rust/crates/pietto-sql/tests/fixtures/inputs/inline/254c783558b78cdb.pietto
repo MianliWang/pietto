@@ -1,0 +1,8 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+table totals:
+    from rows
+    let base = window(order by id)
+    select:
+        total = sum(id) window base(groups between unbounded preceding and current row)

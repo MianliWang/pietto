@@ -36,7 +36,7 @@ fn char_escape(cp: u32) -> String {
 }
 
 /// `str(UnicodeEncodeError(...))` for the code points `[start, end)` of `cps`.
-fn encode_error(encoding: &str, cps: &[u32], start: usize, end: usize, reason: &str) -> PyError {
+pub(crate) fn encode_error(encoding: &str, cps: &[u32], start: usize, end: usize, reason: &str) -> PyError {
     let message = if end - start == 1 {
         format!("'{encoding}' codec can't encode character '{}' in position {start}: {reason}", char_escape(cps[start]))
     } else {

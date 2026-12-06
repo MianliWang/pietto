@@ -1,0 +1,19 @@
+shape Row:
+    id: Int
+    key: Int | None
+    label: Text | None
+    row_key = unique(id)
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+def band(x: Int) -> Int: return 1 if x <= 3 else 2
+query result:
+    from lhs
+    let r = rhs
+    left join r on lhs.id == r.id
+    group by lhs.id
+    select:
+        a = lhs.id
+        n = count(lower(r.label))
+        d = count_distinct(trim(r.label))
+        l = count(len(r.label))
+        c = count(lower(trim(r.label)))

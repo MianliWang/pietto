@@ -1,0 +1,43 @@
+shape Row:
+    id: Int
+    amount: Int
+    category: Text | None
+    k = unique(id)
+source rows: Row = postgres.table("rows")
+query selected:
+    from rows
+    select:
+        id
+        total = sum(amount) window(partition by category order by id)
+        n = count() window(partition by category)
+        mean = avg(amount) window(order by id rows between 1 preceding and current row)
+        low = min(amount) window(order by id)
+        high = max(amount) window(order by id)
+query grouped:
+    from rows
+    group by:
+        category
+    select:
+        category
+        total = sum(amount)
+        running = sum(total) window(order by category)
+query hidden:
+    from rows
+    select:
+        id
+    qualify:
+        count(amount) window(partition by category) > 1
+query joined:
+    from rows
+    let other = rows
+    inner join other on rows.id == other.id
+    select:
+        id = rows.id
+        total = sum(other.amount) window(partition by rows.category order by rows.id)
+query hidden_let:
+    from rows
+    let value = amount
+    select:
+        id
+    qualify:
+        sum(value) window(order by id) > 1

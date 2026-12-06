@@ -476,7 +476,8 @@ fn surrogate_order_is_code_point_order() {
     let b = PyStr::from("\u{1F600}");
     assert_ne!(a, b);
     assert!(a < b);
-    assert!(PyStr::from("\u{FFFF}") < b);
+    let last_bmp = PyStr::from("\u{FFFF}");
+    assert!(last_bmp < b);
     let _ = str_of(&[]);
 }
 
@@ -780,9 +781,9 @@ fn paths_and_titles_match_oracle() {
 
 /// `as_uri()` as the oracle reports it: `-` for a relative path or one holding a code point
 /// `os.fsencode` treats differently here than on the path's platform.
-fn uri(uri: Option<PyStr>, text: &PyStr, skip: fn(u32) -> bool) -> String {
+fn uri(uri: Result<PyStr, pyvalue::PyError>, text: &PyStr, skip: fn(u32) -> bool) -> String {
     match uri {
-        Some(uri) if !text.code_points().any(skip) => ok_str(&uri),
+        Ok(uri) if !text.code_points().any(skip) => ok_str(&uri),
         _ => ok_text("-"),
     }
 }
@@ -857,4 +858,36 @@ fn windows_paths_match_oracle() {
     }
     let (_, _, diverged, _) = compare(py.as_deref(), "windows-paths", &suite);
     assert_eq!(diverged, 0, "Windows path divergences; see divergences-windows-paths.txt");
+}
+
+/// The filesystem codecs (lane fscodec): every byte decoded and every code point below U+0200
+/// and in the surrogate range encoded alone, then random runs (CPython's error ranges).
+#[test]
+fn fs_codecs_match_oracle() {
+    use pyvalue::os::FsCodec;
+    let py = oracle();
+    let mut rng = Rng::new(0x5059_4653_434F_4445);
+    let cps: Vec<u32> = (0..0x200).chain(0xD800..0xE000).chain([0x1_0000, 0x1_F600, 0x10_DC80, 0x10_FFFF]).collect();
+    let pool = [0x41, 0x7F, 0x80, 0xE9, 0xFF, 0x100, 0xD800, 0xDC00, 0xDC7F, 0xDC80, 0xDCFF, 0xDD00, 0x1_0000];
+    let bytes_pool = [0x41, 0x7F, 0x80, 0xA9, 0xC3, 0xED, 0xB2, 0xFF];
+    let mut suite = Suite::new();
+    for (codec, name) in [(FsCodec::Utf8, "utf-8"), (FsCodec::Ascii, "ascii"), (FsCodec::Latin1, "iso8859-1")] {
+        let mut add = |data: &[u8], text: &PyStr| {
+            let rust = vec![ok_str(&codec.decode(data)), res(codec.encode(text), |b| ok_bytes(&b))];
+            suite.add("FS", &format!("{name} {} {}", hex(data), str_payload(text)), rust);
+        };
+        for b in 0..=255_u8 {
+            add(&[b], &PyStr::new());
+        }
+        for &cp in &cps {
+            add(&[], &PyStr::from_code_points([cp]).unwrap());
+        }
+        for _ in 0..2_000 * scale() {
+            let data: Vec<u8> = (0..rng.below(7)).map(|_| *rng.pick(&bytes_pool)).collect();
+            let text = PyStr::from_code_points((0..rng.below(7)).map(|_| *rng.pick(&pool))).unwrap();
+            add(&data, &text);
+        }
+    }
+    let (_, _, diverged, _) = compare(py.as_deref(), "fscodec", &suite);
+    assert_eq!(diverged, 0, "filesystem codec divergences; see divergences-fscodec.txt");
 }

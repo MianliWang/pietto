@@ -135,6 +135,7 @@ fn clone_j(j: &J) -> J {
         J::Bool(b) => J::Bool(*b),
         J::Int(s) => J::Int(s.clone()),
         J::Str(s) => J::Str(s.clone()),
+        J::Path(s) => J::Path(s.clone()),
         J::Arr(a) => J::Arr(a.iter().map(clone_j).collect()),
         J::Obj(f) => J::Obj(f.iter().map(|(k, v)| (*k, clone_j(v))).collect()),
     }
@@ -155,7 +156,7 @@ struct Param {
 
 pub struct B<'c, 'a> {
     c: &'c Cst<'a>,
-    path: Option<String>,
+    path: Option<pyvalue::PyStr>,
     header: Vec<(String, Param)>,
     captures: Vec<(String, usize)>,
     occurrence: u64,
@@ -170,13 +171,13 @@ pub struct B<'c, 'a> {
 }
 
 impl<'c, 'a> B<'c, 'a> {
-    pub fn new(c: &'c Cst<'a>, path: Option<&str>, legacy: bool) -> Self {
+    pub fn new(c: &'c Cst<'a>, path: Option<&pyvalue::PyStr>, legacy: bool) -> Self {
         B {
             c,
             legacy,
             frames: 3,
             deep: None,
-            path: path.map(str::to_owned),
+            path: path.cloned(),
             header: Vec::new(),
             captures: Vec::new(),
             occurrence: 0,
@@ -200,7 +201,7 @@ impl<'c, 'a> B<'c, 'a> {
         obj(
             "Span",
             vec![
-                ("path", J::opt_s(self.path.clone())),
+                ("path", J::opt_path(self.path.clone())),
                 ("line", J::int(line)),
                 ("column", J::int(column)),
                 ("end_line", J::int(end.0)),
@@ -856,7 +857,7 @@ impl<'c, 'a> B<'c, 'a> {
                 let span = obj(
                     "Span",
                     vec![
-                        ("path", J::opt_s(self.path.clone())),
+                        ("path", J::opt_path(self.path.clone())),
                         ("line", J::int(line)),
                         ("column", J::int(column)),
                         ("end_line", J::int(line)),

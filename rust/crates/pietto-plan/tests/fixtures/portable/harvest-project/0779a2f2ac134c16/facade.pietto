@@ -1,0 +1,2 @@
+from "producer.pietto" import table capped as public
+export table public

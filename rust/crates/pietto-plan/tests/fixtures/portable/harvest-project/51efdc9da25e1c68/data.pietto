@@ -1,0 +1,4 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+export shape Row, source rows

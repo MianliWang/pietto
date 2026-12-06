@@ -1,0 +1,8 @@
+shape Left:
+    id: Int
+shape Right:
+    other: Int | None
+source lhs: Left = postgres.table("lhs")
+source rhs: Right = postgres.table("rhs")
+table result:
+    union distinct lhs, rhs

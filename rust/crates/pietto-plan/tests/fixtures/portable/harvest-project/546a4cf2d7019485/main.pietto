@@ -1,0 +1,18 @@
+shape Row:
+    id: Int
+    tenant: Int
+    status: Text | None
+    row_key = unique(id, tenant)
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+relationship ById(a: Row, b: Row):
+    a.id == b.id
+relationship ActiveTenant(a: Row, b: Row):
+    a.tenant == b.tenant and b.status == "active"
+query result:
+    from lhs
+    let r = rhs
+    left join r on True
+    select:
+        id = lhs.id
+        matched = ById(lhs, r) and ActiveTenant(lhs, r)

@@ -1,0 +1,15 @@
+shape Order:
+    id: Int
+    amount: Int
+    note: Text | None
+    ok: Bool
+    price: Float
+
+source orders: Order = sqlite.table("orders")
+
+query result:
+    from orders
+    let w = window(order by id)
+    select:
+        id
+        r = count() window(order by id rows between 1 preceding and current row exclude current row)

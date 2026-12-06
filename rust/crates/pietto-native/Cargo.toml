@@ -20,8 +20,22 @@ doctest = false
 # extension-module: never link libpython (maturin sets the same through PYO3_BUILD_EXTENSION_MODULE),
 # so `cargo test --workspace --all-targets` links this lib's test harness without libpython.
 pyo3 = { version = "=0.30.1", default-features = false, features = ["macros", "abi3-py312", "extension-module"] }
-# The code identity's RECORD checks hash with pyvalue's sha256.
+# Seam S-C2 (route keys project.emit.<dialect> and api.compiler).
+pietto-emit = { path = "../pietto-emit" }
+# The running interpreter's version picks seam S-C2's argparse text (lead ruling R-W9-45).
+pietto-argparse = { path = "../pietto-argparse" }
+# Seam S-1 (route keys file.check, file.explain, file.emit-sql.<dialect>, file.fmt, file.migrate)
+# and cli.py's project entries (project.check.check, .fmt, .relation-columns, project.emit.explain).
+pietto-cli-core = { path = "../pietto-cli-core" }
+# The file seams' settings, and the code identity's RECORD checks (pyvalue's sha256).
 pyvalue = { path = "../pyvalue" }
+# Route key api.lsp (`pietto lsp`): the editor session.
+pietto-lsp = { path = "../pietto-lsp" }
+
+# identity.rs (pietto-execution's _identity.rs) enters a junction as CPython's rglob does, by
+# path_trust's Windows lstat (lane winparity); pietto-execution has this dependency itself.
+[target.'cfg(windows)'.dependencies]
+pietto-project-base = { path = "../pietto-project-base" }
 
 [build-dependencies]
 # build.rs: the code identity's digest (pyvalue's sha256) over the manifests' dependency closure.

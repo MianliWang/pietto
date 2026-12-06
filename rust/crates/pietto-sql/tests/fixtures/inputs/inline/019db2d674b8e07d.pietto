@@ -1,0 +1,10 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    let other = window(order by id desc)
+    let ordered = window base
+    let base = window(order by id)
+    select:
+        result = row_number() window ordered

@@ -1,0 +1,17 @@
+
+shape Row:
+    id: Int
+    n: Int | None
+    s: Text | None
+    b: Bool | None
+    x: Float | None
+
+source t: Row = sqlite.table("t")
+
+query q:
+    from t
+    select:
+        id
+        g = count() window(order by b groups between 1 preceding and current row)
+        t = min(n) window(order by b desc range between current row and unbounded following)
+        m = min(n) window(order by b rows between unbounded preceding and unbounded following)

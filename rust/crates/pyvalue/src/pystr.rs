@@ -130,6 +130,74 @@ impl PyStr {
         self.bytes.extend_from_slice(s.as_bytes());
     }
 
+    /// `needle in self`: generalized UTF-8 is self-synchronizing, so a byte search finds
+    /// exactly the code-point substrings (a surrogate pair never matches the scalar it would
+    /// join to).
+    #[must_use]
+    pub fn contains(&self, needle: &PyStr) -> bool {
+        needle.bytes.is_empty() || self.bytes.windows(needle.bytes.len()).any(|w| w == needle.bytes)
+    }
+
+    /// `self.startswith(prefix)` (a byte test, exact on generalized UTF-8).
+    #[must_use]
+    pub fn starts_with(&self, prefix: &str) -> bool {
+        self.bytes.starts_with(prefix.as_bytes())
+    }
+
+    /// `self.endswith(suffix)`.
+    #[must_use]
+    pub fn ends_with(&self, suffix: &str) -> bool {
+        self.bytes.ends_with(suffix.as_bytes())
+    }
+
+    /// `self.removesuffix(suffix)` when `self` ends with it.
+    #[must_use]
+    pub fn strip_suffix(&self, suffix: &str) -> Option<PyStr> {
+        self.bytes.strip_suffix(suffix.as_bytes()).map(|bytes| Self { bytes: bytes.to_vec() })
+    }
+
+    /// `self.removeprefix(prefix)` when `self` starts with it.
+    #[must_use]
+    pub fn strip_prefix(&self, prefix: &str) -> Option<PyStr> {
+        self.bytes.strip_prefix(prefix.as_bytes()).map(|bytes| Self { bytes: bytes.to_vec() })
+    }
+
+    /// `self.split(sep, 1)` when `sep` occurs: the text before and after its first occurrence.
+    #[must_use]
+    pub fn split_once(&self, sep: &str) -> Option<(PyStr, PyStr)> {
+        let sep = sep.as_bytes();
+        let at = self.bytes.windows(sep.len()).position(|w| w == sep)?;
+        Some((Self { bytes: self.bytes[..at].to_vec() }, Self { bytes: self.bytes[at + sep.len()..].to_vec() }))
+    }
+
+    /// `self.split(sep)` for an ASCII `sep`: a byte split, exact because no ASCII byte occurs
+    /// inside a longer generalized UTF-8 sequence.
+    ///
+    /// ```
+    /// use pyvalue::PyStr;
+    /// let path = PyStr::from_code_points([0x61, 0x2F, 0xDCFF]).unwrap();
+    /// let parts: Vec<PyStr> = path.split_ascii(b'/').collect();
+    /// assert_eq!(parts[0], "a");
+    /// assert_eq!(parts[1].code_points().collect::<Vec<_>>(), [0xDCFF]);
+    /// ```
+    pub fn split_ascii(&self, sep: u8) -> impl Iterator<Item = PyStr> + '_ {
+        assert!(sep.is_ascii(), "an ASCII separator");
+        self.bytes.split(move |&byte| byte == sep).map(|part| Self { bytes: part.to_vec() })
+    }
+
+    /// `sep.join(items)`.
+    #[must_use]
+    pub fn join<'a>(sep: &str, items: impl IntoIterator<Item = &'a PyStr>) -> PyStr {
+        let mut out = Self::new();
+        for (index, item) in items.into_iter().enumerate() {
+            if index > 0 {
+                out.push_str(sep);
+            }
+            out.push_pystr(item);
+        }
+        out
+    }
+
     /// Append another `PyStr`.
     pub fn push_pystr(&mut self, s: &PyStr) {
         self.bytes.extend_from_slice(&s.bytes);
@@ -137,14 +205,64 @@ impl PyStr {
 }
 
 impl From<&str> for PyStr {
+    /// The same text, byte for byte: every code point of `s`, U+10D800..=U+10DFFF included.
+    ///
+    /// ```
+    /// use pyvalue::PyStr;
+    /// assert_eq!(PyStr::from("\u{10dc80}").as_str(), Some("\u{10dc80}"));
+    /// assert!(PyStr::from_code_points([0xDC80]).unwrap() != "\u{10dc80}");
+    /// ```
     fn from(s: &str) -> Self {
         Self { bytes: s.as_bytes().to_vec() }
+    }
+}
+
+impl From<&PyStr> for PyStr {
+    fn from(s: &PyStr) -> Self {
+        s.clone()
+    }
+}
+
+impl From<&String> for PyStr {
+    fn from(s: &String) -> Self {
+        Self::from(s.as_str())
     }
 }
 
 impl From<String> for PyStr {
     fn from(s: String) -> Self {
         Self { bytes: s.into_bytes() }
+    }
+}
+
+/// Equal when the bytes are: a `PyStr` holding a surrogate equals no `&str`.
+impl PartialEq<str> for PyStr {
+    fn eq(&self, other: &str) -> bool {
+        self.bytes == other.as_bytes()
+    }
+}
+
+impl PartialEq<&str> for PyStr {
+    fn eq(&self, other: &&str) -> bool {
+        self.bytes == other.as_bytes()
+    }
+}
+
+impl PartialEq<String> for PyStr {
+    fn eq(&self, other: &String) -> bool {
+        self.bytes == other.as_bytes()
+    }
+}
+
+impl PartialEq<PyStr> for String {
+    fn eq(&self, other: &PyStr) -> bool {
+        self.as_bytes() == other.bytes
+    }
+}
+
+impl PartialEq<PyStr> for str {
+    fn eq(&self, other: &PyStr) -> bool {
+        self.as_bytes() == other.bytes
     }
 }
 
@@ -204,4 +322,54 @@ fn sequence_len(b: &[u8]) -> Option<usize> {
         _ => return None,
     };
     (1..n).all(|i| cont(i, 0x80, 0xBF)).then_some(n)
+}
+
+/// A piece of [`pycat!`]: text or a [`PyStr`], appended as it is.
+pub trait PyPiece {
+    /// Append `self` to `out`.
+    fn push_to(&self, out: &mut PyStr);
+}
+
+impl PyPiece for str {
+    fn push_to(&self, out: &mut PyStr) {
+        out.push_str(self);
+    }
+}
+
+impl PyPiece for String {
+    fn push_to(&self, out: &mut PyStr) {
+        out.push_str(self);
+    }
+}
+
+impl PyPiece for PyStr {
+    fn push_to(&self, out: &mut PyStr) {
+        out.push_pystr(self);
+    }
+}
+
+impl<T: PyPiece + ?Sized> PyPiece for &T {
+    fn push_to(&self, out: &mut PyStr) {
+        (**self).push_to(out);
+    }
+}
+
+/// Python's `a + b + ...` over text and [`PyStr`]s, a lone surrogate kept:
+///
+/// ```
+/// use pyvalue::{pycat, PyStr};
+/// let path = PyStr::from_code_points([0x61, 0xDCFF]).unwrap();
+/// let message = pycat!("module ", path, format!(" at line {}", 3));
+/// let mut want: Vec<u32> = "module a".chars().map(u32::from).collect();
+/// want.push(0xDCFF);
+/// want.extend(" at line 3".chars().map(u32::from));
+/// assert_eq!(message.code_points().collect::<Vec<_>>(), want);
+/// ```
+#[macro_export]
+macro_rules! pycat {
+    ($($piece:expr),* $(,)?) => {{
+        let mut out = $crate::PyStr::new();
+        $($crate::PyPiece::push_to(&$piece, &mut out);)*
+        out
+    }};
 }

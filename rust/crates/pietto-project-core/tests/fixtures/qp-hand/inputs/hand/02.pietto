@@ -1,0 +1,23 @@
+query q(a: Int, b: Text | None, n: Int, z: Int | None):
+    from rows
+    inner join r on rows.id == r.id + a
+    let s = coalesce(b, "x")
+    let t = substr(b, a, n)
+    where contains(b, s) and starts_with(b, s) and ends_with(s, b) and nullif(a, 1) == sign(a)
+    select:
+        id
+        x = upper(trim(s))
+        y = t
+        w = lag(id, n, a) window(order by id)
+        v = lead(a, z, b) window(partition by a order by id)
+        u = ntile(z) window(order by id)
+        q = nth_value(a, n) window(order by id rows between unbounded preceding and unbounded following)
+        p = first_value(a) window(order by id)
+        o = last_value(b) window(order by s)
+        b
+    qualify:
+        w > a
+    order by:
+        s
+        y
+    limit 3

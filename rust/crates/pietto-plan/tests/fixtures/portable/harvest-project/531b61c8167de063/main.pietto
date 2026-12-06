@@ -1,0 +1,12 @@
+shape Row:
+    id: Int
+    amount: Int
+    category: Text | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    select:
+        id
+        w0 = row_number() window(partition by category order by id desc)
+        w1 = ntile(4) window(partition by category order by id desc)
+        w2 = lead(amount, 0, amount) window(partition by category order by id desc)

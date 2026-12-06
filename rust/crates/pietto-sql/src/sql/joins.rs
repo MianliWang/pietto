@@ -1,0 +1,259 @@
+//! Mirror of `pietto.sql.joins` (`src/pietto/sql/joins.py`, 215 lines; Pietto 191f0eed).
+//! `ASOF_BESIDE_FULL` (a Python `ContextVar`) is the explicit `asof_beside_full` argument of
+//! `render_join_sql` (blueprint 3.3: no ambient state).
+
+use std::sync::Arc;
+
+use pietto_ir::ir::model::{ExpressionIR, FieldRefIR, JoinIR, JoinKindIR, RelationIR, TypeKindIR};
+
+use crate::sql::expressions::{refuse_text_null_condition, render_expression_sql};
+use crate::sql::render::{SqlError, SqlResultOf, quote_identifier, value_error};
+
+/// py: `sql/joins.py:28`
+pub fn _join_keyword(kind: JoinKindIR) -> Option<&'static str> {
+    Some(match kind {
+        JoinKindIR::Inner => "INNER JOIN",
+        JoinKindIR::Left => "LEFT JOIN",
+        JoinKindIR::Right => "RIGHT JOIN",
+        JoinKindIR::Full => "FULL JOIN",
+        JoinKindIR::Cross => "CROSS JOIN",
+        _ => return None,
+    })
+}
+
+/// py: `sql/joins.py:35`
+pub fn _exists_keyword(kind: JoinKindIR) -> Option<&'static str> {
+    match kind {
+        JoinKindIR::Semi => Some("EXISTS"),
+        JoinKindIR::Anti => Some("NOT EXISTS"),
+        _ => None,
+    }
+}
+
+/// py: `sql/joins.py:39`: what one SQL target lends the shared JOIN algorithm.
+#[derive(Clone, Copy)]
+pub struct JoinTarget {
+    pub name: &'static str,
+    pub render: fn(&ExpressionIR) -> SqlResultOf<String>,
+    /// The exception class the target raises, as a constructor.
+    pub error: fn(String) -> SqlError,
+    pub refuse_condition: fn(&ExpressionIR) -> SqlResultOf<()>,
+    pub native_full: bool,
+    pub quote: fn(&str) -> SqlResultOf<String>,
+}
+
+fn postgres_error(message: String) -> SqlError {
+    value_error(message)
+}
+
+/// py: `sql/joins.py:50`
+pub const POSTGRESQL: JoinTarget = JoinTarget {
+    name: "PostgreSQL",
+    render: render_expression_sql,
+    error: postgres_error,
+    refuse_condition: refuse_text_null_condition,
+    native_full: true,
+    quote: quote_identifier,
+};
+
+/// py: `sql/joins.py:69`: the FROM line, one line per row JOIN and the pending filters.
+pub fn render_join_sql(
+    relation: &RelationIR,
+    inputs: &[String],
+    target: &JoinTarget,
+    full_as: Option<JoinKindIR>,
+    asof_beside_full: bool,
+) -> SqlResultOf<(Vec<String>, Vec<String>)> {
+    let mut lines = vec![format!("FROM {}", inputs[0])];
+    let mut pending: Vec<String> = Vec::new();
+    for join in &relation.joins {
+        let mut kind = join.kind;
+        if kind == JoinKindIR::Full {
+            let binding = &relation.inputs[join.target_input as usize].binding;
+            if !pending.is_empty() {
+                return Err((target.error)(format!(
+                    "A SEMI or ANTI JOIN before FULL JOIN {binding} is not available in {} emission yet",
+                    target.name
+                )));
+            }
+            if full_join_key(join).is_none() {
+                return Err((target.error)(format!(
+                    "{} FULL JOIN {binding} needs an ON made only of equalities between Int fields of its two \
+                     sides; Pietto does not rewrite other FULL JOIN conditions yet",
+                    target.name
+                )));
+            }
+            if !target.native_full {
+                let Some(full_as) = full_as else {
+                    return Err((target.error)(format!("{} has no FULL JOIN", target.name)));
+                };
+                kind = full_as;
+            }
+        }
+        if let Some(condition) = &join.condition {
+            (target.refuse_condition)(condition)?;
+        }
+        let mut conjuncts = Vec::new();
+        for hop in &join.hops {
+            for equality in &hop.equalities {
+                let left = (target.render)(&ExpressionIR::FieldRefIR(equality.left.clone()))?;
+                let right = (target.render)(&ExpressionIR::FieldRefIR(equality.right.clone()))?;
+                conjuncts.push(format!("{left} = {right}"));
+            }
+        }
+        if let Some(condition) = &join.condition {
+            conjuncts.push((target.render)(condition)?);
+        }
+        let joined = &inputs[join.target_input as usize];
+        if let Some(latest) = &join.latest {
+            if !target.native_full
+                && !asof_beside_full
+                && relation
+                    .joins
+                    .iter()
+                    .any(|other| other.kind == JoinKindIR::Full)
+            {
+                // Only the paired S25 forms have run an asof JOIN beside MySQL's FULL JOIN emulation.
+                return Err((target.error)(format!(
+                    "{} has no ASOF JOIN in a relation with a FULL JOIN yet; emit with --dialect postgres",
+                    target.name
+                )));
+            }
+            // The latest matching row: the declared unique of the keys and the time makes it one row.
+            let alias = (target.quote)(&relation.inputs[join.target_input as usize].binding)?;
+            lines.push(format!(
+                "{} LATERAL (SELECT * FROM {joined} WHERE {} ORDER BY {} DESC LIMIT 1) AS {alias} ON TRUE",
+                keyword(kind)?,
+                render_conjunction_sql(&conjuncts),
+                (target.render)(&ExpressionIR::FieldRefIR(latest.clone()))?
+            ));
+            continue;
+        }
+        if let Some(keyword) = _exists_keyword(kind) {
+            pending.push(format!(
+                "{keyword} (SELECT 1 FROM {joined} WHERE {})",
+                render_conjunction_sql(&conjuncts)
+            ));
+            continue;
+        }
+        if kind == JoinKindIR::Cross {
+            lines.push(format!("{} {joined}", keyword(kind)?));
+            continue;
+        }
+        if kind == JoinKindIR::Right {
+            conjuncts.append(&mut pending);
+        }
+        lines.push(format!(
+            "{} {joined} ON {}",
+            keyword(kind)?,
+            render_conjunction_sql(&conjuncts)
+        ));
+    }
+    Ok((lines, pending))
+}
+
+/// `_JOIN_KEYWORDS[kind]`; a KeyError in Python, which no emitted IR reaches.
+fn keyword(kind: JoinKindIR) -> SqlResultOf<&'static str> {
+    Ok(_join_keyword(kind).unwrap_or_else(|| panic!("KeyError: {kind:?}")))
+}
+
+/// py: `sql/joins.py:162`
+pub fn render_conjunction_sql(conjuncts: &[String]) -> String {
+    if conjuncts.len() == 1 {
+        return conjuncts[0].clone();
+    }
+    conjuncts
+        .iter()
+        .map(|conjunct| format!("({conjunct})"))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+/// py: `sql/joins.py:170`: the earlier-input field of a FULL JOIN's first conjunct, if exact.
+pub fn full_join_key(join: &JoinIR) -> Option<Arc<FieldRefIR>> {
+    let mut sides: Vec<(ExpressionIR, ExpressionIR)> = join
+        .hops
+        .iter()
+        .flat_map(|hop| hop.equalities.iter())
+        .map(|equality| {
+            (
+                ExpressionIR::FieldRefIR(equality.left.clone()),
+                ExpressionIR::FieldRefIR(equality.right.clone()),
+            )
+        })
+        .collect();
+    let mut pending: std::collections::VecDeque<ExpressionIR> =
+        join.condition.iter().cloned().collect();
+    while let Some(node) = pending.pop_front() {
+        match &node {
+            ExpressionIR::BinaryIR(binary) if binary.operator == "and" => {
+                pending.push_front(binary.right.clone());
+                pending.push_front(binary.left.clone());
+            }
+            ExpressionIR::ComparisonIR(comparison) if comparison.operator == "==" => {
+                sides.push((comparison.left.clone(), comparison.right.clone()));
+            }
+            _ => return None,
+        }
+    }
+    for (left, right) in &sides {
+        let inputs = [_int_field_input(left), _int_field_input(right)];
+        if inputs.contains(&None)
+            || inputs
+                .iter()
+                .filter(|input| **input == Some(join.target_input))
+                .count()
+                != 1
+        {
+            return None;
+        }
+    }
+    let (left, right) = sides
+        .first()
+        .expect("IndexError: a FULL JOIN with no conjunct");
+    let key = if _int_field_input(left) == Some(join.target_input) {
+        right
+    } else {
+        left
+    };
+    match key {
+        ExpressionIR::FieldRefIR(reference) => Some(reference.clone()),
+        _ => unreachable!("an Int field input is a FieldRefIR"),
+    }
+}
+
+/// py: `sql/joins.py:205`: the input of a resolved field reference of builtin Int type.
+pub fn _int_field_input(expression: &ExpressionIR) -> Option<i64> {
+    match expression {
+        ExpressionIR::FieldRefIR(reference)
+            if reference.value_type.canonical_kind == TypeKindIR::Builtin
+                && reference.value_type.canonical_name == "Int" =>
+        {
+            reference.field.as_ref().and_then(|field| field.input)
+        }
+        _ => None,
+    }
+}
+
+fn mysql_quote(name: &str) -> SqlResultOf<String> {
+    crate::sql::mysql_render::quote(name, "relation identifier")
+}
+
+fn mysql_refuse_condition(_condition: &ExpressionIR) -> SqlResultOf<()> {
+    // MySQL takes a NULL of any type where it takes a Boolean.
+    Ok(())
+}
+
+fn mysql_target_error(message: String) -> SqlError {
+    crate::sql::mysql_render::mysql_error(message)
+}
+
+/// py: `sql/joins.py:58`
+pub const MYSQL: JoinTarget = JoinTarget {
+    name: "MySQL",
+    render: crate::sql::mysql_expressions::render_mysql_expression,
+    error: mysql_target_error,
+    refuse_condition: mysql_refuse_condition,
+    native_full: false,
+    quote: mysql_quote,
+};

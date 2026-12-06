@@ -1,0 +1,6 @@
+from "b.pietto" import (table Public as Left)
+from "c.pietto" import (table Public as Right)
+query result:
+    union all:
+        from Left
+        from Right

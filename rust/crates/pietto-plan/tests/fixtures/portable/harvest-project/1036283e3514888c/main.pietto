@@ -1,0 +1,30 @@
+shape Row:
+    id: Int
+    key: Int | None
+    allow_any: Bool | None
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+relationship Link(l: Row, r: Row):
+    l.id == r.id
+table upstream:
+    from lhs
+    let r = rhs
+    where any(lhs.id == r.id for r in r)
+    select:
+        total = count()
+table result:
+    from upstream
+    let fresh = rhs
+    where any(True for fresh in fresh)
+    select:
+        value = upstream.total
+table replay:
+    from result
+    select:
+        value
+query last:
+    from replay
+    let newest = lhs
+    inner join newest on replay.value > 0
+    select:
+        value = replay.value

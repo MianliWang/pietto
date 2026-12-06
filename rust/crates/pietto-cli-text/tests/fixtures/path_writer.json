@@ -1,0 +1,820 @@
+{
+ "records": [
+  {
+   "name": "ok",
+   "outcome": "ok",
+   "installed": [
+    "artifacts/000000.json",
+    "artifacts/000001.json",
+    "manifest.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/artifacts",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/artifacts/000000.json",
+     "file",
+     "644",
+     "{\"item\":0}\n"
+    ],
+    [
+     "home/batch/artifacts/000001.json",
+     "file",
+     "644",
+     "{\"item\":1}\n"
+    ],
+    [
+     "home/batch/manifest.json",
+     "file",
+     "644",
+     "{\"manifest\":true}\n"
+    ]
+   ]
+  },
+  {
+   "name": "none",
+   "outcome": "ok",
+   "installed": [
+    "manifest.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/artifacts",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/manifest.json",
+     "file",
+     "644",
+     "{\"manifest\":true}\n"
+    ]
+   ]
+  },
+  {
+   "name": "relative",
+   "outcome": "ok",
+   "installed": [
+    "artifacts/000000.json",
+    "artifacts/000001.json",
+    "manifest.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/artifacts",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/artifacts/000000.json",
+     "file",
+     "644",
+     "{\"item\":0}\n"
+    ],
+    [
+     "home/batch/artifacts/000001.json",
+     "file",
+     "644",
+     "{\"item\":1}\n"
+    ],
+    [
+     "home/batch/manifest.json",
+     "file",
+     "644",
+     "{\"manifest\":true}\n"
+    ]
+   ]
+  },
+  {
+   "name": "missing_parent",
+   "outcome": "errno 2",
+   "installed": [],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ]
+   ]
+  },
+  {
+   "name": "exists_file",
+   "outcome": "errno 17",
+   "installed": [],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "file",
+     "644",
+     "KEEP"
+    ]
+   ]
+  },
+  {
+   "name": "exists",
+   "outcome": "errno 17",
+   "installed": [],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch/keep.txt",
+     "file",
+     "644",
+     "KEEP"
+    ]
+   ]
+  },
+  {
+   "name": "link_before_pin",
+   "outcome": "OSError: created directory identity changed",
+   "installed": [],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "link",
+     "",
+     "foreign"
+    ]
+   ]
+  },
+  {
+   "name": "replaced",
+   "outcome": "errno 2",
+   "installed": [
+    "artifacts/000000.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch/artifacts",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch/foreign.txt",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "parked",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "parked/artifacts",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "parked/artifacts/000000.json",
+     "file",
+     "644",
+     "{\"item\":0}\n"
+    ]
+   ]
+  },
+  {
+   "name": "relinked",
+   "outcome": "OSError: batch directory namespace changed",
+   "installed": [
+    "artifacts/000000.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "link",
+     "",
+     "parked"
+    ],
+    [
+     "parked",
+     "dir",
+     "700",
+     ""
+    ]
+   ]
+  },
+  {
+   "name": "parent_replaced",
+   "outcome": "OSError: batch directory parent changed",
+   "installed": [
+    "artifacts/000000.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "parked",
+     "dir",
+     "755",
+     ""
+    ]
+   ]
+  },
+  {
+   "name": "artifact_exists",
+   "outcome": "errno 17",
+   "installed": [
+    "artifacts/000000.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/artifacts",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/artifacts/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ]
+   ]
+  },
+  {
+   "name": "manifest_exists",
+   "outcome": "errno 17",
+   "installed": [
+    "artifacts/000000.json",
+    "artifacts/000001.json",
+    "manifest.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/manifest.json",
+     "file",
+     "644",
+     "KEEP"
+    ]
+   ]
+  },
+  {
+   "name": "artifact_changed",
+   "outcome": "OSError: published artifact changed",
+   "installed": [
+    "artifacts/000000.json",
+    "artifacts/000001.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/artifacts",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/artifacts/000000.json",
+     "file",
+     "644",
+     "XXXXXXXXXXX"
+    ]
+   ]
+  },
+  {
+   "name": "artifact_swapped",
+   "outcome": "OSError: installed batch file changed",
+   "installed": [
+    "artifacts/000000.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/artifacts",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/artifacts/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ]
+   ]
+  },
+  {
+   "name": "manifest_swapped",
+   "outcome": "OSError: installed batch file changed",
+   "installed": [
+    "artifacts/000000.json",
+    "artifacts/000001.json",
+    "manifest.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/manifest.json",
+     "file",
+     "644",
+     "KEEP"
+    ]
+   ]
+  },
+  {
+   "name": "manifest_changed",
+   "outcome": "OSError: batch file changed",
+   "installed": [
+    "artifacts/000000.json",
+    "artifacts/000001.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ]
+   ]
+  },
+  {
+   "name": "foreign_hardlink",
+   "outcome": "OSError: batch file identity changed",
+   "installed": [
+    "artifacts/000000.json",
+    "artifacts/000001.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/artifacts",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "home/batch/artifacts/000000.json",
+     "file",
+     "644",
+     "{\"item\":0}\n"
+    ],
+    [
+     "linked.json",
+     "file",
+     "644",
+     "{\"item\":0}\n"
+    ]
+   ]
+  },
+  {
+   "name": "inputs_changed",
+   "outcome": "OSError: project inputs changed",
+   "installed": [
+    "artifacts/000000.json",
+    "artifacts/000001.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ]
+   ]
+  },
+  {
+   "name": "late_failure",
+   "outcome": "OSError: later install failed",
+   "installed": [
+    "artifacts/000000.json",
+    "artifacts/000001.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ]
+   ]
+  },
+  {
+   "name": "cleanup_replaced",
+   "outcome": "OSError: project inputs changed",
+   "installed": [
+    "artifacts/000000.json",
+    "artifacts/000001.json"
+   ],
+   "tree": [
+    [
+     "foreign",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "foreign/000000.json",
+     "file",
+     "644",
+     "KEEP"
+    ],
+    [
+     "home",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "home/batch",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "parked",
+     "dir",
+     "700",
+     ""
+    ]
+   ]
+  }
+ ]
+}

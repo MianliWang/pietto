@@ -1,0 +1,22 @@
+shape Row:
+    id: Int
+    a: Int | None
+    b: Int | None
+    k: Int
+    n: Int
+    c: Int | None
+    tag: Text
+    note: Text | None
+source rows: Row = mysql.table("opaque.locator.not.sql")
+query result:
+    from rows
+    group by tag
+    select:
+        tag
+        x = sum(a)
+        y = sum(n)
+        r = count()
+    order by:
+        r desc
+        tag
+    limit 2

@@ -43,7 +43,7 @@ fn budgets() {
         [SIZE.replace("PATH", "None")]
     );
     let big = scratch("big.pietto", &[b'x'; 1_048_577]);
-    let parsed = parse_file(&big).expect("readable");
+    let parsed = parse_file(&pyvalue::PyStr::from(&big)).expect("readable");
     assert_eq!(
         reprs(&parsed.diagnostics),
         [SIZE.replace("PATH", &repr(&big))]
@@ -57,7 +57,7 @@ fn file_reading() {
         "bad.pietto",
         b"query q:\n    from t\n    select:\n        x\n\xff\n",
     );
-    match parse_file(&bad) {
+    match parse_file(&pyvalue::PyStr::from(&bad)) {
         Err(ReadError::Decode(error)) => assert_eq!(
             error.message,
             "'utf-8' codec can't decode byte 0xff in position 42: invalid start byte"
@@ -65,7 +65,7 @@ fn file_reading() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(
-        parse_file(&format!("{bad}.missing")),
+        parse_file(&pyvalue::PyStr::from(format!("{bad}.missing"))),
         Err(ReadError::Os(_))
     ));
     let bom = scratch(
@@ -78,7 +78,7 @@ fn file_reading() {
         &format!("{sep}.{sep}bom.pietto"),
     );
     assert_ne!(dotted, bom);
-    let parsed = parse_file(&dotted).expect("readable");
+    let parsed = parse_file(&pyvalue::PyStr::from(&dotted)).expect("readable");
     assert!(parsed.ast.is_some());
     assert_eq!(
         parsed.source.as_deref(),

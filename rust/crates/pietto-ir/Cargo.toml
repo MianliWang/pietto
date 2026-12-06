@@ -1,0 +1,28 @@
+[package]
+name = "pietto-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = "=2.14.2"
+pietto-ast = { path = "../pietto-ast" }
+pietto-semantic = { path = "../pietto-semantic" }
+pietto-diag = { path = "../pietto-diag" }
+pyvalue = { path = "../pyvalue" }
+
+[features]
+# The `ir_dump.py` JSON decoder, for differential tests only.
+oracle-codec = []
+
+[[test]]
+name = "oracle_model"
+required-features = ["oracle-codec"]
+
+[[test]]
+name = "oracle_build"
+required-features = ["oracle-codec"]

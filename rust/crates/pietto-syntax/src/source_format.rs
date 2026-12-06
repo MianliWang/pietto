@@ -67,7 +67,9 @@ pub struct _Line {
 
 /// py: `source_format.py:90` — read a bounded UTF-8 input (a `pathlib.Path`) and format it
 /// without changing the file. The outer error is the read's (`OSError`, `UnicodeDecodeError`).
-pub fn format_file(path: &str) -> Result<Result<FormatResult, FormatRefusedError>, ReadError> {
+pub fn format_file(
+    path: &pyvalue::PyStr,
+) -> Result<Result<FormatResult, FormatRefusedError>, ReadError> {
     let Some(source) = parser_api::read_bounded(path)? else {
         let failure = parser_api::size_failure_result(path);
         return Ok(Ok(FormatResult {

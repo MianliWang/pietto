@@ -1,0 +1,79 @@
+type UserId = UUID
+type Percent = Float ensure 0 <= self <= 1
+
+type Username = Text(max = 32):
+    ensure len(self) >= 3
+
+enum Status:
+    draft
+    paid
+
+constraint positive(x: Int) -> Bool:
+    return x > 0
+
+derive normalized(x: Text) -> Text:
+    return lower(trim(x))
+
+def doubled(x: Int) -> Int:
+    return x * 2
+
+shape User:
+    id: Int
+    name: Text
+    score: Int | None
+    ratio: Float
+    born: Date
+    seen: Timestamp
+    amount: Decimal
+    active: Bool
+    key: UUID
+    raw: Bytes
+    doc: Json
+    anything: Any
+
+    unique_name = unique(name)
+    name_idx = index(name) when score is None
+    valid = check(ratio >= 0)
+
+source users: User = postgres.table("users")
+
+table scalars:
+    from users
+    where score is not None and not active or name like "a%"
+    select:
+        id
+        big = score if score > 10 else 0
+        listed = id in (1, 2, 3)
+        a = lower(name)
+        b = upper(name)
+        c = trim(name)
+        d = len(name)
+        e = substr(name, 1, 2)
+        f = replace(name, "a", "b")
+        g = lpad(name, 5, "x")
+        h = contains(name, "a")
+        i = starts_with(name, "a")
+        j = ends_with(name, "a")
+        k = abs(amount)
+        l = date_of(seen)
+        m = hour(seen)
+        n = minute(seen)
+        o = add_months(born, 1)
+        p = matches(name, "^a")
+        q = coalesce(score, 0)
+        r = nullif(id, 0)
+        s = sign(id)
+        t = year(born)
+        u = month(born)
+        v = day(born)
+        w = round(amount, 2)
+        x = date_trunc("month", seen)
+        y = concat(name, "x")
+        z = same_value(score, score)
+        now_at = now()
+
+query top_users:
+    from users
+    select id, score
+    order by score desc, id asc
+    limit 10

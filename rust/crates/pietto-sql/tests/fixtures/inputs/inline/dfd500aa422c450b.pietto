@@ -1,0 +1,9 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+table projected:
+    from rows
+    let line = Text(id)
+    let delimiter = "//"
+    select:
+        summary = string_agg(lower(line), coalesce(delimiter, "/"), order by id)

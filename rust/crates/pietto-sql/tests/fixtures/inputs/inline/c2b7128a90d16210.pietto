@@ -1,0 +1,10 @@
+type Email = Text
+type WorkEmail = Email
+shape User:
+    email: WorkEmail | None
+source users: User = postgres.table("users")
+table projected:
+    from users
+    select:
+        email
+        alias_email = email

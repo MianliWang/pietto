@@ -1,0 +1,195 @@
+{
+ "supported": true,
+ "records": [
+  {
+   "name": "three",
+   "outcome": "ok",
+   "tree": [
+    [
+     "out",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "out/artifacts",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "out/artifacts/000000.json",
+     "file",
+     "600",
+     "e8c628edc9968ef0c668f54e0ba2636b35503357eb1aca0ddc828aeace432f67"
+    ],
+    [
+     "out/artifacts/000001.json",
+     "file",
+     "600",
+     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ],
+    [
+     "out/artifacts/000002.json",
+     "file",
+     "600",
+     "418a1295b7b5c174c98bd4ccc11a033867106d73e2333ec61f6844401eea8dab"
+    ],
+    [
+     "out/manifest.json",
+     "file",
+     "600",
+     "6e15f8f11af70e056d4993853dac5dde2f2b19e784a910591ff3c5a61b2508fd"
+    ]
+   ]
+  },
+  {
+   "name": "none",
+   "outcome": "ok",
+   "tree": [
+    [
+     "out",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "out/artifacts",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "out/manifest.json",
+     "file",
+     "600",
+     "6e15f8f11af70e056d4993853dac5dde2f2b19e784a910591ff3c5a61b2508fd"
+    ]
+   ]
+  },
+  {
+   "name": "stale",
+   "outcome": "OSError: project inputs changed",
+   "tree": []
+  },
+  {
+   "name": "exists-dir",
+   "outcome": "errno 17",
+   "tree": [
+    [
+     "out",
+     "dir",
+     "755",
+     ""
+    ]
+   ]
+  },
+  {
+   "name": "exists-file",
+   "outcome": "errno 17",
+   "tree": [
+    [
+     "out",
+     "file",
+     "644",
+     "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+    ]
+   ]
+  },
+  {
+   "name": "no-parent",
+   "outcome": "errno 2",
+   "tree": []
+  },
+  {
+   "name": "relative",
+   "outcome": "ok",
+   "tree": [
+    [
+     "out",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "out/artifacts",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "out/artifacts/000000.json",
+     "file",
+     "600",
+     "e8c628edc9968ef0c668f54e0ba2636b35503357eb1aca0ddc828aeace432f67"
+    ],
+    [
+     "out/artifacts/000001.json",
+     "file",
+     "600",
+     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ],
+    [
+     "out/artifacts/000002.json",
+     "file",
+     "600",
+     "418a1295b7b5c174c98bd4ccc11a033867106d73e2333ec61f6844401eea8dab"
+    ],
+    [
+     "out/manifest.json",
+     "file",
+     "600",
+     "6e15f8f11af70e056d4993853dac5dde2f2b19e784a910591ff3c5a61b2508fd"
+    ]
+   ]
+  },
+  {
+   "name": "nested",
+   "outcome": "ok",
+   "tree": [
+    [
+     "sub",
+     "dir",
+     "755",
+     ""
+    ],
+    [
+     "sub/out",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "sub/out/artifacts",
+     "dir",
+     "700",
+     ""
+    ],
+    [
+     "sub/out/artifacts/000000.json",
+     "file",
+     "600",
+     "e8c628edc9968ef0c668f54e0ba2636b35503357eb1aca0ddc828aeace432f67"
+    ],
+    [
+     "sub/out/artifacts/000001.json",
+     "file",
+     "600",
+     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ],
+    [
+     "sub/out/artifacts/000002.json",
+     "file",
+     "600",
+     "418a1295b7b5c174c98bd4ccc11a033867106d73e2333ec61f6844401eea8dab"
+    ],
+    [
+     "sub/out/manifest.json",
+     "file",
+     "600",
+     "6e15f8f11af70e056d4993853dac5dde2f2b19e784a910591ff3c5a61b2508fd"
+    ]
+   ]
+  }
+ ]
+}

@@ -1,0 +1,20 @@
+shape Order:
+    id: Int
+    status: Text
+    region: Text
+    coupon_code: Text | None
+    amount_cents: Int
+
+source orders: Order = postgres.table("orders")
+
+query plain_orders:
+    from orders
+    where:
+        status == "paid"
+        coupon_code is None
+        (region == "EU"
+            or region == "NA")
+    select:
+        id
+        region
+        amount_cents

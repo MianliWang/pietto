@@ -1,0 +1,11 @@
+from "facade.pietto" import table public as chosen
+query result:
+    from chosen
+    let again = chosen
+    cross join again
+    select distinct:
+        first = chosen.value
+        second = again.value
+    order by:
+        chosen.value
+    limit 0

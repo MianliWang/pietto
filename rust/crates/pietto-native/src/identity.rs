@@ -141,9 +141,11 @@ pub fn recorded_library(library: &Path, distribution: &str, version: &str) -> bo
 /// RECORD rows: each path joined to the site dir, and its hash field.
 type Rows = Vec<(PathBuf, String)>;
 
-/// Each `{distribution}-{version}.dist-info` in `site` whose RECORD lists `file` (a canonical
-/// path): its version and its rows. `None` when `site` or a RECORD of `distribution` cannot be
-/// read, which leaves the owner open.
+/// Each `{distribution}-*.dist-info` in `site` whose RECORD lists `file` (a canonical path): its
+/// [`version`] and its rows. One without a RECORD (missing, or not a readable file) has no files
+/// and owns nothing, as `owner_versions` skips a candidate whose `files` is None (lead L2 ruling
+/// 3b, w84 TRUST-8). `None` when `site` cannot be listed or a RECORD of `distribution` cannot be
+/// read otherwise, which leaves the owner open.
 fn owners(site: &Path, distribution: &str, file: &Path) -> Option<Vec<(String, Rows)>> {
     // Distribution names compare normalized (case, and `-`, `_` and `.` alike).
     let normal = |name: &str| name.to_ascii_lowercase().replace(['-', '.'], "_");
@@ -157,12 +159,26 @@ fn owners(site: &Path, distribution: &str, file: &Path) -> Option<Vec<(String, R
             continue;
         };
         // `{name}-{version}.dist-info`, the name escaped to hold no `-`.
-        let mut parts = dist.splitn(2, '-');
-        if parts.next().map(normal) != Some(normal(distribution)) {
+        if dist.split('-').next().map(normal) != Some(normal(distribution)) {
             continue;
         }
-        let version = parts.next().unwrap_or_default().to_owned();
-        let record = fs::read_to_string(site.join(&name).join("RECORD")).ok()?;
+        let dist = site.join(&name);
+        // The errors `importlib.metadata`'s `read_text` suppresses into `files` None.
+        let record = match fs::read_to_string(dist.join("RECORD")) {
+            Ok(record) => record,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::IsADirectory
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        };
         let rows: Rows = record
             .lines()
             .filter_map(|line| {
@@ -173,10 +189,25 @@ fn owners(site: &Path, distribution: &str, file: &Path) -> Option<Vec<(String, R
             })
             .collect();
         if rows.iter().any(|(path, _)| is(path, file)) {
-            owners.push((version, rows));
+            owners.push((version(&dist), rows));
         }
     }
     Some(owners)
+}
+
+/// A distribution's version as `importlib.metadata` reads it, not its directory's name (lead L2
+/// ruling 3b): the first `Version` header of its METADATA (names compare case-blind, the value
+/// without leading blanks), empty without one.
+// shortcut: no PKG-INFO fallback or folded header lines (installers write neither); upgrade if
+// one does.
+fn version(dist: &Path) -> String {
+    let text = fs::read_to_string(dist.join("METADATA")).unwrap_or_default();
+    text.lines()
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("Version"))
+        .map(|(_, value)| value.trim_start_matches([' ', '\t']).to_owned())
+        .unwrap_or_default()
 }
 
 /// Whether a row's `path` locates the canonical `file`; only a row of the same file name is
@@ -217,7 +248,17 @@ fn code(dir: &Path) -> Option<BTreeSet<PathBuf>> {
         for entry in fs::read_dir(dir).ok()? {
             let entry = entry.ok()?;
             let path = entry.path();
-            if entry.file_type().ok()?.is_dir() {
+            let file_type = entry.file_type().ok()?;
+            // rglob's `DirEntry.is_dir(follow_symlinks=False)`: CPython reports only a symbolic
+            // link's tag as `S_IFLNK`, so it enters a junction; std counts any name surrogate as
+            // a link.
+            #[cfg(windows)]
+            let junction = std::os::windows::fs::FileTypeExt::is_symlink_dir(&file_type)
+                && pietto_project_base::_project::path_trust::stat_file_type(&path, false)
+                    .is_ok_and(|kind| kind == pietto_project_base::_project::path_trust::S_IFDIR);
+            #[cfg(not(windows))]
+            let junction = false;
+            if file_type.is_dir() || junction {
                 pending.push(path.clone());
             }
             if is_code(&path) {
@@ -327,6 +368,39 @@ pub fn record_hash(data: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// rglob enters a junction (a directory to CPython), never a directory symbolic link (lane
+    /// winparity, w84 TRUST-5).
+    #[cfg(windows)]
+    #[test]
+    fn the_code_walk_enters_a_junction_but_not_a_directory_link() {
+        let base = std::env::temp_dir().join(format!("pietto-code-walk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for dir in ["pkg/real", "joined", "linked"] {
+            fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        for file in ["pkg/real/a.py", "joined/b.py", "linked/c.py"] {
+            fs::write(base.join(file), b"").unwrap();
+        }
+        let package = base.join("pkg");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(package.join("j"))
+            .arg(base.join("joined"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        std::os::windows::fs::symlink_dir(base.join("linked"), package.join("l")).unwrap();
+        let found = code(&package).unwrap();
+        assert_eq!(
+            found,
+            BTreeSet::from([
+                package.join("real").join("a.py"),
+                package.join("j").join("b.py")
+            ])
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
     /// A settled file's digest is cached and reused while its key holds; RECORD is still read and
     /// compared on every call; a rewrite changes the key and hashes again.
     #[test]
@@ -336,6 +410,7 @@ mod tests {
         fs::create_dir_all(site.join("drv")).unwrap();
         fs::create_dir_all(site.join("drv-1.0.dist-info")).unwrap();
         fs::write(site.join("drv/lib.so"), b"driver bytes").unwrap();
+        fs::write(site.join("drv-1.0.dist-info/METADATA"), "Version: 1.0\n").unwrap();
         let library = site.join("drv/lib.so").canonicalize().unwrap();
         let record = |hash: &str| {
             let text = format!("drv/lib.so,{hash},12\n");

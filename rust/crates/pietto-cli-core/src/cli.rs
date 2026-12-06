@@ -1,0 +1,2591 @@
+//! Mirror of `pietto.cli` (`src/pietto/cli.py`, 2104 lines; Pietto 191f0eed).
+//!
+//! argv is `sys.argv` as CPython decodes it (UTF-8, surrogateescape) into [`PyStr`]; argparse is
+//! `pietto-argparse`, whose `Exit` stands for argparse's print-and-exit. A `pathlib.Path` the CLI
+//! builds from an argument is kept as `str(Path(text))` ([`path_of`]).
+//!
+//! Output goes through [`_write_stdout`] and [`_write_stderr`], which [`capture`] redirects on its
+//! thread: the `pietto` binary writes fds 1 and 2, the native seams (`_run_check`,
+//! `_run_explain`, `_run_emit_sql_json`, `_run_emit_sql`) return the bytes.
+#![allow(clippy::too_many_arguments)] // Python signatures kept (RS-6)
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use pietto_argparse::argparse::{
+    Arg, ArgumentParser, Exit, Namespace, Nargs, Type, TypeError, Value,
+};
+use pietto_ast::ast_nodes::{Ast, Id, Script};
+use pietto_cli_text::_output_file::{is_owned_by_another_user, is_read_only, open_replacement};
+use pietto_cli_text::_terminal_text::_escapes;
+use pietto_cli_text::cli_json::{self, CliError, OutputStatus};
+use pietto_diag::errors::{Diagnostic, Severity, StrOrPath, path_str};
+use pietto_lsp::_lsp::realpath;
+use pietto_metadata::_metadata::serializer::SemanticMetadataFailureStage;
+pub use pietto_semantic::semantic::model::CheckMode;
+use pietto_sql::sql::model::{SqlArtifact, SqlResult};
+use pyvalue::codec::{Errors, encode_utf8};
+use pyvalue::path::PurePath;
+use pyvalue::{PyStr, pycat};
+
+/// py: `cli.py:54`
+pub const _FALLBACK_VERSION: &str = "0.2.3";
+/// py: `cli.py:55`
+pub const _EXIT_DIAGNOSTIC_ERROR: i64 = 1;
+/// py: `cli.py:56`
+pub const _EXIT_USAGE_ERROR: i64 = 2;
+/// py: `cli.py:57`
+pub const _FORMAT_TEXT: &str = "text";
+/// py: `cli.py:58`
+pub const _FORMAT_JSON: &str = "json";
+/// py: `cli.py:59`
+pub const _ENABLED_SQL_DIALECTS: &[&str] = &["postgres", "mysql", "sqlite"];
+/// py: `cli.py:60`
+pub const _CHECK_MODES: &[&str] = &["loose", "checked", "strict"];
+/// py: `cli.py:61`
+pub const _CHECK_MODE_HELP: &str = "check mode (default: checked)";
+/// py: `cli.py:62`
+pub const _PROJECT_EMIT_SQL_USAGE: &str = "project mode: pietto emit-sql --project PATH --module LOGICAL_MODULE --kind {table,query} --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--literal-policy {preserve,bind-safe}] [--format {text,json}] [--output FILE]. In project mode --output writes the JSON artifact in either --format. Project batch mode: pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME] [--literal-policy {preserve,bind-safe}] [--format {text,json}] [--output DIR] emits every matching table and query; --output writes a new directory.";
+
+/// py: `cli.py:74`
+fn _metadata_failure_message(stage: SemanticMetadataFailureStage) -> &'static str {
+    match stage {
+        SemanticMetadataFailureStage::Parse => {
+            "Semantic Metadata Artifact v1 metadata is unavailable because parsing failed."
+        }
+        SemanticMetadataFailureStage::Semantic => {
+            "Semantic Metadata Artifact v1 metadata is unavailable because semantic analysis failed."
+        }
+        SemanticMetadataFailureStage::Ir => {
+            "Semantic Metadata Artifact v1 metadata is unavailable because IR construction failed."
+        }
+    }
+}
+
+/// py: `cli.py:99` — `_StdoutWriteError`: standard output is closed or rejected command output;
+/// `cause` is its `__cause__`, `note` the command's own notice.
+#[derive(Debug)]
+pub struct _StdoutWriteError {
+    pub note: Option<String>,
+    pub cause: Option<std::io::Error>,
+}
+
+pub type Out<T> = Result<T, _StdoutWriteError>;
+
+/// A handled read or write failure: an `OSError`, or another exception whose `str()` is fixed
+/// English (`UnicodeDecodeError`, Pietto's `ValueError`s).
+#[derive(Debug)]
+pub enum CliFailure {
+    Os(std::io::Error),
+    Other(String),
+}
+
+impl From<std::io::Error> for CliFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self::Os(error)
+    }
+}
+
+/// An exception the Python CLI does not catch, which ends it with a traceback.
+// shortcut: Rust panics (exit 101) where CPython prints a traceback (exit 1); no corpus cell has one.
+fn uncaught(error: impl std::fmt::Debug) -> ! {
+    panic!("uncaught exception: {error:?}")
+}
+
+/// `sys.argv[1:]`.
+#[must_use]
+pub fn sys_argv() -> Vec<PyStr> {
+    std::env::args_os()
+        .skip(1)
+        .map(|arg| pyvalue::os::fsdecode(&arg))
+        .collect()
+}
+
+/// `shutil.get_terminal_size().columns`, read once per process.
+fn columns() -> i64 {
+    static COLUMNS: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        let env = std::env::var_os("COLUMNS").map(|value| pyvalue::os::fsdecode(&value));
+        pietto_argparse::shutil::terminal_columns(env.as_ref(), terminal_width)
+    });
+    *COLUMNS
+}
+
+#[cfg(unix)]
+fn terminal_width() -> Option<u64> {
+    rustix::termios::tcgetwinsize(std::io::stdout())
+        .ok()
+        .map(|size| u64::from(size.ws_col))
+}
+
+#[cfg(not(unix))]
+fn terminal_width() -> Option<u64> {
+    None
+}
+
+/// `str(pathlib.Path(text))`, the path the CLI opens and shows.
+fn path_of(text: &PyStr) -> PyStr {
+    path_str(text)
+}
+
+/// `os.fsencode(path)` for a filesystem call; Err is its `UnicodeEncodeError` (a `ValueError`),
+/// which the CLI reports as `str(error)`.
+fn fs_path(path: &PyStr) -> Result<PathBuf, CliFailure> {
+    pyvalue::os::fsencode(path).map_err(|error| CliFailure::Other(error.message))
+}
+
+/// [`fs_path`] where Python's `UnicodeEncodeError` reaches `main`'s handler.
+fn os_path(path: &PyStr) -> Out<PathBuf> {
+    pyvalue::os::fsencode(path).map_err(|_| _StdoutWriteError {
+        note: Some(ENCODE_ERROR.to_owned()),
+        cause: None,
+    })
+}
+
+/// A choice value argparse checked.
+fn choice(value: &PyStr) -> String {
+    value.as_str().expect("a parsed choice").to_owned()
+}
+
+/// py: `cli.py:134`
+pub fn main(argv: Option<Vec<PyStr>>) -> i64 {
+    let argv = argv.unwrap_or_else(sys_argv);
+    let exit_code = match _main(&argv).and_then(|code| _flush_stdout().map(|()| code)) {
+        Ok(code) => code,
+        Err(error) => {
+            if let Some(note) = &error.note {
+                _write_stderr(&format!("{note}\n"));
+            } else if let Some(cause) = error.cause {
+                if !_reader_closed(&cause) {
+                    _write_stderr(&format!(
+                        "pietto: error: standard output could not be written: {}\n",
+                        _cli_error_message(&CliFailure::Os(cause), None)
+                    ));
+                }
+            } else {
+                _write_stderr("pietto: error: standard output is closed\n");
+            }
+            _EXIT_USAGE_ERROR
+        }
+    };
+    _flush_stderr();
+    exit_code
+}
+
+/// py: `cli.py:161`
+pub fn _reader_closed(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::BrokenPipe
+        || (cfg!(windows) && pyvalue::oserror::errno(error) == Some(libc_errno::EINVAL))
+}
+
+/// argparse's print-and-exit through `_CliArgumentParser`.
+fn _cli_exit(exit: Exit) -> Out<i64> {
+    match exit {
+        Exit::Error {
+            prog,
+            usage,
+            message,
+        } => {
+            let mut text = PyStr::from(format!("{usage}{prog}: error: "));
+            text.push_pystr(&_escape_cli_text_py(&message));
+            text.push_str("\n");
+            _write_stderr_py(&text);
+            Ok(_EXIT_USAGE_ERROR)
+        }
+        Exit::Print(text) => {
+            _print_message(&text)?;
+            Ok(0)
+        }
+    }
+}
+
+/// `_CliArgumentParser._print_message` to stdout.
+fn _print_message(text: &str) -> Out<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    _write_stdout(text.as_bytes())
+}
+
+fn ns_str(namespace: &Namespace, name: &str) -> Option<PyStr> {
+    match namespace.get(name) {
+        Some(Value::Str(text)) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn ns_bool(namespace: &Namespace, name: &str) -> bool {
+    matches!(namespace.get(name), Some(Value::Bool(true)))
+}
+
+fn ns_settings(namespace: &Namespace) -> Vec<(PyStr, PyStr)> {
+    let Some(Value::List(items)) = namespace.get("set") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Value::Tuple(pair) => match pair.as_slice() {
+                [Value::Str(name), Value::Str(text)] => Some((name.clone(), text.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn usage_error(message: impl Into<PyStr>) -> Arc<CliError> {
+    Arc::new(CliError::new("usage", message, None).expect("usage is a stable kind"))
+}
+
+fn path_error(kind: &str, message: impl Into<PyStr>, path: &PyStr) -> Arc<CliError> {
+    Arc::new(CliError::new(kind, message, Some(StrOrPath::Path(path))).expect("a stable kind"))
+}
+
+/// py: `cli.py:173`
+pub fn _main(arguments: &[PyStr]) -> Out<i64> {
+    let columns = columns();
+    let parser = _build_parser(columns, _package_version());
+    if arguments.is_empty() {
+        _print_message(&parser.format_help(columns))?;
+        return Ok(0);
+    }
+
+    if _is_check_json_request(arguments) {
+        let namespace = match _build_check_json_parser().parse_args(&arguments[1..], columns) {
+            Ok(namespace) => namespace,
+            Err(Exit::Error { message, .. }) => {
+                _print_check_json(None, &[], &[usage_error(message)])?;
+                return Ok(_EXIT_USAGE_ERROR);
+            }
+            Err(Exit::Print(text)) => {
+                _print_message(&text)?;
+                return Ok(0);
+            }
+        };
+        let path = ns_str(&namespace, "path").map(|text| path_of(&text));
+        let settings = ns_settings(&namespace);
+        if let Some(repeated) = _settings_error(&settings) {
+            _print_check_json(path.as_ref(), &[], &[usage_error(repeated)])?;
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+        let path = path.expect("check JSON requires its path");
+        return _run_check(&path, _FORMAT_JSON, _check_mode(&namespace), &settings);
+    }
+
+    if arguments[0] == "emit-sql" && _project_emit_mode_requested(&arguments[1..]) {
+        return _run_project_emit_sql(&arguments[1..]);
+    }
+
+    if _is_emit_sql_json_request(arguments) {
+        return _run_emit_sql_json_command(&arguments[1..]);
+    }
+
+    let namespace = match parser.parse_args(arguments, columns) {
+        Ok(namespace) => namespace,
+        Err(exit) => return _cli_exit(exit),
+    };
+    let command = ns_str(&namespace, "command").map(|text| choice(&text));
+    match command.as_deref() {
+        Some("check") => _run_check_command(&namespace),
+        Some("emit-sql") => {
+            if ns_str(&namespace, "format").is_some_and(|format| format == _FORMAT_JSON) {
+                // Reached when "--" precedes the subcommand, so the pre-scan saw none.
+                let command_end = arguments
+                    .iter()
+                    .position(|argument| *argument == "emit-sql")
+                    .expect("the subcommand is in argv")
+                    + 1;
+                return _run_emit_sql_json_command(&arguments[command_end..]);
+            }
+            let settings = ns_settings(&namespace);
+            if let Some(repeated) = _settings_error(&settings) {
+                _print_emit_sql_usage_error(repeated);
+                return Ok(_EXIT_USAGE_ERROR);
+            }
+            let path = path_of(&ns_str(&namespace, "path").expect("emit-sql requires its path"));
+            let dialect =
+                choice(&ns_str(&namespace, "dialect").expect("emit-sql requires --dialect"));
+            let output = ns_str(&namespace, "output").map(|text| path_of(&text));
+            _run_emit_sql(
+                &path,
+                &dialect,
+                output.as_ref(),
+                _check_mode(&namespace),
+                &settings,
+            )
+        }
+        Some("explain") => _run_explain_command(&namespace),
+        Some("migrate") => _run_migrate(&path_of(
+            &ns_str(&namespace, "path").expect("migrate requires its path"),
+        )),
+        Some("fmt") => {
+            let (check, write) = (ns_bool(&namespace, "check"), ns_bool(&namespace, "write"));
+            match ns_str(&namespace, "project") {
+                None => _run_fmt(
+                    &path_of(
+                        &ns_str(&namespace, "path").expect("fmt requires a path or --project"),
+                    ),
+                    check,
+                    write,
+                ),
+                Some(root) if check || write => _run_project_fmt(&path_of(&root), write),
+                Some(_) => {
+                    _write_stderr(
+                        "usage: pietto fmt [-h] [--project PROJECT] [--check | --write] [path]\n\
+                         pietto fmt: error: --project needs --check or --write\n",
+                    );
+                    Ok(_EXIT_USAGE_ERROR)
+                }
+            }
+        }
+        Some("lsp") => _run_lsp(),
+        _ => Ok(0),
+    }
+}
+
+/// py: `cli.py:256`: `serve(sys.stdin.buffer, sys.stdout.buffer, version=...)`. Python's
+/// buffered stdout keeps a frame that failed but fit its buffer, so `main`'s last flush fails
+/// again: the session then ends as a `_StdoutWriteError`.
+fn _run_lsp() -> Out<i64> {
+    let (code, unsent) = lsp_session();
+    match unsent {
+        Some(unsent) => Err(_StdoutWriteError {
+            note: None,
+            cause: Some(unsent.error),
+        }),
+        None => Ok(code),
+    }
+}
+
+/// One session whose frames go to descriptor 1 itself, as the server flushes each one: nothing
+/// is left in Rust's stdout buffer for `main`'s flush. The unsent frame is kept only when it fit
+/// `sys.stdout.buffer`, whose size is `FileIO._blksize`: `st_blksize` when above 1, else
+/// `io.DEFAULT_BUFFER_SIZE`.
+#[cfg(unix)]
+fn lsp_session() -> (i64, Option<pietto_lsp::_lsp::Unsent>) {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    match std::io::stdout().as_fd().try_clone_to_owned() {
+        Ok(fd) => {
+            let file = std::fs::File::from(fd);
+            let buffer = file
+                .metadata()
+                .ok()
+                .map(|meta| meta.blksize())
+                .filter(|size| *size > 1)
+                .map_or(8192, |size| usize::try_from(size).unwrap_or(usize::MAX));
+            let (code, unsent) =
+                pietto_lsp::_lsp::serve(std::io::stdin(), file, _package_version());
+            (code, unsent.filter(|unsent| unsent.bytes <= buffer))
+        }
+        // shortcut: a closed descriptor 1 (Python: `sys.stdout` is None, a traceback) fails as
+        // a closed output; upgrade if the harness tests it.
+        Err(_) => pietto_lsp::_lsp::serve(std::io::stdin(), std::io::stdout(), _package_version()),
+    }
+}
+
+/// The same session on Windows, whose `FileIO` has no `st_blksize`: the buffer is
+/// `io.DEFAULT_BUFFER_SIZE`.
+#[cfg(windows)]
+fn lsp_session() -> (i64, Option<pietto_lsp::_lsp::Unsent>) {
+    use std::os::windows::io::AsHandle as _;
+    match std::io::stdout().as_handle().try_clone_to_owned() {
+        Ok(handle) => {
+            let (code, unsent) = pietto_lsp::_lsp::serve(
+                std::io::stdin(),
+                std::fs::File::from(handle),
+                _package_version(),
+            );
+            (code, unsent.filter(|unsent| unsent.bytes <= 8192))
+        }
+        Err(_) => pietto_lsp::_lsp::serve(std::io::stdin(), std::io::stdout(), _package_version()),
+    }
+}
+
+/// py: `cli.py:263`
+fn _set_argument(value: &PyStr) -> Result<Value, TypeError> {
+    let points: Vec<u32> = value.code_points().collect();
+    match points.iter().position(|&point| point == u32::from('=')) {
+        Some(at) if at > 0 => Ok(Value::Tuple(vec![
+            Value::Str(
+                PyStr::from_code_points(points[..at].iter().copied()).expect("argv code points"),
+            ),
+            Value::Str(
+                PyStr::from_code_points(points[at + 1..].iter().copied())
+                    .expect("argv code points"),
+            ),
+        ])),
+        _ => Err(TypeError::ArgumentType("expected NAME=VALUE".into())),
+    }
+}
+
+/// `type=Path`: the raw text, which [`path_of`] turns into `str(Path(text))` after parsing.
+const PATH: Type = Type {
+    name: "Path",
+    convert: |text| Ok(Value::Str(text.clone())),
+};
+const SET_ARGUMENT: Type = Type {
+    name: "_set_argument",
+    convert: _set_argument,
+};
+const PROJECT_ROOT_ARGUMENT: Type = Type {
+    name: "_project_root_argument",
+    convert: _project_root_argument,
+};
+
+/// py: `cli.py:273`
+fn _add_set_argument(parser: &mut ArgumentParser) {
+    parser.add_argument(
+        Arg::option(&["--set"])
+            .type_(SET_ARGUMENT)
+            .append()
+            .default(Some(Value::List(Vec::new())))
+            .metavar("NAME=VALUE")
+            .help("change one top-level constant of the file (repeatable)"),
+    );
+}
+
+/// py: `cli.py:284`
+pub fn _settings_error(settings: &[(PyStr, PyStr)]) -> Option<PyStr> {
+    let mut seen: Vec<&PyStr> = Vec::new();
+    for (name, _) in settings {
+        if seen.contains(&name) {
+            return Some(pycat!("--set ", name, " is given more than once"));
+        }
+        seen.push(name);
+    }
+    None
+}
+
+/// py: `cli.py:295` — `script` with each `--set` value; `Err` carries the usage error.
+pub fn _with_settings(
+    ast: &mut Ast,
+    script: Id<Script>,
+    settings: &[(PyStr, PyStr)],
+) -> Result<Id<Script>, PyStr> {
+    if settings.is_empty() {
+        return Ok(script);
+    }
+    pietto_semantic::semantic::constants::override_constants(ast, script, settings)
+}
+
+fn format_argument(default: &str) -> Arg {
+    Arg::option(&["--format"])
+        .choices(&[_FORMAT_TEXT, _FORMAT_JSON])
+        .default(Some(Value::Str(default.into())))
+        .help("output format")
+}
+
+fn check_mode_argument() -> Arg {
+    Arg::option(&["--check-mode"])
+        .choices(_CHECK_MODES)
+        .help(_CHECK_MODE_HELP)
+}
+
+/// py: `cli.py:303`
+/// `version` is what `--version` prints after the prog: `_package_version()`, or the native
+/// shell's.
+pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
+    let mut parser = ArgumentParser::new("pietto");
+    parser.description = Some("Pietto semantic SQL authoring tools.".into());
+    parser.add_argument(Arg::option(&["--version"]).version(&format!("%(prog)s {version}")));
+    parser.add_subparsers(Some("command"), columns);
+    let check = parser
+        .add_parser(
+            "check",
+            Some("parse and semantically check one Pietto file"),
+        )
+        .expect("subparsers");
+    _configure_check_parser(check);
+    let emit = parser
+        .add_parser(
+            "emit-sql",
+            Some("emit SQL for one Pietto file or one explicit project owner"),
+        )
+        .expect("subparsers");
+    emit.epilog = Some(_PROJECT_EMIT_SQL_USAGE.into());
+    _configure_emit_sql_parser(emit);
+    let explain = parser
+        .add_parser("explain", Some("explain one Pietto file or project"))
+        .expect("subparsers");
+    _configure_explain_parser(explain);
+    let migrate = parser
+        .add_parser(
+            "migrate",
+            Some("write migrated Pietto source to stdout without changing the input"),
+        )
+        .expect("subparsers");
+    migrate.add_argument(
+        Arg::positional("path")
+            .type_(PATH)
+            .help("Pietto source file"),
+    );
+    let fmt = parser
+        .add_parser(
+            "fmt",
+            Some("write formatted Pietto source to stdout, or check or rewrite the file or every project module"),
+        )
+        .expect("subparsers");
+    let input = fmt.add_mutually_exclusive_group(true);
+    fmt.add_group_argument(
+        input,
+        Arg::positional("path")
+            .type_(PATH)
+            .nargs(Nargs::Optional)
+            .help("Pietto source file"),
+    );
+    fmt.add_group_argument(
+        input,
+        Arg::option(&["--project"])
+            .type_(PROJECT_ROOT_ARGUMENT)
+            .help("explicit Pietto project root; needs --check or --write"),
+    );
+    let mode = fmt.add_mutually_exclusive_group(false);
+    fmt.add_group_argument(
+        mode,
+        Arg::option(&["--check"])
+            .store_true()
+            .help("exit 1 if a file is not formatted; never write"),
+    );
+    fmt.add_group_argument(
+        mode,
+        Arg::option(&["--write"])
+            .store_true()
+            .help("replace each file that is not formatted"),
+    );
+    let lsp = parser
+        .add_parser(
+            "lsp",
+            Some("serve editor diagnostics over the Language Server Protocol"),
+        )
+        .expect("subparsers");
+    lsp.add_argument(
+        Arg::option(&["--stdio"])
+            .store_true()
+            .help("accepted; stdio is the only transport"),
+    );
+    parser
+}
+
+/// py: `cli.py:368`
+fn _configure_check_parser(parser: &mut ArgumentParser) {
+    parser.add_argument(
+        Arg::positional("path")
+            .type_(PATH)
+            .nargs(Nargs::Optional)
+            .help("Pietto source file"),
+    );
+    parser.add_argument(
+        Arg::option(&["--project"])
+            .type_(PROJECT_ROOT_ARGUMENT)
+            .help("explicit Pietto project root"),
+    );
+    parser.add_argument(format_argument(_FORMAT_TEXT));
+    parser.add_argument(check_mode_argument());
+    _add_set_argument(parser);
+}
+
+/// py: `cli.py:387`
+fn _configure_emit_sql_parser(parser: &mut ArgumentParser) {
+    parser.add_argument(
+        Arg::positional("path")
+            .type_(PATH)
+            .help("Pietto source file"),
+    );
+    parser.add_argument(
+        Arg::option(&["--dialect"])
+            .choices(_ENABLED_SQL_DIALECTS)
+            .required()
+            .help("SQL dialect"),
+    );
+    parser.add_argument(
+        Arg::option(&["--output"])
+            .type_(PATH)
+            .help("write SQL artifacts to this file instead of stdout"),
+    );
+    parser.add_argument(format_argument(_FORMAT_TEXT));
+    parser.add_argument(check_mode_argument());
+    _add_set_argument(parser);
+}
+
+/// py: `cli.py:412`
+fn _configure_explain_parser(parser: &mut ArgumentParser) {
+    _configure_check_parser(parser);
+}
+
+/// py: `cli.py:431`
+pub fn _build_check_json_parser() -> ArgumentParser {
+    let mut parser = ArgumentParser::new("pietto check");
+    parser.add_argument(
+        Arg::positional("path")
+            .type_(PATH)
+            .help("Pietto source file"),
+    );
+    parser.add_argument(format_argument(_FORMAT_JSON));
+    parser.add_argument(check_mode_argument());
+    _add_set_argument(&mut parser);
+    parser
+}
+
+/// py: `cli.py:450`
+pub fn _build_emit_sql_json_parser() -> ArgumentParser {
+    let mut parser = ArgumentParser::new("pietto emit-sql");
+    parser.add_argument(
+        Arg::positional("path")
+            .type_(PATH)
+            .nargs(Nargs::Optional)
+            .help("Pietto source file"),
+    );
+    parser.add_argument(Arg::option(&["--dialect"]).help("SQL dialect"));
+    parser.add_argument(
+        Arg::option(&["--output"])
+            .type_(PATH)
+            .help("write SQL artifacts to this file instead of stdout"),
+    );
+    parser.add_argument(format_argument(_FORMAT_JSON));
+    parser.add_argument(check_mode_argument());
+    _add_set_argument(&mut parser);
+    parser
+}
+
+/// py: `cli.py:494`
+pub fn _is_check_json_request(arguments: &[PyStr]) -> bool {
+    if arguments.first() != Some(&PyStr::from("check")) || _has_project_flag(arguments) {
+        return false;
+    }
+    _selects_json_format(arguments)
+}
+
+/// py: `cli.py:503`
+pub fn _selects_json_format(arguments: &[PyStr]) -> bool {
+    let values = _option_values(arguments, "--format");
+    values.last().is_some_and(|value| value == _FORMAT_JSON)
+        && values
+            .iter()
+            .all(|value| value == _FORMAT_TEXT || value == _FORMAT_JSON)
+}
+
+/// py: `cli.py:516`
+const _PROJECT_HINT_SCHEMAS: &[(&str, &[i64])] =
+    &[("check", &[1, 2]), ("emit-sql", &[2]), ("explain", &[2, 4])];
+
+/// py: `cli.py:521`
+const _PROJECT_HINT_ARGUMENTS: &[(&str, &str)] = &[(
+    "emit-sql",
+    " --module FILE --kind KIND --name NAME --dialect DIALECT --emission-contract FILE",
+)];
+
+/// py: `cli.py:527` — `frames` is the Python stack this call may still use (`load_toml_text`'s).
+fn _print_project_directory_hint(path: &PyStr, command: &str, frames: u32) {
+    use pietto_toml::_project::toml_text::load_toml_text;
+    // `Path.is_dir()` is False on the `ValueError` of a path the codec cannot encode.
+    let Ok(directory) = pyvalue::os::fsencode(path) else {
+        return;
+    };
+    let config = directory.join("pietto.toml");
+    if !(directory.is_dir() && config.is_file()) {
+        return;
+    }
+    let version = match std::fs::read(&config) {
+        Err(_) => return,
+        // `read_text` decodes strictly and reads universal newlines.
+        Ok(bytes) => String::from_utf8(bytes)
+            .ok()
+            .map(|text| text.replace("\r\n", "\n").replace('\r', "\n"))
+            .and_then(|text| load_toml_text(&text, frames).ok())
+            .and_then(|table| match table.get("schema_version") {
+                Some(pietto_toml::value::Value::Int(value)) => Some(value.to_i64()),
+                _ => None,
+            }),
+    };
+    let schemas = _PROJECT_HINT_SCHEMAS
+        .iter()
+        .find(|(name, _)| *name == command)
+        .map_or(&[][..], |(_, s)| s);
+    if let Some(version) = version
+        && version.is_none_or(|version| !schemas.contains(&version))
+    {
+        return;
+    }
+    let arguments = _PROJECT_HINT_ARGUMENTS
+        .iter()
+        .find(|(name, _)| *name == command)
+        .map_or("", |(_, a)| a);
+    _write_stderr_py(&pycat!(
+        format!("hint: for a project use pietto {command} --project "),
+        _escape_cli_text_py(path),
+        arguments,
+        "\n"
+    ));
+}
+
+/// py: `cli.py:553`
+fn _project_root_argument(value: &PyStr) -> Result<Value, TypeError> {
+    if value.is_empty() {
+        return Err(TypeError::ArgumentType(
+            "Project root must be a non-empty path.".into(),
+        ));
+    }
+    Ok(Value::Str(value.clone()))
+}
+
+/// py: `cli.py:563`
+pub fn _has_project_flag(arguments: &[PyStr]) -> bool {
+    !_option_values(arguments, "--project").is_empty()
+}
+
+/// py: `cli.py:569`
+pub fn _project_emit_mode_requested(arguments: &[PyStr]) -> bool {
+    for argument in arguments {
+        if *argument == "--" {
+            return false;
+        }
+        if *argument == "--project" || argument.starts_with("--project=") {
+            return true;
+        }
+    }
+    false
+}
+
+/// py: `cli.py:580` — the values argparse would read for one check or emit-sql option.
+pub fn _option_values(arguments: &[PyStr], option: &str) -> Vec<PyStr> {
+    let mut values = Vec::new();
+    for (index, argument) in arguments.iter().enumerate() {
+        if *argument == "--" {
+            break;
+        }
+        let (name, value) = match argument.split_once("=") {
+            Some((name, value)) => (name, Some(value)),
+            None => (argument.clone(), None),
+        };
+        if name.len() < "--f".len() || !name.as_str().is_some_and(|name| option.starts_with(name)) {
+            continue;
+        }
+        values.push(match value {
+            Some(value) => value,
+            None => arguments.get(index + 1).cloned().unwrap_or_default(),
+        });
+    }
+    values
+}
+
+/// py: `cli.py:599`
+pub fn _is_emit_sql_json_request(arguments: &[PyStr]) -> bool {
+    arguments.first() == Some(&PyStr::from("emit-sql")) && _selects_json_format(arguments)
+}
+
+/// py: `cli.py:607`
+pub fn _run_emit_sql_json_command(arguments: &[PyStr]) -> Out<i64> {
+    let (namespace, unknown) =
+        match _build_emit_sql_json_parser().parse_known_args(arguments, columns()) {
+            Ok(parsed) => parsed,
+            Err(Exit::Error { message, .. }) => {
+                _print_emit_sql_json(None, None, &[], &[usage_error(message)], &[], None)?;
+                return Ok(_EXIT_USAGE_ERROR);
+            }
+            Err(Exit::Print(text)) => {
+                _print_message(&text)?;
+                return Ok(0);
+            }
+        };
+    let output_path = ns_str(&namespace, "output").map(|text| path_of(&text));
+    let output = _unwritten_output(output_path.as_ref());
+    if !unknown.is_empty() {
+        let message = pycat!("unrecognized arguments: ", PyStr::join(" ", &unknown));
+        _print_emit_sql_json(
+            None,
+            None,
+            &[],
+            &[usage_error(message)],
+            &[],
+            output.as_ref(),
+        )?;
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    let path = ns_str(&namespace, "path").map(|text| path_of(&text));
+    let dialect = ns_str(&namespace, "dialect");
+    let settings = ns_settings(&namespace);
+    if let Some(repeated) = _settings_error(&settings) {
+        _print_emit_sql_json(
+            path.as_ref(),
+            dialect.as_ref(),
+            &[],
+            &[usage_error(repeated)],
+            &[],
+            output.as_ref(),
+        )?;
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    let Some(path) = path else {
+        let error = usage_error("the following arguments are required: path");
+        _print_emit_sql_json(None, dialect.as_ref(), &[], &[error], &[], output.as_ref())?;
+        return Ok(_EXIT_USAGE_ERROR);
+    };
+    let Some(dialect) = dialect else {
+        let error = usage_error("the following arguments are required: --dialect");
+        _print_emit_sql_json(Some(&path), None, &[], &[error], &[], output.as_ref())?;
+        return Ok(_EXIT_USAGE_ERROR);
+    };
+    if !_ENABLED_SQL_DIALECTS
+        .iter()
+        .any(|enabled| dialect == *enabled)
+    {
+        let error = Arc::new(
+            CliError::new(
+                "unsupported_dialect",
+                pycat!("unsupported SQL dialect: ", dialect),
+                None,
+            )
+            .expect("a stable kind"),
+        );
+        _print_emit_sql_json(
+            Some(&path),
+            Some(&dialect),
+            &[],
+            &[error],
+            &[],
+            output.as_ref(),
+        )?;
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    _run_emit_sql_json(
+        &path,
+        dialect.as_str().expect("an enabled dialect"),
+        output_path.as_ref(),
+        _check_mode(&namespace),
+        &settings,
+    )
+}
+
+/// py: `cli.py:701` — the backend's SQL over the IR of `script`; MySQL emits a paired S25 file it
+/// refuses, and the SQLite one also learns of a top-level constant, which the IR holds as its
+/// literals.
+fn _emitted(
+    dialect: &str,
+    script_ir: &pietto_ir::ir::model::ScriptIR,
+    ast: &Ast,
+    script: Id<Script>,
+    source: Option<&str>,
+) -> SqlResult {
+    match dialect {
+        "sqlite" => {
+            let constant = ast
+                .get(script)
+                .constants
+                .first()
+                .map(|item| ast.get(*item).name.clone());
+            pietto_sql::sql::sqlite::emit_sqlite_sql(script_ir, constant.as_deref())
+        }
+        "postgres" => pietto_sql::sql::postgres::emit_postgres_sql(script_ir),
+        "mysql" => {
+            let result = pietto_sql::sql::mysql::emit_mysql_sql(script_ir, false)
+                .unwrap_or_else(|e| uncaught(e));
+            if result.diagnostics.is_empty() {
+                return result;
+            }
+            pietto_sql::sql::mysql_paired::emit_paired(script_ir, source)
+                .unwrap_or_else(|e| uncaught(e))
+                .unwrap_or(result)
+        }
+        other => unreachable!("enabled SQL dialect has no emitter: {other}"),
+    }
+}
+
+/// py: `cli.py:719` — the explicit `--check-mode`; `None` keeps the default.
+fn _check_mode(namespace: &Namespace) -> Option<CheckMode> {
+    let value = ns_str(namespace, "check_mode")?;
+    CheckMode::ALL
+        .iter()
+        .copied()
+        .find(|mode| value == mode.value())
+}
+
+/// One analysed file: the AST arena and its script after `--set`.
+struct Analysed {
+    nodes: Ast,
+    script: Id<Script>,
+    semantic: Arc<pietto_semantic::semantic::model::SemanticResult>,
+}
+
+fn analyse(mut nodes: Ast, script: Id<Script>, check_mode: Option<CheckMode>) -> Analysed {
+    let semantic = pietto_semantic::semantic::analyzer::analyze(&mut nodes, script, check_mode);
+    Analysed {
+        nodes,
+        script,
+        semantic,
+    }
+}
+
+impl Analysed {
+    fn build_ir(&self) -> Arc<pietto_ir::ir::model::IrResult> {
+        pietto_ir::ir::builder::build_ir(
+            &self.nodes,
+            self.semantic.script.unwrap_or(self.script),
+            &self.semantic.model,
+        )
+        .unwrap_or_else(|e| uncaught(e))
+    }
+}
+
+/// py: `cli.py:741`
+fn _run_check_command(namespace: &Namespace) -> Out<i64> {
+    let path = ns_str(namespace, "path").map(|text| path_of(&text));
+    let project_root = ns_str(namespace, "project");
+    let output_format =
+        choice(&ns_str(namespace, "format").unwrap_or_else(|| PyStr::from(_FORMAT_TEXT)));
+    let check_mode = _check_mode(namespace);
+    let settings = ns_settings(namespace);
+    if path.is_none() && project_root.is_none() {
+        _print_check_usage_error("the following arguments are required: path");
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if path.is_some() && project_root.is_some() {
+        _print_check_usage_error("path and --project are mutually exclusive");
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if project_root.is_some() && check_mode.is_some() {
+        _print_check_usage_error("--check-mode and --project are mutually exclusive");
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if project_root.is_some() && !settings.is_empty() {
+        _print_check_usage_error("--set and --project are mutually exclusive");
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if let Some(repeated) = _settings_error(&settings) {
+        _print_check_usage_error(repeated);
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if let Some(root) = project_root {
+        return _run_project_check(&path_of(&root), &output_format);
+    }
+    let path = path.expect("check path was required before single-file mode");
+    _run_check(&path, &output_format, check_mode, &settings)
+}
+
+/// py: `cli.py:772` — run project check in text or project JSON v2 mode.
+pub fn _run_project_check(root: &PyStr, output_format: &str) -> Out<i64> {
+    use pietto_project::_project::check::{check_project_parse_only, check_project_semantics};
+    let mut ast = Ast::new();
+    let root = pietto_project::py::StrOrPath::Path(os_path(root)?);
+    let parse_result = check_project_parse_only(&mut ast, &root, None, &Default::default());
+    if output_format == _FORMAT_JSON {
+        if parse_result.ok() {
+            let (semantic_diagnostics, semantic_ok, related) =
+                check_project_semantics(&mut ast, &parse_result);
+            _print_project_check_json(&parse_result, &semantic_diagnostics, &related)?;
+            return Ok(if semantic_ok {
+                0
+            } else {
+                _EXIT_DIAGNOSTIC_ERROR
+            });
+        }
+        _print_project_check_json(&parse_result, &[], &Default::default())?;
+        if !parse_result.errors.is_empty() {
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+        return Ok(if _has_errors(&parse_result.diagnostics) {
+            _EXIT_DIAGNOSTIC_ERROR
+        } else {
+            0
+        });
+    }
+    if !parse_result.errors.is_empty() {
+        for error in &parse_result.errors {
+            _print_project_error(error);
+        }
+        _render_diagnostics(&parse_result.diagnostics, &PyStr::from("."));
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    _render_diagnostics(&parse_result.diagnostics, &PyStr::from("."));
+    if _has_errors(&parse_result.diagnostics) {
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    let (semantic_diagnostics, semantic_ok, _) = check_project_semantics(&mut ast, &parse_result);
+    _render_diagnostics(&semantic_diagnostics, &PyStr::from("."));
+    if !semantic_ok {
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    _write_stdout(
+        format!(
+            "Project check OK: .\nFiles checked: {}\n",
+            parse_result.inputs.len()
+        )
+        .as_bytes(),
+    )?;
+    Ok(0)
+}
+
+/// py: `cli.py:821` — print one complete project JSON v2 check document to stdout.
+fn _print_project_check_json(
+    parse_result: &Arc<pietto_project_core::_project::model::ProjectParseCheckResult>,
+    semantic_diagnostics: &[Arc<Diagnostic>],
+    related_locations: &pietto_project::_project::json_v2::RelatedLocations,
+) -> Out<()> {
+    use pietto_project::_project::json_v2::{
+        project_check_result_to_json_dict, render_project_json_document,
+    };
+    let document =
+        project_check_result_to_json_dict(parse_result, semantic_diagnostics, related_locations);
+    _write_stdout(render_project_json_document(&document).as_bytes())
+}
+
+/// py: `cli.py:847`
+fn _print_check_usage_error(message: impl Into<PyStr>) {
+    _write_stderr_py(&pycat!(
+        "usage: pietto check [-h] [--project PROJECT] [--format {text,json}] \
+         [--check-mode {loose,checked,strict}] [--set NAME=VALUE] [path]\n\
+         pietto check: error: ",
+        _escape_cli_text_py(&message.into()),
+        "\n"
+    ));
+}
+
+/// py: `cli.py:1120` — `str(error)` of a `parse_file` read failure.
+fn read_failure(error: pietto_syntax::parser_api::ReadError) -> CliFailure {
+    match error {
+        pietto_syntax::parser_api::ReadError::Os(error) => CliFailure::Os(error),
+        pietto_syntax::parser_api::ReadError::Decode(error) => CliFailure::Other(error.message),
+        pietto_syntax::parser_api::ReadError::Encode(error) => CliFailure::Other(error.message),
+    }
+}
+
+/// py: `cli.py:1115`
+pub fn _run_check(
+    path: &PyStr,
+    output_format: &str,
+    check_mode: Option<CheckMode>,
+    settings: &[(PyStr, PyStr)],
+) -> Out<i64> {
+    let parse_result = match pietto_syntax::parser_api::parse_file(path) {
+        Ok(result) => result,
+        Err(error) => {
+            let message = _cli_error_message(&read_failure(error), Some(path));
+            if output_format == _FORMAT_JSON {
+                _print_check_json(Some(path), &[], &[path_error("file_read", message, path)])?;
+                return Ok(_EXIT_USAGE_ERROR);
+            }
+            _print_cli_error(path, &message);
+            _print_project_directory_hint(path, "check", 994);
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
+    if output_format == _FORMAT_JSON {
+        return _run_check_json(path, parse_result, check_mode, settings);
+    }
+    _render_diagnostics(&parse_result.diagnostics, path);
+    if _has_errors(&parse_result.diagnostics) {
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    let Some(script) = parse_result.ast else {
+        _print_cli_error(path, "parser produced no AST");
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    };
+    let mut nodes = parse_result.nodes;
+    let script = match _with_settings(&mut nodes, script, settings) {
+        Ok(script) => script,
+        Err(message) => {
+            _print_check_usage_error(message);
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
+    let analysed = analyse(nodes, script, check_mode);
+    _render_diagnostics(&analysed.semantic.diagnostics, path);
+    if _has_errors(&analysed.semantic.diagnostics) {
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    _write_stdout_py(&pycat!("OK: ", _escape_cli_text_py(path), "\n"))?;
+    Ok(0)
+}
+
+/// py: `cli.py:1162`
+fn _run_check_json(
+    path: &PyStr,
+    parse_result: pietto_syntax::parser_api::ParseResult,
+    check_mode: Option<CheckMode>,
+    settings: &[(PyStr, PyStr)],
+) -> Out<i64> {
+    let mut diagnostics = parse_result.diagnostics;
+    if _has_errors(&diagnostics) {
+        _print_check_json(Some(path), &diagnostics, &[])?;
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    let Some(script) = parse_result.ast else {
+        _print_check_json(
+            Some(path),
+            &[],
+            &[path_error("usage", "parser produced no AST", path)],
+        )?;
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    };
+    let mut nodes = parse_result.nodes;
+    let script = match _with_settings(&mut nodes, script, settings) {
+        Ok(script) => script,
+        Err(message) => {
+            _print_check_json(Some(path), &[], &[usage_error(message)])?;
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
+    let analysed = analyse(nodes, script, check_mode);
+    diagnostics.extend(analysed.semantic.diagnostics.iter().cloned());
+    _print_check_json(Some(path), &diagnostics, &[])?;
+    if _has_errors(&analysed.semantic.diagnostics) {
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    Ok(0)
+}
+
+/// py: `cli.py:1206` — `path` is `str(Path)` or `None`.
+fn _print_check_json(
+    path: Option<&PyStr>,
+    diagnostics: &[Arc<Diagnostic>],
+    cli_errors: &[Arc<CliError>],
+) -> Out<()> {
+    let document =
+        cli_json::check_result_to_json_dict(path.map(StrOrPath::Path), diagnostics, cli_errors);
+    _write_json(&document)
+}
+
+fn _write_json(document: &pyvalue::json::Value) -> Out<()> {
+    let text = cli_json::render_json_document(document).unwrap_or_else(|e| uncaught(e));
+    _write_stdout(text.as_bytes())
+}
+
+/// py: `cli.py:1222`
+pub fn _run_explain(
+    path: &PyStr,
+    output_format: &str,
+    check_mode: Option<CheckMode>,
+    settings: &[(PyStr, PyStr)],
+) -> Out<i64> {
+    use SemanticMetadataFailureStage::{Ir, Parse, Semantic};
+    let json = output_format == _FORMAT_JSON;
+    let parse_result = match pietto_syntax::parser_api::parse_file(path) {
+        Ok(result) => result,
+        Err(error) => {
+            if json {
+                _print_explain_failure_json(
+                    Some(path),
+                    Parse,
+                    &[],
+                    "Semantic Metadata Artifact v1 metadata is unavailable because the input file could not be read or decoded.",
+                )?;
+                return Ok(_EXIT_USAGE_ERROR);
+            }
+            _print_cli_error(path, &_cli_error_message(&read_failure(error), Some(path)));
+            _print_project_directory_hint(path, "explain", 994);
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
+    let mut diagnostics = parse_result.diagnostics;
+    if _has_errors(&diagnostics) {
+        return _render_explain_failure(path, json, Parse, &diagnostics, None);
+    }
+    let Some(script) = parse_result.ast else {
+        return _render_explain_failure(
+            path,
+            json,
+            Parse,
+            &diagnostics,
+            Some("parser produced no AST"),
+        );
+    };
+    let mut nodes = parse_result.nodes;
+    let script = match _with_settings(&mut nodes, script, settings) {
+        Ok(script) => script,
+        Err(message) => {
+            _print_explain_usage_error(message);
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
+    let analysed = analyse(nodes, script, check_mode);
+    diagnostics.extend(analysed.semantic.diagnostics.iter().cloned());
+    if _has_errors(&analysed.semantic.diagnostics) {
+        return _render_explain_failure(path, json, Semantic, &diagnostics, None);
+    }
+    let ir_result = analysed.build_ir();
+    diagnostics.extend(ir_result.diagnostics.iter().cloned());
+    if _has_errors(&ir_result.diagnostics) {
+        return _render_explain_failure(path, json, Ir, &diagnostics, None);
+    }
+    let Some(ir) = &ir_result.ir else {
+        return _render_explain_failure(
+            path,
+            json,
+            Ir,
+            &diagnostics,
+            Some("IR builder produced no IR"),
+        );
+    };
+    let refusals = pietto_ir::ir::diagnostics::join_explain_diagnostics(ir);
+    if !refusals.is_empty() {
+        diagnostics.extend(refusals);
+        return _render_explain_failure(path, json, Ir, &diagnostics, None);
+    }
+    let script = analysed.semantic.script.unwrap_or(analysed.script);
+    let artifact = pietto_metadata::_metadata::builder::build_semantic_metadata_artifact(
+        &analysed.nodes,
+        Some(StrOrPath::Path(path)),
+        script,
+        &analysed.semantic,
+        ir,
+        &diagnostics,
+    )
+    .unwrap_or_else(|e| uncaught(e));
+    if json {
+        _write_json(
+            &pietto_metadata::_metadata::serializer::semantic_metadata_artifact_to_json_dict(
+                &artifact,
+            ),
+        )?;
+        return Ok(0);
+    }
+    _render_diagnostics(&diagnostics, path);
+    let mut artifact = (*artifact).clone();
+    artifact.path = artifact.path.as_ref().map(_escape_cli_text_py);
+    let text = pietto_metadata::_metadata::text::render_semantic_metadata_text(&artifact);
+    _write_stdout_py(&pycat!(text, "\n"))?;
+    Ok(0)
+}
+
+/// py: `cli.py:1349`
+fn _run_explain_command(namespace: &Namespace) -> Out<i64> {
+    let path = ns_str(namespace, "path").map(|text| path_of(&text));
+    let project_root = ns_str(namespace, "project").map(|text| path_of(&text));
+    let output_format =
+        choice(&ns_str(namespace, "format").unwrap_or_else(|| PyStr::from(_FORMAT_TEXT)));
+    let check_mode = _check_mode(namespace);
+    let settings = ns_settings(namespace);
+    if path.is_none() && project_root.is_none() {
+        _print_explain_usage_error("the following arguments are required: path");
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if path.is_some() && project_root.is_some() {
+        _print_explain_usage_error("path and --project are mutually exclusive");
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if project_root.is_some() && check_mode.is_some() {
+        _print_explain_usage_error("--check-mode and --project are mutually exclusive");
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if project_root.is_some() && !settings.is_empty() {
+        _print_explain_usage_error("--set and --project are mutually exclusive");
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if let Some(repeated) = _settings_error(&settings) {
+        _print_explain_usage_error(&repeated);
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if let Some(root) = project_root {
+        return _run_project_explain(&root, &output_format);
+    }
+    let path = path.expect("explain path was required before file mode");
+    _run_explain(&path, &output_format, check_mode, &settings)
+}
+
+/// py: `cli.py:1381`
+fn _print_explain_usage_error(message: impl Into<PyStr>) {
+    _write_stderr_py(&pycat!(
+        "usage: pietto explain [-h] [--project PROJECT] [--format {text,json}] \
+         [--check-mode {loose,checked,strict}] [--set NAME=VALUE] [path]\n\
+         pietto explain: error: ",
+        _escape_cli_text_py(&message.into()),
+        "\n"
+    ));
+}
+
+/// py: `cli.py:1389` — one project explain runtime result through the selected surface, or the
+/// relation columns of a schema version 2 project. Python's frames here: the console script,
+/// `main`, `_main`, `_run_explain_command` and this one.
+pub fn _run_project_explain(root: &PyStr, output_format: &str) -> Out<i64> {
+    use pietto_explain::_project_explain::runtime_builder::{
+        _build_project_explain_runtime, _lists_relation_columns, ProjectExplainRuntimeOutcome,
+    };
+    let frames = 1000 - 5;
+    let project = pietto_package::py::StrOrPath::Path(os_path(root)?);
+    if _lists_relation_columns(&project, frames) {
+        return _run_project_relation_columns(root, output_format);
+    }
+    let result = _build_project_explain_runtime(&project, frames).unwrap_or_else(|e| uncaught(e));
+    if output_format == _FORMAT_JSON {
+        let document =
+            pietto_explain::_project_explain::json_v1::serialize_project_explain_json_document(
+                &result.envelope,
+            )
+            .unwrap_or_else(|e| uncaught(e));
+        _write_stdout(&document)?;
+    } else {
+        let text =
+            pietto_explain::_project_explain::text::render_project_explain_text(&result.envelope)
+                .unwrap_or_else(|e| uncaught(e));
+        if result.outcome == ProjectExplainRuntimeOutcome::Success {
+            _write_stdout(text.as_bytes())?;
+        } else {
+            _write_stderr(&text);
+        }
+    }
+    Ok(match result.outcome {
+        ProjectExplainRuntimeOutcome::Success => 0,
+        ProjectExplainRuntimeOutcome::DiagnosticError => _EXIT_DIAGNOSTIC_ERROR,
+        ProjectExplainRuntimeOutcome::UsageOrResourceError => _EXIT_USAGE_ERROR,
+    })
+}
+
+/// py: `cli.py:1421` — `pietto.project-relation-columns.v1` as JSON, or as text with the errors
+/// and diagnostics on stderr as `check --project` writes them.
+pub fn _run_project_relation_columns(root: &PyStr, output_format: &str) -> Out<i64> {
+    use pietto_project::_project_explain::relation_columns::{
+        RelationColumn, build_project_relation_columns, serialize_project_relation_columns,
+    };
+    fn line(column: &RelationColumn, indent: &str) -> PyStr {
+        let mut kind = match &column.type_name {
+            None => PyStr::from("collection"),
+            Some(type_name) => PyStr::from(format!(
+                "{} kind={}",
+                _escape_cli_text(type_name),
+                column.kind
+            )),
+        };
+        if let Some(module) = &column.type_module {
+            kind = pycat!(kind, " module=", _escape_cli_text_py(module));
+        }
+        pycat!(
+            indent,
+            _escape_cli_text(&column.name),
+            ": ",
+            kind,
+            format!(" nullability={}", column.nullability)
+        )
+    }
+    let result = build_project_relation_columns(&os_path(root)?);
+    if output_format == _FORMAT_JSON {
+        _write_stdout(&serialize_project_relation_columns(&result))?;
+        return Ok(result.exit_code);
+    }
+    for error in &result.cli_errors {
+        _print_project_error(error);
+    }
+    _render_diagnostics(&result.diagnostics, &PyStr::from("."));
+    let mut lines: Vec<PyStr> = Vec::new();
+    for relation in result.relations.iter().flatten() {
+        lines.push(pycat!(
+            _escape_cli_text_py(&relation.module),
+            format!(" {} {}", relation.kind, _escape_cli_text(&relation.name))
+        ));
+        for column in &relation.columns {
+            lines.push(line(column, "  "));
+            lines.extend(
+                column
+                    .element
+                    .iter()
+                    .flatten()
+                    .map(|item| line(item, "    ")),
+            );
+        }
+    }
+    if !lines.is_empty() {
+        _write_stdout_py(&pycat!(PyStr::join("\n", &lines), "\n"))?;
+    }
+    Ok(result.exit_code)
+}
+
+/// py: `cli.py:856` — one project discovery error without leaking host paths.
+fn _print_project_error(error: &pietto_project_core::_project::model::ProjectDiscoveryError) {
+    let mut message = PyStr::from(format!(
+        "project error: {}: {}",
+        error.kind.value(),
+        _escape_cli_text(&error.message)
+    ));
+    if let Some(path) = &error.path {
+        message = pycat!(message, " (path: ", _escape_cli_text_py(path), ")");
+    }
+    _write_stderr_py(&pycat!(message, "\n"));
+}
+
+/// py: `cli.py:861` — emit a complete source migration or diagnostics, never a partial rewrite.
+pub fn _run_migrate(path: &PyStr) -> Out<i64> {
+    let result = match pietto_syntax::source_migration::migrate_file(path) {
+        Ok(result) => result,
+        Err(error) => {
+            _print_cli_error(path, &_cli_error_message(&read_failure(error), Some(path)));
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
+    _render_diagnostics(&result.diagnostics, path);
+    let Some(source) = result.source else {
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    };
+    _write_stdout(source.as_bytes())?;
+    Ok(0)
+}
+
+/// py: `cli.py:876` — format one file, or refuse it whole when it does not parse cleanly.
+pub fn _run_fmt(path: &PyStr, check: bool, write: bool) -> Out<i64> {
+    if write && let Err(error) = fs_path(path).and_then(|os| _refuse_unsafe_source(&os)) {
+        _print_cli_error(path, &_cli_error_message(&error, Some(path)));
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    let result = match pietto_syntax::source_format::format_file(path) {
+        Ok(Ok(result)) => result,
+        Ok(Err(refused)) => {
+            _print_cli_error(path, &refused.0);
+            return Ok(_EXIT_DIAGNOSTIC_ERROR);
+        }
+        Err(error) => {
+            _print_cli_error(path, &_cli_error_message(&read_failure(error), Some(path)));
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
+    _render_diagnostics(&result.diagnostics, path);
+    let Some(source) = &result.source else {
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    };
+    if check {
+        if !result.changed() {
+            return Ok(0);
+        }
+        _write_stderr_py(&pycat!("would reformat: ", _escape_cli_text_py(path), "\n"));
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    if !write {
+        _write_stdout(source.as_bytes())?;
+        return Ok(0);
+    }
+    // Again, as it may have changed since.
+    let written = fs_path(path).and_then(|os| {
+        _refuse_unsafe_source(&os)?;
+        if result.changed() {
+            _replace_file(
+                &os,
+                source.as_bytes(),
+                "source file",
+                Some(result.input_text.as_bytes()),
+            )?;
+        }
+        Ok(())
+    });
+    if let Err(error) = written {
+        _print_cli_error(path, &_cli_error_message(&error, Some(path)));
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    Ok(0)
+}
+
+/// py: `cli.py:919` — every directory-relative operation project formatting uses.
+const fn _supports_project_fmt_directory_writes() -> bool {
+    pietto_project_base::_project::path_trust::_supports_directory_relative_open()
+}
+
+/// A `path_trust` failure as the `OSError` (or `ValueError`) the CLI reports.
+fn trust_failure(error: pietto_project_base::_project::path_trust::PathTrustError) -> CliFailure {
+    match error {
+        pietto_project_base::_project::path_trust::PathTrustError::Os(error) => {
+            CliFailure::Os(error)
+        }
+        // An OSError without an errno.
+        _ => CliFailure::Os(std::io::Error::other("path trust")),
+    }
+}
+
+/// py: `cli.py:933` — check or rewrite every module of a schema_version 2 project in module
+/// order, as fmt formats one file; write no file unless every module reads, parses and formats,
+/// and, with `write`, none is a symbolic link and each one to replace, and its directory, can be
+/// written. Python's frames at `load_project_config`: the console script, `main`, `_main`, this
+/// one and `read_explicit_module_sources`.
+pub fn _run_project_fmt(root: &PyStr, write: bool) -> Out<i64> {
+    use pietto_project::_project::check::{DirectoryIdentities, read_explicit_module_sources};
+    use pietto_project_core::py::ProjectTrustedSourceSnapshotOrDiagnostic as Source;
+    let mut directories = DirectoryIdentities::new();
+    let (errors, sources) = read_explicit_module_sources(
+        &pietto_package::py::StrOrPath::Path(os_path(root)?),
+        "fmt --project",
+        (write && _supports_project_fmt_directory_writes()).then_some(&mut directories),
+        1000 - 5,
+    );
+    if !errors.is_empty() {
+        for error in &errors {
+            _print_project_error(error);
+        }
+        let oversize: Vec<Arc<Diagnostic>> = sources
+            .iter()
+            .filter_map(|(_, item)| match item {
+                Source::Diagnostic(diagnostic) => Some(Arc::clone(diagnostic)),
+                Source::ProjectTrustedSourceSnapshot(_) => None,
+            })
+            .collect();
+        _render_diagnostics(&oversize, &PyStr::from("."));
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if write {
+        // Every link is refused, an oversize one included.
+        let links: Vec<&PyStr> = sources
+            .iter()
+            .filter(|(entry, _)| entry.final_leaf_is_symlink)
+            .map(|(entry, _)| &entry.identity.path)
+            .collect();
+        for name in &links {
+            _print_cli_error(name, "source file must not be a symbolic link");
+        }
+        if !links.is_empty() {
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    }
+    let mut changed = Vec::new();
+    let mut refused = false;
+    for (_, source) in &sources {
+        let source = match source {
+            Source::Diagnostic(diagnostic) => {
+                _render_diagnostics(std::slice::from_ref(diagnostic), &PyStr::from("."));
+                refused = true;
+                continue;
+            }
+            Source::ProjectTrustedSourceSnapshot(source) => source,
+        };
+        let name = source.path();
+        match pietto_syntax::source_format::format_source(
+            &source.source_text,
+            Some(StrOrPath::Str(&name)),
+        ) {
+            Err(error) => {
+                _print_cli_error(&name, &error.0);
+                refused = true;
+            }
+            Ok(result) => {
+                _render_diagnostics(&result.diagnostics, &path_str(&name));
+                let is_changed = result.changed();
+                match result.source {
+                    None => refused = true,
+                    Some(formatted) if is_changed => changed.push((source, formatted)),
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    if refused {
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    if !write {
+        for (source, _) in &changed {
+            _write_stderr_py(&pycat!(
+                "would reformat: ",
+                _escape_cli_text_py(&source.path()),
+                "\n"
+            ));
+        }
+        return Ok(if changed.is_empty() {
+            0
+        } else {
+            _EXIT_DIAGNOSTIC_ERROR
+        });
+    }
+    let mut unwritable = false;
+    for (source, _) in &changed {
+        let path = &source.selected_input.canonical_path;
+        let checked = _refuse_unsafe_source(path)
+            .and_then(|()| _refuse_unwritable(path, "source file"))
+            .and_then(|()| {
+                let parent = path.parent().expect("a source has a directory");
+                if !directory_writable(parent) {
+                    return Err(CliFailure::Other(
+                        "source file directory is not writable; the source file was not changed"
+                            .to_owned(),
+                    ));
+                }
+                Ok(())
+            });
+        if let Err(error) = checked {
+            let shown = pyvalue::os::fsdecode(path.as_os_str());
+            _print_cli_error(&source.path(), &_cli_error_message(&error, Some(&shown)));
+            unwritable = true;
+        }
+    }
+    if unwritable {
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    for (source, formatted) in &changed {
+        let path = &source.selected_input.canonical_path;
+        let read_directory = path.parent().and_then(|parent| directories.get(parent));
+        if let Err(error) = _replace_project_source(source, formatted.as_bytes(), read_directory) {
+            let shown = pyvalue::os::fsdecode(path.as_os_str());
+            _print_cli_error(&source.path(), &_cli_error_message(&error, Some(&shown)));
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    }
+    Ok(0)
+}
+
+/// `os.access(directory, os.W_OK | os.X_OK)`.
+#[cfg(unix)]
+fn directory_writable(directory: &Path) -> bool {
+    let access = rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK;
+    rustix::fs::access(directory, access).is_ok()
+}
+
+/// `os.access(directory, os.W_OK | os.X_OK)`: Windows checks only that the directory exists, as
+/// its read-only attribute does not apply to directories.
+#[cfg(not(unix))]
+fn directory_writable(directory: &Path) -> bool {
+    directory.exists()
+}
+
+/// py: `_project/path_trust.py:155` — `_filesystem_state` of an `os.stat` result.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast, clippy::useless_conversion)] // stat field widths differ by platform
+fn filesystem_state(
+    stat: &rustix::fs::Stat,
+) -> Result<pietto_project_base::_project::path_trust::ProjectFilesystemState, CliFailure> {
+    use pietto_project_base::_project::path_trust::{
+        _CTIME_IS_COMPARABLE, ProjectFilesystemState, ProjectPhysicalIdentity,
+    };
+    let ns = |sec: i64, nsec: i64| sec * 1_000_000_000 + nsec;
+    Ok(ProjectFilesystemState {
+        physical_identity: ProjectPhysicalIdentity::new(
+            stat.st_dev as u64,
+            u128::from(stat.st_ino as u64),
+        )
+        .map_err(trust_failure)?,
+        file_type: i64::from(stat.st_mode) & 0o170_000,
+        size: stat.st_size as i64,
+        mtime_ns: ns(stat.st_mtime as i64, stat.st_mtime_nsec as i64),
+        ctime_ns: if _CTIME_IS_COMPARABLE {
+            ns(stat.st_ctime as i64, stat.st_ctime_nsec as i64)
+        } else {
+            0
+        },
+    })
+}
+
+/// py: `cli.py:1022` — bind a project's replacement to its trusted bytes and to the directory it
+/// was read from.
+fn _replace_project_source(
+    source: &pietto_project_core::_project::trusted_source::ProjectTrustedSourceSnapshot,
+    data: &[u8],
+    read_directory: Option<&(
+        Arc<pietto_project_base::_project::path_trust::ProjectPinnedRoot>,
+        pietto_project_base::_project::path_trust::ProjectFilesystemState,
+    )>,
+) -> Result<(), CliFailure> {
+    use pietto_project_base::_project::path_trust::_fstat_state;
+    let path = &source.selected_input.canonical_path;
+    let expected = source.source_text.as_bytes();
+    let opened = *source.opened_target_state;
+    _refuse_unsafe_source(path)?;
+    let Some((pinned, identity)) = read_directory else {
+        // Windows needs native directory handles to close the remaining path race.
+        let current = std::fs::File::open(path)?;
+        if _fstat_state(&current).map_err(trust_failure)? != opened {
+            return Err(CliFailure::Other(
+                "source file changed while it was formatted; the source file was not changed"
+                    .to_owned(),
+            ));
+        }
+        drop(current);
+        return _replace_file(path, data, "source file", Some(expected));
+    };
+    #[cfg(not(unix))]
+    unreachable!("directory-relative writes are POSIX only: {pinned:?} {identity:?}");
+    #[cfg(unix)]
+    replace_in_directory(source, data, pinned, identity)
+}
+
+/// The `read_directory` half of `_replace_project_source`: every step relative to the pinned
+/// directory the source was read from.
+#[cfg(unix)]
+fn replace_in_directory(
+    source: &pietto_project_core::_project::trusted_source::ProjectTrustedSourceSnapshot,
+    data: &[u8],
+    pinned: &pietto_project_base::_project::path_trust::ProjectPinnedRoot,
+    identity: &pietto_project_base::_project::path_trust::ProjectFilesystemState,
+) -> Result<(), CliFailure> {
+    use pietto_project_base::_project::path_trust::{_fstat_state, _open_pinned_directory};
+    use rustix::fs::{AtFlags, Mode, OFlags};
+    use std::io::Read as _;
+    let path = &source.selected_input.canonical_path;
+    let expected = source.source_text.as_bytes();
+    let changed = || {
+        CliFailure::Other(
+            "source file changed while it was formatted; the source file was not changed"
+                .to_owned(),
+        )
+    };
+    let opened = *source.opened_target_state;
+    let parent = path.parent().expect("a source has a directory");
+    let name = path.file_name().expect("a source has a name");
+    let directory = _open_pinned_directory(pinned, parent).map_err(trust_failure)?;
+    let mut temporary_path: Option<std::path::PathBuf> = None;
+    let result = (|| -> Result<(), CliFailure> {
+        if _fstat_state(&directory)
+            .map_err(trust_failure)?
+            .physical_identity
+            != identity.physical_identity
+        {
+            return Err(changed());
+        }
+        let descriptor = rustix::fs::openat(
+            &directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|errno| std::io::Error::from_raw_os_error(errno.raw_os_error()))?;
+        let mut current = std::fs::File::from(descriptor);
+        if _fstat_state(&current).map_err(trust_failure)? != opened {
+            return Err(changed());
+        }
+        if is_read_only(path, Some(std::os::fd::AsFd::as_fd(&directory)))? {
+            return Err(CliFailure::Other(
+                "source file is read-only; the source file was not changed".to_owned(),
+            ));
+        }
+        if is_owned_by_another_user(path, Some(std::os::fd::AsFd::as_fd(&directory)))? {
+            return Err(CliFailure::Other(
+                "source file belongs to another user; the source file was not changed".to_owned(),
+            ));
+        }
+        let (mut temporary, temporary_name) =
+            open_replacement(path, Some(std::os::fd::AsFd::as_fd(&directory)))?;
+        temporary_path = Some(temporary_name.clone());
+        temporary.write_all(data)?;
+        drop(temporary);
+        let mut read = Vec::new();
+        (&mut current)
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut read)?;
+        let leaf = rustix::fs::statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|errno| std::io::Error::from_raw_os_error(errno.raw_os_error()))?;
+        if read != expected
+            || _fstat_state(&current).map_err(trust_failure)? != opened
+            || filesystem_state(&leaf)? != opened
+        {
+            return Err(changed());
+        }
+        let verified = _open_pinned_directory(pinned, parent).map_err(trust_failure)?;
+        let directory_state = _fstat_state(&directory).map_err(trust_failure)?;
+        let verified_state = _fstat_state(&verified).map_err(trust_failure)?;
+        drop(verified);
+        if directory_state.physical_identity != verified_state.physical_identity {
+            return Err(changed());
+        }
+        rustix::fs::renameat(&directory, &temporary_name, &directory, name)
+            .map_err(|errno| std::io::Error::from_raw_os_error(errno.raw_os_error()))?;
+        temporary_path = None;
+        Ok(())
+    })();
+    if let Some(temporary) = temporary_path {
+        let _ = rustix::fs::unlinkat(&directory, &temporary, AtFlags::empty());
+    }
+    result
+}
+
+/// py: `cli.py:1098` — refuse, before it is opened, a symbolic link or a path that is neither a
+/// regular file nor a directory; reading reports a missing path or a directory.
+fn _refuse_unsafe_source(path: &Path) -> Result<(), CliFailure> {
+    use pietto_project_base::_project::path_trust::{S_IFDIR, S_IFLNK, S_IFREG, stat_file_type};
+    if stat_file_type(path, false).is_ok_and(|file_type| file_type == S_IFLNK) {
+        return Err(CliFailure::Other(
+            "source file must not be a symbolic link".to_owned(),
+        ));
+    }
+    if stat_file_type(path, true)
+        .is_ok_and(|file_type| file_type != S_IFREG && file_type != S_IFDIR)
+    {
+        return Err(CliFailure::Other(
+            "source file must be a regular file".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// py: `cli.py:1457`
+fn _render_explain_failure(
+    path: &PyStr,
+    json: bool,
+    stage: SemanticMetadataFailureStage,
+    diagnostics: &[Arc<Diagnostic>],
+    fallback_message: Option<&str>,
+) -> Out<i64> {
+    if json {
+        _print_explain_failure_json(
+            Some(path),
+            stage,
+            diagnostics,
+            _metadata_failure_message(stage),
+        )?;
+    } else {
+        _render_diagnostics(diagnostics, path);
+        if let Some(message) = fallback_message {
+            _print_cli_error(path, message);
+        }
+    }
+    Ok(_EXIT_DIAGNOSTIC_ERROR)
+}
+
+/// py: `cli.py:1478`
+fn _print_explain_failure_json(
+    path: Option<&PyStr>,
+    stage: SemanticMetadataFailureStage,
+    diagnostics: &[Arc<Diagnostic>],
+    message: &str,
+) -> Out<()> {
+    _write_json(
+        &pietto_metadata::_metadata::serializer::build_semantic_metadata_error_envelope(
+            path.map(StrOrPath::Path),
+            stage,
+            diagnostics,
+            message,
+        ),
+    )
+}
+
+/// py: `cli.py:1501`
+pub fn _run_emit_sql_json(
+    path: &PyStr,
+    dialect: &str,
+    output_path: Option<&PyStr>,
+    check_mode: Option<CheckMode>,
+    settings: &[(PyStr, PyStr)],
+) -> Out<i64> {
+    let mut output = _unwritten_output(output_path);
+    let dialect_text = PyStr::from(dialect);
+    let print = |diagnostics: &[Arc<Diagnostic>],
+                 cli_errors: &[Arc<CliError>],
+                 artifacts: &[Arc<SqlArtifact>],
+                 output: Option<&OutputStatus>| {
+        _print_emit_sql_json(
+            Some(path),
+            Some(&dialect_text),
+            diagnostics,
+            cli_errors,
+            artifacts,
+            output,
+        )
+    };
+    if let Some(output_path) = output_path
+        && let Err(error) = _validate_output_path(path, output_path)
+    {
+        let error = path_error(
+            "output_path",
+            _cli_error_message(&error, Some(output_path)),
+            output_path,
+        );
+        print(&[], &[error], &[], output.as_ref())?;
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    let parse_result = match pietto_syntax::parser_api::parse_file(path) {
+        Ok(result) => result,
+        Err(error) => {
+            let error = path_error(
+                "file_read",
+                _cli_error_message(&read_failure(error), Some(path)),
+                path,
+            );
+            print(&[], &[error], &[], output.as_ref())?;
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
+    let mut diagnostics = parse_result.diagnostics;
+    if _has_errors(&diagnostics) {
+        print(&diagnostics, &[], &[], output.as_ref())?;
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    let Some(script) = parse_result.ast else {
+        print(
+            &[],
+            &[path_error("usage", "parser produced no AST", path)],
+            &[],
+            output.as_ref(),
+        )?;
+        return Ok(_EXIT_USAGE_ERROR);
+    };
+    let mut nodes = parse_result.nodes;
+    let script = match _with_settings(&mut nodes, script, settings) {
+        Ok(script) => script,
+        Err(message) => {
+            print(&[], &[usage_error(message)], &[], output.as_ref())?;
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
+    let analysed = analyse(nodes, script, check_mode);
+    diagnostics.extend(analysed.semantic.diagnostics.iter().cloned());
+    if _has_errors(&analysed.semantic.diagnostics) {
+        print(&diagnostics, &[], &[], output.as_ref())?;
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    let ir_result = analysed.build_ir();
+    diagnostics.extend(ir_result.diagnostics.iter().cloned());
+    if _has_errors(&ir_result.diagnostics) {
+        print(&diagnostics, &[], &[], output.as_ref())?;
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    let Some(ir) = &ir_result.ir else {
+        let error = path_error("usage", "IR builder produced no IR", path);
+        print(&diagnostics, &[error], &[], output.as_ref())?;
+        return Ok(_EXIT_USAGE_ERROR);
+    };
+    let sql_result = _emitted(
+        dialect,
+        ir,
+        &analysed.nodes,
+        script,
+        parse_result.source.as_deref(),
+    );
+    diagnostics.extend(sql_result.diagnostics.iter().cloned());
+    if _has_errors(&sql_result.diagnostics) {
+        print(&diagnostics, &[], &sql_result.artifacts, output.as_ref())?;
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    if let Some(output_path) = output_path {
+        if let Err(error) = _write_sql_artifacts(&sql_result.artifacts, output_path) {
+            let error = path_error(
+                "output_write",
+                _cli_error_message(&error, Some(output_path)),
+                output_path,
+            );
+            print(
+                &diagnostics,
+                &[error],
+                &sql_result.artifacts,
+                output.as_ref(),
+            )?;
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+        output = Some(OutputStatus::new(StrOrPath::Path(output_path), true));
+    }
+    print(&diagnostics, &[], &sql_result.artifacts, output.as_ref())?;
+    Ok(0)
+}
+
+/// py: `cli.py:1660`
+fn _print_emit_sql_json(
+    path: Option<&PyStr>,
+    dialect: Option<&PyStr>,
+    diagnostics: &[Arc<Diagnostic>],
+    cli_errors: &[Arc<CliError>],
+    artifacts: &[Arc<SqlArtifact>],
+    output: Option<&OutputStatus>,
+) -> Out<()> {
+    _write_json(&cli_json::emit_sql_result_to_json_dict(
+        path.map(StrOrPath::Path),
+        dialect,
+        diagnostics,
+        cli_errors,
+        artifacts,
+        output,
+    ))
+}
+
+/// py: `cli.py:1682` — the explicit project emit-sql mode and its exact stream bytes.
+fn _run_project_emit_sql(arguments: &[PyStr]) -> Out<i64> {
+    let Ok(result) =
+        pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql(arguments)
+    else {
+        // `main`'s `except UnicodeEncodeError`: `_print_output_encoding_error`.
+        return Err(_StdoutWriteError {
+            note: Some(ENCODE_ERROR.to_owned()),
+            cause: None,
+        });
+    };
+    if !result.stderr.is_empty() {
+        _write_stderr_py(&result.stderr);
+    }
+    if !result.stdout.is_empty() {
+        let written = _write_stdout(&result.stdout).and_then(|()| _flush_stdout());
+        if let Err(error) = written {
+            let mut note =
+                "pietto emit-sql: error: standard output could not be written".to_owned();
+            if result.written {
+                note.push_str("; the replaced artifact file is kept");
+            }
+            return Err(_StdoutWriteError {
+                note: Some(note),
+                cause: error.cause,
+            });
+        }
+    }
+    Ok(result.exit_code)
+}
+
+/// py: `cli.py:1700`
+fn _unwritten_output(output_path: Option<&PyStr>) -> Option<OutputStatus> {
+    output_path.map(|path| OutputStatus::new(StrOrPath::Path(path), false))
+}
+
+/// py: `cli.py:1708`
+pub fn _run_emit_sql(
+    path: &PyStr,
+    dialect: &str,
+    output_path: Option<&PyStr>,
+    check_mode: Option<CheckMode>,
+    settings: &[(PyStr, PyStr)],
+) -> Out<i64> {
+    if !_ENABLED_SQL_DIALECTS.contains(&dialect) {
+        _print_cli_error(path, &format!("unsupported SQL dialect: {dialect}"));
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if let Some(output_path) = output_path
+        && let Err(error) = _validate_output_path(path, output_path)
+    {
+        _print_cli_error(output_path, &_cli_error_message(&error, Some(output_path)));
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    let parse_result = match pietto_syntax::parser_api::parse_file(path) {
+        Ok(result) => result,
+        Err(error) => {
+            _print_cli_error(path, &_cli_error_message(&read_failure(error), Some(path)));
+            _print_project_directory_hint(path, "emit-sql", 995);
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
+    _render_diagnostics(&parse_result.diagnostics, path);
+    if _has_errors(&parse_result.diagnostics) {
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    let Some(script) = parse_result.ast else {
+        _print_cli_error(path, "parser produced no AST");
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    };
+    let mut nodes = parse_result.nodes;
+    let script = match _with_settings(&mut nodes, script, settings) {
+        Ok(script) => script,
+        Err(message) => {
+            _print_emit_sql_usage_error(message);
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
+    let analysed = analyse(nodes, script, check_mode);
+    _render_diagnostics(&analysed.semantic.diagnostics, path);
+    if _has_errors(&analysed.semantic.diagnostics) {
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    let ir_result = analysed.build_ir();
+    _render_diagnostics(&ir_result.diagnostics, path);
+    if _has_errors(&ir_result.diagnostics) {
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    let Some(ir) = &ir_result.ir else {
+        _print_cli_error(path, "IR builder produced no IR");
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    };
+    let sql_result = _emitted(
+        dialect,
+        ir,
+        &analysed.nodes,
+        script,
+        parse_result.source.as_deref(),
+    );
+    _render_diagnostics(&sql_result.diagnostics, path);
+    let has_backend_errors = _has_errors(&sql_result.diagnostics);
+    match output_path {
+        None => _print_sql_artifacts(&sql_result.artifacts)?,
+        Some(output_path) if !has_backend_errors => {
+            if let Err(error) = _write_sql_artifacts(&sql_result.artifacts, output_path) {
+                _print_cli_error(output_path, &_cli_error_message(&error, Some(output_path)));
+                return Ok(_EXIT_USAGE_ERROR);
+            }
+        }
+        Some(_) => {}
+    }
+    if has_backend_errors {
+        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    Ok(0)
+}
+
+/// py: `cli.py:1770`
+fn _print_emit_sql_usage_error(message: impl Into<PyStr>) {
+    _write_stderr_py(&pycat!(
+        format!(
+            "usage: pietto emit-sql [-h] --dialect {{{}}} [--output OUTPUT] [--format {{text,json}}] \
+             [--check-mode {{loose,checked,strict}}] [--set NAME=VALUE] path\n\
+             pietto emit-sql: error: ",
+            _ENABLED_SQL_DIALECTS.join(",")
+        ),
+        _escape_cli_text_py(&message.into()),
+        "\n"
+    ));
+}
+
+/// py: `cli.py:1779`
+fn _print_sql_artifacts(artifacts: &[Arc<SqlArtifact>]) -> Out<()> {
+    if artifacts.is_empty() {
+        return Ok(());
+    }
+    _write_stdout(format!("{}\n", _format_sql_artifacts(artifacts)).as_bytes())
+}
+
+/// py: `cli.py:1786`
+fn _write_sql_artifacts(
+    artifacts: &[Arc<SqlArtifact>],
+    output_path: &PyStr,
+) -> Result<(), CliFailure> {
+    if artifacts.is_empty() {
+        return Err(CliFailure::Other(
+            "no SQL artifacts to write; the output file was not changed".into(),
+        ));
+    }
+    let data = format!("{}\n", _format_sql_artifacts(artifacts));
+    _replace_file(&fs_path(output_path)?, data.as_bytes(), "output file", None)
+}
+
+/// py: `cli.py:1798` — atomically replace one regular file, which is never left half written,
+/// and, given `expected`, only while it still holds those bytes.
+pub fn _replace_file(
+    path: &Path,
+    data: &[u8],
+    noun: &str,
+    expected: Option<&[u8]>,
+) -> Result<(), CliFailure> {
+    _refuse_unwritable(path, noun)?;
+    let (mut temporary, temporary_path) = open_replacement(path, None)?;
+    let result = (|| -> Result<(), CliFailure> {
+        temporary.write_all(data)?;
+        drop(temporary);
+        if let Some(expected) = expected {
+            use std::io::Read as _;
+            let mut current = Vec::new();
+            std::fs::File::open(path)?
+                .take(expected.len() as u64 + 1)
+                .read_to_end(&mut current)?;
+            if current != expected {
+                return Err(CliFailure::Other(format!(
+                    "{noun} changed while it was formatted; the {noun} was not changed"
+                )));
+            }
+        }
+        std::fs::rename(&temporary_path, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary_path);
+    }
+    result
+}
+
+/// py: `cli.py:1825`
+pub fn _refuse_unwritable(path: &Path, noun: &str) -> Result<(), CliFailure> {
+    if is_read_only(path, None)? {
+        return Err(CliFailure::Other(format!(
+            "{noun} is read-only; the {noun} was not changed"
+        )));
+    }
+    if is_owned_by_another_user(path, None)? {
+        return Err(CliFailure::Other(format!(
+            "{noun} belongs to another user; the {noun} was not changed"
+        )));
+    }
+    Ok(())
+}
+
+/// py: `cli.py:1834` — reject unsafe output destinations before compilation begins.
+fn _validate_output_path(input_path: &PyStr, output_path: &PyStr) -> Result<(), CliFailure> {
+    use pietto_project_base::_project::path_trust::{S_IFDIR, S_IFLNK, S_IFREG, stat_file_type};
+    let output = fs_path(output_path)?;
+    if stat_file_type(&output, false).is_ok_and(|file_type| file_type == S_IFLNK) {
+        return Err(CliFailure::Other(
+            "output path must not be a symbolic link".into(),
+        ));
+    }
+    if stat_file_type(&output, true)
+        .is_ok_and(|file_type| file_type != S_IFREG && file_type != S_IFDIR)
+    {
+        return Err(CliFailure::Other(
+            "output path must be a regular file".into(),
+        ));
+    }
+    if _paths_refer_to_same_file(input_path, output_path)? {
+        return Err(CliFailure::Other(
+            "output path must differ from the input file".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// py: `cli.py:1860` — compare existing files and normalized paths without requiring output.
+fn _paths_refer_to_same_file(input_path: &PyStr, output_path: &PyStr) -> Result<bool, CliFailure> {
+    // `Path` equality: Windows ignores case.
+    let resolved =
+        |path: &PyStr| -> Result<PurePath, CliFailure> { Ok(PurePath::new(&realpath(path)?)) };
+    if resolved(input_path)? == resolved(output_path)? {
+        return Ok(true);
+    }
+    Ok(match (fs_path(input_path), fs_path(output_path)) {
+        (Ok(input), Ok(output)) => same_stat(&input, &output),
+        _ => false,
+    })
+}
+
+/// `os.path.samestat(input.stat(), output.stat())`, false where either `stat` fails.
+#[cfg(unix)]
+fn same_stat(input_path: &Path, output_path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (
+        std::fs::metadata(input_path),
+        std::fs::metadata(output_path),
+    ) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// `os.path.samestat(input.stat(), output.stat())`: the volume serial and file index of each
+/// opened file.
+#[cfg(not(unix))]
+fn same_stat(input_path: &Path, output_path: &Path) -> bool {
+    use pietto_project_base::_project::path_trust::_stat_state;
+    match (_stat_state(input_path), _stat_state(output_path)) {
+        (Ok(a), Ok(b)) => a.physical_identity == b.physical_identity,
+        _ => false,
+    }
+}
+
+/// py: `cli.py:1874` — name each artifact on a `--` line and end its SQL with `;`.
+fn _format_sql_artifacts(artifacts: &[Arc<SqlArtifact>]) -> String {
+    artifacts
+        .iter()
+        .map(|artifact| format!("-- {}\n{};", artifact.name, artifact.sql))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// py: `cli.py:1880` — ordered diagnostics as stable single-line stderr records.
+fn _render_diagnostics(diagnostics: &[Arc<Diagnostic>], fallback_path: &PyStr) {
+    for diagnostic in diagnostics {
+        _write_stderr_py(&pycat!(_format_diagnostic(diagnostic, fallback_path), "\n"));
+    }
+}
+
+/// py: `cli.py:1893` — one compiler diagnostic without color or source snippets.
+pub fn _format_diagnostic(diagnostic: &Diagnostic, fallback_path: &PyStr) -> PyStr {
+    let location = &diagnostic.location;
+    let path = location
+        .path
+        .as_ref()
+        .filter(|path| !path.is_empty())
+        .unwrap_or(fallback_path);
+    pycat!(
+        _escape_cli_text_py(path),
+        format!(
+            ":{}:{} {} {}: ",
+            location.line,
+            location.column,
+            _escape_cli_text(&diagnostic.code),
+            _escape_cli_text(diagnostic.severity.value())
+        ),
+        _escape_cli_text_py(&diagnostic.message)
+    )
+}
+
+/// py: `cli.py:1906` — one escaped path-prefixed CLI error.
+fn _print_cli_error(path: &PyStr, message: &str) {
+    _write_stderr_py(&pycat!(
+        _escape_cli_text_py(path),
+        ": error: ",
+        _escape_cli_text(message),
+        "\n"
+    ));
+}
+
+/// py: `cli.py:1913` — a handled read/write error about one user path or stdout: an `OSError`
+/// gets a fixed reason and its codes, never OS-supplied names or text.
+pub fn _cli_error_message(error: &CliFailure, path: Option<&PyStr>) -> String {
+    let error = match error {
+        CliFailure::Other(message) => return message.clone(),
+        CliFailure::Os(error) => error,
+    };
+    let errno = pyvalue::oserror::errno(error);
+    let class_reason = errno.and_then(|code| match code {
+        _ if code == libc_errno::ENOENT => Some("No such file or directory"),
+        _ if code == libc_errno::EISDIR => Some("Is a directory"),
+        _ if code == libc_errno::ENOTDIR => Some("Not a directory"),
+        _ if code == libc_errno::EACCES || code == libc_errno::EPERM => Some("Permission denied"),
+        _ if code == libc_errno::EEXIST => Some("File exists"),
+        _ => None,
+    });
+    let mut reason = class_reason.unwrap_or(match errno {
+        Some(code) if code == libc_errno::ENOSPC => "No space left on device",
+        Some(code) if code == libc_errno::EROFS => "Read-only file system",
+        Some(code) if code == libc_errno::ENAMETOOLONG => "File name too long",
+        Some(code) if code == libc_errno::ELOOP => "Too many levels of symbolic links",
+        _ => "Operating system error",
+    });
+    let permission =
+        errno.is_some_and(|code| code == libc_errno::EACCES || code == libc_errno::EPERM);
+    // `Path.is_dir()` is False on the `ValueError` of a path the codec cannot encode.
+    if permission
+        && path.is_some_and(|path| pyvalue::os::fsencode(path).is_ok_and(|path| path.is_dir()))
+    {
+        // Windows reports opening or replacing a directory as EACCES.
+        reason = "Is a directory";
+    }
+    match errno {
+        Some(code) => format!("{reason} (errno {code})"),
+        None => reason.to_owned(),
+    }
+}
+
+/// The errno values `cli.py` names, as the platform's `errno` module has them.
+use pyvalue::oserror::codes as libc_errno;
+
+std::thread_local! {
+    /// The (stdout, stderr) bytes [`capture`] collects on this thread; `None` writes fds 1 and 2.
+    static CAPTURED: std::cell::RefCell<Option<(Vec<u8>, Vec<u8>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `run` with this thread's CLI output captured and returns its result with the stdout and
+/// stderr bytes it wrote (blueprint 2.3: a seam returns bytes, never writes the process's fds).
+/// Captured writes never fail, so a `_run_*` seam returns `Ok`; each writes stdout last, so a
+/// caller replays it as stderr, then stdout. A panic in `run` restores the previous sink.
+pub fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<u8>, Vec<u8>) {
+    struct Restore(Option<(Vec<u8>, Vec<u8>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPTURED.set(self.0.take());
+        }
+    }
+    let restore = Restore(CAPTURED.replace(Some((Vec::new(), Vec::new()))));
+    let value = run();
+    let (stdout, stderr) = CAPTURED.take().unwrap_or_default();
+    drop(restore);
+    (value, stdout, stderr)
+}
+
+/// The command's stack. Python bounds analysis by frames, not bytes: an input
+/// at the oracle's depth bounds (blueprint 3.5) needs more than the main
+/// thread's 8 MiB in a debug build, so a command runs on a thread with room
+/// for them, as Python's parse thread does (`parser_api.py`).
+pub const COMMAND_STACK_BYTES: usize = 512 << 20;
+
+/// Runs `run` on a fresh thread of [`COMMAND_STACK_BYTES`], so a seam called on a foreign
+/// thread (the native extension runs on its Python caller's: 1 MiB on a Windows main
+/// thread) reaches every depth bound as the `pietto` bin does. With no thread to be had,
+/// it runs on the caller's own stack, as the bin does.
+pub fn on_command_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+    let run = std::sync::Mutex::new(Some(run));
+    let once = || run.lock().expect("one command").take().map(|run| run());
+    std::thread::scope(|scope| {
+        match std::thread::Builder::new()
+            .stack_size(COMMAND_STACK_BYTES)
+            .spawn_scoped(scope, once)
+        {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(_) => once(),
+        }
+        .expect("the command ran once")
+    })
+}
+
+/// Writes `bytes` as given to the capture when one is installed, else to fd 1 (`stdout`) or fd 2.
+fn _emit(stdout: bool, bytes: &[u8]) -> std::io::Result<()> {
+    let captured = CAPTURED.with_borrow_mut(|slot| {
+        slot.as_mut()
+            .map(|(out, err)| if stdout { out } else { err }.extend_from_slice(bytes))
+    });
+    match captured {
+        Some(()) => Ok(()),
+        None if stdout => std::io::stdout().lock().write_all(bytes),
+        None => std::io::stderr().lock().write_all(bytes),
+    }
+}
+
+/// Flushes fd 1 (`stdout`) or fd 2; a capture has nothing to flush.
+fn _flush(stdout: bool) -> std::io::Result<()> {
+    match CAPTURED.with_borrow(Option::is_some) {
+        true => Ok(()),
+        false if stdout => std::io::stdout().flush(),
+        false => std::io::stderr().flush(),
+    }
+}
+
+/// py: `cli.py:1951` — command output; a failed write is `_StdoutWriteError`.
+pub fn _write_stdout(output: &[u8]) -> Out<()> {
+    _emit(true, output).map_err(|error| _StdoutWriteError {
+        note: None,
+        cause: Some(error),
+    })
+}
+
+/// `_write_stdout` of a `str` that may hold lone surrogates ([`_encoded`]).
+fn _write_stdout_py(text: &PyStr) -> Out<()> {
+    match _encoded(true, text) {
+        Some(bytes) => _write_stdout(&bytes),
+        // `main`'s `except UnicodeEncodeError`: `_print_output_encoding_error`.
+        None => Err(_StdoutWriteError {
+            note: Some(ENCODE_ERROR.to_owned()),
+            cause: None,
+        }),
+    }
+}
+
+/// py: `cli.py:1993`
+fn _flush_stdout() -> Out<()> {
+    _flush(true).map_err(|error| _StdoutWriteError {
+        note: None,
+        cause: Some(error),
+    })
+}
+
+/// py: `cli.py:1944` — `_print_output_encoding_error`'s line, which `main` writes for an
+/// uncaught `UnicodeEncodeError`.
+pub const ENCODE_ERROR: &str = "pietto: error: terminal output could not be encoded";
+
+/// py: `cli.py:2032` — stderr never changes the command's result; a failing one is dropped.
+pub fn _write_stderr(text: &str) {
+    let _ = _emit(false, text.as_bytes());
+}
+
+/// `_write_stderr` of a `str` that may hold lone surrogates ([`_encoded`]).
+fn _write_stderr_py(text: &PyStr) {
+    if let Some(bytes) = _encoded(false, text) {
+        let _ = _emit(false, &bytes);
+    }
+}
+
+/// The bytes a stream writes for `text`: a capture keeps lone surrogates (`surrogatepass`, as
+/// the native shell decodes it), stderr is `backslashreplace` and stdout `surrogateescape`,
+/// which fails on a surrogate outside U+DC80..U+DCFF (`UnicodeEncodeError`, None).
+// shortcut: stdout's `surrogateescape` is CPython's under E0 (LC_CTYPE C.UTF-8); a strict
+// locale's stdout fails on every surrogate; read the locale if the binary ever runs outside E0.
+fn _encoded(stdout: bool, text: &PyStr) -> Option<Vec<u8>> {
+    let errors = match (CAPTURED.with_borrow(Option::is_some), stdout) {
+        (true, _) => Errors::SurrogatePass,
+        (false, true) => Errors::SurrogateEscape,
+        (false, false) => Errors::BackslashReplace,
+    };
+    encode_utf8(text, errors).ok()
+}
+
+/// py: `cli.py:2050`
+fn _flush_stderr() {
+    let _ = _flush(false);
+}
+
+/// The escape of one code point, if `_escape_cli_text` changes it.
+fn escape_point(point: u32) -> Option<String> {
+    match point {
+        0x00 => Some(r"\x00".into()),
+        0x09 => Some(r"\t".into()),
+        0x0a => Some(r"\n".into()),
+        0x0d => Some(r"\r".into()),
+        0x1b => Some(r"\x1b".into()),
+        0x7f => Some(r"\x7f".into()),
+        _ if point < 0x20 => Some(format!("\\x{point:02x}")),
+        _ => char::from_u32(point)
+            .filter(|&c| _escapes(c))
+            .map(|_| format!("\\u{point:04x}")),
+    }
+}
+
+/// py: `cli.py:2060` — controls escaped for single-line terminal output.
+pub fn _escape_cli_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match escape_point(u32::from(c)) {
+            Some(escaped) => out.push_str(&escaped),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// `_escape_cli_text` of a `str` that may hold lone surrogates (kept as they are).
+fn _escape_cli_text_py(value: &PyStr) -> PyStr {
+    let mut out = PyStr::new();
+    for point in value.code_points() {
+        match escape_point(point) {
+            Some(escaped) => out.push_str(&escaped),
+            None => out.push(point),
+        }
+    }
+    out
+}
+
+/// py: `cli.py:2089`
+fn _has_errors(diagnostics: &[Arc<Diagnostic>]) -> bool {
+    diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity == Severity::Error)
+}
+
+/// py: `cli.py:2095` — the installed package's version.
+// shortcut: the source-tree fallback; the wheel build passes its version here once lane native lands.
+pub fn _package_version() -> &'static str {
+    _FALLBACK_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<PyStr> {
+        items.iter().map(|item| PyStr::from(*item)).collect()
+    }
+
+    #[test]
+    fn option_values_follow_argparse_prefixes() {
+        assert_eq!(
+            _option_values(&args(&["check", "--for", "json", "x"]), "--format"),
+            ["json"]
+        );
+        assert_eq!(
+            _option_values(
+                &args(&["check", "--format=text", "--", "--format", "json"]),
+                "--format"
+            ),
+            ["text"]
+        );
+        assert_eq!(
+            _option_values(&args(&["check", "--f", "json"]), "--format"),
+            ["json"]
+        );
+        assert!(_option_values(&args(&["check", "-f", "json"]), "--format").is_empty());
+        assert!(_is_check_json_request(&args(&[
+            "check", "--format", "json", "a"
+        ])));
+        assert!(!_is_check_json_request(&args(&[
+            "check", "--format", "json", "--proj", "."
+        ])));
+    }
+
+    #[test]
+    fn capture_collects_both_streams_and_restores_on_panic() {
+        let (code, stdout, stderr) = capture(|| {
+            _write_stderr("e1\n");
+            let ((), inner, _) = capture(|| _write_stderr("nested\n"));
+            assert!(inner.is_empty());
+            _write_stdout(b"o\n")
+                .and_then(|()| _flush_stdout())
+                .map(|()| 7)
+        });
+        assert_eq!(
+            (code.unwrap(), &stdout[..], &stderr[..]),
+            (7, &b"o\n"[..], &b"e1\n"[..])
+        );
+        assert!(std::panic::catch_unwind(|| capture(|| panic!("boom"))).is_err());
+        assert!(CAPTURED.with_borrow(Option::is_none));
+    }
+
+    #[test]
+    fn escapes_controls() {
+        assert_eq!(
+            _escape_cli_text("a\tb\n\u{1}\u{7f}\u{85}\u{202e}"),
+            "a\\tb\\n\\x01\\x7f\\u0085\\u202e"
+        );
+    }
+
+    #[cfg(unix)] // raw codes are Windows error codes there
+    #[test]
+    fn os_error_reasons() {
+        let message = |code| {
+            _cli_error_message(
+                &CliFailure::Os(std::io::Error::from_raw_os_error(code)),
+                None,
+            )
+        };
+        assert_eq!(message(2), "No such file or directory (errno 2)");
+        assert_eq!(message(28), "No space left on device (errno 28)");
+        assert_eq!(message(5), "Operating system error (errno 5)");
+    }
+}

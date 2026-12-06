@@ -1,0 +1,36 @@
+[package]
+name = "pietto-cli-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "pietto"
+path = "src/bin/pietto.rs"
+
+[dependencies]
+pietto-argparse = { path = "../pietto-argparse" }
+pietto-ast = { path = "../pietto-ast" }
+pietto-syntax = { path = "../pietto-syntax" }
+pietto-semantic = { path = "../pietto-semantic" }
+pietto-ir = { path = "../pietto-ir" }
+pietto-sql = { path = "../pietto-sql" }
+pietto-cli-text = { path = "../pietto-cli-text" }
+pietto-metadata = { path = "../pietto-metadata" }
+pietto-emit = { path = "../pietto-emit" }
+pietto-explain = { path = "../pietto-explain" }
+pietto-package = { path = "../pietto-package" }
+pietto-project = { path = "../pietto-project" }
+pietto-lsp = { path = "../pietto-lsp" }
+pietto-project-core = { path = "../pietto-project-core" }
+pietto-project-base = { path = "../pietto-project-base" }
+pietto-toml = { path = "../pietto-toml" }
+pietto-diag = { path = "../pietto-diag" }
+pyvalue = { path = "../pyvalue" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "termios", "std"] }

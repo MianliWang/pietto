@@ -88,7 +88,7 @@ fn run(oracle: &str) -> (usize, Vec<String>) {
         let mut trees = Vec::new();
         let result = _parse_contained(
             &code,
-            Some(StrOrPath::Path(&path)),
+            Some(StrOrPath::Path(&PyStr::from(&path))),
             reading(get(&entry, "reading").map(text)),
             Some(&mut trees),
         );
