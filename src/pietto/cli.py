@@ -357,7 +357,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     lsp_parser = subparsers.add_parser(
         "lsp",
-        help="serve editor diagnostics over the Language Server Protocol (alpha)",
+        help="serve editor diagnostics over the Language Server Protocol",
     )
     lsp_parser.add_argument(
         "--stdio", action="store_true", help="accepted; stdio is the only transport"

@@ -133,13 +133,17 @@ def test_an_unregistered_difference_fails(cells, register, all_ids) -> None:
 
 
 def test_a_stale_register_row_fails(register, all_ids) -> None:
-    (row,) = register["row"]
+    (row,) = [r for r in register["row"] if r["id"] == "RG-0001"]
+    rest = [r for r in register["row"] if r is not row]
     moved = {
         **register,
-        "row": [{**row, "match": {**row["match"], "count": row["match"]["count"] + 1}}],
+        "row": [
+            {**row, "match": {**row["match"], "count": row["match"]["count"] + 1}},
+            *rest,
+        ],
     }
     assert [f.split(":")[0] for f in compare.stale(moved, all_ids)] == [row["id"]]
-    narrowed = {**register, "row": [{**row, "cells": row["cells"][1:]}]}
+    narrowed = {**register, "row": [{**row, "cells": row["cells"][1:]}, *rest]}
     assert [f.split(":")[0] for f in compare.stale(narrowed, all_ids)] == [row["id"]]
 
 

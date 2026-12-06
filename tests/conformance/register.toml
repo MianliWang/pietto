@@ -597,3 +597,20 @@ masked = ["bundle.compatibility", "bundle.pin", "bundle.producer"]
 ruling = "R-W9-26"
 reason = "A bundle's producer identity is the build's code identity: any build other than the reference release's wheel prints other bundle.compatibility, bundle.producer and bundle.pin values (frames and payload fields); the stdout is equal once each side's well-formed values are masked."
 approved = { by = "lead", record = "PL.125 (1); R-W9-26" }
+
+[[row]]
+id = "RG-L2DEBTS-1"
+category = "R-REPAIR"
+between = "anchor~current"
+cells = [
+    "api.cli::h-4f53cda18c2b::cli/none::E0",
+    "api.cli::h-52a5f911ec69::cli/none::E0",
+    "api.cli::help::cli/none::E0",
+    "api.cli::help::cli/none::E0-c120",
+    "api.cli::help::cli/none::E0-c40",
+    "api.cli::noargs::cli/none::E0",
+]
+match = { count = 6, ids_sha256 = "4a05a21c775cc4b7c15daf8b017e8440e8b35432a43ee31bb2c1151e5daade01" }
+approved = { by = "lead", record = "lead 2026-12-05T09:42:59Z: compatibility policy v1 The CLI (help descriptions may change); C12 audit finding L1-L1-2 (lsp diagnostics are stable v1)" }
+reason = "pietto --help no longer calls pietto lsp alpha: the lsp help line drops (alpha); a help description may change in any 0.2.x"
+release = "next"
