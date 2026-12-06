@@ -1669,9 +1669,17 @@ def _print_emit_sql_json(
 def _run_project_emit_sql(arguments: Sequence[str]) -> int:
     """Run the explicit project emit-sql mode and write its exact stream bytes."""
 
-    from pietto._project.project_sql_emission_cli import run_project_emit_sql
+    from pietto import _dispatch
+    from pietto._project.project_sql_emission_cli import (
+        native_project_emit_sql,
+        run_project_emit_sql,
+    )
 
-    result = run_project_emit_sql(arguments)
+    dialects = _option_values(arguments, "--dialect")
+    if _dispatch.claimed("project.emit." + (dialects[-1] if dialects else "")):
+        result = native_project_emit_sql(arguments)
+    else:
+        result = run_project_emit_sql(arguments)
     if result.stderr:
         _write_stderr(result.stderr)
     if result.stdout:

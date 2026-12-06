@@ -69,6 +69,13 @@ def claimed(key: str) -> bool:
     return hit
 
 
+def native():
+    """The extension module; call it only for a key that `claimed` returned true for."""
+    build = _native()
+    assert build is not None
+    return build[0]
+
+
 def witness_failures() -> list:
     """Recorded calls of keys this build claims that still ran Python."""
     native = _native()
