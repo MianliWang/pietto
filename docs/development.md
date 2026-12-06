@@ -96,7 +96,7 @@ the release by hand. Before it tags, `--execute` checks two green runs on the
 release commit. Natural CI is the one `push` run of `ci.yml` on `main`, attempt 1,
 with exactly `--ci-jobs` jobs, all successful (43 from CI topology 6). The
 Windows workflow, which holds the native 3.13 context too from topology 6
-(SW-19), runs on no push (PL.140), so once `main` is the release
+(PL.145), runs on no push (PL.140), so once `main` is the release
 commit and its natural CI is green, the operator dispatches it on `main`
 (`gh workflow run windows.yml --ref main`), which triggers CI under the
 release's authorization; `--execute` then needs its one `workflow_dispatch`
@@ -164,7 +164,7 @@ the [native checks](#native-validation) when their input closure changes.
 Natural CI remains the final independent Python 3.12, 3.13 and 3.14 coverage owner:
 `.github/workflows/ci.yml` on each push and pull request, and, from CI topology 5
 (PL.140), its nine Windows jobs in `.github/workflows/windows.yml`, which runs
-each day on `main`'s head and on each release commit; from topology 6 (SW-19)
+each day on `main`'s head and on each release commit; from topology 6 (PL.145)
 that workflow also runs the native 3.13 context.
 The current runtime shards (six per Python) and completion consumers are
 specified by [CI governance](architecture/ci-workload-governance-v1.md); older monolithic

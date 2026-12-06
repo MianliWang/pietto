@@ -107,7 +107,7 @@ checks的结束时间和原生3.13 job的起跑时间，由它决定门控是否
 实测时长）给出均值18.9、p90 19.9，8%超过20分钟（拓扑4为23.1、p90 25.9，96%）；它系统性偏高：拓扑3高0.4（18.1对实测均值17.7），按两次L1
 run各自实测时长回放高1.3与1.35（22.7对21.4，22.1对20.75）。同样回放到拓扑5，两次L1 run都是18.2分钟。模型、回放脚本与数据是lead在Git之外的
 工作记录（w82）。
-拓扑版本为6（owner 2026-12-06，SW-19，与PL.140 (2)、PL.138 (5)的答复同类）：L2起Linux wheel要重编crate链（约8分钟），原生3.13链
+拓扑版本为6（owner 2026-12-06，[PL.145](../decisions.md)，即SW-19，本治理要求的单独拓扑授权，与PL.140 (2)、PL.138 (5)的答复同类）：L2起Linux wheel要重编crate链（约8分钟），原生3.13链
 （wheel、package与七个分片之最、completion、aggregate）使每次push的投影约26分钟。三处改动：(1) 原生3.13 context的九个job（七个分片、
 package与completion，job名、步骤、pin与分片不变）离开每次push与pull request，移入`.github/workflows/windows.yml`，等该workflow自己的
 `Native / wheel linux-x86_64`：它与`ci.yml`的同名job到smoke为止逐字相同，最后一步上传wheel而不跑A/B（分片上的parity harness做同一比较）。

@@ -172,7 +172,7 @@ marks a USER question whose fail-closed default holds.
 | r19's 3.4 DuckDB half, 4.1 and 7.1; S-3; r19's 5.1, 5.2 and 2.5 (b) | USER, default | Overdue under PL.112 or past their latest point, each default holds as the sandbox built it: only the exact qualified DuckDB identity, `duckdbbump` showing whether r19's T10-c is needed; depth limits never above the reference's measured minimum, registered R-CPY; the CLI's text byte-equal at any width; `24:00:00` rejected as 3.13.13 does; the verification law, `tomllib` 1.0 and Teach unchanged until the switch, PL.143 (11) after it | L2–L4 |
 | PL.141 (1), (2) | USER, with the lead's reading | r19's 3.1: until the switch the shell refuses a missing extra as the Python build does, and the Rust drivers sit behind features of the native build that `Cargo.lock` pins, inside its code identity; at the switch the law's wording names no implementation (`90-SW`). r19's 3.5: a cell whose SQL text and receipt digest are identical keeps its qualification, and only the execution families whose driver moved to Rust requalify | L3 |
 | r19's 4.2 | USER, open | Native artifacts in `0.2.x`, by the first `0.2.x` after L1 (default: none) | REL |
-| PL.138 (5); PL.141 (3) | USER, with the lead's reading | The release recipe's four-platform wheels stay off per-push `main` CI, which keeps its 52 jobs with job 2's Linux x86-64 validation wheel: they run each day on `main`'s head and once on the release commit, which publication requires green ([Native CI](#native-ci-and-the-20-minute-line)) | L4 |
+| PL.138 (5); PL.141 (3) | USER, with the lead's reading | The release recipe's four-platform wheels stay off per-push `main` CI, which keeps its jobs, 43 from topology 6 (PL.145), with job 2's Linux x86-64 validation wheel: they run each day on `main`'s head and once on the release commit, which publication requires green ([Native CI](#native-ci-and-the-20-minute-line)) | L4 |
 | PL.142 | USER | Teach takes development work only, within PL.11's one job of at most 40 cores and 4 hours: candidate native wheels, the pinned Rust toolchain with maturin and the public crates, and the corpus comparison's inputs may be uploaded; never part of Gate 2 or CI | L2–L5 |
 | PL.143; PL.144 (6) | USER; ARCH | The `90-SW` sheet's first answers: five KNOWN_DIFFERENCE rows, the native TLS refusals of `postgres_rows` and `mysql_rows`, `VerifiedExport`'s object surface and the code identity's cases 1 and 2, which L3 carries with tests on `main` as reproducers; the digest-pinned `manylinux_2_28` image pulled and run on the host only to build and compare Linux wheels, Gate 2's qualified wheel from L3 among them; `grammar/vocabulary.json` also in the wheel, an alpha surface; `0.4.0` the next breaking release, `0.3.x` keeping `0.2.x`'s rules; no sdist for `0.3.0`; the PACKAGE_ROOT `def` and `relationship` items opened in the first `0.3.x` after `0.3.0` by the package-compilation work package PC, outside Phase90, so that `0.3.0` stays the equivalence switch; after the switch Teach runs its Gate 2 subset on the wheel that Gate 2 built, sent by sha256; one PL.07 reading by the owner before L5's acquisition consolidation | L3–L5 |
 | PL.144 | ARCH; IMPL | The lead's rulings at L2: R-W9-54 and the identity's cases 3 and 4 aligned with the pure build; R-W9-55, path values as `PyStr` by type; the register's MASKED category with RG-0001 and its R-REPAIR rows; stop point 9's reading; rehearsals of the native platform jobs only; a register row's reproducer in the tree; CI installing the built wheel in L4's rehearsal; the generators' names, the test helper over `_PYTHON_ONLY` and the conditions on `project.emit.sqlite` and `project.emit.duckdb` | L2–L4 |
@@ -284,12 +284,18 @@ those of sandbox `78e73021`; the sandbox has since added `pietto-adbc`
   argv, but for `emit-sql --project` and `pietto.compiler`, whose arguments
   the native build parses with its port of argparse. `90-C1` and `90-CP`
   become `main` events only once this batch is green on `main`.
-- **CI.** No new job unless the 20-minute line asks for shards; the native
+- **CI.** Topology 6 (PL.145): jobs 7–14 and 18 run in `windows.yml`,
+  each day and on the release commit, behind its own job 2; no other new
+  job unless the 20-minute line asks for shards. The native
   shards exercise the 15 keys, and the parity harness's native shard runs
   the CLI families. Job 1 also runs `portable_paths` and the two new
-  generation checks; the in-tree A/B runs on the wheels of jobs 3–5, not
-  job 2's, whose comparison the harness's native shard makes; the native
-  caches are keyed by all of `rust/` (PL.144 (4)).
+  generation checks; on each push the in-tree A/B runs on the wheels of
+  jobs 2–5; the native caches are keyed by all of `rust/`, hashed in a
+  step before the build (PL.144 (4)), and date `rust/` back on an exact hit
+  (viii). PL.140's queue-order gate stays under PL.140's rule: from
+  topology 6 it only holds the five jobs back until the Linux wheel and
+  the Rust checks end, and their measured end times decide whether it
+  stays.
 - **Review.** The corpus: the compile corpus's 72,387 cells outside the
   bundle's 674, which L3 claims, `api.compiler`'s 1,348 among them; LSP's
   1,099 and 131; the 43 goldens, the examples and the documentation
@@ -425,12 +431,12 @@ first-party `actions/cache` and `actions/download-artifact`:
 | # | Job | Needs | Does |
 | ---: | --- | --- | --- |
 | 1 | `Native / Rust checks` | — | `cargo fmt --check`, clippy `-D warnings` on every target with the wheel's features from L3, the crate graph and policy; from L2, `portable_paths`, a test of `pietto-cli-core`, and the `--check` of the two generators of Python-derived tables |
-| 2 | `Native / wheel linux-x86_64` | — | `maturin build --release --locked` from hash-pinned tools, a smoke in a clean venv, the wheel as an artifact for jobs 7–14 |
+| 2 | `Native / wheel linux-x86_64` | — | `maturin build --release --locked` from hash-pinned tools, a smoke in a clean venv, the wheel as an artifact for jobs 7–14; from topology 6 `windows.yml`'s own job 2 does this for them, and `ci.yml`'s runs the A/B on the in-tree subset on its wheel instead (PL.145) |
 | 3–5 | `Native / wheel <platform>` on linux-aarch64, macos-arm64 and windows-x86_64 | — | The same on that platform, with no artifact, and from L2 the A/B on the in-tree subset on its wheel (PL.144 (4)); no job needs them |
 | 6, 15–17 | `Native / tests <platform>` on linux-x86_64, linux-aarch64, macos-arm64 and windows-x86_64 | — | `cargo test --locked --workspace` on that platform, without waiting for a wheel |
 | 7–13 | `Native 3.13 /` the seven 3.13 partitions | 2 | The 3.13 partitions on the locked environment with the Linux x86-64 native wheel: the public tests on the native install and, from L2, the parity harness, native against pure |
 | 14 | `Native 3.13 / package` | 2 | Package 3.13's installed checks on the native wheel, with an independent full collection on the native install |
-| 18 | `Native 3.13` | 7–14 | As `Python 3.13` does: the native context's disjoint union equals U, and the fourth runtime summary; the aggregate job needs it |
+| 18 | `Native 3.13` | 7–14 | As `Python 3.13` does: the native context's disjoint union equals U, and the fourth runtime summary; the aggregate job needs it until topology 6 |
 
 The rule (PL.138 (5), as the lead reads it, and (10)). L1 starts with 18
 jobs, not PL.121 (2)'s 17: the planned job 14, package and completion, is
@@ -450,8 +456,8 @@ queue and takes the Windows jobs off the push, and the measurement after
 each landing also decides whether its gate stays. From L4, Windows' release wheel alone
 takes about 47.5 minutes cold and sharding cannot shorten a wheel, so the
 release wheels leave per-push `main` CI (PL.141 (3)): the per-push
-workflow keeps its 52 jobs, job 2's Linux x86-64 validation wheel among
-them, and the release recipe's four wheels run in a workflow of their own
+workflow keeps its jobs, 52 then and 43 from topology 6, job 2's Linux
+x86-64 validation wheel among them, and the release recipe's four wheels run in a workflow of their own
 each day on `main`'s head and once, by `workflow_dispatch`, on the release
 commit, which `scripts/publish_release.py` requires green, as it does
 `windows.yml`'s run. Before L2's push the lanes project a push that changes
@@ -777,7 +783,7 @@ fields 12–14 with stop points 2–5, 10–12 and 16.
 | 25 | Packaging | The second build entry: `[tool.maturin]` beside `uv_build`, `pietto._native`, the marker in RECORD, an abi3 `cp312` wheel with PyO3 `=0.30.1`, Rust 1.100.0 and maturin 1.16.0 by hash, `--locked` everywhere; the pure artifacts change inertly at each landing, so each Gate 2 runs the package checks, and L1 adds the guard that the pure wheel carries no native file; the back end moves to maturin at `90-SW` |
 | 26 | Support matrix | Phase82's matrix governs every `0.2.x`; the four platforms are `0.3.0`'s, qualified only on the frozen matrix; abi3 floor 3.12; validation wheels with runner tags are not publishable; L5's breaking list checks free-threaded installs |
 | 27 | Release | No `0.2.x` carries a native artifact (r19's 4.2 default until answered); `0.3.0` only at L5 with the owner's approval and the `90-SW` decision sheet; a `0.2.x` release commit assembles only `0.2.x` fragments (PL.138 (4)); rollback by a child commit or by removing keys until L5, forward fixes only after `0.3.0` |
-| 28 | Readiness and deferrals | Closed: the freeze, `0.2.3` (PL.137), both recaptures, the Phase82 and Phase83 audits, every question of this Gate 1, the twin of `6e2883f3`, R-W9-52's coverage, L1's test witnesses, the crate-graph tool, the hash pins. Before L1: `landsplit`'s subset rebuilt on `main` and equal; the 18-job candidate rehearsed on `rust-ci/**` (`ci17`); platform candidate v5 green; R-W9-53 landed, so that the native answers after an edited install equal the pure install's (the lead; stop point 16); the sandbox's state rebound; the native toolchain in the host's environment record; the acquisition consolidation reserved; at most 3 open R-LAG rows. Deferred with owners and latest points: r19's 4.2 (the owner, the first `0.2.x` after L1); the linux-aarch64 SQLite check (the lead, before L3); the `90-SW` decision sheet's other items (the owner, before the `90-SW` landing); Stage 2's total (the owner, after the two-week report); r19's 2.7b (Phase86's Gate 1), 2.7c (MC2's opening Gate 1), the process for Phases 84, 87, 88 and 89 (Phase84's Gate 0); the ten-slowest profile owed by Phases 82 and 83 (after the owner's PL.07 reading, at the latest L5's acquisition consolidation). Answered on 2026-12-05: r19's 3.1 and 3.5 and the release wheels (PL.141); the `90-SW` sheet's SW-03, SW-04 (iii), SW-07 with the PACKAGE_ROOT `def` and `relationship` items' review, SW-09, SW-10, SW-13, SW-14, SW-16, SW-17 and SW-23 (PL.143) |
+| 28 | Readiness and deferrals | Closed: the freeze, `0.2.3` (PL.137), both recaptures, the Phase82 and Phase83 audits, every question of this Gate 1, the twin of `6e2883f3`, R-W9-52's coverage, L1's test witnesses, the crate-graph tool, the hash pins. Before L1: `landsplit`'s subset rebuilt on `main` and equal; the 18-job candidate rehearsed on `rust-ci/**` (`ci17`); platform candidate v5 green; R-W9-53 landed, so that the native answers after an edited install equal the pure install's (the lead; stop point 16); the sandbox's state rebound; the native toolchain in the host's environment record; the acquisition consolidation reserved; at most 3 open R-LAG rows. Deferred with owners and latest points: r19's 4.2 (the owner, the first `0.2.x` after L1); the linux-aarch64 SQLite check (the lead, before L3); the `90-SW` decision sheet's other items (the owner, before the `90-SW` landing); Stage 2's total (the owner, after the two-week report); r19's 2.7b (Phase86's Gate 1), 2.7c (MC2's opening Gate 1), the process for Phases 84, 87, 88 and 89 (Phase84's Gate 0); the ten-slowest profile owed by Phases 82 and 83 (after the owner's PL.07 reading, at the latest L5's acquisition consolidation). Answered on 2026-12-05: r19's 3.1 and 3.5 and the release wheels (PL.141); the `90-SW` sheet's SW-03, SW-04 (iii), SW-07 with the PACKAGE_ROOT `def` and `relationship` items' review, SW-09, SW-10, SW-13, SW-14, SW-16, SW-17 and SW-23 (PL.143); on 2026-12-06: SW-19, CI topology 6 (PL.145) |
 | 29 | Slice route | L1 → L2 → midpoint → L3 → L4 → the owner's approval → L5, each landing one batch with one commit per slice; L2 and L3 may be rehearsed on `rust-ci/**` while the previous landing waits for its CI. Non-goals: field 2's |
 | 30 | Repair and stop | P90 under PL.15 through L4; Stage 2's D300,000 hard and separate; [Stop points](#stop-points); a failed Gate 2 repaired and run again on the new tree; a failed natural CI kept and repaired in a child; a platform-only failure reproduced on `rust-ci/**` first; every failed run kept and counted |
 
