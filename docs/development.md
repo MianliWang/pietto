@@ -350,31 +350,36 @@ they mirror (PL.144 (9)).
 Their input closure is `rust/`; the second build entry, with
 `ci/maturin-requirements.txt` and the root `rust-toolchain.toml`;
 `src/pietto/**/*.py`, which the native build hashes into its code identity;
-and the checks' own tools, `scripts/crate_graph.py`,
+the root `.gitignore`, which maturin's walk of `src/pietto` honours, and the
+root's `.cargo/`, `rustfmt.toml` and `.rustfmt.toml`, which cargo and
+`rustfmt` would read; the checks' own tools, `scripts/crate_graph.py`,
 `scripts/privacy_scan.py`, `scripts/dump_parse.py`,
 `scripts/gen_parser_tables.py`, `scripts/gen_capability_tables.py` and
-`scripts/gen_portable_records.py`. As the generated, golden and package checks
-do, they join the one authoritative validation on the integration host, with
-the Rust toolchain that `rust-toolchain.toml` pins and a C/C++ compiler,
-whenever a candidate changes that closure, whether it is a landing, a Python
-repair or a `0.2.x` release batch; a candidate that changes nothing in it runs
-none of them. Natural CI runs every native check but the privacy scan, plus
-every crate's tests on four platforms and the 3.13 partitions on the Linux
-x86-64 native wheel, the latter in `windows.yml` from topology 6, and from L2
-the parity harness on those native shards and the in-tree comparison on each
-platform's native wheel.
+`scripts/gen_portable_records.py`; and, from L2, the full-corpus comparison's
+divergence register, `tests/conformance/register.toml`. As the generated,
+golden and package checks do, they join the one authoritative validation on
+the integration host, with the Rust toolchain that `rust-toolchain.toml` pins
+and a C/C++ compiler, whenever a candidate's tree differs in that closure from
+its base, the published `main` it builds on, whether it is a landing, a Python
+repair or a `0.2.x` release batch; a base that does not resolve counts as a
+difference, and a candidate that changes nothing in it runs none of them.
+Natural CI runs every native check but the privacy scan, plus every crate's
+tests on four platforms and the 3.13 partitions on the Linux x86-64 native
+wheel, the latter in `windows.yml` from topology 6, and from L2 the parity
+harness on those native shards and the in-tree comparison on each platform's
+native wheel.
 
-From L2 a landing's Gate 2 also runs the full-corpus comparison on the
-host, with the Rust stage's sandbox pools paused: the candidate's native
-wheel, installed in a clean environment of CPython 3.13.13 with every call
-traced to its route key, must give the stored bytes of `0.2.3` on every
-corpus cell outside the candidate's divergence register,
-`tests/conformance/register.toml`, and each key that the wheel claims must
-have run natively
+From L2 each Gate 2 that runs the native checks, and no other, also runs the
+full-corpus comparison on the host, with the Rust stage's sandbox pools
+paused: the candidate's native wheel, installed in a clean environment of
+CPython 3.13.13 with every call traced to its route key, must give the stored
+bytes of `0.2.3` on every corpus cell outside the candidate's divergence
+register, `tests/conformance/register.toml`, and each key that the wheel
+claims must have run natively
 ([Phase90 route](phases/phase-90/route.md#batches-and-pushes)); an
-unregistered difference fails the Gate 2. The comparison's tool and the
-stored bytes come from the sandbox at a commit that the Gate 2 records,
-and a local change to them there fails the comparison.
+unregistered difference fails the Gate 2. The comparison's tool and the stored
+bytes come from the sandbox at a commit that the Gate 2 records, and a local
+change to them there fails the comparison.
 
 The crate graph layers the crates: base crates depend only on base crates,
 compile crates also on compile crates, runtime crates also on runtime crates,

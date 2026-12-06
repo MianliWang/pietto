@@ -19,7 +19,8 @@ Its Gate 1 is the owner's answers already given, which the
 [Gate 1 record](#gate-1-record) cites by their rows, the owner's answers
 of 2026-12-04 that PL.138 records, the lead's rulings and readings that
 PL.139 records, the owner's answers of 2026-12-05 and 2026-12-06 and the
-lead's rulings at L2 that PL.141–PL.145 record, and the decisions this route marks lead.
+lead's rulings at L2 that PL.141–PL.145 record, the lead's record after
+L2's landing that PL.146 holds, and the decisions this route marks lead.
 The start pack (the start gate, the Gate 0 prefill, the Gate 1 decisions
 and dialogs, the landing plan and the risk register), the sandbox's
 records and the lead's records are owner-held working records outside
@@ -139,7 +140,8 @@ release wheels leave per-push `main` CI on 2026-12-05 (PL.141), with the
 `90-SW` decision sheet's items that could be asked that day (PL.143),
 and r19's 4.2 stays open; PL.142 widens Teach's development work, and
 PL.144 records the lead's rulings while L2 was prepared; PL.145 takes the
-native 3.13 context off every push. The rows below
+native 3.13 context off every push, and PL.146 removes PL.140's
+queue-order gate after L2's measurement. The rows below
 that cite them are DERIVED_MECHANICAL from those rows. A class names
 `AGENTS.md`'s classes: USER for USER_DECISION_REQUIRED, ARCH for
 ARCHITECTURE_DECISION and IMPL for IMPLEMENTATION_FREEDOM; "default"
@@ -160,7 +162,7 @@ marks a USER question whose fail-closed default holds.
 | PL.121 (4) | USER | The hand-written parser stays, with an oracle generated from `Pietto.g4` as a development and CI gate; `AGENTS.md`'s generated-parser rule gains its sentence with L1 | L1 |
 | PL.123; PL.138 (8); PL.139 (5) | USER | The Rust build's `QUALIFIED_SQLITE`: its own SQLite 3.53.1, the aligned options and the real `COMPILER=` of the release recipe's linux-x86_64 build, qualified by a campaign with receipts before L3; the engine-identity fields masked and registered; Python's table unchanged; the per-target list withdrawn | L3, L4 |
 | PL.128 | USER | CI topology v3, the 43-job baseline against which the native CI is measured | L1 |
-| PL.140 | USER, with the lead's reading | CI topology 5 after L1's 21.4 and 20.75 minutes: the nine Windows jobs off every push, in a workflow run each day and on each release commit, which `scripts/publish_release.py` requires green; the three `Compiler` jobs and the two target jobs wait, for queue order only, for the Linux wheel and the Rust checks; each landing's measurement decides whether that gate stays ([Native CI](#native-ci-and-the-20-minute-line)) | L1–L4 |
+| PL.140; PL.146 | USER, with the lead's reading; ARCH | CI topology 5 after L1's 21.4 and 20.75 minutes: the nine Windows jobs off every push, in a workflow run each day and on each release commit, which `scripts/publish_release.py` requires green; the three `Compiler` jobs and the two target jobs waited, for queue order only, for the Linux wheel and the Rust checks until L2's natural CI measured the gate's precondition gone and the lead removed it (PL.146) ([Native CI](#native-ci-and-the-20-minute-line)) | L1–L4 |
 | PL.138 (1); PL.139 (3) | USER; IMPL | The two-SQLite guard, fail closed where the overlap is detectable and documented where it is not, with R-W9-43's detail words; no Pietto path in a native install opens a store, sink or `sqlite_file` database through `sqlite3` | L3 |
 | PL.138 (2) | USER | `0.3.0`'s interop: checks and refusals in Rust, the data through PyArrow; landing patch 0015 | L3 |
 | PL.138 (3) | USER | `postgres_adbc` through the C++ driver of the user's PyPI package, loaded by Rust through ADBC's C interface; an exception to "the drivers move to Rust"; the code identity covers the driver library | L3 |
@@ -292,10 +294,9 @@ those of sandbox `78e73021`; the sandbox has since added `pietto-adbc`
   generation checks; on each push the in-tree A/B runs on the wheels of
   jobs 2–5; the native caches are keyed by all of `rust/`, hashed in a
   step before the build (PL.144 (4)), and date `rust/` back on an exact hit
-  (viii). PL.140's queue-order gate stays under PL.140's rule: from
-  topology 6 it only holds the five jobs back until the Linux wheel and
-  the Rust checks end, and their measured end times decide whether it
-  stays.
+  (viii). L2's natural CI measured the Linux wheel ending after the Rust
+  checks, so the lead removed PL.140's queue-order gate in a repair child
+  (PL.146).
 - **Review.** The corpus: the compile corpus's 72,387 cells outside the
   bundle's 674, which L3 claims, `api.compiler`'s 1,348 among them; LSP's
   1,099 and 131; the 43 goldens, the examples and the documentation
@@ -451,9 +452,9 @@ from the start, tests that do not wait for a wheel and a cache keyed by
 and, once L3 brings the heavy
 differential tests, optimization for them. Each split revises the count again; the measured wall
 is reported after each landing. Where a queue rather than a job sets the
-wall, as at L1, no split reaches it: PL.140's topology 5 below orders the
-queue and takes the Windows jobs off the push, and the measurement after
-each landing also decides whether its gate stays. From L4, Windows' release wheel alone
+wall, as at L1, no split reaches it: PL.140's topology 5 below ordered the
+queue and took the Windows jobs off the push, and the measurement after
+L2 removed its gate (PL.146). From L4, Windows' release wheel alone
 takes about 47.5 minutes cold and sharding cannot shorten a wheel, so the
 release wheels leave per-push `main` CI (PL.141 (3)): the per-push
 workflow keeps its jobs, 52 then and 43 from topology 6, job 2's Linux
@@ -518,7 +519,17 @@ once the wheel ended after them. Each
 landing's natural CI re-measures both end times and the native 3.13 jobs'
 starts, and that measurement decides whether the gate stays: where the
 precondition no longer holds, the lead removes the gate in a repair child
-and reports it to the owner.
+and reports it to the owner. L2's natural CI `47622727457` measured it
+gone: the Rust checks ended at 07:36:00 and the wheel at 07:36:38, 38
+seconds later (in rehearsal `47615850056` of a push that leaves `rust/`
+alone, 2.7 against 3.1 minutes), and from topology 6 no native 3.13 job
+is left to queue, so the gate only started the five jobs at 07:36:40.
+The lead removed it in a repair child (PL.146): the five jobs again need
+no job, as before PL.140, and a run starts 39 of its 43 jobs at once.
+Replaying that run's own job durations with the five jobs starting with
+the run gives the same 18.0 minutes, an estimate, set by
+`Runtime 3.12 / general-runtime-2`, `Python 3.12` and the aggregate,
+with the five jobs ending by 4.7 minutes instead of 16.6.
 
 The expected wall. A FIFO model of the queue on 40 slots, fed with the
 measured durations of the six green topology-3 runs, of both L1 runs and of
@@ -589,13 +600,13 @@ The workflow scripts carry these.
 9. After a landing `main`'s natural CI passes 20 minutes: the lead shards
    before the next landing; if sharding cannot bring it back, because a
    wheel or the queue sets the wall, the lead reports to the owner;
-   release wheels stay off per-push `main` CI (PL.141 (3)). After each
-   landing the measured Linux wheel and Rust checks decide whether
-   PL.140's queue-order gate stays. L1 satisfies it with topology 5
-   (natural CI `47496834917`, 18.7 minutes); before L2's push the owner
-   was asked on the lanes' projection (PL.144 (4)) and answered with
-   topology 6 (PL.145); where L2's rehearsal or natural CI still measures
-   over 20 minutes, the lead asks the owner again.
+   release wheels stay off per-push `main` CI (PL.141 (3)). L1 satisfies
+   it with topology 5 (natural CI `47496834917`, 18.7 minutes); before
+   L2's push the owner was asked on the lanes' projection (PL.144 (4)) and
+   answered with topology 6 (PL.145); where L2's rehearsal or natural CI
+   still measures over 20 minutes, the lead asks the owner again. L2's
+   measured Linux wheel and Rust checks removed PL.140's queue-order gate
+   (PL.146).
 10. A trust, data-loss or product-semantics question that no row answers,
     such as a crate outside PL.120 (11), a new public refusal or a
     register row other than a masked identity field or a registered
@@ -628,7 +639,7 @@ and the qualified identity on the release recipe's wheel (R3, R17).
 | R4 | `winapi-util` 0.1.11 (Unlicense OR MIT, taken as MIT) | Admitted (R-W9-31); dropped by lane `l2supply`, `pietto-winfs` making its one call through `windows-sys`, so neither L2's lock nor L3's holds it | Done | Lead | L2 |
 | R5 | Unpinned build tools | Done in the sandbox (`hashpins`): maturin, ANTLR's runtime and `uv_build` by hash; the native wheel built offline from them | Land with 0001; the rehearsal checks the other platforms' hashes | Lead | L1 |
 | R6 | Wheels not publishable | Validation wheels carry runner tags; `relwheels` drafted the release recipe, recommending `+crt-static` on Windows and r19's 8.1 B, which the owner chose: no sdist (PL.143 (7)); the recipe's two linux-x86_64 replicas byte-identical (run `47547729685`) and its four-platform rehearsal run `47567965169` a success, its macOS check and Windows smoke failing on branch defects since fixed | L4's recipe, off per-push CI and green on the release commit (PL.141 (3)); r19's 8.2 restated on the `90-SW` sheet, its sub-question (iii) answered (PL.143 (4)) | Lead; owner | L4; L5 |
-| R7 | CI wall and concurrency | The 43 jobs took 16.0–19.8 minutes; L1's 61 jobs took 21.4 and 20.75 minutes, set by a queue of 48 jobs against about 40 slots; full `cargo test` 50.6–62.7 minutes and wheels up to 47.5 minutes cold; release wheels kept off every push (PL.141 (3)); after L2 a push that changes `rust/` projected at about 23.5 minutes and every push at about 26 as `ci-l2` stood before topology 6 | The levers from L1, sharding past 20 minutes, the wall reported after each landing; topology 5 (PL.140), 52 jobs per push, expected about 19 minutes; stop point 9, with the owner asked before L2's push where a measurement confirms the projection (PL.144 (4)); topology 6 (PL.145), the owner's answer when asked on the lanes' projection, the native 3.13 context off every push, 43 jobs, projected at 19.0 minutes for a push that changes `rust/` and 18.1 for one that does not | Lead; owner | Each landing; L2's push |
+| R7 | CI wall and concurrency | The 43 jobs took 16.0–19.8 minutes; L1's 61 jobs took 21.4 and 20.75 minutes, set by a queue of 48 jobs against about 40 slots; full `cargo test` 50.6–62.7 minutes and wheels up to 47.5 minutes cold; release wheels kept off every push (PL.141 (3)); after L2 a push that changes `rust/` projected at about 23.5 minutes and every push at about 26 as `ci-l2` stood before topology 6; L2's 43 jobs took 18.0 minutes (`47622727457`), the Linux wheel ending 38 seconds after the Rust checks | The levers from L1, sharding past 20 minutes, the wall reported after each landing; topology 5 (PL.140), 52 jobs per push, expected about 19 minutes; stop point 9, with the owner asked before L2's push where a measurement confirms the projection (PL.144 (4)); topology 6 (PL.145), the owner's answer when asked on the lanes' projection, the native 3.13 context off every push, 43 jobs, projected at 19.0 minutes for a push that changes `rust/` and 18.1 for one that does not; PL.140's queue-order gate removed after L2's measurement (PL.146), 39 of the 43 jobs starting at once | Lead; owner | Each landing; L2's push |
 | R8 | Sandbox-only test data | None left in L1's crates (`l1tests`); the L2 and L3 classes listed; two product tables and a test pin the host's `COMPILER=gcc-15.2.0` | Move data in tree, give gated tests a pinned oracle, or delete them, before each crate lands; PL.138 (8)'s identity replaces the host pin | Sandbox lanes | L2; L3 |
 | R9 | Candidate drift | The series' base is still `191f0eed`, its wheel named 0.2.2, and is to move to the Gate 0 head; the twin of `6e2883f3` done | Rebuild on `main` from the series and one snapshot before each Gate 2; stop point 3 | Integrator; lead | Each landing |
 | R10 | Public exposure and size | `rust/` about 226 MB unpacked at `78e73021`, most of it fixtures; earlier scrubs found host paths | A privacy scan in every landing's Gate 2; fixtures land per landing | Lead | Each landing |

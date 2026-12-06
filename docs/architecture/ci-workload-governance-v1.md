@@ -42,14 +42,13 @@ placement以`shards`列出目标；列出多个shard时，可选的`whole_files`
 不在列表中的文件仍可分在多个job，每个job内仍按loadfile；有acquisition group的需求只能有一个shard，
 旧单值`shard`字段拒绝。改`whole_files`即改policy身份，health把前后样本作为policy差异呈现。
 
-托管CI每job资源选择≤4workers，无嵌套池。package/runtime/qualified不needs任何job；compiler与targets自拓扑5起只为排队顺序needs原生job（见拓扑5一段）。
+托管CI每job资源选择≤4workers，无嵌套池。compiler/package/runtime/targets/qualified不needs任何job（compiler与targets在拓扑5与6曾只为排队顺序needs原生job，PL.146移除，见拓扑6一段）。
 每次push与pull request的纯job共34个realized jobs（CPython 3.12、3.13、3.14各一个
 `Compiler` job（lock/Ruff/双Pyright、generated、golden与独立full collection）、一个`Package` job（installed smoke、interop、Arrow readiness与
 installed product）、七个runtime分片与一个completion job，加两个target job与target aggregate，PL.50 Q2 A；再加`Qualified 3.13`，PL.108）；
 每个Python的三个Windows分片自拓扑5起在独立的Windows workflow中（下表）。
 保留三个Python completion contexts与strict target aggregate：completion needs该Python的Compiler、Package与runtime jobs，两个checks job都成功
-才把checks status记为success。拓扑6的run先同时启动34个job（25个纯job与9个原生Rust job），Linux wheel与
-`Native / Rust checks`都结束时放出排队顺序门控的5个job，至多39个，在账户的40个并发托管job之内（2026-11-30三个PR run重叠时实测
+才把checks status记为success。拓扑6的run同时启动39个job（30个纯job与9个原生Rust job），在账户的40个并发托管job之内（2026-11-30三个PR run重叠时实测
 同时运行的上限为40）；runtime分片数上限`MAX_RUNTIME_SHARDS`为7即由此而来，再加job会排队而不是缩短wall time（拓扑4的实测见下文）。
 plan与emission两个portability family因此合用一个load分片：六个standalone节点在4个worker上两轮跑完，仍短于最长的general-runtime分片。
 aggregate必须等三个completion：它的verdict要求三者与两个target都成功，health还要读三份completion summary；它自身约1分钟。
@@ -101,8 +100,8 @@ setup/call/teardown秒数之和）最大的单元，未估计文件保持xdist�
 natural CI为52个job。(2) 三个`Compiler`与两个target job needs `Native / wheel linux-x86_64`与`Native / Rust checks`，`if: ${{ !cancelled() }}`，
 不论其结果，只为排队顺序：原生3.13 job在wheel结束时入队，排在这5个之前。(2)的前提是Linux wheel比Rust checks早约1分钟或更多结束（L1时
 0.55–0.8对1.73–1.8分钟）；wheel与之同时或更晚结束时，52个job的布局里门控不再有收益；在61个job的布局里，wheel比之更晚结束时门控还更差。每次landing的natural CI重新测量wheel与Rust
-checks的结束时间和原生3.13 job的起跑时间，由它决定门控是否保留：前提不再成立时，lead在repair child中移除门控并报告owner。health成本：
-这5个job的路径以wheel与Rust checks之较晚者开头；Windows job不再是必需job，也不进成本。之前的run多九个Windows job，成本不完整，history在有
+checks的结束时间和原生3.13 job的起跑时间，由它决定门控是否保留：前提不再成立时，lead在repair child中移除门控并报告owner（L2之后由PL.146移除，见拓扑6一段）。health成本：
+这5个job的路径以wheel与Rust checks之较晚者开头（门控移除后从run开始）；Windows job不再是必需job，也不进成本。之前的run多九个Windows job，成本不完整，history在有
 三次拓扑5的run之前保持INSUFFICIENT_EVIDENCE。预期wall：一个FIFO排队模型（40个位置，抽取6次拓扑3绿run、两次L1 run与rehearsal 47475658159的
 实测时长）给出均值18.9、p90 19.9，8%超过20分钟（拓扑4为23.1、p90 25.9，96%）；它系统性偏高：拓扑3高0.4（18.1对实测均值17.7），按两次L1
 run各自实测时长回放高1.3与1.35（22.7对21.4，22.1对20.75）。同样回放到拓扑5，两次L1 run都是18.2分钟。模型、回放脚本与数据是lead在Git之外的
@@ -119,7 +118,14 @@ needs原生completion，workflow health只读三个Python的summary（上限4MiB
 (3) Linux wheel job在smoke之后重新跑in-tree A/B，与另三个平台相同。health成本：原生completion链不再是路径；之前的run多九个原生3.13
 job，成本不完整，history在有三次拓扑6的run之前保持INSUFFICIENT_EVIDENCE。预期wall（同一模型，L2的原生job时长在runner实测前是估计）：
 改`rust/`的push p50 19.0，3%超过20分钟，由`Native / tests macos-arm64`的估计19分钟定（乘1.2即22.8）；不改`rust/`的push p50 18.1，
-2%超过20分钟，由纯路径定；门控与job 2的A/B各自对两者的影响都在0.1分钟以内。门控按PL.140的规则保留：拓扑6起它只让这5个job等到Linux wheel与Rust checks结束，由二者实测的结束时间决定它是否保留。
+2%超过20分钟，由纯路径定；门控与job 2的A/B各自对两者的影响都在0.1分钟以内。门控按PL.140的规则由L2的natural CI决定，lead在repair child中移除（[PL.146](../decisions.md)，lead）：run 47622727457（43个job全绿，18.0分钟）实测
+`Native / Rust checks` 07:24:42–07:36:00、`Native / wheel linux-x86_64` 07:24:43–07:36:38，wheel晚38秒结束，而不是早约1分钟或更多；不改`rust/`的
+rehearsal 47615850056为2.7对3.1分钟，也是wheel更晚；拓扑6起per-push没有原生3.13 job，门控无可排序，只让这5个job在07:36:40才起跑。
+移除后三个`Compiler`与两个target job恢复PL.140之前的写法，不needs任何job，run同时启动39个job；health成本中它们的路径从run开始，
+`Native / Rust checks`自成一条路径。拓扑版本仍为6：拓扑版本标记分区或job集合的变化（之前的run分区不同或成本不完整），而43个job、分区、
+coverage与health的job清单都不变，history的成本仍完整可比。估计（不是实测）：按47622727457各job的实测时长回放，这5个job与其余job同时起跑，
+wall仍为18.0分钟，由`Runtime 3.12 / general-runtime-2`、`Python 3.12`与aggregate定，同时运行至多39个job；这5个job在run开始后4.7分钟内结束（实测为16.6分钟），
+距aggregate起跑的余量由0.6分钟变为约12.5分钟。
 
 ## managed locality与观察
 

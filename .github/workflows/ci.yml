@@ -12,14 +12,6 @@ permissions:
 jobs:
   checks_twelve:
     name: Compiler 3.12
-    # Queue order only (topology 5, PL.140): queued once the Linux wheel and
-    # the Rust checks end, whatever their result. From topology 6 (PL.145)
-    # this workflow has no native 3.13 jobs, so the gate only holds these five
-    # jobs back until then, at most 39 jobs running at once; it stays until a
-    # landing's natural CI measures the wheel's and the Rust checks' end times
-    # and decides under PL.140's rule (Phase90 route, Native CI).
-    needs: [native_wheel_linux, native_checks]
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -445,9 +437,6 @@ jobs:
 
   checks_thirteen:
     name: Compiler 3.13
-    # Queue order only, as for Compiler 3.12.
-    needs: [native_wheel_linux, native_checks]
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -873,9 +862,6 @@ jobs:
 
   checks_fourteen:
     name: Compiler 3.14
-    # Queue order only, as for Compiler 3.12.
-    needs: [native_wheel_linux, native_checks]
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -1710,9 +1696,6 @@ jobs:
 
   target_conformance:
     name: Target ${{ matrix.target }}
-    # Queue order only, as for Compiler 3.12.
-    needs: [native_wheel_linux, native_checks]
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:

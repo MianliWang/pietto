@@ -40,10 +40,8 @@ MAX_WORKFLOW_HEALTH_BYTES = (len(PYTHONS) + 1) * MAX_HEALTH_BYTES
 # Natural CI's job on uv's CPython 3.13.13 under the qualified classes
 # (PL.108); it needs no job and no job needs it.
 QUALIFIED_JOB = "Qualified 3.13"
-# One hosted job per runtime shard and Python: with this ceiling a run starts 34
-# jobs at once, 25 pure and 9 native, and runs at most 39 once the Linux wheel
-# and the Rust checks release the Compiler and target jobs, within the account's
-# 40 concurrent jobs.
+# One hosted job per runtime shard and Python: with this ceiling a run starts 39
+# jobs at once, 30 pure and 9 native, within the account's 40 concurrent jobs.
 MAX_RUNTIME_SHARDS = 7
 KINDS = ("shared-acquisition", "process-portability", "general-runtime")
 
@@ -1512,30 +1510,22 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
     )
     critical = None
     if complete:
-        # The Compiler and target jobs wait, for queue order only, for the Linux
-        # wheel and the Rust checks.
-        gate = max(
-            durations["Native / wheel linux-x86_64"], durations["Native / Rust checks"]
-        )
         branches = [
             max(
-                gate + durations[f"Compiler {p}"],
+                durations[f"Compiler {p}"],
                 durations[f"Package {p}"],
                 *(durations[f"Runtime {p} / {s['id']}"] for s in policy["shards"]),
             )
             + durations["Python " + p]
             for p in PYTHONS
         ]
-        # The qualified and native jobs are needed by none: paths of their own
-        # (the Linux wheel and the Rust checks also lie on the gated paths).
+        # The qualified and native jobs need nothing and nothing needs them:
+        # paths of their own.
         critical = max(
-            max(
-                *branches,
-                gate + durations["Target postgres"],
-                gate + durations["Target mysql"],
-            )
+            max(*branches, durations["Target postgres"], durations["Target mysql"])
             + durations["Target conformance aggregate"],
             durations[QUALIFIED_JOB],
+            durations["Native / Rust checks"],
             *(
                 durations[f"Native / {job} {p}"]
                 for job in ("wheel", "tests")

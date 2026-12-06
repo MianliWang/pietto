@@ -1192,8 +1192,8 @@ def test_cost_needs_the_qualified_job_as_a_path_of_its_own():
     cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 9)], ci.POLICY)
     assert cost["complete"] and cost["longest_dependency_path_job_seconds"] == 540
     cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0)], ci.POLICY)
-    # The gated paths start with the Linux wheel and the Rust checks: four jobs.
-    assert cost["longest_dependency_path_job_seconds"] == 240
+    # A Python's path is three jobs: one it needs, its completion, the aggregate.
+    assert cost["longest_dependency_path_job_seconds"] == 180
     # A run of topology 4, with a Windows job, is not a run of this topology.
     windows = job("Windows 3.13 / sql-h-z", 1)
     cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0), windows], ci.POLICY)
@@ -1202,12 +1202,11 @@ def test_cost_needs_the_qualified_job_as_a_path_of_its_own():
     for minutes, path in (
         # A package job is on its Python's path to the aggregate.
         ({"Package 3.13": 6}, 480),
-        # The Compiler and target jobs start, for queue order only, once the
-        # Linux wheel and the Rust checks have ended: the later leads their path.
-        ({"Compiler 3.13": 7, checks: 2}, 660),
-        ({"Compiler 3.12": 7, wheel: 3}, 720),
-        ({"Target mysql": 7, checks: 2}, 600),
-        ({"Target postgres": 7, wheel: 3, checks: 2}, 660),
+        # The Compiler and target jobs need no job (PL.146), and the Rust checks
+        # and the Linux wheel are paths of their own.
+        ({"Compiler 3.13": 7, checks: 2}, 540),
+        ({"Target mysql": 7, wheel: 3}, 480),
+        ({checks: 12}, 720),
     ):
         jobs = [job(name, minutes.get(name, 1)) for name in names]
         cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0)], ci.POLICY)

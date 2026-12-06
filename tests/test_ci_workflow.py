@@ -147,33 +147,22 @@ def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
         assert "include:" not in runtime and "exclude:" not in runtime
     # Three seven-way runtime matrices and the two-target matrix: 34 pure jobs
     # once topology 5 took the nine Windows jobs off the push, and the 9 native
-    # Rust jobs that topology 6 left on it. The completions and the aggregate wait
-    # for their jobs, and the Compiler and target jobs, for queue order only, for
-    # the Linux wheel and the Rust checks: a run starts 34 jobs at once.
+    # Rust jobs that topology 6 left on it. Only the completions and the
+    # aggregate wait for their jobs: a run starts 39 jobs at once, within the
+    # account's 40 concurrent hosted jobs, so no job waits for queue order
+    # (PL.146).
     realized = _realized_job_names(workflow)
     assert sorted(realized) == sorted(ci.workloads.natural_jobs(ci.POLICY))
     assert len(realized) == 43
     waiting = [job for job in EXPECTED_JOBS if "\n    needs: " in _job(workflow, job)]
-    assert len(_realized_job_names(workflow, waiting)) == 9
-    assert len(realized) - 9 == 34
-    gate = (
-        "\n    needs: [native_wheel_linux, native_checks]\n"
-        "    if: ${{ !cancelled() }}\n"
-    )
-    queued = [job for job in EXPECTED_JOBS if gate in _job(workflow, job)]
-    assert queued == [
-        "checks_twelve",
-        "checks_thirteen",
-        "checks_fourteen",
-        "target_conformance",
+    assert waiting == [
+        "python_twelve",
+        "python_thirteen",
+        "python_fourteen",
+        "target_conformance_aggregate",
     ]
-    assert _realized_job_names(workflow, queued) == [
-        "Compiler 3.12",
-        "Compiler 3.13",
-        "Compiler 3.14",
-        "Target postgres",
-        "Target mysql",
-    ]
+    assert len(realized) - len(_realized_job_names(workflow, waiting)) == 39
+    assert "cancelled()" not in workflow
 
 
 def test_native_jobs_install_the_toolchain_the_repository_pins() -> None:
