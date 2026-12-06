@@ -453,7 +453,14 @@ implementation gives meaning: `parser_api`'s AST objects,
 `pietto.ir` exports and `pietto.sql.emit_postgres_sql` over IR objects;
 every other breaking item, Nullability v2 and the optimizer's default among
 them, waits for the next breaking release. The extension's sync script then
-reads a vocabulary export, which 90G delivers.
+reads a vocabulary export, which 90G delivers in the repository and, as an
+alpha surface, in the wheel (PL.143 (5), (10)).
+
+On 2026-12-05 the owner made `0.4.0` the next breaking release: `0.3.x`
+keeps `0.2.x`'s rules, the work of Phases 84–89 may first ship off by
+default in a `0.3.x`, and the last `0.2.x` wheel stays the regression
+reference until `0.4.0`; `0.3.0` publishes wheels only, with no sdist
+(PL.143 (6), (7)).
 
 On 2026-11-29 the owner chose that the stage builds Rust in a sandbox off
 `main` by the flow of Google's `migrate-to-rust` skill (PL.112). There no
@@ -524,6 +531,21 @@ point before the `90-SW` landing on `main`, when the owner approves
 `0.3.0`, and for the breaking items that the switch does not need and the
 optimizer's default as `90-BL`, which lies after `0.3.0` (PL.109, PL.112,
 PL.117).
+
+### Package compilation (PC)
+
+On 2026-12-05 the owner chose to open the `def` and `relationship` import
+and export items of PACKAGE_ROOT modules, which PL.98 (2) kept refused, in
+the first `0.3.x` after `0.3.0`, through the full package compilation, the
+package-compilation work package that PL.98 (2) names, and asked for it
+fast; that `0.3.x` waits for it (PL.143 (8), (9), (13)). The work package
+PC compiles a `schema_version = 4` root's package tree as one project, with
+semantic imports across packages, and reuses the existing checks and SQL
+emission, with no grammar change and no new output member. Its Gate 1
+answers, its rows from PC.01 and its own ledger under PL.15 are recorded
+with its batch. It is built in Rust in the sandbox, on a line of its own
+beside L2–L5 that yields to `0.3.0`'s work, and it reaches `main` as one
+batch, with one Gate 2 and one natural CI, after `0.3.0` is published.
 
 ### Tests and maintenance
 
