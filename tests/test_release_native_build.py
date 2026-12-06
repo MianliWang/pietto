@@ -2,14 +2,18 @@
 
 Each test observes the installed implementation: the pure install's dispatch
 answers python and claims no key, and a native install's extension is the file
-its RECORD lists, claims no key at L1, refuses a second owner and keeps fd 2
-clean after a panic. On either install, an extension that is recorded or present
+its RECORD lists, claims the keys its tree's routes.txt lists, refuses a
+second owner and keeps fd 2 clean after a panic. Each claimed key, reached once
+through its public entry, runs the installed implementation. On either install, an extension that is recorded or present
 but cannot load refuses the dispatch and the code identity: nothing falls back.
 """
 
 from __future__ import annotations
 
+import contextlib
 import csv
+import io
+import json
 from importlib.machinery import EXTENSION_SUFFIXES
 from importlib.metadata import distribution
 from importlib.util import find_spec
@@ -19,9 +23,21 @@ import shutil
 import subprocess
 import sys
 
-from pietto import _dispatch
+import _pietto_project_explain_runtime as explain_runtime
+import _pietto_sql_emission as emission
+import pietto
+from pietto import _dispatch, cli, compiler
 
 PACKAGE = Path(_dispatch.__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
+# The keys a build of this tree claims: a native install has exactly these.
+ROUTES = frozenset(
+    line
+    for line in (ROOT / "rust/crates/pietto-native/routes.txt")
+    .read_text(encoding="utf-8")
+    .splitlines()
+    if line and not line.startswith("#")
+)
 CHILD = """import sys
 sys.path.insert(0, sys.argv[1])
 from pietto import _dispatch
@@ -70,7 +86,7 @@ def _copy(tmp_path: Path, *recorded: str) -> Path:
     return site
 
 
-def test_the_installed_artifact_names_its_implementation_and_claims_no_key():
+def test_the_installed_artifact_names_its_implementation_and_its_claimed_keys():
     record = distribution("pietto").read_text("RECORD") or ""
     native = sorted(
         row[0]
@@ -89,7 +105,7 @@ def test_the_installed_artifact_names_its_implementation_and_claims_no_key():
     # The loaded extension and the implementation marker are the RECORD's files.
     assert Path(file).resolve().parent == PACKAGE
     assert native == sorted(("pietto/_native.marker", "pietto/" + Path(file).name))
-    assert routes == frozenset() and extension.routes() == []
+    assert routes == ROUTES and extension.routes() == sorted(ROUTES)
 
 
 def test_an_extension_that_cannot_load_refuses_and_nothing_falls_back(tmp_path):
@@ -166,3 +182,170 @@ def test_a_panic_in_the_extension_leaves_fd_2_clean():
             done.stdout.decode().splitlines()
             == ["PanicException pietto-native panic witness"] * 2
         )
+
+
+SOURCE = """shape Row:
+    id: Int
+source rows: Row = postgres.table("t")
+query result:
+    from rows
+    select:
+        id
+"""
+LSP = """import json, sys
+sys.path.insert(0, sys.argv[1])
+from pietto import _dispatch
+from pietto.cli import main
+_dispatch._TRACE = []
+main(["lsp"])
+print(json.dumps(_dispatch._TRACE), file=sys.stderr)
+"""
+EXIT = b'{"jsonrpc":"2.0","method":"exit"}'
+
+
+def _entries(tmp_path: Path) -> dict[str, list[str]]:
+    """One `pietto` command per CLI route key, each reaching its seam once."""
+    one = tmp_path / "one.pietto"
+    one.write_text(SOURCE, encoding="utf-8")
+    columns = tmp_path / "columns"
+    columns.mkdir()
+    (columns / "pietto.toml").write_text(emission.CONFIG, encoding="utf-8")
+    (columns / "main.pietto").write_text(SOURCE, encoding="utf-8")
+    schema3 = explain_runtime._write_project(
+        tmp_path, explain_runtime._schema3_extension_manifest(), targets=True
+    )
+    entries = {
+        "file.check": ["check", str(one)],
+        "file.explain": ["explain", str(one)],
+        "file.fmt": ["fmt", str(one)],
+        "file.migrate": ["migrate", str(one)],
+        "project.check.check": ["check", "--project", str(columns)],
+        "project.check.fmt": ["fmt", "--project", str(columns), "--check"],
+        "project.check.relation-columns": ["explain", "--project", str(columns)],
+        "project.emit.explain": ["explain", "--project", str(schema3)],
+    }
+    for dialect in ("mysql", "postgres", "sqlite"):
+        entries["file.emit-sql." + dialect] = [
+            "emit-sql",
+            str(one),
+            "--dialect",
+            dialect,
+        ]
+    for dialect in ("mysql", "postgres"):
+        item = emission.fixture(dialect)
+        root = tmp_path / dialect
+        root.mkdir()
+        (root / "pietto.toml").write_text(emission.CONFIG, encoding="utf-8")
+        for name, text in emission.source_files(item["source"]).items():
+            (root / name).write_text(text, encoding="utf-8")
+        (root / "contract.json").write_text(item["contract"], encoding="utf-8")
+        entries["project.emit." + dialect] = [
+            *("emit-sql", "--project", str(root), "--module", "main.pietto"),
+            *("--kind", "table", "--name", "result", "--dialect", dialect),
+            *("--emission-contract", "contract.json"),
+        ]
+    return entries
+
+
+def test_each_claimed_key_runs_the_installed_implementation(tmp_path, monkeypatch):
+    """Each route key this tree's build claims, reached once through its public
+    entry (the CLI, the compile API, `pietto lsp` reading descriptor 0 in a
+    child), runs native on a native install and Python on a pure one: no claimed
+    key falls back (the activity witness)."""
+    entries = _entries(tmp_path)
+    assert ROUTES <= {*entries, "api.compiler", "api.lsp"}, (
+        "a claimed key has no witness"
+    )
+    trace: list[tuple[str, str]] = []
+    monkeypatch.setattr(_dispatch, "_TRACE", trace)
+    for arguments in entries.values():
+        with contextlib.redirect_stdout(io.StringIO()):
+            with contextlib.redirect_stderr(io.StringIO()):
+                cli.main(arguments)
+    compiler.compile_sql(
+        tmp_path / "postgres",
+        module="main.pietto",
+        kind="table",
+        name="result",
+        dialect="postgres",
+        emission_contract="contract.json",
+    )
+    assert _dispatch.witness_failures() == []
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            LSP,
+            str(Path(pietto.__file__).resolve().parents[1]),
+        ],
+        input=b"Content-Length: %d\r\n\r\n" % len(EXIT) + EXIT,
+        capture_output=True,
+        check=False,
+    )
+    ran = set(trace)
+    ran |= {(key, how) for key, how in json.loads(child.stderr.splitlines()[-1])}
+    native = _dispatch.implementation() == "native"
+    assert {key for key, how in ran if how == "native"} == (ROUTES if native else set())
+    assert {key for key, _ in ran} >= ROUTES
+
+
+def test_the_compile_api_runs_native_only_for_a_dialect_the_cli_runs_native(
+    tmp_path, monkeypatch
+):
+    """`api.compiler` runs Python for a dialect whose `project.emit.<dialect>` the
+    build does not claim (sqlite and duckdb while they wait, an unknown one), as
+    the CLI does (L2's review, finding R-4)."""
+    ran = []
+    python = compiler.run_project_emit_sql
+
+    def spy(arguments):
+        ran.append(next(item for item in arguments if item.startswith("--dialect=")))
+        return python(arguments)
+
+    monkeypatch.setattr(compiler, "run_project_emit_sql", spy)
+    dialects = ("duckdb", "mysql", "postgres", "sqlite", "unknown")
+    for dialect in dialects:
+        compiler.compile_sql(
+            tmp_path,
+            module="main.pietto",
+            kind="table",
+            name="result",
+            dialect=dialect,
+            emission_contract="contract.json",
+        )
+    native = _dispatch.implementation() == "native" and "api.compiler" in ROUTES
+    assert ran == [
+        "--dialect=" + dialect
+        for dialect in dialects
+        if not (native and "project.emit." + dialect in ROUTES)
+    ]
+
+
+def test_a_terminal_width_past_i64_prints_what_python_prints(
+    tmp_path, monkeypatch, capsysbinary
+):
+    """COLUMNS of 2**63 or more (L2's review, finding R-5): project emit-sql's
+    usage error, help and batch, and the compile API, print on either install
+    what Python prints."""
+    root = _entries(tmp_path)["project.emit.postgres"][2]
+    monkeypatch.setenv("COLUMNS", str(10**20))
+    project = ["emit-sql", "--project", root, "--dialect", "postgres"]
+    runs = (
+        project,
+        [*project, "--help"],
+        [*project, "--all", "--emission-contract", "contract.json"],
+    )
+
+    def printed():
+        texts = [(cli.main(arguments), capsysbinary.readouterr()) for arguments in runs]
+        return texts, compiler.compile_all_sql(
+            root, dialect="postgres", emission_contract="contract.json"
+        )
+
+    current = printed()
+    monkeypatch.setattr(_dispatch, "_PYTHON_ONLY", ROUTES)
+    assert printed() == current
+    assert [code for code, _ in current[0]] == [2, 0, 0]
+    assert current[1].status == "VERIFIED"

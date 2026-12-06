@@ -31,6 +31,7 @@ from _pietto_project_join import (
     _source,
 )
 from _pietto_project_single_match import _asymmetric_source, _limited_source, _request
+from _pietto_cli_python_route import python_route
 
 
 def test_default_authored_compilation_has_no_implicit_single_match(
@@ -615,6 +616,7 @@ def test_real_cli_diagnostic_consumer_renders_private_warning_without_new_option
     capsys: pytest.CaptureFixture[str],
     output_format: str,
 ) -> None:
+    python_route(monkeypatch)
     from pietto import cli
     from pietto._project import project_completed_semantics
     from pietto._project.model import ProjectSemanticResult

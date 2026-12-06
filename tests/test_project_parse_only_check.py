@@ -28,6 +28,7 @@ from pietto.cli import main
 from pietto.errors import Diagnostic, Severity, SourceLocation
 from pietto.parser_api import parse_source
 from pietto.semantic import inline_functions
+from _pietto_cli_python_route import python_route
 
 
 def test_parse_only_project_check_parses_selected_sources_deterministically(
@@ -789,6 +790,7 @@ def test_a_project_check_walks_each_parsed_script_once(
     the pre-admission gate walks it once on its own: operation counts that do
     not depend on the machine. Each script that a normalizer rewrites is
     walked once more, for the readers after it."""
+    python_route(monkeypatch)
     walk = inline_functions._walk
     walked: list[object] = []
     gated: list[object] = []

@@ -15,6 +15,8 @@ import pytest
 import pietto.cli as cli
 from pietto.errors import Diagnostic, Severity, SourceLocation
 from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult
+from _pietto_cli_python_route import python_route
+import pietto
 
 SOURCE = (
     "shape User:\n"
@@ -340,6 +342,7 @@ def test_emit_sql_backend_error_does_not_create_output_file(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "backend-error.pietto", SOURCE)
     output = tmp_path / "backend-error.sql"
     artifact = SqlArtifact(
@@ -1033,7 +1036,10 @@ def _run_cli(
     unbuffered: bool = False,
     before_main: str = "",
 ) -> subprocess.CompletedProcess[bytes]:
-    environment = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+    environment = {
+        **os.environ,
+        "PYTHONPATH": str(Path(pietto.__file__).resolve().parents[1]),
+    }
     if encoding is None:
         environment.pop("PYTHONIOENCODING", None)
     else:

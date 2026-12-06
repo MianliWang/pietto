@@ -28,6 +28,8 @@ from pietto import cli, compiler, execution
 from pietto._project import project_public_execution
 from pietto._project import project_sql_emission_cli as emission_cli
 from pietto.compiler import SqlEmission, compile_all_sql, compile_sql
+from _pietto_cli_python_route import python_route
+import pietto
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ("postgres", "mysql")
@@ -293,6 +295,7 @@ def test_batch_keeps_every_outcome_and_rejects_an_empty_match(tmp_path: Path) ->
 def test_batch_output_limit_is_a_returned_document(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    python_route(monkeypatch)
     root, _ = project(tmp_path, "postgres")
     values = {"dialect": "postgres", "emission_contract": "contract.json"}
     baseline = compile_all_sql(root, **values)
@@ -374,6 +377,7 @@ def test_internal_errors_propagate_and_unencodable_output_raises(
     """Stubs: the realization stage raises UnicodeEncodeError with no unnamed
     path, for which the command prints no document; the parse raises an
     unexpected error, which is never disguised as a status."""
+    python_route(monkeypatch)
     root, _ = project(tmp_path, "postgres")
     values = single("postgres")
 
@@ -549,7 +553,10 @@ def test_a_real_child_process_prints_the_same_bytes(tmp_path: Path) -> None:
             *space_argv(root, values, batch=False),
         ],
         cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
+        env={
+            **os.environ,
+            "PYTHONPATH": str(Path(pietto.__file__).resolve().parents[1]),
+        },
         capture_output=True,
         check=False,
     )

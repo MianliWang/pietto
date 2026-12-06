@@ -13,6 +13,7 @@ import pietto.cli as cli
 from pietto.errors import Diagnostic, Severity, SourceLocation
 from pietto.ir import IrResult
 from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult
+from _pietto_cli_python_route import python_route
 
 SOURCE = (
     "shape User:\n"
@@ -146,6 +147,7 @@ def test_emit_sql_json_ir_error_does_not_write_or_call_backend(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "ir-error.pietto", SOURCE)
     output = tmp_path / "ir-error.sql"
     diagnostic = _diagnostic(path, "PIE-I1000", "missing semantic fact")
@@ -176,6 +178,7 @@ def test_emit_sql_json_backend_error_preserves_artifacts_and_old_output(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "backend-error.pietto", SOURCE)
     output = _write(tmp_path, "backend-error.sql", "original SQL\n")
     artifact = _artifact("partial", "SELECT 1")
@@ -597,6 +600,7 @@ def test_emit_sql_json_replace_failure_preserves_old_output_and_cleans_temp(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "input.pietto", RELATION)
     output = _write(tmp_path, "out.sql", "original SQL\n")
 

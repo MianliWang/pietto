@@ -33,6 +33,7 @@ from pietto._project.project_execution_template import (
     bind_values,
     prepare_compiled_template,
 )
+from _pietto_cli_python_route import python_route
 
 ROOT = Path(__file__).resolve().parents[1]
 MON = sys.monitoring
@@ -454,7 +455,10 @@ def _world(request, route):
 
 
 @pytest.mark.parametrize("route", ROUTES)
-def test_each_exact_object_is_verified_once_per_top_level_call(request, route):
+def test_each_exact_object_is_verified_once_per_top_level_call(
+    request, route, monkeypatch: pytest.MonkeyPatch
+):
+    python_route(monkeypatch)
     call, required, allowed = _route(route, _world(request, route))
     for attempt in range(2):
         with Runs() as runs:
@@ -511,6 +515,7 @@ class _Shadow(threading.local):
 def test_memo_hits_never_hide_a_failure(request, route, monkeypatch):
     """Every check a hit skips would have passed: the route's own work never
     changes an object it already verified inside the call."""
+    python_route(monkeypatch)
     from pietto._project import project_verification_scope as scope
 
     call = _route(route, _world(request, route))[0]
@@ -1013,6 +1018,7 @@ def test_every_scope_entry_is_reached_by_a_route(request, monkeypatch):
     hold a job-layer authority object that the runtime tracks by weak reference.
     Every memoized check refuses a foreign object, so no mark can record one.
     One pass over the routes observes both."""
+    python_route(monkeypatch)
     import importlib
     import inspect
 

@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 import pietto.cli as cli
+from _pietto_cli_python_route import python_route
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OFFICIAL_SOURCE_SUFFIX = ".pietto"
@@ -292,6 +293,7 @@ def _error_kinds(value: object) -> set[str]:
 def test_no_adapter_family_reaches_the_postgres_mysql_pipeline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: str
 ) -> None:
+    python_route(monkeypatch)
     from pietto import compiler, execution
     from pietto import sql as sql_api
     from pietto._project import project_execution_template as template

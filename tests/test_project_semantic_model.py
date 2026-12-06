@@ -28,6 +28,7 @@ from pietto.ast_nodes import DeriveDef, ShapeDef, SourceDef, TableDef, TypeDef, 
 from pietto.errors import Diagnostic, Severity, SourceLocation
 
 from _pietto_semantic_expressions import expression_facts
+from _pietto_cli_python_route import python_route
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -1208,6 +1209,7 @@ def test_a_project_relation_builds_its_def_argument_check_once(
     builds nothing for a relation whose items pass no def, so its check grows
     with its size (before: both once per item that selects a field or a
     `let:` name, cubic in a relation with many `let:` names, def or not)."""
+    python_route(monkeypatch)
     from pietto._project import let_scope_facts, row_expression_type_facts
 
     calls: dict[str, int] = {}

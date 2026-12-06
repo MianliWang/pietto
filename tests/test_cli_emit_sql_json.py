@@ -11,6 +11,7 @@ from pietto.errors import Diagnostic, Severity, SourceLocation
 from pietto.ir import IrResult
 from pietto.parser_api import parse_source
 from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult
+from _pietto_cli_python_route import python_route
 
 SOURCE = (
     "shape User:\n"
@@ -188,6 +189,7 @@ def test_emit_sql_json_ir_error_stops_before_backend(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "ir-error.pietto", SOURCE)
     diagnostic = _diagnostic(path, "PIE-I1000", "missing semantic fact")
     monkeypatch.setattr(
@@ -217,6 +219,7 @@ def test_emit_sql_json_preserves_backend_artifacts_with_diagnostics(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "mixed-result.pietto", SOURCE)
     diagnostic = _diagnostic(path, "PIE-B1000", "one relation unsupported")
     artifacts = (
@@ -507,6 +510,7 @@ def test_emit_sql_json_uses_raw_fields_and_json_encoding(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     unsafe = 'line\nquote"slash\\esc\x1bnul\x00del\x7funicode雪'
     path_text = str(tmp_path / unsafe)
     parse_result = parse_source(SOURCE)

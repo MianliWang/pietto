@@ -24,6 +24,7 @@ from pietto.cli_json import (
 from pietto.errors import Diagnostic, Severity, SourceLocation
 from pietto.ir import IrResult
 from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult
+from _pietto_cli_python_route import python_route
 
 SOURCE = (
     "shape User:\n"
@@ -479,6 +480,7 @@ def test_emit_json_backend_and_usage_exit_matrix(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "backend.pietto", SOURCE)
     output = tmp_path / "backend.sql"
     diagnostic = _error_diagnostic(path, "PIE-B1000", "unsupported backend case")
@@ -532,6 +534,7 @@ def test_json_output_failure_matrix(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "input.pietto", RELATION)
     same_bytes = path.read_bytes()
 
@@ -588,6 +591,7 @@ def test_emit_json_ir_error_stops_backend_and_output(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "ir-error.pietto", SOURCE)
     output = tmp_path / "ir-error.sql"
     diagnostic = _error_diagnostic(path, "PIE-I1000", "missing semantic fact")
@@ -687,6 +691,7 @@ def test_json_round_trips_malicious_text_as_structured_data(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     unsafe = 'line\nquote"slash\\esc\x1bnul\x00del\x7funicode雪'
     path = Path(str(tmp_path / unsafe))
     diagnostic = Diagnostic(

@@ -17,6 +17,7 @@ from pietto.parser_api import parse_source
 from pietto.semantic import analyze
 from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult, emit_postgres_sql
 from pietto.sql.render import quote_identifier, render_literal
+from _pietto_cli_python_route import python_route
 
 SOURCE = (
     "shape User:\n"
@@ -186,6 +187,7 @@ def test_psec_005_backend_error_neither_creates_nor_truncates_output(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     input_path = _write(tmp_path, "input.pietto", SOURCE)
     existing_output = _write(tmp_path, "existing.sql", "original SQL\n")
     missing_output = tmp_path / "missing.sql"

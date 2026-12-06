@@ -53,6 +53,8 @@ from pietto._project.project_sql_emission import (
 )
 from pietto._project.project_sql_emission_contract import MAX_INPUT_BYTES
 from pietto.errors import Diagnostic, Severity, SourceLocation
+from _pietto_cli_python_route import python_route
+import pietto
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ("postgres", "mysql")
@@ -212,6 +214,7 @@ def test_project_default_json_preserve_is_the_installed_api_artifact(
 def test_project_batch_emission_reuses_each_single_document_once(
     tmp_path: Path, target: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    python_route(monkeypatch)
     root, _ = batch_project(tmp_path, target)
     calls = 0
     real_parse = emission_cli.check_project_parse_only
@@ -365,6 +368,7 @@ def test_project_batch_keeps_each_owner_outcome_when_one_is_blocked(
 def test_project_batch_output_input_drift_removes_its_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    python_route(monkeypatch)
     root, _ = batch_project(tmp_path, "postgres")
     output = tmp_path / "batch"
     checks = iter((True, False))
@@ -383,6 +387,7 @@ def test_project_batch_output_input_drift_removes_its_manifest(
 def test_batch_limit_is_exact_and_refuses_before_directory_creation(
     tmp_path, monkeypatch, presentation
 ):
+    python_route(monkeypatch)
     root, _ = batch_project(tmp_path, "postgres")
     code, baseline, _ = run(batch_argv(root, "postgres"))
     assert code == 0
@@ -406,6 +411,7 @@ def test_batch_limit_is_exact_and_refuses_before_directory_creation(
 def test_batch_directory_platform_refuses_without_reading_or_creating(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     root, _ = batch_project(tmp_path, "postgres")
     monkeypatch.setattr(batch_output.os, "supports_dir_fd", set())
     # Neither Windows nor a Linux with descriptor publication, as on macOS.
@@ -440,6 +446,7 @@ def test_batch_directory_platform_refuses_without_reading_or_creating(
 def test_batch_directory_faults_never_modify_foreign_names(
     tmp_path, monkeypatch, fault
 ):
+    python_route(monkeypatch)
     root, _ = batch_project(tmp_path, "postgres")
     output = tmp_path / "batch"
     parked = tmp_path / "parked"
@@ -907,6 +914,7 @@ def test_batch_preserves_public_unnest_documents(tmp_path, name):
 def test_batch_owner_recursion_keeps_later_owners_and_single_diagnostic(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     root, _ = batch_project(tmp_path, "postgres")
     original = emission_cli.build_project_sql_plan
 
@@ -1747,6 +1755,7 @@ def test_contract_parent_name_surrogate_is_not_traversed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reparse_tag: int, admitted: bool
 ) -> None:
     """Simulated Windows: a junction parent is refused; other reparse tags are not links."""
+    python_route(monkeypatch)
     root, item = project(tmp_path, "postgres")
     (root / "sub").mkdir()
     (root / "sub" / "contract.json").write_text(item["contract"], encoding="utf-8")
@@ -1771,6 +1780,7 @@ def test_contract_identity_controls_are_mapped_without_traceback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Stubbed: the trusted-open primitives are made to report the controls."""
+    python_route(monkeypatch)
     root, _ = project(tmp_path, "postgres")
     real = emission_cli._fstat_state
     states: list[Any] = []
@@ -1827,6 +1837,7 @@ def test_fallback_contract_open_race_is_reported_as_changed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
 ) -> None:
     """Real files: the contract changes between the fallback's inspection and open."""
+    python_route(monkeypatch)
     root, _ = project(tmp_path, "postgres")
     fired = mutate_before_fallback_open(monkeypatch, root / "contract.json", mutation)
     code, out, err = run(argv(root, "postgres"))
@@ -1861,6 +1872,7 @@ def test_descriptor_ctime_split_is_tolerated_only_where_ctime_is_not_comparable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ctime_is_comparable: bool
 ) -> None:
     """Simulated Windows CPython: os.fstat reports a later st_ctime than os.lstat."""
+    python_route(monkeypatch)
     root, _ = project(tmp_path, "postgres")
     contract = os.stat(root / "contract.json")
     monkeypatch.setattr(path_trust, "_supports_directory_relative_open", lambda: False)
@@ -2058,6 +2070,7 @@ def test_the_recursion_limit_blocks_emission_with_one_diagnostic(
     # planning or emitting a shallower one may exhaust the limit first, and
     # is reported over the selected module even beside a module that nests
     # deeper but is neither planned nor emitted. Def calls count as inlined.
+    python_route(monkeypatch)
     root, _ = project(tmp_path, target)
     source = (root / "main.pietto").read_text().split("table result:", 1)[0]
     if stage == "semantics":
@@ -2272,6 +2285,7 @@ def test_failure_messages_never_echo_roots_or_raw_input(
 def test_a_diagnostic_without_a_path_has_no_location_in_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    python_route(monkeypatch)
     root, _ = project(tmp_path, "postgres")
     main = root / "main.pietto"
     main.write_text(main.read_text(encoding="utf-8") + "table bad:\n")
@@ -2456,6 +2470,7 @@ def test_output_file_mode_follows_the_umask_and_a_replaced_file_keeps_its_bits(
 def test_another_users_destination_is_refused_as_an_output_write_error(
     tmp_path: Path, presentation: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    python_route(monkeypatch)
     root, _ = project(tmp_path, "postgres")
     output = tmp_path / "artifact.json"
     output.write_bytes(b"stale")
@@ -2491,6 +2506,7 @@ def test_another_users_destination_is_refused_as_an_output_write_error(
 def test_a_destination_whose_state_cannot_be_read_is_never_replaced(
     tmp_path: Path, presentation: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    python_route(monkeypatch)
     root, _ = project(tmp_path, "postgres")
     output = tmp_path / "artifact.json"
     output.write_bytes(b"stale")
@@ -2620,6 +2636,7 @@ def test_injected_file_faults_preserve_destinations_and_report_honestly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Stubbed I/O faults: creation, write, replacement and cleanup failures."""
+    python_route(monkeypatch)
     root, item = project(tmp_path, "postgres")
     expected = api_bytes(tmp_path, item)
     existing = tmp_path / "existing.json"
@@ -2707,6 +2724,7 @@ def test_a_refused_temporary_file_open_leaves_nothing_to_remove(
     Python audits an open before the file is created, so even a removal the
     file system would refuse has nothing left to remove or report.
     """
+    python_route(monkeypatch)
     root, _ = project(tmp_path, "postgres")
     existing = tmp_path / "existing.json"
     existing.write_bytes(b"stale")
@@ -2790,6 +2808,7 @@ def test_invalid_runtime_outcome_cannot_publish_a_success_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Injected: a VERIFIED-labelled outcome without its artifact reaches the serializer."""
+    python_route(monkeypatch)
     root, _ = project(tmp_path, "postgres")
     destination = tmp_path / "artifact.json"
     monkeypatch.setattr(
@@ -2852,7 +2871,7 @@ def test_real_subprocess_streams_and_exit_codes(tmp_path: Path) -> None:
     ]
     env = {
         **os.environ,
-        "PYTHONPATH": str(REPO_ROOT / "src"),
+        "PYTHONPATH": str(Path(pietto.__file__).resolve().parents[1]),
         "PYTHONIOENCODING": "ascii",
     }
     result = subprocess.run(

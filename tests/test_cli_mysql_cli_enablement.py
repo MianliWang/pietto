@@ -10,6 +10,7 @@ import pietto.cli as cli
 import pietto.sql as sql_api
 from pietto.ir import ScriptIR
 from pietto.sql import SqlResult
+from _pietto_cli_python_route import python_route
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MYSQL_SOURCE = REPO_ROOT / (
@@ -268,6 +269,7 @@ def test_closed_dispatch_passes_only_script_ir_to_selected_backend(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = tmp_path / "metadata.pietto"
     path.write_text("type Age = Int\n", encoding="utf-8")
     received: list[ScriptIR] = []

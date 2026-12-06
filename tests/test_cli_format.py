@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from pietto import cli, source_format
+from _pietto_cli_python_route import python_route
 
 MESSY = b"shape A:\r\n  id: Int   \r\n"
 FORMATTED = b"shape A:\r\n    id: Int\r\n"
@@ -104,6 +105,7 @@ def test_fmt_write_leaves_the_file_whole_when_the_replace_fails(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     path = _source(tmp_path)
 
     def refuse(source: object, target: object) -> None:
@@ -128,6 +130,7 @@ def test_fmt_write_refuses_a_file_changed_after_it_was_read(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     path = _source(tmp_path)
     name = "format_file" if when == "after_formatting" else "open_replacement"
     original = getattr(cli, name)
@@ -264,6 +267,7 @@ def test_fmt_fails_closed_when_the_result_would_not_keep_the_source(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     monkeypatch.setattr(source_format, "_render", lambda lines, newline: "")
     path = _source(tmp_path)
 
@@ -284,6 +288,7 @@ def test_fmt_fails_closed_when_the_result_would_exceed_the_size_limit(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     data = b"shape A:\n  id: Int\n"
     monkeypatch.setattr(
         source_format.parser_api,
@@ -506,6 +511,7 @@ def test_fmt_project_refuses_the_whole_project_when_one_module_cannot_be_formatt
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     root = _project(
         tmp_path,
         {"a.pietto": MESSY, "b.pietto": b"#" * (1024 * 1024 + 1), "c.pietto": MESSY},
@@ -604,6 +610,7 @@ def test_fmt_project_write_refuses_a_module_changed_after_it_was_read(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     root = _project(tmp_path, {"a.pietto": MESSY, "b.pietto": MESSY})
     original = cli.format_source
 
@@ -764,6 +771,7 @@ def test_fmt_project_directory_replacement_preserves_both_sources(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     root = _project(tmp_path, {"sub/a.pietto": MESSY})
     target = root / parent
     moved = tmp_path / "moved"
@@ -812,6 +820,7 @@ def test_fmt_project_final_replace_stays_in_the_opened_directory(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     root = _project(tmp_path, {"sub/a.pietto": MESSY})
     moved = tmp_path / "moved"
     other = tmp_path / "other"
@@ -843,6 +852,7 @@ def test_fmt_project_checks_source_identity_and_keeps_the_path_fallback(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     from pietto._project import check, path_trust
 
     if relative_open and not path_trust._supports_directory_relative_open():
@@ -889,6 +899,7 @@ def test_fmt_project_reuses_and_closes_opened_parents(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     from pietto._project import check
 
     root = _project(tmp_path, {"sub/a.pietto": MESSY, "sub/b.pietto": MESSY})
@@ -978,6 +989,7 @@ def test_fmt_project_selects_only_supported_directory_write_operations(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     native = cli._supports_project_fmt_directory_writes()
     if sys.platform == "linux":
         assert native  # Exercise the actual strong path on the Linux test runner.

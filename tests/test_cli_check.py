@@ -9,6 +9,7 @@ import pytest
 import pietto.cli as cli
 import pietto.ir as ir_api
 import pietto.sql as sql_api
+from _pietto_cli_python_route import python_route
 
 EXAMPLE_PATHS = tuple(sorted(Path("examples").rglob("*.pietto")))
 assert EXAMPLE_PATHS
@@ -54,6 +55,7 @@ def test_directory_input_reported_as_permission_error_is_a_directory(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     directory = tmp_path / "models"
     directory.mkdir()
 

@@ -8,6 +8,7 @@ import pietto.cli as cli
 from pietto.errors import Diagnostic, Severity, SourceLocation
 from pietto.ir import IrResult
 from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult
+from _pietto_cli_python_route import python_route
 
 SOURCE = (
     "shape User:\n"
@@ -206,6 +207,7 @@ def test_emit_sql_ir_error_stops_before_backend(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "ir-error.pietto", SOURCE)
     diagnostic = _diagnostic(path, "PIE-I1000", "missing semantic fact")
 
@@ -233,6 +235,7 @@ def test_emit_sql_backend_error_returns_one_and_stays_on_stderr(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "backend-error.pietto", SOURCE)
     diagnostic = _diagnostic(path, "PIE-B1000", "unsupported backend case")
     monkeypatch.setattr(
@@ -253,6 +256,7 @@ def test_emit_sql_can_print_artifacts_and_backend_diagnostics_together(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "mixed-result.pietto", SOURCE)
     diagnostic = _diagnostic(path, "PIE-B1000", "one relation unsupported")
     artifact = SqlArtifact(

@@ -64,6 +64,8 @@ from pietto.sql.mysql_render import (
 )
 from pietto.sql.relations import render_relation_sql
 from pietto.sql.render import IdentifierTooLongError, quote_qualified_identifier
+from _pietto_cli_python_route import python_route
+import pietto
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GOLDEN_INPUT = "tests/fixtures/postgres/join_mvp.pietto"
@@ -2508,7 +2510,7 @@ def test_join_golden_is_deterministic_across_hash_seeds(command: str) -> None:
         environment = {
             **os.environ,
             "PYTHONHASHSEED": seed,
-            "PYTHONPATH": str(REPO_ROOT / "src"),
+            "PYTHONPATH": str(Path(pietto.__file__).resolve().parents[1]),
         }
         completed = subprocess.run(
             arguments, cwd=REPO_ROOT, env=environment, capture_output=True, check=False
@@ -2905,6 +2907,7 @@ def test_a_paired_s25_file_whose_emission_differs_keeps_main_output(
     """Another SQL, or a refusal only the paired emission meets, reports main's
     whole output (rule two)."""
 
+    python_route(monkeypatch)
     source = _s25_form("full_before")
     main = _s25_main(tmp_path, monkeypatch, capsys, source)
     assert [item["message"] for item in json.loads(main[1])["diagnostics"]] == [

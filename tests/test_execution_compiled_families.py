@@ -55,6 +55,7 @@ from pietto._project.project_sql_emission_ast import SQLRowQuery
 from pietto._project.project_sql_emission_verification import (
     verify_project_sql_emission,
 )
+from _pietto_cli_python_route import python_route
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
@@ -10020,6 +10021,7 @@ def test_mysql_paired_statement_without_its_sql_keeps_the_main_output(
     """Rule two: a paired statement that does not end as its form's SQL, as
     here after a refused live verification or other SQL, reports the output
     it has without the pairing."""
+    python_route(monkeypatch)
     from pietto._project import project_sql_emission as emitting
     from pietto._project.project_sql_emission_verification import (
         EmissionVerification,
@@ -10058,6 +10060,7 @@ def test_mysql_live_verifier_pairs_the_statement_itself(
     """A statement that emission alone takes for a form, and so emits with
     its Text defaults or its aggregate window, is refused by the live
     verifier's own reading."""
+    python_route(monkeypatch)
     from types import SimpleNamespace
 
     from pietto._project import project_sql_emission_windows as windowing
@@ -10113,6 +10116,7 @@ def test_mysql_each_live_aggregate_check_pairs_the_statement_itself(
     """Emission's and the live verifier's S10 and S11 argument laws each read
     the pairing themselves: when one alone finds no form, the statement keeps
     main's output."""
+    python_route(monkeypatch)
     directory = paired_forms.project(tmp_path / "p", form)
     kind = _kind(form)
     with pairing.closed():
@@ -10164,6 +10168,7 @@ def test_mysql_each_live_join_shape_check_pairs_the_statement_itself(
     """Emission's and the live verifier's JOIN shape checks each read the S14
     pairing themselves: when one alone finds no form, the statement keeps
     main's output."""
+    python_route(monkeypatch)
     directory = paired_forms.project(tmp_path / "p", form)
     arguments = {"kind": _kind(form), "policy": _policy(form)}
     with pairing.closed():
@@ -10342,6 +10347,7 @@ def test_mysql_each_live_s17_check_pairs_the_statement_itself(
     """Emission's arithmetic and sign laws and the live verifier's each read
     the S17 pairing themselves: when one alone finds no form, the statement
     keeps main's output."""
+    python_route(monkeypatch)
     directory = paired_forms.project(tmp_path / "p", form)
     kind = _kind(form)
     with pairing.closed():
@@ -10384,6 +10390,7 @@ def test_mysql_live_verifier_pairs_an_s17_statement_itself(
 ):
     """A statement that emission alone takes for an S17 form, and so emits,
     is refused by the live verifier's own reading."""
+    python_route(monkeypatch)
     from types import SimpleNamespace
 
     from pietto._project import project_sql_emission_rows as rowing

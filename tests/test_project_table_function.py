@@ -33,6 +33,7 @@ from pietto._project.project_completed_semantics import (
 )
 from pietto._project.project_final_outputs import ProjectCompletedValuesOutput
 from pietto.ast_nodes import TableFunctionRelationDef
+from _pietto_cli_python_route import python_route
 
 HEAD = """shape Row:
     id: Int
@@ -424,6 +425,7 @@ def test_admission_consumes_explicit_effects_evidence(
     """A08: a catalog entry whose determinism or side effects are unknown is
     not admitted, though its name, arguments and row bound are; existing
     scalar calls are untouched."""
+    python_route(monkeypatch)
     for change in (
         {"determinism": "unknown"},
         {"side_effects": "unknown"},

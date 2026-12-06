@@ -12,6 +12,7 @@ import pietto.cli as cli
 from pietto.errors import Diagnostic, Severity, SourceLocation
 from pietto.parser_api import ParseResult
 from pietto.semantic import CheckMode, SemanticModel, SemanticResult
+from _pietto_cli_python_route import python_route
 
 
 def test_check_json_valid_file_returns_one_document(
@@ -132,6 +133,7 @@ def test_check_json_directory_input_reported_as_permission_error_is_a_directory(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     directory = tmp_path / "models"
     directory.mkdir()
 
@@ -292,6 +294,7 @@ def test_check_json_uses_raw_fields_and_json_encoding(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = tmp_path / "line\nesc\x1bdel\x7fsnow雪.pietto"
     diagnostic = Diagnostic(
         code="PIE-S2002",
@@ -392,6 +395,7 @@ def test_check_json_preserves_parser_then_semantic_diagnostic_order(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "ordered.pietto", "")
     parser_warning = Diagnostic(
         code="PIE-P1000",
@@ -567,6 +571,7 @@ def test_check_json_location_can_be_null(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = tmp_path / "location-null.pietto"
     diagnostic = Diagnostic(
         code="PIE-P1000",
@@ -593,6 +598,7 @@ def test_check_json_controls_and_unicode_round_trip_as_raw_values(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     unsafe = 'line\nquote"slash\\esc\x1bnul\x00del\x7funicode雪'
     path_text = str(tmp_path / unsafe)
     diagnostic = Diagnostic(

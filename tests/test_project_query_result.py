@@ -63,6 +63,7 @@ from _pietto_project_completed_semantics import (
     _entry,
     _terminal_entry,
 )
+from _pietto_cli_python_route import python_route
 
 
 def test_concrete_result_closes_exact_existing_chain_and_all_positive_families(
@@ -1334,6 +1335,7 @@ def test_explicit_project_cli_uses_completed_success_with_unchanged_text_and_jso
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     root = _project(tmp_path / "cli-success", POSITIVE_SOURCE)
     semantic_builder = project_model.build_empty_project_semantic_result
     completed_builder = completed_semantics.build_project_completed_semantic_result

@@ -21,6 +21,7 @@ from pietto._project_explain.runtime_builder import (
     _build_project_explain_runtime,
 )
 from pietto._project_explain.text import render_project_explain_text
+from _pietto_cli_python_route import python_route
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -68,6 +69,7 @@ def test_project_default_and_explicit_text_are_identical_and_call_builder_once(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     root = _schema3_project(tmp_path)
     expected = render_project_explain_text(
         _build_project_explain_runtime(root).envelope
@@ -90,6 +92,7 @@ def test_project_json_success_is_exact_existing_serializer_bytes(
     monkeypatch: pytest.MonkeyPatch,
     capsysbinary: pytest.CaptureFixture[bytes],
 ) -> None:
+    python_route(monkeypatch)
     root = _schema3_project(tmp_path)
     envelope = _build_project_explain_runtime(root).envelope
     expected = serialize_project_explain_json_document(envelope)
@@ -235,6 +238,7 @@ def test_project_explain_accepts_argparse_abbreviations_with_json(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     root = _schema3_project(tmp_path)
     calls = _counted_builder(monkeypatch)
 
@@ -549,6 +553,7 @@ def test_a_configuration_rewritten_to_schema_2_after_routing_is_refused(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     root = _schema2_project(tmp_path)
     (root / "pietto.toml").write_text(
         _SCHEMA2_CONFIG.replace("schema_version = 2", "schema_version = 1")

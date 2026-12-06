@@ -30,6 +30,7 @@ from pietto.parser_api import parse_file
 from pietto.semantic import analyze
 from pietto.sql import SqlResult, emit_postgres_sql
 from pietto.sql.mysql import emit_mysql_sql
+from _pietto_cli_python_route import python_route
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -1621,6 +1622,7 @@ def test_cli_json_count_field_backend_error_does_not_write_output(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     output_path = tmp_path / "backend-error.sql"
     output_path.write_text("original SQL\n", encoding="utf-8")
     diagnostic = Diagnostic(

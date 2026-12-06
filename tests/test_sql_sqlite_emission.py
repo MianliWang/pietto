@@ -21,6 +21,7 @@ from pietto.sql.sqlite_render import (
     quote_identifier,
     render_literal,
 )
+from _pietto_cli_python_route import python_route
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SOURCE = REPO_ROOT / "tests/fixtures/sqlite/single_file.pietto"
@@ -585,6 +586,7 @@ def test_the_cli_alone_dispatches_the_sqlite_backend(
     SQLite modules themselves and the `sqlite_file` route, which reads the
     measured build's identity there, import `pietto.sql.sqlite`."""
 
+    python_route(monkeypatch)
     from pietto import sql as sql_api
     from pietto.sql import mysql as mysql_backend
     from pietto.sql import sqlite as sqlite_backend

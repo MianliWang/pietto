@@ -56,6 +56,7 @@ from pietto._project.project_sql_plan_verification import (
     verify_project_sql_plan,
 )
 from pietto.compiler import compile_all_sql, compile_sql
+from _pietto_cli_python_route import python_route
 
 INT_MIN, INT_MAX = str(-(1 << 63)), str((1 << 63) - 1)
 PLACEHOLDER = {"postgres": "pg_int8", "mysql": "my_signed_int"}
@@ -2755,6 +2756,7 @@ def test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query(
     the body with a WHERE does. The batch's output limit counts the chain's
     document: a batch fits that the chain's VERIFIED document took past the
     limit, and one whose list of these blockers is the longer passes it."""
+    python_route(monkeypatch)
     row = _ONCE_A_QUERY_EMITS[entry]
     read = "    from up\n" if row.upstream else "    from rows\n"
     upstream = (

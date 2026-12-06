@@ -16,6 +16,7 @@ import pietto._output_file as output_file
 import pietto.cli as cli
 from pietto.errors import Diagnostic, Severity, SourceLocation
 from pietto.sql import SqlResult
+from _pietto_cli_python_route import python_route
 
 SOURCE = (
     "shape User:\n"
@@ -138,6 +139,7 @@ def test_replaced_output_file_keeps_its_permission_bits(tmp_path: Path) -> None:
 def test_only_a_pair_shown_free_of_acls_keeps_more_than_the_owner_bits(
     carrier: str, acl: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    python_route(monkeypatch)
     _without_inherited_acl(tmp_path)
     path = _write(tmp_path, "input.pietto", SOURCE)
     output = _write(tmp_path, "output.sql", "stale SQL\n")
@@ -268,6 +270,7 @@ def test_a_replacement_in_another_group_keeps_only_the_owner_bits(
 def test_a_refused_fchmod_never_leaves_a_replacement_wider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    python_route(monkeypatch)
     _without_inherited_acl(tmp_path)
     path = _write(tmp_path, "input.pietto", SOURCE)
     output = _write(tmp_path, "output.sql", "stale SQL\n")
@@ -293,6 +296,7 @@ def test_a_refused_fchmod_never_leaves_a_replacement_wider(
 def test_any_refused_access_step_keeps_only_the_owner_bits(
     refused: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    python_route(monkeypatch)
     _without_inherited_acl(tmp_path)
     path = _write(tmp_path, "input.pietto", SOURCE)
     output = _write(tmp_path, "output.sql", "stale SQL\n")
@@ -382,6 +386,7 @@ def test_a_fifo_appearing_after_validation_bounds_the_replacement(
 def test_an_interruption_after_creation_closes_and_removes_the_temporary_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "input.pietto", SOURCE)
     output = _write(tmp_path, "output.sql", "stale SQL\n")
     descriptors: list[int] = []
@@ -411,6 +416,7 @@ def test_another_users_output_is_refused_and_left_unchanged(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "input.pietto", SOURCE)
     output = _write(tmp_path, "output.sql", "original SQL\n")
     owner = output.stat().st_uid
@@ -463,6 +469,7 @@ def test_an_unreadable_overflow_id_replaces_no_existing_output(
     # maps only this user may show both this user and an unmapped owner as
     # that id, so when Linux does not tell it no owner can be shown to be the
     # caller, not even the file's own.
+    python_route(monkeypatch)
     _without_inherited_acl(tmp_path)
     path = _write(tmp_path, "input.pietto", SOURCE)
     output = _write(tmp_path, "output.sql", "original SQL\n")
@@ -501,6 +508,7 @@ def test_the_overflow_id_is_unknown_only_where_ids_are_unmapped(
     # leaves no id to show so: the overflow id is an ordinary user or group,
     # such as nobody running the command. Elsewhere, and when the map cannot
     # be read, an owner or group shown as it is unknown.
+    python_route(monkeypatch)
     _without_inherited_acl(tmp_path)
     path = _write(tmp_path, "input.pietto", SOURCE)
     output = _write(tmp_path, "output.sql", "original SQL\n")
@@ -611,6 +619,7 @@ def test_an_output_whose_state_cannot_be_read_is_never_replaced(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "input.pietto", SOURCE)
     output = _write(tmp_path, "output.sql", "original SQL\n")
     before = output.stat()
@@ -695,6 +704,7 @@ def test_atomic_replace_failure_preserves_existing_output_and_cleans_temp(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "input.pietto", SOURCE)
     output = _write(tmp_path, "output.sql", "original SQL\n")
 
@@ -718,6 +728,7 @@ def test_replace_error_omits_os_text_and_temporary_path(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "input.pietto", SOURCE)
     output = _write(tmp_path, "output.sql", "original SQL\n")
 
@@ -757,6 +768,7 @@ def test_write_error_reason_is_fixed_english_text_for_errno(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "input.pietto", SOURCE)
     output = tmp_path / "output.sql"
 
@@ -779,6 +791,7 @@ def test_backend_error_does_not_truncate_existing_output(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    python_route(monkeypatch)
     path = _write(tmp_path, "input.pietto", SOURCE)
     output = _write(tmp_path, "output.sql", "original SQL\n")
     diagnostic = Diagnostic(
