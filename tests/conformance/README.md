@@ -21,4 +21,5 @@ read the two files here.
 - `register.toml`: the differences that may pass, written and approved by
   the lead alone; the harness never writes it. Each row pins the match set of
   its selectors, so a row whose match set moves, or that matches a cell that
-  no longer differs, fails.
+  no longer differs, fails; a row with no cells names its reproducer
+  instead, a test node or a script in the tree, which the loader checks.

@@ -104,12 +104,18 @@ def test_artifact_law_accepts_exact_declarations_and_rejects_coordinated_damage(
 IDENTITY_CHILD = """import sys
 sys.path.insert(0, sys.argv[1])
 from pietto._project.project_compiled_loading import semantic_build_identity
-print(semantic_build_identity())
+from pietto.execution import _errors
+try:
+    print(semantic_build_identity())
+except Exception as error:
+    refusal = _errors.request_failure(error)
+    print(refusal.code, refusal.detail)
 """
 
 
 def _installed_identity(site: Path) -> str:
-    """The code identity a fresh process computes for the install in `site`."""
+    """The code identity a fresh process computes for the install in `site`,
+    or the code and detail of its refusal."""
     done = subprocess.run(
         [sys.executable, "-I", "-B", "-c", IDENTITY_CHILD, str(site)],
         capture_output=True,
@@ -165,6 +171,32 @@ def test_identity_recomputation_equals_the_running_compiler(tmp_path):
     seen.append(_installed_identity(site))
     assert seen[0] == seen[2] == built
     assert seen[1] not in (built, changed)
+
+
+def test_an_unreadable_code_file_refuses_the_code_identity(tmp_path):
+    """A code file of the installed package that cannot be read, here a
+    directory named `*.py`, leaves the installed code open: both builds
+    refuse with PIE-R1005 COMPILED_CODE_ORIGIN, as for a symlinked one,
+    where the pure build raised the OSError (L1's review, finding L1-ID-4).
+    Seen in a copy of the install; removing the directory gives the copy's
+    identity again."""
+    from pietto import _dispatch
+
+    package = Path(_dispatch.__file__).resolve().parent
+    site = tmp_path / "site"
+    shutil.copytree(
+        package, site / "pietto", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    for info in package.parent.glob("pietto-*.dist-info"):
+        shutil.copytree(info, site / info.name)
+    unreadable = site / "pietto" / "_project" / "unreadable.py"
+    seen = [_installed_identity(site)]
+    unreadable.mkdir()
+    seen.append(_installed_identity(site))
+    unreadable.rmdir()
+    seen.append(_installed_identity(site))
+    assert seen[1] == "PIE-R1005 COMPILED_CODE_ORIGIN"
+    assert seen[0] == seen[2] and len(seen[0]) == 64
 
 
 def _facts(wheel: bytes) -> dict:

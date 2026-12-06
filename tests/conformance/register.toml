@@ -2,7 +2,8 @@
 # row each, written and approved only by the lead (blueprint 4.4); the harness never writes it.
 # Format conformance-register-1: rows sorted by id; `match` pins the selectors' match set on the
 # whole pack (count and the SHA-256 of the sorted ids, each followed by a newline); a row whose
-# match set moves is stale and fails, a row matching a cell that no longer differs is unused and fails.
+# match set moves is stale and fails, a row matching a cell that no longer differs is unused and fails;
+# a row with no cells names its reproducer instead.
 schema = "conformance-register-1"
 stage = "port"
 
@@ -596,7 +597,7 @@ match = { count = 580, ids_sha256 = "b7d198b5f29c26d2d891eee1e5ce5f756778536b5c0
 masked = ["bundle.compatibility", "bundle.pin", "bundle.producer"]
 ruling = "R-W9-26"
 reason = "A bundle's producer identity is the build's code identity: any build other than the reference release's wheel prints other bundle.compatibility, bundle.producer and bundle.pin values (frames and payload fields); the stdout is equal once each side's well-formed values are masked."
-approved = { by = "lead", record = "PL.125 (1); R-W9-26" }
+approved = { by = "lead", record = "PL.125 (1); PL.144 (3); R-W9-26" }
 
 [[row]]
 id = "RG-L2DEBTS-1"
@@ -611,6 +612,17 @@ cells = [
     "api.cli::noargs::cli/none::E0",
 ]
 match = { count = 6, ids_sha256 = "4a05a21c775cc4b7c15daf8b017e8440e8b35432a43ee31bb2c1151e5daade01" }
-approved = { by = "lead", record = "lead 2026-12-05T09:42:59Z: compatibility policy v1 The CLI (help descriptions may change); C12 audit finding L1-L1-2 (lsp diagnostics are stable v1)" }
+approved = { by = "lead", record = "PL.144 (3); lead 2026-12-05T09:42:59Z: compatibility policy v1 The CLI (help descriptions may change); C12 audit finding L1-L1-2 (lsp diagnostics are stable v1)" }
 reason = "pietto --help no longer calls pietto lsp alpha: the lsp help line drops (alpha); a help description may change in any 0.2.x"
+release = "next"
+
+[[row]]
+id = "RG-L2DEBTS-2"
+category = "R-REPAIR"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "PL.144 (3); lead 2026-12-05T18:34:10Z" }
+reproducer = "tests/test_execution_compatibility.py::test_an_unreadable_code_file_refuses_the_code_identity"
+reason = "an unreadable installed code file refuses the code identity with PIE-R1005 COMPILED_CODE_ORIGIN where 0.2.3 raised the unclassified PIE-R1999, as the native build refuses; a correctness repair that no corpus cell shows"
 release = "next"

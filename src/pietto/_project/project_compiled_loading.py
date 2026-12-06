@@ -85,7 +85,12 @@ def semantic_build_identity() -> str:
             if path.is_symlink():
                 raise CompiledError("COMPILED_CODE_ORIGIN")
             relative = path.relative_to(root).as_posix().encode("utf-8")
-            data = path.read_bytes()
+            try:
+                data = path.read_bytes()
+            except OSError:
+                # A code file that cannot be read, such as a directory named
+                # `*.py`, leaves the code open, as the native build refuses it.
+                raise CompiledError("COMPILED_CODE_ORIGIN") from None
             digest.update(len(relative).to_bytes(8, "big"))
             digest.update(relative)
             digest.update(len(data).to_bytes(8, "big"))

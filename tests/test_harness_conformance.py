@@ -75,6 +75,43 @@ def test_the_register_is_well_formed_and_pinned(register, all_ids) -> None:
     assert compare.stale(register, all_ids) == []
 
 
+def test_a_row_without_cells_names_its_reproducer(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "register.toml"
+    row = (
+        'schema = "conformance-register-1"\nstage = "port"\n\n[[row]]\nid = "RG-X"\n'
+        'category = "R-REPAIR"\nbetween = "anchor~current"\ncells = []\n'
+        'match = { count = 0 }\nreason = "r"\napproved = { by = "lead", record = "r" }\n'
+        'release = "next"\n'
+    )
+    path.write_text(row, encoding="utf-8")
+    with pytest.raises(compare.RegisterError, match="cells is empty"):
+        compare.load_register(path)
+    this = "tests/test_harness_conformance.py::"
+    for missing in ("tests/test_x.py::test_x", this + "test_x", "/tmp/x.py"):
+        path.write_text(row + f'reproducer = "{missing}"\n', encoding="utf-8")
+        with pytest.raises(compare.RegisterError, match="not in the tree"):
+            compare.load_register(path)
+    node = this + "test_a_row_without_cells_names_its_reproducer"
+    path.write_text(row + f'reproducer = "{node}"\n', encoding="utf-8")
+    assert [r["id"] for r in compare.load_register(path)["row"]] == ["RG-X"]
+    assert compare._in_tree("scripts/privacy_scan.py")
+    for outside in (
+        "scripts/../tests/test_harness_conformance.py",
+        "tests/../" + node,
+        compare.ROOT.as_posix() + "/" + node,
+        compare.ROOT.as_posix() + "/scripts/privacy_scan.py",
+    ):
+        assert not compare._in_tree(outside), outside
+    # A link in the tree that leads out of it is outside too.
+    tree = tmp_path / "tree"
+    (tree / "scripts").mkdir(parents=True)
+    (tree / "scripts" / "in.py").write_text("", encoding="utf-8")
+    (tree / "scripts" / "out.py").symlink_to(path)
+    monkeypatch.setattr(compare, "ROOT", tree.resolve())
+    assert compare._in_tree("scripts/in.py")
+    assert not compare._in_tree("scripts/out.py")
+
+
 def test_the_comparator_sees_each_damage_kind(cells) -> None:
     record = cells.index[cells.ids[0]]
     assert compare.selftest(record) == {kind: True for kind in compare.selftest(record)}

@@ -9,8 +9,9 @@ differences. A difference passes only under a valid row of
 ``anchor~current`` is the reference release's stored outcome against the
 running pure build, ``current~native`` the Python path of a native install
 against its native path. The register's format and rules are the
-conformance-register-1 rules: format, stage, the pinned match set, non-empty,
-coverage, used; R-LAG rows and families over 0.5% registered are reported.
+conformance-register-1 rules: format, stage, the pinned match set, non-empty
+or a reproducer, coverage, used; R-LAG rows and families over 0.5%
+registered are reported.
 """
 
 from __future__ import annotations
@@ -57,10 +58,11 @@ CATEGORIES = {
     "MASKED": ({"anchor~current", "current~native"}, set(STAGES), {"masked", "ruling"}),
     "KNOWN_DIFFERENCE": ({"current~native"}, set(STAGES), {"reproducer"}),
 }
-OPTIONAL = {"release"}
+OPTIONAL = {"release", "reproducer"}
 ROW_KEYS = {"id", "category", "between", "cells", "match", "reason", "approved"}
 QUARANTINE_KEYS = {"id", "cells", "match", "reason", "opened", "approved"}
 SHARE = 0.005
+ROOT = Path(__file__).resolve().parent.parent
 
 
 class RegisterError(Exception):
@@ -351,6 +353,31 @@ def _match(row: dict, name: str) -> None:
     )
 
 
+def _in_tree(reproducer: object) -> bool:
+    """A test node ``tests/<file>.py::<name>`` whose file defines the test, or a file
+    under ``scripts/``: a reproducer on ``main`` is never a path outside the tree."""
+
+    if not isinstance(reproducer, str):
+        return False
+    path, _, node = reproducer.partition("::")
+    file = ROOT / path
+    if not node:
+        return (
+            re.fullmatch(r"scripts/[\w.-]+(?:/[\w.-]+)*", path) is not None
+            and ".." not in path.split("/")
+            and file.is_file()
+            and file.resolve().is_relative_to(ROOT)
+        )
+    name = node.split("[", 1)[0]
+    return (
+        re.fullmatch(r"tests/test_\w+\.py", path) is not None
+        and name.isidentifier()
+        and file.is_file()
+        and file.resolve().is_relative_to(ROOT)
+        and f"def {name}(" in file.read_text(encoding="utf-8")
+    )
+
+
 def load_register(path: Path) -> dict:
     """The register file, every row checked for format and stage (rules 1 and 2); malformed rows raise."""
 
@@ -403,7 +430,10 @@ def load_register(path: Path) -> dict:
             name,
             "cells",
         )
-        _require(bool(row["cells"]) or known, name, "cells is empty")
+        # A row with no cells names the reproducer that shows its difference instead.
+        _require(bool(row["cells"]) or "reproducer" in row, name, "cells is empty")
+        if "reproducer" in row:
+            _require(_in_tree(row["reproducer"]), name, "reproducer is not in the tree")
         _match(row, name)
         _require(
             isinstance(row["approved"], dict)
