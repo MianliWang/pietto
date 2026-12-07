@@ -329,10 +329,18 @@ claims, and this page stays a hand-kept snapshot.
 - Every row describes the default install, the Python implementation. A
   native build, which a checkout makes through its second build entry and
   which no release ships before `0.3.0`, gives the same bytes in `check`,
-  `emit-sql` for PostgreSQL and MySQL and of single SQLite files, `fmt`,
-  `migrate`, `explain`, `pietto.compiler` for PostgreSQL and MySQL and
-  `pietto lsp`;
-  this page claims nothing for it
+  `emit-sql`, `fmt`, `migrate`, `explain`, `pietto.compiler` and
+  `pietto lsp`, and in execution: the bundle calls, `execute` on every
+  route, the workspace, job, sink and saved-result calls and
+  `pietto.interop`, but for the differences that
+  `tests/conformance/register.toml` registers and the known ones, fixed
+  forward, that the
+  [Phase90 route's L3 entry](phases/phase-90/route.md#l3-runtime-side)
+  lists; among the registered ones are that its own SQLite 3.53.1 serves
+  `sqlite_file`, the job store and the sink, that its TLS refuses a
+  certificate that names the host only in its common name, and that it
+  refuses some altered installs that the pure build accepts; this page
+  claims nothing for it
   ([Native validation](development.md#native-validation)).
 - CPython 3.14 is claimed only in the compiler and CLI row, and not in
   `0.2.2`; its extras, its
