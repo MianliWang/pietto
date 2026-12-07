@@ -190,7 +190,18 @@ def test_native_checks_regenerate_the_parser_tables_and_run_the_parse_oracle() -
         "run: uv run python scripts/gen_parser_tables.py --check\n",
         "uv run python scripts/gen_capability_tables.py --check\n",
         "uv run python scripts/gen_portable_records.py --check\n",
+        "uv run --locked --group target-conformance python "
+        "scripts/gen_driver_tables.py --check\n",
+        "run: python3 -I scripts/vendor_duckdb.py --check\n",
+        "run: cargo clippy --locked --workspace --all-targets "
+        "--features pietto-native/duckdb -- -D warnings\n",
+        "cargo test --locked -p pietto-drivers --features duckdb --test duckdb_pending\n",
+        "cargo test --locked -p pietto-execution --features duckdb --test duckdb_oracle\n",
+        "cargo test --locked -p pietto-execution --features duckdb --lib\n",
         "run: cargo test --locked -p pietto-cli-core --test portable_paths\n",
+        "rustup target add x86_64-pc-windows-msvc --toolchain 1.100.0\n",
+        "cargo clippy --locked --target x86_64-pc-windows-msvc -p pietto-winfs "
+        "-p pietto-cli-text -p pietto-project-base --all-targets -- -D warnings\n",
         'uv run python scripts/dump_parse.py "$RUNNER_TEMP/parse-oracle.jsonl"\n',
         'PIETTO_PARSE_ORACLE="$RUNNER_TEMP/parse-oracle.jsonl" cargo test --locked '
         "-p pietto-syntax --test oracle_parse -- --ignored\n",
@@ -199,9 +210,18 @@ def test_native_checks_regenerate_the_parser_tables_and_run_the_parse_oracle() -
     assert checks.index("uv sync --locked") < checks.index(
         "scripts/gen_parser_tables.py"
     )
-    # The shell's one unit test (the code identity's) runs where its harness links.
-    shell = "run: cargo test --locked -p pietto-native --lib\n"
-    assert workflow.count(shell) == checks.count(shell) == 1
+    # The vendored duckdb's check fetches the index entry whose publication time G6
+    # reads, which a cold cargo home lacks; the DuckDB tests reuse clippy's engine.
+    at = checks.index
+    assert (
+        at("run: cargo fetch --locked\n")
+        < at("scripts/vendor_duckdb.py --check")
+        < at("scripts/crate_graph.py rust")
+    )
+    assert at("cargo clippy --locked") < at("--test duckdb_oracle")
+    # Only the test jobs optimize their builds.
+    opt = '      CARGO_PROFILE_DEV_OPT_LEVEL: "1"\n'
+    assert workflow.count(opt) == _job(workflow, "native_tests").count(opt) == 1
 
 
 def test_each_native_wheel_smoke_checks_the_build_identity() -> None:
@@ -224,6 +244,15 @@ def test_native_caches_follow_the_tree_and_every_push_wheel_compares() -> None:
     for job in ("native_wheel_linux", "native_wheel"):
         assert _job(workflow, job).count(compare) == 1
     assert workflow.count(compare) == 2 and compare not in windows
+    # With the duckdb_arrow route's engine in each smoke environment, the comparison
+    # runs the exec cells, on Windows not yet.
+    extra = '"$wheel[execute-duckdb]"; done\n'
+    for job in ("native_wheel_linux", "native_wheel"):
+        assert _job(workflow, job).count(extra) == 1
+    assert workflow.count(extra) == 2 and windows.count(extra) == 1
+    assert _job(workflow, "native_wheel_linux").count("--ci-subset --exec ") == 1
+    exec_flag = "EXEC: ${{ runner.os != 'Windows' && '--exec' || '' }}\n"
+    assert exec_flag in _job(workflow, "native_wheel")
     # Each native cache is keyed by rust/ and restores the job's latest one for the same
     # lock, else any, so a push rebuilds only the crates it changed. rust/ is hashed in a
     # step before the cache's: the cache's post step evaluates its key again after the

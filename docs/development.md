@@ -307,7 +307,9 @@ second build entry, `[tool.maturin]` in `pyproject.toml` beside the default
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`, run in
   `rust/` with the features the native wheel builds;
 - the crate graph and the crate policy, `python3 -I scripts/crate_graph.py rust`
-  after `cargo fetch --locked` in `rust/`;
+  after `cargo fetch --locked` in `rust/` and, from L3, after the vendored
+  duckdb's check below, which fetches the index entry of the path-taken
+  `duckdb` that a cold cargo home lacks;
 - the native wheel, `maturin build --release --locked` with maturin installed
   by hash from `ci/maturin-requirements.txt`, then installed in a clean
   environment, where `pietto._dispatch.implementation()` is `native` and
@@ -347,6 +349,15 @@ natural CI's `Native / Rust checks` run each with `--check`.
 from other Rust, say so in a comment and are kept by hand with the code
 they mirror (PL.144 (9)).
 
+Two more tools land with L3. `scripts/gen_driver_tables.py` writes the
+PostgreSQL, MySQL and SQLite tables of `pietto-drivers`
+(`rust/crates/pietto-drivers/src/{postgres,mysql,sqlite}/tables.rs`) from the
+drivers the `target-conformance` group pins and from CPython 3.13's `sqlite3`,
+and `scripts/vendor_duckdb.py` rebuilds `rust/vendor/duckdb`, the crates.io
+`duckdb` crate plus `rust/vendor/patches/duckdb-<version>-pending.patch`. With
+`--check` each compares and writes nothing; Gate 2 and natural CI's
+`Native / Rust checks` run both, the vendored check before the crate graph.
+
 Their input closure is `rust/`; the second build entry, with
 `ci/maturin-requirements.txt` and the root `rust-toolchain.toml`;
 `src/pietto/**/*.py`, which the native build hashes into its code identity;
@@ -354,8 +365,9 @@ the root `.gitignore`, which maturin's walk of `src/pietto` honours, and the
 root's `.cargo/`, `rustfmt.toml` and `.rustfmt.toml`, which cargo and
 `rustfmt` would read; the checks' own tools, `scripts/crate_graph.py`,
 `scripts/privacy_scan.py`, `scripts/dump_parse.py`,
-`scripts/gen_parser_tables.py`, `scripts/gen_capability_tables.py` and
-`scripts/gen_portable_records.py`; and, from L2, the full-corpus comparison's
+`scripts/gen_parser_tables.py`, `scripts/gen_capability_tables.py`,
+`scripts/gen_portable_records.py` and, from L3, `scripts/gen_driver_tables.py`
+and `scripts/vendor_duckdb.py`; and, from L2, the full-corpus comparison's
 divergence register, `tests/conformance/register.toml`. As the generated,
 golden and package checks do, they join the one authoritative validation on
 the integration host, with the Rust toolchain that `rust-toolchain.toml` pins
@@ -364,10 +376,12 @@ its base, the published `main` it builds on, whether it is a landing, a Python
 repair or a `0.2.x` release batch; a base that does not resolve counts as a
 difference, and a candidate that changes nothing in it runs none of them.
 Natural CI runs every native check but the privacy scan, plus every crate's
-tests on four platforms and the 3.13 partitions on the Linux x86-64 native
-wheel, the latter in `windows.yml` from topology 6, and from L2 the parity
-harness on those native shards and the in-tree comparison on each platform's
-native wheel.
+tests on four platforms, built at `opt-level` 1 from L3, with the DuckDB
+feature's two test targets and DuckDB unit tests on Linux, and the 3.13
+partitions on the Linux x86-64 native wheel, the latter in `windows.yml` from
+topology 6, and from L2 the parity harness on those native shards and the
+in-tree comparison on each platform's native wheel, from L3 with its exec
+cells but on Windows.
 
 From L2 each Gate 2 that runs the native checks, and no other, also runs the
 full-corpus comparison on the host, with the Rust stage's sandbox pools

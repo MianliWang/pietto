@@ -1406,7 +1406,13 @@ jobs:
   native_checks:
     name: Native / Rust checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # A cold run builds DuckDB's C++ for clippy, then the DuckDB tests' crates.
+    timeout-minutes: 60
+    env:
+      # As in the test jobs: full debuginfo of DuckDB's C++ and of the DuckDB tests
+      # below would swell the build cache.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1443,20 +1449,40 @@ jobs:
         # package, not only the ones a build on this runner downloads.
         working-directory: rust
         run: cargo fetch --locked
+      - name: Vendored duckdb equals its crate plus the pending patch
+        # Before G6: the workspace takes duckdb by path, so the fetch above leaves its
+        # index entry out of a cold cargo home; this check fetches the crates.io crate,
+        # and with it the entry whose publication time crate_graph.py reads.
+        run: python3 -I scripts/vendor_duckdb.py --check
       - name: Format
         run: cargo fmt --manifest-path rust/Cargo.toml --all --check
       - name: Clippy
+        # With the features the wheel builds, so it builds DuckDB's engine, which the
+        # DuckDB tests below reuse.
         working-directory: rust
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Test the shell's code identity
-        # pietto-native is a cdylib with test = false; its unit test links here.
+        run: cargo clippy --locked --workspace --all-targets --features pietto-native/duckdb -- -D warnings
+      - name: Clippy of the Windows-only code
+        # pietto-winfs is empty off Windows, as is the cfg(windows) code of pietto-cli-text and
+        # pietto-project-base, so the step above never lints their unsafe FFI sites. A check
+        # links nothing (windows-sys links through raw-dylib), so it runs here.
         working-directory: rust
-        run: cargo test --locked -p pietto-native --lib
+        run: |
+          rustup target add x86_64-pc-windows-msvc --toolchain 1.100.0
+          cargo clippy --locked --target x86_64-pc-windows-msvc -p pietto-winfs -p pietto-cli-text -p pietto-project-base --all-targets -- -D warnings
+      - name: Test the DuckDB route with its engine
+        # The test jobs build without the duckdb feature (DuckDB's C++ is a long build);
+        # these targets and pietto-execution's DuckDB unit tests need it.
+        working-directory: rust
+        run: |
+          cargo test --locked -p pietto-drivers --features duckdb --test duckdb_pending
+          cargo test --locked -p pietto-execution --features duckdb --test duckdb_oracle
+          cargo test --locked -p pietto-execution --features duckdb --lib
       - name: Every path under rust/ checks out on every platform
         # Git for Windows refuses a whole checkout over one such path; found here on Linux.
         working-directory: rust
         run: cargo test --locked -p pietto-cli-core --test portable_paths
       - name: Crate graph and crate policy (G6)
+        # After the vendored duckdb's check, which fetched the index entry it reads.
         run: python3 -I scripts/crate_graph.py rust
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -1481,6 +1507,7 @@ jobs:
         run: |
           uv run python scripts/gen_capability_tables.py --check
           uv run python scripts/gen_portable_records.py --check
+          uv run --locked --group target-conformance python scripts/gen_driver_tables.py --check
       - name: Native parser agrees with the generated parser oracle
         run: |
           uv run python scripts/dump_parse.py "$RUNNER_TEMP/parse-oracle.jsonl"
@@ -1539,12 +1566,13 @@ jobs:
       - name: Smoke the native wheel in a clean environment
         run: |
           uv venv --python "$pythonLocation/bin/python" "$RUNNER_TEMP/smoke"
-          uv pip install --python "$RUNNER_TEMP/smoke/bin/python" "$RUNNER_TEMP"/wheel/*.whl
+          # With the engine of the duckdb_arrow route, which the comparison's exec cells run.
+          for wheel in "$RUNNER_TEMP"/wheel/*.whl; do uv pip install --python "$RUNNER_TEMP/smoke/bin/python" "$wheel[execute-duckdb]"; done
           # Native, and its identity the build's: the marker's digest (R-W9-52).
           "$RUNNER_TEMP/smoke/bin/python" -I -c "import pathlib; from pietto import _dispatch; from pietto._project.project_compiled_loading import semantic_build_identity; assert _dispatch.implementation() == 'native'; marker = pathlib.Path(_dispatch._native()[0].__file__).with_name('_native.marker'); assert semantic_build_identity() == marker.read_text(encoding='ascii')"
           "$RUNNER_TEMP/smoke/bin/pietto" emit-sql --dialect postgres examples/queries/active_user_emails.pietto
       - name: Compare the native wheel with its Python path on the conformance subset
-        run: python -I tests/_pietto_harness_conformance_ab.py --python "$RUNNER_TEMP/smoke/bin/python" --work "$RUNNER_TEMP/ab" --ci-subset --jobs 4
+        run: python -I tests/_pietto_harness_conformance_ab.py --python "$RUNNER_TEMP/smoke/bin/python" --work "$RUNNER_TEMP/ab" --ci-subset --exec --jobs 4
 
   native_wheel:
     name: Native / wheel ${{ matrix.platform }}
@@ -1619,7 +1647,8 @@ jobs:
           uv venv --python python "$RUNNER_TEMP/smoke"
           # uv takes the environment's directory on every platform (an interpreter path
           # would need Windows' .exe).
-          uv pip install --python "$RUNNER_TEMP/smoke" "$RUNNER_TEMP"/wheel/*.whl
+          # With the engine of the duckdb_arrow route, which the comparison's exec cells run.
+          for wheel in "$RUNNER_TEMP"/wheel/*.whl; do uv pip install --python "$RUNNER_TEMP/smoke" "$wheel[execute-duckdb]"; done
           # Native, and its identity the build's: the marker's digest (R-W9-52).
           "$RUNNER_TEMP/smoke/$BIN/python" -I -c "import pathlib; from pietto import _dispatch; from pietto._project.project_compiled_loading import semantic_build_identity; assert _dispatch.implementation() == 'native'; marker = pathlib.Path(_dispatch._native()[0].__file__).with_name('_native.marker'); assert semantic_build_identity() == marker.read_text(encoding='ascii')"
           "$RUNNER_TEMP/smoke/$BIN/pietto" emit-sql --dialect postgres examples/queries/active_user_emails.pietto
@@ -1628,7 +1657,9 @@ jobs:
           BIN: ${{ runner.os == 'Windows' && 'Scripts' || 'bin' }}
           # A Windows drive path is not a plain file URI, so Windows leaves out the lsp cells.
           NO_LSP: ${{ runner.os == 'Windows' && '--no-lsp' || '' }}
-        run: python -I tests/_pietto_harness_conformance_ab.py --python "$RUNNER_TEMP/smoke/$BIN/python" --work "$RUNNER_TEMP/ab" --ci-subset --jobs 4 $NO_LSP
+          # The exec cells' fifo and symbolic-link inputs are not yet measured on Windows.
+          EXEC: ${{ runner.os != 'Windows' && '--exec' || '' }}
+        run: python -I tests/_pietto_harness_conformance_ab.py --python "$RUNNER_TEMP/smoke/$BIN/python" --work "$RUNNER_TEMP/ab" --ci-subset --jobs 4 $NO_LSP $EXEC
 
   native_tests:
     name: Native / tests ${{ matrix.platform }}
@@ -1658,6 +1689,9 @@ jobs:
       # Full debuginfo and incremental state outgrow a hosted runner's disk.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      # The oracle tests of pietto-exec, pietto-execution and pietto-jobs run several
+      # times faster optimized; debug assertions and overflow checks stay on.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

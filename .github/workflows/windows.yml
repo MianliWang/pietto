@@ -229,7 +229,8 @@ jobs:
       - name: Smoke the native wheel in a clean environment
         run: |
           uv venv --python "$pythonLocation/bin/python" "$RUNNER_TEMP/smoke"
-          uv pip install --python "$RUNNER_TEMP/smoke/bin/python" "$RUNNER_TEMP"/wheel/*.whl
+          # With the engine of the duckdb_arrow route, which the comparison's exec cells run.
+          for wheel in "$RUNNER_TEMP"/wheel/*.whl; do uv pip install --python "$RUNNER_TEMP/smoke/bin/python" "$wheel[execute-duckdb]"; done
           # Native, and its identity the build's: the marker's digest (R-W9-52).
           "$RUNNER_TEMP/smoke/bin/python" -I -c "import pathlib; from pietto import _dispatch; from pietto._project.project_compiled_loading import semantic_build_identity; assert _dispatch.implementation() == 'native'; marker = pathlib.Path(_dispatch._native()[0].__file__).with_name('_native.marker'); assert semantic_build_identity() == marker.read_text(encoding='ascii')"
           "$RUNNER_TEMP/smoke/bin/pietto" emit-sql --dialect postgres examples/queries/active_user_emails.pietto

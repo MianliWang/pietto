@@ -85,9 +85,9 @@ setup/call/teardown秒数之和）最大的单元，未估计文件保持xdist�
 （`3.13-native`要求`pietto._dispatch.implementation() == "native"`，其余context要求`"python"`）；`Native 3.13 / package`
 （needs该wheel）做独立full collection与3.13 `Package`的installed检查（`package_smoke.py --native-wheel`），`Native 3.13`
 （needs package与七个分片）按本节规则核对其disjoint union=U并写第四份runtime summary，aggregate needs它。另有不进coverage的原生Rust job：
-`Native / Rust checks`（fmt、clippy `-D warnings`、`pietto-native`的单元测试、`pietto-cli-core`的`portable_paths`、`scripts/crate_graph.py`、三张生成表的`--check`）、三个非x86-64平台的`Native / wheel <平台>`与四个
-`Native / tests <平台>`（`cargo test --workspace`，不等wheel），runner为钉住的`ubuntu-24.04`、`ubuntu-24.04-arm`、`macos-15`、
-`windows-2025`（编译器进入捆绑SQLite的身份）；它们缓存构建目录（`actions/cache`，键为`rust-toolchain.toml`与`rust/Cargo.lock`的哈希，加上构建之前一步对`rust/`求的哈希（那时还没有`rust/target`：缓存的post步在构建之后再求一次键，那时对`rust/`求hashFiles会在测试留在`rust/target`下的条目上失败）；未命中时取同一job与runner同一把锁最近的一份，再不然任一把锁最近的一份；拓扑6起精确命中时把`rust/`的文件日期改回旧时刻，见拓扑6一段）。四个平台的wheel job都在本平台wheel上跑in-tree A/B（`tests/_pietto_harness_conformance_ab.py --ci-subset`，Windows不含lsp格）。
+`Native / Rust checks`（fmt、clippy `-D warnings`（L3起带wheel的feature）、Windows专有代码的clippy、`pietto-cli-core`的`portable_paths`、L3起DuckDB feature的两个测试目标与`pietto-execution`的DuckDB单元测试、vendored duckdb的`--check`（在`scripts/crate_graph.py`之前：冷的cargo home缺它的索引条目）、`scripts/crate_graph.py`、四张生成表的`--check`）、三个非x86-64平台的`Native / wheel <平台>`与四个
+`Native / tests <平台>`（`cargo test --workspace`，L3起`opt-level` 1，不等wheel），runner为钉住的`ubuntu-24.04`、`ubuntu-24.04-arm`、`macos-15`、
+`windows-2025`（编译器进入捆绑SQLite的身份）；它们缓存构建目录（`actions/cache`，键为`rust-toolchain.toml`与`rust/Cargo.lock`的哈希，加上构建之前一步对`rust/`求的哈希（那时还没有`rust/target`：缓存的post步在构建之后再求一次键，那时对`rust/`求hashFiles会在测试留在`rust/target`下的条目上失败）；未命中时取同一job与runner同一把锁最近的一份，再不然任一把锁最近的一份；拓扑6起精确命中时把`rust/`的文件日期改回旧时刻，见拓扑6一段）。四个平台的wheel job都在本平台wheel上跑in-tree A/B（`tests/_pietto_harness_conformance_ab.py --ci-subset`，Windows不含lsp格；L3起smoke环境装`execute-duckdb` extra，Windows以外含exec格）。
 共61个realized job，48个想在t=0启动，超过40的部分排队；health成本把原生completion链（Linux wheel、package与分片之最、completion）
 记为一条依赖路径，其余原生job各为独立路径。workflow汇总的上限随四份runtime summary变为5MiB。之前的run缺这些job，history在有三次
 拓扑4的run之前保持INSUFFICIENT_EVIDENCE。
