@@ -673,7 +673,7 @@ category = "R-REPAIR"
 between = "anchor~current"
 cells = []
 match = { count = 0 }
-approved = { by = "lead", record = "PL.143 (90-SW dialog 1); PL.100 (iii); lead 2026-12-07T02:12Z" }
+approved = { by = "lead", record = "PL.147 (lead, correcting PL.143 (1)'s reading); PL.100 (iii); lead 2026-12-07T02:12Z" }
 reproducer = "tests/test_execution_api_mysql_rows.py::test_only_the_caller_ca_file_is_trusted"
 reason = "mysql_rows trusts only the caller's ca_file: 0.2.3's mysql-connector-python context also loaded the system's default CAs (load_default_certs(); OpenSSL's default store, which SSL_CERT_FILE and SSL_CERT_DIR can name), so a server whose certificate chained only to one of them received the handshake response; it is now refused in the TLS handshake with PIE-R2004 CONNECTION_FAILED (cause InterfaceError, transaction NOT_STARTED), as the native build refuses; a fail-open repair that no corpus cell shows"
 release = "next"
@@ -687,8 +687,6 @@ match = { count = 0 }
 approved = { by = "owner", record = "PL.143 (90-SW dialog 1)" }
 reproducer = "tests/test_execution_compatibility.py::test_a_record_row_or_an_unlistable_directory_changes_the_native_identity"
 reason = "The code identity after a change that leaves every code file's bytes. The pure identity digests the *.py files that rglob lists. Case 1, a RECORD row of an installed code file edited while the file is unchanged: pure keeps its identity and loads a bundle exported before; the native identity is the build's digest only while every RECORD row holds its file's current bytes (R-W9-52), so it becomes the installed code's digest, and load_bundle refuses that bundle with PIE-R1005 PUBLIC_BUNDLE_CODE_IDENTITY. Case 2, a directory under the package that cannot be listed: rglob skips it, so pure's identity, compile_query and that bundle are unchanged while modules there import outside the identity (pure fails open); the native identity lists every directory and refuses, so compile_query and load_bundle both refuse with PIE-R1005 COMPILED_CODE_ORIGIN (load_bundle computes the installed code's identity before it compares the bundle's, as 0.2.3 does). Native refuses where pure accepts; no bundle is promised to load on every installation (compatibility policy, Bundles and saved jobs). No pack cell."
-# History: case 2's load_bundle answered PUBLIC_BUNDLE_CODE_IDENTITY until the Rust sandbox's
-# f54e2e46 (l3strayfix, D-L3N2-1) made it compute the code identity past only the argument checks.
 
 [[row]]
 id = "RG-SW-14"

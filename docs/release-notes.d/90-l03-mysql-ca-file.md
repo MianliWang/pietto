@@ -2,7 +2,7 @@
 
 This is a fail-open repair: as the
 [compatibility policy](../spec/compatibility-policy-v1.md#correctness-and-fail-open-repairs)
-asks, the release notes list it at the top (PL.143).
+asks, the release notes list it at the top (PL.100 (iii), PL.147).
 
 `MySQLAccess.ca_file` is the one trust anchor that `mysql_rows` promises.
 On a pure install the pinned `mysql-connector-python` also trusted the

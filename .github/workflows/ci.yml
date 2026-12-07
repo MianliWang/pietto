@@ -1463,8 +1463,8 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --features pietto-native/duckdb -- -D warnings
       - name: Clippy of the Windows-only code
         # pietto-winfs is empty off Windows, as is the cfg(windows) code of pietto-cli-text and
-        # pietto-project-base, so the step above never lints their unsafe FFI sites. A check
-        # links nothing (windows-sys links through raw-dylib), so it runs here.
+        # pietto-project-base, so the step above never lints that code or pietto-winfs's unsafe
+        # FFI sites. A check links nothing (windows-sys links through raw-dylib), so it runs here.
         working-directory: rust
         run: |
           rustup target add x86_64-pc-windows-msvc --toolchain 1.100.0
@@ -1566,7 +1566,7 @@ jobs:
       - name: Smoke the native wheel in a clean environment
         run: |
           uv venv --python "$pythonLocation/bin/python" "$RUNNER_TEMP/smoke"
-          # With the engine of the duckdb_arrow route, which the comparison's exec cells run.
+          # With the engine of the duckdb_arrow route, whose exec cells ci.yml's comparison runs.
           for wheel in "$RUNNER_TEMP"/wheel/*.whl; do uv pip install --python "$RUNNER_TEMP/smoke/bin/python" "$wheel[execute-duckdb]"; done
           # Native, and its identity the build's: the marker's digest (R-W9-52).
           "$RUNNER_TEMP/smoke/bin/python" -I -c "import pathlib; from pietto import _dispatch; from pietto._project.project_compiled_loading import semantic_build_identity; assert _dispatch.implementation() == 'native'; marker = pathlib.Path(_dispatch._native()[0].__file__).with_name('_native.marker'); assert semantic_build_identity() == marker.read_text(encoding='ascii')"
