@@ -489,6 +489,33 @@ def execute(
     the pinned PyArrow, the file and its source are checked when the
     attempt opens (docs/spec/sqlite-project-v1.md, "Execution").
     """
+    # Imported here, not at the top, so that the lines above keep their numbers (the
+    # UnclosedHandleWarning of the Python path names its line).
+    from pietto import _dispatch
+
+    if (
+        type(query) is CompiledQuery
+        and _dispatch.implementation() == "native"
+        and type(query._template) is _dispatch.native().CompiledTemplate
+        and _dispatch.claimed("api.execution")
+    ):
+        from pietto._project.project_compiled_loading import supported_compatibility
+        from pietto.execution._query import _native_result
+
+        (handle,) = _native_result(
+            _dispatch.native().execute(
+                query,
+                route,
+                access,
+                premise,
+                limits,
+                isolation,
+                values,
+                parameters,
+                supported_compatibility,
+            )
+        )
+        return handle
     if query is None:
         raise _refuse("PIE-R1001", "PUBLIC_QUERY_REQUIRED")
     if type(query) is not CompiledQuery:

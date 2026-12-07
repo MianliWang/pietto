@@ -126,6 +126,8 @@ include = [{ path = "src/pietto/_native.marker", format = "wheel" }]
 # Cargo reads rust/.cargo/config.toml (the qualified SQLite's LIBSQLITE3_FLAGS) only from a
 # working directory under rust/; maturin runs it from here.
 config = ["rust/.cargo/config.toml"]
+# The duckdb_arrow route runs the bundled engine (pietto.execution.execute, api.execution).
+features = ["duckdb"]
 
 [tool.maturin.sbom]
 # The Rust SBOM records absolute build paths, so the native wheel would not reproduce.
