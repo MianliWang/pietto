@@ -311,9 +311,10 @@ second build entry, `[tool.maturin]` in `pyproject.toml` beside the default
   duckdb's check below, which fetches the index entry of the path-taken
   `duckdb` that a cold cargo home lacks;
 - the native wheel, `maturin build --release --locked` with maturin installed
-  by hash from `ci/maturin-requirements.txt`, then installed in a clean
-  environment, where `pietto._dispatch.implementation()` is `native` and
-  `pietto emit-sql` runs;
+  by hash from `ci/maturin-requirements.txt`, and from L3 in Gate 2 the
+  qualified wheel below, then installed in a clean environment, where
+  `pietto._dispatch.implementation()` is `native` and `pietto emit-sql`
+  runs;
 - the privacy scan, `python -I scripts/privacy_scan.py --base <rev>`, over the
   lines a candidate adds over `<rev>` and the messages of the commits it adds:
   it fails on a home-directory path, the Rust sandbox's directory name, an
@@ -395,13 +396,44 @@ unregistered difference fails the Gate 2. The comparison's tool and the stored
 bytes come from the sandbox at a commit that the Gate 2 records, and a local
 change to them there fails the comparison.
 
+From L3 Gate 2 builds its native wheel by the release recipe: in the PyPA
+`manylinux_2_28` image pinned by digest, which only the lead pulls, from a
+clean export of the candidate with `SOURCE_DATE_EPOCH` its commit's time,
+so that its bundled SQLite is the qualified build (PL.138 (8), PL.143 (4),
+PL.144 (6)); a rehearsal's wheel of the same tree, checked by sha256, is
+its cross-check. When the tree holds `rust/crates/pietto-execution`, Gate 2
+also runs, on that wheel and with the sandbox's tools and stored bytes at
+the commit that it records: PL.123's SQLite campaign on the candidate's
+tests and the drivers' requalification under r19's 3.5 B (PL.141 (2)),
+the carried SQL-text cells and the 1,212 engine cells against PostgreSQL
+and MySQL under PL.14's slot locks; the full corpus's database-free
+execution cells; the tests of `pietto-execution` and `pietto-jobs`, built
+in the same image and run on the host's qualified ext4, their two
+qualified-storage tests first; and the server cells, the PostgreSQL and
+MySQL routes' owner tests of `pietto-exec` in release builds, one
+container per engine, whose records and server logs must equal the
+`0.2.3` oracle's. The server cells start with the host's load below 8 and
+the sandbox pools paused, and read the oracle's bytes from a cache that
+the lead refills from a live oracle before the Gate 2, byte for byte
+against any entry it holds; an entry counts only where its key, the
+digest of every input of the oracle's run, equals the run's, and a run
+whose bytes depend on the clock is never cached. Every difference fails
+the Gate 2 unless the candidate's register holds it. On that wheel,
+installed where `pietto._dispatch.implementation()` is `native` with the
+`execute-duckdb` extra, Gate 2 also runs the `duckdb_arrow` route's
+pytest owner `tests/test_execution_api_duckdb_arrow.py` with
+`tests/test_sql_duckdb_emission.py`, admitting no skip and no failure,
+since every other pytest environment that holds the extra runs the pure
+build.
+
 The crate graph layers the crates: base crates depend only on base crates,
 compile crates also on compile crates, runtime crates also on runtime crates,
 nothing depends on the shell `pietto-native`, and only the shell depends on
 pyo3. Pietto's own crates forbid `unsafe` except at reviewed FFI sites:
-`pietto-winfs` and `pietto-adbc` deny it instead, and each site allows it
-itself with a `SAFETY:` comment; `pietto-native` forbids it, though the
-crate graph lets it deny it (R-W9-27). Third-party `unsafe` and
+`pietto-winfs`, `pietto-adbc` and, from L3, `pietto-native` deny it
+instead, and each site allows it itself with a `SAFETY:` comment, in
+`pietto-native` only the Arrow C Data import of `src/arrow_ffi.rs`
+(R-W9-27). Third-party `unsafe` and
 bundled C/C++ fall under the crate policy: every registry requirement is
 exact; every locked package is a member, a crates.io package with a checksum
 or a vendored crate at `rust/vendor/<name>` with its reviewed patch; and each
