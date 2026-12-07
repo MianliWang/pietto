@@ -270,6 +270,42 @@ def test_a_verified_export_is_python_s_dataclass_only_on_python(tmp_path, monkey
         )
 
 
+def test_a_stored_batch_takes_only_its_binding_schema_as_a_requested_schema(
+    tmp_path, monkeypatch
+):
+    """A batch that a job store checked (a verified export's, as a saved read's
+    and an engine route's) exports its rows only under its binding's schema:
+    another requested schema, or a request that is no Arrow schema capsule, is
+    PIE-R4003 BATCH_TRANSFER INTEROP_REQUEST where PyArrow would cast."""
+    pa = pytest.importorskip("pyarrow")
+    case = cases.completed_saved_result(tmp_path, monkeypatch)
+    if case is None:
+        pytest.skip("qualified local storage is unavailable")
+    case.close()  # the export opens the workspace itself (RD-R-W9-35)
+    with _export(case) as exported:
+        with next(exported) as batch:
+            schema = pa.schema(batch)
+            assert schema == pa.record_batch(batch).schema
+            capsules = batch.__arrow_c_array__(schema.__arrow_c_schema__())
+            assert pa.RecordBatch._import_from_c_capsule(*capsules).schema == schema
+            other = (
+                pa.schema([f.with_name(f.name + "_x") for f in schema]),
+                pa.schema([f.with_type(pa.string()) for f in schema]),
+                pa.schema([f.with_nullable(not f.nullable) for f in schema]),
+            )
+            for requested in (*(s.__arrow_c_schema__() for s in other), 1):
+                with pytest.raises(execution.HandleMisuse) as refused:
+                    batch.__arrow_c_array__(requested)
+                failure = refused.value.failure
+                assert (failure.code, failure.detail, failure.cause) == (
+                    "PIE-R4003",
+                    "INTEROP_REQUEST",
+                    "ResultError",
+                )
+            with pytest.raises(execution.HandleMisuse, match="INTEROP_REQUEST"):
+                pa.record_batch(batch, schema=other[1])
+
+
 def test_verified_export_ignores_an_uncommitted_staging_file(tmp_path, monkeypatch):
     python_route(monkeypatch)
     case = cases.completed_saved_result(tmp_path, monkeypatch)
