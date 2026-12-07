@@ -1,0 +1,19 @@
+shape Order:
+    id: Int
+    amount: Int | None
+    note: Text | None
+    ok: Bool | None
+    price: Float | None
+
+source orders: Order = duckdb.arrow("orders")
+
+table result:
+    from orders
+    group by note
+    select:
+        c1 = note
+        C0 = count()
+        c2 = sum(amount)
+    order by:
+        C0 desc
+        c1

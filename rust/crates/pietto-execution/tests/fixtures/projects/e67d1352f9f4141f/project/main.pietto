@@ -1,0 +1,27 @@
+shape Order:
+    id: Int
+    amount: Int
+    note: Text | None
+    ok: Bool
+    price: Float
+
+source orders: Order = duckdb.arrow("orders")
+
+shape Customer:
+    id: Int
+    name: Text
+    rate: Float | None
+    key = unique(id)
+
+source customers: Customer = duckdb.arrow("customers")
+source buyers: Customer = duckdb.arrow("customers")
+
+table result:
+    from orders
+    let parent = orders
+    left join parent on parent.id == orders.amount
+    select:
+        id = orders.id
+        up = parent.id
+        s = orders.amount + parent.amount
+        r = parent.price + orders.price

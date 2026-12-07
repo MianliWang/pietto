@@ -1,0 +1,1 @@
+WITH "p0" ("c0", "c1") AS (SELECT "s0"."item_label" AS "c0", COALESCE(CAST(SUM(CASE WHEN ("s0"."item_stamp" <= (statement_timestamp() AT TIME ZONE 'UTC')) THEN CAST("s0"."item_id" AS pg_catalog.int8) END) AS pg_catalog.int8), 0) AS "c1" FROM "fixture"."items" AS "s0" GROUP BY "s0"."item_label") SELECT "t1"."c0" AS "label", "t1"."c1" AS "n" FROM "p0" AS "t1"

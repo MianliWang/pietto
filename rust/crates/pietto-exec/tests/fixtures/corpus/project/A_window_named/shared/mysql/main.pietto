@@ -1,0 +1,14 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+query result:
+    from rows
+    let ordered = window(order by id)
+    select:
+        record_id = id
+        ranked = rank() window ordered
+        densely = dense_rank() window ordered

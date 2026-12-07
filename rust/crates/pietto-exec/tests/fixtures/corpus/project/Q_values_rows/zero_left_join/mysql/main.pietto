@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+query result:
+    let seed:
+        values(rid: Int, n: Int | None)
+    from rows
+    let s = seed
+    left join s on rows.id == s.rid
+    select:
+        a = rows.id
+        b = s.n

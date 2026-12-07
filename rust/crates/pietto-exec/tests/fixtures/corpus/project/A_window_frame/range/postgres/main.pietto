@@ -1,0 +1,14 @@
+shape One:
+    id: Int
+source rows: One = postgres.table("opaque")
+table input:
+    from rows
+    select:
+        id
+        one = 1
+query result:
+    from input
+    select:
+        record_id = id
+        earliest = first_value(id) window(order by id range between 1 preceding and current row)
+        w = first_value(one) window(order by id)

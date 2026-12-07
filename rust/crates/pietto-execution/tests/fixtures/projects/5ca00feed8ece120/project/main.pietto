@@ -1,0 +1,14 @@
+shape Event:
+    id: Int
+    day: Date | None
+    at: Timestamp
+    cost: Decimal(12, 2) | None
+    big: Decimal(38, 10)
+
+source orders: Event = duckdb.arrow("orders")
+
+table result:
+    from orders
+    where at == "9999-12-31 23:59:59.499999"
+    select:
+        id

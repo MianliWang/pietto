@@ -1,0 +1,21 @@
+shape Item:
+    id: Int
+    label: Text
+    stamp: Timestamp
+    opt: Timestamp | None
+
+source items: Item = postgres.table("fixture.items")
+
+table active_items:
+    from items
+    where id > 1
+    select:
+        id
+        label
+table snap:
+    from items
+    group by:
+        label
+    select:
+        label
+        n = sum(o.id for o in group if o.stamp <= now())

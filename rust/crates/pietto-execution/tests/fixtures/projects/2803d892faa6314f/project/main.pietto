@@ -1,0 +1,13 @@
+shape Event:
+    id: Int
+    day: Date | None
+    at: Timestamp | None
+    cost: Decimal(12, 2) | None
+    big: Decimal(38, 10)
+
+source orders: Event = duckdb.arrow("orders")
+
+table result:
+    from orders
+    select:
+        total = sum(cost)

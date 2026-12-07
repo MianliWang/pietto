@@ -1,0 +1,13 @@
+shape Row:
+    id: Int
+    f0: Int | None
+
+source t: Row = mysql.table("app.t")
+source u: Row = mysql.table("app.u")
+
+query q:
+    from t
+    where ((f0 <= id) and (id != id))
+    select:
+        a0 = count(id)
+        a1 = min(f0)

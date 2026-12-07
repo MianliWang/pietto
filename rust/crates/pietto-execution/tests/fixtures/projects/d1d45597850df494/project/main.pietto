@@ -1,0 +1,27 @@
+shape Order:
+    id: Int
+    amount: Int
+    note: Text | None
+    ok: Bool
+    price: Float
+
+source orders: Order = sqlite.table("orders")
+
+shape Customer:
+    id: Int
+    name: Text
+    vip: Bool | None
+    rate: Float
+    customer_key = unique(id)
+
+source customers: Customer = sqlite.table("customers")
+
+query joined:
+    from orders
+    let c = customers
+    left join c on orders.id == c.id
+    select:
+        orders.id
+        e = c.id == orders.id
+        nt = not (c.rate > 0.0)
+        an = c.id == 1 and orders.ok

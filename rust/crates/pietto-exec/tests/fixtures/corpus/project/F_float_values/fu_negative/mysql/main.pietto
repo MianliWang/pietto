@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+table negatives:
+    from rows
+    where id > 1
+    select:
+        r = ratio
+query result:
+    union distinct:
+        from negatives
+        from negatives

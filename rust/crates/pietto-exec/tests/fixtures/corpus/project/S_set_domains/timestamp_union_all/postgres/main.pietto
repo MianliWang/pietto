@@ -1,0 +1,11 @@
+shape Stamp:
+    stamp: Timestamp | None
+source rows: Stamp = postgres.table("timestamp.set")
+table a:
+    from rows
+    select:
+        t = stamp
+query result:
+    union all:
+        from a
+        from a

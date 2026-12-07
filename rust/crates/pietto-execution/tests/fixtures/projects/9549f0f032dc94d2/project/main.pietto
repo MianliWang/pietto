@@ -1,0 +1,21 @@
+shape Pair:
+    id: Int
+    a: Int | None
+    b: Int | None
+    x: Float | None
+    y: Float | None
+
+source orders: Pair = duckdb.arrow("orders")
+
+table result:
+    from orders
+    select:
+        id
+        s = a + b
+        d = a - b
+        m = a * b
+        fs = x + y
+        fd = x - y
+        fm = x * y
+        n = -x
+        p = +x

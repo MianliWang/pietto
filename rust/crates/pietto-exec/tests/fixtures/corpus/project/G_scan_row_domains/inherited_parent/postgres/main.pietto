@@ -1,0 +1,11 @@
+shape One:
+    id: Int
+source rows: One = postgres.table("row.domain.locator.not.sql")
+query result:
+    from rows
+    where id > 0
+    select:
+        id
+    order by:
+        id
+    limit 5

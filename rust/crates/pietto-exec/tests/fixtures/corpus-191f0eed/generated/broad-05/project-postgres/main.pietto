@@ -1,0 +1,17 @@
+shape Row:
+    id: Int
+    f0: Float | None
+
+source t: Row = postgres.table("app.t")
+source u: Row = postgres.table("app.u")
+
+query q:
+    from t
+    group by:
+        id
+    select:
+        id
+        a0 = sum(id)
+    order by:
+        id desc
+    limit 3

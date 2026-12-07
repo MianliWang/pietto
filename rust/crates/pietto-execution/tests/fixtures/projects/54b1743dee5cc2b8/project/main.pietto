@@ -1,0 +1,26 @@
+shape Item:
+    id: Int
+    label: Text
+
+source items: Item = postgres.table("fixture.items")
+
+table active_items:
+    from items
+    where id > 1
+    select:
+        id
+        label
+
+query windowed(k: Int, b: Int, p: Int, v: Int | None, f: Int):
+    from items
+    select:
+        id
+        a = lag(id, k, f) window(
+            order by id)
+        n = ntile(b) window(
+            order by id)
+        t = nth_value(id, p) window(
+            order by id
+            rows between unbounded preceding and unbounded following)
+        l = lag(v) window(
+            order by id)

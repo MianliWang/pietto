@@ -1,0 +1,25 @@
+shape Order:
+    id: Int
+    amount: Int
+    note: Text | None
+    ok: Bool
+    price: Float
+    key = unique(id)
+
+source orders: Order = duckdb.arrow("orders")
+
+shape Customer:
+    id: Int
+    name: Text
+    rate: Float | None
+    key = unique(id)
+
+source customers: Customer = duckdb.arrow("customers")
+source buyers: Customer = duckdb.arrow("customers")
+
+table result:
+    from orders
+    group by ok
+    select:
+        ok
+        n = count()

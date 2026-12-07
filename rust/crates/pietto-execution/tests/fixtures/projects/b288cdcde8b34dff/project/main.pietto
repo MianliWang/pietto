@@ -1,0 +1,50 @@
+shape Order:
+    id: Int
+    amount: Int | None
+    note: Text | None
+    ok: Bool | None
+    price: Float | None
+
+shape Customer:
+    id: Int
+    name: Text
+    rate: Float | None
+    key = unique(id)
+
+shape Rate:
+    r: Float | None
+    tag: Text
+    key = unique(r)
+
+shape Visit:
+    day: Date | None
+    at: Timestamp
+    n: Int
+    cost: Decimal(12, 2) | None
+
+shape Account:
+    id: Int
+    name: Text
+    key = unique(id)
+
+shape Handle:
+    h: Text
+    n: Int
+    key = unique(h)
+
+source orders: Order = duckdb.arrow("orders")
+source customers: Customer = duckdb.arrow("customers")
+source buyers: Customer = duckdb.arrow("customers")
+source rates: Rate = duckdb.arrow("rates")
+source visits: Visit = duckdb.arrow("visits")
+source stays: Visit = duckdb.arrow("stays")
+source accounts: Account = duckdb.arrow("accounts")
+source handles: Handle = duckdb.arrow("handles")
+
+table result:
+    from orders
+    inner join handles on orders.note == handles.h
+    group by handles.h
+    select:
+        h = handles.h
+        c = count()

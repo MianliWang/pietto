@@ -1,0 +1,33 @@
+shape Item:
+    id: Int
+    label: Text
+
+source items: Item = postgres.table("fixture.items")
+
+table active_items:
+    from items
+    where id > 1
+    select:
+        id
+        label
+
+source tags: Item = postgres.table("fixture.tags")
+
+table tag_ids:
+    from tags
+    select:
+        id
+
+table flagged_items:
+    let tagged:
+        from tags
+        where id > 2
+        select:
+            tag_id = id
+    from items
+    where id not in tagged
+    select:
+        id = items.id
+        label = items.label
+        flag = 3 in tag_ids
+        unknown = None not in tag_ids

@@ -1,0 +1,18 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+source other: Row = mysql.table("other")
+query result:
+    let picked:
+        from other
+        select:
+            id
+    from rows
+    let r = picked
+    inner join r on rows.id == r.id
+    select:
+        a = rows.id

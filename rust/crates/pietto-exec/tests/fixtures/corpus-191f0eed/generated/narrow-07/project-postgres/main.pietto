@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+    f0: Bool | None
+
+source t: Row = postgres.table("app.t")
+source u: Row = postgres.table("app.u")
+
+query q:
+    from t
+    let r = u
+    cross join r
+    where (t.id != r.id)
+    select:
+        o0 = t.f0
+    order by:
+        t.id

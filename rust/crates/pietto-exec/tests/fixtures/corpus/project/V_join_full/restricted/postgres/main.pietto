@@ -1,0 +1,19 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+table leftish:
+    from rows
+    where id > 1
+    select:
+        lid = id
+query result:
+    from leftish
+    let r = rows
+    full join r on leftish.lid == r.id
+    select:
+        a = leftish.lid
+        b = r.id

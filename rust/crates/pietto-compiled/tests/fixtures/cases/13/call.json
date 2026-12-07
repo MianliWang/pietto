@@ -1,0 +1,1 @@
+{"test": "tests/test_project_r2_proposal.py::test_mysql_r2_first_page_of_a_measured_form_is_as_predicted[U17]", "args": [], "kwargs": {"module": "main.pietto", "kind": "table", "name": "result", "dialect": "mysql", "emission_contract": "contract.json"}}

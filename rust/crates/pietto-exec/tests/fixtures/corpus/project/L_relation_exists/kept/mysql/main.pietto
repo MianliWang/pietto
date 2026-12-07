@@ -1,0 +1,41 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+query first:
+    from rows
+    select:
+        TextValue = text
+        Key = id
+        key = money
+        FlagValue = flag
+        AmountValue = money
+        RatioValue = ratio
+        omitted = text
+table second:
+    from first
+    select:
+        amount2 = key
+        txt2 = TextValue
+        id2 = Key
+        flag2 = FlagValue
+        ratio2 = RatioValue
+        again = Key
+query none:
+    from first
+    where Key < Key
+    select:
+        Key
+query result:
+    from second
+    where exists first and not exists none
+    select:
+        display_text = txt2
+        record_id = id2
+        active = flag2
+        amount = amount2
+        ratio = ratio2
+        repeated = again

@@ -1,0 +1,24 @@
+shape Row:
+    id: Int
+    other: Int | None
+shape Order:
+    id: Int
+    customer_id: Int
+    total: Int
+    created_at: Int
+source rows: Row = postgres.table("rows")
+source orders: Order = postgres.table("orders")
+query result:
+    let a:
+        from rows
+        select id
+        order by id
+    let b:
+        from orders
+        select id, total
+        order by id
+    from rows
+    select:
+        id
+        xs = collect a
+        ys = collect b

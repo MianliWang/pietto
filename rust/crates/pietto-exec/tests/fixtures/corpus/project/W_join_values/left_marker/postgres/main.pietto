@@ -1,0 +1,26 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+table enriched:
+    from rows
+    let step = id + 1
+    where id > 0
+    select:
+        pid = id
+        marker = 1
+        computed = id + 1
+        stepped = step
+query result:
+    from rows
+    let r = enriched
+    left join r on rows.id == r.pid
+    select:
+        a = rows.id
+        p = r.pid
+        m = r.marker
+        c = r.computed
+        t = r.stepped

@@ -1,0 +1,21 @@
+shape Pair:
+    id: Int
+    a: Int | None
+    b: Int | None
+    r: Int
+    x: Float | None
+    y: Float | None
+
+source orders: Pair = duckdb.arrow("orders")
+
+table result:
+    from orders
+    group by r, x
+    select:
+        r
+        x
+        t = r * r
+        f = x * x
+        g = -x
+        h = +x
+        n = count()

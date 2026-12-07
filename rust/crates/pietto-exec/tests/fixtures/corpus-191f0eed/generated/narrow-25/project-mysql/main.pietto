@@ -1,0 +1,19 @@
+shape Row:
+    id: Int
+    f0: Text
+
+source t: Row = mysql.table("app.t")
+source u: Row = mysql.table("app.u")
+
+query q:
+    from t
+    let l0 = f0
+    let l1 = id
+    where (f0 is not None)
+    select:
+        id
+        f0
+        l1
+    order by:
+        f0 desc
+        id

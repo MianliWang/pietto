@@ -1,0 +1,14 @@
+from "parent.pietto" import (
+    query parent,
+)
+shape Tag:
+    id: Int
+    other: Int | None
+source tags: Tag = postgres.table("tags")
+query result:
+    let p = parent
+    from tags
+    left join p on tags.id == p.id
+    select:
+        id = tags.id
+        retained = p.sibling

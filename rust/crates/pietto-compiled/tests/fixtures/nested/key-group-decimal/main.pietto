@@ -1,0 +1,29 @@
+shape Row:
+    id: Int
+    other: Int | None
+shape Order:
+    id: Int
+    customer_id: Int
+    total: Decimal(18, 4) | None
+    created_at: Int
+    order_key = unique(id)
+source rows: Row = postgres.table("rows")
+source orders: Order = postgres.table("orders")
+query parent:
+    let recent:
+        capture rows
+        from orders
+        where orders.customer_id == rows.id
+        select:
+            total
+        order by id
+    from rows
+    select:
+        id
+        totals = collect recent
+query result:
+    from parent
+    group by totals
+    select:
+        totals
+        n = count()

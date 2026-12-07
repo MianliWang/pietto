@@ -1,0 +1,36 @@
+shape Customer:
+    id: Int | None
+    name: Text
+shape Order:
+    id: Int
+    customer_id: Int | None
+    v: Int | None
+    k: Int | None
+    flag: Bool | None
+    note: Text | None
+shape Payment:
+    id: Int
+    customer_id: Int | None
+    v: Int | None
+source customers: Customer = postgres.table("customers")
+source orders: Order = postgres.table("orders")
+source payments: Payment = postgres.table("payments")
+query result:
+    let recent:
+        capture customers
+        from orders
+        where orders.customer_id == customers.id
+        select:
+            v
+            k
+            flag
+            note
+    from customers
+    let o = recent
+    cross join o
+    select:
+        id
+        v = o.v
+        k = o.k
+        flag = o.flag
+        note = o.note

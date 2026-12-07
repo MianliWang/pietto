@@ -1,0 +1,19 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+table a:
+    from rows
+    select:
+        k = id
+table txt:
+    from rows
+    select:
+        t = text
+query result:
+    union all:
+        from a
+        from txt

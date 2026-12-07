@@ -1,0 +1,28 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+query result:
+    let low:
+        from top
+        where id < 2
+        select:
+            a = id
+    let high:
+        from top
+        where id > 0
+        select:
+            a = id
+    let top:
+        from rows
+        select:
+            id
+        order by:
+            id
+        limit 3
+    union all:
+        from low
+        from high

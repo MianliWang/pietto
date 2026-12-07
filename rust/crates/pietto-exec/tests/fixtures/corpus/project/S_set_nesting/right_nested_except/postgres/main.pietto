@@ -1,0 +1,33 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source sb: Agg = postgres.table("sb.locator.not.sql")
+table a:
+    from sb
+    where key == 1
+    select:
+        k = key
+table b:
+    from sb
+    where key == 1
+    select:
+        k = key
+table c:
+    from sb
+    where key == 1
+    select:
+        k = key
+table bc:
+    except distinct:
+        from b
+        from c
+query result:
+    except distinct:
+        from a
+        from bc

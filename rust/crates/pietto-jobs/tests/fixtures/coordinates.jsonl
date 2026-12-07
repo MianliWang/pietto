@@ -1,0 +1,651 @@
+{"wire": ["int", 0], "result": {"ok": ["int", 0]}}
+{"wire": ["int", 1], "result": {"ok": ["int", 1]}}
+{"wire": ["int", -1], "result": {"ok": ["int", -1]}}
+{"wire": ["int", 9223372036854775808], "result": {"ok": ["int", 9223372036854775808]}}
+{"wire": ["int", -1180591620717411303424], "result": {"ok": ["int", -1180591620717411303424]}}
+{"wire": ["bool", true], "result": {"ok": ["bool", true]}}
+{"wire": ["bool", false], "result": {"ok": ["bool", false]}}
+{"wire": ["str", ""], "result": {"ok": ["str", ""]}}
+{"wire": ["str", "é"], "result": {"ok": ["str", "é"]}}
+{"wire": ["str", "a\u0000b"], "result": {"ok": ["str", "a\u0000b"]}}
+{"wire": ["NoneType", null], "result": {"ok": ["NoneType", null]}}
+{"wire": ["bytes", ""], "result": {"ok": ["bytes", ""]}}
+{"wire": ["bytes", "00ff"], "result": {"ok": ["bytes", "00ff"]}}
+{"wire": ["float", "-0x0.0p+0"], "result": {"ok": ["float", "-0x0.0p+0"]}}
+{"wire": ["float", "0x1.8000000000000p+0"], "result": {"ok": ["float", "0x1.8000000000000p+0"]}}
+{"wire": ["float", "inf"], "result": {"ok": ["float", "inf"]}}
+{"wire": ["float", "-inf"], "result": {"ok": ["float", "-inf"]}}
+{"wire": ["float", "nan"], "result": {"ok": ["float", "nan"]}}
+{"wire": ["decimal", 0, [0], 0], "result": {"ok": ["decimal", 0, [0], 0]}}
+{"wire": ["decimal", 1, [1, 2, 3, 4, 5, 6], -10], "result": {"ok": ["decimal", 1, [1, 2, 3, 4, 5, 6], -10]}}
+{"wire": ["decimal", 0, [1], 5], "result": {"ok": ["decimal", 0, [1], 5]}}
+{"wire": ["decimal", 0, [], "n"], "result": {"ok": ["decimal", 0, [], "n"]}}
+{"wire": ["decimal", 1, [1, 2], "N"], "result": {"ok": ["decimal", 1, [1, 2], "N"]}}
+{"wire": ["decimal", 0, [1, 2], "n"], "result": {"ok": ["decimal", 0, [1, 2], "n"]}}
+{"wire": ["date", "2024-02-29"], "result": {"ok": ["date", "2024-02-29"]}}
+{"wire": ["date", "0001-01-01"], "result": {"ok": ["date", "0001-01-01"]}}
+{"wire": ["date", "9999-12-31"], "result": {"ok": ["date", "9999-12-31"]}}
+{"wire": ["datetime", "2024-01-02T00:00:00+00:00", 0], "result": {"ok": ["datetime", "2024-01-02T00:00:00+00:00", 0]}}
+{"wire": ["uuid", "12345678123456781234567812345678"], "result": {"ok": ["uuid", "12345678123456781234567812345678"]}}
+{"wire": ["uuid", "00000000000000000000000000000000"], "result": {"ok": ["uuid", "00000000000000000000000000000000"]}}
+{"wire": ["float", 1.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", "inf"], "result": {"ok": ["float", "inf"]}}
+{"wire": ["decimal", 2, [1], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", true, [1], 0], "result": {"ok": ["decimal", 1, [1], 0]}}
+{"wire": ["decimal", 0, [true], false], "result": {"ok": ["decimal", 0, [1], 0]}}
+{"wire": ["decimal", 0, [1], 1.0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [10], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, "1", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, "", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, {}, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [], "n"], "result": {"ok": ["decimal", 0, [], "n"]}}
+{"wire": ["decimal", 0, [1], 9223372036854775808], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [1], -9223372036854775808], "result": {"error": "InvalidOperation: [<class 'decimal.InvalidOperation'>]"}}
+{"wire": ["decimal", 0, [1], 100000000000000000000], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [1], null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05", 2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05", 1.0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02 03:04:05", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05+00:00", 0], "result": {"ok": ["datetime", "2024-01-02T03:04:05+00:00", 0]}}
+{"wire": ["date", "20240229"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "12345678123456781234567812345678"], "result": {"ok": ["uuid", "12345678123456781234567812345678"]}}
+{"wire": ["uuid", "12 34567812345678123456781234567 8"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "1234567812345678123456781234567"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "12345678123456781234567812345678AB"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "ABCDEF78123456781234567812345678"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", "0aff"], "result": {"ok": ["bytes", "0aff"]}}
+{"wire": ["bytes", "0 a"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", " 0a ff "], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", ""], "result": {"ok": ["bytes", ""]}}
+{"wire": ["bytes", 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", null], "result": {"ok": ["NoneType", null]}}
+{"wire": ["NoneType", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", 1.0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", {"a": 1}], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", false], "result": {"ok": ["bool", false]}}
+{"wire": ["str", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", 1, 2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": "int", "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": null, "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": 5, "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": {"a": 1}, "result": {"error": "KeyError: 0"}}
+{"wire": {}, "result": {"error": "KeyError: 0"}}
+{"wire": [1, 2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", 9223372036854775808], "result": {"ok": ["int", 9223372036854775808]}}
+{"wire": ["x", "2024-01-02T03:04:05", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, [0], 1], "result": {"ok": ["decimal", 1, [0], 1]}}
+{"wire": ["datetime", 0, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", "0x1p+0"], "result": {"ok": ["str", "0x1p+0"]}}
+{"wire": [2.5, "a\u0000b"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", "F"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-01", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", "x"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", [0], [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", "x"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, [0], 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", -1180591620717411303424], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "-inf"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [], [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", true, 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "0x1p+0", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [1], 1], "result": {"ok": ["decimal", 0, [1], 1]}}
+{"wire": ["bool", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", 1], "result": {"ok": ["int", 1]}}
+{"wire": ["float", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "x"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", ""], "result": {"ok": ["str", ""]}}
+{"wire": ["date", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "a\u0000b"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", "F"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", "F"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, 1, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", "2024-01-01"], "result": {"ok": ["str", "2024-01-01"]}}
+{"wire": ["bytes", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [1], "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-01", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", "é"], "result": {"ok": ["str", "é"]}}
+{"wire": ["datetime", "", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "é"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", "a\u0000b"], "result": {"ok": ["str", "a\u0000b"]}}
+{"wire": ["str", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", 0, [1, 5, 0], -2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", "x"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", "é"], "result": {"ok": ["str", "é"]}}
+{"wire": ["float", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "inf"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", "F"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [0, -1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", "F"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, "é"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", null, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [0], 1], "result": {"ok": ["decimal", 0, [0], 1]}}
+{"wire": ["int", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, "00000000000000000000000000000000"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", "2024-01-01"], "result": {"ok": ["str", "2024-01-01"]}}
+{"wire": ["float", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", -1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["0x1p+0", 0, [1, 5, 0], -2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 0, [], "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", -1180591620717411303424], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "0x0.0p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, "00000000000000000000000000000000"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "2024-01-02T00:00:00+00:00", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [], ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", 0, [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "00ff"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", 1], "result": {"ok": ["int", 1]}}
+{"wire": ["int", "F"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [1, 5, 0], 0], "result": {"ok": ["decimal", 0, [1, 5, 0], 0]}}
+{"wire": ["uuid", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "2024-01-02T03:04:05.000006", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05.000006", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [null, "2024-01-02T03:04:05.000006", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [0], "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", true, 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", -1180591620717411303424], "result": {"ok": ["int", -1180591620717411303424]}}
+{"wire": ["date", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [1], 5], "result": {"ok": ["decimal", 0, [1], 5]}}
+{"wire": [0, 9223372036854775808], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", null], "result": {"ok": ["NoneType", null]}}
+{"wire": ["bytes", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [0], -2], "result": {"ok": ["decimal", 0, [0], -2]}}
+{"wire": ["datetime", null, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 0, [1, 2], "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, "", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [[0], "-0x0.0p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", "0x1.8000000000000p+0"], "result": {"ok": ["float", "0x1.8000000000000p+0"]}}
+{"wire": ["bytes", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "12345678123456781234567812345678"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", ""], "result": {"ok": ["str", ""]}}
+{"wire": ["float", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", true, [], "n"], "result": {"ok": ["decimal", 1, [], "n"]}}
+{"wire": ["x", "-inf"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [null, "a\u0000b"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", "F"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "2024-01-02T03:04:05", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 9223372036854775808], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [2.5, 0, [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, true, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "12345678123456781234567812345678"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "12345678123456781234567812345678"], "result": {"ok": ["uuid", "12345678123456781234567812345678"]}}
+{"wire": ["bytes", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, "00000000000000000000000000000000"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, true, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", 2.5, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "0001-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [null, 0, [1, 5, 0], -2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, "", 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, 1, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", false], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", "0x1p+0"], "result": {"ok": ["str", "0x1p+0"]}}
+{"wire": ["datetime", 2.5, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", 2.5, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [0, 9223372036854775808], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T00:00:00+00:00", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "00000000000000000000000000000000"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", -1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "12345678123456781234567812345678"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", -1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "00000000000000000000000000000000"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, -1180591620717411303424], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", null, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", -1], "result": {"ok": ["int", -1]}}
+{"wire": ["uuid", "00000000000000000000000000000000"], "result": {"ok": ["uuid", "00000000000000000000000000000000"]}}
+{"wire": ["uuid", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, false], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "-inf"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T00:00:00+00:00", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "2021-11-07T01:30:00", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", true], "result": {"ok": ["bool", true]}}
+{"wire": ["bytes", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", 9223372036854775808], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, 2.5, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", "F"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "é"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "a\u0000b"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["0x1p+0", -1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", 0], "result": {"ok": ["int", 0]}}
+{"wire": ["F", "-0x0.0p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, [0], [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", 0], "result": {"ok": ["int", 0]}}
+{"wire": ["bytes", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", [1, 2], 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, "0x1p+0", -10], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "00000000000000000000000000000000"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, 1, [1, 2, 3, 4, 5, 6], -10], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-01", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "2024-01-02T03:04:05-01:30", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", false], "result": {"ok": ["bool", false]}}
+{"wire": ["n", "0x0.0p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", "0x1p+0"], "result": {"ok": ["str", "0x1p+0"]}}
+{"wire": ["datetime", "F", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", -1180591620717411303424], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "12345678123456781234567812345678"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", -1], "result": {"ok": ["int", -1]}}
+{"wire": ["date", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", false], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", 0, [0], "F"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [1, 2], [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", false], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [0, -1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T00:00:00+00:00", 0], "result": {"ok": ["datetime", "2024-01-02T00:00:00+00:00", 0]}}
+{"wire": ["NoneType", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", "x"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2021-11-07T01:30:00", "x"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", null, [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "2021-11-07T01:30:00", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", true], "result": {"ok": ["bool", true]}}
+{"wire": ["int", 9223372036854775808], "result": {"ok": ["int", 9223372036854775808]}}
+{"wire": ["int", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", false], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, "0x1p+0", -2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", "n", [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", 9223372036854775808], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "-inf"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [true, "2021-11-07T01:30:00", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", -1180591620717411303424], "result": {"ok": ["int", -1180591620717411303424]}}
+{"wire": ["int", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", 0, 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "2024-01-02T00:00:00+00:00", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", -1180591620717411303424], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", 1, [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "-0x0.0p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "n", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", 0, [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", 1, [0], "F"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, false], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T00:00:00+00:00", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", null, [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", 0, [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", false], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", "F", [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", "00ff"], "result": {"ok": ["bytes", "00ff"]}}
+{"wire": ["str", "a\u0000b"], "result": {"ok": ["str", "a\u0000b"]}}
+{"wire": ["decimal", 0, [], ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, "x", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", "-0x0.0p+0"], "result": {"ok": ["float", "-0x0.0p+0"]}}
+{"wire": ["datetime", "", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 0, [], "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, -1180591620717411303424], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", null, [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", "-inf"], "result": {"ok": ["float", "-inf"]}}
+{"wire": ["x", 9223372036854775808], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2021-11-07T01:30:00", "F"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [2.5, 0, [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 9223372036854775808], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", true, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "00000000000000000000000000000000"], "result": {"ok": ["uuid", "00000000000000000000000000000000"]}}
+{"wire": ["bytes", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [0, 1, [1, 2, 3, 4, 5, 6], -10], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", -1180591620717411303424], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", "0x1p+0", [1, 2, 3, 4, 5, 6], -10], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, 1, 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, 0, [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "inf"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "a\u0000b"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "0x1.8000000000000p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", "n", [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "é"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, "x", 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", 0, 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 9223372036854775808], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", "", [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", "x"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, true, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "a\u0000b"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "-inf"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 1, [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", "", [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "-inf"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2021-11-07T01:30:00", "x"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "00ff"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "x", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [], ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", -1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", 1, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, "2024-01-01", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", 1, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [], null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "12345678123456781234567812345678"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", "", [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 1, [1, 2], "N"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2021-11-07T01:30:00", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "00000000000000000000000000000000"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05.000006", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", 0, [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, "2024-01-01", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [0, "é"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "inf"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["int", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", -1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", "-0x0.0p+0"], "result": {"ok": ["float", "-0x0.0p+0"]}}
+{"wire": ["F", 0, [1, 2], "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [0, "é"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["float", "0x1.8000000000000p+0"], "result": {"ok": ["float", "0x1.8000000000000p+0"]}}
+{"wire": ["decimal", 1, [0], [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, 0, 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [1, 2, 3, 4, 5, 6], -10], "result": {"ok": ["decimal", 0, [1, 2, 3, 4, 5, 6], -10]}}
+{"wire": ["uuid", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", "0x1p+0", [], "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", 1, [0], "F"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, -1180591620717411303424], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "-0x0.0p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [0], true], "result": {"ok": ["decimal", 0, [0], 1]}}
+{"wire": ["datetime", "2024-01-02T00:00:00+00:00", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "12345678123456781234567812345678"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", ""], "result": {"ok": ["bytes", ""]}}
+{"wire": ["int", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", 0, [1, 5, 0], -2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [], "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, [0], [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [1], true], "result": {"ok": ["decimal", 0, [1], 1]}}
+{"wire": ["F", "2024-01-02T03:04:05", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", 9223372036854775808], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", [0], [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [0, 9223372036854775808], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05.000006", true], "result": {"ok": ["datetime", "2024-01-02T03:04:05.000006", 1]}}
+{"wire": [true, "2024-01-02T03:04:05.000006", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 1, [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [], null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", "2024-01-01"], "result": {"ok": ["str", "2024-01-01"]}}
+{"wire": ["x", 1, [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", "2024-01-01", [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "0x0.0p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "nan"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 0, [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05.000006", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [0, 0, [], "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2021-11-07T01:30:00", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "0x1p+0", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "2021-11-07T01:30:00", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 0, [1, 5, 0], -2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, "12345678123456781234567812345678"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 2.5, [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", [1, 2], 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, 1, [1, 2, 3, 4, 5, 6], -10], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [], 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", 1, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["date", 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", false], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["2024-01-01", "12345678123456781234567812345678"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, 0, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", -1180591620717411303424], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, 2.5, 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "inf"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", [1, 2], [1, 5, 0], -2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, 0, [], "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 0, [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "-0x0.0p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "é"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 0, [1, 5, 0], -2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "12345678123456781234567812345678"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [], "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, "0x1p+0", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "-inf"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["", 0, [1, 2], "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["", 1, [1, 2], "N"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", 0, [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "é"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 0, [1, 5, 0], -2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", [0], [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", 0, [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [1, 5, 0], "n"], "result": {"ok": ["decimal", 0, [1, 5, 0], "n"]}}
+{"wire": ["datetime", "2021-11-07T01:30:00", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2021-11-07T01:30:00", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", 0, [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["", 1, [1, 2], "N"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [1, 2], -2], "result": {"ok": ["decimal", 0, [1, 2], -2]}}
+{"wire": [true, "a\u0000b"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "2024-01-02T03:04:05", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", "2024-01-01", [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 1, [1, 2, 3, 4, 5, 6], -10], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 2.5, [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", 0, [1, 2], "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", ""], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [], 2.5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", "0x1p+0", [1, 2, 3, 4, 5, 6], -10], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", false], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "-0x0.0p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["str", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", 0, [0], "F"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, null, 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", "12345678123456781234567812345678"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05.000006", true], "result": {"ok": ["datetime", "2024-01-02T03:04:05.000006", 1]}}
+{"wire": ["datetime", "0x1p+0", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", [1, 2], [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "é"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", -1180591620717411303424], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", 0, [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05.000006", true], "result": {"ok": ["datetime", "2024-01-02T03:04:05.000006", 1]}}
+{"wire": ["datetime", [1, 2], 1], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, null, 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", [1, 2], [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", false], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["2024-01-01", "12345678123456781234567812345678"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, [], "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["uuid", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", "2024-01-02T03:04:05", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", "é"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", true, [1], 5], "result": {"ok": ["decimal", 1, [1], 5]}}
+{"wire": [0, 0, [], "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, null, 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, [0], [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": [1, false], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", null], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05-01:30", [1, 2]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, [0], -10], "result": {"ok": ["decimal", 1, [0], -10]}}
+{"wire": ["decimal", 1, "2024-01-01", 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 2.5, [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bool", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", 0, [1, 2], "n"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, 0, 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, [1, 5, 0], -2], "result": {"ok": ["decimal", 1, [1, 5, 0], -2]}}
+{"wire": ["n", 0, [0], 0], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["x", 0, [1, 5, 0], -2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["bytes", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", "2024-01-01", [1], 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 1, [1, 2], true], "result": {"ok": ["decimal", 1, [1, 2], 1]}}
+{"wire": ["decimal", 0, [], "2024-01-01"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["0x1p+0", 0, [1, 5, 0], -2], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["F", true], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["NoneType", "0x1p+0"], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["n", 9223372036854775808], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["decimal", 0, 2.5, 5], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}
+{"wire": ["datetime", "2024-01-02T03:04:05", [0]], "result": {"error": "JobStoreError: CHUNK_COORDINATE"}}

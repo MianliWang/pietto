@@ -1,0 +1,15 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+query result:
+    from rows
+    let k = -0.0 if id > 1 else 0.0
+    group by:
+        k
+    select:
+        k
+        n = count()

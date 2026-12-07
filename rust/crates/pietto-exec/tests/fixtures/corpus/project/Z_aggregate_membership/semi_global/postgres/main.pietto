@@ -1,0 +1,21 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source agg: Agg = postgres.table("aggregate.locator.not.sql")
+source keys: Agg = postgres.table("keys.locator.not.sql")
+table g:
+    from agg
+    select:
+        total = count()
+query result:
+    from keys
+    let r = g
+    where any(keys.key == r.total for r in r)
+    select:
+        a = keys.key

@@ -1,0 +1,24 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+table w:
+    from rows
+    select:
+        k = id
+    qualify:
+        row_number() window(order by id) <= 2
+table top:
+    from rows
+    select:
+        k = id
+    order by:
+        id
+    limit 2
+query result:
+    union distinct:
+        from w
+        from top

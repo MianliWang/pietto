@@ -1,0 +1,33 @@
+shape Row:
+    id: Int
+    decoy: Int
+    plain: Int
+    neighbor: Int | None
+source rows: Row = postgres.table("opaque")
+table first:
+    from rows
+    select:
+        id
+        neighbor
+        base = 17
+        unused = True
+        zero = -0.0
+table second:
+    from first
+    select:
+        record_id = id
+        neighbor
+        renamed = base
+        repeated = base
+        ratio = 1.5
+        zero
+query result:
+    from second
+    select:
+        id = record_id
+        neighbor
+        literal = renamed
+        again = repeated
+        ratio
+        zero
+        added = "雪?%s $1"

@@ -1,0 +1,25 @@
+shape Row:
+    id: Int
+    other: Int | None
+shape Order:
+    id: Int
+    customer_id: Int
+    total: Int
+    created_at: Int
+source rows: Row = postgres.table("rows")
+source orders: Order = postgres.table("orders")
+query result:
+    let totals:
+        from orders
+        group by:
+            customer_id
+        select:
+            customer_id
+            n = count()
+        order by:
+            n desc
+            customer_id
+    from rows
+    select:
+        id
+        busiest = collect totals

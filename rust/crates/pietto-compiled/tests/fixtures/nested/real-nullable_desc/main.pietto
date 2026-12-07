@@ -1,0 +1,23 @@
+shape Row:
+    id: Int
+    other: Int | None
+shape Order:
+    id: Int
+    customer_id: Int
+    total: Int
+    created_at: Int
+source rows: Row = postgres.table("rows")
+source orders: Order = postgres.table("orders")
+query result:
+    let kids:
+        from rows
+        select:
+            id
+        order by:
+            other desc
+            id
+        limit 2
+    from rows
+    select:
+        id
+        nested = collect kids

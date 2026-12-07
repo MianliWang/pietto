@@ -1,0 +1,894 @@
+//! Native output binding (`project_execution_reader`: `bind_native_output`, `bind_stored_output`,
+//! `check_native_column`, `_observation`, `_nested_observation`, `bind_native_projection`) against
+//! the oracle: every VERIFIED PostgreSQL/MySQL emission of every owner of pietto-emit's
+//! `verification_mutants.jsonl`, `render_projects.jsonl` and `binding_projects.jsonl`, with the
+//! metadata `tools/exec1/dump_native_binding.py` (191f0eed) synthesized from the verified output:
+//! each route's honest description, mutants of its first scalar column, a short description, the
+//! stored binding and the plain PostgreSQL request's projection. A binding is each field's
+//! observation and nullability, or the exception.
+//!
+//! `native_decoding_matches_the_oracle` runs `decode_native_rows` and `decode_carrier_rows` over the
+//! rows `dump_native_binding.py --decode` built from the same projects plus pietto-results'
+//! `output_binding.jsonl` (every nested project): honest metadata per route, good rows and their
+//! mutants; a case is its decoded rows (and referenced child rows) or the exception.
+//!
+//! `execution_payloads_match_the_oracle` runs `ExecutionPayloads` (construction and `accept`) over
+//! `tools/exec1/dump_payloads.py`'s cases (render, binding and pietto-results' output_binding
+//! projects; every route, limits that pass, cut rows or bytes, or refuse the batch builder, and a
+//! producer of another output).
+#![recursion_limit = "1024"]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
+use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
+use pietto_exec::_project::project_execution::{
+    ExecutionLimits, PostgresAccess, prepare_execution, results_raised,
+};
+use pietto_exec::_project::project_execution_reader::{
+    AdbcColumnMeta, ExecutionPayloads, MySQLColumnMeta, NativeMeta, PgColumnMeta,
+    bind_native_output, bind_native_projection, bind_stored_output, decode_carrier_rows,
+    decode_native_rows,
+};
+use pietto_exec::py::{
+    EmissionArtifactOrCompiledEmissionArtifact as Artifact, PostgresAccessOrMySQLAccess as Access,
+};
+use pietto_plan::_project::project_sql_emission_parameters::{Date, Datetime, DecimalValue};
+use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
+use pietto_results::_project::project_arrow_result::Value as Row;
+use pietto_results::_project::project_result_binding::{
+    Bound, ProducerObservation, ProducerResultBinding,
+};
+use pietto_results::_project::project_result_contract::Raise;
+use pietto_results::_project::project_result_output::prepare_output;
+use pyvalue::json::{Key, Value};
+use pyvalue::json_read::{Hooks, loads};
+use pyvalue::{PyInt, PyStr};
+
+fn get<'a>(value: &'a Value, name: &str) -> &'a Value {
+    let Value::Object(pairs) = value else {
+        panic!("not an object")
+    };
+    &pairs
+        .iter()
+        .find(|(key, _)| *key == Key::Str(PyStr::from(name)))
+        .expect(name)
+        .1
+}
+
+fn s(value: &Value) -> String {
+    let Value::Str(text) = value else {
+        panic!("not a string: {value:?}")
+    };
+    text.as_str().expect("UTF-8").to_owned()
+}
+
+fn items(value: &Value) -> &[Value] {
+    let Value::Array(items) = value else {
+        panic!("not an array")
+    };
+    items
+}
+
+fn text(value: &str) -> Value {
+    Value::Str(PyStr::from(value))
+}
+
+fn list(items: impl IntoIterator<Item = Value>) -> Value {
+    Value::Array(items.into_iter().collect())
+}
+
+fn object(pairs: Vec<(&str, Value)>) -> Value {
+    Value::Object(
+        pairs
+            .into_iter()
+            .map(|(key, value)| (Key::Str(PyStr::from(key)), value))
+            .collect(),
+    )
+}
+
+fn int(value: &Value) -> i64 {
+    let Value::Int(value) = value else {
+        panic!("not an int: {value:?}")
+    };
+    value.decimal_unlimited().parse().expect("int")
+}
+
+fn optional<T>(value: &Value, read: impl Fn(&Value) -> T) -> Option<T> {
+    match value {
+        Value::Null => None,
+        value => Some(read(value)),
+    }
+}
+
+fn boolean(value: &Value) -> bool {
+    matches!(value, Value::Bool(true))
+}
+
+fn number(value: i64) -> Value {
+    Value::Int(PyInt::from(value))
+}
+
+fn decode(meta: &Value) -> NativeMeta {
+    let Value::Object(pairs) = meta else {
+        panic!("meta")
+    };
+    let (Key::Str(kind), fields) = &pairs[0] else {
+        panic!("kind")
+    };
+    let f = items(fields);
+    match kind.as_str().expect("UTF-8") {
+        "pg" => NativeMeta::Postgres(PgColumnMeta {
+            name: s(&f[0]),
+            type_code: int(&f[1]),
+            null_ok: None,
+            precision: optional(&f[2], int),
+            scale: optional(&f[3], int),
+            display_size: None,
+            internal_size: None,
+        }),
+        "mysql" => NativeMeta::MySQL(MySQLColumnMeta {
+            name: s(&f[0]),
+            type_code: int(&f[1]),
+            null_ok: optional(&f[2], int),
+            flags: int(&f[3]),
+            charset: int(&f[4]),
+        }),
+        "adbc" => NativeMeta::Adbc(AdbcColumnMeta {
+            ordinal: int(&f[0]),
+            name: s(&f[1]),
+            r#type: s(&f[2]),
+            metadata: items(&f[3])
+                .iter()
+                .map(|pair| (s(&items(pair)[0]), s(&items(pair)[1])))
+                .collect(),
+            nullable: optional(&f[4], boolean),
+        }),
+        other => panic!("meta kind {other}"),
+    }
+}
+
+fn observation(o: &ProducerObservation) -> Value {
+    let opt = |v: Option<i64>| v.map_or(Value::Null, number);
+    list([
+        number(o.ordinal),
+        text(&o.label),
+        text(&o.family),
+        text(&o.storage),
+        opt(o.lower),
+        opt(o.upper),
+        o.protocol_nullable.map_or(Value::Null, Value::Bool),
+        text(&o.domain),
+        text(&o.carrier),
+        o.text.as_ref().map_or(Value::Null, |t| {
+            list([
+                number(t.max_characters),
+                text(&t.encoding),
+                text(&t.collation),
+                text(&t.padding),
+                opt(t.storage_length),
+            ])
+        }),
+        o.decimal.map_or(Value::Null, |d| {
+            list([number(d.precision), number(d.scale)])
+        }),
+        o.meaning.as_ref().map_or(Value::Null, |law| {
+            let name = format!("{law:?}");
+            text(name.split('(').next().unwrap_or_default())
+        }),
+        opt(o.fractional_seconds),
+    ])
+}
+
+fn error(class: &str, message: &str) -> Value {
+    object(vec![("error", list([text(class), text(message)]))])
+}
+
+fn facts(result: Result<Arc<ProducerResultBinding>, Raise>) -> Value {
+    let binding = match result {
+        Ok(binding) => binding,
+        Err(raise) => {
+            let raised = results_raised(raise);
+            return error(raised.class, &raised.message);
+        }
+    };
+    let fields = binding.fields.iter().map(|f| match f {
+        Bound::Field(f) => list([observation(&f.observation), Value::Bool(f.nullable)]),
+        Bound::Nested(f) => list([
+            text("nested"),
+            observation(&f.count),
+            list(f.children.iter().map(|c| observation(&c.observation))),
+            Value::Bool(f.nullable),
+        ]),
+    });
+    object(vec![("fields", list(fields))])
+}
+
+/// One case of `dump_native_binding.cases`, keys as the dump writes them.
+fn run(name: &str, artifact: &Artifact, case: &Value) -> Value {
+    let held = artifact.held();
+    let metas: Option<Vec<NativeMeta>> = match case {
+        Value::Object(pairs) => pairs
+            .iter()
+            .find(|(k, _)| *k == Key::Str(PyStr::from("metadata")))
+            .map(|(_, m)| items(m).iter().map(decode).collect()),
+        _ => None,
+    };
+    let mut got = if name == "projection" {
+        let access = Access::PostgresAccess(Arc::new(PostgresAccess {
+            host: "127.0.0.1".to_owned(),
+            port: 5432,
+            database: "d".to_owned(),
+            user: "u".to_owned(),
+            password: "p".to_owned(),
+            sslmode: "disable".to_owned(),
+            ca_file: None,
+        }));
+        let request = prepare_execution(
+            artifact,
+            access,
+            Arc::new(ExecutionLimits::default()),
+            "stable",
+            None,
+            None,
+            None,
+            None,
+            "",
+            None,
+            None,
+        );
+        match request {
+            Err(raised) => return error(raised.class, &raised.message),
+            Ok(request) => facts(bind_native_projection(&request, metas.as_deref())),
+        }
+    } else {
+        let output = match prepare_output(&held, None) {
+            Ok(output) => output,
+            Err(raise) => {
+                let raised = results_raised(raise);
+                return error(raised.class, &raised.message);
+            }
+        };
+        let (route, kind) = name.split_once(':').expect("route:case");
+        if kind == "stored" {
+            facts(bind_stored_output(&output, route))
+        } else {
+            facts(bind_native_output(&output, route, metas.as_deref()))
+        }
+    };
+    if let (Value::Object(pairs), Value::Object(want)) = (&mut got, case)
+        && let Some(metadata) = want
+            .iter()
+            .find(|(k, _)| *k == Key::Str(PyStr::from("metadata")))
+    {
+        pairs.push(metadata.clone());
+        pairs.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+    }
+    got
+}
+
+#[test]
+fn native_bindings_match_the_oracle() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let projects: Vec<Value> = [
+        "../pietto-emit/tests/fixtures/verification_mutants.jsonl",
+        "tests/fixtures/render_projects.jsonl",
+        "tests/fixtures/binding_projects.jsonl",
+    ]
+    .iter()
+    .flat_map(|name| {
+        std::fs::read_to_string(manifest.join(name))
+            .expect("projects")
+            .lines()
+            .map(|line| loads(&PyStr::from(line), &mut Hooks::default()).expect("record"))
+            .collect::<Vec<_>>()
+    })
+    .collect();
+    let path = std::env::var("PIETTO_NATIVE_BINDING").map_or_else(
+        |_| manifest.join("tests/fixtures/native_binding.jsonl"),
+        PathBuf::from,
+    );
+    let data = std::fs::read_to_string(path).expect("fixture");
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("native_binding");
+    let _ = std::fs::remove_dir_all(&base);
+    let (mut cases, mut failures) = (0, Vec::new());
+    let mut pending: std::collections::BTreeMap<String, usize> = Default::default();
+    std::panic::set_hook(Box::new(|_| {}));
+    for (number, line) in data.lines().enumerate() {
+        let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");
+        let project = s(get(&record, "project"));
+        if items(get(&record, "artifacts")).is_empty() {
+            continue;
+        }
+        let source = projects
+            .iter()
+            .find(|p| s(get(p, "project")) == project)
+            .expect("project");
+        let root = base.join(number.to_string());
+        let Value::Object(files) = get(source, "files") else {
+            panic!("files")
+        };
+        for (name, content) in files {
+            let Key::Str(name) = name else { panic!("name") };
+            let file = root.join(name.as_str().expect("UTF-8"));
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+            std::fs::write(&file, s(content)).expect("file");
+        }
+        let family = s(get(source, "family"));
+        let policy = match s(get(source, "policy")).as_str() {
+            "preserve" => ProjectSQLLiteralPolicy::PreserveLiterals,
+            _ => ProjectSQLLiteralPolicy::BindSafeLiterals,
+        };
+        let Ok(context) = _prepare_emission_context(&root, &"contract.json".into()) else {
+            panic!("{project}: no emission context")
+        };
+        for entry in items(get(&record, "artifacts")) {
+            let owner = usize::try_from(int(get(entry, "owner"))).expect("owner");
+            let Outcome::EmissionOutcome(outcome) =
+                _emit_owner(&context, &context.owners[owner], &family, policy, false)
+            else {
+                panic!("{project} owner {owner}: not an emission outcome")
+            };
+            let artifact = Artifact::EmissionArtifact(outcome.artifact.clone().expect("artifact"));
+            let Value::Object(want) = get(entry, "cases") else {
+                panic!("cases")
+            };
+            for (name, expected) in want {
+                let Key::Str(name) = name else { panic!("name") };
+                let name = name.as_str().expect("UTF-8");
+                cases += 1;
+                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(name, &artifact, expected)
+                }));
+                let got = match got {
+                    Ok(got) => got,
+                    Err(payload) => {
+                        let message = (payload.downcast_ref::<String>().cloned())
+                            .or_else(|| payload.downcast_ref::<&str>().map(|m| (*m).to_owned()))
+                            .unwrap_or_default();
+                        *pending.entry(message).or_default() += 1;
+                        continue;
+                    }
+                };
+                if format!("{got:?}") != format!("{expected:?}") {
+                    failures.push(format!(
+                        "{project} {owner} {name}:\n  got  {got:?}\n  want {expected:?}"
+                    ));
+                }
+            }
+        }
+    }
+    let _ = std::panic::take_hook();
+    eprintln!(
+        "{cases} native binding cases, {} failures, {} pending",
+        failures.len(),
+        pending.values().sum::<usize>()
+    );
+    for (message, count) in &pending {
+        eprintln!("  pending {count}: {message}");
+    }
+    assert!(
+        pending.is_empty(),
+        "a panicking case is a failure: {pending:?}"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} of {cases} differ:\n{}",
+        failures.len(),
+        failures[..failures.len().min(6)].join("\n")
+    );
+    assert!(cases >= 2000, "{cases} cases");
+}
+
+/// A typed value of the decode dump (`enc` in `dump_native_binding.py`).
+fn row_value(value: &Value) -> Row {
+    if let Value::Null = value {
+        return Row::None;
+    }
+    let parts = items(value);
+    let text = || s(&parts[1]);
+    match s(&parts[0]).as_str() {
+        "bool" => Row::Bool(boolean(&parts[1])),
+        "int" => Row::Int(PyInt::parse(&PyStr::from(text())).expect("int")),
+        "float" => Row::Float(text().parse().expect("float")),
+        "str" => {
+            let Value::Str(text) = &parts[1] else {
+                panic!("str")
+            };
+            Row::Str(text.clone())
+        }
+        "bytes" => Row::Bytes(
+            (0..text().len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&text()[i..i + 2], 16).expect("hex"))
+                .collect(),
+        ),
+        "dec" => match pyvalue::decimal::DecimalValue::parse(&PyStr::from(text())).expect("dec") {
+            pyvalue::decimal::DecimalValue::Finite(d) => Row::Decimal(DecimalValue::Finite(d)),
+            pyvalue::decimal::DecimalValue::NaN {
+                negative,
+                signaling,
+                payload,
+            } => Row::Decimal(DecimalValue::NaN {
+                negative,
+                signaling,
+                payload,
+            }),
+            pyvalue::decimal::DecimalValue::Infinite { negative } => {
+                Row::Decimal(DecimalValue::Infinite { negative })
+            }
+        },
+        "date" => {
+            let d = pyvalue::datetime::Date::fromisoformat(&PyStr::from(text())).expect("date");
+            Row::Date(Date::new(d.year, d.month, d.day).expect("date"))
+        }
+        "dt" => {
+            let d =
+                pyvalue::datetime::Datetime::fromisoformat(&PyStr::from(text())).expect("datetime");
+            Row::Datetime {
+                value: Datetime {
+                    date: Date::new(d.date.year, d.date.month, d.date.day).expect("date"),
+                    hour: d.hour,
+                    minute: d.minute,
+                    second: d.second,
+                    microsecond: d.microsecond,
+                    utcoffset: d.utcoffset.map(|micros| micros / 1_000_000),
+                },
+                fold: u8::try_from(int(&parts[2])).expect("fold"),
+            }
+        }
+        "uuid" => Row::Uuid(u128::from_str_radix(&text(), 16).expect("uuid")),
+        "tuple" => Row::Tuple(items(&parts[1]).iter().map(row_value).collect()),
+        "list" => Row::List(items(&parts[1]).iter().map(row_value).collect()),
+        other => panic!("value kind {other}"),
+    }
+}
+
+/// `enc` of a decoded value.
+fn encoded(value: &Row) -> Value {
+    let pair = |kind: &str, value: Value| list([text(kind), value]);
+    match value {
+        Row::None => Value::Null,
+        Row::Bool(b) => pair("bool", Value::Bool(*b)),
+        Row::Int(n) => pair("int", text(&n.decimal_unlimited())),
+        Row::Float(x) => pair("float", text(&pyvalue::float::repr(*x))),
+        Row::Str(s) => pair("str", Value::Str(s.clone())),
+        Row::Bytes(b) => pair(
+            "bytes",
+            text(&b.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        ),
+        Row::Decimal(DecimalValue::Finite(d)) => pair("dec", text(&d.to_sci_string())),
+        Row::Decimal(DecimalValue::NaN { .. }) => pair("dec", text("NaN")),
+        Row::Decimal(DecimalValue::Infinite { negative }) => pair(
+            "dec",
+            text(if *negative { "-Infinity" } else { "Infinity" }),
+        ),
+        Row::Date(d) => pair(
+            "date",
+            text(&format!("{:04}-{:02}-{:02}", d.year, d.month, d.day)),
+        ),
+        Row::Datetime { value: d, fold } => {
+            let mut iso = format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                d.date.year, d.date.month, d.date.day, d.hour, d.minute, d.second
+            );
+            if d.microsecond != 0 {
+                iso += &format!(".{:06}", d.microsecond);
+            }
+            if let Some(offset) = d.utcoffset {
+                let sign = if offset < 0 { '-' } else { '+' };
+                iso += &format!(
+                    "{sign}{:02}:{:02}",
+                    offset.abs() / 3600,
+                    offset.abs() / 60 % 60
+                );
+            }
+            list([text("dt"), text(&iso), number(i64::from(*fold))])
+        }
+        Row::Uuid(u) => pair("uuid", text(&format!("{u:032x}"))),
+        Row::Tuple(v) => pair("tuple", list(v.iter().map(encoded))),
+        Row::List(v) => pair("list", list(v.iter().map(encoded))),
+        Row::Other => panic!("an Other value"),
+    }
+}
+
+/// `outcome` of the decode dump.
+fn decoded(got: Result<(Vec<Vec<Row>>, Option<i64>), Raise>) -> Value {
+    match got {
+        Err(raise) => {
+            let raised = results_raised(raise);
+            error(raised.class, &raised.message)
+        }
+        Ok((rows, referenced)) => {
+            let mut pairs = vec![(
+                "rows",
+                list(rows.iter().map(|r| list(r.iter().map(encoded)))),
+            )];
+            if let Some(referenced) = referenced {
+                pairs.insert(0, ("referenced", number(referenced)));
+            }
+            object(pairs)
+        }
+    }
+}
+
+#[test]
+fn native_decoding_matches_the_oracle() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let projects: Vec<Value> = [
+        "../pietto-emit/tests/fixtures/verification_mutants.jsonl",
+        "tests/fixtures/render_projects.jsonl",
+        "tests/fixtures/binding_projects.jsonl",
+        "../pietto-results/tests/fixtures/output_binding.jsonl",
+    ]
+    .iter()
+    .flat_map(|name| {
+        std::fs::read_to_string(manifest.join(name))
+            .expect("projects")
+            .lines()
+            .map(|line| loads(&PyStr::from(line), &mut Hooks::default()).expect("record"))
+            .collect::<Vec<_>>()
+    })
+    .collect();
+    let data = std::fs::read_to_string(manifest.join("tests/fixtures/native_decode.jsonl"))
+        .expect("fixture");
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("native_decode");
+    let _ = std::fs::remove_dir_all(&base);
+    let (mut cases, mut failures) = (0, Vec::new());
+    for (number, line) in data.lines().enumerate() {
+        let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");
+        let project = s(get(&record, "project"));
+        if items(get(&record, "artifacts")).is_empty() {
+            continue;
+        }
+        let source = projects
+            .iter()
+            .find(|p| s(get(p, "project")) == project)
+            .expect("project");
+        let root = base.join(number.to_string());
+        let Value::Object(files) = get(source, "files") else {
+            panic!("files")
+        };
+        for (name, content) in files {
+            let Key::Str(name) = name else { panic!("name") };
+            let file = root.join(name.as_str().expect("UTF-8"));
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+            std::fs::write(&file, s(content)).expect("file");
+        }
+        let family = s(get(source, "family"));
+        let policy = match s(get(source, "policy")).as_str() {
+            "preserve" => ProjectSQLLiteralPolicy::PreserveLiterals,
+            _ => ProjectSQLLiteralPolicy::BindSafeLiterals,
+        };
+        let Ok(context) = _prepare_emission_context(&root, &"contract.json".into()) else {
+            panic!("{project}: no emission context")
+        };
+        for entry in items(get(&record, "artifacts")) {
+            let owner = usize::try_from(int(get(entry, "owner"))).expect("owner");
+            let Outcome::EmissionOutcome(outcome) =
+                _emit_owner(&context, &context.owners[owner], &family, policy, false)
+            else {
+                panic!("{project} owner {owner}: not an emission outcome")
+            };
+            let held =
+                Artifact::EmissionArtifact(outcome.artifact.clone().expect("artifact")).held();
+            let output = prepare_output(&held, None).expect("output");
+            let Value::Object(routes) = get(entry, "routes") else {
+                panic!("routes")
+            };
+            for (route, facts) in routes {
+                let Key::Str(route) = route else {
+                    panic!("route")
+                };
+                let route = route.as_str().expect("UTF-8");
+                let metas: Vec<NativeMeta> =
+                    items(get(facts, "metadata")).iter().map(decode).collect();
+                let mut check = |name: &str, got: Value, want: &Value| {
+                    cases += 1;
+                    if format!("{got:?}") != format!("{want:?}") {
+                        failures.push(format!(
+                            "{project} {owner} {route} {name}:\n  got  {got:?}\n  want {want:?}"
+                        ));
+                    }
+                };
+                for case in items(get(facts, "native")) {
+                    let rows: Vec<Vec<Row>> = (items(get(case, "rows")).iter())
+                        .map(|row| match row_value(row) {
+                            Row::Tuple(values) | Row::List(values) => values,
+                            _ => panic!("row"),
+                        })
+                        .collect();
+                    let got = decode_native_rows(&output, route, Some(&metas), &rows)
+                        .map(|(_, rows)| (rows, None));
+                    check(&s(get(case, "name")), decoded(got), get(case, "want"));
+                }
+                let Value::Object(pairs) = facts else {
+                    panic!("facts")
+                };
+                let Some((_, carrier)) = pairs
+                    .iter()
+                    .find(|(k, _)| *k == Key::Str(PyStr::from("carrier")))
+                else {
+                    continue;
+                };
+                let producer = bind_native_output(&output, route, Some(&metas)).expect("producer");
+                for case in items(carrier) {
+                    let rows: Vec<Row> = items(get(case, "rows")).iter().map(row_value).collect();
+                    let got = decode_carrier_rows(&producer, &rows, int(get(case, "children")))
+                        .map(|(rows, referenced)| (rows, Some(referenced)));
+                    check(&s(get(case, "name")), decoded(got), get(case, "want"));
+                }
+            }
+        }
+    }
+    eprintln!("{cases} decode cases, {} failures", failures.len());
+    assert!(
+        failures.is_empty(),
+        "{} of {cases} differ:\n{}",
+        failures.len(),
+        failures[..failures.len().min(6)].join("\n")
+    );
+    assert!(cases >= 7000, "{cases} cases");
+}
+
+/// One step of `dump_payloads.steps`, spelled the same way on both sides.
+fn step(found: Result<String, (String, String)>) -> String {
+    match found {
+        Ok(text) => text,
+        Err((class, message)) => format!("error {class} {message}"),
+    }
+}
+
+fn expected_step(value: &Value) -> String {
+    let Value::Object(pairs) = value else {
+        panic!("step")
+    };
+    if let Some((_, e)) = pairs
+        .iter()
+        .find(|(k, _)| *k == Key::Str(PyStr::from("error")))
+    {
+        let e = items(e);
+        return format!("error {} {}", s(&e[0]), s(&e[1]));
+    }
+    let usage: Vec<i64> = items(get(value, "usage")).iter().map(int).collect();
+    let counters: Vec<i64> = items(get(value, "counters")).iter().map(int).collect();
+    format!(
+        "batch {} usage {usage:?} counters {counters:?}",
+        int(get(value, "batch"))
+    )
+}
+
+fn raised_pair(raise: Raise) -> (String, String) {
+    let raised = results_raised(raise);
+    (raised.class.to_owned(), raised.message)
+}
+
+#[test]
+fn execution_payloads_match_the_oracle() {
+    use pietto_exec::_project::project_execution::MySQLAccess;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let projects: Vec<Value> = [
+        "tests/fixtures/render_projects.jsonl",
+        "tests/fixtures/binding_projects.jsonl",
+        "../pietto-results/tests/fixtures/output_binding.jsonl",
+    ]
+    .iter()
+    .flat_map(|name| {
+        std::fs::read_to_string(manifest.join(name))
+            .expect("projects")
+            .lines()
+            .map(|line| loads(&PyStr::from(line), &mut Hooks::default()).expect("record"))
+            .collect::<Vec<_>>()
+    })
+    .collect();
+    let data =
+        std::fs::read_to_string(manifest.join("tests/fixtures/payloads.jsonl")).expect("fixture");
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("payloads");
+    let _ = std::fs::remove_dir_all(&base);
+    let access = |family: &str| {
+        if family == "postgres" {
+            Access::PostgresAccess(Arc::new(PostgresAccess {
+                host: "127.0.0.1".to_owned(),
+                port: 5432,
+                database: "d".to_owned(),
+                user: "u".to_owned(),
+                password: "p".to_owned(),
+                sslmode: "disable".to_owned(),
+                ca_file: None,
+            }))
+        } else {
+            Access::MySQLAccess(Arc::new(MySQLAccess {
+                host: "127.0.0.1".to_owned(),
+                port: 3306,
+                database: "d".to_owned(),
+                user: "u".to_owned(),
+                password: "p".to_owned(),
+                ca_file: "/ca.pem".to_owned(),
+                account: "u@%".to_owned(),
+                roles: "NONE".to_owned(),
+                verify_identity: true,
+                loopback_tls_exception: false,
+                transaction_observation: "performance_schema_own_transaction".to_owned(),
+            }))
+        }
+    };
+    let (mut cases, mut skipped, mut failures) = (0, 0, Vec::new());
+    for (number, line) in data.lines().enumerate() {
+        let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");
+        let project = s(get(&record, "project"));
+        if items(get(&record, "artifacts")).is_empty() {
+            continue;
+        }
+        let source = projects
+            .iter()
+            .find(|p| s(get(p, "project")) == project)
+            .expect("project");
+        let root = base.join(number.to_string());
+        let Value::Object(files) = get(source, "files") else {
+            panic!("files")
+        };
+        for (name, content) in files {
+            let Key::Str(name) = name else { panic!("name") };
+            let file = root.join(name.as_str().expect("UTF-8"));
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+            std::fs::write(&file, s(content)).expect("file");
+        }
+        let family = s(get(source, "family"));
+        let policy = match s(get(source, "policy")).as_str() {
+            "preserve" => ProjectSQLLiteralPolicy::PreserveLiterals,
+            _ => ProjectSQLLiteralPolicy::BindSafeLiterals,
+        };
+        let Ok(context) = _prepare_emission_context(&root, &"contract.json".into()) else {
+            panic!("{project}: no emission context")
+        };
+        for entry in items(get(&record, "artifacts")) {
+            let owner = usize::try_from(int(get(entry, "owner"))).expect("owner");
+            let Outcome::EmissionOutcome(outcome) =
+                _emit_owner(&context, &context.owners[owner], &family, policy, false)
+            else {
+                panic!("{project} owner {owner}: not an emission outcome")
+            };
+            let artifact = Artifact::EmissionArtifact(outcome.artifact.clone().expect("artifact"));
+            let held = artifact.held();
+            let output = prepare_output(&held, None).expect("output");
+            let Value::Object(routes) = get(entry, "routes") else {
+                panic!("routes")
+            };
+            for (route, route_cases) in routes {
+                let Key::Str(route) = route else {
+                    panic!("route")
+                };
+                let route = route.as_str().expect("UTF-8");
+                let Value::Object(named) = route_cases else {
+                    panic!("cases")
+                };
+                let mut metas: Vec<NativeMeta> = Vec::new();
+                for (name, case) in named {
+                    let Key::Str(name) = name else { panic!("name") };
+                    let name = name.as_str().expect("UTF-8");
+                    let Value::Object(fields) = case else {
+                        panic!("case")
+                    };
+                    let field = |key: &str| {
+                        fields
+                            .iter()
+                            .find(|(k, _)| *k == Key::Str(PyStr::from(key)))
+                            .map(|(_, v)| v)
+                    };
+                    if field("decode").is_some() {
+                        skipped += 1;
+                        continue;
+                    }
+                    // `max_bytes` reuses the description of `default` (sorted before it).
+                    if let Some(m) = field("metadata") {
+                        metas = items(m).iter().map(decode).collect();
+                    }
+                    let chunks: Vec<Vec<Row>> = field("rows").map_or(Vec::new(), |rows| {
+                        items(rows)
+                            .iter()
+                            .map(|chunk| items(chunk).iter().map(row_value).collect())
+                            .collect()
+                    });
+                    let mut limits = ExecutionLimits::default();
+                    match name {
+                        "max_rows" => limits.max_rows = 2,
+                        "batch_rows" => limits.batch_rows = 1,
+                        "batch_bytes" => limits.batch_bytes = 1,
+                        "max_bytes" => limits.max_bytes = int(field("max_bytes").expect("max")),
+                        _ => {}
+                    }
+                    let plain = route == "projection";
+                    let request = prepare_execution(
+                        &artifact,
+                        access(&family),
+                        Arc::new(limits),
+                        "stable",
+                        None,
+                        None,
+                        (!plain).then(|| output.clone()),
+                        None,
+                        "",
+                        None,
+                        None,
+                    );
+                    let mut found = Vec::new();
+                    match request {
+                        Err(raised) => {
+                            found.push(step(Err((raised.class.to_owned(), raised.message))))
+                        }
+                        Ok(request) => {
+                            let made = match (route, name) {
+                                (_, "foreign") => {
+                                    let other = prepare_output(&held, None).expect("output");
+                                    bind_stored_output(&other, route).and_then(|producer| {
+                                        ExecutionPayloads::new(
+                                            &request,
+                                            Some(&[][..]),
+                                            Some(producer),
+                                        )
+                                    })
+                                }
+                                ("postgres_rows" | "projection", _) => {
+                                    ExecutionPayloads::new(&request, Some(metas.as_slice()), None)
+                                }
+                                _ => decode_native_rows(
+                                    request.output.as_ref().expect("output"),
+                                    route,
+                                    Some(metas.as_slice()),
+                                    &[],
+                                )
+                                .and_then(|(producer, _)| {
+                                    ExecutionPayloads::new(&request, Some(&[][..]), Some(producer))
+                                }),
+                            };
+                            match made {
+                                Err(raise) => found.push(step(Err(raised_pair(raise)))),
+                                Ok(mut payloads) => {
+                                    for chunk in &chunks {
+                                        found.push(step(match payloads.accept(chunk) {
+                                            Ok(managed) => Ok(format!(
+                                                "batch {} usage {:?} counters {:?}",
+                                                managed._batch.as_ref().map_or(0, |b| b.num_rows()),
+                                                vec![managed.usage.0, managed.usage.1],
+                                                vec![
+                                                    payloads.rows,
+                                                    payloads.batches,
+                                                    payloads.bytes,
+                                                    payloads.children
+                                                ]
+                                            )),
+                                            Err(raise) => Err(raised_pair(raise)),
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let want: Vec<String> = items(field("steps").expect("steps"))
+                        .iter()
+                        .map(expected_step)
+                        .collect();
+                    cases += want.len();
+                    if found != want {
+                        failures.push(format!(
+                            "{project} {owner} {route} {name}:\n  got  {found:?}\n  want {want:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "{cases} payload steps, {skipped} skipped, {} failures",
+        failures.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "{} differ:\n{}",
+        failures.len(),
+        failures[..failures.len().min(6)].join("\n")
+    );
+    assert!(cases >= 3000, "{cases} steps");
+}

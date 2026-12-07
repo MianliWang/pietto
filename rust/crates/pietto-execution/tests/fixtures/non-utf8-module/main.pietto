@@ -1,0 +1,9 @@
+shape Row:
+    id: Int
+    ts: Timestamp
+    d: Date
+    d2: Date | None
+    u: UUID
+    money: Decimal(9, 2)
+source rows: Row = mysql.table("opaque.locator.not.sql")
+export source rows

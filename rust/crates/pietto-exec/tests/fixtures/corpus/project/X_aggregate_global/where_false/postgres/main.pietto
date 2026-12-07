@@ -1,0 +1,19 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source agg: Agg = postgres.table("aggregate.locator.not.sql")
+query result:
+    from agg
+    where key > 100
+    select:
+        c = count()
+        cf = count(value)
+        cd = count_distinct(value)
+        lo = min(value)
+        hi = max(value)

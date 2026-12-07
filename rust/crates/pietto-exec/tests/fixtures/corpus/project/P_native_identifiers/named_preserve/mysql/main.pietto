@@ -1,0 +1,14 @@
+shape Row:
+    id: Int
+    decoy: Int
+    plain: Int
+    neighbor: Int | None
+source rows: Row = mysql.table("opaque")
+table first:
+    from rows
+    select:
+        kept = id
+query result:
+    from first
+    select:
+        id = kept

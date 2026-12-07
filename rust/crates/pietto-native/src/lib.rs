@@ -2,22 +2,63 @@
 //! the build-time route table and the panic policy. No Pietto logic lives here: each seam
 //! assembles its context from the product crates, calls them and returns bytes that the
 //! Python shell writes. A seam is reachable only through a route key routes.txt claims.
-#![forbid(unsafe_code)]
+// Blueprint 2.4: the only unsafe code is the Arrow PyCapsule import in `arrow_ffi`, each block
+// allowed and explained; anything else is still refused.
+#![deny(unsafe_code)]
 #![recursion_limit = "1024"] // auto-trait checks walk deep, recursive type graphs
 
 include!(concat!(env!("OUT_DIR"), "/routes.rs"));
 include!(concat!(env!("OUT_DIR"), "/identity.rs"));
 
-mod identity;
-// `recorded_library` is the execution routes' driver check (R-W9-42), unused until a route loads
-// a driver; exported, so that no allowance hides another unused item of the module.
-pub use identity::recorded_library;
+mod arrow_ffi;
+mod execution;
+mod interop;
+#[cfg(unix)] // pietto.execution's job store imports fcntl
+mod saved;
+#[cfg(unix)] // pietto.execution's job store imports fcntl
+mod saved_read;
+mod workspace;
 
 #[pyo3::pymodule]
 mod _native {
     use pietto_cli_core::cli::on_command_stack;
     use pyo3::prelude::*;
     use pyo3::types::{PyBytes, PyInt, PyString};
+
+    /// pietto.execution's execute and its result objects (lead ruling R-W9-30).
+    #[pymodule_export]
+    use super::execution::{_result_batch, ResultBatch, ResultHandle, execute};
+
+    /// pietto.interop's six functions (api.interop, PL.138 (2)).
+    #[pymodule_export]
+    use super::interop::{plot_line, plot_scatter, to_numpy, to_pandas, to_polars, to_scipy_csr};
+
+    /// pietto.execution's create_reference_sink (api.execution).
+    #[pymodule_export]
+    use super::workspace::create_reference_sink;
+
+    /// pietto.execution's workspace, saved-read release and publication calls (api.execution),
+    /// where its job store imports.
+    #[cfg(unix)]
+    #[pymodule_export]
+    use super::workspace::{
+        create_workspace, inspect_job, new_consumer_identity, new_operation, open_workspace,
+        operation_result, publish_saved_generation, release_saved_read, retire_generation,
+    };
+
+    /// pietto.execution's save, relay_live, save_recoverable and recover (api.execution), where
+    /// its job store imports.
+    #[cfg(unix)]
+    #[pymodule_export]
+    use super::saved::{PendingCleanup, recover, relay_live, save, save_recoverable};
+
+    /// pietto.execution's open_saved_read and verified_export (api.execution), where its job
+    /// store imports.
+    #[cfg(unix)]
+    #[pymodule_export]
+    use super::saved_read::{
+        SavedDelivery, SavedRead, VerifiedExport, open_saved_read, verified_export,
+    };
 
     #[pymodule_init]
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -33,9 +74,31 @@ mod _native {
         };
         pyvalue::os::set_fs_codec(&encoding, &errors, host)
             .map_err(pyo3::exceptions::PyImportError::new_err)?;
+        // The Python classes' module and name. PyO3 names a type `<module or builtins>.<name>`
+        // and CPython prints that tp_name in its messages ('X' object has no attribute ...);
+        // setting `__name__` on the (mutable) heap type makes tp_name the bare name again.
+        let classes = [
+            ("ResultHandle", "pietto.execution._handle"),
+            ("ResultBatch", "pietto.execution._handle"),
+            #[cfg(unix)]
+            ("SavedRead", "pietto.execution._saved_read"),
+            #[cfg(unix)]
+            ("VerifiedExport", "pietto.execution._verified_export"),
+        ];
+        for (class, owner) in classes {
+            let class_object = module.getattr(class)?;
+            class_object.setattr("__module__", owner)?;
+            class_object.setattr("__name__", class)?;
+        }
         // The default hook writes a thread-numbered line to fd 2, past sys.stderr; PyO3 still
         // raises PanicException with the payload, so the hook only has to stay silent.
         std::panic::set_hook(Box::new(|_| {}));
+        // The execution routes' pinned drivers are this interpreter's question (R-W9-36).
+        let _ = pietto_exec::_project::project_execution::PIN_CHECK
+            .set(super::execution::pinned_modules);
+        // The ADBC route's driver library is found the same way (R-W9-40).
+        let _ = pietto_exec::_project::project_execution_postgres_adbc_native::DRIVER_LIBRARY
+            .set(super::execution::adbc_driver_library);
         Ok(())
     }
 
@@ -87,6 +150,91 @@ mod _native {
         Ok(columns.cast::<PyInt>()?.extract().unwrap_or(i64::MAX))
     }
 
+    /// `api.cli`: argparse's `parse_args` (`known`: `parse_known_args`) of `cli.py`'s parser
+    /// `name` (`main`: `_build_parser()`, `check-json` or `emit-json`) on `arguments`, with the
+    /// shell's `shutil.get_terminal_size().columns` and `_package_version()` (`version`), as this
+    /// interpreter's argparse prints (R-W9-45). Returns `("ns", [(dest, value)], extras)`
+    /// (`extras` None unless `known`), `("error", prog, usage, message)`: `error(message)` on the
+    /// parser that failed, or `("print", text)`: help or the version for stdout, then `exit(0)`.
+    /// Values are None, `bool`, `str` (the raw text of a `type=Path` argument), `list` and
+    /// `tuple`; an argv `str` with lone surrogates keeps them.
+    #[pyfunction]
+    fn parse_cli<'py>(
+        py: Python<'py>,
+        name: &str,
+        arguments: Vec<Bound<'py, PyString>>,
+        #[pyo3(from_py_with = terminal_width)] columns: i64,
+        known: bool,
+        version: &str,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        use pietto_argparse::argparse::{Exit, Value as Arg};
+        use pietto_cli_core::cli;
+        fn converted<'py>(py: Python<'py>, value: &Arg) -> PyResult<Bound<'py, PyAny>> {
+            let items = |items: &[Arg]| {
+                items
+                    .iter()
+                    .map(|item| converted(py, item))
+                    .collect::<PyResult<Vec<_>>>()
+            };
+            match value {
+                Arg::None => Ok(py.None().into_bound(py)),
+                Arg::Bool(flag) => flag.into_bound_py_any(py),
+                Arg::Str(text) => py_text(py, text),
+                Arg::List(list) => items(list)?.into_bound_py_any(py),
+                Arg::Tuple(tuple) => Ok(PyTuple::new(py, items(tuple)?)?.into_any()),
+            }
+        }
+        let mut parser = match name {
+            "main" => cli::_build_parser(columns, version),
+            "check-json" => cli::_build_check_json_parser(),
+            "emit-json" => cli::_build_emit_sql_json_parser(),
+            _ => return Err(PyValueError::new_err(format!("unknown parser: {name}"))),
+        };
+        let info = py.version_info();
+        parser.set_python(pietto_argparse::Version(info.major, info.minor, info.patch));
+        let arguments = arguments.iter().map(py_str).collect::<PyResult<Vec<_>>>()?;
+        let parsed = if known {
+            parser
+                .parse_known_args(&arguments, columns)
+                .map(|(namespace, extras)| (namespace, Some(extras)))
+        } else {
+            parser
+                .parse_args(&arguments, columns)
+                .map(|namespace| (namespace, None))
+        };
+        let text = |text: &pyvalue::PyStr| py_text(py, text);
+        match parsed {
+            Ok((namespace, extras)) => {
+                let pairs = namespace
+                    .0
+                    .iter()
+                    .map(|(dest, item)| Ok((dest, converted(py, item)?)))
+                    .collect::<PyResult<Vec<_>>>()?;
+                let extras = extras
+                    .map(|extras| extras.iter().map(text).collect::<PyResult<Vec<_>>>())
+                    .transpose()?;
+                ("ns", pairs, extras).into_pyobject(py)
+            }
+            Err(Exit::Error {
+                prog,
+                usage,
+                message,
+            }) => ("error", prog, usage, text(&message)?).into_pyobject(py),
+            Err(Exit::Print(help)) => ("print", help).into_pyobject(py),
+        }
+    }
+
+    /// `api.cli`'s micro guard: the micros pietto-argparse's version table was read from,
+    /// (first, last) per minor (`Version::READ`).
+    #[pyfunction]
+    fn argparse_versions() -> Vec<[(u8, u8, u8); 2]> {
+        let triple = |version: pietto_argparse::Version| (version.0, version.1, version.2);
+        pietto_argparse::Version::READ
+            .iter()
+            .map(|&(first, last)| [triple(first), triple(last)])
+            .collect()
+    }
+
     /// A `PyStr` as the Python `str` it is, lone surrogates kept.
     pub(crate) fn py_text<'py>(
         py: Python<'py>,
@@ -122,6 +270,12 @@ mod _native {
         &[(pyvalue::PyStr, pyvalue::PyStr)],
     ) -> pietto_cli_core::cli::Out<i64>;
 
+    /// `py.detach(run)` on the command stack: no native seam recurses on its caller's stack
+    /// (R-W9-44; a Windows main thread has 1 MiB).
+    pub(crate) fn detached<T: Send>(py: Python<'_>, run: impl FnOnce() -> T + Send) -> T {
+        py.detach(|| on_command_stack(run))
+    }
+
     /// A Python `str`, lone surrogates kept (its `surrogatepass` UTF-8 bytes).
     pub(crate) fn py_str(text: &Bound<'_, PyString>) -> PyResult<pyvalue::PyStr> {
         let bytes: pyo3::pybacked::PyBackedBytes = text
@@ -142,8 +296,8 @@ mod _native {
     /// GIL rule (pyvalue's `FsHook`): the call attaches (takes the GIL) for its duration. Every
     /// native entry that reaches a conversion detaches (`py.detach`, `detached`) before it locks
     /// or spawns anything, and no entry waits while attached for a lock or a thread that a
-    /// converting thread may hold, so no thread waits for the GIL while the GIL's holder waits
-    /// for it.
+    /// converting thread may hold (so the result handle's getters detach before they take the
+    /// owner's lock), so no thread waits for the GIL while the GIL's holder waits for it.
     fn fs_decode(bytes: &[u8]) -> pyvalue::PyStr {
         let (encoding, errors) = FS_PAIR.get().expect("init reads the pair before the hook");
         Python::attach(|py| {
@@ -335,6 +489,392 @@ mod _native {
         interrupt.map_or(Ok(code), Err)
     }
 
+    /// Route key `project.emit.bundle`: a query pietto-execution compiled or loaded. The shell's
+    /// `CompiledQuery` keeps it as `_template`; `fields()` gives the other slots in `__slots__`
+    /// order (origin, emission, main_emits, module, kind, name, dialect, release,
+    /// literal_policy, slots, parameters).
+    #[pyclass(frozen, module = "pietto._native")]
+    pub(crate) struct CompiledTemplate(
+        pub(crate) std::sync::Arc<pietto_execution::execution::_query::CompiledQuery>,
+    );
+
+    #[pymethods]
+    impl CompiledTemplate {
+        fn fields<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+            let query = &*self.0;
+            let parameters = query
+                ._parameters
+                .iter()
+                .map(|(name, tag, nullable)| (name, tag, *nullable).into_pyobject(py))
+                .collect::<PyResult<Vec<_>>>()?;
+            (
+                &query._origin,
+                query
+                    ._emission
+                    .as_deref()
+                    .map(|bytes| PyBytes::new(py, bytes)),
+                query._main_emits,
+                py_text(py, &query._module)?,
+                &query._kind,
+                &query._name,
+                &query._dialect,
+                &query._release,
+                &query._literal_policy,
+                PyTuple::new(py, &query._slots)?,
+                PyTuple::new(py, parameters)?,
+            )
+                .into_bound_py_any(py)
+        }
+    }
+
+    use pietto_execution::execution::_errors::{self, RequestRejected};
+    use pietto_execution::execution::_query;
+    use pietto_execution::py::{Instance, Value};
+    use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
+    use pyo3::IntoPyObjectExt;
+    use pyo3::exceptions::{PyException, PyOSError, PyValueError};
+    use pyo3::types::PyTuple;
+
+    /// A `pietto.execution` argument as pietto-execution reads it: None, an exact `str` or
+    /// `bytes`, else only its type (those calls refuse other objects by type).
+    ///
+    /// shortcut: `Other` carries no `repr()` as the bundle calls never read it; compute it (in
+    /// the interpreter) when a seam whose refusal prints it is routed.
+    fn value(arg: &Bound<'_, PyAny>) -> PyResult<Value> {
+        Ok(if arg.is_none() {
+            Value::None
+        } else if arg.is_exact_instance_of::<PyString>() {
+            Value::Str(py_str(arg.cast()?)?)
+        } else if arg.is_exact_instance_of::<PyBytes>() {
+            Value::Bytes(arg.extract()?)
+        } else {
+            Value::Other {
+                type_name: arg.get_type().name()?.to_string(),
+                repr: String::new(),
+            }
+        })
+    }
+
+    /// compile_query's `project` as `_checked_arguments` reads it:
+    /// `isinstance(project, (str, os.PathLike))` is a path (its root comes from [`root`]).
+    fn project_value(project: &Bound<'_, PyAny>) -> PyResult<Value> {
+        let os = project.py().import("os")?;
+        if project.is_instance_of::<PyString>() {
+            return Ok(Value::Str(py_str(project.cast()?)?));
+        }
+        if !project.is_instance(&os.getattr("PathLike")?)? {
+            return value(project);
+        }
+        Ok(Value::PathLike {
+            type_name: project.get_type().name()?.to_string(),
+            repr: String::new(),
+            fspath: Box::new(Value::None),
+        })
+    }
+
+    /// What `Path(project)` gives emit_live's `_prepare_emission_context`, past the argument checks.
+    enum Root {
+        /// A `str` root.
+        Path(Value),
+        /// It raised an OSError or ValueError: "Project root could not be pinned."
+        Unpinned,
+        /// It raised another Exception, which compile_query refuses as a RequestRejected.
+        Raised(PyErr),
+    }
+
+    /// `Path(project)` of a checked `project`: `os.fspath` must give a `str` (pathlib raises
+    /// TypeError for `bytes`).
+    fn root(project: &Bound<'_, PyAny>, checked: Value) -> PyResult<Root> {
+        let py = project.py();
+        let Value::PathLike { type_name, .. } = checked else {
+            return Ok(Root::Path(checked));
+        };
+        let raised = match py.import("os")?.call_method1("fspath", (project,)) {
+            Ok(path) if path.is_instance_of::<PyString>() => {
+                let fspath = Box::new(Value::Str(py_str(path.cast()?)?));
+                return Ok(Root::Path(Value::PathLike {
+                    type_name,
+                    repr: String::new(),
+                    fspath,
+                }));
+            }
+            Ok(path) => pyo3::exceptions::PyTypeError::new_err(format!(
+                "argument should be a str or an os.PathLike object where __fspath__ returns a \
+                 str, not '{}'",
+                path.get_type().name()?
+            )),
+            Err(error) => error,
+        };
+        Ok(
+            if raised.is_instance_of::<PyOSError>(py) || raised.is_instance_of::<PyValueError>(py) {
+                Root::Unpinned
+            } else if raised.is_instance_of::<PyException>(py) {
+                Root::Raised(raised)
+            } else {
+                return Err(raised);
+            },
+        )
+    }
+
+    /// compile_query's CompileRejected for an unpinned root: `_compiled` of the common failure.
+    fn unpinned<'py>(py: Python<'py>, dialect: &str) -> PyResult<Bound<'py, PyAny>> {
+        use pietto_emit::_project::project_sql_emission_cli as cli;
+        let error = pietto_emit::_project::project_sql_emission_contract::InputError {
+            kind: "project_root".to_owned(),
+            message: "Project root could not be pinned.".into(),
+            path: None,
+        };
+        let outcome = cli::_emission_failure("INPUT_REJECTED", &[], &[std::sync::Arc::new(error)]);
+        let emission = cli::serialize_emission(
+            &pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission::EmissionOutcome(
+                outcome,
+            ),
+        );
+        let document = pyvalue::json_read::loads_bytes(&emission, &mut Default::default())
+            .expect("the serialized emission is JSON");
+        let text = cli::_render_failure(&document, Some(dialect));
+        (
+            "compile",
+            "INPUT_REJECTED",
+            PyBytes::new(py, &emission),
+            text.trim_end_matches('\n'),
+        )
+            .into_bound_py_any(py)
+    }
+
+    /// The shell's `supported_compatibility()`: `(*VERSIONS, semantic_build_identity())`.
+    pub(crate) fn supported(values: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<CompiledValue>> {
+        values
+            .iter()
+            .map(|item| match item.extract::<i64>() {
+                Ok(number) => Ok(CompiledValue::Int(number)),
+                Err(_) => Ok(CompiledValue::Str(item.extract()?)),
+            })
+            .collect()
+    }
+
+    /// The shell's `supported_compatibility` called here: its values, or the Exception it raised
+    /// with no values (which no template's compatibility equals). Python computes it after the
+    /// argument checks, inside a refusal's `try`; each seam replays the exception at that point.
+    pub(crate) fn compatibility(
+        function: &Bound<'_, PyAny>,
+    ) -> PyResult<(Vec<CompiledValue>, Option<PyErr>)> {
+        match function.call0() {
+            Ok(values) => Ok((supported(values.extract()?)?, None)),
+            Err(error) if error.is_instance_of::<PyException>(function.py()) => {
+                Ok((Vec::new(), Some(error)))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// RequestRejected(request_failure(error, preparing)) of a Python exception.
+    pub(crate) fn request_failed(
+        py: Python<'_>,
+        error: &PyErr,
+        preparing: bool,
+    ) -> RequestRejected {
+        RequestRejected::new(_errors::request_failure(
+            &super::execution::raised(py, error),
+            preparing,
+        ))
+    }
+
+    /// `("request", *Failure fields)`: the shell raises `RequestRejected(Failure(...))`.
+    pub(crate) fn request_refusal<'py>(
+        py: Python<'py>,
+        error: &RequestRejected,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let f = &*error.failure;
+        (
+            "request",
+            &f.code,
+            &f.category,
+            &f.detail,
+            &f.phase,
+            &f.sqlstate,
+            &f.cause,
+        )
+            .into_bound_py_any(py)
+    }
+
+    /// `("ok", CompiledTemplate)`, or the refusal the shell raises.
+    fn compiled<'py>(
+        py: Python<'py>,
+        result: Result<std::sync::Arc<_query::CompiledQuery>, RequestRejected>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        match result {
+            Ok(query) => ("ok", CompiledTemplate(query)).into_bound_py_any(py),
+            Err(error) => request_refusal(py, &error),
+        }
+    }
+
+    /// `pietto.execution.compile_query` (route key `project.emit.bundle`) with the shell's
+    /// `supported_compatibility` function: `("ok", template)`, `("request", *failure)` or
+    /// `("compile", status, emission, text)`. A `str` with a lone surrogate keeps it, as the
+    /// CLI's argv does.
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)] // compile_query's arguments, in its order
+    fn compile_query<'py>(
+        py: Python<'py>,
+        project: &Bound<'py, PyAny>,
+        module: &Bound<'py, PyAny>,
+        kind: &Bound<'py, PyAny>,
+        name: &Bound<'py, PyAny>,
+        dialect: &Bound<'py, PyAny>,
+        emission_contract: &Bound<'py, PyAny>,
+        literal_policy: &Bound<'py, PyAny>,
+        compatibility: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let checked = project_value(project)?;
+        let named = [
+            value(module)?,
+            value(kind)?,
+            value(name)?,
+            value(dialect)?,
+            value(emission_contract)?,
+            value(literal_policy)?,
+        ];
+        let [
+            module,
+            kind,
+            name,
+            dialect,
+            emission_contract,
+            literal_policy,
+        ] = &named;
+        let arguments = [
+            ("module", module),
+            ("kind", kind),
+            ("name", name),
+            ("dialect", dialect),
+            ("emission_contract", emission_contract),
+            ("literal_policy", literal_policy),
+        ];
+        if let Err(refusal) = _query::_checked_arguments(&checked, &arguments) {
+            return request_refusal(py, &refusal);
+        }
+        let project = match root(project, checked)? {
+            Root::Path(project) => project,
+            Root::Unpinned => return unpinned(py, dialect.text().unwrap_or_default()),
+            Root::Raised(error) => return request_refusal(py, &request_failed(py, &error, false)),
+        };
+        let (compatibility, unsupported) = self::compatibility(compatibility)?;
+        let result = py.detach(|| {
+            on_command_stack(|| {
+                _query::compile_query(
+                    &project,
+                    module,
+                    kind,
+                    name,
+                    dialect,
+                    emission_contract,
+                    literal_policy,
+                    &compatibility,
+                )
+            })
+        });
+        match result {
+            // Python computes it while preparing the template, after a VERIFIED emission: a
+            // DuckDB or SQLite template is made without it, a live one's build refuses where it
+            // reads it (COMPILED_COMPATIBILITY, lead ruling R-W9-54).
+            Ok(_) if unsupported.is_some() => request_refusal(
+                py,
+                &request_failed(py, &unsupported.expect("checked"), true),
+            ),
+            Err(_query::CompileQueryError::RequestRejected(error))
+                if unsupported.is_some()
+                    && error.failure.detail.as_deref() == Some("COMPILED_COMPATIBILITY") =>
+            {
+                request_refusal(
+                    py,
+                    &request_failed(py, &unsupported.expect("checked"), true),
+                )
+            }
+            Ok(query) => compiled(py, Ok(query)),
+            Err(_query::CompileQueryError::RequestRejected(error)) => request_refusal(py, &error),
+            Err(_query::CompileQueryError::CompileRejected(error)) => (
+                "compile",
+                &error.status,
+                PyBytes::new(py, &error.emission),
+                &error.text,
+            )
+                .into_bound_py_any(py),
+        }
+    }
+
+    /// `pietto.execution.export_bundle` of a query this extension compiled or loaded (the shell
+    /// checks None and the type first): `("ok", payload, pin, producer, compatibility)` or
+    /// `("request", *failure)`.
+    #[pyfunction]
+    fn export_bundle<'py>(
+        py: Python<'py>,
+        template: &Bound<'py, CompiledTemplate>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let query = Value::Object(Instance::CompiledQuery(template.get().0.clone()));
+        match py.detach(|| on_command_stack(|| _query::export_bundle(&query))) {
+            Ok(bundle) => (
+                "ok",
+                PyBytes::new(py, &bundle.payload),
+                &bundle.pin,
+                &bundle.producer,
+                &bundle.compatibility,
+            )
+                .into_bound_py_any(py),
+            Err(error) => request_refusal(py, &error),
+        }
+    }
+
+    /// `pietto.execution.load_bundle` (route key `project.emit.bundle`) with the shell's
+    /// `supported_compatibility` function: `("ok", template)` or `("request", *failure)`.
+    #[pyfunction]
+    fn load_bundle<'py>(
+        py: Python<'py>,
+        payload: &Bound<'py, PyAny>,
+        expected_pin: &Bound<'py, PyAny>,
+        accepted_producer: &Bound<'py, PyAny>,
+        accepted_compatibility: &Bound<'py, PyAny>,
+        compatibility: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let payload = value(payload)?;
+        let records = [
+            value(expected_pin)?,
+            value(accepted_producer)?,
+            value(accepted_compatibility)?,
+        ];
+        let (compatibility, unsupported) = self::compatibility(compatibility)?;
+        let [pin, producer, accepted] = &records;
+        let result = py.detach(|| {
+            on_command_stack(|| {
+                _query::load_bundle(&payload, pin, producer, accepted, &compatibility)
+            })
+        });
+        match (result, unsupported) {
+            // Python computes it first thing accepting the bundle, past only the argument checks
+            // (the PUBLIC_BUNDLE_* checks come after it): a bundle_failure.
+            (Err(refusal), Some(_))
+                if matches!(
+                    refusal.failure.detail.as_deref(),
+                    Some(
+                        "PUBLIC_PAYLOAD_REQUIRED"
+                            | "PUBLIC_PAYLOAD_TYPE"
+                            | "PUBLIC_TRUST_INPUT_REQUIRED"
+                            | "PUBLIC_TRUST_INPUT_TYPE"
+                    )
+                ) =>
+            {
+                request_refusal(py, &refusal)
+            }
+            (_, Some(error)) => request_refusal(
+                py,
+                &RequestRejected::new(_errors::bundle_failure(&super::execution::raised(
+                    py, &error,
+                ))),
+            ),
+            (result, None) => compiled(py, result),
+        }
+    }
+
     /// The native install's code identity (the shell's `semantic_build_identity()`), or None:
     /// the shell raises `CompiledError("COMPILED_CODE_ORIGIN")`. The build's digest while this
     /// extension, the implementation marker, every `.py` file of the pietto RECORD and the ANTLR
@@ -352,7 +892,12 @@ mod _native {
             return Ok(None);
         };
         Ok(module.py().detach(|| {
-            super::identity::native_identity(&file, &antlr, &release, super::CODE_IDENTITY)
+            pietto_execution::execution::_identity::native_identity(
+                &file,
+                &antlr,
+                &release,
+                super::CODE_IDENTITY,
+            )
         }))
     }
 

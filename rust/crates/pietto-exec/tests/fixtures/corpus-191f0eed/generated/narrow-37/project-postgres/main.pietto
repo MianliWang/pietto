@@ -1,0 +1,21 @@
+shape Row:
+    id: Int
+    f0: Int
+    f1: Float | None
+    f2: Text
+    f3: Date
+
+source t: Row = postgres.table("app.t")
+source u: Row = postgres.table("app.u")
+
+query q:
+    from t
+    let r = u
+    left join r on ((r.f0 is not None) and (t.f2 == r.f2))
+    where (t.f2 is not None)
+    select:
+        o0 = (t.f2 is not None)
+        o1 = t.f2
+    order by:
+        r.f2
+        t.id

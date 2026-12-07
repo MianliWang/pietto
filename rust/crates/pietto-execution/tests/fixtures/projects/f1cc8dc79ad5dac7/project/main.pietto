@@ -1,0 +1,13 @@
+shape Pair:
+    id: Int
+    a: Int | None
+    b: Int | None
+    x: Float | None
+    y: Float | None
+
+source orders: Pair = duckdb.arrow("orders")
+
+table result:
+    from orders
+    select:
+        fd = x - y

@@ -1,0 +1,10 @@
+shape Wide:
+    id: Int
+    big: Decimal(39, 2)
+
+source orders: Wide = duckdb.arrow("orders")
+
+table result:
+    from orders
+    select:
+        id

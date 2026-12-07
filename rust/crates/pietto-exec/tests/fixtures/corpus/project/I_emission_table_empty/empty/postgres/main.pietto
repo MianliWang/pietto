@@ -1,0 +1,15 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+table result:
+    from rows
+    select:
+        display_text = text
+        record_id = id
+        active = flag
+        amount = money
+        ratio

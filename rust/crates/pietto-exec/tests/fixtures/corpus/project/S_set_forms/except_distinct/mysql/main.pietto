@@ -1,0 +1,23 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source sa: Agg = mysql.table("sa.locator.not.sql")
+source sb: Agg = mysql.table("sb.locator.not.sql")
+table a:
+    from sa
+    select:
+        k = key
+table b:
+    from sb
+    select:
+        k = key
+query result:
+    except distinct:
+        from a
+        from b

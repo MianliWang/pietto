@@ -1,0 +1,1 @@
+{"test": "tests/test_project_r2_proposal.py::test_r2_reads_now_on_postgres[conditional_sum]", "args": [], "kwargs": {"module": "main.pietto", "kind": "table", "name": "snap", "dialect": "postgres", "emission_contract": "contract.json"}}

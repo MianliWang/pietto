@@ -1,0 +1,15 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+table d:
+    from rows
+    select distinct:
+        k = id
+query result:
+    union all:
+        from d
+        from d

@@ -1,0 +1,24 @@
+shape Row:
+    id: Int
+    f0: Int
+    f1: Bool | None
+    f2: Float | None
+    f3: Text
+
+source t: Row = postgres.table("app.t")
+source u: Row = postgres.table("app.u")
+
+query q:
+    from t
+    where (f3 < f3)
+    group by:
+        f0
+        f1
+    select:
+        f0
+        f1
+        a0 = count(id)
+        a1 = avg(id)
+    order by:
+        f0
+    limit 5

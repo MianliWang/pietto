@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+relationship link(l: Row, r: Row):
+    l.id == r.id
+query result:
+    from rows
+    let r = rows
+    inner join r on link(rows, r) and rows.money == r.money
+    select:
+        a = rows.id
+        k = r.id

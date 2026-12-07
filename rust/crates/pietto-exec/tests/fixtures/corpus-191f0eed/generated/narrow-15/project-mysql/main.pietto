@@ -1,0 +1,22 @@
+shape Row:
+    id: Int
+    f0: Int
+    f1: Text | None
+    f2: Float
+    f3: Int | None
+
+source t: Row = mysql.table("app.t")
+source u: Row = mysql.table("app.u")
+
+query q:
+    from t
+    where (f2 is not None)
+    group by:
+        id
+    select:
+        id
+        a0 = count(f3)
+        a1 = count(f2)
+    order by:
+        id
+    limit 1

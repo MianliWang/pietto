@@ -1,0 +1,225 @@
+//! The public execution composition's compile and bundle functions
+//! (`project_public_execution`: `emit_live`, `live_template`, `query_facts`, `export_facts`,
+//! `accept_bundle`, `bundle_template`) against the oracle, as `tools/exec2/dump_bundle_facts.py`
+//! (191f0eed) recorded them over the inputs of the `project.emit.bundle::compile-query-export`
+//! cells: the emission status and `main_emits`, the live template's query facts, the export
+//! facts (pin, producer, compatibility, payload length; the pin is the payload's content pin),
+//! the accepted bundle's template facts, and five refusals of the caller's records.
+//! `PIETTO_BUNDLE_FACTS=<file>` runs the full dump; the fixture is every fifth input.
+#![recursion_limit = "1024"]
+
+use std::path::PathBuf;
+
+use pietto_exec::_project::project_public_execution::{
+    accept_bundle, bundle_template, emit_live, export_facts, live_template, query_facts,
+};
+use pietto_plan::_project::project_sql_plan::Raised;
+use pietto_project_base::_project::project_compiled_schema::{Value as CompiledValue, content_pin};
+use pyvalue::json::{Key, Value};
+use pyvalue::json_read::{Hooks, loads};
+use pyvalue::{PyInt, PyStr};
+
+fn get<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    let Value::Object(pairs) = value else {
+        panic!("not an object")
+    };
+    pairs
+        .iter()
+        .find(|(key, _)| *key == Key::Str(PyStr::from(name)))
+        .map(|pair| &pair.1)
+}
+
+fn s(value: &Value) -> String {
+    let Value::Str(text) = value else {
+        panic!("not a string: {value:?}")
+    };
+    text.as_str().expect("UTF-8").to_owned()
+}
+
+fn text(value: &str) -> Value {
+    Value::Str(PyStr::from(value))
+}
+
+fn list(items: impl IntoIterator<Item = Value>) -> Value {
+    Value::Array(items.into_iter().collect())
+}
+
+fn error(raised: &Raised) -> Value {
+    list([text(raised.class), text(&raised.message)])
+}
+
+/// `attempt`'s `{"value": ...}` or `{"error": [class, text]}`.
+fn attempt<T>(result: Result<T, Raised>, value: impl FnOnce(T) -> Value) -> Value {
+    match result {
+        Ok(v) => Value::Object(vec![(Key::Str(PyStr::from("value")), value(v))]),
+        Err(raised) => Value::Object(vec![(Key::Str(PyStr::from("error")), error(&raised))]),
+    }
+}
+
+fn facts(facts: pietto_emit::_project::project_duckdb_emission::TemplateFacts) -> Value {
+    let (module, kind, name, family, release, policy, slots, parameters) = facts;
+    list([
+        text(module.as_str().unwrap()),
+        text(&kind),
+        text(&name),
+        text(&family),
+        text(&release),
+        text(&policy),
+        list(slots.iter().map(|tag| text(tag))),
+        list(
+            (parameters.iter())
+                .map(|(name, tag, nullable)| list([text(name), text(tag), Value::Bool(*nullable)])),
+        ),
+    ])
+}
+
+fn compatibility_of(line: &Value) -> Vec<CompiledValue> {
+    let Some(Value::Array(items)) = get(line, "compatibility") else {
+        panic!("compatibility")
+    };
+    (items.iter())
+        .map(|item| match item {
+            Value::Int(i) => CompiledValue::Int(i.decimal_unlimited().parse().expect("i64")),
+            other => CompiledValue::str(&s(other)),
+        })
+        .collect()
+}
+
+/// Each recorded stage of one input, as (stage, got, want).
+fn stages(line: &Value) -> Vec<(&'static str, Value, Value)> {
+    let field = |key: &str| s(get(line, key).expect(key));
+    let want = |key: &str| get(line, key).cloned().unwrap_or(Value::Null);
+    let supported = compatibility_of(line);
+    let mut out = Vec::new();
+    let (outcome, main_emits) = emit_live(
+        &pyvalue::PyStr::from(&field("id")),
+        &pyvalue::PyStr::from(&field("module")),
+        &field("kind"),
+        &pyvalue::PyStr::from(&field("name")),
+        &field("dialect"),
+        &"contract.json".into(),
+        &field("policy"),
+    )
+    .expect("a POLICIES name");
+    let status = match &outcome {
+        pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission::EmissionOutcome(o) => {
+            o.status.clone()
+        }
+        _ => panic!("not a project emission"),
+    };
+    out.push(("status", text(&status), want("status")));
+    out.push((
+        "main_emits",
+        main_emits.map_or(Value::Null, Value::Bool),
+        want("main_emits"),
+    ));
+    let template = match live_template(&outcome, &supported) {
+        Ok(Some(template)) => template,
+        Ok(None) => {
+            out.push(("live", Value::Null, want("live")));
+            return out;
+        }
+        Err(raised) => {
+            out.push(("live", error(&raised), want("live")));
+            return out;
+        }
+    };
+    out.push(("live", attempt(query_facts(&template), facts), want("live")));
+    let (payload, pin, producer, compatibility) = match export_facts(&template) {
+        Ok(exported) => exported,
+        Err(raised) => {
+            out.push((
+                "export",
+                attempt::<()>(Err(raised), |_| Value::Null),
+                want("export"),
+            ));
+            return out;
+        }
+    };
+    let length = Value::Int(PyInt::from(i64::try_from(payload.len()).expect("length")));
+    out.push((
+        "export",
+        attempt::<()>(Ok(()), |()| {
+            list([length, text(&pin), text(&producer), text(&compatibility)])
+        }),
+        want("export"),
+    ));
+    out.push((
+        "content_pin",
+        text(&content_pin(&payload).expect("pin")),
+        text(&pin),
+    ));
+    let loaded = |payload: &[u8], pin: &str, producer: &str, compatibility: &str| {
+        let result = accept_bundle(payload, pin, producer, compatibility, &supported)
+            .and_then(|root| bundle_template(&root, &supported))
+            .and_then(|template| query_facts(&template));
+        attempt(result, facts)
+    };
+    out.push((
+        "load",
+        loaded(&payload, &pin, &producer, &compatibility),
+        want("load"),
+    ));
+    let other = "0".repeat(64);
+    let truncated = &payload[..payload.len() - 1];
+    let refusals = get(line, "refusals").expect("refusals");
+    for (name, got) in [
+        ("identity", loaded(&payload, &pin, &producer, &other)),
+        ("empty", loaded(b"", &pin, &producer, &compatibility)),
+        ("pin", loaded(&payload, &other, &producer, &compatibility)),
+        ("producer", loaded(&payload, &pin, &other, &compatibility)),
+        (
+            "truncated",
+            loaded(
+                truncated,
+                &content_pin(truncated).expect("pin"),
+                &producer,
+                &compatibility,
+            ),
+        ),
+    ] {
+        out.push((name, got, get(refusals, name).expect(name).clone()));
+    }
+    out
+}
+
+#[test]
+fn bundle_facts_match_the_oracle() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = std::env::var("PIETTO_BUNDLE_FACTS").map_or_else(
+        |_| manifest.join("tests/fixtures/bundle_facts.jsonl"),
+        PathBuf::from,
+    );
+    let data = std::fs::read_to_string(&path).expect("fixture");
+    let inputs = std::env::var("PIETTO_CORPUS_INPUTS").map_or_else(
+        |_| manifest.join("tests/fixtures/corpus-191f0eed"),
+        PathBuf::from,
+    );
+    std::env::set_current_dir(&inputs).expect("inputs");
+    let (mut inputs, mut checks, mut failures) = (0, 0, Vec::new());
+    for raw in data.lines() {
+        let line = loads(&PyStr::from(raw), &mut Hooks::default()).expect("line");
+        let id = s(get(&line, "id").expect("id"));
+        inputs += 1;
+        for (stage, got, want) in stages(&line) {
+            checks += 1;
+            if format!("{got:?}") != format!("{want:?}") {
+                failures.push(format!("{id} {stage}:\n  got  {got:?}\n  want {want:?}"));
+            }
+        }
+    }
+    eprintln!(
+        "{inputs} inputs, {checks} checks, {} failures",
+        failures.len()
+    );
+    for failure in &failures {
+        eprintln!("{}", failure.lines().next().unwrap_or_default());
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {checks} differ:\n{}",
+        failures.len(),
+        failures[..failures.len().min(5)].join("\n")
+    );
+    assert!(inputs >= 100, "{inputs} inputs");
+}

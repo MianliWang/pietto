@@ -1,0 +1,75 @@
+[package]
+name = "pietto-drivers"
+description = "The S-D database drivers behind Pietto's execution routes, byte-compatible with the pinned Python drivers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["postgres", "postgres_adbc", "mysql", "sqlite"]
+# postgres_rows: a synchronous libpq-shaped client (psycopg 3.3.9 + libpq 18.6 semantics)
+# mysql_rows: mysql-connector-python 26.10.0 semantics (pure MySQLConnection)
+mysql = ["dep:rustls", "dep:ring"]
+# sqlite_file: CPython 3.13 sqlite3 semantics over the bundled SQLite 3.53.1
+sqlite = ["dep:rusqlite"]
+# duckdb_arrow: duckdb 2.0.1 Python package semantics over the bundled engine (off by default: a cold
+# C++ build of the engine takes minutes and gigabytes; the routes that run it enable it). The engine
+# links core_functions, icu, json and parquet statically, as the 2.0.1 package does (owner Q-L3-A = B)
+duckdb = ["dep:duckdb"]
+# postgres_adbc: the user's installed adbc-driver-postgresql 1.13.0 C++ library through the ADBC C API
+# (pietto-adbc, lead ruling R-W9-40), results as columns with pyarrow's accounting
+postgres_adbc = ["postgres", "dep:pietto-adbc", "dep:arrow-array", "dep:arrow-schema"]
+postgres = ["dep:postgres-protocol", "dep:rustls", "dep:ring", "dep:bytes", "dep:fallible-iterator"]
+
+[[example]]
+name = "adbc_trace"
+required-features = ["postgres_adbc"]
+
+[[example]]
+name = "duckdb_trace"
+required-features = ["duckdb"]
+
+[[example]]
+name = "my_trace"
+required-features = ["mysql"]
+
+[[example]]
+name = "pg_trace"
+required-features = ["postgres"]
+
+[[example]]
+name = "sqlite_trace"
+required-features = ["sqlite"]
+
+[[test]]
+name = "duckdb_pending"
+required-features = ["duckdb"]
+
+[[test]]
+name = "my_adapt_oracle"
+required-features = ["mysql"]
+
+[[test]]
+name = "pg_adapt_oracle"
+required-features = ["postgres"]
+
+[[test]]
+name = "sqlite_build"
+required-features = ["sqlite"]
+
+[dependencies]
+pyvalue = { path = "../pyvalue" }
+pietto-adbc = { path = "../pietto-adbc", optional = true }
+arrow-array = { version = "=60.1.0", optional = true, default-features = false }
+arrow-schema = { version = "=60.1.0", optional = true, default-features = false }
+postgres-protocol = { version = "=0.6.12", optional = true }
+rustls = { version = "=0.23.46", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+ring = { version = "=0.17.14", optional = true }
+bytes = { version = "=1.12.2", optional = true }
+fallible-iterator = { version = "=0.2.0", optional = true }
+rusqlite = { version = "=0.40.0", optional = true, default-features = false, features = ["bundled", "hooks", "limits"] }
+duckdb = { version = "=1.20001.0", optional = true, default-features = false, features = ["bundled", "bundled-icu", "json", "parquet", "vtab-arrow"] }

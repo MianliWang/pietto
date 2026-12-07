@@ -1,0 +1,11 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+table result:
+    from rows
+    select:
+        same = flag == flag

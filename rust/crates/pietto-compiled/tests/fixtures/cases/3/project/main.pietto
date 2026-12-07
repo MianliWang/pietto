@@ -1,0 +1,14 @@
+shape Item:
+    k: Int
+    bucket: Int | None
+    tag: Text | None
+    item_key = unique(k)
+source left_side: Item = mysql.table("app.items")
+source right_side: Item = mysql.table("app.ledger")
+def tier(v: Int) -> Int: return 1 if v <= 3 else 2
+query q16:
+    from right_side
+    group by k
+    select:
+        every_f = k
+        cnt = count(lower(tag))

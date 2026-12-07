@@ -1,0 +1,13 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+query result(p: Float, q: Float):
+    from rows
+    where ratio == p and ratio == q
+    select:
+        record_id = id
+        r = ratio

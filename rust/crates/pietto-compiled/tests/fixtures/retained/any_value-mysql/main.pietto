@@ -1,0 +1,50 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = mysql.table("lhs")
+source rhs: Row = mysql.table("rhs")
+relationship Same(left: Row, right: Row):
+    left.id == right.id
+table ranked:
+    from rhs
+    where any(Same(local_row, local_row) for local_row in rhs)
+    select:
+        id = rhs.id
+        key = rhs.key
+    limit 1
+query result:
+    from lhs
+    let candidate = rhs
+    inner join candidate on Same(lhs, candidate) and any(Same(lhs, local_row) and local_row.id == candidate.id for local_row in rhs)
+    let bounded = ranked
+    inner join bounded on candidate.id == bounded.id
+    let found = any(Same(candidate, local_row) for local_row in rhs)
+    where lhs.key is None or any(Same(lhs, local_row) for local_row in rhs) or found
+    select:
+        id = lhs.id
+        found
+        again = not found
+query unused_a:
+    from lhs
+    let candidate = rhs
+    inner join candidate on Same(lhs, candidate) and any(Same(lhs, local_row) and local_row.id == candidate.id for local_row in rhs)
+    let bounded = ranked
+    inner join bounded on candidate.id == bounded.id
+    let found = any(Same(candidate, local_row) for local_row in rhs)
+    where lhs.key is None or any(Same(lhs, local_row) for local_row in rhs) or found
+    select:
+        id = lhs.id
+        found
+        again = not found
+query unused_b:
+    from lhs
+    let candidate = rhs
+    inner join candidate on Same(lhs, candidate) and any(Same(lhs, local_row) and local_row.id == candidate.id for local_row in rhs)
+    let bounded = ranked
+    inner join bounded on candidate.id == bounded.id
+    let found = any(Same(candidate, local_row) for local_row in rhs)
+    where lhs.key is None or any(Same(lhs, local_row) for local_row in rhs) or found
+    select:
+        id = lhs.id
+        found
+        again = not found

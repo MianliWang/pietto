@@ -1,0 +1,29 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source sa: Agg = postgres.table("sa.locator.not.sql")
+table every:
+    from rows
+    select:
+        r = ratio
+table a:
+    from sa
+    select:
+        r = ratio
+query result:
+    except all:
+        from every
+        from a

@@ -1,0 +1,1 @@
+SELECT `s0`.`order.id` AS `id`, (`s0`.`order.id` + CAST(NULL AS SIGNED)) AS `t` FROM `phase66`.`phase66 source é` AS `s0`

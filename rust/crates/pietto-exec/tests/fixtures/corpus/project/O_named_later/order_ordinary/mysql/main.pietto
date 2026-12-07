@@ -1,0 +1,23 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+table first:
+    from rows
+    select:
+        TextValue = text
+        Key = id
+        key = money
+        FlagValue = flag
+        AmountValue = money
+        RatioValue = ratio
+        omitted = text
+query result:
+    from first
+    select:
+        Key
+    order by:
+        Key

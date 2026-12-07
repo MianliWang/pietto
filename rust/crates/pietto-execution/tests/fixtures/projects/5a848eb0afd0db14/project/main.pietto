@@ -1,0 +1,18 @@
+shape Event:
+    id: Int
+    day: Date | None
+    at: Timestamp
+    cost: Decimal(12, 2) | None
+    big: Decimal(38, 10)
+
+source orders: Event = duckdb.arrow("orders")
+source later: Event = duckdb.arrow("later")
+
+table result:
+    from orders
+    inner join later on orders.id == later.id
+    select:
+        id = orders.id
+        day = later.day
+        at = later.at
+        cost = later.cost

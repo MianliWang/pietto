@@ -1,0 +1,30 @@
+shape Customer:
+    id: Int
+    name: Text
+shape Order:
+    id: Int
+    customer_id: Int | None
+    v: Int | None
+    k: Int | None
+    note: Text | None
+    price: Decimal(9, 2) | None
+    small: Int | None
+shape Payment:
+    id: Int
+    customer_id: Int | None
+source customers: Customer = postgres.table("customers")
+source orders: Order = postgres.table("orders")
+source payments: Payment = postgres.table("payments")
+query result:
+    let kids:
+        capture customers
+        from orders
+        where orders.customer_id == customers.id
+        select:
+            v
+        order by:
+            v desc
+    from customers
+    select:
+        id
+        kids = collect kids

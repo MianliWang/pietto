@@ -1,0 +1,15 @@
+shape Order:
+    id: Int
+    amount: Int
+    note: Text | None
+    ok: Bool
+    price: Float
+
+source orders: Order = duckdb.arrow("orders")
+
+table result:
+    from orders
+    where not (note == "it\'s")
+    select:
+        id
+        note

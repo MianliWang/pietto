@@ -1,0 +1,21 @@
+shape Row:
+    id: Int
+    f0: Date | None
+    f1: Float
+    f2: Date
+    f3: Float
+
+source t: Row = postgres.table("app.t")
+source u: Row = postgres.table("app.u")
+
+query q:
+    from t
+    let r = u
+    cross join r
+    where ((r.f0 is not None) and (r.id == t.id))
+    select:
+        o0 = r.f0
+    order by:
+        t.f0 desc
+        t.id
+    limit 4

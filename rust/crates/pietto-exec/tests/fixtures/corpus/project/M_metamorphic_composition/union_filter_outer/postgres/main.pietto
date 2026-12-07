@@ -1,0 +1,23 @@
+shape Row:
+    id: Int
+    decoy: Int
+    plain: Int
+    neighbor: Int | None
+source rows: Row = postgres.table("opaque")
+table a:
+    from rows
+    select:
+        k = neighbor
+table b:
+    from rows
+    select:
+        k = id
+table u:
+    union all:
+        from a
+        from b
+query result:
+    from u
+    where k > 10
+    select:
+        k

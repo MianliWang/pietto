@@ -1,0 +1,1 @@
+{"test": "tests/test_execution_compiled_families.py::test_mysql_emits_the_paired_forms[long-31]", "args": [], "kwargs": {"module": "main.pietto", "kind": "query", "name": "q16____________________________________________________________", "dialect": "mysql", "emission_contract": "contract.json", "literal_policy": "bind-safe"}}

@@ -1,0 +1,46 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+source spare: Row = postgres.table("opaque.spare.locator")
+query result:
+    let picked:
+        from seed
+        where label == "y"
+        select:
+            rid
+    let gone:
+        from spare
+        select:
+            id
+    let seed:
+        values(rid: Int, label: Text | None):
+            0, "z"
+            1, None
+            1, "y"
+    let labels:
+        values(t: Text):
+            "y"
+    let nulls:
+        values(k: Int | None):
+            1
+            None
+    let none:
+        values(t: Text | None)
+    let top:
+        values(n: Int):
+            0
+    from rows
+    let s = seed
+    inner join s on rows.id == s.rid
+    where exists picked and not exists gone
+    select:
+        a = rows.id
+        b = s.label
+        hit = s.label in labels
+        miss = rows.id not in nulls
+        kept = rows.text not in none
+        low = scalar top.n

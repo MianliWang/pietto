@@ -1,0 +1,20 @@
+shape Item:
+    id: Int
+    label: Text
+
+source items: Item = postgres.table("fixture.items")
+
+table active_items:
+    from items
+    where id > 1
+    select:
+        id
+        label
+
+query since(low: Int, note: Text | None):
+    from items
+    where id > low and (note is None or label != note)
+    select:
+        id
+        tag = note
+        next = low + 1

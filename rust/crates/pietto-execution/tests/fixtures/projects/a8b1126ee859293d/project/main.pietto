@@ -1,0 +1,51 @@
+shape Customer:
+    id: Int | None
+    name: Text
+shape Order:
+    id: Int
+    customer_id: Int | None
+    v: Int | None
+    k: Int | None
+    flag: Bool | None
+    note: Text | None
+    ratio: Float | None
+    price: Decimal(18, 4) | None
+    ship_day: Date | None
+    seen_at: Timestamp | None
+    token: UUID | None
+shape Payment:
+    id: Int
+    customer_id: Int | None
+    v: Int | None
+source customers: Customer = postgres.table("customers")
+source orders: Order = postgres.table("orders")
+source payments: Payment = postgres.table("payments")
+query result:
+    let recent:
+        capture customers
+        from orders
+        where orders.customer_id == customers.id
+        select:
+            v
+            k
+            flag
+            note
+            ratio
+            price
+            ship_day
+            seen_at
+            token
+    from customers
+    let o = recent
+    inner join o on True
+    select:
+        id
+        v = o.v
+        k = o.k
+        flag = o.flag
+        note = o.note
+        ratio = o.ratio
+        price = o.price
+        ship_day = o.ship_day
+        seen_at = o.seen_at
+        token = o.token

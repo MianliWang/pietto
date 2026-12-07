@@ -1,0 +1,23 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+table first:
+    from rows
+    select:
+        TextValue = text
+        Key = id
+        key = money
+        FlagValue = flag
+        AmountValue = money
+        RatioValue = ratio
+        omitted = text
+query result:
+    from first
+    let r = first
+    inner join r on first.Key == r.Key
+    select:
+        id = first.Key

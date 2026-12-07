@@ -1,0 +1,20 @@
+from "b.pietto" import table Public as Alias
+table second:
+    from Alias
+    select:
+        record_id = id
+        neighbor
+        renamed = base
+        repeated = base
+        ratio = 1.5
+        zero
+query result:
+    from second
+    select:
+        id = record_id
+        neighbor
+        literal = renamed
+        again = repeated
+        ratio
+        zero
+        added = "雪?%s $1"

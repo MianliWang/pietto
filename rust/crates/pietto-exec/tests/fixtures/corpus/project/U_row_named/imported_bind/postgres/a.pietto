@@ -1,0 +1,17 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+table first:
+    from rows
+    let bumped = id + 1
+    where id > 0
+    select:
+        kept = id
+        stepped = bumped
+        flagged = flag
+        label = text
+export table first

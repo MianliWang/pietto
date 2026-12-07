@@ -1,0 +1,20 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+table ranked:
+    from rows
+    select:
+        rid = id
+    order by:
+        id
+    limit 1
+query result:
+    from rows
+    let r = ranked
+    where any(rows.id == r.rid for r in r)
+    select:
+        a = rows.id

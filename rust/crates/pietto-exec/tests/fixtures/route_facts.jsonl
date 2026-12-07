@@ -1,0 +1,32 @@
+{"artifacts": [], "project": "L_relation_collect/captured/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}], "project": "L_relation_collect/captured/postgres"}
+{"artifacts": [], "project": "L_relation_collect/closed/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}], "project": "L_relation_collect/closed/postgres"}
+{"artifacts": [], "project": "L_relation_collect/decimal_child/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}], "project": "L_relation_collect/decimal_child/postgres"}
+{"artifacts": [], "project": "L_relation_collect/distinct_let/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}], "project": "L_relation_collect/distinct_let/postgres"}
+{"artifacts": [], "project": "L_relation_collect/grouped_let/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}], "project": "L_relation_collect/grouped_let/postgres"}
+{"artifacts": [], "project": "L_relation_collect/hidden_nullable_key/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}], "project": "L_relation_collect/hidden_nullable_key/postgres"}
+{"artifacts": [], "project": "L_relation_collect/int4_child/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}], "project": "L_relation_collect/int4_child/postgres"}
+{"artifacts": [], "project": "L_relation_collect/parent_order_limit/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}], "project": "L_relation_collect/parent_order_limit/postgres"}
+{"artifacts": [], "project": "L_relation_collect/siblings/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}], "project": "L_relation_collect/siblings/postgres"}
+{"artifacts": [], "project": "L_relation_collect/text_quoting/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}], "project": "L_relation_collect/text_quoting/postgres"}
+{"artifacts": [], "project": "L_relation_collect/ties/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}], "project": "L_relation_collect/ties/postgres"}
+{"artifacts": [], "project": "L_relation_collect/topk/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}], "project": "L_relation_collect/topk/postgres"}
+{"artifacts": [], "project": "L_retained_collection/outer/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}, {"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 1}], "project": "L_retained_collection/outer/postgres"}
+{"artifacts": [], "project": "L_retained_collection/unnest/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect"], null, false]}, "owner": 0}, {"facts": {"mysql_rows": [["collect", "unnest"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_adbc": [["collect", "unnest"], "ExecutionError:COLLECTION_ROUTE", false], "postgres_rows": [["collect", "unnest"], null, false]}, "owner": 1}], "project": "L_retained_collection/unnest/postgres"}
+{"artifacts": [], "project": "Q_table_function_series/ascending/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [[], null, true], "postgres_adbc": [[], null, true], "postgres_rows": [[], null, true]}, "owner": 0}], "project": "Q_table_function_series/ascending/postgres"}
+{"artifacts": [], "project": "Q_table_function_series/joined/mysql"}
+{"artifacts": [{"facts": {"mysql_rows": [[], null, true], "postgres_adbc": [[], null, true], "postgres_rows": [[], null, true]}, "owner": 0}], "project": "Q_table_function_series/joined/postgres"}

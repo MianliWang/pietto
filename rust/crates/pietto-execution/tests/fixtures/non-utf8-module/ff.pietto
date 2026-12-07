@@ -1,0 +1,5 @@
+from "main.pietto" import source rows
+query result(p0: Date):
+    from rows
+    select:
+        id

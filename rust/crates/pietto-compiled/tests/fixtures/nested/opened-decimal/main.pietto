@@ -1,0 +1,42 @@
+shape Customer:
+    id: Int | None
+    name: Text
+shape Order:
+    id: Int
+    customer_id: Int | None
+    v: Int | None
+    k: Int | None
+    ratio: Float | None
+    price: Decimal(18, 4) | None
+shape Payment:
+    id: Int
+    customer_id: Int | None
+    v: Int | None
+source customers: Customer = postgres.table("customers")
+source orders: Order = postgres.table("orders")
+source payments: Payment = postgres.table("payments")
+query with_orders:
+    let recent:
+        capture customers
+        from orders
+        where orders.customer_id == customers.id
+        select:
+            v
+            k
+            ratio
+            price
+        order by id
+    from customers
+    select:
+        id
+        recent = collect recent
+query result:
+    from with_orders
+    let o = unnest(with_orders.recent)
+    cross join o
+    select:
+        id
+        v = o.v
+        k = o.k
+        ratio = o.ratio
+        price = o.price

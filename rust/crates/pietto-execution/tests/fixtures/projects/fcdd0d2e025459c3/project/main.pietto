@@ -1,0 +1,18 @@
+from "parent.pietto" import (
+    query parent,
+)
+shape Tag:
+    id: Int
+    other: Int | None
+source tags: Tag = postgres.table("tags")
+query result:
+    let p = parent
+    from p
+    let child = unnest(p.nested)
+    cross join child
+    inner join tags on child.id == tags.id
+    select:
+        parent_id = p.id
+        child_id = child.id
+        tag_id = tags.id
+        retained = p.sibling

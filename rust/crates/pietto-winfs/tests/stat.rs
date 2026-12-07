@@ -6,8 +6,12 @@
 #![cfg(windows)]
 
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
 
 use pietto_winfs::{
     IO_REPARSE_TAG_SYMLINK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG, Stat, fstat, stat,
@@ -35,6 +39,42 @@ fn tree(name: &str) -> PathBuf {
     std::os::windows::fs::symlink_file(base.join("f"), base.join("ls")).unwrap();
     std::os::windows::fs::symlink_dir(base.join("d"), base.join("ld")).unwrap();
     base
+}
+
+/// `icacls path args...`.
+fn icacls(path: &Path, args: &[&str]) {
+    let done = Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+/// The file `denied` in `base`, holding `ABC`, whose `SYNCHRONIZE` right `BUILTIN\Users` is
+/// denied, so CreateFileW fails with `ERROR_ACCESS_DENIED` for a token the denial binds
+/// (CPython's `test_access_denied`, bpo-28075, which asserts only the size and the type).
+/// `icacls(path, &["/reset"])` lifts the denial before the cleanup.
+fn denied(base: &Path) -> PathBuf {
+    let path = base.join("denied");
+    fs::write(&path, b"ABC").unwrap();
+    icacls(&path, &["/deny", "*S-1-5-32-545:(S)"]);
+    path
+}
+
+/// Each drive root's `pagefile.sys`, which the system holds open, so CreateFileW fails with
+/// `ERROR_SHARING_VIOLATION` (CPython's "It's a paging file").
+fn paging_files() -> Vec<PathBuf> {
+    ('C'..='Z')
+        .filter_map(|drive| fs::read_dir(format!("{drive}:\\")).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("pagefile.sys"))
+        })
+        .collect()
 }
 
 #[test]
@@ -98,6 +138,54 @@ fn a_device_and_a_pipe_have_only_their_type() {
     assert_eq!((piped.file_type, piped.st_ino), (S_IFIFO, 0));
     drop(pipe);
     child.wait().unwrap();
+    // The pipe namespace has the directory attribute.
+    let pipes = Stat {
+        file_type: S_IFDIR,
+        ..Stat::default()
+    };
+    assert_eq!(stat(Path::new(r"\\.\pipe\"), true).unwrap(), pipes);
+    assert_eq!(stat(Path::new(r"\\.\pipe\"), false).unwrap(), pipes);
+}
+
+#[test]
+fn a_path_it_may_not_open_takes_its_directory_entry() {
+    let base = tree("entry");
+    let denied = denied(&base);
+    let pages = paging_files();
+    assert!(!pages.is_empty(), "no drive root holds a pagefile.sys");
+    // stat's own open: a token the denial does not bind (the hosted runner of rehearsal
+    // 47720055052) opens the file, and stat reads that handle as CPython does; the paging files
+    // still take their entries.
+    let opened = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&denied)
+        .map(|file| fstat(&file).unwrap());
+    for follow in [true, false] {
+        let entry = stat(&denied, follow).unwrap();
+        match &opened {
+            Ok(handle) => assert_eq!(&entry, handle),
+            Err(error) => {
+                assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+                assert_eq!(
+                    (entry.file_type, entry.st_dev, entry.st_ino, entry.st_size),
+                    (S_IFREG, 0, 0, 3)
+                );
+            }
+        }
+        for page in &pages {
+            let entry = stat(page, follow).unwrap();
+            assert_eq!(
+                (entry.file_type, entry.st_dev, entry.st_ino),
+                (S_IFREG, 0, 0),
+                "{}",
+                page.display()
+            );
+        }
+    }
+    icacls(&denied, &["/reset"]);
+    let _ = fs::remove_dir_all(&base);
 }
 
 /// One line per case, as the Python side prints it.
@@ -143,7 +231,9 @@ for arg in sys.argv[1:]:
 fn every_field_equals_cpython() {
     let python = std::env::var_os("PIETTO_WINFS_PYTHON").expect("PIETTO_WINFS_PYTHON");
     let base = tree("oracle");
+    let denied = denied(&base);
     let mut paths: Vec<PathBuf> = [
+        "denied",
         "f",
         "hard",
         "d",
@@ -161,6 +251,8 @@ fn every_field_equals_cpython() {
     .map(|name| base.join(name))
     .collect();
     paths.push(PathBuf::from("NUL"));
+    paths.push(PathBuf::from(r"\\.\pipe\"));
+    paths.extend(paging_files());
     let mut arguments = Vec::new();
     let mut ours = Vec::new();
     for path in &paths {
@@ -186,5 +278,6 @@ fn every_field_equals_cpython() {
         assert_eq!(ours, theirs, "{argument}");
     }
     assert_eq!(ours.len(), theirs.len());
+    icacls(&denied, &["/reset"]);
     let _ = fs::remove_dir_all(&base);
 }

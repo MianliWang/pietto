@@ -1,0 +1,19 @@
+shape Row:
+    id: Int
+    f0: Bool | None
+
+source t: Row = mysql.table("app.t")
+source u: Row = mysql.table("app.u")
+
+query q:
+    from t
+    where (f0 is not None)
+    group by:
+        f0
+        id
+    select:
+        f0
+        id
+        a0 = count()
+    order by:
+        f0 desc

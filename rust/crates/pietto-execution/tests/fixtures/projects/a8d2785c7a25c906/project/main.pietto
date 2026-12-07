@@ -1,0 +1,9 @@
+shape Row:
+    left_id: Int
+    right_key: Int | None
+source rows: Row = mysql.table("phase66.s06_public_rows")
+table result:
+    from rows
+    select:
+        left_id
+        right_key

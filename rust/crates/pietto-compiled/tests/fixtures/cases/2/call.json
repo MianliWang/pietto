@@ -1,0 +1,1 @@
+{"test": "tests/test_execution_api_queries.py::test_a_null_left_value_takes_the_read_column_type_through_compile_and_load[preserve]", "args": [], "kwargs": {"module": "main.pietto", "kind": "table", "name": "flagged_items", "dialect": "postgres", "emission_contract": "contract.json", "literal_policy": "preserve"}}

@@ -1,0 +1,20 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+table a:
+    from rows
+    select:
+        m = money
+table b:
+    from rows
+    where id > 0
+    select:
+        m = money
+query result:
+    intersect all:
+        from a
+        from b

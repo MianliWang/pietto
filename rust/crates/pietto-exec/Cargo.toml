@@ -1,0 +1,35 @@
+[package]
+name = "pietto-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Test seam (lead ruling R-W9-59 (2)): S09's fault injections into the postgres_adbc owner; only
+# tests enable it (pietto-execution's dev-dependency).
+fault-seam = []
+
+[dependencies]
+indexmap = "=2.14.2"
+pietto-plan = { path = "../pietto-plan" }
+pietto-emit = { path = "../pietto-emit" }
+pietto-compiled = { path = "../pietto-compiled" }
+pietto-results = { path = "../pietto-results" }
+pyvalue = { path = "../pyvalue" }
+pietto-project-base = { path = "../pietto-project-base" }
+pietto-ast = { path = "../pietto-ast" }
+pietto-diag = { path = "../pietto-diag" }
+pietto-semantic = { path = "../pietto-semantic" }
+pietto-project-core = { path = "../pietto-project-core" }
+pietto-qbir = { path = "../pietto-qbir" }
+# The PostgreSQL routes (postgres_rows: psycopg, postgres_adbc: the ADBC driver) of this crate.
+pietto-drivers = { path = "../pietto-drivers", default-features = false, features = ["postgres", "postgres_adbc", "mysql"] }
+pietto-ir = { path = "../pietto-ir" }
+# Arrow (lead ruling R-W9-27): the versions pietto-results pins.
+arrow-array = { version = "=60.1.0", default-features = false }
+arrow-data = { version = "=60.1.0", default-features = false }
+arrow-schema = { version = "=60.1.0", default-features = false }

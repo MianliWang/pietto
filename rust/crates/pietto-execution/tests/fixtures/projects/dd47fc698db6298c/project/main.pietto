@@ -1,0 +1,24 @@
+shape Order:
+    id: Int
+    amount: Int
+    note: Text | None
+    ok: Bool
+    price: Float
+
+source orders: Order = sqlite.table("orders")
+
+query result(v: Int, t: Text):
+    from orders
+    where amount > v
+    group by:
+        ok
+    select:
+        ok
+        n = count()
+        d = count_distinct(note)
+        a = avg(amount)
+        s = sum(id)
+        low = min(price)
+    having n > 0 or t == "x"
+    order by:
+        ok

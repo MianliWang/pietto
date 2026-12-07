@@ -1,0 +1,18 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+table g:
+    from rows
+    group by:
+        id
+    select:
+        k = id
+        total = count()
+query result:
+    union all:
+        from g
+        from g

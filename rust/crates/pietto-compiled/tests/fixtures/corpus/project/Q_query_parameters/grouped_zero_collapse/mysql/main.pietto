@@ -1,0 +1,23 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+query result(low: Int, high: Int | None):
+    from rows
+    let k = id * low
+    let s = id + high
+    group by:
+        k
+    select:
+        k
+        c = count()
+        n = count(s)
+        a = avg(s)
+        m = max(s)
+    having:
+        c > low
+    order by:
+        n desc

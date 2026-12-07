@@ -1,0 +1,28 @@
+shape Customer:
+    id: Int
+    name: Text
+shape Order:
+    id: Int
+    customer_id: Int | None
+    v: Int | None
+    k: Int | None
+    note: Text | None
+    price: Decimal(9, 2) | None
+    small: Int | None
+shape Payment:
+    id: Int
+    customer_id: Int | None
+source customers: Customer = mysql.table("customers")
+source orders: Order = mysql.table("orders")
+source payments: Payment = mysql.table("payments")
+query result:
+    let values:
+        from orders
+        select distinct:
+            v
+        order by:
+            v desc
+    from customers
+    select:
+        id
+        values = collect values

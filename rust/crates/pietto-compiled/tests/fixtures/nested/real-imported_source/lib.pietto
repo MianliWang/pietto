@@ -1,0 +1,9 @@
+shape Order:
+    id: Int
+    customer_id: Int
+    total: Int
+    created_at: Int
+source orders: Order = postgres.table("orders")
+export (
+    source orders,
+)

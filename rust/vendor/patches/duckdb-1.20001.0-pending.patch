@@ -1,0 +1,80 @@
+diff --git a/src/raw_statement.rs b/src/raw_statement.rs
+index 0cdd5cf..db4a4c6 100644
+--- a/src/raw_statement.rs
++++ b/src/raw_statement.rs
+@@ -9,7 +9,7 @@ use super::{Result, ffi};
+ use crate::{
+     Error,
+     core::{LogicalTypeHandle, LogicalTypeId},
+-    error::result_from_duckdb_result,
++    error::{duckdb_failure_from_state, result_from_duckdb_result},
+     executed_result::{ExecutedResult, logical_type_from_duckdb_column, reject_unsupported_result_logical_type},
+ };
+ #[cfg(feature = "polars")]
+@@ -183,6 +183,44 @@ impl RawStatement {
+         }
+     }
+ 
++    /// Like [`execute_streaming`](Self::execute_streaming), but first runs the
++    /// statement through DuckDB's pending result until its first result chunk
++    /// waits at the result sink, or until it ends or fails: an error before
++    /// that point is returned here, a later one by a fetch.
++    pub fn execute_streaming_pending(&mut self) -> Result<()> {
++        self.reset_result();
++        self.reject_unsupported_prepared_result_columns_for_dml()?;
++        // SAFETY: `self.ptr` is the live prepared statement this wrapper owns. `pending` starts null and stays
++        // null only when the arguments are null; `duckdb_pending_error` and `duckdb_destroy_pending` accept a
++        // null `pending`. Every path below destroys `pending` exactly once, after its error text is copied.
++        // `duckdb_execute_pending` moves the statement out of `pending`, so that destroy frees the wrapper only.
++        unsafe {
++            let mut pending: ffi::duckdb_pending_result = std::ptr::null_mut();
++            let mut ok = ffi::duckdb_pending_prepared_streaming(self.ptr, &mut pending) == ffi::DuckDBSuccess;
++            while ok {
++                match ffi::duckdb_pending_execute_task(pending) {
++                    ffi::duckdb_pending_state_DUCKDB_PENDING_RESULT_NOT_READY => {}
++                    ffi::duckdb_pending_state_DUCKDB_PENDING_ERROR => ok = false,
++                    // READY, or NO_TASKS_AVAILABLE (a blocked task): no spin, the stream's fetch waits.
++                    _ => break,
++                }
++            }
++            if !ok {
++                let c_err = ffi::duckdb_pending_error(pending);
++                let message = (!c_err.is_null()).then(|| CStr::from_ptr(c_err).to_string_lossy().to_string());
++                ffi::duckdb_destroy_pending(&mut pending);
++                return Err(duckdb_failure_from_state(ffi::DuckDBError, message));
++            }
++            let mut out: ffi::duckdb_result = std::mem::zeroed();
++            let rc = ffi::duckdb_execute_pending(pending, &mut out);
++            ffi::duckdb_destroy_pending(&mut pending);
++            result_from_duckdb_result(rc, &mut out)?;
++            self.result = Some(ExecutedResult::new(out)?);
++
++            Ok(())
++        }
++    }
++
+     #[inline]
+     pub fn reset_result(&mut self) {
+         self.result = None;
+diff --git a/src/statement.rs b/src/statement.rs
+index 23406f3..e675013 100644
+--- a/src/statement.rs
++++ b/src/statement.rs
+@@ -159,6 +159,17 @@ impl Statement<'_> {
+         Ok(ArrowStream::new(self))
+     }
+ 
++    /// Like [`stream_arrow`](Self::stream_arrow), but runs the statement until
++    /// its first result chunk is ready, or until it ends or fails, before it
++    /// returns: an error before that point is returned here, a later one by
++    /// the stream.
++    #[inline]
++    pub fn stream_arrow_pending<P: Params>(&mut self, params: P) -> Result<ArrowStream<'_>> {
++        params.__bind_in(self)?;
++        self.stmt.execute_streaming_pending()?;
++        Ok(ArrowStream::new(self))
++    }
++
+     /// Execute the prepared statement, returning a handle to the resulting
+     /// vector of polars DataFrame.
+     ///

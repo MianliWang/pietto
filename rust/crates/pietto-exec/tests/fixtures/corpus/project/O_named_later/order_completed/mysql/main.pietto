@@ -1,0 +1,20 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+source other: Row = mysql.table("other")
+table upstream:
+    from rows
+    let r = other
+    cross join r
+    select:
+        id = rows.id
+query result:
+    from upstream
+    select:
+        id
+    order by:
+        id

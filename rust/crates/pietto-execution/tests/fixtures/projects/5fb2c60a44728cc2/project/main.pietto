@@ -1,0 +1,15 @@
+shape Item:
+    id: Int
+    label: Text
+
+source items: Item = postgres.table("fixture.items")
+
+table active_items:
+    from items
+    where id > 1
+    select:
+        id
+        label
+    order by:
+        id
+    limit 1

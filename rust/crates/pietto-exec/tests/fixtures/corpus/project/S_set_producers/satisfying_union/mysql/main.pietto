@@ -1,0 +1,20 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+table s:
+    from rows
+    group by:
+        id
+    select:
+        k = id
+        total = count()
+    having:
+        total > 1
+query result:
+    union all:
+        from s
+        from s

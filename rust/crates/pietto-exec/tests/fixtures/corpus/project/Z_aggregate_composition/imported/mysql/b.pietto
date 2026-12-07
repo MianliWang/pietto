@@ -1,0 +1,2 @@
+from "a.pietto" import table grouped as Public
+export table Public

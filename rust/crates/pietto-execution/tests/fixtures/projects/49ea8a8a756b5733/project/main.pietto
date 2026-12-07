@@ -1,0 +1,21 @@
+shape Event:
+    id: Int
+    day: Date | None
+    at: Timestamp | None
+    cost: Decimal(12, 2) | None
+    big: Decimal(38, 10)
+
+source orders: Event = duckdb.arrow("orders")
+
+table result:
+    from orders
+    select:
+        n = count()
+        lo = min(day)
+        hi = max(day)
+        first = min(at)
+        last = max(at)
+        low = min(cost)
+        high = max(cost)
+        bottom = min(big)
+        top = max(big)

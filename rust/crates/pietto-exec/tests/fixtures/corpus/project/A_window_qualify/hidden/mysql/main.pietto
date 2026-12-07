@@ -1,0 +1,15 @@
+shape One:
+    id: Int
+source rows: One = mysql.table("opaque")
+table ranked:
+    from rows
+    select:
+        record_id = id
+    qualify:
+        row_number() window(order by id) <= 2
+query result:
+    from rows
+    let r = ranked
+    where not any(rows.id == r.record_id for r in r)
+    select:
+        record_id = rows.id

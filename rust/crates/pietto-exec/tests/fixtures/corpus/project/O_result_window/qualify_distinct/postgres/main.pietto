@@ -1,0 +1,13 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+query result:
+    from rows
+    select distinct:
+        record_id = id
+    qualify:
+        row_number() window(order by id) <= 4

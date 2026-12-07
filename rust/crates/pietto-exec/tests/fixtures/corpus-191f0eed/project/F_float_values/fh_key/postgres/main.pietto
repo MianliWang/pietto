@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+query result:
+    from rows
+    group by:
+        ratio
+    select:
+        ratio
+        n = count()
+    having:
+        ratio == 0.0

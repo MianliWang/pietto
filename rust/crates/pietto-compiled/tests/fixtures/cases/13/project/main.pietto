@@ -1,0 +1,10 @@
+shape Word:
+    id: Int
+    text: Text
+    ntext: Text | None
+source words: Word = mysql.table("opaque.locator.not.sql")
+table result:
+    from words
+    select:
+        id
+        t = id + None

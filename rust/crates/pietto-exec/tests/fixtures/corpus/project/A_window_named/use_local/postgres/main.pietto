@@ -1,0 +1,12 @@
+shape Keyed:
+    key: Int | None
+    value: Int | None
+    rid: Int
+source agg: Keyed = postgres.table("aggregate.locator.not.sql")
+query result:
+    from agg
+    let base = window(order by rid)
+    select:
+        record_id = rid
+        previous = lag(value) window base
+        earliest = first_value(value) window base(rows between 1 preceding and current row)

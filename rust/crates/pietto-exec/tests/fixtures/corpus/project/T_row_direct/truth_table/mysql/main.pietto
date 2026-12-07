@@ -1,0 +1,20 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+table result:
+    from rows
+    select:
+        and_true = flag and True
+        and_false = flag and False
+        and_self = flag and flag
+        true_and = True and flag
+        false_and = False and flag
+        or_true = flag or True
+        or_false = flag or False
+        or_self = flag or flag
+        true_or = True or flag
+        false_or = False or flag

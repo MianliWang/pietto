@@ -1,0 +1,14 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+query result:
+    from generate_series(0, 2, 1) as n
+    let r = rows
+    inner join r on n.n == r.id
+    select:
+        n = n.n
+        id = r.id

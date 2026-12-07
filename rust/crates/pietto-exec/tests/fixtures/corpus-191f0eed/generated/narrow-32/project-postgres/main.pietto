@@ -1,0 +1,18 @@
+shape Row:
+    id: Int
+    f0: Text
+    f1: Bool | None
+    f2: Float
+    f3: Bool
+
+source t: Row = postgres.table("app.t")
+source u: Row = postgres.table("app.u")
+
+query q:
+    from t
+    where (f0 <= f0)
+    select:
+        f0
+    order by:
+        f0 desc
+        id desc

@@ -1,0 +1,10 @@
+shape Row:
+    id: Int
+    decoy: Int
+    plain: Int
+    neighbor: Int | None
+source rows: Row = postgres.table("opaque")
+query result:
+    from rows
+    select:
+        id = plain

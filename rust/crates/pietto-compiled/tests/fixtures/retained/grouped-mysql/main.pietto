@@ -1,0 +1,41 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = mysql.table("lhs")
+source rhs: Row = mysql.table("rhs")
+relationship Same(left: Row, right: Row):
+    left.id == right.id
+table ranked:
+    from rhs
+    where any(Same(local_row, local_row) for local_row in rhs)
+    select:
+        id = rhs.id
+        key = rhs.key
+    limit 1
+query result:
+    from lhs
+    let bounded = ranked
+    inner join bounded on lhs.id == bounded.id
+    group by lhs.key
+    select:
+        key = lhs.key
+        total = count()
+    order by key
+query unused_a:
+    from lhs
+    let bounded = ranked
+    inner join bounded on lhs.id == bounded.id
+    group by lhs.key
+    select:
+        key = lhs.key
+        total = count()
+    order by key
+query unused_b:
+    from lhs
+    let bounded = ranked
+    inner join bounded on lhs.id == bounded.id
+    group by lhs.key
+    select:
+        key = lhs.key
+        total = count()
+    order by key

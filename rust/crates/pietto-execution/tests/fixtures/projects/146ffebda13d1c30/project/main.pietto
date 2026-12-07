@@ -1,0 +1,13 @@
+shape Row:
+    id: Int
+    decoy: Int
+    plain: Int
+    neighbor: Int | None
+source rows: Row = mysql.table("opaque")
+query result(low: Int, label: Text | None):
+    from rows
+    where id > low and plain != 3
+    select:
+        id
+        echo = label
+        above = low + 1

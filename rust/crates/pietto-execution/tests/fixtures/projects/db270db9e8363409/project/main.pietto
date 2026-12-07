@@ -1,0 +1,18 @@
+shape Order:
+    id: Int
+    amount: Int
+    note: Text | None
+    ok: Bool
+    price: Float
+
+source orders: Order = duckdb.arrow("orders")
+
+query result(low: Int):
+    from orders
+    group by note
+    select:
+        note
+        n = count()
+        total = sum(amount)
+        more = sum(amount) + 1
+    having n > 1 and total >= low

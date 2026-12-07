@@ -1,0 +1,12 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+query result:
+    values(id: Int, label: Text | None, ratio: Float | None, flag: Bool | None):
+        1, "a", 0.5, True
+        1, "a", 0.5, True
+        2, None, None, None

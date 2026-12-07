@@ -1,0 +1,24 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source agg: Agg = mysql.table("aggregate.locator.not.sql")
+table leftish:
+    from agg
+    where key > 1
+    select:
+        lid = rid
+query result:
+    from leftish
+    let r = agg
+    right join r on leftish.lid == r.key
+    group by:
+        r.key
+    select:
+        k = r.key
+        total = count()

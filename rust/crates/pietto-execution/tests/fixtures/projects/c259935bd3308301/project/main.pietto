@@ -1,0 +1,18 @@
+shape Order:
+    id: Int
+    amount: Int
+    note: Text | None
+    ok: Bool
+    price: Float
+
+source orders: Order = sqlite.table("orders")
+
+query result:
+    from orders
+    select:
+        id
+        r = rank() window(partition by ok order by amount desc)
+        n = row_number() window(order by id)
+        d = dense_rank() window(order by note)
+        c = count(price) window(partition by ok)
+        s = sum(id) window(order by id)

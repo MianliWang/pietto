@@ -1,0 +1,19 @@
+shape Left:
+    value: Int | None
+shape Keyed:
+    key: Int | None
+    rid: Int
+source sa: Left = postgres.table("sa.locator.not.sql")
+source agg: Keyed = postgres.table("aggregate.locator.not.sql")
+table rr:
+    from agg
+    where rid > 11
+    select:
+        rk = key
+query result:
+    from sa
+    let r = rr
+    full join r on sa.value == r.rk
+    select:
+        a = sa.value
+        b = r.rk

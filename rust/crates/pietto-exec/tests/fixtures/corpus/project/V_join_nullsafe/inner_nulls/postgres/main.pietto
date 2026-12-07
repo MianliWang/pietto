@@ -1,0 +1,13 @@
+shape Side:
+    id: Int
+    v: Int | None
+source lhs: Side = postgres.table("lhs.locator.not.sql")
+source rhs: Side = postgres.table("rhs.locator.not.sql")
+query result:
+    from lhs
+    inner join rhs on same_value(lhs.v, rhs.v)
+    select:
+        l_id = lhs.id
+        l_v = lhs.v
+        r_id = rhs.id
+        r_v = rhs.v

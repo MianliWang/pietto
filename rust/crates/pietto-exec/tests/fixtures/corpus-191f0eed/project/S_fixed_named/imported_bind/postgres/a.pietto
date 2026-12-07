@@ -1,0 +1,15 @@
+shape Row:
+    id: Int
+    decoy: Int
+    plain: Int
+    neighbor: Int | None
+source rows: Row = postgres.table("opaque")
+table first:
+    from rows
+    select:
+        id
+        neighbor
+        base = 17
+        unused = True
+        zero = -0.0
+export table first

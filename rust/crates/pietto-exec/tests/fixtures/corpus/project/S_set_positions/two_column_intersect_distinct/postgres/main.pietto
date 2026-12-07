@@ -1,0 +1,25 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source sa: Agg = postgres.table("sa.locator.not.sql")
+source sb: Agg = postgres.table("sb.locator.not.sql")
+table a:
+    from sa
+    select:
+        v = value
+        t = label
+table b:
+    from sb
+    select:
+        v = value
+        t = label
+query result:
+    intersect distinct:
+        from a
+        from b

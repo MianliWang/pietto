@@ -1,0 +1,30 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source sl: Agg = mysql.table("sl.locator.not.sql")
+source sa: Agg = mysql.table("sa.locator.not.sql")
+source sb: Agg = mysql.table("sb.locator.not.sql")
+table a:
+    from sa
+    select:
+        v = value
+table b:
+    from sb
+    select:
+        v = key
+table r:
+    intersect distinct:
+        from a
+        from b
+query result:
+    from sl
+    let x = r
+    where any(sl.key == x.v for x in x)
+    select:
+        a = sl.key

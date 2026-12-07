@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+    f0: Bool | None
+
+source t: Row = postgres.table("app.t")
+source u: Row = postgres.table("app.u")
+
+query q:
+    from t
+    let l0 = (-(0) * 7)
+    select:
+        o0 = (f0 is None)
+        o1 = coalesce(coalesce(0, 1), (0 - 1))
+        o2 = (id < coalesce(1, 0))
+    order by:
+        id

@@ -1,0 +1,20 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+source second: Row = postgres.table("second.locator.not.sql")
+table a:
+    from rows
+    select:
+        k = id
+table b:
+    from second
+    select:
+        k = id
+query result:
+    union all:
+        from a
+        from b

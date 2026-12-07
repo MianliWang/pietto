@@ -1,0 +1,19 @@
+shape Item:
+    k: Int
+    bucket: Int | None
+    tag: Text | None
+    item_key = unique(k)
+source left_side: Item = mysql.table("app.items")
+source right_side: Item = mysql.table("app.ledger")
+def tier(v: Int) -> Int: return 1 if v <= 3 else 2
+query q16:
+    from left_side
+    let rt = right_side
+    left join rt on left_side.k == rt.k
+    group by left_side.k
+    select:
+        every_f = left_side.k
+        cnt = count(lower(rt.tag))
+        day = count_distinct(trim(rt.tag))
+        ll = count(len(rt.tag))
+        cc = count(lower(trim(rt.tag)))

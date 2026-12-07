@@ -1,0 +1,19 @@
+shape Row:
+    id: Int
+    f0: Bool
+    f1: Bool
+    f2: Text | None
+    f3: Int | None
+
+source t: Row = postgres.table("app.t")
+source u: Row = postgres.table("app.u")
+
+query q:
+    from t
+    let r = u
+    inner join r on ((t.f3 == r.f3) and (t.f2 == r.f2))
+    select:
+        o0 = r.f2
+        o1 = r.id
+    order by:
+        t.id desc

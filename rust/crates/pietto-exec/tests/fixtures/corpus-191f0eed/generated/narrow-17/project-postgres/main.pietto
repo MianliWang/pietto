@@ -1,0 +1,22 @@
+shape Row:
+    id: Int
+    f0: Int | None
+    f1: Bool | None
+    f2: Text
+
+source t: Row = postgres.table("app.t")
+source u: Row = postgres.table("app.u")
+
+query q:
+    from t
+    group by:
+        f2
+        id
+    select:
+        f2
+        id
+        a0 = avg(id)
+        a1 = count(f1)
+    order by:
+        f2 desc
+        id

@@ -1,0 +1,14 @@
+shape Event:
+    id: Int
+    day: Date | None
+    at: Timestamp | None
+    cost: Decimal(12, 2) | None
+    big: Decimal(38, 10)
+
+source orders: Event = duckdb.arrow("orders")
+
+query result(since: Timestamp, on: Date, floor: Decimal(38, 10)):
+    from orders
+    where (at >= since or day == on) or big >= floor
+    select:
+        id

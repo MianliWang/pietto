@@ -1,0 +1,20 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source agg: Agg = postgres.table("aggregate.locator.not.sql")
+query result:
+    from agg
+    group by:
+        key
+        flag
+    select:
+        f = flag
+        renamed = key
+        again = key
+        total = count()

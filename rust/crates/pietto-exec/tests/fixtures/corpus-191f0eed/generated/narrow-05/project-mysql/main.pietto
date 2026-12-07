@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+    f0: Date | None
+    f1: Text
+    f2: Date
+
+source t: Row = mysql.table("app.t")
+source u: Row = mysql.table("app.u")
+
+query q:
+    from t
+    where (id <= id)
+    select:
+        f2
+    order by:
+        id

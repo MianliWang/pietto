@@ -1,0 +1,14 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+query result:
+    from rows
+    select:
+        record_id = id
+        fraction = percent_rank() window(partition by id order by id)
+        cumulative = cume_dist() window(partition by id order by id)
+        bucket = ntile(2) window(order by id)

@@ -1,0 +1,12 @@
+shape Item:
+    id: Int
+    label: Text
+
+source items: Item = postgres.table("fixture.items")
+
+query active_items:
+    from items
+    where id > 1 and label != "secret-7c1e"
+    select:
+        id
+        label

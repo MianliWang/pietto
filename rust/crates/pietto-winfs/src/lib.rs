@@ -102,7 +102,9 @@ pub fn delete_on_close(file: &File) -> io::Result<()> {
 
 /// `os.mkdir(path, 0o700)` on Windows (CPython 3.12.4 and later): `CreateDirectoryW` with the
 /// protected DACL `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)`, full control for
-/// SYSTEM, Administrators and the owner, inherited by children, nothing from the parent.
+/// SYSTEM, Administrators and the owner, inherited by children, nothing from the parent. The
+/// SDDL is byte-equal to CPython 3.13.13's `os_mkdir_impl` (`Modules/posixmodule.c` line 5639,
+/// tag `v3.13.13`).
 ///
 /// # Errors
 /// The `OSError` of the descriptor's conversion, the creation or the descriptor's release, in
@@ -116,8 +118,7 @@ pub fn mkdir_owner_only(path: &Path) -> io::Result<()> {
     let mut size = 0_u32;
     // SAFETY: `sddl` is a NUL-terminated UTF-16 buffer on this frame; `descriptor` and `size`
     // are valid out pointers for the call; on success the call allocates the descriptor with
-    // LocalAlloc, which this function frees below. The SDDL is byte-equal to CPython 3.13.13's
-    // `os_mkdir_impl` (`Modules/posixmodule.c` line 5639, tag `v3.13.13`).
+    // LocalAlloc, which this function frees below.
     #[allow(unsafe_code)]
     let converted = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -297,6 +298,11 @@ fn unsupported(error: &io::Error) -> bool {
 
 /// `CreateFileW(path, access, share, NULL, OPEN_EXISTING, flags, NULL)` as
 /// `win32_xstat_slow_impl` opens a path.
+// shortcut: std's `File::open` hands CreateFileW a verbatim (`\\?\`) path from GetFullPathNameW
+// for a relative path or one of 248+ units, where CPython passes the path raw, so with
+// LongPathsEnabled=0 a path of 260+ units opens here but raises in CPython; and `wide` does not
+// refuse a path of more than 32,767 units as CPython's `path_converter` does (ValueError).
+// Upgrade with a raw CreateFileW (a 12th unsafe site) if a caller can meet such a path.
 fn open(path: &Path, access: u32, share: u32, traverse: bool) -> io::Result<File> {
     let reparse = if traverse {
         0
@@ -313,7 +319,7 @@ fn open(path: &Path, access: u32, share: u32, traverse: bool) -> io::Result<File
 /// The `GetFileType` branch of `win32_xstat_slow_impl` (with `path`) and `_Py_fstat_noraise`:
 /// a handle that is no file on disk has a zero `os.stat_result` but for its type, `S_IFDIR`
 /// where `path` has the directory attribute (`\\.\pipe\`), else `S_IFCHR` (`NUL`), `S_IFIFO`
-/// or 0.
+/// or 0. `path` ends in a NUL (from `wide`).
 fn device(file: &File, path: Option<&[u16]>) -> io::Result<Option<Stat>> {
     // SAFETY: `file` is borrowed, so its handle stays open and valid for the call, which takes
     // no other argument.
@@ -329,8 +335,9 @@ fn device(file: &File, path: Option<&[u16]>) -> io::Result<Option<Stat>> {
         }
     }
     let directory = path.is_some_and(|path| {
-        // SAFETY: `path` is a NUL-terminated UTF-16 buffer (from `wide`) that outlives the
-        // call, which only reads it.
+        assert_eq!(path.last(), Some(&0), "a NUL-terminated path");
+        // SAFETY: `path` ends in a NUL (asserted above), so the call, which only reads it up to
+        // its first NUL, stays within it; it outlives the call.
         #[allow(unsafe_code)]
         let attributes = unsafe { GetFileAttributesW(path.as_ptr()) };
         attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
@@ -349,8 +356,10 @@ fn device(file: &File, path: Option<&[u16]>) -> io::Result<Option<Stat>> {
 
 /// `win32_xstat_slow_impl` for a path it may not open (`error`, access denied or a sharing
 /// violation): `attributes_from_dir`, the entry `FindFirstFileW` finds for the path without
-/// its trailing separators, whose volume serial and file index are 0. `path` is from `wide`.
+/// its trailing separators, whose volume serial and file index are 0. `path` ends in a NUL
+/// (from `wide`).
 fn from_directory(path: &[u16], traverse: bool, error: io::Error) -> io::Result<Stat> {
+    assert_eq!(path.last(), Some(&0), "a NUL-terminated path");
     let is_sep = |c: u16| c == u16::from(b'\\') || c == u16::from(b'/');
     let mut name = path[..path.len() - 1].to_vec();
     if name.last().is_some_and(|&c| is_sep(c)) {
@@ -483,8 +492,9 @@ fn information_ex<T: InformationClass>(file: &File) -> io::Result<T> {
     let mut information = T::default();
     let size = u32::try_from(size_of::<T>()).expect("a small structure");
     // SAFETY: `file` is borrowed, so its handle stays open and valid for the call; the buffer
-    // is a `T` on this frame passed with its exact size, and `T::CLASS` is the class whose
-    // structure `T` is (one impl per pair above), so the call writes only within it.
+    // is a `T` on this frame and the size argument is exactly `size_of::<T>()`, which bounds
+    // the call's write. Each impl above pairs a class with its own structure of plain integers,
+    // so any bytes the call writes make a valid `T`.
     #[allow(unsafe_code)]
     let got = unsafe {
         GetFileInformationByHandleEx(

@@ -1,0 +1,21 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source sb: Agg = mysql.table("sb.locator.not.sql")
+query result:
+    from sb
+    where ratio < 1.0
+    select distinct:
+        r = ratio

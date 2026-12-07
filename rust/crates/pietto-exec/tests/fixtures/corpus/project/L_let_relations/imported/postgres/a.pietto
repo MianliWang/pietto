@@ -1,0 +1,28 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+table first:
+    let staged:
+        from rows
+        select:
+            TextValue = text
+            Key = id
+            key = money
+            FlagValue = flag
+            AmountValue = money
+            RatioValue = ratio
+            omitted = text
+    from staged
+    select:
+        TextValue
+        Key
+        key
+        FlagValue
+        AmountValue
+        RatioValue
+        omitted
+export table first

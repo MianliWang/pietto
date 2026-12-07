@@ -1,0 +1,33 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+table first:
+    from rows
+    select:
+        TextValue = text
+        Key = id
+        key = money
+        FlagValue = flag
+        AmountValue = money
+        RatioValue = ratio
+        omitted = text
+table shared0:
+    union all:
+        from first
+        from first
+table shared1:
+    union all:
+        from shared0
+        from shared0
+table shared2:
+    union all:
+        from shared1
+        from shared1
+query result:
+    from shared2
+    select:
+        Key

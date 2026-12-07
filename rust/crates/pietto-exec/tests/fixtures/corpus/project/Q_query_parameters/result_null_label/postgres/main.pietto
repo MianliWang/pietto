@@ -1,0 +1,19 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+query result(low: Int, label: Text | None):
+    from rows
+    where contains(text, label)
+    select:
+        id
+        s = id * low
+        u = lower(label)
+        r = row_number() window(order by id)
+    qualify:
+        r <= low + 1
+    order by:
+        id * low

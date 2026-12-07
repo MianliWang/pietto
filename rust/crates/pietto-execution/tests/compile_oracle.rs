@@ -1,0 +1,447 @@
+//! `compile_query` (and the `sqlite_file` route's `execution_facts`) against the oracle over every
+//! exec baseline input that compiles a query: `tools/execution/dump_compile.py` wrote
+//! `tests/fixtures/compile.vectors` (or `PIETTO_COMPILE_VECTORS`); the inputs are read from the
+//! exec baseline (`tests/fixtures/projects`). A compiled query is also exported, and its bundle
+//! loaded under its own records, a wrong pin, a wrong compatibility and less its last byte.
+
+#[path = "common/projects.rs"]
+mod projects;
+
+use pietto_execution::execution::_errors::Failure;
+use pietto_execution::execution::{_query, _sqlite};
+use pietto_execution::py::{Instance, Value};
+use pietto_project_base::_project::project_compiled_schema::{VERSIONS, Value as CompiledValue};
+use pyvalue::json::{Key, Value as Json};
+use pyvalue::{PyInt, PyStr};
+use sha2::{Digest, Sha256};
+
+fn get<'a>(line: &'a Json, key: &str) -> &'a Json {
+    let Json::Object(items) = line else {
+        panic!("not an object")
+    };
+    items
+        .iter()
+        .find(|(k, _)| matches!(k, Key::Str(s) if s.as_str() == Some(key)))
+        .map(|(_, v)| v)
+        .unwrap_or_else(|| panic!("no key {key}"))
+}
+
+fn s(text: &str) -> Json {
+    Json::Str(PyStr::from(text))
+}
+
+fn opt(text: &Option<String>) -> Json {
+    text.as_deref().map_or(Json::Null, s)
+}
+
+fn int(n: i64) -> Json {
+    Json::Int(PyInt::from(n))
+}
+
+fn sha(bytes: &[u8]) -> Json {
+    s(&Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>())
+}
+
+fn triple((a, b, c): &(String, String, bool)) -> Json {
+    Json::Array(vec![s(a), s(b), Json::Bool(*c)])
+}
+
+fn facts(f: &_sqlite::SQLiteExecutionFacts) -> Json {
+    let source = |t: &_sqlite::SQLiteSourceTable| {
+        let field = |f: &_sqlite::SQLiteSourceField| {
+            Json::Array(vec![
+                s(&f.column),
+                s(&f.tag),
+                Json::Bool(f.nullable),
+                f.bounds
+                    .map_or(Json::Null, |(lo, hi)| Json::Array(vec![int(lo), int(hi)])),
+                f.max_characters.map_or(Json::Null, int),
+            ])
+        };
+        let key = |(positions, distinct): &(Vec<i64>, bool)| {
+            Json::Array(vec![
+                Json::Array(positions.iter().copied().map(int).collect()),
+                Json::Bool(*distinct),
+            ])
+        };
+        Json::Array(vec![
+            s(&t.name),
+            Json::Array(t.fields.iter().map(|f| field(f)).collect()),
+            Json::Array(t.keys.iter().map(key).collect()),
+        ])
+    };
+    Json::Array(vec![
+        Json::Array(f.sources.iter().map(|t| source(t)).collect()),
+        s(&f.sql),
+        Json::Array(f.result.iter().map(triple).collect()),
+        Json::Array(f.uses.iter().copied().map(int).collect()),
+        Json::Array(f.parameters.iter().map(triple).collect()),
+        Json::Bool(f.joined),
+        Json::Bool(f.aggregated),
+    ])
+}
+
+/// A compiled or loaded query as the dump writes it.
+fn query(q: &_query::CompiledQuery) -> Json {
+    Json::Array(vec![
+        s("query"),
+        s(&q._origin),
+        s(q._module.as_str().unwrap()),
+        s(&q._kind),
+        s(&q._name),
+        s(&q._dialect),
+        s(&q._release),
+        s(&q._literal_policy),
+        Json::Array(q._slots.iter().map(|t| s(t)).collect()),
+        Json::Array(q._parameters.iter().map(triple).collect()),
+        q._main_emits.map_or(Json::Null, Json::Bool),
+        q._emission.as_deref().map_or(Json::Null, sha),
+        match &q._template {
+            _query::Template::SQLite(_) => facts(&_sqlite::execution_facts(&q._template).unwrap()),
+            _ => Json::Null,
+        },
+    ])
+}
+
+fn rejected(f: &Failure) -> Json {
+    Json::Array(vec![
+        s("request_rejected"),
+        s(&f.code),
+        s(&f.category),
+        opt(&f.detail),
+        opt(&f.phase),
+        opt(&f.sqlstate),
+        opt(&f.cause),
+    ])
+}
+
+#[test]
+fn compile_query_matches_the_oracle() {
+    let path = std::env::var("PIETTO_COMPILE_VECTORS").unwrap_or_else(|_| {
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/compile.vectors"
+        )
+        .to_owned()
+    });
+    let projects = projects::Projects::read();
+    let text = std::fs::read_to_string(&path).unwrap();
+    // `supported_compatibility()`: the schema versions and a code identity of the right shape (the
+    // identity is the build's own; R-W9-26 masks it where it is printed).
+    let supported: Vec<CompiledValue> = (VERSIONS.iter())
+        .map(|v| CompiledValue::Int(*v))
+        .chain([CompiledValue::Str("0".repeat(64))])
+        .collect();
+    let mut kinds = std::collections::BTreeMap::<String, usize>::new();
+    let (mut equal, mut differ) = (0, Vec::new());
+    for (number, raw) in text.lines().enumerate() {
+        let line = pyvalue::json_read::loads(&PyStr::from(raw), &mut Default::default()).unwrap();
+        let Json::Str(input) = get(&line, "input") else {
+            panic!("input")
+        };
+        let args = get(&line, "args");
+        let arg = |key: &str| match get(args, key) {
+            Json::Str(text) => Value::Str(text.clone()),
+            _ => panic!("arg {key}"),
+        };
+        let policy = match args {
+            Json::Object(items)
+                if items.iter().any(
+                    |(k, _)| matches!(k, Key::Str(s) if s.as_str() == Some("literal_policy")),
+                ) =>
+            {
+                arg("literal_policy")
+            }
+            _ => Value::Str(PyStr::from("preserve")),
+        };
+        // The harness's exec driver compiles with the input directory as the working directory.
+        std::env::set_current_dir(projects.join(input.as_str().unwrap())).unwrap();
+        let compiled = _query::compile_query(
+            &arg("project"),
+            &arg("module"),
+            &arg("kind"),
+            &arg("name"),
+            &arg("dialect"),
+            &arg("emission_contract"),
+            &policy,
+            &supported,
+        );
+        let mut got = vec![(
+            "out",
+            match &compiled {
+                Ok(q) => query(q),
+                Err(_query::CompileQueryError::CompileRejected(e)) => Json::Array(vec![
+                    s("compile_rejected"),
+                    s(&e.status),
+                    sha(&e.emission),
+                    s(&e.text),
+                ]),
+                Err(_query::CompileQueryError::RequestRejected(e)) => rejected(&e.failure),
+            },
+        )];
+        if let Ok(q) = compiled {
+            let object = Value::Object(Instance::CompiledQuery(q));
+            match _query::export_bundle(&object) {
+                Err(e) => got.push(("export", rejected(&e.failure))),
+                Ok(bundle) => {
+                    got.push((
+                        "export",
+                        Json::Array(vec![
+                            s("bundle"),
+                            sha(&bundle.payload),
+                            int(i64::try_from(bundle.payload.len()).unwrap()),
+                            s(&bundle.pin),
+                            s(&bundle.producer),
+                            s(&bundle.compatibility),
+                        ]),
+                    ));
+                    let text = |t: &str| Value::Str(PyStr::from(t));
+                    let (payload, short) = (
+                        Value::Bytes(bundle.payload.clone()),
+                        Value::Bytes(bundle.payload[..bundle.payload.len() - 1].to_vec()),
+                    );
+                    let (pin, wrong_pin) = (text(&bundle.pin), text(&"0".repeat(64)));
+                    let (compatibility, wrong) =
+                        (text(&bundle.compatibility), text(&"f".repeat(64)));
+                    let producer = text(&bundle.producer);
+                    let loads = [
+                        (&payload, &pin, &compatibility),
+                        (&payload, &wrong_pin, &compatibility),
+                        (&payload, &pin, &wrong),
+                        (&short, &pin, &compatibility),
+                    ]
+                    .map(|(payload, pin, compatibility)| {
+                        match _query::load_bundle(
+                            payload,
+                            pin,
+                            &producer,
+                            compatibility,
+                            &supported,
+                        ) {
+                            Ok(q) => query(&q),
+                            Err(e) => rejected(&e.failure),
+                        }
+                    });
+                    got.push(("load", Json::Array(loads.into())));
+                }
+            }
+        }
+        let want: Vec<(&str, Json)> = ["out", "export", "load"]
+            .into_iter()
+            .filter_map(|key| match &line {
+                Json::Object(items) => items
+                    .iter()
+                    .find(|(k, _)| matches!(k, Key::Str(s) if s.as_str() == Some(key)))
+                    .map(|(_, v)| (key, v.clone())),
+                _ => None,
+            })
+            .collect();
+        if got == want {
+            equal += 1;
+        } else {
+            let kind = |v: &Json| match v {
+                Json::Array(items) => match (items.first(), items.get(1)) {
+                    (Some(Json::Str(a)), Some(Json::Str(b))) => {
+                        format!(
+                            "{}:{}",
+                            a.as_str().unwrap_or_default(),
+                            b.as_str().unwrap_or_default()
+                        )
+                    }
+                    _ => "?".to_owned(),
+                },
+                _ => "?".to_owned(),
+            };
+            *kinds
+                .entry(format!(
+                    "{:?} {} -> {}",
+                    get(args, "dialect"),
+                    kind(&want.last().unwrap().1),
+                    kind(&got.last().unwrap().1)
+                ))
+                .or_default() += 1;
+            differ.push(format!(
+                "line {}: {}\n  rust: {got:?}",
+                number + 1,
+                &raw[..raw.len().min(600)]
+            ));
+        }
+    }
+    for d in differ.iter().take(8) {
+        eprintln!("{d}");
+    }
+    eprintln!(
+        "compile_query: {equal} equal, {} differ: {kinds:#?}",
+        differ.len()
+    );
+    assert!(differ.is_empty());
+}
+
+/// Q1 (D-L4PG-1): a `module` that names a file whose name is not UTF-8 selects that module, so
+/// the verified emission is refused for its path, as `emit-sql --project` refuses it
+/// (`stage2/prep/nonutf8cq/dump_case.py` against the 0.2.3 oracle). Linux only: macOS's APFS
+/// cannot store the name `\xff.pietto` (EILSEQ), so there the module cannot exist.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_module_that_is_not_utf8_is_refused_for_its_path() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let fixtures = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/non-utf8-module"
+    );
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("non-utf8-module");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for (from, to) in [
+        ("contract.json", &b"contract.json"[..]),
+        ("main.pietto", b"main.pietto"),
+        ("pietto.toml", b"pietto.toml"),
+        ("ff.pietto", b"\xff.pietto"),
+    ] {
+        let to = root.join(std::ffi::OsStr::from_bytes(to));
+        std::fs::copy(std::path::Path::new(fixtures).join(from), to).unwrap();
+    }
+    std::fs::write(root.join("é.pietto"), "").unwrap();
+    let text = |t: &str| Value::Str(PyStr::from(t));
+    let compiled = _query::compile_query(
+        &text(root.to_str().unwrap()),
+        // `os.fsdecode(b"\xff.pietto")`: a lone U+DCFF.
+        &Value::Str(pyvalue::os::fsdecode(std::ffi::OsStr::from_bytes(
+            b"\xff.pietto",
+        ))),
+        &text("query"),
+        &text("result"),
+        &text("mysql"),
+        &text("contract.json"),
+        &text("preserve"),
+        &[],
+    );
+    let Err(_query::CompileQueryError::CompileRejected(e)) = compiled else {
+        panic!("not a CompileRejected")
+    };
+    assert_eq!(e.status, "INPUT_REJECTED");
+    assert_eq!(
+        String::from_utf8(e.emission).unwrap(),
+        r#"{"artifact":null,"blockers":[],"cli_errors":[{"kind":"project_path","message":"Project source path must be valid UTF-8 to emit SQL: \"\\udcff.pietto\"; rename it.","path":null}],"diagnostics":[],"format":"pietto.sql-emission.v1","status":"INPUT_REJECTED"}"#.to_owned() + "\n"
+    );
+    assert_eq!(
+        e.text,
+        r#"pietto.sql-emission.v1 INPUT_REJECTED
+error project_path: Project source path must be valid UTF-8 to emit SQL: "\udcff.pietto"; rename it."#
+    );
+}
+
+/// D-L3N-3 (lead ruling R-W9-54): a stray `antlr4_python3_runtime` dist-info on `sys.path` whose
+/// RECORD claims the imported `antlr4/__init__.py` (`stage2/prep/l3native/divergences/stray/`, on
+/// `write_example`'s project, this `postgres-project` fixture) makes the shell's
+/// `supported_compatibility()` raise `COMPILED_CODE_ORIGIN` (`owner_versions`), so it passes no
+/// values. The live template's build refuses where Python reads it, before anything else can, with
+/// the one refusal the shell replays as what it raised; the pure install's failure is
+/// `["PIE-R1005", "CODE_IDENTITY", "COMPILED_CODE_ORIGIN", null, null, "CompiledError"]`
+/// (`stage2/prep/compiledfix/stray_fields.py`).
+#[test]
+fn a_raised_code_identity_refuses_where_the_build_reads_it() {
+    let root = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/postgres-project"
+    );
+    let text = |t: &str| Value::Str(PyStr::from(t));
+    let compiled = _query::compile_query(
+        &text(root),
+        &text("main.pietto"),
+        &text("table"),
+        &text("active_items"),
+        &text("postgres"),
+        &text("contract.json"),
+        &text("preserve"),
+        &[],
+    );
+    let Err(_query::CompileQueryError::RequestRejected(e)) = compiled else {
+        panic!("not a RequestRejected")
+    };
+    assert_eq!(
+        *e.failure,
+        Failure {
+            code: "PIE-R1005".into(),
+            category: "CODE_IDENTITY".into(),
+            detail: Some("COMPILED_COMPATIBILITY".into()),
+            phase: None,
+            sqlstate: None,
+            cause: Some("CompiledError".into()),
+        }
+    );
+}
+
+/// D-L3N2-1 (R-W9-54's remainder, PL.139 (1)): the same stray on `load_bundle`. Python's
+/// `accept_bundle` computes `supported_compatibility()` first, past only the argument checks, so
+/// every call with well-typed records is refused with what it raised (the pure failure above),
+/// whatever the bytes and the pin. With no values the load refuses each such call
+/// `PUBLIC_BUNDLE_CODE_IDENTITY` and nothing later, which the shell replays as what it raised;
+/// only the argument checks' refusals come first, and the shell passes those through
+/// (`stage2/prep/l3strayfix/repro_fields.py`).
+#[test]
+fn a_raised_code_identity_refuses_every_bundle_past_the_argument_checks() {
+    let root = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/postgres-project"
+    );
+    let text = |t: &str| Value::Str(PyStr::from(t));
+    let supported: Vec<CompiledValue> = (VERSIONS.iter())
+        .map(|v| CompiledValue::Int(*v))
+        .chain([CompiledValue::Str("0".repeat(64))])
+        .collect();
+    let Ok(compiled) = _query::compile_query(
+        &text(root),
+        &text("main.pietto"),
+        &text("table"),
+        &text("active_items"),
+        &text("postgres"),
+        &text("contract.json"),
+        &text("bind-safe"),
+        &supported,
+    ) else {
+        panic!("not compiled")
+    };
+    let bundle = _query::export_bundle(&Value::Object(Instance::CompiledQuery(compiled))).unwrap();
+    let payload = Value::Bytes(bundle.payload.clone());
+    let (pin, producer, compatibility) = (
+        text(&bundle.pin),
+        text(&bundle.producer),
+        text(&bundle.compatibility),
+    );
+    let load = |payload: &Value, pin: &Value| {
+        let Err(e) = _query::load_bundle(payload, pin, &producer, &compatibility, &[]) else {
+            panic!("loaded")
+        };
+        *e.failure
+    };
+    let identity = Failure {
+        code: "PIE-R1005".into(),
+        category: "CODE_IDENTITY".into(),
+        detail: Some("PUBLIC_BUNDLE_CODE_IDENTITY".into()),
+        phase: None,
+        sqlstate: None,
+        cause: Some("CompiledError".into()),
+    };
+    let short = Value::Bytes(bundle.payload[..bundle.payload.len() - 1].to_vec());
+    for (payload, pin) in [
+        (&payload, &pin),
+        (&payload, &text(&"0".repeat(64))),
+        (&short, &pin),
+        (&Value::Bytes(Vec::new()), &pin),
+        (&Value::Bytes(b"{}".to_vec()), &pin),
+    ] {
+        assert_eq!(load(payload, pin), identity);
+    }
+    for (payload, pin, detail) in [
+        (&Value::None, &pin, "PUBLIC_PAYLOAD_REQUIRED"),
+        (&text("bytes"), &pin, "PUBLIC_PAYLOAD_TYPE"),
+        (&payload, &Value::None, "PUBLIC_TRUST_INPUT_REQUIRED"),
+        (&payload, &text("pin"), "PUBLIC_TRUST_INPUT_TYPE"),
+    ] {
+        assert_eq!(load(payload, pin).detail.as_deref(), Some(detail));
+    }
+}

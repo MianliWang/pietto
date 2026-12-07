@@ -1,0 +1,16 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source agg: Agg = postgres.table("aggregate.locator.not.sql")
+from "b.pietto" import table Public as Alias
+query result:
+    from Alias
+    select:
+        a = k
+        b = total

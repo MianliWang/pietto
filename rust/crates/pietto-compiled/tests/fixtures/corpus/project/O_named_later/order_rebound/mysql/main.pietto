@@ -1,0 +1,21 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+table upstream:
+    from rows
+    select:
+        id
+        w = row_number() window(order by id)
+    qualify:
+        row_number() window(order by id) <= 3 and w <= 2
+query result:
+    from upstream
+    select:
+        id
+    order by:
+        id
+    limit 1

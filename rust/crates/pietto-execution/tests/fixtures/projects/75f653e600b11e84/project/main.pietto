@@ -1,0 +1,31 @@
+shape Order:
+    id: Int
+    amount: Int
+    note: Text | None
+    ok: Bool
+    price: Float
+
+source orders: Order = duckdb.arrow("orders")
+
+shape Customer:
+    id: Int
+    name: Text
+    rate: Float | None
+    key = unique(id)
+    other = unique(name)
+
+source customers: Customer = duckdb.arrow("customers")
+source buyers: Customer = duckdb.arrow("customers")
+
+query result(least: Int):
+    from orders
+    inner join customers on orders.amount == customers.id
+    group by customers.name
+    select:
+        name = customers.name
+        n = count()
+        total = sum(orders.amount)
+        top = max(orders.price)
+    having total >= least
+    order by:
+        total desc

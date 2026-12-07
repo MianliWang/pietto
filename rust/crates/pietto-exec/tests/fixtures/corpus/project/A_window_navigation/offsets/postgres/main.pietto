@@ -1,0 +1,13 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+query result:
+    from rows
+    select:
+        record_id = id
+        previous = lag(id, 1, 0) window(order by id)
+        upcoming = lead(id, 1) window(order by id)

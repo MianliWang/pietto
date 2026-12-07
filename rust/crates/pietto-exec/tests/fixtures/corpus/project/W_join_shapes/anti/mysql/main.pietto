@@ -1,0 +1,13 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = mysql.table("opaque.locator.not.sql")
+query result:
+    from rows
+    let r = rows
+    where not any(rows.id == r.id for r in r)
+    select:
+        a = rows.id

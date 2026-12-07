@@ -1,0 +1,31 @@
+shape Item:
+    i: Int
+    j: Int
+    v: Int
+    f: Float
+    flag: Bool
+    maybe: Int | None
+    t: Text | None
+    fm: Float | None
+    d: Date | None
+    ts: Timestamp
+    dec: Decimal(12, 2) | None
+    big: Decimal(38, 10)
+
+source items: Item = duckdb.arrow("items")
+
+table result:
+    from items
+    select:
+        i
+        j
+        v
+        f
+        flag
+        maybe
+        t
+        fm
+        d
+        ts
+        dec
+        big

@@ -1,0 +1,1 @@
+WITH `p0` (`c0`, `c1`) AS (SELECT `s0`.`c_id` AS `c0`, COUNT(LOWER(`s0`.`c_body`)) AS `c1` FROM `app`.`ledger` AS `s0` GROUP BY `s0`.`c_id`) SELECT `t1`.`c0` AS `every_f`, `t1`.`c1` AS `cnt` FROM `p0` AS `t1`

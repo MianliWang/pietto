@@ -1,0 +1,9 @@
+shape One:
+    id: Int
+source rows: One = postgres.table("row.domain.locator.not.sql")
+query result:
+    from rows
+    select:
+        id
+        low = first_value(id) window(order by id range between 40000 preceding and current row)
+        high = lag(id, 1, 999999999) window(order by id)

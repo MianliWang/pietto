@@ -1,0 +1,56 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+source rows: Row = postgres.table("opaque.locator.not.sql")
+query first:
+    from rows
+    select:
+        TextValue = text
+        Key = id
+        key = money
+        FlagValue = flag
+        AmountValue = money
+        RatioValue = ratio
+        omitted = text
+table second:
+    from first
+    select:
+        amount2 = key
+        txt2 = TextValue
+        id2 = Key
+        flag2 = FlagValue
+        ratio2 = RatioValue
+        again = Key
+query flags:
+    from first
+    select:
+        FlagValue
+query none_flags:
+    from flags
+    where FlagValue and not FlagValue
+    select:
+        FlagValue
+query true_flags:
+    from flags
+    where FlagValue
+    select:
+        FlagValue
+query null_flags:
+    from flags
+    where FlagValue is None
+    select:
+        FlagValue
+query result:
+    from second
+    select:
+        in_none = flag2 in none_flags
+        out_none = flag2 not in none_flags
+        in_true = flag2 in true_flags
+        out_true = flag2 not in true_flags
+        in_null = flag2 in null_flags
+        out_null = flag2 not in null_flags
+        in_all = flag2 in flags
+        out_all = flag2 not in flags

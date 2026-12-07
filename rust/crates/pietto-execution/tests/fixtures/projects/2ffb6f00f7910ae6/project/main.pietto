@@ -1,0 +1,27 @@
+shape Order:
+    id: Int
+    amount: Int
+    note: Text | None
+    ok: Bool
+    price: Float
+
+source orders: Order = sqlite.table("orders")
+
+shape Customer:
+    id: Int
+    name: Text
+    vip: Bool | None
+    rate: Float
+    customer_key = unique(id)
+
+source customers: Customer = sqlite.table("customers")
+
+query totals:
+    from orders
+    let c = customers
+    inner join c on orders.id == c.id
+    group by:
+        c.name
+    select:
+        name = c.name
+        s = sum(orders.amount)

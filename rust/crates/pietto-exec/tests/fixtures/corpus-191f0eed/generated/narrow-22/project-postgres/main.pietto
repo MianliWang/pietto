@@ -1,0 +1,15 @@
+shape Row:
+    id: Int
+    f0: Float | None
+
+source t: Row = postgres.table("app.t")
+source u: Row = postgres.table("app.u")
+
+query q:
+    from t
+    let l0 = f0
+    select:
+        f0
+    order by:
+        f0
+        id desc

@@ -1,0 +1,12 @@
+shape One:
+    id: Int
+source rows: One = mysql.table("opaque")
+query result:
+    from rows
+    let r = rows
+    left join r on rows.id > r.id
+    let last = rows
+    right join last on r.id == last.id
+    select:
+        a = rows.id
+        b = last.id

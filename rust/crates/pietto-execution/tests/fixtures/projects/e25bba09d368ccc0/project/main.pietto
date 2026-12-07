@@ -1,0 +1,23 @@
+shape Kid:
+    parent: Int
+    seq: Int
+    i: Int
+    b: Bool | None
+    t: Text | None
+shape Row:
+    id: Int
+source rows: Row = postgres.table("opaque.result.fixture")
+source kids: Kid = postgres.table("opaque.result.kids")
+query result:
+    let members:
+        from kids
+        select:
+            i
+            b
+            t
+        order by:
+            seq
+    from rows
+    select:
+        renamed = id
+        c = collect members

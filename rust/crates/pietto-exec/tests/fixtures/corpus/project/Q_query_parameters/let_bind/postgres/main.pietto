@@ -1,0 +1,20 @@
+shape Row:
+    id: Int
+    decoy: Int
+    plain: Int
+    neighbor: Int | None
+source rows: Row = postgres.table("opaque")
+query result(low: Int, label: Text | None):
+    let kept:
+        from rows
+        where id > low and plain != 3
+        select:
+            id
+            echo = label
+            above = low + 1
+    from kept
+    where id > low
+    select:
+        id
+        echo
+        above

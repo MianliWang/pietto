@@ -1,0 +1,1 @@
+{"test": "tests/test_execution_compiled_families.py::test_mysql_compiled_s14_law_keeps_what_main_emits[no_join_call]", "args": [], "kwargs": {"module": "main.pietto", "kind": "query", "name": "q16", "dialect": "mysql", "emission_contract": "contract.json", "literal_policy": "preserve"}}

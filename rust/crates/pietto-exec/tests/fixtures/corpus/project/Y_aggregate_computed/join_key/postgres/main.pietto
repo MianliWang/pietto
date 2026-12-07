@@ -1,0 +1,23 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source agg: Agg = postgres.table("aggregate.locator.not.sql")
+query result:
+    from agg
+    let r = agg
+    inner join r on agg.key == r.key
+    let later = agg.rid > r.rid or r.rid > 12
+    let level = r.rid + agg.rid * 0
+    group by:
+        later
+    select:
+        b = later
+        total = count()
+        low = min(level)
+        top = max(level)

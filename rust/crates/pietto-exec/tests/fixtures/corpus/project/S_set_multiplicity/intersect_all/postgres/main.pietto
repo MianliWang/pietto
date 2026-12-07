@@ -1,0 +1,23 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source dupes: Agg = postgres.table("dupes.locator.not.sql")
+source sc: Agg = postgres.table("sc.locator.not.sql")
+table a:
+    from dupes
+    select:
+        v = value
+table b:
+    from sc
+    select:
+        v = key
+query result:
+    intersect all:
+        from a
+        from b

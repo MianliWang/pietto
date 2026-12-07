@@ -1,0 +1,15 @@
+shape Order:
+    id: Int
+    amount: Int | None
+    note: Text | None
+    ok: Bool | None
+    price: Float | None
+
+source orders: Order = duckdb.arrow("orders")
+
+query result(lo: Int, hi: Int, label: Text, flag: Bool, cap: Float):
+    from orders
+    where (((lo <= amount and amount <= hi) or (note == label and ok == flag)) or price > cap) or amount == lo
+    select:
+        id
+        note

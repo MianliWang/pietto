@@ -1,0 +1,29 @@
+shape Row:
+    id: Int
+    flag: Bool | None
+    text: Text
+    money: Decimal(9, 2)
+    ratio: Float
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source sa: Agg = postgres.table("sa.locator.not.sql")
+source sb: Agg = postgres.table("sb.locator.not.sql")
+query result:
+    let zeros:
+        from sb
+        where ratio < 1.0
+        select:
+            z = ratio
+    from sa
+    let o = zeros
+    left join o on sa.ratio == o.z
+    select:
+        left_ratio = sa.ratio
+        right_ratio = o.z

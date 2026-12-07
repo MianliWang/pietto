@@ -1,0 +1,18 @@
+shape Agg:
+    key: Int | None
+    value: Int | None
+    flag: Bool | None
+    label: Text
+    amount: Decimal(9, 2)
+    ratio: Float
+    rid: Int
+    agg_row = unique(rid)
+source empty: Agg = postgres.table("empty.locator.not.sql")
+table ge:
+    from empty
+    select:
+        c = count()
+query result:
+    union all:
+        from ge
+        from ge

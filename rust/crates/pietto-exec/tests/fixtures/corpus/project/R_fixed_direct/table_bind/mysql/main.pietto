@@ -1,0 +1,29 @@
+shape Row:
+    id: Int
+    decoy: Int
+    plain: Int
+    neighbor: Int | None
+source rows: Row = mysql.table("opaque")
+table result:
+    from rows
+    select:
+        id = id
+        neighbor = neighbor
+        truth = True
+        lie = False
+        one = 1
+        real_one = 1.0
+        zero = 0
+        positive = +2
+        negative = -2
+        positive_zero = +0.0
+        negative_zero = -0.0
+        fraction = -1.5
+        big = 9007199254740993
+        equal_a = 17
+        equal_b = 17
+        empty_text = ""
+        trailing_text = "a  "
+        unicode_text = "雪é😀"
+        markers = "? %s $1"
+        escaped = "\"'\\\n"

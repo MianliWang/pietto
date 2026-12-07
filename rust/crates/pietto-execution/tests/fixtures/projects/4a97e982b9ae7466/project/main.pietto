@@ -1,0 +1,28 @@
+shape Customer:
+    id: Int | None
+    name: Text
+shape Order:
+    id: Int
+    customer_id: Int | None
+    v: Int | None
+    k: Int | None
+    flag: Bool | None
+    note: Text | None
+    ratio: Float | None
+    price: Decimal(18, 4) | None
+    ship_day: Date | None
+    seen_at: Timestamp | None
+    token: UUID | None
+shape Payment:
+    id: Int
+    customer_id: Int | None
+    v: Int | None
+source customers: Customer = postgres.table("customers")
+source orders: Order = postgres.table("orders")
+source payments: Payment = postgres.table("payments")
+query result:
+    from customers
+    select:
+        id
+    order by id
+    limit 3

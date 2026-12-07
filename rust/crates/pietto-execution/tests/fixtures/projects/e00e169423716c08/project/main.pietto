@@ -1,0 +1,15 @@
+shape Order:
+    id: Int
+    amount: Int
+    note: Text | None
+    ok: Bool
+    price: Float
+
+source orders: Order = duckdb.arrow("orders")
+
+query result(min_amount: Int):
+    from orders
+    where amount <= min_amount
+    select:
+        id
+        price

@@ -1,0 +1,20 @@
+shape Row:
+    id: Int
+    f0: Text | None
+    f1: Int | None
+    f2: Int | None
+
+source t: Row = mysql.table("app.t")
+source u: Row = mysql.table("app.u")
+
+query q:
+    from t
+    let r = u
+    right join r on ((r.f1 is not None) and (t.f2 == r.f2))
+    where (t.id is None)
+    select:
+        o0 = r.f1
+        o1 = r.f1
+    order by:
+        r.f2
+        t.id
