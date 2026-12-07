@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from typing import Any, cast
 
@@ -10,6 +11,7 @@ import pytest
 import _pietto_jobs_public_cases as cases
 import pietto.execution as execution
 from _pietto_cli_python_route import python_route
+from pietto import _dispatch
 
 
 def _tree(root):
@@ -222,6 +224,50 @@ def test_verified_export_refuses_a_missing_or_corrupt_committed_member(
                     stream.write(original)
     finally:
         case.close()
+
+
+def test_a_verified_export_is_python_s_dataclass_only_on_python(tmp_path, monkeypatch):
+    """RG-SW-14: the export reads the same rows on both builds, but the object
+    differs. Python's VerifiedExport is a frozen dataclass with slots over
+    private fields; where api.execution runs native it is the extension's
+    class, which pietto.execution gives the Python class's doc, signature and
+    dataclass fields when the name is read, and no such attributes: its repr
+    is the default one, dataclasses.replace, asdict and astuple raise
+    AttributeError, and it cannot be constructed directly."""
+    VerifiedExport = execution.VerifiedExport  # read before any export exists
+    case = cases.completed_saved_result(tmp_path, monkeypatch)
+    if case is None:
+        pytest.skip("qualified local storage is unavailable")
+    case.close()  # the export opens the workspace itself (RD-R-W9-35)
+    names = ["_workspace", "_acceptance", "_reader", "_position"]
+    names += ["_member", "_offset", "_closed", "_held"]
+    with _export(case) as exported:
+        assert type(exported) is VerifiedExport and dataclasses.is_dataclass(exported)
+        assert [field.name for field in dataclasses.fields(exported)] == names
+        if _dispatch.claimed("api.execution"):
+            assert repr(exported) == (
+                "<pietto.execution._verified_export.VerifiedExport object at "
+                f"{id(exported):#x}>"
+            )
+            for function in (
+                dataclasses.replace,
+                dataclasses.asdict,
+                dataclasses.astuple,
+            ):
+                with pytest.raises(AttributeError, match="no attribute '_workspace'"):
+                    function(exported)
+            with pytest.raises(TypeError, match="cannot create 'VerifiedExport'"):
+                VerifiedExport(1, 2, 3)
+            return
+        assert repr(exported).startswith("VerifiedExport(_workspace=Workspace(")
+        assert type(dataclasses.replace(exported)) is VerifiedExport
+        for function in (dataclasses.asdict, dataclasses.astuple):
+            with pytest.raises(TypeError, match="cannot pickle 'sqlite3.Connection'"):
+                function(exported)
+        assert repr(VerifiedExport(1, 2, 3)) == (
+            "VerifiedExport(_workspace=1, _acceptance=2, _reader=3, _position=0, "
+            "_member=0, _offset=0, _closed=False)"
+        )
 
 
 def test_verified_export_ignores_an_uncommitted_staging_file(tmp_path, monkeypatch):

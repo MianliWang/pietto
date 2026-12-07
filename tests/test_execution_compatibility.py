@@ -16,6 +16,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -197,6 +198,103 @@ def test_an_unreadable_code_file_refuses_the_code_identity(tmp_path):
     seen.append(_installed_identity(site))
     assert seen[1] == "PIE-R1005 COMPILED_CODE_ORIGIN"
     assert seen[0] == seen[2] and len(seen[0]) == 64
+
+
+BUNDLE_CHILD = """import json, sys
+sys.path.insert(0, sys.argv[1])
+import pietto.execution as pe
+project, state = sys.argv[2], sys.argv[3]
+if sys.argv[4] == "export":
+    query = pe.compile_query(project, module="main.pietto", kind="table",
+        name="active_items", dialect="postgres", emission_contract="contract.json")
+    bundle = pe.export_bundle(query)
+    with open(state, "w") as file:
+        json.dump([bundle.payload.hex(), bundle.pin, bundle.producer,
+            bundle.compatibility], file)
+else:
+    with open(state) as file:
+        payload, pin, producer, compatibility = json.load(file)
+    try:
+        pe.load_bundle(bytes.fromhex(payload), expected_pin=pin,
+            accepted_producer=producer, accepted_compatibility=compatibility)
+    except pe.RequestRejected as error:
+        print(error.code, error.detail)
+    else:
+        print("loaded")
+"""
+
+
+def _bundle(site: Path, project: Path, state: Path, step: str) -> str:
+    done = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", BUNDLE_CHILD, str(site), str(project)]
+        + [str(state), step],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return done.stdout.strip()
+
+
+@pytest.mark.parametrize("change", ("record", "unlistable"))
+def test_a_record_row_or_an_unlistable_directory_changes_the_native_identity(
+    tmp_path, change
+):
+    """RG-SW-13, in a copy of the install. The pure identity digests the
+    `*.py` files that `rglob` lists: an edited RECORD row whose file is
+    unchanged (case 1) leaves it, and so does a package directory it cannot
+    list (case 2: `rglob` skips it, so its modules stay outside the identity);
+    a bundle exported before still loads. The native identity is the build's
+    digest only while every RECORD row holds its file's current bytes
+    (R-W9-52), so case 1 gives the installed code's digest, and it lists every
+    directory, so case 2 refuses it with PIE-R1005 COMPILED_CODE_ORIGIN. The
+    earlier bundle is refused with PIE-R1005 PUBLIC_BUNDLE_CODE_IDENTITY in
+    case 1, and in case 2 with COMPILED_CODE_ORIGIN, since the extension
+    checks the installed code before it compares the bundle's identity."""
+    import _pietto_execution_api as api
+    from pietto import _dispatch
+
+    package = Path(_dispatch.__file__).resolve().parent
+    site = tmp_path / "site"
+    shutil.copytree(
+        package, site / "pietto", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    for info in package.parent.glob("pietto-*.dist-info"):
+        shutil.copytree(info, site / info.name)
+    project, state = api.write_example(tmp_path / "example"), tmp_path / "bundle"
+    before = _installed_identity(site)
+    assert _bundle(site, project, state, "export") == ""
+    if change == "record":
+        name = "pietto/_project/project_execution.py"
+        records = list(site.glob("pietto-*.dist-info/RECORD"))
+        if not records:  # a checkout's package: the pure identity reads no RECORD
+            records = [site / f"pietto-{VERSION}.dist-info" / "RECORD"]
+            records[0].parent.mkdir()
+            records[0].write_text(f"{name},,\n", encoding="utf-8")
+        (record,) = records
+        rows = record.read_text(encoding="utf-8").splitlines()
+        (row,) = [i for i, r in enumerate(rows) if r.startswith(name + ",")]
+        rows[row] = f"{name},sha256={'A' * 43},1"
+        record.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        seen = [_installed_identity(site), _bundle(site, project, state, "load")]
+    else:
+        hidden = site / "pietto" / "_project" / "unlisted"
+        hidden.mkdir()
+        (hidden / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+        hidden.chmod(0)
+        try:
+            if os.access(hidden, os.R_OK):  # root, or no POSIX permissions
+                pytest.skip("this user lists a directory without permissions")
+            seen = [_installed_identity(site), _bundle(site, project, state, "load")]
+        finally:
+            hidden.chmod(0o700)
+    if _dispatch.implementation() == "python":
+        assert seen == [before, "loaded"]
+        return
+    if change == "record":
+        assert seen[1] == "PIE-R1005 PUBLIC_BUNDLE_CODE_IDENTITY"
+        assert seen[0] != before and len(seen[0]) == 64
+    else:
+        assert seen == ["PIE-R1005 COMPILED_CODE_ORIGIN"] * 2
 
 
 def _facts(wheel: bytes) -> dict:

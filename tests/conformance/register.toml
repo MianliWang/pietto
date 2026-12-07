@@ -630,6 +630,16 @@ reason = "A bundle's producer identity is the build's code identity: any build o
 approved = { by = "lead", record = "PL.125 (1); PL.144 (3); R-W9-26" }
 
 [[row]]
+id = "RG-D-L3N2-2"
+category = "KNOWN_DIFFERENCE"
+between = "current~native"
+cells = []
+match = { count = 0 }
+approved = { by = "owner", record = "PL.147 (Q-L3-B = A)" }
+reproducer = "tests/test_execution_api_postgres_rows.py::test_no_other_psycopg_implementation_receives_the_connection"
+reason = "postgres_rows, psycopg's selected implementation. 0.2.3 connects through psycopg and refuses, before any connection value, every implementation but psycopg-binary's own: PSYCOPG_IMPL other than binary, a findable psycopg_c module (before psycopg is imported), or an imported psycopg whose implementation is not psycopg_binary's (a psycopg_c copy that an earlier import selected, or the ctypes fallback when psycopg-binary cannot load): PIE-R2002 POSTGRES_DRIVER_LIBRARY. The native build connects with its own compiled client. It refuses PSYCOPG_IMPL and checks the pinned psycopg and psycopg-binary distributions as 0.2.3 does (a shadowing psycopg or psycopg_binary copy is refused alike, PIE-R2002 EXECUTION_DRIVER_VERSION); that check imports psycopg, which imports a findable psycopg_c copy as its implementation. It never checks the selected implementation and goes on to connect (PIE-R2004 where nothing answers; without PyArrow PIE-R2001 EXECUTION_DEPENDENCY_MISSING first). psycopg makes no connection there, so the password never reaches psycopg, the copy or another libpq, the risk that 0.2.3's check guards. No pack cell."
+
+[[row]]
 id = "RG-L2DEBTS-1"
 category = "R-REPAIR"
 between = "anchor~current"
@@ -656,3 +666,35 @@ approved = { by = "lead", record = "PL.144 (3); lead 2026-12-05T18:34:10Z" }
 reproducer = "tests/test_execution_compatibility.py::test_an_unreadable_code_file_refuses_the_code_identity"
 reason = "an unreadable installed code file refuses the code identity with PIE-R1005 COMPILED_CODE_ORIGIN where 0.2.3 raised the unclassified PIE-R1999, as the native build refuses; a correctness repair that no corpus cell shows"
 release = "next"
+
+[[row]]
+id = "RG-SW-13"
+category = "KNOWN_DIFFERENCE"
+between = "current~native"
+cells = []
+match = { count = 0 }
+approved = { by = "owner", record = "PL.143 (90-SW dialog 1)" }
+reproducer = "tests/test_execution_compatibility.py::test_a_record_row_or_an_unlistable_directory_changes_the_native_identity"
+reason = "The code identity after a change that leaves every code file's bytes. The pure identity digests the *.py files that rglob lists. Case 1, a RECORD row of an installed code file edited while the file is unchanged: pure keeps its identity and loads a bundle exported before; the native identity is the build's digest only while every RECORD row holds its file's current bytes (R-W9-52), so it becomes the installed code's digest, and load_bundle refuses that bundle with PIE-R1005 PUBLIC_BUNDLE_CODE_IDENTITY. Case 2, a directory under the package that cannot be listed: rglob skips it, so pure's identity, compile_query and that bundle are unchanged while modules there import outside the identity (pure fails open); the native identity lists every directory and refuses, so compile_query and load_bundle both refuse with PIE-R1005 COMPILED_CODE_ORIGIN (load_bundle computes the installed code's identity before it compares the bundle's, as 0.2.3 does). Native refuses where pure accepts; no bundle is promised to load on every installation (compatibility policy, Bundles and saved jobs). No pack cell."
+# History: case 2's load_bundle answered PUBLIC_BUNDLE_CODE_IDENTITY until the Rust sandbox's
+# f54e2e46 (l3strayfix, D-L3N2-1) made it compute the code identity past only the argument checks.
+
+[[row]]
+id = "RG-SW-14"
+category = "KNOWN_DIFFERENCE"
+between = "current~native"
+cells = []
+match = { count = 0 }
+approved = { by = "owner", record = "PL.143 (90-SW dialog 1)" }
+reproducer = "tests/test_execution_api_verified_export.py::test_a_verified_export_is_python_s_dataclass_only_on_python"
+reason = "pietto.execution.VerifiedExport's object. Python's class is a frozen dataclass with slots over eight private fields; the native one is the extension's class, which pietto.execution gives the Python class's doc, signature and dataclass fields when the name is first read, with no such attributes. The rows an export delivers are the same. repr: Python's field repr (the private workspace, the acceptance with its wall-clock time, the snapshot reader with its address), natively the default <pietto.execution._verified_export.VerifiedExport object at 0x...>. dataclasses.fields: the same eight names (natively TypeError before the name is read). dataclasses.replace: a new export in Python; asdict and astuple: TypeError, cannot pickle 'sqlite3.Connection' object; natively all three raise AttributeError, 'VerifiedExport' object has no attribute '_workspace' (TypeError, not a dataclass instance, before the name is read). VerifiedExport(a, b, c) constructs an object in Python and raises TypeError natively, cannot create 'VerifiedExport' instances. No page documents these. No pack cell."
+
+[[row]]
+id = "RG-SW-23"
+category = "KNOWN_DIFFERENCE"
+between = "current~native"
+cells = []
+match = { count = 0 }
+approved = { by = "owner", record = "PL.143 (90-SW dialog 1)" }
+reproducer = "tests/test_execution_api_postgres_rows.py::test_a_common_name_names_the_host_only_to_libpq"
+reason = "postgres_rows with a ca_file (verify-full): the server certificate check. 0.2.3's libpq 18 over OpenSSL checks the chain to the caller's CA, then the host in a SAN of the host's kind or, when the certificate has none, in its common name. The native client checks it with rustls/webpki, which never reads the common name: a certificate that names the host only there (measured: CN 127.0.0.1 beside a DNS SAN of another name) is refused in the handshake, with a TLS alert and no startup message (PIE-R2004 CONNECTION_FAILED, cause OperationalError, transaction NOT_STARTED), where 0.2.3 connects. Admitted as a class: any certificate that libpq and OpenSSL accept and webpki refuses (a version 1 root CA, which the sheet names, is accepted by both: measured). Where both refuse (another CA, another name) the native client ends the handshake with an alert where libpq completes it and closes, with the same PIE-R2004. Each is a refusal; none reaches another server. sslmode require without a ca_file, and postgres_adbc (libpq in the ADBC driver), are unchanged. No pack cell."

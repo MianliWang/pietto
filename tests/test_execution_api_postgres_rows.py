@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import copy
 import gc
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,7 @@ from pietto._project import project_execution_postgres as pg
 from pietto._project import project_public_execution as composition
 from pietto._project.project_result_contract import ResultError
 from pietto.execution import _handle
+from pietto import _dispatch
 from pietto._project.project_sql_emission_cli import run_project_emit_sql
 from _pietto_cli_python_route import on_python, python_route
 
@@ -1186,7 +1188,7 @@ def test_a_missing_or_unpinned_driver_is_refused_without_fallback(
 
 SHADOW_CHILD = r"""
 import json, sys
-sys.path[:0] = [sys.argv[1], sys.argv[2]]
+sys.path[:0] = [sys.argv[2], sys.argv[1]]
 import pietto.execution as pe
 query = pe.compile_query(sys.argv[3], module="main.pietto", kind="table",
     name="active_items", dialect="postgres", emission_contract="contract.json")
@@ -1211,7 +1213,7 @@ def connect(**fields):
 
 BINARY_SHADOW_CHILD = r"""
 import json, sys
-sys.path[:0] = [sys.argv[1], sys.argv[2]]
+sys.path[:0] = [sys.argv[2], sys.argv[1]]
 import pietto.execution as pe
 query = pe.compile_query(sys.argv[3], module="main.pietto", kind="table",
     name="active_items", dialect="postgres", emission_contract="contract.json")
@@ -1234,7 +1236,8 @@ pathlib.Path(__file__).with_name("imported").write_text("yes")
 def test_a_shadowing_driver_copy_never_receives_the_connection(example, tmp_path):
     """Trust item 4: a psycopg copy ahead of the installed one on sys.path
     passes the metadata version pin, but its file is not recorded by the
-    pinned distribution, so it is refused before any connection value."""
+    pinned distribution, so it is refused before any connection value, by the
+    installed Pietto of either build."""
     if subprocess.run(
         [sys.executable, "-I", "-B", "-c", "import psycopg"], capture_output=True
     ).returncode:
@@ -1249,7 +1252,7 @@ def test_a_shadowing_driver_copy_never_receives_the_connection(example, tmp_path
             "-B",
             "-c",
             SHADOW_CHILD,
-            str(ROOT / "src"),
+            str(LIBRARY),
             str(fake.parent),
             str(example),
         ],
@@ -1281,7 +1284,7 @@ def test_a_shadowing_binary_copy_is_refused_before_psycopg_imports_it(
             "-B",
             "-c",
             BINARY_SHADOW_CHILD,
-            str(ROOT / "src"),
+            str(LIBRARY),
             str(fake.parent),
             str(example),
         ],
@@ -1379,12 +1382,13 @@ print(json.dumps([result, pq and [pq.__impl__, pq.PGconn.__module__]]))
 """
 
 
-def _select(example, tmp_path, scenario, client, port, *, copy, impl=None):
+def _select(example, tmp_path, scenario, client, port, *, copy, impl=None, src=None):
     """One fresh interpreter: psycopg's implementation selection in
     `scenario`, then an attempt of the route (`client` "pietto") or a plain
     psycopg.connect. Returns the attempt's code and detail (or the driver
     error), the implementation psycopg selected (None if never imported) and
-    the directory of the psycopg_c copy (written first on the path if `copy`)."""
+    the directory of the psycopg_c copy (written first on the path if `copy`).
+    The child's Pietto is `src`'s, by default the checkout's."""
     package = tmp_path / "copy" / "psycopg_c"
     if copy:
         api.write_psycopg_c(package.parent)
@@ -1395,7 +1399,7 @@ def _select(example, tmp_path, scenario, client, port, *, copy, impl=None):
             "-B",
             "-c",
             SELECTION_CHILD,
-            str(ROOT / "src"),
+            str(src or ROOT / "src"),
             str(package.parent),
             str(example),
             scenario,
@@ -1447,11 +1451,26 @@ def test_no_other_psycopg_implementation_receives_the_connection(
     psycopg is imported. Whatever it claims, the implementation psycopg
     selected must be psycopg-binary's own module: the copy selected by an
     import before PSYCOPG_IMPL=binary was set, or the ctypes fallback of a
-    binary that cannot be loaded, is refused before any connection value."""
+    binary that cannot be loaded, is refused before any connection value.
+
+    RG-D-L3N2-2: where api.execution runs native, the extension connects with
+    its own client and checks only PSYCOPG_IMPL and the pinned distributions,
+    whose check imports psycopg (and so a findable copy as its implementation):
+    no refusal, and the password never reaches psycopg or the copy."""
     copy, selected = REFUSED_SELECTIONS[scenario]
     outcome, found, package = _select(
-        example, tmp_path, scenario, "pietto", sentinel.port, copy=copy
+        example, tmp_path, scenario, "pietto", sentinel.port, copy=copy, src=LIBRARY
     )
+    if _dispatch.claimed("api.execution"):
+        arrow = importlib.util.find_spec("pyarrow") is not None
+        assert outcome == (
+            ["PIE-R2004", None]  # nothing answers on the sentinel's port
+            if arrow
+            else ["PIE-R2001", "EXECUTION_DEPENDENCY_MISSING"]
+        )
+        assert found == selected and (package / "imported").exists() is copy
+        assert not (package / "received").exists() and sentinel.connected() is arrow
+        return
     assert outcome == ["PIE-R2002", "POSTGRES_DRIVER_LIBRARY"]
     assert found == (None if scenario == "copy" else selected)
     assert (package / "imported").exists() is (scenario == "imported")
@@ -1790,6 +1809,30 @@ def test_a_caller_ca_verifies_the_chain_and_the_host_name(
     assert error.code == "PIE-R2004" and not stub.replied
     assert stub.events[0] == ("ssl_request",)
     assert any(e[0] == "startup" for e in stub.events) is reached, stub.events
+
+
+def test_a_common_name_names_the_host_only_to_libpq(query, clean, tls):
+    """RG-SW-23: with `ca_file`, the certificate `common` names the host
+    127.0.0.1 only in its common name, beside a DNS SAN of another name. The
+    pinned libpq (`verify-full`) falls back to the common name when the
+    certificate has no SAN of the host's kind, so it completes the handshake
+    and sends the startup; where api.execution runs native, rustls/webpki
+    never reads the common name and ends the handshake with an alert. The
+    stub never authenticates, so both attempts end with PIE-R2004."""
+    native = _dispatch.claimed("api.execution")
+    if native:
+        pytest.importorskip("pyarrow", reason="the extension needs it to connect")
+    _connecting(clean)  # Python's route without PyArrow (the core profile)
+    with api.PostgresStub(ssl=b"S", tls=api.server_tls(tls, "common")) as stub:
+        error = _attempt(
+            query, access(stub.port, sslmode="require", ca_file=str(tls["ca"]))
+        )
+    assert (error.code, error.failure.cause) == ("PIE-R2004", "OperationalError")
+    assert stub.events[:2] == [
+        ("ssl_request",),
+        ("tls_failed", "SSLError") if native else ("tls", "TLSv1.3"),
+    ]
+    assert any(e[0] == "startup" for e in stub.events) is not native
 
 
 def test_a_driver_error_alone_is_a_connection_failure(python_query, clean, monkeypatch):
