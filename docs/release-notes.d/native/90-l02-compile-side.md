@@ -8,9 +8,7 @@ view and their Explain; `emit-sql` of projects, `compile_sql` and
 the bytes that the pure build gives, its diagnostics, SQL and JSON
 included. Python's `argparse` still reads the command line, but for
 `emit-sql --project` and `pietto.compiler`, whose arguments the native
-build parses with its own port of `argparse`; and in a native install
-project emission for SQLite and DuckDB, compiled bundles, execution and
-`pietto.interop` still run the Python implementation.
+build parses with its own port of `argparse`.
 
 CI compares the two implementations: on every change of Pietto the
 native wheels of Linux x86-64 and aarch64, macOS arm64 and Windows
