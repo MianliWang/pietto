@@ -8,7 +8,8 @@ from pietto._project import project_job_capture as capture
 from pietto._project import project_job_store as store
 from pietto._project import project_job_workspace as private_workspace
 from pietto.execution._errors import RequestRejected, failure, workspace_failure
-from pietto.execution._workspace import WorkspaceRef
+from pietto import _dispatch
+from pietto.execution._workspace import WorkspaceRef, _native
 
 __all__ = ["GenerationObservation", "JobObservation", "inspect_job"]
 
@@ -94,6 +95,11 @@ def inspect_job(workspace: WorkspaceRef, *, job: str) -> JobObservation:
     publication, retention or recovery authority.  A concurrent job update is
     refused rather than retried or merged into an invented observation.
     """
+    if _dispatch.claimed("api.execution"):
+        job, revision, generations = _native("inspect_job", workspace, job)
+        return JobObservation(
+            job, revision, tuple(GenerationObservation(*item) for item in generations)
+        )
     if type(workspace) is not WorkspaceRef:
         raise RequestRejected(failure("PIE-R1002", "PUBLIC_WORKSPACE_REFERENCE"))
     if job is None:
