@@ -233,6 +233,32 @@ def open_saved_read(
     ``values`` and ``parameters`` restate the saved generation's binding:
     each must equal the saved value with the same type (BINDING_VECTOR); a
     binding that names parameters requires ``parameters``."""
+    if _dispatch.claimed("api.execution"):
+        from pietto._project.project_compiled_loading import supported_compatibility
+
+        (reader,) = _native(
+            "open_saved_read",
+            workspace,
+            job,
+            generation,
+            checkpoint,
+            consumer,
+            register_operation,
+            open_operation,
+            expected_pin,
+            accepted_producer,
+            accepted_compatibility,
+            values,
+            scope,
+            extent,
+            purpose,
+            route,
+            batch_rows,
+            seconds,
+            parameters,
+            supported_compatibility,
+        )
+        return reader
     named = _require(
         workspace,
         job,
@@ -311,6 +337,8 @@ def release_saved_read(
     ``values`` and ``parameters`` restate the saved binding as for
     open_saved_read()."""
     if _dispatch.claimed("api.execution"):
+        from pietto._project.project_compiled_loading import supported_compatibility
+
         return _native_reply(
             _native(
                 "release_saved_read",
@@ -331,6 +359,7 @@ def release_saved_read(
                 batch_rows,
                 seconds,
                 parameters,
+                supported_compatibility,
             )
         )
     named = _require(

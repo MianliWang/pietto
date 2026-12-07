@@ -129,6 +129,8 @@ def publish_saved_generation(
     open_saved_read().
     """
     if _dispatch.claimed("api.execution"):
+        from pietto._project.project_compiled_loading import supported_compatibility
+
         identity, recorded, *fields = _native(
             "publish_saved_generation",
             workspace,
@@ -146,6 +148,7 @@ def publish_saved_generation(
             seconds,
             operation,
             parameters,
+            supported_compatibility,
         )
         return PublicationReply(
             identity, None if recorded is None else _native_reply(recorded), *fields
