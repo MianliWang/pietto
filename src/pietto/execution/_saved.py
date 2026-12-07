@@ -7,6 +7,7 @@ from typing import Any, cast
 
 from pietto._project import project_execution as private_execution
 from pietto._project import project_public_jobs as jobs
+from pietto import _dispatch
 from pietto._project import project_job_store as store
 from pietto._project import project_job_workspace as private_workspace
 from pietto._project.project_compiled_loading import supported_compatibility
@@ -29,7 +30,13 @@ from pietto.execution._errors import (
     workspace_failure,
 )
 from pietto.execution._query import CompiledQuery
-from pietto.execution._workspace import OperationReply, WorkspaceRef, _reply
+from pietto.execution._workspace import (
+    OperationReply,
+    WorkspaceRef,
+    _native,
+    _native_reply,
+    _reply,
+)
 
 __all__ = ["SaveCloseHandle", "SaveReply", "save"]
 
@@ -52,6 +59,8 @@ class SaveCloseHandle:
         refusal = None
         try:
             self._pending.close()
+        except RequestRejected:  # the extension's cleanup refuses as workspace_failure
+            raise
         except Exception as caught:
             refusal = workspace_failure(caught)
         else:
@@ -76,6 +85,24 @@ class SaveReply:
     terminal: str
     settlement: str | None
     cleanup: SaveCloseHandle | None = None
+
+
+def _native_saved(reply, handle, fields):
+    """A SaveReply or RelayReply of the extension's fields, its cleanup around the
+    extension's pending close."""
+    workspace, operation, job, generation, admission, terminal, settlement, cleanup = (
+        fields
+    )
+    return reply(
+        workspace,
+        None if operation is None else _native_reply(operation),
+        job,
+        generation,
+        admission,
+        terminal,
+        settlement,
+        None if cleanup is None else handle(cleanup),
+    )
 
 
 def _refuse(code, detail):
@@ -314,6 +341,31 @@ def save(
     ``parameters`` binds a query's declared parameters by name, as for
     execute(); the job records their values with the slot values.
     """
+    if (
+        type(query) is CompiledQuery
+        and _dispatch.implementation() == "native"
+        and type(query._template) is _dispatch.native().CompiledTemplate
+        and _dispatch.claimed("api.execution")
+    ):
+        return _native_saved(
+            SaveReply,
+            SaveCloseHandle,
+            _native(
+                "save",
+                workspace,
+                query,
+                operation,
+                route,
+                access,
+                premise,
+                limits,
+                isolation,
+                values,
+                job,
+                parameters,
+                supported_compatibility,
+            ),
+        )
     (
         binding,
         supplied,
