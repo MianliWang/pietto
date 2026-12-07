@@ -148,6 +148,7 @@ def verified_export(
     open_saved_read()."""
     if _dispatch.claimed("api.execution"):
         from pietto._project.project_compiled_loading import supported_compatibility
+        from pietto.execution import _native_classes
 
         (export,) = _native(
             "verified_export",
@@ -168,6 +169,7 @@ def verified_export(
             parameters,
             supported_compatibility,
         )
+        _native_classes(VerifiedExport, ResultBatch)
         return export
     if type(workspace) is not WorkspaceRef:
         raise RequestRejected(failure("PIE-R1002", "PUBLIC_WORKSPACE_REFERENCE"))

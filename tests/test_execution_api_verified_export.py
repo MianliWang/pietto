@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import os
+import pickle
 from typing import Any, cast
 
 import pytest
@@ -231,7 +233,8 @@ def test_a_verified_export_is_python_s_dataclass_only_on_python(tmp_path, monkey
     differs. Python's VerifiedExport is a frozen dataclass with slots over
     private fields; where api.execution runs native it is the extension's
     class, which pietto.execution gives the Python class's doc, signature and
-    dataclass fields when the name is read, and no such attributes: its repr
+    dataclass fields before an export is first returned or the name is read, and
+    no such attributes: its repr
     is the default one, dataclasses.replace, asdict and astuple raise
     AttributeError, and it cannot be constructed directly."""
     VerifiedExport = execution.VerifiedExport  # read before any export exists
@@ -306,6 +309,37 @@ def test_a_stored_batch_takes_only_its_binding_schema_as_a_requested_schema(
                 )
             with pytest.raises(execution.HandleMisuse, match="INTEROP_REQUEST"):
                 pa.record_batch(batch, schema=other[1])
+
+
+def test_a_stored_batch_s_copy_shares_its_managed_batch_and_none_pickles(
+    tmp_path, monkeypatch
+):
+    """copy.copy of a stored batch holds the same managed batch: it exports
+    under the binding's schema only, and closing it closes the original's
+    exports (PIE-R4002 INTEROP_CLOSED) though not the original itself;
+    deepcopy and pickle refuse, since the managed batch holds its binding."""
+    pa = pytest.importorskip("pyarrow")
+    case = cases.completed_saved_result(tmp_path, monkeypatch)
+    if case is None:
+        pytest.skip("qualified local storage is unavailable")
+    case.close()  # the export opens the workspace itself (RD-R-W9-35)
+    with _export(case) as exported:
+        batch = next(exported)
+        for make in (copy.deepcopy, lambda item: pickle.loads(pickle.dumps(item))):
+            with pytest.raises(TypeError, match="cannot pickle 'mappingproxy' object"):
+                make(batch)
+        twin = copy.copy(batch)
+        schema = pa.schema(batch)
+        assert type(twin) is type(batch) and pa.schema(twin) == schema
+        widened = pa.schema([f.with_type(pa.string()) for f in schema])
+        with pytest.raises(execution.HandleMisuse, match="INTEROP_REQUEST"):
+            pa.record_batch(twin, schema=widened)
+        twin.close()
+        assert twin.closed and not batch.closed
+        with pytest.raises(execution.HandleMisuse) as refused:
+            pa.record_batch(batch)
+        failure = refused.value.failure
+        assert (failure.code, failure.detail) == ("PIE-R4002", "INTEROP_CLOSED")
 
 
 def test_verified_export_ignores_an_uncommitted_staging_file(tmp_path, monkeypatch):

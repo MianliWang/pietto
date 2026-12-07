@@ -500,6 +500,7 @@ def execute(
         and _dispatch.claimed("api.execution")
     ):
         from pietto._project.project_compiled_loading import supported_compatibility
+        from pietto.execution import _native_classes
         from pietto.execution._query import _native_result
 
         (handle,) = _native_result(
@@ -515,6 +516,7 @@ def execute(
                 supported_compatibility,
             )
         )
+        _native_classes(ResultHandle, ResultBatch)
         return handle
     if query is None:
         raise _refuse("PIE-R1001", "PUBLIC_QUERY_REQUIRED")

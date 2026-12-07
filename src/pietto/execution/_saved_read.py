@@ -235,6 +235,7 @@ def open_saved_read(
     binding that names parameters requires ``parameters``."""
     if _dispatch.claimed("api.execution"):
         from pietto._project.project_compiled_loading import supported_compatibility
+        from pietto.execution import _native_classes
 
         (reader,) = _native(
             "open_saved_read",
@@ -258,6 +259,7 @@ def open_saved_read(
             parameters,
             supported_compatibility,
         )
+        _native_classes(SavedRead, ResultBatch)
         return reader
     named = _require(
         workspace,

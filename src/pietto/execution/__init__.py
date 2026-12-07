@@ -165,8 +165,11 @@ _SAVED_RESULT_OWNERS = {
 
 # A claimed api.execution returns the extension's objects of these classes, so the names are
 # the extension's classes, given the Python classes' documented surface (doc, signatures,
-# dataclass fields); what they do stays the extension's.
+# dataclass fields) once: when the name is first read or an entry first returns an instance
+# (execute, open_saved_read, verified_export), whichever comes first; what they do stays the
+# extension's.
 _NATIVE_CLASSES = ("ResultBatch", "ResultHandle", "SavedRead", "VerifiedExport")
+_DRESSED = set()
 
 
 def __getattr__(name: str) -> object:
@@ -180,14 +183,23 @@ def __getattr__(name: str) -> object:
     return value
 
 
+def _native_classes(*classes):
+    """Dress the extension's twins of the Python `classes` before an entry returns one."""
+    for python in classes:
+        _native_class(python.__name__, python)
+
+
 def _native_class(name, python):
     from pietto import _dispatch
 
     if not _dispatch.claimed("api.execution"):
         return python
+    native = getattr(_dispatch.native(), name)
+    if name in _DRESSED:
+        return native
+    _DRESSED.add(name)
     import inspect
 
-    native = getattr(_dispatch.native(), name)
     native.__doc__ = python.__doc__
     native.__signature__ = inspect.signature(python)
     for key, member in vars(python).items():

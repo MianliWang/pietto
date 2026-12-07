@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import replace
+import importlib
 import os
 from pathlib import Path
 import pickle
@@ -530,6 +531,44 @@ def test_public_errors_carry_no_credential_or_chained_driver_exception(
     assert outcome is not None and PASSWORD not in repr(outcome)
     assert outcome.primary == failed.value.failure
     assert PASSWORD not in repr(handle) and PASSWORD not in repr(query)
+
+
+def _refused_call(cls, arguments, keywords):
+    with pytest.raises(TypeError) as refused:
+        cls(*arguments, **keywords)
+    return str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "name, owner",
+    (
+        ("ResultBatch", "_handle"),
+        ("ResultHandle", "_handle"),
+        ("SavedRead", "_saved_read"),
+        ("VerifiedExport", "_verified_export"),
+    ),
+)
+def test_a_result_class_takes_subclasses_and_refuses_calls_as_python_s(name, owner):
+    """Each result class read from `pietto.execution` can be subclassed, and a
+    call whose arguments do not bind to the Python class's `__init__` raises
+    the TypeError that class raises (the interpreter's own text), from the
+    class or a subclass, on either implementation."""
+    python = getattr(importlib.import_module(f"pietto.execution.{owner}"), name)
+    public = getattr(execution, name)
+    subclass = type("Sub", (public,), {})
+    assert subclass.__mro__[1:] == public.__mro__
+    calls = (
+        ((), {}),
+        ((1,), {}),
+        ((1, 2), {}),
+        (tuple(range(9)), {}),
+        ((), {"workspce": 1}),
+        ((1,), {"workspace": 2, "_workspace": 3}),
+    )
+    for arguments, keywords in calls:
+        expected = _refused_call(python, arguments, keywords)
+        assert _refused_call(public, arguments, keywords) == expected
+        assert _refused_call(subclass, arguments, keywords) == expected
 
 
 def test_public_surface_is_exactly_these_names():

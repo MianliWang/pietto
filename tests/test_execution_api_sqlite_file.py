@@ -13,11 +13,13 @@ from __future__ import annotations
 import copy
 import dataclasses
 import importlib.util
+import json
 import math
 import os
 import pickle
 import platform
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -2106,6 +2108,90 @@ def test_cancel_interrupts_a_running_statement(
     assert outcome.end == "CANCELLED" and not outcome.deadline_expired
     assert outcome.cancel_requested and outcome.cancel_sent and outcome.cancel_observed
     assert outcome.transaction == "ROLLBACK_ACK"
+
+
+@NATIVE
+def test_a_batch_answers_for_its_schema_as_the_pyarrow_batch_it_holds(
+    filtered_query: execution.CompiledQuery, tmp_path: Path
+) -> None:
+    """D-L3R-1: `pyarrow.schema(batch)` asks the route's PyArrow RecordBatch for
+    `__arrow_c_schema__`, which PyArrow 26 does not define (PIE-R4003
+    BATCH_TRANSFER, cause AttributeError), while a requested schema is
+    PyArrow's cast; the same on either implementation."""
+    pa = _pyarrow()
+    path = _database(tmp_path / "orders.db")
+    handle = _handle(filtered_query, path)
+    with handle as result:
+        batch = next(result)
+        schema = pa.schema(handle)
+        if hasattr(pa.RecordBatch, "__arrow_c_schema__"):
+            assert pa.schema(batch) == schema
+        else:
+            with pytest.raises(execution.HandleMisuse) as refused:
+                pa.schema(batch)
+            failure = refused.value.failure
+            assert (failure.code, failure.detail, failure.cause) == (
+                "PIE-R4003",
+                None,
+                "AttributeError",
+            )
+        widened = schema.set(0, schema.field(0).with_type(pa.string()))
+        assert pa.record_batch(batch, schema=widened).schema == widened
+
+
+CLASSES_CHILD = r"""
+import inspect, json, sys
+sys.path[:] = json.loads(sys.argv[1])
+from pietto import execution
+
+
+def signature(item):
+    try:
+        return str(inspect.signature(item))
+    except (TypeError, ValueError) as caught:
+        return type(caught).__name__
+
+
+def facts(cls):
+    names = sorted(n for n in dir(cls) if not n.startswith("_"))
+    methods = [n for n in names if callable(getattr(cls, n))]
+    shown = [[n, getattr(cls, n).__doc__, signature(getattr(cls, n))] for n in methods]
+    return [cls.__doc__, signature(cls), shown]
+
+
+query = execution.compile_query(
+    sys.argv[2], module="main.pietto", kind="query", name="q", dialect="sqlite",
+    emission_contract="contract.json")
+handle = execution.execute(
+    query, route="sqlite_file", access=execution.SQLiteFileInput(sys.argv[3]),
+    premise=None, parameters={"low": 4, "word": "a"})
+with handle as result:
+    batch = next(result)
+    before = [facts(type(handle)), facts(type(batch))]
+after = [facts(execution.ResultHandle), facts(execution.ResultBatch)]
+named = [type(handle) is execution.ResultHandle, type(batch) is execution.ResultBatch]
+print(json.dumps({"before": before, "after": after, "named": named}))
+"""
+
+
+@NATIVE
+def test_the_classes_execute_returns_are_documented_before_a_name_is_read(
+    tmp_path: Path,
+) -> None:
+    """The first handle and batch that execute() returns already show their
+    documented class surface (doc, class and method signatures), the same as
+    once `pietto.execution.ResultHandle` and `ResultBatch` are read: the
+    extension's classes are dressed before an instance is returned."""
+    root = tmp_path / "p"
+    files.write(root, FILTERED, _contract())
+    path = _database(tmp_path / "orders.db")
+    arguments = [json.dumps(sys.path), str(root), str(path)]
+    command = [sys.executable, "-I", "-B", "-c", CLASSES_CHILD, *arguments]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stderr
+    facts = json.loads(result.stdout)
+    assert facts["named"] == [True, True]
+    assert facts["before"] == facts["after"]
 
 
 @NATIVE
