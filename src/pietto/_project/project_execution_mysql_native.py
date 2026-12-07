@@ -48,6 +48,20 @@ def transport_state(connection):
     )
 
 
+def ca_context(module, a):
+    """The connector's TLS context for Pietto's options (TLS 1.2 and 1.3, the
+    chain required, the host name checked with `verify_identity`) that trusts
+    only the caller's `ca_file`: the connector's own also loads the system CAs
+    (`load_default_certs()`), which `MySQLAccess` never promised."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # minimum TLS 1.2
+    context.check_hostname = a.verify_identity
+    try:
+        context.load_verify_locations(a.ca_file)
+    except OSError as error:
+        raise module.InterfaceError(f"Invalid CA Certificate: {error}") from error
+    return context
+
+
 def connect(owner, *, control=False):
     if "SSLKEYLOGFILE" in os.environ:
         raise ExecutionError("EXECUTION_AMBIENT_CONNECTION_PROFILE")
@@ -83,6 +97,13 @@ def connect(owner, *, control=False):
         return switch(new_strategy_name, password_factor=1)
 
     connection._authenticator._switch_auth_strategy = selected_auth
+    setup_ssl = connection._authenticator.setup_ssl
+
+    def caller_ca_only(sock, *arguments, **options):
+        sock.build_ssl_context = lambda **ssl_options: ca_context(module, a)
+        return setup_ssl(sock, *arguments, **options)
+
+    connection._authenticator.setup_ssl = caller_ca_only
     connection.connect(
         host=a.host,
         port=a.port,

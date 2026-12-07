@@ -668,6 +668,17 @@ reason = "an unreadable installed code file refuses the code identity with PIE-R
 release = "next"
 
 [[row]]
+id = "RG-L3MYSQLCA-1"
+category = "R-REPAIR"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "PL.143 (90-SW dialog 1); PL.100 (iii); lead 2026-12-07T02:12Z" }
+reproducer = "tests/test_execution_api_mysql_rows.py::test_only_the_caller_ca_file_is_trusted"
+reason = "mysql_rows trusts only the caller's ca_file: 0.2.3's mysql-connector-python context also loaded the system's default CAs (load_default_certs(); OpenSSL's default store, which SSL_CERT_FILE and SSL_CERT_DIR can name), so a server whose certificate chained only to one of them received the handshake response; it is now refused in the TLS handshake with PIE-R2004 CONNECTION_FAILED (cause InterfaceError, transaction NOT_STARTED), as the native build refuses; a fail-open repair that no corpus cell shows"
+release = "next"
+
+[[row]]
 id = "RG-SW-13"
 category = "KNOWN_DIFFERENCE"
 between = "current~native"
@@ -698,3 +709,13 @@ match = { count = 0 }
 approved = { by = "owner", record = "PL.143 (90-SW dialog 1)" }
 reproducer = "tests/test_execution_api_postgres_rows.py::test_a_common_name_names_the_host_only_to_libpq"
 reason = "postgres_rows with a ca_file (verify-full): the server certificate check. 0.2.3's libpq 18 over OpenSSL checks the chain to the caller's CA, then the host in a SAN of the host's kind or, when the certificate has none, in its common name. The native client checks it with rustls/webpki, which never reads the common name: a certificate that names the host only there (measured: CN 127.0.0.1 beside a DNS SAN of another name) is refused in the handshake, with a TLS alert and no startup message (PIE-R2004 CONNECTION_FAILED, cause OperationalError, transaction NOT_STARTED), where 0.2.3 connects. Admitted as a class: any certificate that libpq and OpenSSL accept and webpki refuses (a version 1 root CA, which the sheet names, is accepted by both: measured). Where both refuse (another CA, another name) the native client ends the handshake with an alert where libpq completes it and closes, with the same PIE-R2004. Each is a refusal; none reaches another server. sslmode require without a ca_file, and postgres_adbc (libpq in the ADBC driver), are unchanged. No pack cell."
+
+[[row]]
+id = "RG-SW-23-MYSQL"
+category = "KNOWN_DIFFERENCE"
+between = "current~native"
+cells = []
+match = { count = 0 }
+approved = { by = "owner", record = "PL.143 (90-SW dialog 1)" }
+reproducer = "tests/test_execution_api_mysql_rows.py::test_a_common_name_names_the_host_only_to_openssl"
+reason = "mysql_rows (a caller's ca_file, verify_identity): the server certificate check. 0.2.3's mysql-connector-python checks it with OpenSSL: the chain to the caller's CA, then the host, which for a host name OpenSSL finds in a DNS SAN or, when the certificate has none, in its common name; for an IP address it reads only IP SANs (measured: CN 127.0.0.1 with no SAN is refused by both). The native client checks it with rustls/webpki, which never reads the common name: a certificate that names a host name only there (measured: CN localhost beside an IP SAN of another address, or with no SAN) is refused in the handshake, with a TLS alert and no handshake response (PIE-R2004 CONNECTION_FAILED, cause InterfaceError, transaction NOT_STARTED), where 0.2.3 sends the response. Admitted as a class: any certificate that OpenSSL accepts and webpki refuses (a version 1 root CA, which the sheet names, is accepted by both: measured). Where both refuse (another CA, another name, a missing ca_file) both end the handshake alike, with the same PIE-R2004; the system CAs are trusted by neither (RG-L3MYSQLCA-1). Each is a refusal; none reaches another server. No pack cell."

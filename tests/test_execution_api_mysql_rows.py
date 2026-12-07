@@ -10,6 +10,8 @@ import pytest
 
 import _pietto_execution_api as api
 import pietto.execution as execution
+from pietto import _dispatch
+from pietto._project import project_arrow_result
 from pietto._project import project_execution as ex
 from pietto._project import project_public_execution as composition
 from _pietto_cli_python_route import on_python, python_route
@@ -366,3 +368,79 @@ def test_mysql_compile_blocks_a_statement_without_a_physical_source(tmp_path):
     assert [(b["code"], b["subject"]["detail"]) for b in document["blockers"]] == [
         ("PIE-B1003", "zero_physical_source_not_admitted_on_target")
     ]
+
+
+@pytest.fixture(scope="module")
+def tls(tmp_path_factory):
+    return api.tls_material(tmp_path_factory.mktemp("tls"))
+
+
+def _tls_events(query, monkeypatch, tls, certificate, ca, host="127.0.0.1"):
+    """One attempt against a MySQL stub that presents `certificate`, with the
+    caller's `ca`: the stub's events. The stub never authenticates, so every
+    attempt ends with PIE-R2004 before a session exists."""
+    if _dispatch.claimed("api.execution"):
+        pytest.importorskip("pyarrow", reason="the extension needs it to connect")
+    else:  # Python's route without PyArrow (the core profile)
+        monkeypatch.setattr(project_arrow_result, "pinned", lambda: None)
+    with api.MySQLStub(tls=api.server_tls(tls, certificate)) as stub:
+        access = execution.MySQLAccess(
+            host, stub.port, "app", "reader", PASSWORD, str(tls[ca]), "reader"
+        )
+        handle = execution.execute(
+            query,
+            route="mysql_rows",
+            access=access,
+            premise=execution.MySQLDeploymentPremise(schemas=("phase66",)),
+            parameters={"low": 1, "label": None},
+        )
+        with pytest.raises(execution.AttemptFailed) as failed:
+            with handle:
+                pass
+    error = failed.value
+    assert error.outcome is not None
+    assert (error.code, error.failure.cause, error.outcome.transaction) == (
+        "PIE-R2004",
+        "InterfaceError",
+        "NOT_STARTED",
+    )
+    assert stub.events[0] == ("ssl_request", True)
+    return stub.events[1:]
+
+
+@pytest.mark.parametrize(
+    "certificate, ca, system, reached",
+    (
+        ("server", "ca", None, True),
+        ("server", "other_ca", None, False),
+        ("server", "other_ca", "ca", False),
+        ("elsewhere", "ca", None, False),
+    ),
+)
+def test_only_the_caller_ca_file_is_trusted(
+    parameterized, tls, monkeypatch, certificate, ca, system, reached
+):
+    """RG-L3MYSQLCA-1: the handshake response, which carries the account's
+    credentials, goes only to a server whose certificate chains to the
+    caller's `ca_file` and names the host. A system CA (here OpenSSL's default
+    file, SSL_CERT_FILE) is not trusted: 0.2.3's connector loaded those too."""
+    if system is not None:
+        monkeypatch.setenv("SSL_CERT_FILE", str(tls[system]))
+    events = _tls_events(parameterized, monkeypatch, tls, certificate, ca)
+    assert (("response",) in events) is reached, events
+
+
+def test_a_common_name_names_the_host_only_to_openssl(parameterized, tls, monkeypatch):
+    """RG-SW-23-MYSQL: the certificate `localhost` names the host localhost
+    only in its common name, beside an IP SAN of another address. The
+    connector's OpenSSL (`verify_identity`) falls back to the common name when
+    the certificate has no DNS SAN, so it completes the handshake and sends
+    the handshake response; where api.execution runs native, rustls/webpki
+    never reads the common name and ends the handshake with an alert."""
+    events = _tls_events(
+        parameterized, monkeypatch, tls, "localhost", "ca", "localhost"
+    )
+    if _dispatch.claimed("api.execution"):
+        assert events == [("tls_failed", "SSLError")]
+    else:
+        assert events == [("tls", "TLSv1.3"), ("response",)]

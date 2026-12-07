@@ -6,6 +6,8 @@
 - A protocol-level PostgreSQL stub on loopback: it answers an SSLRequest,
   reads the startup packet, asks for one authentication method and records
   whether the client sends anything back (a password, a hash or a token).
+- A protocol-level MySQL stub on loopback: it sends the greeting, accepts TLS
+  and records whether the client's handshake response came through it.
 - A Linux inotify observer of the files a library opens in one directory.
 - A `psycopg_c` copy that calls itself psycopg's binary implementation.
 """
@@ -463,11 +465,12 @@ def write_psycopg_c(directory):
 
 
 def tls_material(directory):
-    """Two test CAs and four server certificates made by the host `openssl`,
+    """Two test CAs and five server certificates made by the host `openssl`,
     all signed by `ca` (`other_ca` signed none): `server` has the SAN
-    127.0.0.1, `elsewhere` only the SAN elsewhere.invalid, and the common name
+    127.0.0.1, `elsewhere` only the SAN elsewhere.invalid, the common name
     127.0.0.1 is in `common` beside only that DNS SAN and in `other_ip` beside
-    only the SAN 127.0.0.2. Returns the PEM paths."""
+    only the SAN 127.0.0.2, and the common name localhost is in `localhost`
+    beside only the SAN 127.0.0.2. Returns the PEM paths."""
     directory = Path(directory)
 
     def openssl(*arguments):
@@ -492,6 +495,7 @@ def tls_material(directory):
         ("elsewhere", "elsewhere", "DNS:elsewhere.invalid"),
         ("common", "127.0.0.1", "DNS:elsewhere.invalid"),
         ("other_ip", "127.0.0.1", "IP:127.0.0.2"),
+        ("localhost", "localhost", "IP:127.0.0.2"),
     ):
         openssl(
             *("req", "-new", *key, "-sha256", "-subj", "/CN=" + common),
@@ -505,7 +509,15 @@ def tls_material(directory):
         )
     return {
         name: directory / (name + ".pem")
-        for name in ("ca", "other_ca", "server", "elsewhere", "common", "other_ip")
+        for name in (
+            "ca",
+            "other_ca",
+            "server",
+            "elsewhere",
+            "common",
+            "other_ip",
+            "localhost",
+        )
     }
 
 
@@ -614,6 +626,53 @@ class PostgresStub:
     def replied(self):
         """Whether the client sent any message after the authentication request."""
         return any(event[0] == "reply" for event in self.events)
+
+
+# A MySQL 8.4 HandshakeV10 that offers TLS (capabilities 0xdfffffff, utf8mb4)
+# and caching_sha2_password with a fixed 20-byte nonce.
+MYSQL_GREETING = (
+    b"\x0a8.4.12\0"
+    + struct.pack("<I", 7)
+    + b"pietto-n\0"
+    + struct.pack("<HBHHB", 0xFFFF, 255, 2, 0xDFFF, 21)
+    + bytes(10)
+    + b"once-1234567\0caching_sha2_password\0"
+)
+
+
+class MySQLStub(PostgresStub):
+    """One loopback connection of a MySQL server that never authenticates: it
+    sends the greeting, reads the SSL request, accepts TLS with the `tls`
+    server context and records whether the handshake response, and so the
+    account's credentials, came through it."""
+
+    def _serve(self):
+        try:
+            connection, _ = self.listener.accept()
+        except OSError as error:
+            self.events.append(("no_connection", type(error).__name__))
+            return
+        connection.settimeout(20)
+        try:
+            connection.sendall(struct.pack("<I", len(MYSQL_GREETING))[:3] + b"\0")
+            connection.sendall(MYSQL_GREETING)
+            length = int.from_bytes(self._exact(connection, 4)[:3], "little")
+            flags = struct.unpack("<I", self._exact(connection, length)[:4])[0]
+            self.events.append(("ssl_request", bool(flags & 0x800)))
+            assert self.tls is not None, "MySQLStub needs a tls context"
+            try:
+                connection = self.tls.wrap_socket(connection, server_side=True)
+            except OSError as error:
+                self.events.append(("tls_failed", type(error).__name__))
+                return
+            self.events.append(("tls", connection.version()))
+            length = int.from_bytes(self._exact(connection, 4)[:3], "little")
+            self._exact(connection, length)
+            self.events.append(("response",))
+        except (EOFError, OSError) as error:
+            self.events.append(("closed", type(error).__name__))
+        finally:
+            connection.close()
 
 
 class OpenWatch:

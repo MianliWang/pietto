@@ -155,7 +155,8 @@ def test_mysql_native_connection_disables_attributes_and_trace_context(
 
         def __init__(self):
             self._authenticator = SimpleNamespace(
-                _switch_auth_strategy=lambda *args, **kwargs: None
+                _switch_auth_strategy=lambda *args, **kwargs: None,
+                setup_ssl=lambda *args, **kwargs: None,
             )
             self.otel_context_propagation = True
             self.calls = []
