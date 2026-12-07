@@ -24,6 +24,7 @@ from pathlib import Path
 
 from _pietto_harness_conformance_corpus import (
     family,
+    fsname,
     ids_digest,
     selector_matches,
     sha,
@@ -73,7 +74,7 @@ class RegisterError(Exception):
 
 
 def frame(name: str, data: bytes) -> bytes:
-    return utf8(name) + b" " + str(len(data)).encode() + b"\n" + data + b"\n"
+    return fsname(name) + b" " + str(len(data)).encode() + b"\n" + data + b"\n"
 
 
 def outcome(
@@ -87,7 +88,7 @@ def outcome(
         frame("stdout", stdout),
         frame("stderr", stderr),
     ]
-    for rel in sorted(files, key=utf8):
+    for rel in sorted(files, key=fsname):
         op, data = files[rel]
         parts.append(
             frame("deleted " + rel, b"")
@@ -250,7 +251,7 @@ def diff(
                 )
                 continue
         found.append(describe(name, reference[name], current[name], left, right))
-    for rel in sorted(set(reference["files"]) | set(current["files"]), key=utf8):
+    for rel in sorted(set(reference["files"]) | set(current["files"]), key=fsname):
         left, right = reference["files"].get(rel), current["files"].get(rel)
         part = f"file {rel}"
         if left == right:
@@ -354,8 +355,9 @@ def _match(row: dict, name: str) -> None:
 
 
 def _in_tree(reproducer: object) -> bool:
-    """A test node ``tests/<file>.py::<name>`` whose file defines the test, or a file
-    under ``scripts/``: a reproducer on ``main`` is never a path outside the tree."""
+    """A test node ``tests/<file>.py::<name>`` or ``rust/crates/<crate>/{src,tests}/<file>.rs::<name>``
+    whose file defines the test, or a file under ``scripts/``: a reproducer on ``main`` is never a
+    path outside the tree."""
 
     if not isinstance(reproducer, str):
         return False
@@ -369,12 +371,16 @@ def _in_tree(reproducer: object) -> bool:
             and file.resolve().is_relative_to(ROOT)
         )
     name = node.split("[", 1)[0]
+    python = re.fullmatch(r"tests/test_\w+\.py", path) is not None
+    rust = (
+        re.fullmatch(r"rust/crates/[\w-]+/(?:src|tests)/[\w/-]+\.rs", path) is not None
+    )
     return (
-        re.fullmatch(r"tests/test_\w+\.py", path) is not None
+        (python or (rust and name == node))
         and name.isidentifier()
         and file.is_file()
         and file.resolve().is_relative_to(ROOT)
-        and f"def {name}(" in file.read_text(encoding="utf-8")
+        and f"{'def' if python else 'fn'} {name}(" in file.read_text(encoding="utf-8")
     )
 
 
@@ -580,8 +586,10 @@ def judge(
             g4["claimed unregistered" if hit else "unclaimed python"] += 1
             unregistered.append(f"{ident}: {'; '.join(f['summary'] for f in found)}")
     failures += [f"unregistered {line}" for line in unregistered]
+    # A native difference needs a cell that ran native: one an install does not claim uses no row.
+    python_only = {i for i in ran if claims is not None and claims[i][0] is False}
     for row in rows:
-        for ident in sorted(covers[row["id"]] - quarantined, key=utf8):
+        for ident in sorted(covers[row["id"]] - quarantined - python_only, key=utf8):
             found = findings[ident]
             if not found or (row["category"] == "MASKED") != all(
                 f["class"] == "masked" for f in found
@@ -615,9 +623,11 @@ def witness(
 ) -> tuple[bool | None, str | None]:
     """Whether a cell ran native, from the two ``_dispatch._TRACE`` records of its two runs.
 
-    The Python-path run asks the same keys and must answer every one in Python. A cell is claimed
-    when that run asked a key the build routes; the claimed run must then answer it natively, and an
-    unclaimed cell must answer nothing natively. Returns (True | False, None) or (None, why) when the
+    The Python-path run must answer every key it asks in Python. A cell is claimed when that run
+    asked a key the build routes; the claimed run must then answer each such key natively, and an
+    unclaimed cell must answer nothing natively. The claimed run may ask more keys, since a native
+    result can reach a route that a Python one never asks (``execute`` asks ``api.execution`` only
+    for the extension's compiled template). Returns (True | False, None) or (None, why) when the
     claim does not hold: an unclaimed cell that ran native, a claimed one that did not, or a native
     answer under ``_PYTHON_ONLY``.
     """
@@ -632,6 +642,6 @@ def witness(
             if native
             else (False, None)
         )
-    if not native or not native <= asked:
+    if not asked <= native:
         return None, f"claimed keys {sorted(asked)} but native answers {sorted(native)}"
     return True, None

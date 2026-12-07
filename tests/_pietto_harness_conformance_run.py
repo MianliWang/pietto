@@ -8,7 +8,8 @@ manifest env's ``set`` (``LANG``, ``LC_ALL``, ``TZ``, ``COLUMNS``), ``PATH``
 copy of the cell's input at its input id; stdin is ``/dev/null``. An ``lsp``
 cell replays its input's ``transcript.jsonl`` on stdin, each step answered
 before the next is written (a ``workspace/symbol`` barrier), and writes the
-cwd's absolute path as ``{cwd}`` in its output. The record is the stored
+cwd's absolute path as ``{cwd}`` in its output; an ``exec`` cell runs the exec-render-1
+driver on its input's ``exec.json``, which writes it so itself. The record is the stored
 outcome's shape: exit code, part digests, the files created, changed or
 deleted under the cwd, ``HOME``'s entries, the outcome digest, and the
 ``_dispatch._TRACE`` of the run.
@@ -31,6 +32,7 @@ from _pietto_harness_conformance_compare import diff, judge, outcome, witness
 from _pietto_harness_conformance_corpus import (
     Corpus,
     CorpusError,
+    fsname,
     safe_relative,
     sha,
     split_cell,
@@ -49,18 +51,19 @@ FS_OPS = {"write": 3, "delete": 2, "rename": 3, "symlink": 3, "mkdir": 2}
 
 def command(python: str, mode: str, trace: Path, kind: str) -> list[str]:
     """The launcher's argv prefix. CLI cells run as the console script runs (no ``-I``, so
-    ``PYTHONHASHSEED`` holds; ``-P`` keeps ``tests/`` off ``sys.path``), API cells as ``python -I``."""
+    ``PYTHONHASHSEED`` holds; ``-P`` keeps ``tests/`` off ``sys.path``), API and exec cells as
+    ``python -I``."""
 
     if mode not in MODES:
         raise CorpusError(f"unknown mode {mode!r}")
-    flag = "-I" if kind == "api" else "-P"
+    driver = kind if kind in ("api", "exec") else "cli"
     return [
         python,
-        flag,
+        "-P" if driver == "cli" else "-I",
         str(LAUNCH),
         mode,
         str(trace),
-        "api" if kind == "api" else "cli",
+        driver,
     ]
 
 
@@ -77,7 +80,7 @@ def snapshot(root: Path) -> dict[str, tuple[str, bytes]]:
 
 def changes(before: dict, after: dict) -> dict[str, tuple[str, bytes]]:
     out = {}
-    for rel in sorted(set(before) | set(after), key=utf8):
+    for rel in sorted(set(before) | set(after), key=fsname):
         if before.get(rel) == after.get(rel):
             continue
         if rel not in after:
@@ -369,22 +372,24 @@ class Incomparable(Exception):
     quotes the choices of an invalid choice), so they are not that install's to compare."""
 
 
-def probe(python: str) -> tuple[str, frozenset[str], tuple[str, str]]:
-    """The implementation that ``python``'s install runs, the keys it routes (``pietto._dispatch``)
-    and its interpreter and platform, named as the pack's anchor names them."""
+def probe(python: str) -> tuple[str, frozenset[str], tuple[str, str], bool]:
+    """The implementation that ``python``'s install runs, the keys it routes (``pietto._dispatch``),
+    its interpreter and platform, named as the pack's anchor names them, and whether it has the
+    execute-duckdb extra's modules, which the exec cells need."""
 
     code = (
-        "import json, platform, sys, sysconfig; from pietto import _dispatch as d;"
-        " n = d._native(); print(json.dumps([d.implementation(), sorted(n[1]) if n else [],"
+        "import json, platform, sys, sysconfig; from importlib.util import find_spec;"
+        " from pietto import _dispatch as d; n = d._native();"
+        " print(json.dumps([d.implementation(), sorted(n[1]) if n else [],"
         " [sys.implementation.name + '-' + platform.python_version(),"
-        " sysconfig.get_platform()]]))"
+        " sysconfig.get_platform()], all(map(find_spec, ('pyarrow', 'duckdb')))]))"
     )
-    implementation, routes, runtime = json.loads(
+    implementation, routes, runtime, extras = json.loads(
         subprocess.run(
             [python, "-I", "-c", code], check=True, capture_output=True, text=True
         ).stdout
     )
-    return implementation, frozenset(routes), (runtime[0], runtime[1])
+    return implementation, frozenset(routes), (runtime[0], runtime[1]), extras
 
 
 def compare_cells(
@@ -401,7 +406,12 @@ def compare_cells(
     (``Incomparable`` elsewhere), a native install's native path against its Python path
     (``current~native``, with the activity witness of each cell)."""
 
-    implementation, routes, runtime = probe(python)
+    implementation, routes, runtime, extras = probe(python)
+    if not extras and any(corpus.argv(i)[0] == "exec" for i in ids):
+        # Without them every exec cell fails alike on both paths: an equal that proves nothing.
+        raise CorpusError(
+            f"exec cells need pyarrow and duckdb (the execute-duckdb extra) in {python}'s install"
+        )
     native = implementation == "native"
     anchor = corpus.manifest["anchor"]
     if not native and runtime != (anchor["interpreter"], anchor["platform"]):

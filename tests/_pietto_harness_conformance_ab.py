@@ -1,7 +1,7 @@
 """The conformance comparison outside pytest: the in-tree A/B of ci.yml's native wheel jobs, or a shard by hand.
 
     python -I tests/_pietto_harness_conformance_ab.py --python PY --work DIR
-        [--shard K/N | --ci-subset] [--no-lsp] [--jobs N] [--report FILE]
+        [--shard K/N | --ci-subset] [--no-lsp] [--exec] [--jobs N] [--report FILE]
 
 PY is the interpreter of the install to compare (a native wheel's clean venv, or a pure
 install); the comparison and the register are those of tests/test_harness_conformance.py:
@@ -9,7 +9,10 @@ a native install's native path against its Python path, a pure install against t
 reference release's stored outcomes on that release's interpreter and platform only.
 ``--shard K/N`` keeps the cells whose position in the sorted cell list is K modulo N
 (default all), ``--ci-subset`` the CI subset; ``--no-lsp`` leaves out the lsp cells
-(Windows: a drive path is not a plain file URI). Exit 0 when the install is equal
+(Windows: a drive path is not a plain file URI). The exec cells run only with ``--exec``
+(the shard's exec cells, or the exec CI subset), and then PY's install must have the
+execute-duckdb extra. Linux-only cells (env E0-linux) are skipped elsewhere, with the
+reason, in the report. Exit 0 when the install is equal
 outside the register and, if native, claims exactly the keys of the tree's routes.txt
 and, if it claims any, answers some cell natively; 1 otherwise. A pack, corpus or
 register defect raises, as does a pure install on another interpreter or platform.
@@ -36,13 +39,14 @@ def main(argv: list[str] | None = None) -> int:
     picked.add_argument("--shard", default="0/1")
     picked.add_argument("--ci-subset", action="store_true")
     parser.add_argument("--no-lsp", action="store_true")
+    parser.add_argument("--exec", action="store_true")
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args(argv)
     members = corpus.pack_members()
     all_ids = corpus.pack_ids(members)
     ids = (
-        corpus.ci_subset(all_ids)
+        corpus.ci_subset(all_ids) + corpus.ci_subset(all_ids, exec_cells=True)
         if args.ci_subset
         else corpus.shard(all_ids, args.shard)
     )
@@ -50,6 +54,7 @@ def main(argv: list[str] | None = None) -> int:
         i
         for i in ids
         if not (args.no_lsp and corpus.split_cell(i)[0].startswith("lsp."))
+        and (args.exec or not corpus.is_exec(i))
     }
     args.work.mkdir(parents=True, exist_ok=False)
     cells = corpus.materialize(args.work / "baseline", keep.__contains__, members)
@@ -58,6 +63,11 @@ def main(argv: list[str] | None = None) -> int:
     verdict = run.compare_cells(
         cells, cells.ids, all_ids, register, args.python, args.work / "cells", args.jobs
     )
+    if cells.skipped:
+        verdict["skipped"] = {"cells": len(cells.skipped), "reason": corpus.LINUX_ONLY}
+        print(
+            f"skipped {len(cells.skipped)} cells: {corpus.LINUX_ONLY}", file=sys.stderr
+        )
     if verdict["implementation"] == "native":
         # As the pytest twin: a wheel that claims no key compares Python with Python.
         routes = sorted(

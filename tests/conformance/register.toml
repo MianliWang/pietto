@@ -8,6 +8,36 @@ schema = "conformance-register-1"
 stage = "port"
 
 [[row]]
+id = "RD-R-W9-35"
+category = "KNOWN_DIFFERENCE"
+between = "current~native"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "R-W9-35 (b), 2026-12-03T09:25:21Z; R-W9-39, 2026-12-04T00:55Z (owner U12); R-W9-43 (3), 2026-12-04T03:20Z; PL.138 (1)" }
+reproducer = "rust/crates/pietto-drivers/src/in_process.rs::a_descriptor_of_this_process_refuses_the_first_open"
+reason = "Two SQLite copies in one process (the native build's own SQLite 3.53.1 and CPython's): POSIX advisory locks are per process, so neither copy sees the other's locks and a close in either drops both copies' locks, a documented corruption case. Python has one copy: an exclusive lock its own sqlite3 connection holds is waited on (sqlite_file: PIE-R3001 at the deadline) and the file is never unlocked behind it. The native build refuses, before it opens a sqlite_file input, store.sqlite or sink.sqlite that no native connection holds, when another descriptor of the process has the file open (PIE-R2004 SQLITE_FILE_IN_PROCESS, PIE-R1009 WORKSPACE_IN_PROCESS / SINK_IN_PROCESS; Linux /proc/self/fd, the only platform where these routes open files). Not detected: a foreign open after the native open, or while another native connection holds the file; these remain the documented limit. A lock held by another process is seen by both builds (corpus cell exec.session::sqlite::sqlite/file/lock-deadline::E0, byte-equal). Option (c), unsafe FFI to CPython's libsqlite3, rejected."
+
+[[row]]
+id = "RD-R-W9-42"
+category = "KNOWN_DIFFERENCE"
+between = "current~native"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "R-W9-42, 2026-12-04T03:00Z (to the owner with U1); PL.138 (3)" }
+reproducer = "rust/crates/pietto-execution/tests/identity.rs::a_driver_library_not_recorded_by_the_pinned_distribution_refuses"
+reason = "postgres_adbc route (and a job runtime's driver check): when the installed adbc-driver-postgresql's libadbc_driver_postgresql.so is not the file its RECORD lists with the sha256 of its current bytes (a tampered or corrupted file, a RECORD that does not list it, or two owners), Python loads it anyway (against a closed port it then fails at connect, PIE-R2004 CONNECTION_FAILED, cause OperationalError); the native build checks the file against the RECORD before every load and refuses as the pin check refuses another installed version (POSTGRES_ADBC_DRIVER_PROFILE). An intact install behaves as before (engine cells byte-equal)."
+
+[[row]]
+id = "RD-R-W9-51"
+category = "KNOWN_DIFFERENCE"
+between = "current~native"
+cells = ["exec.session::qualification::qualification/C24/overflow-after-batches-forward::E0"]
+match = { count = 1, ids_sha256 = "79d4173b60d478ec5bc444a6a7547113189b70025a53dfad2749c73607d39bfb" }
+approved = { by = "lead", record = "R-W9-51, 2026-12-04; PL.138 (9)" }
+reproducer = "rust/crates/pietto-drivers/tests/duckdb_pending.rs::an_error_in_a_later_chunk_is_the_first_read_s_oserror"
+reason = "duckdb_arrow: how many batches arrive before an error that DuckDB raises after the result's first chunk. Python's duckdb 2.0.1 reader pops a buffered unit or else runs exactly one engine task (50 source chunks, 51 on the first read), and an error drops that task's units, so this cell delivers 408 batches of 256 rows and then fails. The native build reads through DuckDB's C API, whose fetch runs until its 10 MiB streaming buffer is full, so it fails at the first read with no batch; no C API runs one engine task per read, and a C++ shim or an emulation of the task rounds is rejected (owner U4, R-W9-31). Both fail with PIE-R3003 DUCKDB_FLOAT_OVERFLOW, phase query, cause OSError, and the rows delivered are a prefix of the result in both. The route spec promises that batches delivered before a failure stay delivered, not how many arrive."
+
+[[row]]
 id = "RG-0001"
 category = "MASKED"
 between = "anchor~current"

@@ -1,16 +1,19 @@
 """The conformance corpus: the stored pack, its materialized baseline and the cell selection.
 
 ``tests/conformance/corpus.tar.xz`` holds the database-free corpus of the
-reference release (``tests/conformance/README.md``): ``corpus/manifest.json``,
+reference release (``tests/conformance/README.md``), its ``exec`` cells the
+in-process execution sessions: ``corpus/manifest.json``,
 ``corpus/inputs.jsonl``, ``corpus/cells/*.jsonl``, ``golden/index/*.jsonl``
 (one row per cell: exit code, part digests and the
 ``pietto-conformance-outcome-1`` digest), ``golden/masks.jsonl`` (the masked
 stdout digest of each cell whose stdout carries a well-formed producer
-identity), ``layout.jsonl`` (each tree input's files) and ``blobs/<sha256>``
+identity), ``layout.jsonl`` (each tree input's files and links) and ``blobs/<sha256>``
 (every distinct input file once). It is binary, so Git's ``* text=auto
 eol=lf`` never rewrites an input's line endings. ``materialize`` writes the
-selected cells' baseline out; ``Corpus`` loads it and cross-checks it, and
-checks every input against its digest before any cell runs.
+selected cells' baseline and inputs out; ``Corpus`` loads it and cross-checks
+it, and checks every input against its digest before any cell runs. A cell
+under env ``E0-linux`` has an in-tree file name or an argument that is not
+UTF-8 (a surrogate escape in the pack's JSON); it runs on Linux only.
 """
 
 from __future__ import annotations
@@ -19,7 +22,10 @@ import fnmatch
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import os
+import posixpath
 import shutil
+import sys
 import tarfile
 from typing import Callable
 
@@ -27,11 +33,15 @@ CONFORMANCE = Path(__file__).resolve().parent / "conformance"
 PACK = CONFORMANCE / "corpus.tar.xz"
 REGISTER = CONFORMANCE / "register.toml"
 SCHEMAS = ("conformance-manifest-1", "conformance-manifest-1-draft")
-KINDS = ("cli", "api", "lsp")
+KINDS = ("cli", "api", "lsp", "exec")
 OUT = "pietto-out"
-# The fixed CI subset: every cell whose position in the sorted cell list is 0 modulo STRIDE,
-# plus the first cell of every route and of every lsp variant the stride misses.
+# The fixed CI subsets: every cell whose position in the sorted list of its kind's cells (the
+# exec cells or all others) is 0 modulo that kind's stride, plus the first cell of every route
+# and of every lsp and exec variant the stride misses.
 STRIDE = 199
+EXEC_STRIDE = 47
+LINUX_ENV = "E0-linux"
+LINUX_ONLY = "Linux only: a file name or argument that is not UTF-8, which macOS (APFS) and Windows cannot store"
 
 
 class CorpusError(Exception):
@@ -44,6 +54,12 @@ def sha(data: bytes) -> str:
 
 def utf8(text: str) -> bytes:
     return text.encode("utf-8")
+
+
+def fsname(text: str) -> bytes:
+    """An in-tree file name's bytes; a name that is not UTF-8 is held as surrogate escapes."""
+
+    return text.encode("utf-8", "surrogateescape")
 
 
 def read_jsonl(data: bytes) -> list[dict]:
@@ -82,6 +98,8 @@ def family(ident: str) -> str:
     """The cell's output family, a label for counts; the comparison is bytes."""
 
     route, variant = split_cell(ident)[:2]
+    if route.startswith("exec."):
+        return "exec"
     if route == "api.cli":
         return "argparse"
     if route == "project.emit.bundle":
@@ -131,14 +149,27 @@ def shard(ids: list[str], spec: str) -> list[str]:
     return ids[k::n]
 
 
-def ci_subset(ids: list[str]) -> list[str]:
-    """The fixed CI subset: a uniform stride plus the first cell of every route and lsp variant."""
+def runs_here(ident: str) -> bool:
+    return split_cell(ident)[3] != LINUX_ENV or sys.platform == "linux"
+
+
+def is_exec(ident: str) -> bool:
+    """An in-process execution session (``exec`` invocation): it needs the execute-duckdb extra."""
+
+    return split_cell(ident)[0].startswith("exec.")
+
+
+def ci_subset(ids: list[str], exec_cells: bool = False) -> list[str]:
+    """The fixed CI subset of the cells other than exec (``exec_cells``: of the exec cells): a
+    uniform stride plus the first cell of every route and lsp or exec variant. Linux-only cells
+    are in neither, so the subset is the same on every platform."""
 
     def kind(ident: str) -> str:
         route, variant = split_cell(ident)[:2]
-        return f"{route}::{variant}" if route.startswith("lsp.") else route
+        return f"{route}::{variant}" if route.startswith(("lsp.", "exec.")) else route
 
-    picked = set(ids[::STRIDE])
+    ids = [i for i in ids if is_exec(i) == exec_cells and split_cell(i)[3] != LINUX_ENV]
+    picked = set(ids[:: EXEC_STRIDE if exec_cells else STRIDE])
     seen = {kind(i) for i in picked}
     for ident in ids:
         if kind(ident) not in seen:
@@ -147,59 +178,94 @@ def ci_subset(ids: list[str]) -> list[str]:
     return sorted(picked, key=utf8)
 
 
-def _write(dest: Path, rel: str, data: bytes) -> None:
+def _write(
+    dest: Path, rel: str, data: bytes | None, portable: bool = True, link: str = ""
+) -> None:
+    """Write ``data`` at ``rel`` (None: a symbolic link to ``link``); a Linux-only input's
+    names need not be portable."""
+
     pure = PurePosixPath(rel)
     # Windows reads a backslash in a part as a separator and a ":" as a drive or an NTFS stream.
     if pure.is_absolute() or any(
-        part in ("", "..") or "\\" in part or ":" in part for part in pure.parts
+        part in ("", "..") or (portable and ("\\" in part or ":" in part))
+        for part in pure.parts
     ):
         raise CorpusError(f"unsafe path in the pack: {rel}")
     path = dest.joinpath(*pure.parts)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    if data is None:
+        path.symlink_to(link)
+    else:
+        path.write_bytes(data)
 
 
 def materialize(
     dest: Path, keep: Callable[[str], bool], members: dict[str, bytes] | None = None
 ) -> "Corpus":
-    """Write the cells ``keep`` accepts, their tables and every input out under ``dest``; load it."""
+    """Write the cells ``keep`` accepts that run on this platform, their tables and their inputs
+    out under ``dest``; load it. The cells left out for the platform are its ``skipped``."""
 
     members = pack_members() if members is None else members
+    kept: set[str] = set()
+    skipped: set[str] = set()
     for name, data in sorted(members.items()):
         if name.startswith(("corpus/cells/", "golden/index/")):
-            lines = data.splitlines(keepends=True)
-            _write(
-                dest,
-                name,
-                b"".join(line for line in lines if keep(json.loads(line)["id"])),
-            )
+            lines = []
+            for line in data.splitlines(keepends=True):
+                ident = json.loads(line)["id"]
+                if keep(ident) and runs_here(ident):
+                    kept.add(ident)
+                    lines.append(line)
+                elif keep(ident):
+                    skipped.add(ident)
+            _write(dest, name, b"".join(lines))
         elif name in (
             "corpus/manifest.json",
             "corpus/inputs.jsonl",
             "golden/masks.jsonl",
         ):
             _write(dest, name, data)
-    layout = {row["id"]: row["files"] for row in read_jsonl(members["layout.jsonl"])}
+    layout = {row["id"]: row for row in read_jsonl(members["layout.jsonl"])}
+    needed = {split_cell(i)[2] for i in kept}
+    linux = {split_cell(i)[2] for i in kept if split_cell(i)[3] == LINUX_ENV}
     for record in read_jsonl(members["corpus/inputs.jsonl"]):
-        where = f"corpus/inputs/{record['id']}"
+        where, portable = f"corpus/inputs/{record['id']}", record["id"] not in linux
+        if record["id"] not in needed:
+            continue
         if record["kind"] == "file":
             _write(dest, where, members[f"blobs/{record['sha256']}"])
         elif record["kind"] == "tree":
-            for rel, digest in layout[record["id"]].items():
-                _write(dest, f"{where}/{rel}", members[f"blobs/{digest}"])
-    return Corpus(dest)
+            row = layout[record["id"]]
+            for rel, digest in row["files"].items():
+                _write(dest, f"{where}/{rel}", members[f"blobs/{digest}"], portable)
+            for rel, target in row.get("links", {}).items():
+                inside = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(rel), target)
+                )
+                if target != posixpath.normpath(target) or not safe_relative(inside):
+                    raise CorpusError(
+                        f"link {where}/{rel} -> {target} leaves its input"
+                    )
+                _write(dest, f"{where}/{rel}", None, portable, target)
+    loaded = Corpus(dest)
+    loaded.skipped = sorted(skipped, key=utf8)
+    return loaded
 
 
 def tree_digest(root: Path) -> str:
     lines = []
     for path in sorted(
-        (p for p in root.rglob("*") if not p.is_dir()),
-        key=lambda p: utf8(p.relative_to(root).as_posix()),
+        (p for p in root.rglob("*") if p.is_symlink() or not p.is_dir()),
+        key=lambda p: fsname(p.relative_to(root).as_posix()),
     ):
-        if path.is_symlink() or not path.is_file():
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            lines.append(f"symlink {os.readlink(path)}  {rel}\n")
+        elif path.is_file():
+            lines.append(f"{sha(path.read_bytes())}  {rel}\n")
+        else:
             raise CorpusError(f"non-regular file in input tree {path}")
-        lines.append(f"{sha(path.read_bytes())}  {path.relative_to(root).as_posix()}\n")
-    return sha(utf8("".join(lines)))
+    return sha(fsname("".join(lines)))
 
 
 class Corpus:
@@ -214,6 +280,12 @@ class Corpus:
             raise CorpusError(f"unknown manifest schema {manifest.get('schema')!r}")
         self.manifest = manifest
         self.envs = {name: dict(spec["set"]) for name, spec in manifest["envs"].items()}
+        platforms = {
+            n: s["platform"] for n, s in manifest["envs"].items() if "platform" in s
+        }
+        if platforms not in ({}, {LINUX_ENV: "linux"}):
+            raise CorpusError(f"only env {LINUX_ENV} names a platform, and it is linux")
+        self.skipped: list[str] = []
         self.invocations = manifest["invocations"]
         for route, variants in self.invocations.items():
             for variant, spec in variants.items():
@@ -326,4 +398,6 @@ class Corpus:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
         else:
-            shutil.copytree(source, target, copy_function=shutil.copyfile)
+            shutil.copytree(
+                source, target, symlinks=True, copy_function=shutil.copyfile
+            )
