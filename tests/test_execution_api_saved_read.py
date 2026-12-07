@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import sys
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,11 @@ import pytest
 
 import pietto.execution as execution
 from pietto._project import project_job_workspace as private_workspace
-from _pietto_jobs_public_cases import completed_saved_result
+from _pietto_jobs_public_cases import (
+    NULL_FIRST_ROWS,
+    batch_layout,
+    completed_saved_result,
+)
 from _pietto_cli_python_route import python_route
 
 
@@ -332,6 +337,58 @@ def test_r1_never_registers_or_reopens_a_released_consumer(tmp_path, monkeypatch
         )
     finally:
         case.close()
+
+
+def test_r1_hands_out_a_slice_over_its_member_s_buffers(tmp_path):
+    """A rebatched member goes out as its slice: the offset, the member's buffers and its
+    bitmap, even where the slice holds no NULL; so does a copy of the batch. Members
+    joined into one batch are copied together."""
+    pa = pytest.importorskip("pyarrow")
+    with pytest.MonkeyPatch.context() as patch:
+        python_route(patch)
+        case = completed_saved_result(tmp_path, patch, NULL_FIRST_ROWS)
+    if case is None:
+        return
+    case.close()  # the installed route opens the workspace itself
+
+    def i64(*values):
+        return b"".join(value.to_bytes(8, "little") for value in values).hex()
+
+    first = [(0, 0, None, i64(2)), (1, 0, "02", i64(0))]
+    second = [(0, 1, None, i64(2, 2)), (0, 1, "02", i64(0, 3))]
+    pair = [(0, 0, None, i64(2, 2)), (1, 0, "02", i64(0, 3))]
+    last = [(0, 0, None, i64(3)), (0, 0, None, i64(4))]
+    joined = [(0, 0, None, i64(2, 2, 3)), (1, 0, "06", i64(0, 3, 4))]
+    expected = {
+        1: ([17, 17, 16], [first, second, last]),
+        2: ([33, 16], [pair, last]),
+        3: ([49], [joined]),
+    }
+    for batch_rows, (nbytes, layouts) in expected.items():
+        opened = execution.open_saved_read(
+            **{**_common(case), "batch_rows": batch_rows},
+            consumer=execution.new_consumer_identity(),
+            register_operation=execution.new_operation(),
+            open_operation=execution.new_operation(),
+        )
+        records = []
+        try:
+            while isinstance(
+                offered := opened.next(batch_rows, operation=execution.new_operation()),
+                execution.SavedBatch,
+            ):
+                records.append(
+                    (
+                        pa.record_batch(offered.batch),
+                        pa.record_batch(copy.copy(offered.batch)),
+                    )
+                )
+                opened.ack(offered, operation=execution.new_operation())
+        finally:
+            opened.close()
+        assert [record.nbytes for record, _ in records] == nbytes
+        assert [batch_layout(record) for record, _ in records] == layouts
+        assert [batch_layout(copied) for _, copied in records] == layouts
 
 
 def test_r1_projects_conflicting_operation_and_missing_saved_chunk(

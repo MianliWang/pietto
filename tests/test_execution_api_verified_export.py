@@ -508,6 +508,40 @@ def test_verified_export_reads_each_member_once_when_rebatching(
         case.close()
 
 
+def test_verified_export_hands_out_a_slice_over_its_member_s_buffers(tmp_path):
+    """A rebatched member goes out as its slice: the offset, the member's buffers and its
+    bitmap, even where the slice holds no NULL; so does a copy of the batch."""
+    pa = pytest.importorskip("pyarrow")
+    with pytest.MonkeyPatch.context() as patch:
+        python_route(patch)
+        case = cases.completed_saved_result(tmp_path, patch, cases.NULL_FIRST_ROWS)
+    if case is None:
+        pytest.skip("qualified local storage is unavailable")
+    case.close()  # the installed route opens the workspace itself
+
+    def i64(*values):
+        return b"".join(value.to_bytes(8, "little") for value in values).hex()
+
+    first = [(0, 0, None, i64(2)), (1, 0, "02", i64(0))]
+    second = [(0, 1, None, i64(2, 2)), (0, 1, "02", i64(0, 3))]
+    pair = [(0, 0, None, i64(2, 2)), (1, 0, "02", i64(0, 3))]
+    last = [(0, 0, None, i64(3)), (0, 0, None, i64(4))]
+    expected = {
+        1: ([17, 17, 16], [first, second, last]),
+        2: ([33, 16], [pair, last]),
+        3: ([33, 16], [pair, last]),
+    }
+    for batch_rows, (nbytes, layouts) in expected.items():
+        with _export(case, batch_rows=batch_rows) as exported:
+            records = [
+                (pa.record_batch(batch), pa.record_batch(copy.copy(batch)))
+                for batch in exported
+            ]
+        assert [record.nbytes for record, _ in records] == nbytes
+        assert [cases.batch_layout(record) for record, _ in records] == layouts
+        assert [cases.batch_layout(copied) for _, copied in records] == layouts
+
+
 @pytest.mark.parametrize("failure", ("expired", "foreign", "reader_closed"))
 def test_verified_export_rechecks_cache_before_a_held_member(
     tmp_path, monkeypatch, failure

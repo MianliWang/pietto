@@ -140,7 +140,25 @@ def unstarted_saved_generation(directory) -> UnstartedSavedGeneration | None:
     )
 
 
-def completed_saved_result(directory, monkeypatch) -> SavedResultCase | None:
+NULL_FIRST_ROWS = ((2, None), (2, 3), (3, 4))
+"""Saved rows whose first member holds a NULL in its first row only."""
+
+
+def batch_layout(record) -> list[tuple]:
+    """Per column of a PyArrow batch: null count, offset and each buffer's bytes (hex)."""
+    return [
+        (
+            column.null_count,
+            column.offset,
+            *(None if b is None else b.to_pybytes().hex() for b in column.buffers()),
+        )
+        for column in record.columns
+    ]
+
+
+def completed_saved_result(
+    directory, monkeypatch, expected_rows=((2, 3), (2, 3), (3, 4))
+) -> SavedResultCase | None:
     """Save checked Arrow rows through the real runtime, chunk and reader path."""
     if not workspace_probe.qualified(directory):
         return None
@@ -158,7 +176,6 @@ def completed_saved_result(directory, monkeypatch) -> SavedResultCase | None:
 
         pytest.skip("R1 delivery consumes pinned PyArrow")
 
-    expected_rows = ((2, 3), (2, 3), (3, 4))
     _controlled_postgres_source(monkeypatch, (expected_rows[:2], expected_rows[2:]))
     template, built = workspace_probe.compiled_template(directory / "compiled")
     workspace, job, publisher, binding, _record, generation = _store(
