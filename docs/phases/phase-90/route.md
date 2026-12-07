@@ -313,7 +313,7 @@ those of sandbox `78e73021`; the sandbox has since added `pietto-adbc`
   output writers with the Windows DACL of R-W9-34 and `pietto-winfs`'s 11
   `unsafe` FFI sites, and LSP's stdio); the identity of the new bytes; the
   crate graph's 50 port inversions; and the supply chain (`windows-sys`,
-  `rustix`, `unicode-normalization`). The [midpoint](#midpoint) follows.
+  `rustix`, `unicode-normalization`). The [midpoint](#midpoint) follows L3.
 - **Rollback.** A child commit that removes keys from `routes.txt`, so
   those calls take the Python path at once.
 
@@ -786,7 +786,14 @@ containers under PL.14's slot locks.
 
 ## Midpoint
 
-After L2, with `90-CP` on `main`, the lead writes the midpoint report into
+Moved (lead, 2026-12-07): no report was written after L2. L3 was
+rehearsed while L2's natural CI was measured, and P90's actuals for S
+were not assembled when L3 was composed, so the report is written with
+L4's records, after L3 and its natural CI, and covers L1 to L3. The
+acquisition consolidation reserved here ran in the Stage 2 sandbox; its
+patch lands with L5.
+
+After L3, with `90-CP` on `main`, the lead writes the midpoint report into
 this route: S, the landings' states and cost against P90; H, the
 applicable CI health and the measured wall against the 20-minute line; L,
 the lessons; K, the agents' rules; then Q again over coverage, the locked
@@ -846,7 +853,7 @@ or `main`; the lead lands; sandbox output enters `main` only through Gate
 2 and natural CI; never read the owner's configuration; scratch under
 `~/.pietto-host/tmp/`; every failure kept. L:
 [Closure and handoff](#closure-and-handoff). Midpoint:
-[after L2](#midpoint). Unfreeze: none; the Rust stage does not unfreeze
+[after L3](#midpoint). Unfreeze: none; the Rust stage does not unfreeze
 Phase82, and a behaviour change is a registered repair under PL.100 (iii).
 **Q**: every sub-phase 90A–90H has a landing; the locked choices are the
 Gate 1 record; the medians sit inside P90; each landing depends only on
@@ -885,7 +892,7 @@ fields 12–14 with stop points 2–5, 10–12 and 16.
 | 26 | Support matrix | Phase82's matrix governs every `0.2.x`; the four platforms are `0.3.0`'s, qualified only on the frozen matrix; abi3 floor 3.12; validation wheels with runner tags are not publishable; L5's breaking list checks free-threaded installs |
 | 27 | Release | No `0.2.x` carries a native artifact (r19's 4.2 default until answered); `0.3.0` only at L5 with the owner's approval and the `90-SW` decision sheet; a `0.2.x` release commit assembles only `0.2.x` fragments (PL.138 (4)); rollback by a child commit or by removing keys until L5, forward fixes only after `0.3.0` |
 | 28 | Readiness and deferrals | Closed: the freeze, `0.2.3` (PL.137), both recaptures, the Phase82 and Phase83 audits, every question of this Gate 1, the twin of `6e2883f3`, R-W9-52's coverage, L1's test witnesses, the crate-graph tool, the hash pins. Before L1: `landsplit`'s subset rebuilt on `main` and equal; the 18-job candidate rehearsed on `rust-ci/**` (`ci17`); platform candidate v5 green; R-W9-53 landed, so that the native answers after an edited install equal the pure install's (the lead; stop point 16); the sandbox's state rebound; the native toolchain in the host's environment record; the acquisition consolidation reserved; at most 3 open R-LAG rows. Deferred with owners and latest points: r19's 4.2 (the owner, the first `0.2.x` after L1); the linux-aarch64 SQLite check (the lead, before L3), run in L3's third rehearsal (PL.148 (4)); the `90-SW` decision sheet's other items (the owner, before the `90-SW` landing); Stage 2's total (the owner, after the two-week report); r19's 2.7b (Phase86's Gate 1), 2.7c (MC2's opening Gate 1), the process for Phases 84, 87, 88 and 89 (Phase84's Gate 0); the ten-slowest profile owed by Phases 82 and 83 (after the owner's PL.07 reading, at the latest L5's acquisition consolidation). Answered on 2026-12-05: r19's 3.1 and 3.5 and the release wheels (PL.141); the `90-SW` sheet's SW-03, SW-04 (iii), SW-07 with the PACKAGE_ROOT `def` and `relationship` items' review, SW-09, SW-10, SW-13, SW-14, SW-16, SW-17 and SW-23 (PL.143); on 2026-12-06: SW-19, CI topology 6 (PL.145); on 2026-12-07: DuckDB's extensions, the shadowing psycopg and Teach's four nodes (PL.147), and SW-27, SW-08, SW-19 again, SW-15 and the forged-input tests (PL.148) |
-| 29 | Slice route | L1 → L2 → midpoint → L3 → L4 → the owner's approval → L5, each landing one batch with one commit per slice; L2 and L3 may be rehearsed on `rust-ci/**` while the previous landing waits for its CI. Non-goals: field 2's |
+| 29 | Slice route | L1 → L2 → L3 → midpoint (moved after L3, see [Midpoint](#midpoint)) → L4 → the owner's approval → L5, each landing one batch with one commit per slice; L2 and L3 may be rehearsed on `rust-ci/**` while the previous landing waits for its CI. Non-goals: field 2's |
 | 30 | Repair and stop | P90 under PL.15 through L4; Stage 2's D300,000 hard and separate; [Stop points](#stop-points); a failed Gate 2 repaired and run again on the new tree; a failed natural CI kept and repaired in a child; a platform-only failure reproduced on `rust-ci/**` first; every failed run kept and counted |
 
 ## External-reference records
