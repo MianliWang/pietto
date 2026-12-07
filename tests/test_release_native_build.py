@@ -28,7 +28,9 @@ import pytest
 
 import _pietto_execution_duckdb as duckdb_query
 import _pietto_project_explain_runtime as explain_runtime
+import _pietto_sql_duckdb as duckdb_emission
 import _pietto_sql_emission as emission
+import _pietto_sql_sqlite as sqlite_emission
 import pietto
 from pietto import _dispatch, cli, compiler, execution, interop
 
@@ -243,6 +245,10 @@ def _entries(tmp_path: Path) -> dict[str, list[str]]:
         for name, text in emission.source_files(item["source"]).items():
             (root / name).write_text(text, encoding="utf-8")
         (root / "contract.json").write_text(item["contract"], encoding="utf-8")
+    for dialect, helper in (("duckdb", duckdb_emission), ("sqlite", sqlite_emission)):
+        helper.write(tmp_path / dialect, helper.PROJECTION, helper.contract())
+    for dialect in ("duckdb", "mysql", "postgres", "sqlite"):
+        root = tmp_path / dialect
         entries["project.emit." + dialect] = [
             *("emit-sql", "--project", str(root), "--module", "main.pietto"),
             *("--kind", "table", "--name", "result", "--dialect", dialect),
@@ -310,8 +316,8 @@ def test_the_compile_api_runs_native_only_for_a_dialect_the_cli_runs_native(
     tmp_path, monkeypatch
 ):
     """`api.compiler` runs Python for a dialect whose `project.emit.<dialect>` the
-    build does not claim (sqlite and duckdb while they wait, an unknown one), as
-    the CLI does (L2's review, finding R-4)."""
+    build does not claim (an unknown one), as the CLI does (L2's review, finding
+    R-4)."""
     ran = []
     python = compiler.run_project_emit_sql
 
