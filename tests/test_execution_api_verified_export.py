@@ -10,6 +10,7 @@ from typing import Any, cast
 
 import pytest
 
+import _pietto_execution_jobs_probe as workspace_probe
 import _pietto_jobs_public_cases as cases
 import pietto.execution as execution
 from _pietto_cli_python_route import python_route
@@ -518,6 +519,9 @@ def test_verified_export_hands_out_a_slice_over_its_member_s_buffers(tmp_path):
     if case is None:
         pytest.skip("qualified local storage is unavailable")
     case.close()  # the installed route opens the workspace itself
+    # The case asked Python's SQLite; the export runs on the installed route's.
+    if not workspace_probe.qualified(tmp_path):
+        pytest.skip("qualified local storage is unavailable")
 
     def i64(*values):
         return b"".join(value.to_bytes(8, "little") for value in values).hex()

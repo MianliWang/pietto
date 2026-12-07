@@ -11,6 +11,7 @@ import pytest
 
 import pietto.execution as execution
 from pietto._project import project_job_workspace as private_workspace
+import _pietto_execution_jobs_probe as workspace_probe
 from _pietto_jobs_public_cases import (
     NULL_FIRST_ROWS,
     batch_layout,
@@ -350,6 +351,9 @@ def test_r1_hands_out_a_slice_over_its_member_s_buffers(tmp_path):
     if case is None:
         return
     case.close()  # the installed route opens the workspace itself
+    # The case asked Python's SQLite; the saved read runs on the installed route's.
+    if not workspace_probe.qualified(tmp_path):
+        pytest.skip("qualified local storage is unavailable")
 
     def i64(*values):
         return b"".join(value.to_bytes(8, "little") for value in values).hex()
