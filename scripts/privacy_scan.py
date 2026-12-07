@@ -61,6 +61,9 @@ ALLOWED = frozenset(
         "docs/spec/validation-consolidation-c01-v1.md",
         "rust/crates/pietto-project-core/tests/fixtures/module_facts.jsonl",
         "rust/crates/pietto-project-core/tests/fixtures/relation_graph.jsonl",
+        # Upstream crates.io bytes that name the crate's authors. The entry exempts every
+        # later line too, so scripts/vendor_duckdb.py --check fails on any edit to the file.
+        "rust/vendor/duckdb/Cargo.toml",
         "tests/test_project_module_identity_selected_input_index_trusted_local_loader.py",
     }
 )
