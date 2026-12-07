@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from pietto import _dispatch
 from pietto._project import project_job_capture as capture
 from pietto._project import project_job_replay as replay
 from pietto._project import project_job_store as store
@@ -12,7 +13,13 @@ from pietto._project.project_compiled_schema import VERSIONS
 from pietto.execution._errors import RequestRejected, failure, workspace_failure
 from pietto.execution._handle import ResultBatch, _batch
 from pietto.execution._saved import _parameters
-from pietto.execution._workspace import OperationReply, WorkspaceRef, _reply
+from pietto.execution._workspace import (
+    OperationReply,
+    WorkspaceRef,
+    _native,
+    _native_reply,
+    _reply,
+)
 
 __all__ = [
     "SavedBatch",
@@ -26,6 +33,8 @@ __all__ = [
 
 def new_consumer_identity() -> str:
     """Allocate a caller-held identity for one saved-result reader."""
+    if _dispatch.claimed("api.execution"):
+        return _dispatch.native().new_consumer_identity()
     return replay.new_consumer()
 
 
@@ -301,6 +310,29 @@ def release_saved_read(
     """Release one registered reader retention after fresh trust acceptance;
     ``values`` and ``parameters`` restate the saved binding as for
     open_saved_read()."""
+    if _dispatch.claimed("api.execution"):
+        return _native_reply(
+            _native(
+                "release_saved_read",
+                workspace,
+                job,
+                generation,
+                checkpoint,
+                consumer,
+                operation,
+                expected_pin,
+                accepted_producer,
+                accepted_compatibility,
+                values,
+                scope,
+                extent,
+                purpose,
+                route,
+                batch_rows,
+                seconds,
+                parameters,
+            )
+        )
     named = _require(
         workspace,
         job,
