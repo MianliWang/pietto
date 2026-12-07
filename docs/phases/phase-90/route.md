@@ -644,8 +644,12 @@ Python 3.13 validation with the native checks whenever their inputs change
 (PL.138 (4)); the package checks at every landing, since each changes
 `src/` and L1, L3 and L5 change `pyproject.toml`; the generated and golden
 checks when their inputs change; and the full-corpus comparison on the
-host, with the Stage 2 pools paused. Natural CI owns the four platforms'
-`cargo test`. Before each Gate 2 the lead rebuilds the candidate on `main`
+host, with the Stage 2 pools paused, and from L3, on the qualified wheel
+that it builds, the SQLite campaign, the drivers' requalification, the
+execution cells, the execution and job crates' tests on the qualified
+ext4 and the server cells
+([Native validation](../../development.md#native-validation)). Natural CI
+owns the four platforms' `cargo test`. Before each Gate 2 the lead rebuilds the candidate on `main`
 from the series and one sandbox snapshot and runs the comparison again. A
 failed Gate 2 is repaired and run once more on the new tree; a failed
 natural CI is kept and repaired in a child, never rerun; a native failure
@@ -734,7 +738,7 @@ and the qualified identity on the release recipe's wheel (R3, R17).
 | R10 | Public exposure and size | `rust/` about 226 MB unpacked at `78e73021`, most of it fixtures; earlier scrubs found host paths | A privacy scan in every landing's Gate 2; fixtures land per landing | Lead | Each landing |
 | R11 | Ageing toolchain and crates | Rust 1.100.0 pinned, 1.100.1 eligible after 2026-12-11 | Upgrade only as its own step with the full corpus | Lead | — |
 | R12 | Validation-runner acceptance | L1 edits `ci.yml`, `ci/workloads.toml` and the CI scripts, which voids the VR2 Teach split until L1's natural CI reseals it | Record the native toolchain in the host's environment record; L1's Gate 2 on the host | Lead | L1 |
-| R13 | Gate 2 time and host load | A native wheel takes about 27.5 minutes on a loaded host and a corpus pass about 48 minutes; PL.138 (4) adds the native checks to every Gate 2 that changes `src/` or `rust/` | Pause the Stage 2 pools during each Gate 2; build under `cargo-slot`; `cargo test` stays with CI | Lead | Each landing |
+| R13 | Gate 2 time and host load | A native wheel takes about 27.5 minutes on a loaded host and a corpus pass about 48 minutes; PL.138 (4) adds the native checks to every Gate 2 that changes `src/` or `rust/` | Pause the Stage 2 pools during each Gate 2; build under `cargo-slot`; `cargo test` stays with CI but for the qualified tests of `pietto-execution` and `pietto-jobs`, which Gate 2 runs from L3 on the host's qualified ext4; from L3 the cells that share no slot run side by side, about two hours on a quiet host | Lead | Each landing |
 | R14 | Interop's landing | Answered (PL.138 (2)); 0015 not written; 0/21 until DuckDB | Write 0015 after `duckdbbump`; done: 0015 lands with L3, interop's 21 cells equal | Sandbox lane | L3 |
 | R15 | `postgres_adbc` | Answered (PL.138 (3)); the emulation removed, 225 of 225 cells equal through the real driver; `adbc_core`, `adbc_ffi` 0.25.0 and `libloading` 0.9.1 and the two loading sites to review; the native RECORD check stricter than Python | L3's review; RD-R-W9-42 registered; the pin and extras' wording on the `90-SW` sheet with r19's 3.1 | Lead | L3; L5 |
 | R16 | Registered differences accumulate | Masked: the 580 bundle cells, RG-0001 on `main` from L2 (PL.144 (3)), and the SQLite identity fields (PL.125 (1), PL.138 (8)); under owner answers: R-W9-35 (b) (PL.138 (1)), RD-R-W9-42 (PL.138 (3)), RD-R-W9-51 (PL.138 (9)), and the native TLS refusals, `VerifiedExport`'s object surface and the code identity's cases 1 and 2 (PL.143 (1)–(3)); registered in the sandbox but admitted by no owner answer: DuckDB's `python_*` settings (R-W9-32), the pyclass names and the `ManagedBatch` cast gap; the native answers after an edited install are aligned under R-W9-53, with no row; at L3 those three were aligned, the settings reaching no public input and the classes' surface left only as RG-SW-14, and L3 registers RD-R-W9-35, -42 and -51, RG-SW-13, RG-SW-14, RG-SW-23, RG-SW-23-MYSQL and RG-D-L3N2-2 and the R-REPAIR RG-L3MYSQLCA-1 (PL.143, PL.147) | One register on `main`, written by the lead, who adds on its own only masked identity-field rows, PL.109 (5)'s registered repairs and rows a Gate 1 row or its holding default admits (R-CPY, R-LAG); any other row goes to the owner, as PL.138 (9) did, or is aligned before the landing that carries it; its delta listed in each review | Lead; owner | Each landing; L3 for the sandbox's rows |

@@ -126,6 +126,7 @@ rehearsal 47615850056为2.7对3.1分钟，也是wheel更晚；拓扑6起per-push
 coverage与health的job清单都不变，history的成本仍完整可比。估计（不是实测）：按47622727457各job的实测时长回放，这5个job与其余job同时起跑，
 wall仍为18.0分钟，由`Runtime 3.12 / general-runtime-2`、`Python 3.12`与aggregate定，同时运行至多39个job；这5个job在run开始后4.7分钟内结束（实测为16.6分钟），
 距aggregate起跑的余量由0.6分钟变为约12.5分钟。
+L3起拓扑仍为6，job数不变：重的差分测试随L3进入，四个`Native / tests <平台>`以`opt-level` 1构建而不拆分（每平台拆成三组会使同时想起跑的job超过约40个并发，缓存涨到约三倍，超过仓库10GB的上限）。lanes预测改`rust/`的push为23–30分钟（L3第一次冷跑45分钟，由macOS的测试定）；owner接受这类push超过20分钟，等L5实测合并后的拓扑（SW-05）再定，其余push预计靠手段viii守在约20分钟，待L3之后第一次不改`rust/`的push实测（owner 2026-12-07，[PL.148](../decisions.md) (3)，即本治理要求的单独拓扑授权）。
 
 ## managed locality与观察
 
