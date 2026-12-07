@@ -77,7 +77,9 @@ def test_interop_imports_only_the_public_batch_and_nothing_upstream_imports_it()
 
     package = ROOT / "src/pietto/interop"
     inside = set().union(*(imported(path) for path in package.glob("*.py")))
+    # pietto: _dispatch, which routes api.interop to the extension.
     assert {n for n in inside if n.startswith("pietto")} == {
+        "pietto",
         "pietto.execution",
         "pietto.interop",
     }

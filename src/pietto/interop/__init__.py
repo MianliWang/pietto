@@ -51,6 +51,13 @@ __all__ = [
 ]
 
 
+def _native():
+    """The extension when this build claims api.interop (PL.138 (2)), else None."""
+    from pietto import _dispatch
+
+    return _dispatch.native() if _dispatch.claimed("api.interop") else None
+
+
 def to_pandas(batch: ResultBatch) -> pandas.DataFrame:
     """A DataFrame with one column per field, in field order, each of dtype
     ``pandas.ArrowDtype`` of the field's exact Arrow type, a UUID as
@@ -62,6 +69,9 @@ def to_pandas(batch: ResultBatch) -> pandas.DataFrame:
     nested UUID as 16 bytes too; any other field, and a repeated field label,
     is refused.
     """
+    native = _native()
+    if native is not None:
+        return native.to_pandas(batch)
     name = "to_pandas"
     common.check_batch(name, batch)
     pa, data = common.read(batch)
@@ -84,6 +94,9 @@ def to_polars(batch: ResultBatch) -> polars.DataFrame:
     field label are refused, and any other output dtype than the mapped one is
     refused, never cast.
     """
+    native = _native()
+    if native is not None:
+        return native.to_polars(batch)
     name = "to_polars"
     common.check_batch(name, batch)
     pa, data = common.read(batch)
@@ -99,6 +112,9 @@ def to_numpy(batch: ResultBatch, column: int) -> numpy.ndarray:
     """An owned, writable copy of one non-nullable Int or Bool field, or one
     Float field with NaN for each null, of shape ``(num_rows,)`` and the
     field's exact width."""
+    native = _native()
+    if native is not None:
+        return native.to_numpy(batch, column)
     name = "to_numpy"
     common.check_batch(name, batch)
     common.check_ordinal(name, "column", column)
@@ -127,6 +143,9 @@ def to_scipy_csr(
     Each dimension of ``shape`` lies between 0 and 4096; a negative,
     out-of-shape or repeated coordinate is refused.
     """
+    native = _native()
+    if native is not None:
+        return native.to_scipy_csr(batch, row, column, value, shape)
     name = "to_scipy_csr"
     common.check_batch(name, batch)
     for parameter, ordinal in (("row", row), ("column", column), ("value", value)):
@@ -178,6 +197,9 @@ def plot_line(
     """One Line2D on the caller's Axes, through ``ax.plot``, from two Float
     fields or Int fields whose values lie within ±2**53, nullable or not; a
     null is drawn as NaN."""
+    native = _native()
+    if native is not None:
+        return native.plot_line(batch, x, y, ax)
     data = _plotted("plot_line", batch, x, y, ax)
     from pietto.interop import _matplotlib
 
@@ -189,6 +211,9 @@ def plot_scatter(
 ) -> matplotlib.collections.PathCollection:
     """One PathCollection on the caller's Axes, through ``ax.scatter``, from
     the fields plot_line admits."""
+    native = _native()
+    if native is not None:
+        return native.plot_scatter(batch, x, y, ax)
     data = _plotted("plot_scatter", batch, x, y, ax)
     from pietto.interop import _matplotlib
 

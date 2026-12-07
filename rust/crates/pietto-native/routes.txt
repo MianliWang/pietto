@@ -2,6 +2,7 @@
 # A key goes live only when its corpus family is 100% equal on the native build.
 api.compiler
 api.execution
+api.interop
 api.lsp
 file.check
 file.emit-sql.mysql
