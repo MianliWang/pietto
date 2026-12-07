@@ -22,11 +22,15 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from typing import Any
 
+import pytest
+
+import _pietto_execution_duckdb as duckdb_query
 import _pietto_project_explain_runtime as explain_runtime
 import _pietto_sql_emission as emission
 import pietto
-from pietto import _dispatch, cli, compiler
+from pietto import _dispatch, cli, compiler, execution, interop
 
 PACKAGE = Path(_dispatch.__file__).resolve().parent
 ROOT = Path(__file__).resolve().parents[1]
@@ -250,12 +254,15 @@ def _entries(tmp_path: Path) -> dict[str, list[str]]:
 def test_each_claimed_key_runs_the_installed_implementation(tmp_path, monkeypatch):
     """Each route key this tree's build claims, reached once through its public
     entry (the CLI, the compile API, `pietto lsp` reading descriptor 0 in a
-    child), runs native on a native install and Python on a pure one: no claimed
-    key falls back (the activity witness)."""
+    child, `pietto.execution`'s compile_query and create_workspace, an interop
+    conversion's batch check), runs native on a native install and Python on a
+    pure one: no claimed key falls back (the activity witness)."""
     entries = _entries(tmp_path)
-    assert ROUTES <= {*entries, "api.compiler", "api.lsp"}, (
-        "a claimed key has no witness"
-    )
+    public = {
+        *("api.compiler", "api.lsp", "api.execution", "api.interop"),
+        "project.emit.bundle",
+    }
+    assert ROUTES <= {*entries, *public}, "a claimed key has no witness"
     trace: list[tuple[str, str]] = []
     monkeypatch.setattr(_dispatch, "_TRACE", trace)
     for arguments in entries.values():
@@ -270,6 +277,14 @@ def test_each_claimed_key_runs_the_installed_implementation(tmp_path, monkeypatc
         dialect="postgres",
         emission_contract="contract.json",
     )
+    duckdb_query.compiled(tmp_path / "bundle")
+    # Arguments the signatures do not admit, refused at run time: no budget
+    # (before any file opens, on every storage profile) and no batch.
+    absent: Any = None
+    with pytest.raises(execution.RequestRejected, match="PUBLIC_WORKSPACE_BUDGET"):
+        execution.create_workspace(tmp_path / "workspace", budget_bytes=absent)
+    with pytest.raises(TypeError, match="^to_numpy: batch must be"):
+        interop.to_numpy(absent, 0)
     assert _dispatch.witness_failures() == []
     child = subprocess.run(
         [

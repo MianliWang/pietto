@@ -64,7 +64,11 @@ def live_refinement(project, name, *, kind="table", parameters=None):
     from pietto._project.project_public_r2_proposal import retained_requirements
     from pietto._project.project_refinement import _prepare_refinement
 
-    query = execution.compile_query(
+    from _pietto_cli_python_route import on_python
+
+    # Python's refinement takes Python's template.
+    query = on_python(
+        execution.compile_query,
         project,
         module="main.pietto",
         kind=kind,

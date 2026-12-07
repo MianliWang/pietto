@@ -37,8 +37,11 @@ from pietto._project import project_public_execution as composition
 from pietto._project.project_result_contract import ResultError
 from pietto.execution import _handle
 from pietto._project.project_sql_emission_cli import run_project_emit_sql
+from _pietto_cli_python_route import on_python, python_route
 
 ROOT = Path(__file__).resolve().parents[1]
+# The parent's Pietto: a child runs its implementation, pure or native.
+LIBRARY = Path(execution.__file__).resolve().parents[2]
 PASSWORD = "pw-5f1c9e-never-shown"
 HOST_MARKER = "db-7d24-host.invalid"
 PREMISE = execution.PostgresDeploymentPremise(schemas=("fixture", "pg_catalog"))
@@ -129,6 +132,12 @@ def query(example):
         dialect="postgres",
         emission_contract="contract.json",
     )
+
+
+@pytest.fixture(scope="module")
+def python_query(example):
+    """`query` built on Python's route, for the tests pinned to it."""
+    return on_python(query, example)
 
 
 @pytest.fixture
@@ -253,7 +262,7 @@ def test_import_compile_and_unopened_execute_load_no_driver_and_connect_nowhere(
             "-B",
             "-c",
             IMPORT_CHILD,
-            str(ROOT / "src"),
+            str(LIBRARY),
             str(example),
             str(sentinel.port),
         ],
@@ -328,7 +337,7 @@ def test_import_loads_only_access_and_direct_execution_loads_no_job_module(
             "-B",
             "-c",
             JOB_CHILD,
-            str(ROOT / "src"),
+            str(LIBRARY),
             str(example),
             str(sentinel.port),
             str(tmp_path / "workspace"),
@@ -571,6 +580,8 @@ def test_a_parameterized_query_compiles_and_names_its_parameters(since):
 
 
 def test_execute_binds_parameters_by_name_without_any_io(since, monkeypatch):
+    python_route(monkeypatch)
+
     def forbidden(*arguments, **keywords):
         raise AssertionError("an unopened attempt reached the driver")
 
@@ -754,6 +765,8 @@ def test_window_parameters_compile_and_bind_their_count_interval(
 ):
     """A window count binds only inside the PostgreSQL int4 interval of its
     role; every check runs in execute() before any connection."""
+
+    python_route(monkeypatch)
 
     def forbidden(*arguments, **keywords):
         raise AssertionError("an unopened attempt reached the driver")
@@ -950,9 +963,13 @@ REQUEST_CASES: dict[str, tuple[dict[str, Any], str, str]] = {
 
 
 @pytest.mark.parametrize("case", sorted(REQUEST_CASES))
-def test_execute_refuses_each_invalid_input_before_any_io(query, monkeypatch, case):
+def test_execute_refuses_each_invalid_input_before_any_io(
+    python_query, monkeypatch, case
+):
     """G03: every refusal comes from execute() itself; nothing connects, no
     default is substituted and SQL text is never a query."""
+    python_route(monkeypatch)
+    query = python_query
     change, code, detail = REQUEST_CASES[case]
 
     def forbidden(*arguments, **keywords):
@@ -1099,9 +1116,13 @@ def test_refused_environment_is_named_before_the_driver_loads(query, clean, name
     assert outcome.primary == error.failure and handle.closed
 
 
-def test_selecting_the_psycopg_wait_function_is_accepted(query, clean):
+def test_selecting_the_psycopg_wait_function_is_accepted(
+    python_query, clean, monkeypatch
+):
     """PSYCOPG_WAIT_FUNC only selects psycopg's I/O wait implementation; the
     attempt goes on to load the pinned driver."""
+    python_route(monkeypatch)
+    query = python_query
     reached = []
 
     def driver():
@@ -1146,8 +1167,11 @@ def test_missing_arrow_is_refused_before_the_query_reaches_the_server(
     ),
 )
 def test_a_missing_or_unpinned_driver_is_refused_without_fallback(
-    query, clean, word, code
+    python_query, clean, word, code, monkeypatch
 ):
+    python_route(monkeypatch)
+    query = python_query
+
     def refuse():
         raise ex.ExecutionError(word)
 
@@ -1299,7 +1323,7 @@ def test_a_non_binary_psycopg_implementation_is_refused_before_the_import(
     any implementation but binary would load a system libpq (the pure Python
     one searches for it with ldconfig); the attempt is refused first."""
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", IMPL_CHILD, str(ROOT / "src"), str(example)],
+        [sys.executable, "-I", "-B", "-c", IMPL_CHILD, str(LIBRARY), str(example)],
         capture_output=True,
         text=True,
         cwd=tmp_path,
@@ -1451,8 +1475,10 @@ def test_psycopg_itself_hands_those_implementations_the_password(
 
 
 def test_a_loaded_psycopg_c_without_a_spec_has_the_driver_refusal(
-    query, clean, sentinel
+    python_query, clean, sentinel, monkeypatch
 ):
+    python_route(monkeypatch)
+    query = python_query
     clean.setitem(sys.modules, "psycopg_c", ModuleType("psycopg_c"))
     error = _attempt(query, access(sentinel.port))
     assert (error.code, error.detail) == ("PIE-R2002", "POSTGRES_DRIVER_LIBRARY")
@@ -1478,12 +1504,14 @@ def _attempt(query, connection):
 
 @pytest.mark.parametrize("method", ("trust", "password", "md5", "gss", "sspi"))
 def test_only_scram_reaches_authentication_and_no_password_is_sent(
-    query, clean, method
+    python_query, clean, method, monkeypatch
 ):
     """Trust item 1b: whatever method the server asks for other than
     SCRAM-SHA-256, libpq gives up before answering, so no password, hash or
     token leaves the client, and the error explains how to create a SCRAM
     password role over TCP."""
+    python_route(monkeypatch)
+    query = python_query
     _connecting(clean)
     with api.PostgresStub(auth=method) as stub:
         error = _attempt(query, access(stub.port))
@@ -1507,11 +1535,15 @@ def test_only_scram_reaches_authentication_and_no_password_is_sent(
         "app' host='/tmp",
     ),
 )
-def test_connection_text_in_a_field_stays_one_literal_value(query, clean, database):
+def test_connection_text_in_a_field_stays_one_literal_value(
+    python_query, clean, database, monkeypatch
+):
     """S01 inventory: libpq can read a database name as a connection string.
     The route's fields reach the server as literal values, so text such as
     options=, host= or a URI changes neither the host, the options nor the
     authentication rules."""
+    python_route(monkeypatch)
+    query = python_query
     _connecting(clean)
     with api.PostgresStub(auth="password") as stub:
         error = _attempt(
@@ -1548,10 +1580,14 @@ def test_the_stub_sees_a_password_that_an_unpinned_client_sends():
 HOME_FILES = ("root.crt", "root.crl", "postgresql.crt", "postgresql.key")
 
 
-def test_require_encrypts_without_reading_home_certificates(query, clean, tmp_path):
+def test_require_encrypts_without_reading_home_certificates(
+    python_query, clean, tmp_path, monkeypatch
+):
     """Trust item 1: `require` asks for TLS but names no CA, CRL, certificate
     or key, so libpq never opens ~/.postgresql even when the files exist; the
     unpinned control does open root.crt."""
+    python_route(monkeypatch)
+    query = python_query
     import psycopg
 
     _connecting(clean)
@@ -1581,7 +1617,9 @@ def test_require_encrypts_without_reading_home_certificates(query, clean, tmp_pa
         assert "root.crt" in watch.opened()
 
 
-def test_require_never_continues_without_tls(query, clean):
+def test_require_never_continues_without_tls(python_query, clean, monkeypatch):
+    python_route(monkeypatch)
+    query = python_query
     _connecting(clean)
     with api.PostgresStub(ssl=b"N") as stub:
         error = _attempt(query, access(stub.port, sslmode="require"))
@@ -1590,10 +1628,14 @@ def test_require_never_continues_without_tls(query, clean):
     assert error.code == "PIE-R2004"
 
 
-def test_a_gssapi_request_reads_no_kerberos_input(query, clean, tmp_path):
+def test_a_gssapi_request_reads_no_kerberos_input(
+    python_query, clean, tmp_path, monkeypatch
+):
     """Trust item 1b: asked for GSSAPI, the pinned client opens neither the
     Kerberos configuration nor the credential cache; the unpinned control
     opens both."""
+    python_route(monkeypatch)
+    query = python_query
     import psycopg
 
     _connecting(clean)
@@ -1660,11 +1702,15 @@ SESSION = (
 )
 
 
-def test_the_connection_carries_the_explicit_profile_only(query, clean):
+def test_the_connection_carries_the_explicit_profile_only(
+    python_query, clean, monkeypatch
+):
     """The exact options handed to libpq: the caller's access, TLS files under
     the null device, SCRAM-SHA-256 only and bound to the TLS channel, no GSS
     encryption, no client certificate and no password file; on the loopback
     `disable` exception nothing can be bound and the binding is off."""
+    python_route(monkeypatch)
+    query = python_query
     error, seen = _profile(
         query, clean, access(6543, host=HOST_MARKER, sslmode="require")
     )
@@ -1726,7 +1772,7 @@ def tls(tmp_path_factory):
     ),
 )
 def test_a_caller_ca_verifies_the_chain_and_the_host_name(
-    query, clean, tls, certificate, ca, reached
+    python_query, clean, tls, certificate, ca, reached, monkeypatch
 ):
     """With `ca_file` the pinned libpq sends the startup message, and so
     anything after it, only to a server whose certificate chains to that CA
@@ -1735,6 +1781,8 @@ def test_a_caller_ca_verifies_the_chain_and_the_host_name(
     name; a DNS SAN does not). A wrong CA, another name or a missing file stop
     it after the TLS handshake. Without `ca_file`, `require` still accepts any
     certificate."""
+    python_route(monkeypatch)
+    query = python_query
     _connecting(clean)
     ca_file = None if ca is None else str(tls.get(ca, tls["ca"].with_name(ca)))
     with api.PostgresStub(ssl=b"S", tls=api.server_tls(tls, certificate)) as stub:
@@ -1744,10 +1792,12 @@ def test_a_caller_ca_verifies_the_chain_and_the_host_name(
     assert any(e[0] == "startup" for e in stub.events) is reached, stub.events
 
 
-def test_a_driver_error_alone_is_a_connection_failure(query, clean):
+def test_a_driver_error_alone_is_a_connection_failure(python_query, clean, monkeypatch):
     """Before a session exists only the driver's own exception is PIE-R2004;
     any other exception there is unclassified (PIE-R3999), never advice about
     SCRAM or pg_hba.conf."""
+    python_route(monkeypatch)
+    query = python_query
     import psycopg
 
     assert pg.driver_error(psycopg.OperationalError("refused"))
@@ -1770,11 +1820,13 @@ def test_a_driver_error_alone_is_a_connection_failure(query, clean):
 
 @pytest.mark.parametrize("missing", (False, True))
 def test_a_null_device_that_is_not_one_is_refused_before_connecting(
-    query, clean, missing
+    python_query, clean, missing, monkeypatch
 ):
     """The TLS file options name children of /dev/null; if that is not the
     null character device, the attempt is refused before connecting under a
     detail that names it, not the refused-variable advice of PIE-R2003."""
+    python_route(monkeypatch)
+    query = python_query
     import stat as modes
 
     _connecting(clean)
@@ -1992,11 +2044,15 @@ def _private_outcome(owner):
 
 
 @pytest.mark.parametrize("seconds,limit", ((60, 10000), (20, 10000), (4, 4000)))
-def test_each_statement_is_limited_to_exactly_10_seconds(query, clean, seconds, limit):
+def test_each_statement_is_limited_to_exactly_10_seconds(
+    python_query, clean, seconds, limit, monkeypatch
+):
     """The 10 second statement limit is Pietto's own: the session starts with
     statement_timeout 10000 ms, and the statement of a query or of a refined
     page sets it again right before it is submitted, never above 10000 ms and
     never above what is left of a shorter deadline."""
+    python_route(monkeypatch)
+    query = python_query
     _error, seen = _profile(
         query, clean, access(), execution.ExecutionLimits(seconds=seconds)
     )
@@ -2304,8 +2360,9 @@ def test_a_server_state_during_a_nested_fetch_keeps_its_exception():
     assert caught.value is failure
 
 
-def test_cancel_after_empty_fetch_before_eof_claim_never_commits():
+def test_cancel_after_empty_fetch_before_eof_claim_never_commits(monkeypatch):
     """The terminal winner is checked again after an empty read becomes known."""
+    python_route(monkeypatch)
     log: list[str] = []
     entered = threading.Event()
     release = threading.Event()
@@ -2416,6 +2473,7 @@ def test_locally_elapsed_deadline_claims_deadline_without_requesting_cancel(
     monkeypatch,
 ):
     """Clock expiry is a deadline terminal even when no timer ever requested I/O."""
+    python_route(monkeypatch)
     log: list[str] = []
     owner = _terminal_owner(
         cursor=_CleanupStep(log, "statement_close"), connection=_CleanupConnection(log)
@@ -2610,7 +2668,9 @@ def test_manual_and_deadline_controls_keep_separate_immutable_winners():
     )
 
 
-def test_a_server_other_than_18_6_is_refused(query, clean):
+def test_a_server_other_than_18_6_is_refused(python_query, clean, monkeypatch):
+    python_route(monkeypatch)
+    query = python_query
     closed = []
     connection = SimpleNamespace(
         info=SimpleNamespace(server_version=180005, backend_pid=41),
@@ -2786,7 +2846,11 @@ def _stubbed(query, monkeypatch, steps, **options):
     return handle, owner
 
 
-def test_manual_cancel_is_the_only_cross_thread_handle_control(query, monkeypatch):
+def test_manual_cancel_is_the_only_cross_thread_handle_control(
+    python_query, monkeypatch
+):
+    python_route(monkeypatch)
+    query = python_query
     handle, owner = _stubbed(query, monkeypatch, [StubBatch(), "eof"])
     assert handle.cancel() is None
     outcome = handle.outcome
@@ -2798,7 +2862,9 @@ def test_manual_cancel_is_the_only_cross_thread_handle_control(query, monkeypatc
     assert handle.cancel() is None and handle.outcome == outcome
 
 
-def test_reading_to_the_end_commits_and_completes(query, monkeypatch):
+def test_reading_to_the_end_commits_and_completes(python_query, monkeypatch):
+    python_route(monkeypatch)
+    query = python_query
     handle, owner = _stubbed(query, monkeypatch, [StubBatch(), StubBatch(3), "eof"])
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -2813,7 +2879,9 @@ def test_reading_to_the_end_commits_and_completes(query, monkeypatch):
     assert caught == []
 
 
-def test_outcomes_name_complete_stopped_failed_and_deadline(query, monkeypatch):
+def test_outcomes_name_complete_stopped_failed_and_deadline(python_query, monkeypatch):
+    python_route(monkeypatch)
+    query = python_query
     complete, _ = _stubbed(query, monkeypatch, [StubBatch(), "eof"])
     assert complete.outcome.end == "NOT_STARTED"
     with complete:
@@ -2864,7 +2932,9 @@ def test_outcomes_name_complete_stopped_failed_and_deadline(query, monkeypatch):
     assert (expired.value.code, late.outcome.end) == ("PIE-R3001", "DEADLINE")
 
 
-def test_caller_exceptions_pass_through_and_are_recorded(query, monkeypatch):
+def test_caller_exceptions_pass_through_and_are_recorded(python_query, monkeypatch):
+    python_route(monkeypatch)
+    query = python_query
     handle, _ = _stubbed(query, monkeypatch, [StubBatch(), "eof"])
     mine = ValueError("the caller's own error")
     with pytest.raises(ValueError) as raised:
@@ -2887,9 +2957,13 @@ def test_caller_exceptions_pass_through_and_are_recorded(query, monkeypatch):
     assert primary is not None and primary.code == "PIE-R3008"
 
 
-def test_a_terminal_outcome_does_not_change_after_the_attempt_ended(query, monkeypatch):
+def test_a_terminal_outcome_does_not_change_after_the_attempt_ended(
+    python_query, monkeypatch
+):
     """An exception raised in the with block after the attempt was read to the
     end, or after close(), passes through and leaves the outcome as reached."""
+    python_route(monkeypatch)
+    query = python_query
     complete, owner = _stubbed(query, monkeypatch, [StubBatch(), "eof"])
     mine = ValueError("raised after the end")
     seen: list[execution.Outcome] = []
@@ -2926,11 +3000,13 @@ def test_a_terminal_outcome_does_not_change_after_the_attempt_ended(query, monke
 
 
 def test_a_finalization_failure_keeps_the_identity_the_owner_recorded(
-    query, monkeypatch
+    python_query, monkeypatch
 ):
     """PIE-R3006: a COMMIT failing at the end of the result and a ROLLBACK
     failing in close() report the same failure, with the phase, SQLSTATE and
     driver class the owner recorded, not the owner's finalization wrapper."""
+    python_route(monkeypatch)
+    query = python_query
     record = ex.ExecutionFailure("transaction", "SerializationFailure", "40001")
     expected = execution.Failure(
         "PIE-R3006",
@@ -2970,12 +3046,14 @@ def test_a_finalization_failure_keeps_the_identity_the_owner_recorded(
     )
 
 
-def test_cleanup_failures_follow_the_primary_in_their_order(query, monkeypatch):
+def test_cleanup_failures_follow_the_primary_in_their_order(python_query, monkeypatch):
     """PIE-R5001: cleanup steps that fail after the primary are listed in the
     order they failed and never replace it. A cleanup failure after the
     result was read to the end and COMMIT acknowledged ends the attempt
     FAILED with PIE-R3006 in phase finalization; in close() before the end
     the same failure leaves STOPPED_EARLY without a primary."""
+    python_route(monkeypatch)
+    query = python_query
     steps = ("statement_close", "connection_close")
     failing, _ = _stubbed(
         query,
@@ -3038,9 +3116,13 @@ def test_cleanup_failures_follow_the_primary_in_their_order(query, monkeypatch):
     ]
 
 
-def test_a_deadline_found_before_its_timer_fired_ends_as_deadline(query, monkeypatch):
+def test_a_deadline_found_before_its_timer_fired_ends_as_deadline(
+    python_query, monkeypatch
+):
     """A check that finds the deadline passed (PIE-R3001) before the timer set
     the owner's flag still ends the attempt as DEADLINE."""
+    python_route(monkeypatch)
+    query = python_query
     handle, owner = _stubbed(query, monkeypatch, [TimeoutError("EXECUTION_DEADLINE")])
     with pytest.raises(execution.AttemptFailed) as expired:
         list(handle)
@@ -3053,7 +3135,9 @@ def test_a_deadline_found_before_its_timer_fired_ends_as_deadline(query, monkeyp
     )
 
 
-def test_a_handle_runs_its_attempt_once(query, monkeypatch):
+def test_a_handle_runs_its_attempt_once(python_query, monkeypatch):
+    python_route(monkeypatch)
+    query = python_query
     handle, owner = _stubbed(query, monkeypatch, [StubBatch(), "eof"])
     with handle:
         list(handle)
@@ -3068,9 +3152,11 @@ def test_a_handle_runs_its_attempt_once(query, monkeypatch):
     assert handle.outcome == before and owner.calls == ["open", "finish"]
 
 
-def test_a_dropped_open_handle_warns_and_does_no_io(query, monkeypatch):
+def test_a_dropped_open_handle_warns_and_does_no_io(python_query, monkeypatch):
     """G05: garbage-collecting an open handle issues PIE-R5002 with the
     DROPPED snapshot and does not close, cancel or contact anything."""
+    python_route(monkeypatch)
+    query = python_query
     handle, owner = _stubbed(query, monkeypatch, [StubBatch(), "eof"])
     handle.__enter__()
     attempt = handle.attempt
@@ -3087,7 +3173,9 @@ def test_a_dropped_open_handle_warns_and_does_no_io(query, monkeypatch):
     assert owner.calls == ["open"]
 
 
-def test_unopened_and_closed_handles_drop_silently(query, monkeypatch):
+def test_unopened_and_closed_handles_drop_silently(python_query, monkeypatch):
+    python_route(monkeypatch)
+    query = python_query
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         unopened, _ = _stubbed(query, monkeypatch, [StubBatch(), "eof"])
@@ -3099,7 +3187,9 @@ def test_unopened_and_closed_handles_drop_silently(query, monkeypatch):
     assert [w for w in caught if isinstance(w.message, ResourceWarning)] == []
 
 
-def test_a_batch_is_exported_until_it_is_closed(query, monkeypatch):
+def test_a_batch_is_exported_until_it_is_closed(python_query, monkeypatch):
+    python_route(monkeypatch)
+    query = python_query
     handle, _ = _stubbed(
         query, monkeypatch, [StubBatch(), StubBatch(fail="INTEROP_REQUEST"), "eof"]
     )

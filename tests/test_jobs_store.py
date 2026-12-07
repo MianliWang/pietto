@@ -32,6 +32,7 @@ from pietto._project.project_execution_template import (
 )
 from _pietto_jobs_store_verification import verify_store
 from pietto._project.project_job_workspace import JobStoreError
+from _pietto_cli_python_route import python_route
 
 
 @pytest.fixture(scope="module")
@@ -175,7 +176,9 @@ def test_typed_vectors_round_trip_a_b_a_with_fresh_bindings(built, tmp_path, see
 
 def test_nested_generation_description_preserves_order_meaning_and_bundle_identity(
     tmp_path,
+    monkeypatch,
 ):
+    python_route(monkeypatch)
     import shutil
 
     import _pietto_execution_api as api

@@ -28,6 +28,7 @@ from pietto._project.project_guard_runtime import (
 from pietto._project.project_guard_preparation import prepare_guarded_output
 from pietto._project.project_refinement import prepare_refinement, TieRefinement
 from pietto._project.project_refinement_enumeration import prepare_refined_execution
+from _pietto_cli_python_route import python_route
 
 
 def access():
@@ -129,11 +130,14 @@ def test_compiled_adbc_uses_its_fresh_route_bound_premise(artifact):
     assert row_request.postgres_deployment is rows
 
 
-def test_guard_and_page_statements_send_each_parameter_with_its_type(tmp_path):
+def test_guard_and_page_statements_send_each_parameter_with_its_type(
+    tmp_path, monkeypatch
+):
     """Each `$n` of a guard statement and of a refinement page of a query with
     parameters has its declared type, also for a NULL; controls are Int, the
     statement time of a page that reads `now()` is Timestamp text, and any
     other domain is refused."""
+    python_route(monkeypatch)
     from types import SimpleNamespace
 
     from _pietto_execution_refinement import (

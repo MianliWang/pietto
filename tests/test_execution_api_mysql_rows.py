@@ -12,6 +12,7 @@ import _pietto_execution_api as api
 import pietto.execution as execution
 from pietto._project import project_execution as ex
 from pietto._project import project_public_execution as composition
+from _pietto_cli_python_route import on_python, python_route
 
 
 PASSWORD = "pw-mysql-never-shown"
@@ -23,7 +24,9 @@ PREMISE = execution.MySQLDeploymentPremise(schemas=("fixture",))
 
 @pytest.fixture(scope="module")
 def query(tmp_path_factory):
-    postgres = execution.compile_query(
+    # Forged from Python's template: its tests observe Python's route.
+    postgres = on_python(
+        execution.compile_query,
         api.write_example(tmp_path_factory.mktemp("execution-mysql-public")),
         module="main.pietto",
         kind="table",
@@ -50,6 +53,7 @@ def test_mysql_access_and_premise_redact_and_refuse_copy():
 def test_mysql_route_dispatches_one_private_owner_with_fixed_profile(
     query, monkeypatch
 ):
+    python_route(monkeypatch)
     captured = {}
     owner = SimpleNamespace(attempt="mysql-attempt")
 
@@ -104,6 +108,7 @@ def test_mysql_route_dispatches_one_private_owner_with_fixed_profile(
 
 @pytest.mark.parametrize("host", ("/run/mysql", "@mysql", "one,two"))
 def test_mysql_host_forms_are_refused_before_the_bridge(query, monkeypatch, host):
+    python_route(monkeypatch)
     monkeypatch.setattr(
         composition,
         "prepare_mysql_attempt",
@@ -124,6 +129,8 @@ def test_mysql_host_forms_are_refused_before_the_bridge(query, monkeypatch, host
 def test_mysql_non_string_host_reaches_private_access_validation(
     query, monkeypatch, host
 ):
+    python_route(monkeypatch)
+
     def refuse(*args, **kwargs):
         raise ex.ExecutionError("EXECUTION_ACCESS")
 
@@ -159,6 +166,8 @@ def test_mysql_ambient_refusal_precedes_private_owner_import(monkeypatch):
 
 
 def test_mysql_ambient_refusal_uses_the_existing_public_code(query, monkeypatch):
+    python_route(monkeypatch)
+
     def refuse(*args, **kwargs):
         raise ex.ExecutionError("EXECUTION_AMBIENT_CONNECTION_PROFILE")
 
@@ -173,11 +182,14 @@ def test_mysql_ambient_refusal_uses_the_existing_public_code(query, monkeypatch)
 
 @pytest.fixture(scope="module")
 def parameterized(tmp_path_factory):
+    return _parameterized(tmp_path_factory.mktemp("execution-mysql-parameters"))
+
+
+def _parameterized(project):
     """A MySQL query that declares parameters, compiled from its own contract."""
     import _pietto_sql_emission as probe
 
     item = probe.fixture("mysql", "Q_query_parameters", "preserve")
-    project = tmp_path_factory.mktemp("execution-mysql-parameters")
     (project / "pietto.toml").write_text(probe.CONFIG, encoding="utf-8")
     (project / "main.pietto").write_text(item["source"], encoding="utf-8")
     (project / "contract.json").write_text(item["contract"], encoding="utf-8")
@@ -195,11 +207,13 @@ class Submitted(Exception):
     """Stops a statement at the driver's execute call."""
 
 
-def test_mysql_route_binds_parameters_with_one_marker_per_read(parameterized):
+def test_mysql_route_binds_parameters_with_one_marker_per_read(tmp_path, monkeypatch):
     """MySQL sends one `?` per read: `low` twice, `label` once, in rendering
     order, with the template's exact SQL for every binding, and the reader
     prepares that SQL and executes it with those values (a NULL included)
     up to the driver."""
+    python_route(monkeypatch)
+    parameterized = _parameterized(tmp_path)
     assert parameterized.dialect == "mysql"
     assert parameterized.parameters == (("low", "Int", False), ("label", "Text", True))
     template = parameterized._template.artifact.rendered.sql
@@ -291,9 +305,10 @@ def test_mysql_route_refuses_each_parameter_input_before_the_owner(
     assert (refused.value.code, refused.value.detail) == (code, detail)
 
 
-def test_mysql_refuses_a_zero_source_values_query_before_connect(tmp_path):
+def test_mysql_refuses_a_zero_source_values_query_before_connect(tmp_path, monkeypatch):
     """No non-vacuous MySQL qualification exists for a statement without a
     physical relation, so the compiled route is refused before any socket."""
+    python_route(monkeypatch)
     import json
 
     project = api.write_example(tmp_path)

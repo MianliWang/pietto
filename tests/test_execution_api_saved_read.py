@@ -11,6 +11,7 @@ import pytest
 import pietto.execution as execution
 from pietto._project import project_job_workspace as private_workspace
 from _pietto_jobs_public_cases import completed_saved_result
+from _pietto_cli_python_route import python_route
 
 
 def _workspace():
@@ -153,7 +154,9 @@ def test_saved_read_surface_keeps_workspace_and_operations_opaque():
     assert consumer.startswith("csm-") and "workspace" not in repr(_workspace())
 
 
-def test_saved_read_close_projects_a_failure_and_allows_retry():
+def test_saved_read_close_projects_a_failure_and_allows_retry(monkeypatch):
+    python_route(monkeypatch)
+
     class Closer:
         def __init__(self, secret=None):
             self.calls, self.secret = 0, secret
@@ -180,6 +183,7 @@ def test_saved_read_close_projects_a_failure_and_allows_retry():
 
 
 def test_r1_defers_arrow_binding_until_the_first_batch(tmp_path, monkeypatch):
+    python_route(monkeypatch)
     case = completed_saved_result(tmp_path, monkeypatch)
     if case is None:
         return
@@ -210,6 +214,7 @@ def test_r1_defers_arrow_binding_until_the_first_batch(tmp_path, monkeypatch):
 def test_r1_real_checkpoint_requires_ack_and_reissues_unacknowledged_extent(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     case = completed_saved_result(tmp_path, monkeypatch)
     if case is None:
         return
@@ -286,6 +291,7 @@ def test_r1_fresh_acceptance_projects_wrong_trust_or_values(
 
 
 def test_r1_never_registers_or_reopens_a_released_consumer(tmp_path, monkeypatch):
+    python_route(monkeypatch)
     case = completed_saved_result(tmp_path, monkeypatch)
     if case is None:
         return
@@ -331,6 +337,7 @@ def test_r1_never_registers_or_reopens_a_released_consumer(tmp_path, monkeypatch
 def test_r1_projects_conflicting_operation_and_missing_saved_chunk(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     case = completed_saved_result(tmp_path, monkeypatch)
     if case is None:
         return

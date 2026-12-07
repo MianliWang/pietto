@@ -487,6 +487,7 @@ def test_a_verified_emission_needs_no_execution_template(
 ) -> None:
     """Stub: template preparation overflows, so compile_query refuses with
     PIE-R1004, while compile_sql still returns the VERIFIED command bytes."""
+    python_route(monkeypatch)
     root, _ = project(tmp_path, "postgres")
     values = single("postgres")
 

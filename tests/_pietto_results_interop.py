@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from datetime import date, datetime
@@ -559,11 +560,18 @@ def fixtures(root):
 
 
 def batch(binding, rows):
-    """A real ResultBatch: the owner's managed batch through the private _batch."""
+    """A real ResultBatch: the owner's managed batch through the private _batch,
+    remade as the extension's batch of the same rows where api.execution runs
+    native (pietto.execution.ResultBatch is then the extension's class)."""
+    from pietto import _dispatch
     from pietto._project.project_arrow_interop import build_managed_batch
     from pietto.execution._handle import _batch
 
-    return _batch(build_managed_batch(binding, rows))
+    python = _batch(build_managed_batch(binding, rows))
+    if not _dispatch.claimed("api.execution"):
+        return python
+    pa: Any = importlib.import_module("pyarrow")
+    return _dispatch.native()._result_batch(pa.record_batch(python), False)
 
 
 # ---------------------------------------------------------------- observation
@@ -859,22 +867,29 @@ def common_cases(cell, fx):
 
     # No query yields a field nested beyond one level (PIE-S2803), so the one
     # read returns a mocked batch: every function refuses that field in each
-    # parameter, before its target import.
+    # parameter, before its target import. The extension never calls that
+    # read, so where api.interop runs native it gets its own batch of the type.
     deeper = pa.array([], kind_types(pa)[KINDS.index([DEEPER, None])])
     count = pa.array([], pa.int64())
     fields = [pa.field("c", deeper.type)]
     fields += [pa.field(label, pa.int64(), nullable=False) for label in ("i", "j")]
     deep = pa.record_batch([deeper, count, count], schema=pa.schema(fields))
-    with mock.patch.object(common, "read", lambda item: (pa, deep)):
+    from pietto import _dispatch
+
+    read = mock.patch.object(common, "read", lambda item: (pa, deep))
+    b = numeric
+    if _dispatch.claimed("api.interop"):
+        read, b = nullcontext(), _dispatch.native()._result_batch(deep, False)
+    with read:
         observations["deeper"] = [
-            refusal(lambda: interop.to_pandas(numeric), numeric),
-            refusal(lambda: interop.to_polars(numeric), numeric),
-            refusal(lambda: interop.to_numpy(numeric, 0), numeric),
-            refusal(lambda: interop.to_scipy_csr(numeric, 0, 1, 2, (1, 1)), numeric),
-            refusal(lambda: interop.to_scipy_csr(numeric, 1, 0, 2, (1, 1)), numeric),
-            refusal(lambda: interop.to_scipy_csr(numeric, 1, 2, 0, (1, 1)), numeric),
-            refusal(lambda: interop.plot_line(numeric, 0, 1, ax=ax), numeric),
-            refusal(lambda: interop.plot_scatter(numeric, 1, 0, ax=ax), numeric),
+            refusal(lambda: interop.to_pandas(b), b),
+            refusal(lambda: interop.to_polars(b), b),
+            refusal(lambda: interop.to_numpy(b, 0), b),
+            refusal(lambda: interop.to_scipy_csr(b, 0, 1, 2, (1, 1)), b),
+            refusal(lambda: interop.to_scipy_csr(b, 1, 0, 2, (1, 1)), b),
+            refusal(lambda: interop.to_scipy_csr(b, 1, 2, 0, (1, 1)), b),
+            refusal(lambda: interop.plot_line(b, 0, 1, ax=ax), b),
+            refusal(lambda: interop.plot_scatter(b, 1, 0, ax=ax), b),
         ]
 
     # A null is skipped and keeps its record's number: field 3 is nullable.

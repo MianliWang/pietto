@@ -13,6 +13,7 @@ from pietto._project import project_execution as ex
 from pietto._project import project_public_execution as composition
 from pietto.execution import _errors as errors
 from pietto.execution import _handle
+from _pietto_cli_python_route import on_python, python_route
 
 
 PASSWORD = "pw-adbc-never-shown"
@@ -32,9 +33,17 @@ def query(tmp_path_factory):
     )
 
 
+@pytest.fixture(scope="module")
+def python_query(tmp_path_factory):
+    """`query` built on Python's route, for the tests pinned to it."""
+    return on_python(query, tmp_path_factory)
+
+
 def test_adbc_route_dispatches_one_private_owner_with_fresh_public_inputs(
-    query, monkeypatch
+    python_query, monkeypatch
 ):
+    python_route(monkeypatch)
+    query = python_query
     captured = {}
     owner = SimpleNamespace(attempt="adbc-attempt")
 
@@ -91,9 +100,19 @@ def since(tmp_path_factory):
     )
 
 
-def test_adbc_binds_parameters_by_name_before_any_driver_import(since):
+@pytest.fixture(scope="module")
+def python_since(tmp_path_factory):
+    """`since` built on Python's route, for the tests pinned to it."""
+    return on_python(since, tmp_path_factory)
+
+
+def test_adbc_binds_parameters_by_name_before_any_driver_import(
+    python_since, monkeypatch
+):
     """The ADBC route binds the same unbound template as the rows route: one
     native argument per parameter and slot, the template's exact SQL."""
+    python_route(monkeypatch)
+    since = python_since
     before = {module.partition(".")[0] for module in sys.modules}
     template = since._template.artifact.rendered.sql
     for parameters, arguments in (
@@ -120,10 +139,14 @@ class Submitted(Exception):
     """Stops a statement at the driver's execute call."""
 
 
-def test_adbc_submits_each_parameter_with_its_type_at_the_driver(since, monkeypatch):
+def test_adbc_submits_each_parameter_with_its_type_at_the_driver(
+    python_since, monkeypatch
+):
     """The ADBC reader prepares the template SQL and binds one typed Arrow
     column per `$n`, up to the driver's execute: a header parameter carries
     its declared type, also as a NULL, and a bind-safe slot its own."""
+    python_route(monkeypatch)
+    since = python_since
     from pietto._project import project_execution_postgres_adbc as adbc
 
     monkeypatch.setattr(adbc, "read_control", lambda *args, **kwargs: None)
@@ -212,6 +235,7 @@ def test_adbc_submits_a_typed_parameter_as_its_canonical_text(
     as one text column holding its canonical text, which the statement's own
     anchor casts; a NULL is a NULL of that column. compile_query() reports
     each parameter as (name, tag, nullable)."""
+    python_route(monkeypatch)
     import _pietto_sql_emission as probe
     from pietto._project import project_execution_postgres_adbc as adbc
 
@@ -377,7 +401,11 @@ def test_adbc_requires_the_existing_postgres_public_access_and_premise(query):
     )
 
 
-def test_adbc_bridge_binds_the_exact_private_premise_without_driver_io(query):
+def test_adbc_bridge_binds_the_exact_private_premise_without_driver_io(
+    python_query, monkeypatch
+):
+    python_route(monkeypatch)
+    query = python_query
     selected = {
         "adbc_driver_manager",
         "adbc_driver_postgresql",
@@ -476,12 +504,14 @@ class OperationalError(Exception):
     ids=("server_error", "arrow_error"),
 )
 def test_adbc_error_raised_while_the_result_stream_is_read_keeps_its_sqlstate(
-    query, monkeypatch, error, sqlstate
+    python_query, monkeypatch, error, sqlstate
 ):
     """The route reads each result stream through the pinned manager's reader,
     which raises a server error found mid-stream (a multi-row scalar read:
     21000) as the driver's error with its SQLSTATE; an error without one is
     classified as before. The attempt then sends nothing more and closes."""
+    python_route(monkeypatch)
+    query = python_query
     import time
 
     handle = execution.execute(
@@ -601,7 +631,11 @@ def test_adbc_retryable_cleanup_failure_is_publicly_failed_before_closed():
     ) == ("FAILED_REMOTE_UNOBSERVED")
 
 
-def test_adbc_cleanup_timeout_is_publicly_terminal_until_explicit_retry(query):
+def test_adbc_cleanup_timeout_is_publicly_terminal_until_explicit_retry(
+    python_query, monkeypatch
+):
+    python_route(monkeypatch)
+    query = python_query
     handle = execution.execute(
         query, route="postgres_adbc", access=ACCESS, premise=PREMISE
     )

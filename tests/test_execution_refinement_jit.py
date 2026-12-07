@@ -15,6 +15,7 @@ from pietto._project.project_execution import ExecutionError
 from pietto._project.project_execution_postgres import PostgresExecution
 from pietto._project.project_execution_postgres_adbc import PostgresADBCExecution
 from pietto._project.project_execution_postgres_adbc_native import JIT_OFF_SQL
+from _pietto_cli_python_route import python_route
 
 TIMEOUT = "SELECT pg_catalog.set_config('statement_timeout',$1,true)"
 PAGE = "WITH page SELECT 1"
@@ -198,6 +199,8 @@ def test_an_attempt_reads_its_statement_time_once_where_now_is_read(
 ):
     """No read without `now()` or with a recovery's recorded time; otherwise
     exactly one server read, which must be canonical Timestamp text."""
+
+    python_route(monkeypatch)
 
     def owner(readback, name, clock=None):
         log = []

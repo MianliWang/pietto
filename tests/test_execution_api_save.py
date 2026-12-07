@@ -16,6 +16,7 @@ from pietto._project import project_job_store as store
 from pietto._project import project_job_workspace as private_workspace
 from pietto._project import project_public_r2_proposal as proposal
 from pietto.execution import _saved as saved
+from _pietto_cli_python_route import on_python, python_route
 
 
 @pytest.fixture(scope="module")
@@ -28,6 +29,12 @@ def query(tmp_path_factory):
         dialect="postgres",
         emission_contract="contract.json",
     )
+
+
+@pytest.fixture(scope="module")
+def python_query(tmp_path_factory):
+    """`query` built on Python's route, for the tests pinned to it."""
+    return on_python(query, tmp_path_factory)
 
 
 def test_save_refuses_wrong_values_before_any_workspace_control_write(
@@ -178,11 +185,13 @@ def test_saved_operations_check_the_ca_file_before_the_workspace(
     ids=("save", "save_recoverable", "save_recoverable_refinement", "relay_live"),
 )
 def test_saved_operations_report_a_query_too_deep_to_prepare(
-    query, monkeypatch, operation, owner, step
+    python_query, monkeypatch, operation, owner, step
 ):
     """Exhausting the recursion limit while the binding, request or R2
     refinement is prepared is PIE-R1004, as in execute(), before the
     workspace opens."""
+    python_route(monkeypatch)
+    query = python_query
     workspace = object.__new__(execution.WorkspaceRef)
     object.__setattr__(workspace, "root", "/not-opened")
     object.__setattr__(workspace, "identity", "ws-" + "4" * 32)
@@ -474,8 +483,10 @@ def test_adbc_save_cleanup_is_retained_until_explicit_retry(tmp_path, monkeypatc
 
 
 def test_replayed_save_operation_is_read_only_before_claim_or_generation(
-    tmp_path, query
+    tmp_path, python_query, monkeypatch
 ):
+    python_route(monkeypatch)
+    query = python_query
     if not workspace_probe.qualified(tmp_path):
         return
     workspace = private_workspace.create_workspace(
@@ -644,6 +655,7 @@ def test_recoverable_pages_charge_the_parameter_limit_before_any_workspace(
     binds nine more values (one per coordinate where its predicate reads it,
     and its row count): a `parameters` limit of 12 refuses save_recoverable
     and recover before any workspace is opened; 13 reaches the workspace."""
+    python_route(monkeypatch)
     project = api.write_example(tmp_path)
     main = project / "main.pietto"
     main.write_text(main.read_text(encoding="utf-8") + HEADER_SINCE, encoding="utf-8")
@@ -732,6 +744,7 @@ def test_values_rows_save_ordinarily_but_have_no_recovery_coordinates(
     """A VALUES row has no source position or token column: an ordinary save is
     admitted, and save_recoverable and recover are refused before any
     workspace is opened, even beside a physical source."""
+    python_route(monkeypatch)
     query = values_query(tmp_path, case)
     bundle = execution.export_bundle(query)
     workspace = object.__new__(execution.WorkspaceRef)
@@ -844,6 +857,7 @@ def test_series_rows_save_ordinarily_but_have_no_recovery_coordinates(
     """A generated series row has no source position or token column: an
     ordinary save is admitted, and save_recoverable and recover are refused
     before any workspace is opened, even beside a physical source."""
+    python_route(monkeypatch)
     project = api.write_example(tmp_path)
     main = project / "main.pietto"
     body = SERIES_JOIN if case == "postgres_join" else SERIES_ONLY

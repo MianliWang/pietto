@@ -66,6 +66,7 @@ from pietto._project import project_execution_reader as reader
 from pietto._project import project_result_binding as binding
 from pietto._project.project_result_contract import ResultError
 from pietto.execution import _duckdb as route
+from _pietto_cli_python_route import on_python, python_route
 
 ROOT = Path(__file__).resolve().parents[1]
 # The statement reads pietto_running, an endless Arrow stream that a test
@@ -150,6 +151,12 @@ def filtered_query(tmp_path_factory: pytest.TempPathFactory) -> execution.Compil
 
 
 @pytest.fixture(scope="module")
+def python_filtered_query(tmp_path_factory):
+    """`filtered_query` built on Python's route, for the tests pinned to it."""
+    return on_python(filtered_query, tmp_path_factory)
+
+
+@pytest.fixture(scope="module")
 def projection_query(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> execution.CompiledQuery:
@@ -157,8 +164,20 @@ def projection_query(
 
 
 @pytest.fixture(scope="module")
+def python_projection_query(tmp_path_factory):
+    """`projection_query` built on Python's route, for the tests pinned to it."""
+    return on_python(projection_query, tmp_path_factory)
+
+
+@pytest.fixture(scope="module")
 def joined_query(tmp_path_factory: pytest.TempPathFactory) -> execution.CompiledQuery:
     return joined(tmp_path_factory.mktemp("joined") / "p", JOINED)
+
+
+@pytest.fixture(scope="module")
+def python_joined_query(tmp_path_factory):
+    """`joined_query` built on Python's route, for the tests pinned to it."""
+    return on_python(joined_query, tmp_path_factory)
 
 
 def _refusal(query: Any, **arguments: Any) -> tuple[str, str | None]:
@@ -254,7 +273,9 @@ def _recorded(
     when the capture is registered (an exception fails the registration),
     `statement` before each statement after the registration, and
     `relation` takes the relation of each such statement and gives the one
-    the route reads."""
+    the route reads. It pins every claimed route key to Python, whose
+    driver it patches, so a caller's query is compiled there too."""
+    python_route(monkeypatch)
     calls: list[tuple[str, ...]] = []
     hooks: dict[str, Any] = {}
     driver = route._driver
@@ -370,6 +391,7 @@ def test_check_seven_refuses_a_forged_template_and_another_code_identity(
 ) -> None:
     """The template binds afresh only while its artifact verifies (PIE-R1004)
     and the installed code is the code it was compiled with (PIE-R1005)."""
+    python_route(monkeypatch)
     query = compiled(tmp_path / "p")
     access = execution.DuckDBArrowInput("orders", object())
     arguments: dict[str, Any] = {"access": access, "parameters": {"min_amount": 1}}
@@ -509,10 +531,12 @@ class _Sharing:
 
 
 def test_the_capture_refuses_a_copy_that_shares_the_callers_buffers(
-    filtered_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
+    python_filtered_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Step 4's own check, a defensive invariant: a copy whose buffers
     overlap the caller's is refused before any handle exists."""
+    python_route(monkeypatch)
+    filtered_query = python_filtered_query
     pa = _pyarrow()
     query = filtered_query
     verified = route._pyarrow
@@ -668,11 +692,14 @@ def test_the_limits_count_rows_first_and_then_only_the_selected_columns(
 
 
 def test_the_capture_is_an_owned_copy_of_the_selected_columns(
-    filtered_query: execution.CompiledQuery,
+    python_filtered_query: execution.CompiledQuery,
+    monkeypatch,
 ) -> None:
     """Named c0..c4 in shape order, without the unselected column or rows,
     in buffers disjoint from the caller's, so a later change of the caller's
     buffer does not reach it."""
+    python_route(monkeypatch)
+    filtered_query = python_filtered_query
     pa = _pyarrow()
     query = filtered_query
     memory = bytearray((7).to_bytes(8, "little") * 4)
@@ -725,13 +752,13 @@ def _joined_oracle(least: int) -> list[tuple[Any, ...]]:
 
 
 def test_joined_inputs_are_matched_by_name_and_captured_once(
-    joined_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
+    python_joined_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """D79.19: `access` is a tuple of inputs in any order, one for each
     relation name; `buyers` reads the `customers` input, captured once and
     registered for each source, in FROM and JOIN order."""
     pa = _engine()
-    query = joined_query
+    query = python_joined_query
     calls, _hooks = _recorded(monkeypatch)
     for names in (("orders", "customers"), ("customers", "orders")):
         calls.clear()
@@ -911,10 +938,12 @@ def test_the_inputs_must_name_each_relation_once(
 
 
 def test_the_capture_limits_count_rows_per_input_and_bytes_once_in_all(
-    joined_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
+    python_joined_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """D79.19 (ii): rows are counted for each input and the selected columns'
     bytes over all inputs together, an input that two sources read once."""
+    python_route(monkeypatch)
+    joined_query = python_joined_query
     pa = _pyarrow()
     query = joined_query
     arguments: dict[str, Any] = {"parameters": {"least": 0}}
@@ -1024,11 +1053,14 @@ def test_the_capture_checks_each_later_input_as_it_checks_the_first(
 
 
 def test_aggregates_over_join_rows_check_every_declared_key(
-    tmp_path: Path, joined_query: execution.CompiledQuery
+    tmp_path: Path,
+    python_joined_query: execution.CompiledQuery,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """D79.24: with an aggregate over JOIN rows, an input that breaks a
     declared `unique(...)` key is refused before any session; without an
     aggregate it is not checked."""
+    python_route(monkeypatch)
     pa = _engine()
     grouped = joined(tmp_path / "grouped", JOINED_GROUPED)
     rows = [
@@ -1048,7 +1080,7 @@ def test_aggregates_over_join_rows_check_every_declared_key(
         "DUCKDB_ARROW_SCHEMA",
     )
     execution.execute(
-        joined_query,
+        python_joined_query,
         route="duckdb_arrow",
         access=access,
         premise=None,
@@ -1079,11 +1111,12 @@ def test_aggregates_over_join_rows_check_every_declared_key(
 
 
 def test_an_aggregate_over_one_source_checks_no_declared_key(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """D79.24 checks declared keys only where an aggregate reads JOIN rows:
     over one source whose shape declares `unique(id)`, an input with a
     repeated id is read, and both of its rows counted."""
+    python_route(monkeypatch)
     pa = _engine()
     body = (
         "table result:\n    from orders\n    group by ok\n"
@@ -1183,10 +1216,10 @@ def test_a_source_read_twice_is_captured_once_and_registered_for_each_read(
     rows and their arithmetic are the oracle's, NULL without a parent; the
     input's rows count once and its bytes once."""
     pa = _engine()
+    calls, _hooks = _recorded(monkeypatch)
     query = joined(tmp_path / "p", SELF_JOINED, document=narrowed(joined_contract()))
     table = orders(pa, PARENTED)
     access = execution.DuckDBArrowInput("orders", table)
-    calls, _hooks = _recorded(monkeypatch)
     handle = execution.execute(query, route="duckdb_arrow", access=access, premise=None)
     owned = handle._owner._capture
     assert [t.column_names for t in owned] == [
@@ -1254,11 +1287,12 @@ def test_a_self_join_on_a_nullable_key_matches_no_null(tmp_path: Path) -> None:
 
 
 def test_a_self_join_that_aggregates_checks_the_key_of_each_read(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """D79.24 over both reads of one input: SELF_GROUPED's groups are the
     oracle's; an input that repeats a declared id is refused before any
     session, and the same input runs a self-join without an aggregate."""
+    python_route(monkeypatch)
     pa = _engine()
     grouped = joined(tmp_path / "grouped", SELF_GROUPED, KEYED_HEADER)
     access = execution.DuckDBArrowInput("orders", orders(pa, PARENTED))
@@ -1352,10 +1386,13 @@ PREDICATED_PARAMETERS = (
 )
 
 
-def test_parameters_bind_by_their_types_in_placeholder_order(tmp_path: Path) -> None:
+def test_parameters_bind_by_their_types_in_placeholder_order(
+    tmp_path: Path, monkeypatch
+) -> None:
     """Each value is checked against its parameter's type before anything
     reaches DuckDB, whose cast would take 1.5 as the BIGINT 2; the values
     then go to the placeholders in the order of their first reads."""
+    python_route(monkeypatch)
     query = compiled(tmp_path / "p", PREDICATED)
     assert query.parameters == (
         ("label", "Text", False),
@@ -1552,15 +1589,18 @@ NUL_NOTES = (
 
 
 def test_a_nul_in_text_reaches_duckdb_and_the_caller_unchanged(
-    projection_query: execution.CompiledQuery, tmp_path: Path
+    python_projection_query: execution.CompiledQuery,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The capture admits a NUL anywhere in a Text value, copies it as is,
     and the projection and the filtered query deliver every value byte for
     byte, each value distinct from its prefixes."""
+    python_route(monkeypatch)
     pa = _engine()
     rows = tuple((k, k % 3, note, True, 1.0) for k, note in enumerate(NUL_NOTES))
     table = orders(pa, rows)
-    query = projection_query
+    query = python_projection_query
     handle = _handle(pa, query, table)
     assert handle._owner._capture[0].column(2).to_pylist() == list(NUL_NOTES)
     handle.close()
@@ -1578,7 +1618,7 @@ def test_a_nul_in_text_reaches_duckdb_and_the_caller_unchanged(
 
 
 def test_batches_have_the_compiled_schema_and_follow_the_limits(
-    projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
+    python_projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The reader marks every field nullable; the route restores the compiled
     nullability, and `pyarrow.schema(handle)` needs no I/O. Success and a
@@ -1586,7 +1626,7 @@ def test_batches_have_the_compiled_schema_and_follow_the_limits(
     refused batch ends a statement that has not ended, so its transaction is
     UNKNOWN, and the batches delivered before it stay delivered."""
     pa = _engine()
-    query = projection_query
+    query = python_projection_query
     calls, _hooks = _recorded(monkeypatch)
     handle = _handle(pa, query, limits=execution.ExecutionLimits(batch_rows=2))
     schema = pa.schema(handle)
@@ -1632,6 +1672,37 @@ def test_batches_have_the_compiled_schema_and_follow_the_limits(
     assert (failure.outcome.batches, failure.outcome.rows) == (1, 2)
 
 
+def test_a_batch_is_charged_the_nbytes_its_consumer_imports(
+    projection_query: execution.CompiledQuery,
+) -> None:
+    """Step 4 of the session on whichever install runs it: a batch carries
+    a validity bitmap on every column, one without NULL included, and is
+    charged its own `nbytes`, so `outcome.bytes` is the sum of what the
+    consumer imports and a copy of a batch imports the same. The numbers
+    are 0.2.3's on `orders`."""
+    pa = _engine()
+    for limits, nbytes in (
+        (execution.ExecutionLimits(batch_rows=2), [27, 27, 16]),
+        (execution.ExecutionLimits(), [66]),
+    ):
+        handle = _handle(pa, projection_query, limits=limits)
+        with handle as result:
+            delivered = list(result)
+            batches = [pa.record_batch(batch) for batch in delivered]
+            copies = [pa.record_batch(copy.copy(batch)) for batch in delivered]
+        assert [b.nbytes for b in batches] == nbytes
+        assert [b.nbytes for b in copies] == nbytes
+        assert all(c.buffers()[0] is not None for b in batches for c in b.columns)
+        assert handle.outcome.bytes == sum(nbytes)
+    # max_bytes 54 admits exactly the first two batches and refuses the third.
+    limits = execution.ExecutionLimits(batch_rows=2, max_bytes=54)
+    failure = _failed(_handle(pa, projection_query, limits=limits))
+    assert (failure.code, failure.detail) == ("PIE-R3004", "EXECUTION_RESOURCE_LIMIT")
+    outcome = failure.outcome
+    assert outcome is not None
+    assert (outcome.batches, outcome.rows, outcome.bytes) == (2, 4, 54)
+
+
 def test_a_result_wider_than_a_database_route_batch_is_delivered_whole(
     tmp_path: Path,
 ) -> None:
@@ -1674,7 +1745,7 @@ class _Relation:
 
 
 def test_a_batch_without_rows_is_skipped_and_one_beyond_batch_rows_fails(
-    projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
+    python_projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Session steps 3 and 4 (D79.30), which DuckDB `2.0.1`'s reader never
     reaches, so a reader that does stands in for it: a batch with no rows
@@ -1691,23 +1762,24 @@ def test_a_batch_without_rows_is_skipped_and_one_beyond_batch_rows_fails(
         return [pa.RecordBatch.from_pylist([{"id": 1, "note": "a"}] * 3, schema=schema)]
 
     hooks["relation"] = lambda relation: _Relation(relation, empty)
-    with _handle(pa, projection_query, limits=limits) as result:
+    with _handle(pa, python_projection_query, limits=limits) as result:
         batches = [pa.record_batch(batch) for batch in result]
     assert [b.num_rows for b in batches] == [2, 2, 1]
     hooks["relation"] = lambda relation: _Relation(relation, three)
-    failure = _failed(_handle(pa, projection_query, limits=limits))
+    failure = _failed(_handle(pa, python_projection_query, limits=limits))
     assert (failure.code, failure.detail) == ("PIE-R3005", "DUCKDB_RESULT_CHECK")
     assert failure.outcome is not None and failure.outcome.batches == 0
 
 
 def test_a_result_far_beyond_the_limits_stops_at_its_first_batch_beyond_them(
-    projection_query: execution.CompiledQuery,
+    python_projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The reader reads one batch at a time: a statement of 10^12 rows stops
     at the third batch of two rows under max_rows 4, after two delivered."""
+    python_route(monkeypatch)
     pa = _engine()
     limits = execution.ExecutionLimits(batch_rows=2, max_rows=4)
-    handle = _handle(pa, projection_query, limits=limits)
+    handle = _handle(pa, python_projection_query, limits=limits)
     handle._owner._sql = (
         'SELECT CAST(range AS BIGINT) AS "id", CAST(NULL AS VARCHAR) AS "note"'
         " FROM range(1000000000000)"
@@ -1724,13 +1796,13 @@ def test_a_result_far_beyond_the_limits_stops_at_its_first_batch_beyond_them(
 
 
 def test_close_and_cancel_before_and_after_the_session_opens(
-    projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
+    python_projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Before the session opens, neither connects; after, an early close and
     a consumer's exception each close the reader before its end, so the
     transaction is UNKNOWN, unregister the capture and close."""
     pa = _engine()
-    query = projection_query
+    query = python_projection_query
     calls, _hooks = _recorded(monkeypatch)
     handle = _handle(pa, query)
     handle.close()
@@ -1856,14 +1928,14 @@ def _stopped(owner: Any, threads: _Threads, calls: list[tuple[str, ...]]) -> Non
 
 
 def test_cancel_and_the_deadline_interrupt_a_running_statement(
-    projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
+    python_projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each acts once the statement runs inside the engine, however long the
     session setup took: a cancel, then the deadline timer that the attempt
     armed when it opened, fired at that point instead of waited for. Each
     attempt's resend thread stops with its statement."""
     pa = _engine()
-    query = projection_query
+    query = python_projection_query
     calls, _hooks, running, tripped = _running(monkeypatch)
     threads = _resends(monkeypatch)
     handle = _slow(_handle(pa, query))
@@ -1921,7 +1993,7 @@ def test_cancel_and_the_deadline_interrupt_a_running_statement(
 
 @pytest.mark.parametrize("deadline", [False, True], ids=["cancel", "deadline"])
 def test_an_interrupt_sent_before_the_statement_starts_still_stops_it(
-    projection_query: execution.CompiledQuery,
+    python_projection_query: execution.CompiledQuery,
     monkeypatch: pytest.MonkeyPatch,
     deadline: bool,
 ) -> None:
@@ -1936,7 +2008,7 @@ def test_an_interrupt_sent_before_the_statement_starts_still_stops_it(
     handle = _slow(
         _handle(
             pa,
-            projection_query,
+            python_projection_query,
             limits=execution.ExecutionLimits(seconds=600.0),
         )
     )
@@ -1965,7 +2037,7 @@ def test_an_interrupt_sent_before_the_statement_starts_still_stops_it(
 
 
 def test_a_deadline_that_passes_during_the_statement_stops_before_the_result(
-    projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
+    python_projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The check after the statement: the deadline passed while it ran, before
     the timer fired (the route's clock moves on there), so the attempt ends
@@ -1977,7 +2049,7 @@ def test_a_deadline_that_passes_during_the_statement_stops_before_the_result(
     monkeypatch.setattr(route, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     calls, hooks = _recorded(monkeypatch)
     hooks["statement"] = lambda: clock.__setitem__(0, 3600.0)
-    handle = _handle(pa, projection_query)
+    handle = _handle(pa, python_projection_query)
     failure = _failed(handle)
     assert (
         failure.code,
@@ -1992,7 +2064,7 @@ def test_a_deadline_that_passes_during_the_statement_stops_before_the_result(
 
 
 def test_a_cancel_after_the_reader_ended_stops_before_the_end(
-    projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
+    python_projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A cancel that arrives at the check after the reader's end, once the
     statement has ended: nothing is interrupted, the attempt ends CANCELLED,
@@ -2000,7 +2072,7 @@ def test_a_cancel_after_the_reader_ended_stops_before_the_end(
     delivered before stays delivered, and the transaction is COMMIT_ACK."""
     pa = _engine()
     calls, _hooks = _recorded(monkeypatch)
-    handle = _handle(pa, projection_query)
+    handle = _handle(pa, python_projection_query)
     owner = handle._owner
     check = owner._checkpoint
     seen: list[tuple[bool, bool]] = []
@@ -2033,7 +2105,7 @@ def test_a_cancel_after_the_reader_ended_stops_before_the_end(
 
 
 def test_a_cancel_during_a_batch_read_is_observed_through_its_oserror(
-    projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
+    python_projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A batch read raises DuckDB's interrupt as OSError: a cancel sent while
     the second batch of a streamed projection is read stops the statement,
@@ -2041,7 +2113,7 @@ def test_a_cancel_during_a_batch_read_is_observed_through_its_oserror(
     pa = _engine()
     calls, _hooks = _recorded(monkeypatch)
     limits = execution.ExecutionLimits(batch_rows=2)
-    handle = _handle(pa, projection_query, limits=limits)
+    handle = _handle(pa, python_projection_query, limits=limits)
     owner = handle._owner
     owner._sql = (
         'SELECT CAST(range AS BIGINT) AS "id", CAST(NULL AS VARCHAR) AS "note"'
@@ -2079,14 +2151,14 @@ def test_a_cancel_during_a_batch_read_is_observed_through_its_oserror(
 
 
 def test_setup_failures_refuse_the_route_before_its_statement(
-    projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
+    python_projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A driver that is absent or another release, an engine of another
     profile, a setting that fails, reads back otherwise or is absent, a
     registration that fails: the statement never runs, and a session that
     was opened is closed (AD79.01; the spec's session steps 1, 2 and 5)."""
     pa = _engine()
-    query = projection_query
+    query = python_projection_query
     calls, hooks = _recorded(monkeypatch)
     closed = [("connect", ":memory:"), ("close",)]
 
@@ -2175,7 +2247,7 @@ def test_setup_failures_refuse_the_route_before_its_statement(
 
 
 def test_statement_and_result_failures_are_attempt_failures(
-    projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
+    python_projection_query: execution.CompiledQuery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A DuckDB error is PIE-R3003 with its class name and no SQLSTATE; a
     result that does not fit the compiled one is PIE-R3005. Each leaves the
@@ -2183,7 +2255,7 @@ def test_statement_and_result_failures_are_attempt_failures(
     and closes the session. An error that a batch read raises reaches the
     route as OSError, whatever DuckDB's own class."""
     pa = _engine()
-    query = projection_query
+    query = python_projection_query
     calls, _hooks = _recorded(monkeypatch)
     relation = 'FROM temp.main."pietto_arrow_0"'
     cases = [
@@ -2437,11 +2509,14 @@ def test_grouped_arithmetic_returns_the_oracle_values(tmp_path: Path) -> None:
 
 
 def test_the_result_binding_refuses_a_value_that_fails_full_validation(
-    projection_query: execution.CompiledQuery,
+    python_projection_query: execution.CompiledQuery,
+    monkeypatch,
 ) -> None:
     """Step 4's defensive check: a result whose labels, types and nulls fit
     the compiled one but whose text is not valid UTF-8 is refused
     (DUCKDB_RESULT_CHECK, PIE-R3005 on the route); with valid text it binds."""
+    python_route(monkeypatch)
+    projection_query = python_projection_query
     pa = _pyarrow()
     facts = adapter.execution_facts(projection_query._template)
     ids = pa.array([1], pa.int64())
@@ -2646,10 +2721,13 @@ def test_typed_groups_and_order_return_the_oracle(tmp_path: Path) -> None:
     )
 
 
-def test_typed_parameters_bind_their_exact_values(tmp_path: Path) -> None:
+def test_typed_parameters_bind_their_exact_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A Date, Timestamp or Decimal(p, s) value of exactly its Python type
     and domain binds; a Decimal goes to DuckDB as its canonical text, so one
     of more than 38 digits (trailing zeros) still compares exactly."""
+    python_route(monkeypatch)
     pa = _engine()
     body = (
         "query result(since: Timestamp, on: Date, floor: Decimal(38, 10)):\n"
@@ -2760,7 +2838,7 @@ def test_the_session_settings_are_the_spec_table_in_its_order() -> None:
 
 
 def test_the_session_holds_every_spec_value_once_it_is_set_up(
-    projection_query: execution.CompiledQuery,
+    python_projection_query: execution.CompiledQuery,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2781,7 +2859,7 @@ def test_the_session_holds_every_spec_value_once_it_is_set_up(
     expected: dict[str, str | None] = {n: v for n, _set, v in SESSION_TABLE}
     expected.update(SESSION_UNCHANGED)
     _calls, hooks = _recorded(monkeypatch)
-    handle = _handle(pa, projection_query)
+    handle = _handle(pa, python_projection_query)
     checked: list[bool] = []
 
     def check() -> None:
@@ -2826,7 +2904,7 @@ print(json.dumps({"seen": seen, "loaded": loaded}))
 
 
 def test_a_shadowed_or_unowned_duckdb_module_is_refused_before_any_session(
-    projection_query: execution.CompiledQuery,
+    python_projection_query: execution.CompiledQuery,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2869,7 +2947,7 @@ def test_a_shadowed_or_unowned_duckdb_module_is_refused_before_any_session(
         return owners(distribution, module)
 
     monkeypatch.setattr(route, "owner_versions", unowned)
-    failure = _failed(_handle(pa, projection_query))
+    failure = _failed(_handle(pa, python_projection_query))
     assert (failure.code, failure.detail) == ("PIE-R2002", "EXECUTION_DRIVER_VERSION")
     assert calls == []
 
@@ -2890,7 +2968,7 @@ class _FailingClose:
 
 @pytest.mark.parametrize("step", ["close", "reader"])
 def test_a_failed_close_is_a_finalization_failure(
-    projection_query: execution.CompiledQuery,
+    python_projection_query: execution.CompiledQuery,
     monkeypatch: pytest.MonkeyPatch,
     step: str,
 ) -> None:
@@ -2898,7 +2976,7 @@ def test_a_failed_close_is_a_finalization_failure(
     closes first, is PIE-R3006 with its step; the later steps still run."""
     pa = _engine()
     calls, _hooks = _recorded(monkeypatch)
-    handle = _handle(pa, projection_query)
+    handle = _handle(pa, python_projection_query)
     with pytest.raises(execution.AttemptFailed) as failed:
         with handle as result:
             owner = handle._owner

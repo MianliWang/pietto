@@ -31,6 +31,7 @@ from pietto._project.project_mysql_view_source_verification import (
 )
 from pietto._project.project_result_contract import ResultError
 from pietto.execution import _errors as errors
+from _pietto_cli_python_route import on_python, python_route
 
 ROOT = Path(__file__).resolve().parents[1]
 PASSWORD = "pw-3a9d71-never-shown"
@@ -475,7 +476,8 @@ def test_access_never_shows_or_duplicates_the_password():
 
 @pytest.fixture(scope="module")
 def query(tmp_path_factory):
-    return execution.compile_query(
+    return on_python(
+        execution.compile_query,
         api.write_example(tmp_path_factory.mktemp("execution-errors")),
         module="main.pietto",
         kind="table",
@@ -491,6 +493,7 @@ def test_public_errors_carry_no_credential_or_chained_driver_exception(
     """G13: a request refusal from a private check and an attempt failure from
     a real driver exception carry neither the password nor the driver's
     message, and no private exception is reachable as cause or context."""
+    python_route(monkeypatch)
     for name in tuple(os.environ):
         if name.startswith("PG") or name in (*ex.AMBIENT_TLS, "PSYCOPG_IMPL"):
             monkeypatch.delenv(name)

@@ -59,6 +59,7 @@ from pietto._project.project_sql_emission import (
 from pietto._project.project_sql_emission_cli import POLICIES, emit_project
 from pietto._project.project_sql_emission_contract import canonical
 from pietto.execution import _errors as errors
+from _pietto_cli_python_route import on_python, python_route
 
 ROOT = Path(__file__).resolve().parents[1]
 LIBRARY = Path(execution.__file__).resolve().parents[2]
@@ -176,11 +177,14 @@ def test_compile_query_takes_duckdb_as_a_dialect_argument(tmp_path):
         )
 
 
-def test_compile_query_keeps_only_the_contract_sources_the_query_reads(tmp_path):
+def test_compile_query_keeps_only_the_contract_sources_the_query_reads(
+    tmp_path, monkeypatch
+):
     """The whole contract is checked as the command checks it; each query is
     then compiled and bundled with the canonical contract of only the sources
     it reads, so an unread source's description is no part of its identity.
     The command still echoes the whole contract with the same SQL."""
+    python_route(monkeypatch)
     project, _ = project_with(
         tmp_path / "three-sources",
         'source archived: Item = postgres.table("fixture.archived")\n'
@@ -415,16 +419,27 @@ def live(example):
 
 
 @pytest.fixture(scope="module")
+def python_live(example):
+    """`live` built on Python's route, for the tests pinned to it."""
+    return on_python(live, example)
+
+
+@pytest.fixture(scope="module")
 def bundle(live):
     return execution.export_bundle(live)
 
 
 @pytest.fixture(scope="module")
+def python_bundle(python_live):
+    """`bundle` built on Python's route, for the tests pinned to it."""
+    return on_python(bundle, python_live)
+
+
+@pytest.fixture(scope="module")
 def other(tmp_path_factory):
     """The export of another project: same layout, another condition."""
-    return execution.export_bundle(
-        compiled(variant(tmp_path_factory.mktemp("other-export"), "id > 2"))
-    )
+    project = variant(tmp_path_factory.mktemp("other-export"), "id > 2")
+    return on_python(lambda: execution.export_bundle(compiled(project)))
 
 
 @pytest.fixture
@@ -519,10 +534,15 @@ def test_compiling_the_same_project_gives_the_same_bundle_anywhere(
     assert again == bundle == there and again is not bundle
 
 
-def test_a_loaded_bundle_is_the_live_query_template(live, bundle, unconnected):
+def test_a_loaded_bundle_is_the_live_query_template(
+    python_live, python_bundle, unconnected, monkeypatch
+):
     """A loaded query has the live query's facts and template: equal SQL
     bytes and native arguments for equal values, and the owner's
     same-template law holds exactly for equal values."""
+    python_route(monkeypatch)
+    bundle = python_bundle
+    live = python_live
     loaded = load(bundle)
     assert (live.origin, loaded.origin) == ("live", "bundle")
     expected = (
@@ -553,7 +573,9 @@ def test_a_loaded_bundle_is_the_live_query_template(live, bundle, unconnected):
     assert not compatible_compiled_values(left, different, route="postgres_rows")
 
 
-def test_each_load_is_a_new_query_and_nothing_is_remembered(bundle):
+def test_each_load_is_a_new_query_and_nothing_is_remembered(python_bundle, monkeypatch):
+    python_route(monkeypatch)
+    bundle = python_bundle
     first, second = load(bundle), load(bundle)
     assert first is not second and first._template is not second._template
     assert root_of(first) is not root_of(second)
@@ -628,11 +650,13 @@ def test_load_bundle_takes_every_trust_record_from_the_caller(bundle):
 
 
 def test_the_accepted_compatibility_must_name_the_installed_code_first(
-    bundle, code, monkeypatch
+    python_bundle, code, monkeypatch
 ):
     """The accepted code is compared with the installed code before the
     bytes are read, so a foreign compatibility is a code-identity refusal
     whatever the bytes."""
+    python_route(monkeypatch)
+    bundle = python_bundle
     tampered = bundle.payload.replace(b'"1"]', b'"7"]', 1)
     assert tampered != bundle.payload
     assert refused(load, bundle, tampered) == ("PIE-R1007", "COMPILED_CONTENT_PIN")
@@ -686,11 +710,15 @@ def test_bundle_bytes_must_be_exactly_the_pinned_bytes(bundle):
     assert load(bundle).origin == "bundle"
 
 
-def test_a_bundle_never_vouches_for_itself(bundle, other, unconnected):
+def test_a_bundle_never_vouches_for_itself(
+    python_bundle, other, unconnected, monkeypatch
+):
     """Embedded producer and compatibility are compared, never adopted; SQL
     text is no bundle even under its own pin; and the honest limit: changed
     bytes are accepted under a pin computed from them, so only a pin from the
     caller's own records protects the content."""
+    python_route(monkeypatch)
+    bundle = python_bundle
     assert other.producer != bundle.producer and other.pin != bundle.pin
     assert other.compatibility == bundle.compatibility
     assert refused(load, bundle, accepted_producer=other.producer) == (
@@ -722,11 +750,13 @@ def test_a_bundle_never_vouches_for_itself(bundle, other, unconnected):
 
 
 def test_bundles_with_a_guard_program_or_refinement_are_not_executable_here(
-    tmp_path, bundle, monkeypatch
+    tmp_path, python_bundle, monkeypatch
 ):
     """Only what compile_query can produce is executable through the public
     entry: a guarded bundle with its own records, and a root whose policy
     names a refinement, are refused."""
+    python_route(monkeypatch)
+    bundle = python_bundle
     from _pietto_execution_guard_cases import case_preparation, manifest
 
     case = next(c for c in manifest() if c["name"] == "bag_one")
@@ -757,11 +787,13 @@ def test_bundles_with_a_guard_program_or_refinement_are_not_executable_here(
 
 
 def test_a_loaded_bundle_that_cannot_become_a_template_has_the_query_codes(
-    bundle, code, monkeypatch
+    python_bundle, code, monkeypatch
 ):
     """After acceptance, the template stage reports the query's own codes:
     PIE-R1005 when the installed code changed in between and PIE-R1004 for a
     refusal of the accepted structure, never the acceptance stage's R1008."""
+    python_route(monkeypatch)
+    bundle = python_bundle
     real = composition.bundle_template
 
     def changed_in_between(root):
@@ -785,12 +817,16 @@ def test_a_loaded_bundle_that_cannot_become_a_template_has_the_query_codes(
 
 
 def test_a_query_too_deep_to_become_a_template_is_not_executable(
-    example, live, bundle, monkeypatch
+    example, python_live, python_bundle, monkeypatch
 ):
     """The template and attempt stages walk the verified query again, from a
     deeper stack than its emission: exhausting the recursion limit there is
     PIE-R1004, never the unclassified PIE-R1999, for a compile, a load and an
     execute()."""
+
+    python_route(monkeypatch)
+    bundle = python_bundle
+    live = python_live
 
     def exhausted(*arguments, **keywords):
         raise RecursionError
@@ -806,11 +842,16 @@ def test_a_query_too_deep_to_become_a_template_is_not_executable(
     assert refused(run, live) == ("PIE-R1004", None)
 
 
-def test_a_recursion_overflow_outside_preparation_is_unclassified(live, monkeypatch):
+def test_a_recursion_overflow_outside_preparation_is_unclassified(
+    python_live, monkeypatch
+):
     """Only preparing the verified query makes a recursion overflow PIE-R1004:
     one that the emission does not report, here while a caller's path object
     that names itself is read, or one while a compiled query is exported
     stays the unclassified PIE-R1999."""
+
+    python_route(monkeypatch)
+    live = python_live
 
     class Itself(os.PathLike[str]):
         def __fspath__(self) -> str:
@@ -1009,6 +1050,10 @@ workspace.create_workspace = forbidden
 workspace.open_workspace = forbidden
 job_store.register_job = forbidden
 job_store.claim_publisher = forbidden
+from pietto import _dispatch
+if _dispatch._native() is not None:
+    # This run observes Python's route: the patches above and handle._owner.
+    _dispatch._PYTHON_ONLY = _dispatch._native()[1]
 payload = Path(config["payload"]).read_bytes()
 start = len(events)
 query = pe.load_bundle(payload, **config["records"])
@@ -1039,11 +1084,13 @@ print(json.dumps([p for n, p in events if n == "open" and p.endswith(".pietto")]
 
 def test_loading_and_running_a_bundle_reads_no_project_and_connects_nowhere(
     tmp_path,
+    monkeypatch,
 ):
     """A fresh `-I` process loads and prepares a bundle whose project is gone,
     with the source-language entries forbidden and a decoy project in its
     working directory: it reads no project file, connects nowhere and loads
     no driver, PyArrow or workspace module."""
+    python_route(monkeypatch)
     project = api.write_example(tmp_path / "build")
     exported = execution.export_bundle(compiled(project))
     shutil.rmtree(project)
@@ -1169,6 +1216,7 @@ def test_the_premise_bounds_what_a_bundle_reads(bundle, unconnected):
 def test_a_mysql_bundle_loads_and_prepares_its_selected_route(
     tmp_path, unconnected, monkeypatch
 ):
+    python_route(monkeypatch)
     from _pietto_execution_postgres_rows_probe import template
     from pietto._project import project_execution_mysql_native as mysql_native
 
@@ -1216,8 +1264,9 @@ def test_a_mysql_bundle_loads_and_prepares_its_selected_route(
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 def test_conditional_parameter_uses_follow_sql_order_through_bundle_load(
-    tmp_path, target
+    tmp_path, target, monkeypatch
 ):
+    python_route(monkeypatch)
     from _pietto_execution_postgres_rows_probe import template
     from _pietto_results_product import source
 
@@ -1277,10 +1326,13 @@ def test_conditional_parameter_uses_follow_sql_order_through_bundle_load(
 
 
 def test_values_replace_the_bind_safe_fixed_values_slot_by_slot(
-    live, bundle, unconnected
+    python_live, python_bundle, unconnected, monkeypatch
 ):
     """The native arguments are exactly the supplied values, the SQL text is
     the template's, and None binds the compiled values."""
+    python_route(monkeypatch)
+    bundle = python_bundle
+    live = python_live
     loaded = load(bundle)
     assert live.slots == loaded.slots == ("Int",)
     document = json.loads(live.emission or b"")
@@ -1292,10 +1344,15 @@ def test_values_replace_the_bind_safe_fixed_values_slot_by_slot(
             assert bound(run(query, (value,))) == (sql, (value,))
 
 
-def test_each_value_must_exactly_fit_its_slot(tmp_path, live, unconnected):
+def test_each_value_must_exactly_fit_its_slot(
+    tmp_path, python_live, unconnected, monkeypatch
+):
     """Nothing is converted: each value has its slot's exact type and range,
     the tuple has one value per slot, and only a tuple is accepted. The
     refusal names the slot, never the value."""
+
+    python_route(monkeypatch)
+    live = python_live
 
     class Number(int):
         pass
@@ -1320,7 +1377,8 @@ def test_each_value_must_exactly_fit_its_slot(tmp_path, live, unconnected):
     assert bound(run(text, (1, "雪é")))[1] == (1, "雪é")
 
 
-def test_a_preserve_query_has_no_slots(example, unconnected):
+def test_a_preserve_query_has_no_slots(example, unconnected, monkeypatch):
+    python_route(monkeypatch)
     query = compiled(example, "preserve")
     assert query.slots == () and query.literal_policy == "preserve"
     for values in (None, ()):
@@ -1331,9 +1389,12 @@ def test_a_preserve_query_has_no_slots(example, unconnected):
     assert load(exported).slots == ()
 
 
-def test_a_slot_is_one_literal_and_its_sign_stays_in_the_query(tmp_path, unconnected):
+def test_a_slot_is_one_literal_and_its_sign_stays_in_the_query(
+    tmp_path, unconnected, monkeypatch
+):
     """In `id > -1` the slot holds 1 and the minus stays SQL structure; a
     LIMIT count is no slot."""
+    python_route(monkeypatch)
     signed = compiled(variant(tmp_path / "sign", "id > -1"))
     assert signed.slots == ("Int",)
     sql, arguments = bound(run(signed))
@@ -1351,12 +1412,15 @@ def test_a_slot_is_one_literal_and_its_sign_stays_in_the_query(tmp_path, unconne
     assert arguments == (3,) and sql.decode().endswith("LIMIT 3")
 
 
-def test_each_slot_is_one_literal_in_the_compiler_order(tmp_path, unconnected):
+def test_each_slot_is_one_literal_in_the_compiler_order(
+    tmp_path, unconnected, monkeypatch
+):
     """The definitions a query reads come first, in the compiler's schedule
     rather than the order the query names them; within one definition, let
     before where before select, each expression left to right; a definition
     or relation let read twice has its literals once. A loaded bundle keeps
     the order."""
+    python_route(monkeypatch)
     stages, text = project_with(
         tmp_path / "stages",
         "table active_items:\n    from items\n    let bonus = id + 30\n"
@@ -1421,9 +1485,14 @@ def test_each_slot_is_one_literal_in_the_compiler_order(tmp_path, unconnected):
     assert query.slots == ("Int",) * 3 and literals(query, text) == ["3", "50", "10"]
 
 
-def test_repeated_calls_share_only_the_template(live, bundle, unconnected):
+def test_repeated_calls_share_only_the_template(
+    python_live, python_bundle, unconnected, monkeypatch
+):
     """A/B/A: each call is a new binding, request, owner and attempt with its
     own values and access; only the immutable template is shared."""
+    python_route(monkeypatch)
+    bundle = python_bundle
+    live = python_live
     loaded = load(bundle)
     for query in (live, loaded):
         calls = (("a", (1,)), ("b", (3,)), ("a", (1,)))
@@ -1443,8 +1512,11 @@ def test_repeated_calls_share_only_the_template(live, bundle, unconnected):
 
 
 def test_a_refused_call_changes_nothing_for_the_next_call(
-    live, bundle, code, tmp_path, unconnected
+    python_live, python_bundle, code, tmp_path, unconnected, monkeypatch
 ):
+    python_route(monkeypatch)
+    bundle = python_bundle
+    live = python_live
     loaded = load(bundle)
     for query in (live, loaded):
         first = bound(run(query, (3,)))
@@ -1487,9 +1559,12 @@ def test_values_are_checked_in_the_documented_order(live, code, unconnected):
     )
 
 
-def test_a_compiled_query_keeps_the_project_it_was_compiled_from(tmp_path, unconnected):
+def test_a_compiled_query_keeps_the_project_it_was_compiled_from(
+    tmp_path, unconnected, monkeypatch
+):
     """A compiled query is a snapshot: edits after compile_query change
     nothing until the next compile, even with the project gone."""
+    python_route(monkeypatch)
     project = api.write_example(tmp_path / "snapshot")
     query = compiled(project)
     before = bound(run(query))
@@ -1629,8 +1704,11 @@ def test_a_compiled_query_carries_each_let_as_its_own_block(tmp_path):
         )
 
 
-def test_each_route_prepares_a_let_query_with_its_let_source(tmp_path, unconnected):
+def test_each_route_prepares_a_let_query_with_its_let_source(
+    tmp_path, unconnected, monkeypatch
+):
     """An unopened attempt of every route binds the let's source like any other."""
+    python_route(monkeypatch)
     import _pietto_sql_emission as probe
 
     query = execution.compile_query(
@@ -1813,7 +1891,8 @@ def _with_values(description, change):
     )
 
 
-def test_a_compiled_values_query_carries_its_typed_rows_inline(tmp_path):
+def test_a_compiled_values_query_carries_its_typed_rows_inline(tmp_path, monkeypatch):
+    python_route(monkeypatch)
     query = execution.compile_query(
         values_example(tmp_path),
         module="main.pietto",
@@ -1861,8 +1940,9 @@ def test_a_compiled_values_query_carries_its_typed_rows_inline(tmp_path):
 
 
 def test_a_zero_source_values_query_prepares_on_postgres_with_pg_catalog(
-    tmp_path, unconnected
+    tmp_path, unconnected, monkeypatch
 ):
+    python_route(monkeypatch)
     query = execution.compile_query(
         values_example(tmp_path),
         module="main.pietto",
@@ -1879,8 +1959,11 @@ def test_a_zero_source_values_query_prepares_on_postgres_with_pg_catalog(
     ) == ("PIE-R1002", "POSTGRES_DEPLOYMENT_PREMISE_SCOPE")
 
 
-def test_a_parameterized_query_over_values_binds_without_io(tmp_path, unconnected):
+def test_a_parameterized_query_over_values_binds_without_io(
+    tmp_path, unconnected, monkeypatch
+):
     """A header parameter reads beside the VALUES columns it never shadows."""
+    python_route(monkeypatch)
     project = values_example(tmp_path)
     main = project / "main.pietto"
     main.write_text(
@@ -1945,11 +2028,12 @@ VALUES_CARRIERS = {
 @pytest.mark.parametrize("body", (VALUES_BESIDE, VALUES_EMPTY_BESIDE))
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 def test_values_beside_a_physical_source_compiles_loads_and_prepares(
-    tmp_path, target, body, unconnected
+    tmp_path, target, body, unconnected, monkeypatch
 ):
     """Each VALUES column keeps its target's literal carrier through compile,
     export and load, though no contract source field has MySQL's carriers, and
     the target's route prepares the query with the physical source only."""
+    python_route(monkeypatch)
     query = execution.compile_query(
         api.write_join_witness(tmp_path / target, target, body),
         module="main.pietto",
@@ -2143,9 +2227,11 @@ def test_a_premise_context_naming_a_values_column_is_a_compiled_refusal(tmp_path
 
 def test_export_and_compiled_emission_check_values_records_against_their_unit(
     tmp_path,
+    monkeypatch,
 ):
     """The exporter compares each VALUES record with the emitted unit, and the
     compiled emission compares the unit it rebuilds with the record."""
+    python_route(monkeypatch)
     from dataclasses import replace
 
     from pietto._project.project_compiled_schema import Scalar
@@ -2259,7 +2345,9 @@ def _replaced(description, kind, change):
 
 def test_a_compiled_existence_read_carries_its_block_use_and_inner_source(
     tmp_path,
+    monkeypatch,
 ):
+    python_route(monkeypatch)
     query = _flagged(tmp_path)
     bundle = execution.export_bundle(query)
     description = decode(bundle.payload)
@@ -2389,8 +2477,9 @@ def test_a_compiled_existence_read_carries_its_block_use_and_inner_source(
 
 
 def test_each_route_prepares_an_existence_read_with_its_inner_source(
-    tmp_path, unconnected
+    tmp_path, unconnected, monkeypatch
 ):
+    python_route(monkeypatch)
     query = _flagged(tmp_path)
     for route in ("postgres_rows", "postgres_adbc"):
         handle = run(query, route=route)
@@ -2562,8 +2651,9 @@ table scalar_only:
 
 
 def test_a_source_read_only_through_scalar_reads_compiles_and_loads(
-    tmp_path, unconnected
+    tmp_path, unconnected, monkeypatch
 ):
+    python_route(monkeypatch)
     query = execution.compile_query(
         let_example(tmp_path, SCALAR_ONLY),
         module="main.pietto",
@@ -2600,7 +2690,10 @@ def test_a_source_read_only_through_scalar_reads_compiles_and_loads(
     assert [s.name for s in sources] == ["items", "tags"]
 
 
-def test_each_route_prepares_a_scalar_read_with_its_inner_source(tmp_path, unconnected):
+def test_each_route_prepares_a_scalar_read_with_its_inner_source(
+    tmp_path, unconnected, monkeypatch
+):
+    python_route(monkeypatch)
     import _pietto_sql_emission as probe
 
     query = _priced(tmp_path / "postgres")
@@ -2775,8 +2868,9 @@ def test_a_compiled_membership_read_carries_its_operand_column_and_inner_source(
 
 
 def test_each_route_prepares_a_membership_read_with_its_inner_source(
-    tmp_path, unconnected
+    tmp_path, unconnected, monkeypatch
 ):
+    python_route(monkeypatch)
     query = _members(let_example(tmp_path, MEMBERSHIP_TAGS), policy="bind-safe")
     sql = query._template.artifact.rendered.sql.decode()
     assert '"s2"."item_id" NOT IN (SELECT "e0"."c0" FROM "p2" AS "e0")' in sql
@@ -2821,8 +2915,9 @@ def test_compile_query_refuses_a_two_column_membership_read(tmp_path):
 
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
 def test_a_null_left_value_takes_the_read_column_type_through_compile_and_load(
-    tmp_path, unconnected, policy
+    tmp_path, unconnected, policy, monkeypatch
 ):
+    python_route(monkeypatch)
     text = MEMBERSHIP_TAGS.replace(
         "        flag = 3 in tag_ids\n",
         "        flag = 3 in tag_ids\n        unknown = None not in tag_ids\n",
@@ -3031,8 +3126,9 @@ CROSS_READS = {
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
 @pytest.mark.parametrize("shape", tuple(CROSS_READS))
 def test_read_kinds_combine_through_compile_bundle_and_load(
-    tmp_path, unconnected, shape, policy
+    tmp_path, unconnected, shape, policy, monkeypatch
 ):
+    python_route(monkeypatch)
     body, expected = CROSS_READS[shape]
     query = execution.compile_query(
         let_example(tmp_path, CROSS_TAGS + body),
@@ -3104,7 +3200,8 @@ def _records_changed(description, targets):
     )
 
 
-def test_a_compiled_capture_names_the_outer_ports_of_its_read(tmp_path):
+def test_a_compiled_capture_names_the_outer_ports_of_its_read(tmp_path, monkeypatch):
+    python_route(monkeypatch)
     query = _matched(tmp_path)
     bundle = execution.export_bundle(query)
     description = decode(bundle.payload)
@@ -3274,12 +3371,13 @@ def test_a_compiled_capture_names_the_outer_ports_of_its_read(tmp_path):
     ),
 )
 def test_a_capturing_let_read_by_another_operator_is_that_read_on_load(
-    tmp_path, operator
+    tmp_path, operator, monkeypatch
 ):
     # Phase70 S14: a capturing let also executes in a membership or scalar
     # read. The existence read's records relabelled as one describe that read:
     # IN and NOT IN load and render it inline; a scalar read is no WHERE
     # condition. None fails inside the loader.
+    python_route(monkeypatch)
     bundle = execution.export_bundle(_matched(tmp_path))
     description = decode(bundle.payload)
     records = {r.address: r for r in description.records}
@@ -3495,10 +3593,11 @@ REVERSED_READS = {
 @pytest.mark.parametrize("dialect", ("postgres", "mysql"))
 @pytest.mark.parametrize("shape", sorted(REVERSED_READS))
 def test_capturing_lets_read_out_of_declaration_order_compile_and_load(
-    tmp_path, dialect, shape
+    tmp_path, dialect, shape, monkeypatch
 ):
     # The second let is read first: its capture is ordered by the plan, not by
     # the order the reads are discovered in.
+    python_route(monkeypatch)
     q = '"' if dialect == "postgres" else "`"
     for policy in ("preserve", "bind-safe"):
         body = TWO_CAPTURES + REVERSED_READS[shape]
@@ -3540,10 +3639,13 @@ STAGED_READS = {
 
 @pytest.mark.parametrize("dialect", ("postgres", "mysql"))
 @pytest.mark.parametrize("shape", sorted(STAGED_READS))
-def test_a_capture_read_after_row_stages_compiles_and_loads(tmp_path, dialect, shape):
+def test_a_capture_read_after_row_stages_compiles_and_loads(
+    tmp_path, dialect, shape, monkeypatch
+):
     # The reading body reads a let, WHERE or window stage of its own
     # declaration: a carried column stays in its binding, a computed or copied
     # one belongs to none.
+    python_route(monkeypatch)
     for policy in ("preserve", "bind-safe"):
         project = _witness(tmp_path / policy, STAGED_READS[shape], dialect, policy)
         _, bundle = _witness_round_trip(project, dialect, policy)
@@ -3605,10 +3707,11 @@ NARROWED_CAPTURES = {
 @pytest.mark.parametrize("dialect", ("postgres", "mysql"))
 @pytest.mark.parametrize("shape", sorted(NARROWED_CAPTURES))
 def test_a_captured_field_an_on_condition_narrows_stays_nullable_through_load(
-    tmp_path, dialect, shape
+    tmp_path, dialect, shape, monkeypatch
 ):
     # The INNER JOIN ON narrows the read port; the captured field keeps its
     # input field's nullable type, and the loader re-derives that rule.
+    python_route(monkeypatch)
     for policy in ("preserve", "bind-safe"):
         project = _witness(tmp_path / policy, NARROWED_CAPTURES[shape], dialect, policy)
         _, bundle = _witness_round_trip(project, dialect, policy)
@@ -3661,10 +3764,11 @@ BOUND_CAPTURES = {
 @pytest.mark.parametrize("dialect", ("postgres", "mysql"))
 @pytest.mark.parametrize("shape", sorted(BOUND_CAPTURES))
 def test_bind_safe_literals_of_a_capturing_let_bind_in_rendered_order(
-    tmp_path, dialect, shape
+    tmp_path, dialect, shape, monkeypatch
 ):
     # An inline let's SELECT renders before its WHERE: each native placeholder
     # binds the slot of the literal written at its place in the statement.
+    python_route(monkeypatch)
     project = _witness(tmp_path / "bind", BOUND_CAPTURES[shape], dialect, "bind-safe")
     query, bundle = _witness_round_trip(project, dialect, "bind-safe")
     inline, _ = _witness_round_trip(
@@ -3714,9 +3818,12 @@ def _aliased(record, alias):
     return {record.address: (*record.values[:-1], (*layout[:2], alias, *layout[3:]))}
 
 
-def test_a_loaded_inline_let_alias_names_no_relation_of_its_reader(tmp_path):
+def test_a_loaded_inline_let_alias_names_no_relation_of_its_reader(
+    tmp_path, monkeypatch
+):
     # A correlated reference names its reading body's alias: an inline let's
     # unit named like it (or the reverse) would read the let's own row.
+    python_route(monkeypatch)
     bundle = execution.export_bundle(_matched(tmp_path / "exists"))
     description = decode(bundle.payload)
     units = [r for r in description.records if "layout" in FIELDS[r.address.kind]]
@@ -3796,11 +3903,14 @@ ORDERED_JOIN_READS = {
 
 
 @pytest.mark.parametrize("shape", sorted(ORDERED_JOIN_READS))
-def test_an_ordered_read_of_a_join_reader_compiles_and_loads(tmp_path, shape):
+def test_an_ordered_read_of_a_join_reader_compiles_and_loads(
+    tmp_path, shape, monkeypatch
+):
     # PostgreSQL's ORDER BY and LIMIT wrapper of the read repeats the JOIN
     # reader's stage alias: it names the derived table every correlated
     # reference lies inside, never in scope there. A unit the references lie
     # in, or between them and the wrapper, still takes no alias of the reader.
+    python_route(monkeypatch)
     body = ORDERED_JOIN_READER + ORDERED_JOIN_READS[shape]
     for policy in ("preserve", "bind-safe"):
         project = _witness(tmp_path / policy, body, "postgres", policy)
@@ -3903,8 +4013,9 @@ def test_a_capture_of_columns_known_only_after_completion_is_refused(
 
 
 def test_each_route_prepares_a_correlated_read_with_its_inner_source(
-    tmp_path, unconnected
+    tmp_path, unconnected, monkeypatch
 ):
+    python_route(monkeypatch)
     query = _matched(tmp_path)
     for route in ("postgres_rows", "postgres_adbc"):
         handle = run(query, route=route)
@@ -4049,7 +4160,10 @@ query picked_items(cut: Int):
 """
 
 
-def test_a_parameter_after_a_capturing_let_binds_in_text_order(tmp_path, unconnected):
+def test_a_parameter_after_a_capturing_let_binds_in_text_order(
+    tmp_path, unconnected, monkeypatch
+):
+    python_route(monkeypatch)
     query = execution.compile_query(
         let_example(tmp_path, PARAMETER_OVER_CAPTURE),
         module="main.pietto",
@@ -4097,8 +4211,9 @@ table chained_items:
 
 
 def test_a_capturing_let_over_a_forward_let_chain_binds_slots_in_text_order(
-    tmp_path, unconnected
+    tmp_path, unconnected, monkeypatch
 ):
+    python_route(monkeypatch)
     query = execution.compile_query(
         let_example(tmp_path, CAPTURE_CHAIN),
         module="main.pietto",
@@ -4178,7 +4293,8 @@ def _lateral_records(description, targets):
     )
 
 
-def test_a_compiled_lateral_capture_names_the_join_left_ports(tmp_path):
+def test_a_compiled_lateral_capture_names_the_join_left_ports(tmp_path, monkeypatch):
+    python_route(monkeypatch)
     query = _lateral_items(tmp_path)
     bundle = execution.export_bundle(query)
     description = decode(bundle.payload)
@@ -4284,9 +4400,10 @@ def test_a_compiled_lateral_capture_names_the_join_left_ports(tmp_path):
 
 @pytest.mark.parametrize("top_k", (False, True))
 def test_each_route_prepares_a_lateral_join_with_its_inner_source(
-    tmp_path, unconnected, top_k
+    tmp_path, unconnected, top_k, monkeypatch
 ):
     # A let ending in ORDER BY and LIMIT (a top-k per left row) prepares alike.
+    python_route(monkeypatch)
     order = "        order by:\n            id desc\n        limit 2\n" if top_k else ""
     query = execution.compile_query(
         let_example(
@@ -4395,7 +4512,10 @@ query picked_later(cut: Int):
 """
 
 
-def test_a_parameter_after_a_lateral_let_binds_in_text_order(tmp_path, unconnected):
+def test_a_parameter_after_a_lateral_let_binds_in_text_order(
+    tmp_path, unconnected, monkeypatch
+):
+    python_route(monkeypatch)
     query = execution.compile_query(
         let_example(tmp_path, PARAMETER_OVER_LATERAL),
         module="main.pietto",
@@ -4423,8 +4543,9 @@ LATERAL_CHAIN = CAPTURE_CHAIN.replace("chained_items", "lateral_chain").replace(
 
 
 def test_a_lateral_let_over_a_forward_let_chain_binds_slots_in_text_order(
-    tmp_path, unconnected
+    tmp_path, unconnected, monkeypatch
 ):
+    python_route(monkeypatch)
     query = execution.compile_query(
         let_example(tmp_path, LATERAL_CHAIN),
         module="main.pietto",
@@ -4445,9 +4566,10 @@ def test_a_lateral_let_over_a_forward_let_chain_binds_slots_in_text_order(
     assert bound(run(loaded, values=(4, 5, 6))) == (sql, (4, 5, 6))
 
 
-def test_a_compiled_left_lateral_join_round_trips(tmp_path, unconnected):
+def test_a_compiled_left_lateral_join_round_trips(tmp_path, unconnected, monkeypatch):
     # Phase70 S13: the LEFT JOIN keeps every item; the let's tag_id is
     # null-extended in the compiled output and the bundle replays the bytes.
+    python_route(monkeypatch)
     text = LATERAL_TAGS.replace(
         "    let t = later_tags\n    cross join t\n",
         "    let t = later_tags\n    left join t on True\n",
@@ -4531,8 +4653,9 @@ CORRELATED_ITEMS_SQL = (
 
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
 def test_compiled_correlated_scalar_and_in_reads_round_trip(
-    tmp_path, unconnected, policy
+    tmp_path, unconnected, policy, monkeypatch
 ):
+    python_route(monkeypatch)
     query = execution.compile_query(
         let_example(tmp_path, CORRELATED_TAGS),
         module="main.pietto",
@@ -4606,7 +4729,10 @@ def test_compiled_correlated_reads_refuse_valid_looking_forgeries(tmp_path):
         verify_export(forged, outcome.artifact)
 
 
-def test_each_route_prepares_correlated_scalar_and_in_reads(tmp_path, unconnected):
+def test_each_route_prepares_correlated_scalar_and_in_reads(
+    tmp_path, unconnected, monkeypatch
+):
+    python_route(monkeypatch)
     import _pietto_sql_emission as probe
 
     item = probe.join_witness(
@@ -4699,8 +4825,9 @@ ORDERED_ITEMS_SQL = (
 
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
 def test_correlated_order_and_limit_reads_compile_and_prepare_on_postgres(
-    tmp_path, unconnected, policy
+    tmp_path, unconnected, policy, monkeypatch
 ):
+    python_route(monkeypatch)
     query = execution.compile_query(
         let_example(tmp_path, ORDERED_TAGS),
         module="main.pietto",
@@ -4851,7 +4978,10 @@ query tagged_since(low: Int, note: Text | None):
 """
 
 
-def test_header_reads_inside_capturing_lets_bind_on_every_route(tmp_path, unconnected):
+def test_header_reads_inside_capturing_lets_bind_on_every_route(
+    tmp_path, unconnected, monkeypatch
+):
+    python_route(monkeypatch)
     query = execution.compile_query(
         let_example(tmp_path, HEADER_CAPTURE_TAGS),
         module="main.pietto",
@@ -4918,7 +5048,10 @@ query tagged_after(low: Int, note: Text | None):
 """
 
 
-def test_obligations_inside_capturing_lets_bind_on_every_route(tmp_path, unconnected):
+def test_obligations_inside_capturing_lets_bind_on_every_route(
+    tmp_path, unconnected, monkeypatch
+):
+    python_route(monkeypatch)
     for policy, arguments in (
         ("preserve", lambda low, note: (low, note)),
         ("bind-safe", lambda low, note: (low, 1, note)),
@@ -4969,6 +5102,7 @@ def test_load_refuses_a_values_unit_rebuilt_as_a_series(tmp_path, monkeypatch):
     once its unit names the function, so the compiled VALUES check pins the
     function fields; the unchanged rebuild through the same builder loads.
     The bundle bytes are untouched, so the refusal is the rebuilt query's."""
+    python_route(monkeypatch)
     from dataclasses import replace
 
     from pietto._project import project_sql_emission_values as valuing
@@ -5035,7 +5169,8 @@ def compiled_series(directory):
     )
 
 
-def test_a_compiled_series_carries_its_identity_and_three_values(tmp_path):
+def test_a_compiled_series_carries_its_identity_and_three_values(tmp_path, monkeypatch):
+    python_route(monkeypatch)
     from pietto._project.project_compiled_schema import Scalar
 
     query = compiled_series(tmp_path)
@@ -5144,9 +5279,11 @@ def test_load_refuses_a_series_record_compile_query_never_writes(tmp_path):
 
 def test_export_and_compiled_emission_check_series_records_against_their_unit(
     tmp_path,
+    monkeypatch,
 ):
     """A different but well-formed series is caught against the live plan by
     the exporter, and against its record by the compiled emission check."""
+    python_route(monkeypatch)
     from dataclasses import replace
 
     from pietto._project.project_compiled_schema import Scalar
@@ -5213,10 +5350,11 @@ def test_export_and_compiled_emission_check_series_records_against_their_unit(
 
 
 def test_a_zero_source_series_prepares_on_postgres_with_pg_catalog(
-    tmp_path, unconnected
+    tmp_path, unconnected, monkeypatch
 ):
     """The series is qualified by its session context and the pg_catalog
     premise only; a premise without pg_catalog is refused before connecting."""
+    python_route(monkeypatch)
     query = compiled_series(tmp_path)
     handle = run(query, premise=execution.PostgresDeploymentPremise(("pg_catalog",)))
     assert handle.route == "postgres_rows" and handle.outcome.end == "NOT_STARTED"

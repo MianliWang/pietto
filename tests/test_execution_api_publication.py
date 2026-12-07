@@ -12,6 +12,7 @@ from pietto._project import project_job_publication as publication
 from pietto._project import project_job_replay as replay
 from pietto._project import project_job_store as store
 from pietto._project import project_job_collection as collection
+from _pietto_cli_python_route import python_route
 
 
 def _closing(workspace, job):
@@ -79,6 +80,7 @@ def test_publication_checks_the_parameters_type_before_workspace_open(monkeypatc
 def test_publication_preserves_real_members_and_source_free_saved_read(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     saved = public_cases.completed_saved_result(tmp_path, monkeypatch)
     if saved is None:
         return
@@ -185,6 +187,7 @@ def test_publication_acceptance_defers_arrow_binding_until_member_verify(
 def test_publication_replay_reports_partial_without_claiming_again(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     saved = public_cases.completed_saved_result(tmp_path, monkeypatch)
     if saved is None:
         return

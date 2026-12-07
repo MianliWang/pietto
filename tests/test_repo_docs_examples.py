@@ -27,6 +27,7 @@ from pietto.errors import Severity
 from pietto.parser_api import parse_source
 from pietto.semantic import CheckMode, analyze
 from pietto.source_format import format_source
+from _pietto_cli_python_route import python_route
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DOCUMENTS = ("README.md", "docs/language.md", "docs/style.md", "docs/worked-example.md")
@@ -209,13 +210,14 @@ def test_worked_example_commands_run_as_the_page_shows(
 
 @pytest.mark.parametrize("family", ("postgres", "mysql"))
 def test_the_two_module_example_has_the_sql_of_one_module(
-    tmp_path: Path, family: str
+    tmp_path: Path, family: str, monkeypatch
 ) -> None:
     """Each query of the page's two modules compiles to the SQL of the same
     declarations in one module (the def and the relationship moved, the
     imports and exports dropped), on PostgreSQL and, with `mysql.table`
     sources, on MySQL; the live template and a bundle that export_bundle wrote
     and load_bundle read bind to that SQL."""
+    python_route(monkeypatch)
     from pietto import execution
     from pietto._project.project_execution_template import bind_values
 

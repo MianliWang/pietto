@@ -15,6 +15,7 @@ from pietto._project import project_execution as ex
 from pietto._project import project_execution_reader as reader
 from pietto._project import project_public_execution as composition
 from pietto.execution import _errors as errors
+from _pietto_cli_python_route import python_route
 
 
 def _handle():
@@ -27,6 +28,7 @@ def _handle():
 
 
 def test_a_schema_export_does_not_open_or_consume_the_attempt(monkeypatch):
+    python_route(monkeypatch)
     handle = _handle()
     calls = []
 
@@ -41,6 +43,7 @@ def test_a_schema_export_does_not_open_or_consume_the_attempt(monkeypatch):
 
 
 def test_a_schema_export_failure_is_unchained_handle_misuse(monkeypatch):
+    python_route(monkeypatch)
     handle = _handle()
 
     def missing(owner):

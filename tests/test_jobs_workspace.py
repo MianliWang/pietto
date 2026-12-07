@@ -14,6 +14,7 @@ import pytest
 import _pietto_execution_jobs_probe as probe
 from pietto._project import project_job_workspace as w
 from pietto._project.project_job_workspace import JobStoreError
+from _pietto_cli_python_route import python_route
 
 
 @pytest.fixture
@@ -141,6 +142,7 @@ def test_storage_class_decides_what_an_observed_refusal_does(
     tmp_path, monkeypatch, declared
 ):
     # An unqualified engine refuses on every host; no class grants qualification.
+    python_route(monkeypatch)
     monkeypatch.setattr(w, "QUALIFIED_SQLITE", frozenset())
     monkeypatch.setattr(probe, "STORAGE_CLASS_OPTION", declared)
     monkeypatch.delenv(probe.STORAGE_CLASS_VARIABLE, raising=False)
@@ -166,6 +168,9 @@ def test_probe_import_and_hosted_refusal_do_not_import_pytest(tmp_path):
     code = (
         "import sys; sys.path.insert(0, sys.argv[1]); "
         "import _pietto_execution_jobs_probe as probe; "
+        "from pietto import _dispatch; "
+        # The probe's Python path: the patched table below is Python's.
+        "_dispatch._PYTHON_ONLY = frozenset({'api.execution'}); "
         "from pietto._project import project_job_workspace as w; "
         "w.QUALIFIED_SQLITE = frozenset(); "
         "assert probe.qualified(sys.argv[2]) is False; "

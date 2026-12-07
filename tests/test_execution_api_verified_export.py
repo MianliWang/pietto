@@ -9,6 +9,7 @@ import pytest
 
 import _pietto_jobs_public_cases as cases
 import pietto.execution as execution
+from _pietto_cli_python_route import python_route
 
 
 def _tree(root):
@@ -123,6 +124,7 @@ def test_verified_export_checks_the_parameters_type_before_workspace_open(
 def test_verified_export_reads_one_fixed_real_snapshot_without_writes(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     case = cases.completed_saved_result(tmp_path, monkeypatch)
     if case is None:
         pytest.skip("qualified local storage is unavailable")
@@ -170,6 +172,7 @@ def test_verified_export_refuses_wrong_trust_or_fixed_extent_before_delivery(
 def test_verified_export_accepts_only_the_public_scalar_compatibility_record(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     case = cases.completed_saved_result(tmp_path, monkeypatch)
     if case is None:
         pytest.skip("qualified local storage is unavailable")
@@ -190,6 +193,7 @@ def test_verified_export_accepts_only_the_public_scalar_compatibility_record(
 def test_verified_export_refuses_a_missing_or_corrupt_committed_member(
     tmp_path, monkeypatch, damage
 ):
+    python_route(monkeypatch)
     case = cases.completed_saved_result(tmp_path, monkeypatch)
     if case is None:
         pytest.skip("qualified local storage is unavailable")
@@ -221,6 +225,7 @@ def test_verified_export_refuses_a_missing_or_corrupt_committed_member(
 
 
 def test_verified_export_ignores_an_uncommitted_staging_file(tmp_path, monkeypatch):
+    python_route(monkeypatch)
     case = cases.completed_saved_result(tmp_path, monkeypatch)
     if case is None:
         pytest.skip("qualified local storage is unavailable")
@@ -242,6 +247,7 @@ def test_verified_export_ignores_an_uncommitted_staging_file(tmp_path, monkeypat
 def test_verified_export_early_close_releases_its_reader_lease_without_writes(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     case = cases.completed_saved_result(tmp_path, monkeypatch)
     if case is None:
         pytest.skip("qualified local storage is unavailable")
@@ -263,6 +269,7 @@ def test_verified_export_early_close_releases_its_reader_lease_without_writes(
 def test_verified_export_reads_a_retired_generation_without_new_state(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     case = cases.completed_saved_result(tmp_path, monkeypatch)
     if case is None:
         pytest.skip("qualified local storage is unavailable")
@@ -312,6 +319,7 @@ def test_verified_export_refuses_a_collected_member_without_writes(
 def test_verified_export_survives_an_exhausted_operation_quota_without_writes(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     case = cases.completed_saved_result(tmp_path, monkeypatch)
     if case is None:
         pytest.skip("qualified local storage is unavailable")
@@ -360,6 +368,7 @@ def test_verified_export_survives_an_exhausted_operation_quota_without_writes(
 def test_verified_export_reads_each_member_once_when_rebatching(
     tmp_path, monkeypatch, batch_rows
 ):
+    python_route(monkeypatch)
     case = cases.completed_saved_result(tmp_path, monkeypatch)
     if case is None:
         pytest.skip("qualified local storage is unavailable")
@@ -385,6 +394,7 @@ def test_verified_export_reads_each_member_once_when_rebatching(
 def test_verified_export_rechecks_cache_before_a_held_member(
     tmp_path, monkeypatch, failure
 ):
+    python_route(monkeypatch)
     case = cases.completed_saved_result(tmp_path, monkeypatch)
     if case is None:
         pytest.skip("qualified local storage is unavailable")

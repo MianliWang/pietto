@@ -11,6 +11,7 @@ import _pietto_execution_jobs_probe as workspace_probe
 import pietto.execution as execution
 from pietto._project import project_job_store as store
 from pietto._project import project_job_workspace as private_workspace
+from _pietto_cli_python_route import python_route
 
 
 def _saved(tmp_path, monkeypatch):
@@ -247,6 +248,7 @@ def test_inspection_refuses_wrong_workspace_identity_and_keeps_consumer_trust_fr
 def test_inspection_refuses_a_job_revision_change_instead_of_merging_reads(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     unstarted = _unstarted(tmp_path)
     if unstarted is None:
         return

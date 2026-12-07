@@ -33,6 +33,7 @@ from pietto._project.project_execution_template import (
     prepare_compiled_template,
 )
 from pietto.execution import _relay as relay
+from _pietto_cli_python_route import on_python, python_route
 
 pytestmark = pytest.mark.ci_workload("general-runtime")
 
@@ -68,12 +69,12 @@ def _compiled(directory, extra=""):
 
 @pytest.fixture(scope="module")
 def query(tmp_path_factory):
-    return _compiled(tmp_path_factory.mktemp("collection-flat"))
+    return on_python(_compiled, tmp_path_factory.mktemp("collection-flat"))
 
 
 @pytest.fixture(scope="module")
 def series(tmp_path_factory):
-    return _compiled(tmp_path_factory.mktemp("collection-series"), SERIES)
+    return on_python(_compiled, tmp_path_factory.mktemp("collection-series"), SERIES)
 
 
 @pytest.fixture(scope="module")
@@ -160,7 +161,10 @@ def _new_drivers(before):
     )
 
 
-def test_flat_compiled_roots_have_no_collection_operation(query, series, templates):
+def test_flat_compiled_roots_have_no_collection_operation(
+    query, series, templates, monkeypatch
+):
+    python_route(monkeypatch)
     for value in (
         query,
         series,
@@ -333,6 +337,7 @@ def test_actual_public_collect_prepares_without_connecting(tmp_path):
 
 
 def test_public_execute_admits_a_collection_only_on_postgres_rows(query, monkeypatch):
+    python_route(monkeypatch)
     handle = execution.execute(query, **_postgres("postgres_adbc"))
     assert type(handle) is execution.ResultHandle
     handle.close()
@@ -674,6 +679,7 @@ def test_aliased_parent_edges_and_repeated_nested_outputs_are_not_deduplicated(
 def test_save_opens_a_collection_while_relay_stays_refused(
     query, tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     opened, sinks = [], []
     real_sink = relay._sink_target
 
@@ -729,6 +735,7 @@ def test_r2_refuses_a_collection_before_its_other_shape_checks(
 ):
     """The series join also reads a generated series, which R2 refuses as a
     coordinate basis: a collection is reported first."""
+    python_route(monkeypatch)
     query = request.getfixturevalue(name)
     bundle = execution.export_bundle(query)
     workspace = _workspace(tmp_path)
@@ -795,6 +802,7 @@ def test_r2_refuses_a_collection_before_its_other_shape_checks(
 def test_actual_flat_unnest_opens_save_but_keeps_other_collection_refusals(
     tmp_path, monkeypatch, name
 ):
+    python_route(monkeypatch)
     from pietto._project import project_execution_postgres as pg
 
     project = api.write_nested_unnest(tmp_path / "project", name)

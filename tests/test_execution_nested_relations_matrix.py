@@ -25,6 +25,7 @@ import pytest
 import _pietto_execution_api as api
 import _pietto_execution_nested_matrix as m
 import pietto.execution as execution
+from _pietto_cli_python_route import on_python, python_route
 
 pytestmark = pytest.mark.ci_workload("general-runtime")
 
@@ -47,31 +48,40 @@ def _origins(query):
 
 @pytest.fixture(scope="module")
 def postgres(tmp_path_factory):
-    return _origins(
-        execution.compile_query(
-            api.write_example(tmp_path_factory.mktemp("matrix-postgres")),
-            module="main.pietto",
-            kind="table",
-            name="active_items",
-            dialect="postgres",
-            emission_contract="contract.json",
+    def build():
+        return _origins(
+            execution.compile_query(
+                api.write_example(tmp_path_factory.mktemp("matrix-postgres")),
+                module="main.pietto",
+                kind="table",
+                name="active_items",
+                dialect="postgres",
+                emission_contract="contract.json",
+            )
         )
-    )
+
+    # Its tests observe Python's route.
+    return on_python(build)
 
 
 @pytest.fixture(scope="module")
 def mysql(tmp_path_factory):
     project = tmp_path_factory.mktemp("matrix-mysql") / "project"
-    return _origins(
-        execution.compile_query(
-            api.write_join_witness(project, "mysql", MYSQL_BODY),
-            module="main.pietto",
-            kind="query",
-            name="result",
-            dialect="mysql",
-            emission_contract="contract.json",
+
+    def build():
+        return _origins(
+            execution.compile_query(
+                api.write_join_witness(project, "mysql", MYSQL_BODY),
+                module="main.pietto",
+                kind="query",
+                name="result",
+                dialect="mysql",
+                emission_contract="contract.json",
+            )
         )
-    )
+
+    # Its tests observe Python's route.
+    return on_python(build)
 
 
 def _control(dialect, entry, route, origin):
@@ -123,8 +133,9 @@ def test_a_collection_query_still_exports_its_bundle(request, dialect, origin):
 @pytest.mark.parametrize("origin", ("live", "bundle"))
 @pytest.mark.parametrize("dialect", ("postgres", "mysql"))
 def test_every_public_query_entry_meets_its_cell_before_any_effect(
-    request, tmp_path, dialect, origin
+    request, tmp_path, dialect, origin, monkeypatch
 ):
+    python_route(monkeypatch)
     query = request.getfixturevalue(dialect)[origin]
     cells = [(dialect, e, r, origin) for r in m.ROUTES for e in m.ENTRIES]
     with m.Witness(tmp_path) as witness:
@@ -153,7 +164,10 @@ def test_every_public_query_entry_meets_its_cell_before_any_effect(
     assert m.laws(facts) == ()
 
 
-def test_precedence_of_a_missing_premise_and_collection_words(postgres, tmp_path):
+def test_precedence_of_a_missing_premise_and_collection_words(
+    postgres, tmp_path, monkeypatch
+):
+    python_route(monkeypatch)
     query = postgres["live"]
     with m.Witness(tmp_path) as witness:
         for entry, route in (
@@ -177,6 +191,7 @@ def test_precedence_of_a_missing_premise_and_collection_words(postgres, tmp_path
 
 
 def test_the_effect_witnesses_see_what_they_witness(postgres, tmp_path, monkeypatch):
+    python_route(monkeypatch)
     query = postgres["live"]
     with m.Witness(tmp_path) as witness:
         raw = socket.create_connection(("127.0.0.1", witness.port))
@@ -214,6 +229,7 @@ def test_the_effect_witnesses_see_what_they_witness(postgres, tmp_path, monkeypa
 
 
 def test_shared_window_connections_are_not_dropped(postgres, tmp_path, monkeypatch):
+    python_route(monkeypatch)
     query = postgres["live"]
     with m.Witness(tmp_path) as witness:
         real = m.public_call

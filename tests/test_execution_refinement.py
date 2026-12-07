@@ -21,6 +21,7 @@ from pietto._project.project_refinement_enumeration import (
     verify_refined_execution,
 )
 from _pietto_execution_rows_cases import build
+from _pietto_cli_python_route import python_route
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
@@ -210,9 +211,12 @@ NOW_READS = {
 
 
 @pytest.mark.parametrize("shape", NOW_READS)
-def test_r2_pages_bind_one_statement_clock_for_every_now_read(tmp_path, shape):
+def test_r2_pages_bind_one_statement_clock_for_every_now_read(
+    tmp_path, shape, monkeypatch
+):
     """Every `now()` read of an R2 page is the one placeholder that binds the
     generation's statement time, on its first page and on a continuation."""
+    python_route(monkeypatch)
     from pietto._project.project_refinement_rendering import render
     from pietto._project.project_refinement_verification import (
         _placeholders,
@@ -258,10 +262,11 @@ def test_r2_pages_bind_one_statement_clock_for_every_now_read(tmp_path, shape):
             render(statement, query.original, controls, _guards=object(), clock=CLOCK)
 
 
-def test_a_statement_clock_needs_a_now_read_that_r2_reads(tmp_path):
+def test_a_statement_clock_needs_a_now_read_that_r2_reads(tmp_path, monkeypatch):
     """A query without `now()` binds no statement time; a `now()` inside
     another call is SQL R2 does not read, refused as such, never an
     IndexError."""
+    python_route(monkeypatch)
     from pietto._project.project_refinement_rendering import render
     from pietto._project.project_refinement_verification import (
         page_syntax,
@@ -288,9 +293,10 @@ def test_a_statement_clock_needs_a_now_read_that_r2_reads(tmp_path):
         verify_native(native, day, size=2, clock=CLOCK)
 
 
-def test_each_now_read_charges_the_parameter_limit(tmp_path):
+def test_each_now_read_charges_the_parameter_limit(tmp_path, monkeypatch):
     """D70.07: each `now()` read of the largest page is one more placeholder
     within the contract's `parameters` limit."""
+    python_route(monkeypatch)
     import json
 
     from pietto._project.project_refinement_rendering import render

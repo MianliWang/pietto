@@ -17,6 +17,7 @@ import _pietto_execution_jobs_probe as workspace_probe
 import _pietto_sql_emission as sql_emission
 import _pietto_sql_nullsafe_cells as nullsafe_cells
 from pietto._project import project_public_r2_proposal as proposal
+from _pietto_cli_python_route import python_route
 
 
 def _live_request(tmp_path):
@@ -150,7 +151,10 @@ def test_live_refinement_refuses_bundle_and_fixes_tie_policy(monkeypatch):
     }
 
 
-def test_live_witness_refuses_plain_copied_and_mismatched_requests(tmp_path):
+def test_live_witness_refuses_plain_copied_and_mismatched_requests(
+    tmp_path, monkeypatch
+):
+    python_route(monkeypatch)
     from pietto._project.project_execution import ExecutionError, verify_compiled_owner
     from pietto._project.project_execution_template import bind_values
     from pietto._project.project_refinement import LiveR2Witness
@@ -210,7 +214,10 @@ def test_live_witness_refuses_plain_copied_and_mismatched_requests(tmp_path):
         proposal.prepare_live_refinement(_query, binding, (wrong,))
 
 
-def test_live_refinement_requires_a_source_read_only_inside_a_let(tmp_path):
+def test_live_refinement_requires_a_source_read_only_inside_a_let(
+    tmp_path, monkeypatch
+):
+    python_route(monkeypatch)
     import _pietto_execution_api as api
     from pietto._project.project_execution_template import bind_values
     from pietto.execution import R2SourceInput, compile_query
@@ -272,6 +279,7 @@ def test_live_refinement_requires_a_source_read_only_inside_a_let(tmp_path):
 
 def test_r2_refuses_a_computed_group_key_before_any_workspace(tmp_path, monkeypatch):
     """A query that groups by its own `let` value is not an R2 shape yet."""
+    python_route(monkeypatch)
     import sys
 
     import _pietto_execution_api as api
@@ -575,9 +583,10 @@ def _r2_calls(query, inputs, *, job=None, pin=None, **restated):
 
 
 @pytest.mark.parametrize("form", NOW_FORMS)
-def test_r2_reads_now_on_postgres(tmp_path, form):
+def test_r2_reads_now_on_postgres(tmp_path, form, monkeypatch):
     """R2 runs a `now()` read that it reads in its SQL; it refuses one whose
     SQL it does not read before any workspace, after its other refusals."""
+    python_route(monkeypatch)
     import pietto.execution as execution
     from pietto._project.project_execution_template import bind_values
 
@@ -606,10 +615,11 @@ def test_r2_reads_now_on_postgres(tmp_path, form):
             )
 
 
-def test_r2_checks_now_sql_only_when_restated_values_bind(tmp_path):
+def test_r2_checks_now_sql_only_when_restated_values_bind(tmp_path, monkeypatch):
     """`recover` renders the first page with the restated values, so with
     values that do not bind it goes on to the workspace, which refuses it
     (here the unopenable one, by its parent), never connecting."""
+    python_route(monkeypatch)
     import pietto.execution as execution
 
     query, inputs = _now_query(
@@ -628,10 +638,11 @@ def test_r2_checks_now_sql_only_when_restated_values_bind(tmp_path):
         assert (rejected.value.code, rejected.value.detail) == refusal
 
 
-def test_mysql_r2_refuses_now_in_its_place(tmp_path):
+def test_mysql_r2_refuses_now_in_its_place(tmp_path, monkeypatch):
     """MySQL R2 has no statement time yet: it refuses a query that reads
     `now()` where 0.1.11 did, before the computed-key refusal, while
     PostgreSQL makes its check last."""
+    python_route(monkeypatch)
     from pietto._project.project_refinement import _live_shape
 
     query, inputs = _now_query(tmp_path, NOW_FORMS["computed_key"][0], True)
@@ -652,8 +663,9 @@ def test_mysql_r2_refuses_now_in_its_place(tmp_path):
             _live_shape(relabelled, requirements)
 
 
-def test_a_reused_let_refines_like_its_module_level_equivalent(tmp_path):
+def test_a_reused_let_refines_like_its_module_level_equivalent(tmp_path, monkeypatch):
     """R2 coordinates of a diamond of lets are those of the module-level diamond."""
+    python_route(monkeypatch)
     import _pietto_execution_api as api
     from pietto._project.project_execution_template import bind_values
     from pietto.execution import R2SourceInput, compile_query
@@ -779,6 +791,7 @@ BLOCK_READS = {
 def test_live_refinement_refuses_a_let_read_after_its_source_closure(
     tmp_path, monkeypatch, let, read
 ):
+    python_route(monkeypatch)
     import _pietto_execution_api as api
     from pietto._project.project_execution_template import bind_values
     from pietto.execution import R2SourceInput, compile_query
@@ -893,7 +906,10 @@ def test_live_refinement_refuses_a_let_read_after_its_source_closure(
     )
 
 
-def test_live_refinement_refuses_a_scalar_read_after_its_source_closure(tmp_path):
+def test_live_refinement_refuses_a_scalar_read_after_its_source_closure(
+    tmp_path, monkeypatch
+):
+    python_route(monkeypatch)
     import _pietto_execution_api as api
     from pietto._project.project_execution_template import bind_values
     from pietto.execution import R2SourceInput, compile_query
@@ -957,6 +973,7 @@ def test_live_refinement_refuses_a_scalar_read_after_its_source_closure(tmp_path
 def test_a_membership_read_is_refused_after_its_source_closure_before_any_workspace(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     import socket
 
     import _pietto_execution_api as api
@@ -1078,7 +1095,10 @@ TAIL_ANY = {
 
 
 @pytest.mark.parametrize("name", sorted(TAIL_ANY))
-def test_live_refinement_refines_a_tail_any_as_its_semi_or_anti_join(tmp_path, name):
+def test_live_refinement_refines_a_tail_any_as_its_semi_or_anti_join(
+    tmp_path, name, monkeypatch
+):
+    python_route(monkeypatch)
     import _pietto_execution_api as api
     from pietto._project.project_execution_template import bind_values
     from pietto._project.project_refinement_rendering import render
@@ -1171,7 +1191,10 @@ def test_live_refinement_refines_a_tail_any_as_its_semi_or_anti_join(tmp_path, n
     ),
     ids=("own_key", "read_key"),
 )
-def test_r2_refusals_keep_their_order_closure_group_key_then_block_read(tmp_path, text):
+def test_r2_refusals_keep_their_order_closure_group_key_then_block_read(
+    tmp_path, text, monkeypatch
+):
+    python_route(monkeypatch)
     import _pietto_execution_api as api
     from pietto._project.project_execution_template import bind_values
     from pietto.execution import R2SourceInput, compile_query
@@ -1233,6 +1256,7 @@ def test_live_refinement_refuses_a_lateral_join_after_its_source_closure(
     # proven row coordinates; R2 refuses it once the complete source closure,
     # including the source read only inside the let, has been checked. A let
     # ending in ORDER BY and LIMIT (a top-k per left row) is refused alike.
+    python_route(monkeypatch)
     import socket
 
     import _pietto_execution_api as api
@@ -1336,9 +1360,10 @@ def test_live_refinement_refuses_a_lateral_join_after_its_source_closure(
     )
 
 
-def test_r2_refuses_a_paired_mysql_form_before_any_workspace(tmp_path):
+def test_r2_refuses_a_paired_mysql_form_before_any_workspace(tmp_path, monkeypatch):
     """A MySQL statement opened as a qualification-pack form is that form
     only, so R2 refuses to refine it (Phase77 S16, S10, S08, S11, S14, S17)."""
+    python_route(monkeypatch)
     import _pietto_sql_paired as paired_forms
     import pietto.execution as execution
     from pietto._project.project_execution_template import bind_values
@@ -1830,10 +1855,11 @@ MYSQL_0111_FORMS = {
 
 
 @pytest.mark.parametrize("form", PHASE77_MYSQL_FORMS)
-def test_mysql_r2_refuses_a_form_that_0111_refused(tmp_path, form):
+def test_mysql_r2_refuses_a_form_that_0111_refused(tmp_path, form, monkeypatch):
     """D77.67: no native qualification has run R2's refined statement of any
     form that Phase77 opened on MySQL, so R2 refuses each before any
     workspace access or connection, with or without a job."""
+    python_route(monkeypatch)
     query = _world_query(tmp_path, *PHASE77_MYSQL_FORMS[form])
     assert query._main_emits is False
     assert _r2_refusals(query) == (_UNQUALIFIED, _UNQUALIFIED)
@@ -1841,9 +1867,12 @@ def test_mysql_r2_refuses_a_form_that_0111_refused(tmp_path, form):
 
 
 @pytest.mark.parametrize("form", MYSQL_0111_FORMS)
-def test_mysql_r2_of_a_form_that_0111_compiled_does_not_change(tmp_path, form):
+def test_mysql_r2_of_a_form_that_0111_compiled_does_not_change(
+    tmp_path, form, monkeypatch
+):
     """`main` emits it byte for byte as it is, so R2 goes on as before: to
     the workspace, or to the refusal it had."""
+    python_route(monkeypatch)
     from pietto._project import project_public_execution as composition
     from pietto._project import project_sql_emission_paired as pairing
     from pietto._project.project_sql_emission_cli import serialize_emission
@@ -1913,11 +1942,14 @@ POSTGRES_FIRST_PAGES = {
 
 
 @pytest.mark.parametrize("form", POSTGRES_FIRST_PAGES)
-def test_postgresql_r2_refuses_a_first_page_it_does_not_read(tmp_path, form):
+def test_postgresql_r2_refuses_a_first_page_it_does_not_read(
+    tmp_path, form, monkeypatch
+):
     """PostgreSQL R2 renders and reads its first page when it prepares the
     query: a page it would not read is refused before any job, workspace
     access or connection, with or without a job, and before `recover`'s trust
     check; one it reads goes on to the workspace."""
+    python_route(monkeypatch)
     world, body, refusal = POSTGRES_FIRST_PAGES[form]
     query = _world_query(tmp_path, world, body, dialect="postgres")
     assert _r2_refusals(query) == (refusal, refusal)
@@ -1997,6 +2029,7 @@ def test_mysql_r2_first_page_of_a_measured_form_is_as_predicted(
     reading its first page. With D77.80's check made on MySQL too, save and
     recover refuse a page predicted unread, at its stage and reason, and go
     on to the workspace with one predicted read."""
+    python_route(monkeypatch)
     import _pietto_execution_joint_acceptance as joint
     import _pietto_sql_emission as emission
     from pietto._project import project_refinement as refinement
@@ -2027,8 +2060,9 @@ def test_mysql_r2_first_page_of_a_measured_form_is_as_predicted(
     assert stages == [unread or ("read", None)] * 2
 
 
-def test_mysql_r2_decides_each_query_of_a_module_alone(tmp_path):
+def test_mysql_r2_decides_each_query_of_a_module_alone(tmp_path, monkeypatch):
     """A query that 0.1.11 compiled keeps R2 beside one it refused."""
+    python_route(monkeypatch)
     import pietto.execution as execution
 
     plain = "query plain:\n    from agg\n    select:\n        n = count(ratio)\n"
@@ -2049,11 +2083,13 @@ def test_mysql_r2_decides_each_query_of_a_module_alone(tmp_path):
 
 def test_mysql_r2_keeps_each_earlier_refusal_and_checks_an_unbound_recover(
     tmp_path,
+    monkeypatch,
 ):
     """The check is R2's last, so a refusal before it keeps its detail. A
     `recover` whose restated values or parameters cannot bind prepares no
     refinement, so it meets the check there; a form that 0.1.11 compiled
     goes on to the workspace."""
+    python_route(monkeypatch)
     snapshot = _world_query(
         tmp_path / "now",
         "words",
@@ -2089,10 +2125,13 @@ def test_mysql_r2_keeps_each_earlier_refusal_and_checks_an_unbound_recover(
         assert recovered == refusal
 
 
-def test_mysql_r2_refuses_an_e4b_order_key_by_its_comparison_domain(tmp_path):
+def test_mysql_r2_refuses_an_e4b_order_key_by_its_comparison_domain(
+    tmp_path, monkeypatch
+):
     """MC E4B: R2 prepares no refinement over a `Float` ORDER BY key, so an
     E4B ORDER BY form keeps that earlier refusal; `recover` with parameters
     that cannot bind still meets the unqualified form."""
+    python_route(monkeypatch)
     query = _world_query(tmp_path, "e4b", sql_emission.E4B_FORMS["EB3K2"])
     assert query._main_emits is False
     assert _r2_refusals(query) == (("PIE-R1004", "REFINEMENT_COMPARISON_DOMAIN"),) * 2
@@ -2100,17 +2139,19 @@ def test_mysql_r2_refuses_an_e4b_order_key_by_its_comparison_domain(tmp_path):
     assert recovered == _UNQUALIFIED
 
 
-def test_mysql_r2_refuses_an_e4b_computed_key_as_a_computed_key(tmp_path):
+def test_mysql_r2_refuses_an_e4b_computed_key_as_a_computed_key(tmp_path, monkeypatch):
     """MC E4B's P8: R2 refuses a computed `let` GROUP BY key before its last
     check, so a P8 form keeps that refusal."""
+    python_route(monkeypatch)
     query = _world_query(tmp_path, "e4bc", sql_emission.E4BC_FORMS["EC8N"])
     assert query._main_emits is False
     assert _r2_refusals(query) == (("PIE-R1004", "PUBLIC_R2_COMPUTED_GROUP_KEY"),) * 2
 
 
-def test_mysql_r2_checks_the_form_after_its_other_checks(tmp_path):
+def test_mysql_r2_checks_the_form_after_its_other_checks(tmp_path, monkeypatch):
     """A bundle, missing or reordered source declarations keep their
     refusals; the check comes before the recovery's trust records."""
+    python_route(monkeypatch)
     from dataclasses import replace
 
     import pietto.execution as execution
@@ -2140,6 +2181,7 @@ def test_mysql_r2_refuses_a_query_whose_main_derivation_fails(
     """A derivation as `main` that raises or is not VERIFIED counts as
     refused and changes nothing that compile_query returns; so does a query
     without one."""
+    python_route(monkeypatch)
     import pietto.execution as execution
     from pietto._project import project_sql_emission_cli as emission_cli
     from pietto._project import project_sql_emission_rows as rows
@@ -2180,6 +2222,7 @@ def test_only_a_verified_mysql_compile_derives_as_main(tmp_path, monkeypatch):
     statement once more; PostgreSQL, a refused statement and the command do
     not, and PostgreSQL R2 of the same forms refuses none as unqualified: it
     refuses a first page that it does not read and goes on otherwise."""
+    python_route(monkeypatch)
     import pietto.execution as execution
     from pietto._project import project_sql_emission_cli as emission_cli
 

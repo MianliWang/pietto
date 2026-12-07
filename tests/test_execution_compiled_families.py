@@ -2180,11 +2180,12 @@ def test_a_uuid_order_replays_from_compiled_input(tmp_path, target):
     ids=("let_key", "field_key_ordered"),
 )
 def test_a_let_that_renames_a_key_field_replays_from_compiled_input(
-    tmp_path, target, body
+    tmp_path, target, body, monkeypatch
 ):
     """H3 (4): a `let` that renames a GROUP BY key's field, selected by its
     name or as another output's whole value, replays from compiled input, and
     its public bundle loads and renders the emitted SQL."""
+    python_route(monkeypatch)
     from pietto.compiler import compile_sql
     from pietto.execution import compile_query, export_bundle, load_bundle
 
@@ -4909,11 +4910,12 @@ def test_a_binding_keeps_the_group_key_its_literal_proves(tmp_path, reader):
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 def test_an_aggregate_over_a_query_over_a_grouped_one_replays_beside_it(
-    tmp_path, target
+    tmp_path, target, monkeypatch
 ):
     """Beside a query that joins `per_id` itself, `compile_query` compiles an
     aggregate over a JOIN onto `over_id`, and its bundle loads with the
     emitted SQL (before: PIE-R1999, as its replay raised `ValueError`)."""
+    python_route(monkeypatch)
     from pietto.execution import compile_query, export_bundle, load_bundle
 
     item = emission.join_witness(
@@ -9112,10 +9114,11 @@ def _fixed(form):
 
 @pytest.mark.parametrize("form", range(len(paired_forms.FORMS)))
 @pytest.mark.parametrize("width", ("pack", "short", "long"))
-def test_mysql_emits_the_paired_forms(tmp_path, form, width):
+def test_mysql_emits_the_paired_forms(tmp_path, form, width, monkeypatch):
     """Each digest the readers compare is recomputed from the pack's text;
     each form emits with the pack's own Pietto names (S10's and S11's shape
     and source are equal ignoring case) and with others."""
+    python_route(monkeypatch)
     from pietto.execution import export_bundle, load_bundle
 
     kind, policy = _kind(form), _policy(form)
@@ -10142,6 +10145,7 @@ def test_mysql_each_compiled_aggregate_check_pairs_the_bundle_itself(
     """Each compiled check of an S10 or S11 bundle's arguments reads the
     pairing itself: when one alone finds no form, the bundle keeps main's
     refusal."""
+    python_route(monkeypatch)
     from pietto.execution import export_bundle
 
     directory = paired_forms.project(tmp_path / "p", form)
@@ -10192,6 +10196,7 @@ def test_mysql_compiled_s14_law_pairs_the_bundle_itself(tmp_path, monkeypatch, f
     """The replay refuses a MySQL conditional beside a JOIN and a scalar call
     in an aggregate argument over JOIN rows, which main's replay took, unless
     its own reading of the records finds an S14 form."""
+    python_route(monkeypatch)
     from pietto.execution import export_bundle
 
     directory = paired_forms.project(tmp_path / "p", form)
@@ -10223,9 +10228,10 @@ _S14_MAIN = {
 
 
 @pytest.mark.parametrize("case", sorted(_S14_MAIN))
-def test_mysql_compiled_s14_law_keeps_what_main_emits(tmp_path, case):
+def test_mysql_compiled_s14_law_keeps_what_main_emits(tmp_path, case, monkeypatch):
     """The law reads only the S14 positions: what main emits on MySQL still
     replays."""
+    python_route(monkeypatch)
     from pietto.execution import export_bundle, load_bundle
 
     directory = paired_forms.project(tmp_path / "p", 28)
@@ -10367,6 +10373,7 @@ def test_mysql_each_compiled_s17_check_pairs_the_bundle_itself(
     """The semantics derivation and its verifier each read an S17 bundle's
     pairing themselves: when one alone finds no form, the bundle keeps main's
     refusal of a MySQL Decimal operation."""
+    python_route(monkeypatch)
     from pietto.execution import export_bundle
 
     directory = paired_forms.project(tmp_path / "p", form)
@@ -10424,6 +10431,7 @@ def test_mysql_each_compiled_s17_check_refuses_a_bundle_by_itself(
     """A forged S17 bundle that one compiled check alone takes for a form is
     refused by the other's own reading: the verifier's finding has no public
     detail (PIE-R1999), as for any derivation it does not confirm."""
+    python_route(monkeypatch)
     directory = paired_forms.project(tmp_path / "p", form)
     bundle, payload = _paired_payload(directory, form, old, new)
     real = pairing.compiled_form
@@ -10570,6 +10578,7 @@ def test_mysql_forged_paired_bundles_are_refused(tmp_path, form, old, new, paire
 def test_mysql_paired_bundle_failing_open_loads_as_main(tmp_path, monkeypatch, form):
     """Rule two on loading: a form's records whose open load ends in any
     other outcome, here an unexpected error, get main's refusal."""
+    python_route(monkeypatch)
     from pietto.execution import export_bundle
 
     directory = paired_forms.project(tmp_path / "p", form)
@@ -10590,6 +10599,7 @@ def test_mysql_paired_bundle_failing_open_loads_as_main(tmp_path, monkeypatch, f
 def test_mysql_compiled_window_stage_pairs_the_bundle_itself(tmp_path, monkeypatch):
     """A bundle that only the window arguments' check takes for a form is
     refused by the window stage's own reading of its aggregate."""
+    python_route(monkeypatch)
     from types import SimpleNamespace
 
     from pietto._project import project_sql_emission_windows as windowing

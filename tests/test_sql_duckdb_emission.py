@@ -74,6 +74,7 @@ from pietto._project.project_single_match import ProjectSingleMatchRequest
 from pietto._project.project_sql_plan import build_project_sql_plan
 from pietto._project.project_sql_plan_verification import verify_project_sql_plan
 from pietto.compiler import compile_sql
+from _pietto_cli_python_route import python_route
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -322,7 +323,10 @@ def test_grouped_and_global_aggregates_read_qualified_names(
     assert all(a[1] == b[0] for a, b in zip(ends, ends[1:]))
 
 
-def test_a_grouped_query_documents_each_key_and_aggregate(tmp_path: Path) -> None:
+def test_a_grouped_query_documents_each_key_and_aggregate(
+    tmp_path: Path, monkeypatch
+) -> None:
+    python_route(monkeypatch)
     root = write(tmp_path / "p", GROUPED, contract())
     status, document = emit(root, GROUPED)
     assert (status, document["sql"]) == ("VERIFIED", GROUPED_SQL)
@@ -1194,11 +1198,14 @@ def _joined(tmp_path: Path, body: str) -> tuple[str, dict[str, Any]]:
     return emit(write(tmp_path / "p", body, joined_contract(), JOINED_HEADER), body)
 
 
-def test_joined_sources_number_their_fields_across_the_inputs(tmp_path: Path) -> None:
+def test_joined_sources_number_their_fields_across_the_inputs(
+    tmp_path: Path, monkeypatch
+) -> None:
     """Fields are c0.. across the inputs in FROM and JOIN order; a source that
     reads the relation of another is an input of its own. Each column names
     its source and its field's ordinal there, and a LEFT JOIN's fields are
     nullable."""
+    python_route(monkeypatch)
     status, emitted = _joined(tmp_path, JOINED)
     assert (status, emitted["sql"]) == ("VERIFIED", JOINED_SQL)
     assert [
@@ -1245,9 +1252,11 @@ def test_joined_sources_number_their_fields_across_the_inputs(tmp_path: Path) ->
 
 def test_aggregates_over_join_rows_read_each_field_from_its_input(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """Grouped, having and order reads are qualified by their own input; the
     route checks every declared key of each input (D79.24)."""
+    python_route(monkeypatch)
     status, emitted = _joined(tmp_path, JOINED_GROUPED)
     assert (status, emitted["sql"]) == ("VERIFIED", JOINED_GROUPED_SQL)
     query = execution.compile_query(
@@ -1958,6 +1967,7 @@ def test_a_forged_artifact_is_refused(
     verified: Any, monkeypatch: pytest.MonkeyPatch, forgery: str
 ) -> None:
     """Forgery: a VERIFIED outcome whose artifact was changed after emission."""
+    python_route(monkeypatch)
     root, outcome = verified
     artifact = outcome.artifact
     forged = dataclasses.replace(
@@ -2005,11 +2015,13 @@ def _facts(root: Path, body: str) -> Any:
 
 def test_a_source_read_twice_is_two_reads_as_two_sources_of_one_key_are(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """A self-join through a row-input alias numbers the fields of each read
     on their own and registers each read under its own name, as two sources
     of one key do, and the route reads each read's input by its key; a
     `where` reads the second read's own field."""
+    python_route(monkeypatch)
     alias = (
         "table result:\n    from customers\n    let c = customers\n"
         "    inner join c on c.id == customers.id\n"
@@ -2068,10 +2080,12 @@ def test_each_read_of_a_self_join_has_its_own_bounds_and_nullability(
 
 def test_a_self_join_that_aggregates_names_each_read_and_checks_its_keys(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """SELF_GROUPED: grouped, having and order reads are qualified by their
     own read's registered name, and the route checks the declared key of
     each read of the input (D79.24)."""
+    python_route(monkeypatch)
     root = write(tmp_path / "p", SELF_GROUPED, joined_contract(), KEYED_HEADER)
     status, emitted = emit(root, SELF_GROUPED)
     assert (status, emitted["sql"]) == ("VERIFIED", SELF_GROUPED_SQL), emitted
@@ -2107,9 +2121,11 @@ def test_a_decimal_where_reads_the_field_of_the_second_read(tmp_path: Path) -> N
 
 def test_a_read_whose_ports_do_not_carry_its_fields_chains_nothing(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """Forgery: a JOIN input whose ports do not carry its source's fields in
     order, each unmodified, chains no source read, so rule 5 refuses it."""
+    python_route(monkeypatch)
     root = write(tmp_path / "p", TWIN_JOINED, joined_contract(), JOINED_HEADER)
     query = execution.compile_query(
         root,
@@ -2440,6 +2456,7 @@ def test_a_literal_of_another_type_or_sign_is_refused(
     """Forgery: a literal swapped for an equal value of another type or sign,
     rendered and documented afresh. The ASTs compare equal; the SQL does
     not, and the artifact is refused."""
+    python_route(monkeypatch)
     cases = (
         ("amount == 1", (True, 1.0)),
         ("price == -0.0", (0.0,)),
@@ -2537,10 +2554,11 @@ def _typed(root: Path, body: str, document: dict[str, Any] | None = None) -> Pat
 TYPED_SELECT = 'SELECT "c0" AS "id" FROM temp.main."pietto_arrow_0" WHERE '
 
 
-def test_typed_fields_are_read_grouped_and_ordered(tmp_path: Path) -> None:
+def test_typed_fields_are_read_grouped_and_ordered(tmp_path: Path, monkeypatch) -> None:
     """A `Date`, `Timestamp` or `Decimal(p, s)` field is read, grouped and
     ordered, and `count`, `min` and `max` take it; each column keeps its
     field's representation, a Decimal's logical type its (p, s)."""
+    python_route(monkeypatch)
     body = "table result:\n    from orders\n    select:\n" + "".join(
         f"        {name}\n" for name, _kind, _nullable in TYPED_FIELDS
     )
@@ -2831,7 +2849,8 @@ def test_the_adapter_imports_no_duckdb_pyarrow_or_sqlglot(tmp_path: Path) -> Non
     body = filtered(">=")
     root = write(tmp_path / "p", body, contract())
     script = (
-        f"import sys\nsys.path.insert(0, {str(REPO_ROOT / 'src')!r})\n"
+        # The parent's Pietto: the child runs its implementation, pure or native.
+        f"import sys\nsys.path.insert(0, {str(Path(execution.__file__).resolve().parents[2])!r})\n"
         "from pietto import execution\n"
         "from pietto.compiler import compile_sql\n"
         f"arguments = dict(module='main.pietto', kind='query', name='result',"

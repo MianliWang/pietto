@@ -15,6 +15,7 @@ from pietto._project import project_execution as private_execution
 from pietto._project import project_job_runtime as runtime
 from pietto._project import project_job_sink as sink_owner
 from pietto._project import project_job_workspace as private_workspace
+from _pietto_cli_python_route import python_route
 
 
 @pytest.fixture
@@ -94,12 +95,13 @@ def test_relay_requires_a_sink_before_opening_the_workspace(query):
     ids=("read", "output", "computed", "output-beside-source"),
 )
 def test_relay_runs_a_now_read_as_one_statement(
-    tmp_path, writer, item, refusal, save_code
+    tmp_path, writer, item, refusal, save_code, monkeypatch
 ):
     """A relay runs one statement, as a plain save does, so a query that
     reads `now()` goes on to its sink and workspace checks like any other.
     An expression over `now()` selected as an output has no meaning, so both
     refuse it first, while they prepare the result."""
+    python_route(monkeypatch)
     project = writer(tmp_path / "project")
     main = project / "main.pietto"
     main.write_text(
@@ -181,8 +183,10 @@ def test_relay_runs_a_now_read_as_one_statement(
     ),
 )
 def test_live_relay_pairs_each_public_route_with_its_private_profile_before_source(
-    query, monkeypatch, route, dialect, access, premise, deployment
+    request, monkeypatch, route, dialect, access, premise, deployment
 ):
+    python_route(monkeypatch)
+    query = request.getfixturevalue("query")  # compiled on Python's route
     if dialect == "mysql":
         mysql = object.__new__(execution.CompiledQuery)
         for slot in execution.CompiledQuery.__slots__:
@@ -285,8 +289,10 @@ def test_create_reference_sink_returns_plain_verified_values(tmp_path):
 
 
 def test_live_relay_captures_and_delivers_real_checked_arrow_rows(
-    tmp_path, query, monkeypatch
+    tmp_path, request, monkeypatch
 ):
+    python_route(monkeypatch)
+    query = request.getfixturevalue("query")  # compiled on Python's route
     pytest.importorskip("pyarrow")
     if not qualified(tmp_path):
         return
@@ -333,8 +339,10 @@ def test_live_relay_captures_and_delivers_real_checked_arrow_rows(
 
 
 def test_pending_relay_keeps_its_runtime_until_explicit_cleanup(
-    tmp_path, query, monkeypatch
+    tmp_path, request, monkeypatch
 ):
+    python_route(monkeypatch)
+    query = request.getfixturevalue("query")  # compiled on Python's route
     pytest.importorskip("pyarrow")
     if not qualified(tmp_path):
         return

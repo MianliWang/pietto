@@ -33,6 +33,7 @@ import _pietto_execution_joint_acceptance as joint
 import _pietto_execution_joint_acceptance_check as joint_check
 import _pietto_execution_rows_probe as rows_probe
 import _pietto_sql_sqlite as sqlite_files
+from _pietto_cli_python_route import on_python
 
 ROOT = Path(__file__).resolve().parents[1]
 DUCKDB_ORACLE = (
@@ -2642,7 +2643,8 @@ def joint_shape(tmp_path_factory):
     def facts(name):
         if name not in found:
             table = tuple(shape for shape in joint.SHAPES if shape.name == name)
-            report = joint.offline_report(work / name, native, table)
+            # The stand-in owner and the probes observe Python's routes.
+            report = on_python(joint.offline_report, work / name, native, table)
             found[name] = report["shapes"][name]
         return copy.deepcopy(found[name])
 

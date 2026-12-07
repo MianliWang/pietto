@@ -13,6 +13,7 @@ import pietto.execution as execution
 from pietto._project import project_job_collection as collection
 from pietto._project import project_job_runtime as runtime
 from pietto._project import project_job_workspace as private_workspace
+from _pietto_cli_python_route import python_route
 
 
 def workspace_ref():
@@ -59,7 +60,10 @@ def test_retirement_is_the_only_new_public_control_export():
     )
 
 
-def test_retirement_removes_only_the_callers_unpublished_latest_root(tmp_path):
+def test_retirement_removes_only_the_callers_unpublished_latest_root(
+    tmp_path, monkeypatch
+):
+    python_route(monkeypatch)
     case = public_cases.unstarted_saved_generation(tmp_path)
     if case is None:
         return
@@ -83,6 +87,7 @@ def test_retirement_removes_only_the_callers_unpublished_latest_root(tmp_path):
 
 
 def test_incompatible_job_refuses_before_opening_a_runtime(tmp_path, monkeypatch):
+    python_route(monkeypatch)
     case = public_cases.unstarted_saved_generation(tmp_path)
     if case is None:
         return
@@ -115,7 +120,8 @@ def test_incompatible_job_refuses_before_opening_a_runtime(tmp_path, monkeypatch
         case.close()
 
 
-def test_other_process_runtime_is_a_typed_busy_refusal(tmp_path):
+def test_other_process_runtime_is_a_typed_busy_refusal(tmp_path, monkeypatch):
+    python_route(monkeypatch)
     case = public_cases.unstarted_saved_generation(tmp_path)
     if case is None:
         return

@@ -12,6 +12,7 @@ import pytest
 
 import _pietto_execution_public_journey_check as journey
 import _pietto_execution_public_journey_runner as runner
+from _pietto_cli_python_route import python_route
 
 
 def test_publication_report_uses_its_public_fields():
@@ -212,7 +213,10 @@ def test_mysql_r2_fixture_adds_its_two_context_grants(monkeypatch):
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
-def test_r2_cross_fixture_has_one_ordered_source_and_two_slots(tmp_path, target):
+def test_r2_cross_fixture_has_one_ordered_source_and_two_slots(
+    tmp_path, target, monkeypatch
+):
+    python_route(monkeypatch)
     import _pietto_execution_recovery_cases as recovery
     from _pietto_execution_source_assurance_cases import fixture as source_fixture
 
@@ -253,6 +257,7 @@ def test_r2_cross_fixture_has_one_ordered_source_and_two_slots(tmp_path, target)
 def test_journey_trust_refusals_preserve_the_saved_public_revision(
     tmp_path, monkeypatch
 ):
+    python_route(monkeypatch)
     import _pietto_jobs_public_cases as public_cases
     import pietto.execution as execution
 

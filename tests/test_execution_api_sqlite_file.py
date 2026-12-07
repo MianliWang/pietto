@@ -31,11 +31,12 @@ import pytest
 import _pietto_execution_api as api
 import _pietto_sql_sqlite as files
 
-from pietto import execution
+from pietto import _dispatch, execution
 from pietto._project import project_sqlite_result as results
 from pietto._project.project_result_contract import ResultError
 from pietto.execution import _sqlite as route
 from pietto.sql.sqlite import QUALIFIED_SQLITE_BUILD
+from _pietto_cli_python_route import on_python, python_route
 
 SCHEMA = (
     "CREATE TABLE orders (id INTEGER NOT NULL, amount INTEGER NOT NULL,"
@@ -137,6 +138,12 @@ def filtered_query(tmp_path_factory: pytest.TempPathFactory) -> execution.Compil
     return _compiled(tmp_path_factory.mktemp("filtered") / "p")
 
 
+@pytest.fixture(scope="module")
+def python_filtered_query(tmp_path_factory):
+    """`filtered_query` built on Python's route, for the tests pinned to it."""
+    return on_python(filtered_query, tmp_path_factory)
+
+
 def _database(
     path: Path,
     rows: tuple[tuple[object, ...], ...] = ROWS,
@@ -174,6 +181,16 @@ def _refusal(query: Any, **arguments: Any) -> tuple[str, str | None]:
         execution.execute(query, **arguments)
     assert refused.value.__cause__ is None and refused.value.__context__ is None
     return refused.value.code, refused.value.detail
+
+
+def _held_elsewhere(handle: Any) -> bool:
+    """RD-R-W9-35: where api.execution runs native, the extension's SQLite
+    refuses a file that the test's own `sqlite3` connection holds open."""
+    if not _dispatch.claimed("api.execution"):
+        return False
+    failure = _failed(handle).failure
+    assert (failure.code, failure.detail) == ("PIE-R2004", "SQLITE_FILE_IN_PROCESS")
+    return True
 
 
 def _failed(handle: Any) -> Any:
@@ -221,16 +238,25 @@ def native(
     declared = files.sqlite_class(
         os.environ, request.config.getoption("--pietto-sqlite-class")
     )
-    with closing(sqlite3.connect(":memory:")) as connection:
-        category = files.refusal(files.observe(connection))
+    missing = tmp_path_factory.mktemp("refused") / "absent.db"
+    good = {"access": execution.SQLiteFileInput(missing), "parameters": ARGUMENTS}
+    if _dispatch.claimed("api.execution"):
+        # The extension links its own SQLite: its route's answer is the build's.
+        category = None
+        try:
+            _handle(filtered_query, missing)
+        except execution.RequestRejected as error:
+            assert (error.code, error.detail) == ("PIE-R2002", "SQLITE_BUILD")
+            category = "SQLITE_BUILD"
+    else:
+        with closing(sqlite3.connect(":memory:")) as connection:
+            category = files.refusal(files.observe(connection))
     if sys.platform != "linux" or platform.machine() != "x86_64":
         category = "SQLITE_PLATFORM"
     if files.decide(category, declared):
         if declared != "hosted-refusal" and importlib.util.find_spec("pyarrow") is None:
             pytest.skip("PIETTO_NOT_RUN sqlite-native ARROW")
         return
-    missing = tmp_path_factory.mktemp("refused") / "absent.db"
-    good = {"access": execution.SQLiteFileInput(missing), "parameters": ARGUMENTS}
     assert _refusal(filtered_query, **good) == ("PIE-R2002", "SQLITE_BUILD")
     assert not missing.exists()
     pytest.skip(f"the sqlite_file route refuses here: {category}")
@@ -342,6 +368,7 @@ def test_compile_query_compiles_a_join(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A third source that the query does not read leaves its contract entry.
+    python_route(monkeypatch)
     header = files.JOINED_HEADER + ('\nsource spare: Order = sqlite.table("spare")\n')
     document = files.joined_contract()
     document["sources"].append(files.source_entry("spare"))
@@ -514,6 +541,7 @@ def test_each_source_of_a_join_passes_every_defence(
 def test_a_joined_read_stops_after_the_batch_that_crosses_the_limits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    python_route(monkeypatch)
     pa = _pyarrow()
     # Each order matches every customer of its `ok`: the JOIN fans out.
     body = JOINED.replace("orders.id == c.id", "orders.ok == c.vip")
@@ -557,6 +585,35 @@ def test_a_joined_read_stops_after_the_batch_that_crosses_the_limits(
         JOINED_COLUMNS,
         ordered=False,
     )
+
+
+@NATIVE
+def test_a_batch_is_charged_the_nbytes_its_consumer_imports(tmp_path: Path) -> None:
+    """On whichever install runs it, `outcome.bytes` is the sum of the
+    delivered batches' `nbytes`, and a batch carries a validity bitmap only
+    on a column that holds a NULL in it. The numbers are 0.2.3's on ROWS."""
+    pa = _pyarrow()
+    body = "table result:\n    from orders\n    select:\n"
+    query = _compiled(
+        tmp_path / "p", body + "".join(f"        {c}\n" for c, *_ in COLUMNS)
+    )
+    path = _database(tmp_path / "orders.db")
+    for limits, nbytes, bitmaps in (
+        (
+            execution.ExecutionLimits(batch_rows=2),
+            [43, 22],
+            [[False, True, False, False], [False, False, False, False]],
+        ),
+        (execution.ExecutionLimits(), [64], [[False, True, False, False]]),
+    ):
+        handle = _handle(query, path, parameters={}, limits=limits)
+        with handle as result:
+            batches = [pa.record_batch(batch) for batch in result]
+        assert [b.nbytes for b in batches] == nbytes
+        assert [
+            [c.buffers()[0] is not None for c in b.columns] for b in batches
+        ] == bitmaps
+        assert handle.outcome.bytes == sum(nbytes)
 
 
 GROUPED_JOIN = """query totals:
@@ -735,6 +792,7 @@ def test_a_joined_aggregate_checks_each_declared_key_first(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
     header = files.JOINED_HEADER
     schema = CUSTOMERS
     orders = ROWS
@@ -782,10 +840,12 @@ def test_a_joined_aggregate_checks_each_declared_key_first(
 
 
 def test_request_checks_refuse_in_order_before_any_file_opens(
-    filtered_query: execution.CompiledQuery,
+    python_filtered_query: execution.CompiledQuery,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
+    filtered_query = python_filtered_query
     query = filtered_query
     missing = tmp_path / "absent.db"
     file = execution.SQLiteFileInput(missing)
@@ -879,8 +939,11 @@ def test_a_float_parameter_is_finite_before_any_file_opens(tmp_path: Path) -> No
 
 
 def test_a_forged_template_or_another_code_identity_is_refused(
-    filtered_query: execution.CompiledQuery,
+    python_filtered_query: execution.CompiledQuery,
+    monkeypatch,
 ) -> None:
+    python_route(monkeypatch)
+    filtered_query = python_filtered_query
     forged = object.__new__(execution.CompiledQuery)
     for slot in execution.CompiledQuery.__slots__:
         object.__setattr__(forged, slot, getattr(filtered_query, slot))
@@ -967,8 +1030,11 @@ def test_other_entry_points_refuse_a_sqlite_query(
 
 
 def test_the_authorizer_allows_only_the_source_reads_and_the_checks(
-    filtered_query: execution.CompiledQuery,
+    python_filtered_query: execution.CompiledQuery,
+    monkeypatch,
 ) -> None:
+    python_route(monkeypatch)
+    filtered_query = python_filtered_query
     facts = route.execution_facts(filtered_query._template)
     attempt = route.SQLiteAttempt(facts, "x.db", (), None)
     ok, deny = sqlite3.SQLITE_OK, sqlite3.SQLITE_DENY
@@ -1113,6 +1179,8 @@ def test_the_aggregates_run_in_one_snapshot_of_a_wal_file(tmp_path: Path) -> Non
         wal = Path(str(path) + "-wal").stat().st_size
         assert wal > main
         arguments = {"v": 4, "t": "x"}
+        if _held_elsewhere(_handle(query, path, parameters=arguments)):
+            return
         _judged(_handle(query, path, parameters=arguments), GROUPS, GROUPED_COLUMNS)
         refused = _handle(query, path, parameters=arguments)
         limit = main + wal - 1
@@ -1171,7 +1239,7 @@ def test_a_path_the_system_does_not_read_as_a_file_is_refused(
 @pytest.mark.parametrize("stage", ["source", "query"])
 @pytest.mark.parametrize("end", ["DEADLINE", "CANCELLED"])
 def test_a_stop_between_fetches_still_rolls_back(
-    filtered_query: execution.CompiledQuery,
+    python_filtered_query: execution.CompiledQuery,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     stage: str,
@@ -1180,6 +1248,8 @@ def test_a_stop_between_fetches_still_rolls_back(
     """A deadline or cancel() that the Python check finds while the text scan
     or the statement still has rows to fetch: the cursor is closed first, so
     the interrupt cannot stop ROLLBACK."""
+    python_route(monkeypatch)
+    filtered_query = python_filtered_query
     _pyarrow()
     rows = (*ROWS, (4, 9, "a", 0, 0.0), (5, 9, "a", 1, 0.25))
     path = _database(tmp_path / "orders.db", rows)
@@ -1224,6 +1294,8 @@ def test_a_lock_held_to_the_deadline_ends_at_the_deadline(
     handle = _handle(filtered_query, path, limits=limits)
     with closing(sqlite3.connect(path, isolation_level=None)) as writer:
         writer.execute("BEGIN EXCLUSIVE")
+        if _held_elsewhere(handle):
+            return
         failed = _failed(handle)
     assert (failed.failure.code, failed.failure.detail) == (
         "PIE-R3001",
@@ -1448,6 +1520,7 @@ DEFENCES: dict[str, tuple[Any, tuple[str, str]]] = {
 def test_each_defence_refuses_before_the_statement(
     case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    python_route(monkeypatch)
     _pyarrow()
     query = _compiled(tmp_path / "p", FILTERED, _contract(id=(0, MAX)))
     setup, expected = DEFENCES[case]
@@ -1510,12 +1583,14 @@ def test_a_companion_file_that_sqlite_would_block_on_or_rewrite_is_refused(
 
 @NATIVE
 def test_a_setting_that_does_not_read_back_is_refused(
-    filtered_query: execution.CompiledQuery,
+    python_filtered_query: execution.CompiledQuery,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Defence 2 reads each setting back: a library that ignored the
     request for defensive mode leaves the session unopened."""
+    python_route(monkeypatch)
+    filtered_query = python_filtered_query
     _pyarrow()
     path = _database(tmp_path / "orders.db")
 
@@ -1710,6 +1785,8 @@ def test_immutable_would_read_old_rows_where_the_route_reads_the_last_commit(
         with closing(sqlite3.connect(stale, uri=True)) as old:
             assert old.execute("SELECT count(*) FROM orders").fetchone() == (3,)
         rows = [FIRST, (4, "a", False, 0.5)]
+        if _held_elsewhere(_handle(filtered_query, path)):
+            return
         _judged(_handle(filtered_query, path), rows, ordered=False)
     finally:
         writer.close()
@@ -1719,7 +1796,7 @@ def test_immutable_would_read_old_rows_where_the_route_reads_the_last_commit(
 @pytest.mark.parametrize("mode", ["delete", "wal"])
 def test_a_writer_during_the_attempt_changes_nothing_it_reads(
     mode: str,
-    filtered_query: execution.CompiledQuery,
+    python_filtered_query: execution.CompiledQuery,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1728,6 +1805,8 @@ def test_a_writer_during_the_attempt_changes_nothing_it_reads(
     rollback-journal mode the attempt's read lock fails its commit; in WAL
     mode it commits, and the attempt keeps its snapshot of schema and data,
     which the next attempt no longer sees."""
+    python_route(monkeypatch)
+    filtered_query = python_filtered_query
     _pyarrow()
     path = _database(
         tmp_path / "orders.db", ROWS, SCHEMA, f"PRAGMA journal_mode = {mode}"
@@ -1770,12 +1849,14 @@ def test_a_writer_during_the_attempt_changes_nothing_it_reads(
     ],
 )
 def test_the_file_and_row_limits_refuse_before_the_statement(
-    filtered_query: execution.CompiledQuery,
+    python_filtered_query: execution.CompiledQuery,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     limit: str,
     detail: str,
 ) -> None:
+    python_route(monkeypatch)
+    filtered_query = python_filtered_query
     _pyarrow()
     path = _database(tmp_path / "orders.db")
     bound = {
@@ -1791,12 +1872,14 @@ def test_the_file_and_row_limits_refuse_before_the_statement(
 
 @NATIVE
 def test_the_session_is_hardened_and_checks_before_it_reads(
-    filtered_query: execution.CompiledQuery,
+    python_filtered_query: execution.CompiledQuery,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The statements in order, and the configuration still in force when the
     attempt closes its connection."""
+    python_route(monkeypatch)
+    filtered_query = python_filtered_query
     _pyarrow()
     path = _database(tmp_path / "o?mode=rwc&immutable=1#x.db")
     seen: list[Any] = []
@@ -1976,10 +2059,12 @@ def _armed(monkeypatch: pytest.MonkeyPatch, react: Any) -> None:
 
 @NATIVE
 def test_the_deadline_interrupts_a_running_statement(
-    filtered_query: execution.CompiledQuery,
+    python_filtered_query: execution.CompiledQuery,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
+    filtered_query = python_filtered_query
     _pyarrow()
     path = _database(tmp_path / "orders.db")
     handle = _handle(filtered_query, path)
@@ -2000,10 +2085,12 @@ def test_the_deadline_interrupts_a_running_statement(
 
 @NATIVE
 def test_cancel_interrupts_a_running_statement(
-    filtered_query: execution.CompiledQuery,
+    python_filtered_query: execution.CompiledQuery,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    python_route(monkeypatch)
+    filtered_query = python_filtered_query
     _pyarrow()
     path = _database(tmp_path / "orders.db")
     handle = _handle(filtered_query, path)

@@ -16,6 +16,7 @@ from pietto._project.project_sql_emission import emit_project_sql
 from pietto._project.project_sql_emission_verification import (
     verify_project_sql_emission,
 )
+from _pietto_cli_python_route import python_route
 
 
 @pytest.fixture(scope="module")
@@ -621,12 +622,13 @@ def _executed(query, schemas=("fixture", "pg_catalog"), parameters=None):
 
 
 @pytest.mark.parametrize("loaded", (False, True), ids=("live", "loaded"))
-def test_now_outputs_carry_the_statement_clock_meaning(tmp_path, loaded):
+def test_now_outputs_carry_the_statement_clock_meaning(tmp_path, loaded, monkeypatch):
     """Without a Timestamp or UUID source there is no meaning bundle, yet a
     value that is a whole `now()` call carries the statement clock through the
     compiled authority of execute(): two reads, a `def` argument, an upstream
     relation's column, its `max`, which admits NULL, and a collected child.
     The contract alone refuses no other Timestamp: that is the guard's."""
+    python_route(monkeypatch)
     from pietto._project.project_sql_plan_verification import (
         CompiledSQLPlanVerification,
     )
@@ -678,11 +680,12 @@ def test_now_outputs_carry_the_statement_clock_meaning(tmp_path, loaded):
 
 @pytest.mark.parametrize("loaded", (False, True), ids=("live", "loaded"))
 def test_now_output_beside_a_source_timestamp_runs_with_its_own_meaning(
-    tmp_path, loaded
+    tmp_path, loaded, monkeypatch
 ):
     """Beside Timestamp source fields, `now()` keeps the statement clock and
     `stamp` its source entry, also in a collected child; an expression over
     `now()` has no meaning, and a collected one is refused by the child."""
+    python_route(monkeypatch)
     import pietto.execution as execution
 
     project = _program(

@@ -14,6 +14,7 @@ from pietto._project import project_public_jobs as jobs
 from pietto._project.project_job_workspace import JobStoreError, Workspace
 from pietto.execution import RequestRejected, WorkspaceRef
 from pietto.execution import _r2 as public_r2
+from _pietto_cli_python_route import python_route
 
 
 def test_saved_output_rebuilds_recorded_r2_shape_over_guarded_output(monkeypatch):
@@ -516,6 +517,7 @@ def test_recover_judges_restated_parameters_by_the_saved_binding(tmp_path, monke
     mistyped, illegal NULL, out-of-range or other value is BINDING_VECTOR
     from the saved binding, after the workspace's own checks and before any
     source; only the type of ``parameters`` is refused before the workspace."""
+    python_route(monkeypatch)
     from _pietto_execution_jobs_probe import qualified
     from pietto._project import project_job_workspace as private_workspace
     from pietto._project.project_execution_template import bind_values, named_values
@@ -600,6 +602,7 @@ def test_recover_refuses_its_other_inputs_first_whatever_the_restatement(
     """Every other refusal of recover precedes the workspace in the same order
     whether the restated parameters bind, differ or cannot bind at all: the
     access, premise, limits, isolation and R2 checks read no value."""
+    python_route(monkeypatch)
     from dataclasses import replace
 
     import pietto.execution as execution
@@ -683,6 +686,7 @@ def test_public_recover_binds_the_recorded_statement_time(tmp_path, monkeypatch)
     """A `now()` generation's public recover hands the recorded time through
     the replay projection and both acceptances to its new owner's request;
     without the recorded time it is refused as a changed specification."""
+    python_route(monkeypatch)
     import _pietto_execution_recovery_probe as probe
     import _pietto_execution_saved_read_probe as s13
     from _pietto_execution_jobs_probe import qualified
