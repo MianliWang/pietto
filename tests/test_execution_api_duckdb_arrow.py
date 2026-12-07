@@ -6,6 +6,7 @@ the pinned duckdb, skip with a reason where those are not installed."""
 from __future__ import annotations
 
 import copy
+import ctypes
 import dataclasses
 import json
 import math
@@ -1701,6 +1702,91 @@ def test_a_batch_is_charged_the_nbytes_its_consumer_imports(
     outcome = failure.outcome
     assert outcome is not None
     assert (outcome.batches, outcome.rows, outcome.bytes) == (2, 4, 54)
+
+
+def test_the_extension_rebuilds_a_batch_only_from_a_live_pyarrow_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The extension's batch reconstructor (`ResultBatch.__reduce__`'s, which
+    passes a PyArrow RecordBatch) imports through the Arrow C data interface,
+    which trusts its producer: it takes only an exact `pyarrow.RecordBatch`
+    (TypeError), and refuses a capsule pair already imported (ValueError) even
+    from a producer posing as one, whose structs it would read after release,
+    and one that releases its schema while handing out its array. A column's
+    bitmap without a NULL stays when its null count is unknown (-1, which
+    only such a producer writes: PyArrow's export counts)."""
+    from pietto import _dispatch
+
+    if _dispatch.implementation() != "native":
+        pytest.skip("the extension's reconstructor; Python's batch pickles itself")
+    pa = _pyarrow()
+    rebuild = _dispatch.native()._result_batch
+    data = pa.record_batch({"a": [1, 2, 3]})
+
+    class Producer:
+        def __init__(self, pair: Any) -> None:
+            self.pair = pair
+
+        def __arrow_c_array__(self, requested_schema: Any = None) -> Any:
+            return self.pair
+
+    only = "_result_batch takes a pyarrow.RecordBatch"
+    for other in (Producer(data.__arrow_c_array__()), data.to_struct_array(), None):
+        with pytest.raises(TypeError, match=only):
+            rebuild(other, False)
+    batch = rebuild(data, False)
+    assert pa.record_batch(batch).equals(data)
+    assert pa.record_batch(pickle.loads(pickle.dumps(batch))).equals(data)
+    imported = data.__arrow_c_array__()
+    pa.RecordBatch._import_from_c_capsule(*imported)  # moves both structs out
+    fresh, taken = data.__arrow_c_array__(), data.__arrow_c_array__()
+    monkeypatch.setattr(pa.lib, "RecordBatch", Producer)
+
+    class Releasing:  # no tuple: item 1 runs Python that moves item 0 out
+        def __getitem__(self, index: int) -> Any:
+            if index == 0:
+                return fresh[0]
+            pa.Schema._import_from_c_capsule(fresh[0])
+            return fresh[1]
+
+    spent = [(imported, "ArrowSchema"), ((fresh[0], imported[1]), "ArrowArray")]
+    spent.append((Releasing(), "ArrowSchema"))  # after the read of fresh[0] above
+    for pair, struct in spent:
+        with pytest.raises(ValueError, match=f"Cannot import released {struct}"):
+            rebuild(Producer(pair), False)
+    rebuild(Producer(taken), False)  # moves the array out; the schema is only read
+    with pytest.raises(ValueError, match="Cannot import released ArrowArray"):
+        rebuild(Producer(taken), False)
+    pointer = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.py_object, ctypes.c_char_p)(
+        ("PyCapsule_GetPointer", ctypes.pythonapi)
+    )
+    bitmap, values = pa.py_buffer(b"\x07"), pa.array([1, 2, 3]).buffers()[1]
+    column = pa.Array.from_buffers(pa.int64(), 3, [bitmap, values])
+    unknown = pa.record_batch([column], names=["a"]).__arrow_c_array__()
+    # The struct's `children` at byte 48, the child's `null_count` at byte 8.
+    children = ctypes.c_void_p.from_address(
+        pointer(unknown[1], b"arrow_array") + 48
+    ).value
+    assert children is not None
+    child = ctypes.c_void_p.from_address(children).value
+    assert child is not None
+    ctypes.c_int64.from_address(child + 8).value = -1
+    kept = pa.record_batch(rebuild(Producer(unknown), False))
+    assert kept.column(0).buffers()[0] is not None
+
+
+def test_a_column_the_query_does_not_read_is_never_looked_up(
+    projection_query: execution.CompiledQuery,
+) -> None:
+    """The capture finds the columns the query reads by name; another
+    column's name, one that is not UTF-8 included (PyArrow's `field.name`
+    raises on it), equals none of them and leaves the rows as they are."""
+    pa = _engine()
+    other = pa.array([0] * len(ROWS))
+    table = orders(pa).append_column(pa.field(b"\xff", pa.int64()), other)
+    rows, handle = run(pa, projection_query, table)
+    assert handle.outcome.end == "COMPLETE" and len(rows) == len(ROWS)
+    assert bag(rows) == bag(run(pa, projection_query, orders(pa))[0])
 
 
 def test_a_result_wider_than_a_database_route_batch_is_delivered_whole(

@@ -275,8 +275,9 @@ def test_a_stored_batch_takes_only_its_binding_schema_as_a_requested_schema(
 ):
     """A batch that a job store checked (a verified export's, as a saved read's
     and an engine route's) exports its rows only under its binding's schema:
-    another requested schema, or a request that is no Arrow schema capsule, is
-    PIE-R4003 BATCH_TRANSFER INTEROP_REQUEST where PyArrow would cast."""
+    another requested schema (one whose field name is not UTF-8 included), or a
+    request that is no Arrow schema capsule, is PIE-R4003 BATCH_TRANSFER
+    INTEROP_REQUEST where PyArrow would cast."""
     pa = pytest.importorskip("pyarrow")
     case = cases.completed_saved_result(tmp_path, monkeypatch)
     if case is None:
@@ -292,6 +293,7 @@ def test_a_stored_batch_takes_only_its_binding_schema_as_a_requested_schema(
                 pa.schema([f.with_name(f.name + "_x") for f in schema]),
                 pa.schema([f.with_type(pa.string()) for f in schema]),
                 pa.schema([f.with_nullable(not f.nullable) for f in schema]),
+                pa.schema([pa.field(b"\xff", pa.int64())]),
             )
             for requested in (*(s.__arrow_c_schema__() for s in other), 1):
                 with pytest.raises(execution.HandleMisuse) as refused:
