@@ -133,11 +133,12 @@ hash them into a tree id. The contract is bound to this Python
 implementation and holds only within `0.2.x`, from the freeze release
 `0.2.3`: `0.3.0` retires `pietto.generated`, `pietto.indentation` and the AST
 objects of `pietto.parser_api` (see the
-[roadmap](roadmap.md#phase90-scope)), and the script then reads a vocabulary
-export. Within `0.2.x` the module paths and names below stay; what they
-return follows the installed release's grammar and vocabulary, so tokens,
-keywords, rules and built-in names may change in any release. Any other name
-of these modules is internal.
+[roadmap](roadmap.md#phase90-scope)), and the script then reads the
+[vocabulary file](#the-vocabulary-file-alpha) instead. Within `0.2.x` the
+module paths and names below stay; what they return follows the installed
+release's grammar and vocabulary, so tokens, keywords, rules and built-in
+names may change in any release. Any other name of these modules is
+internal.
 
 - `pietto.generated.PiettoLexer.PiettoLexer`, with its `symbolicNames` and
   `literalNames`, the token type of each keyword rule, and the token types
@@ -175,6 +176,36 @@ of these modules is internal.
 A diagnostic's `message` is in the contract as a field, not as a text: the
 script's test of the prefix `This spelling is not accepted by the modern
 syntax.` reads a text that may change as every diagnostic text may.
+
+### The vocabulary file (alpha)
+
+The installed package carries `pietto/vocabulary.json`, which
+`importlib.resources.files("pietto").joinpath("vocabulary.json")` reads, and
+a Pietto tree carries the same bytes as `grammar/vocabulary.json`.
+`scripts/gen_vocabulary.py` writes both from the generated parser and the
+semantic catalogs. The file is a JSON object:
+
+- `lexer` and `parser` hold the generated lexer's and parser's
+  `symbolicNames` and `literalNames`, and `parser` its `ruleNames`, as the
+  generated classes list them. A token's type is the index of its name in
+  `symbolicNames`; the parser's list adds `INDENT`, `DEDENT` and
+  `CONSTANT_NAME` to the lexer's. The lexer's `literalNames` lists only the
+  tokens of one literal, so from `TRUE` on its index is not a token type.
+- `builtins` holds, each sorted, the built-in `functions`, the
+  `specialFunctions`, the built-in `types`, the `aggregates`, the
+  `groupTestAggregates` and the `windowFunctions`.
+- `schema` is `pietto.vocabulary.v1`.
+
+From `0.3.0`, which retires the modules of the tool contract above, the sync
+script reads the names from this file. No data file carries the lexer, the
+indentation or the parse tree: the script generates them from
+`grammar/Pietto.g4` with ANTLR 4.13.2, which gives today's
+`pietto.generated`, and reads diagnostics from
+`pietto check FILE --format json` ([CLI JSON v1](spec/cli-json-v1.md)).
+
+The file is alpha and for the editor extension only: its name, location and
+format may change in any release, and its content follows the release's
+grammar and catalogs.
 
 ## VS Code with a generic LSP client
 

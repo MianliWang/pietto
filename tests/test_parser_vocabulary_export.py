@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.resources
 import importlib.util
 import json
 import re
@@ -43,7 +44,16 @@ def test_vocabulary_export_is_its_generation() -> None:
     generator = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(generator)
 
-    assert EXPORT.read_bytes() == generator.vocabulary().encode("utf-8")
+    data = generator.vocabulary().encode("utf-8")
+    for export in generator.EXPORTS:
+        assert (REPO_ROOT / export).read_bytes() == data, export
+
+
+def test_installed_package_ships_the_vocabulary_export() -> None:
+    # Read as the extension reads it: the installed package's copy, from either build entry.
+    shipped = importlib.resources.files("pietto").joinpath("vocabulary.json")
+
+    assert shipped.read_bytes() == EXPORT.read_bytes()
 
 
 def test_vocabulary_export_answers_the_generated_names() -> None:

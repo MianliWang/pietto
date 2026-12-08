@@ -335,6 +335,15 @@ hand-written parser, in development and in natural CI. Gate 2 runs both with
 the native checks. `scripts/privacy_scan.py`, `scripts/dump_parse.py` and
 `scripts/gen_parser_tables.py` land with L1.
 
+`scripts/gen_vocabulary.py`, which lands with L4, writes the
+[vocabulary file](editor-lsp.md#the-vocabulary-file-alpha) from the generated
+Python parser and the semantic catalogs, as `grammar/vocabulary.json` and as
+the packaged copy `src/pietto/vocabulary.json` that both build entries ship. It
+is their documented generation, and regenerating them must give the same
+bytes; `--check` compares both and writes nothing. It is not a native check:
+`tests/test_parser_vocabulary_export.py` runs the comparison wherever the
+suite runs, and checks that the installed package's copy equals the tree's.
+
 Two generators, which land with L2, keep the Rust copies of Python tables
 equal to them. `scripts/gen_capability_tables.py` writes
 `rust/crates/pietto-semantic/src/generated/capability_tables.rs` from the

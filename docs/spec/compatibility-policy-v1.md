@@ -6,8 +6,9 @@ This policy holds from the freeze release `0.2.3`, which first carries it;
 no earlier release makes these promises. It states what a later `0.2.x`
 release may change after that release and what stays. Its rules come from
 the owner's answers that the [decision record](../decisions.md) keeps as
-PL.99–PL.102, PL.105, PL.109, PL.117, PL.120, PL.127, PL.130 and PL.134,
-with the readings recorded beside them and the lead's rulings of PL.131.
+PL.99–PL.102, PL.105, PL.109, PL.117, PL.120, PL.127, PL.130, PL.134 and
+PL.143, with the readings recorded beside them and the lead's rulings of
+PL.131.
 The wording of the paragraph on texts and JSON bytes under
 [Diagnostics](#diagnostics), of the refusal under
 [Bundles and saved jobs](#bundles-and-saved-jobs) and of
@@ -249,9 +250,10 @@ in [LSP diagnostics v1](lsp-diagnostics-v1.md#stability) with the
 [editor-only messages](diagnostics.md#editor-only-messages),
 [LSP editor facts v1](lsp-editor-facts-v1.md#stability), the
 [DuckDB Arrow route](duckdb-arrow-route-v1.md#status),
-[SQLite project mode](sqlite-project-v1.md#status) or the
-[execution reference](../execution.md). A change outside its clause is
-breaking.
+[SQLite project mode](sqlite-project-v1.md#status), the
+[execution reference](../execution.md) or the
+[vocabulary file](../editor-lsp.md#the-vocabulary-file-alpha). A change outside
+its clause is breaking.
 
 ## Breaking changes and versions
 

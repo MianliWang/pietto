@@ -476,6 +476,7 @@ def _required_runtime_files(prefix: str) -> frozenset[str]:
         f"{prefix}/compiler.py",
         f"{prefix}/_batch_output.py",
         f"{prefix}/parser_api.py",
+        f"{prefix}/vocabulary.json",
         f"{prefix}/execution/__init__.py",
         f"{prefix}/execution/_access.py",
         f"{prefix}/execution/_duckdb.py",
