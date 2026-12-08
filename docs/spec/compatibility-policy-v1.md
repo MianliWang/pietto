@@ -8,7 +8,9 @@ release may change after that release and what stays. Its rules come from
 the owner's answers that the [decision record](../decisions.md) keeps as
 PL.99–PL.102, PL.105, PL.109, PL.117, PL.120, PL.127, PL.130, PL.134 and
 PL.143, with the readings recorded beside them and the lead's rulings of
-PL.131.
+PL.131; [Before the first stable release](#before-the-first-stable-release)
+comes from PL.150 and governs where another section of this policy, or a
+freeze clause of a contract page that [Scope](#scope) names, differs.
 The wording of the paragraph on texts and JSON bytes under
 [Diagnostics](#diagnostics), of the refusal under
 [Bundles and saved jobs](#bundles-and-saved-jobs) and of
@@ -270,6 +272,41 @@ In the owner's words: "现在处于高速迭代状态，在1.0之前不承诺老
 versions is promised before 1.0."). Before `1.0` no compatibility across
 versions is promised beyond this policy, which governs changes inside the
 `0.2.x` line only, and `0.2.x` has no support window after `0.3.0`.
+
+## Before the first stable release
+
+Until Pietto's first stable release, no release owes compatibility with an
+earlier one (PL.150). In the owner's words: "alpha都不用管过往版本，以后出了真正的稳定版再考虑，不过现在还没有稳定版本"
+(translated: "alphas need not care about past versions; consider it once
+there is a real stable version, and there is none yet"). The other sections
+record what the freeze release `0.2.3` promised and what later releases
+aim to keep; no later release owes the compatibility they promise, while
+their rules on authorizing and listing repairs stay.
+
+- **Oracle.** `0.2.3` is a regression oracle, not a contract. Equality with
+  it stays the default: the conformance corpus runs against it, and an
+  unexplained difference is investigated.
+- **Defects.** A difference is a defect only where the later release is
+  wrong: wrong values or SQL, a crash, unbounded resource use, a weaker
+  trust or security check, such as path trust, identity, TLS, credentials,
+  injection or admission, or a lost refusal of invalid input. A defect is
+  repaired.
+- **Recorded differences.** Any other difference, such as a refusal's
+  detail or order, a depth threshold, an interpreter-version cell, an error
+  text or the object surface of a Python-only class, is stated in one line
+  of the release's notes, and a difference on a conformance corpus cell
+  also in a register row.
+- **Limits.** Depth and size limits exist, with no stack overflow and no
+  unbounded growth; their thresholds need not equal `0.2.3`'s, which
+  settles the depths that [The reference](#the-reference) leaves open.
+- **Simplification.** A release may drop behaviour kept only for an
+  earlier release's sake where that makes it simpler.
+
+So `0.3.0` may differ from `0.2.3` wherever its answer is correct, and the
+[support matrix](support-matrix-v1.md) states what it supports. What stays:
+fail-closed refusals of unsupported input with deterministic diagnostics,
+the trust boundaries, and the [support matrix](support-matrix-v1.md)'s rule
+that a cell claims only what a receipt covers.
 
 ## The reference
 

@@ -27,7 +27,14 @@ commands, diagnostics, and commit messages in English.
   arbitrary winners for collisions, omissions, grafts, or cycles.
 - Preserve public CLI/JSON shapes, diagnostic codes and the locked orders, stable SQL
   output, and, until `0.3.0`, the public PostgreSQL emitter, unless explicitly
-  authorized.
+  authorized. Until the first stable release no release owes compatibility with
+  an earlier one (PL.150): `0.2.3` is a regression oracle, not a contract, and a
+  difference from it is a defect only where the answer is wrong, crashes, grows
+  without bound, weakens a trust or security check or accepts invalid input;
+  record any other difference in the release notes and, on a conformance
+  corpus cell, in a register row that the lead approves. PL.150 opens no new
+  feature or spelling, which still needs its own authority, and product
+  semantics stay USER_DECISION_REQUIRED.
 - Treat trusted opened bytes, package/dependency identity, generated artifacts,
   and pinned external actions as trust boundaries. Git detects ordinary edits;
   add a digest only when a real cross-boundary consumer needs content identity.

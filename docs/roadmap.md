@@ -462,6 +462,15 @@ default in a `0.3.x`, and the last `0.2.x` wheel stays the regression
 reference until `0.4.0`; `0.3.0` publishes wheels only, with no sdist
 (PL.143 (6), (7)).
 
+On 2026-12-08 the owner ruled that until the first stable release no
+release owes compatibility with an earlier one (PL.150): equality with
+`0.2.3` stays the corpus's default, a difference that is no defect may
+ship in `0.3.0` as a release-note line and, on a corpus cell, a register
+row that the lead approves, and `0.3.x` keeps `0.2.x`'s rules except for
+the compatibility they promise, the last `0.2.x` wheel staying the
+regression reference until `0.4.0`; the byte equality and the parity
+switch in this section read so.
+
 On 2026-11-29 the owner chose that the stage builds Rust in a sandbox off
 `main` by the flow of Google's `migrate-to-rust` skill (PL.112). There no
 slice takes Gate 1, 2 or 3, a skeptic review or a ledger of its own: one

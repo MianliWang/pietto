@@ -37,6 +37,9 @@ Each cell also says which release carries it:
   own pages and [release notes](../release-notes.md).
 - **no release yet**: no release carries the cell, and none is named to
   carry it yet; the cell says what it waits for.
+- **from 0.3.0**: the switch release `0.3.0`, not yet published, changes
+  the cell as stated; until then `main`'s default install and every
+  `0.2.x` keep the rest of the cell.
 
 A cell that names no release is `from 0.2.3`. The receipts named in the
 cells are listed under [Receipts](#receipts).
@@ -45,11 +48,16 @@ cells are listed under [Receipts](#receipts).
 
 | Interpreter | Linux x86-64 | Windows x86-64 | macOS | Linux aarch64 and other architectures |
 | --- | --- | --- | --- | --- |
-| CPython 3.12 | qualified: compiler and CLI (CI, setup-python's 3.12.14) | compile-only (CI, 3.12.10) | not verified | not verified |
+| CPython 3.12 | qualified: compiler and CLI (CI, setup-python's 3.12.14); **from 0.3.0** unsupported, see below | compile-only (CI, 3.12.10); **from 0.3.0** unsupported | not verified; **from 0.3.0** unsupported | not verified; **from 0.3.0** unsupported |
 | CPython 3.13 | qualified: compiler and CLI (CI, 3.13.15; Gate 2, 3.13.13) | compile-only (CI, 3.13.15) | not verified | not verified |
 | CPython 3.14 | qualified: compiler and CLI (CI, 3.14.10); its extras, SQLite build, `save` and R2 not verified, stated only as measured (P04) | not verified: Windows is claimed on 3.12 and 3.13 only; CI's `Windows 3.14` job runs the Windows tests on 3.14.10, which qualifies nothing | not verified | not verified |
 | CPython 3.11 and older | unsupported: the distribution declares `requires-python = ">=3.12"`, so an installer refuses it | unsupported, as on Linux | unsupported, as on Linux | unsupported, as on Linux |
 | Another Python implementation | not verified | not verified | not verified | not verified |
+
+**From 0.3.0**, CPython 3.12 is unsupported on every platform and for
+every surface that this page claims on it: `0.3.0`'s wheels are built for
+CPython 3.13's stable ABI and declare `requires-python = ">=3.13"`, so an
+installer on CPython 3.12 takes a `0.2.x` release instead (PL.149 (2)).
 
 The compiler and CLI are `check`, `emit-sql`, `fmt` and `explain` of
 single files and projects, `migrate` of one file and the diagnostic
