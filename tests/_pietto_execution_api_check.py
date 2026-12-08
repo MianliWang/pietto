@@ -49,56 +49,6 @@ NATIVE_TYPES = {
     "seen_at": "timestamp[us]",
     "token": "extension<arrow.uuid>",
 }
-NATIVE_OIDS = {
-    "id": 20,
-    "v": 20,
-    "k": 20,
-    "flag": 16,
-    "note": 25,
-    "ratio": 701,
-    "price": 1700,
-    "ship_day": 1082,
-    "seen_at": 1114,
-    "token": 2950,
-}
-UNNEST_PREFLIGHT = {
-    ("Int", "Bool", "Text"): [6, 11, [25], 217, 14322, 14322],
-    ("Int", "Float", "Decimal"): [6, 11, [], 245, 16170, 16170],
-    # U1 is parent id, v, k (three 20-char values) plus Decimal(60, 4).
-    # Its escaped widths are 42, 42, 42, 126: 7+3*(4+42)+(4+126)=275;
-    # the S12 expanded-row count is 6*11=66, so batch=total=275*66=18150.
-    ("Int", "Decimal"): [6, 11, [], 275, 18150, 18150],
-    ("Int", "Date", "Timestamp", "UUID"): [6, 11, [], 319, 21054, 21054],
-    ("Int", "Bool", "Text", "Float", "Decimal", "Date", "Timestamp", "UUID"): [
-        6,
-        11,
-        [25],
-        491,
-        32406,
-        32406,
-    ],
-}
-COLLECT_PREFLIGHT = {
-    # C2 child fields id/v/k/ratio/price have widths 20/20/20/24/20. With
-    # 11 children, each array is 4+2+10+11*escaped(width); the parent packet
-    # prefix is 7+4+escaped(20)+4+len("11")=59, hence row=2537 and six
-    # parent rows give batch=total=15222.
-    ("Int", "Float", "Decimal"): [6, 11, [], 2537, 15222, 15222],
-    # C2 id/v/k/ship_day/seen_at/token widths are 20/20/20/12/28/38, giving
-    # 59+3*478+302+654+874=3323 and batch=total=19938 for six parent rows.
-    ("Int", "Date", "Timestamp", "UUID"): [6, 11, [], 3323, 19938, 19938],
-    # C1 includes id/v/k/flag/note/ratio/price/ship_day/seen_at/token;
-    # Adds Bool 148, Text 588, Float 566 and Decimal 478 to 3323, yielding
-    # row=5103 and batch=total=30618 for the all-leaf C1 witness.
-    ("Int", "Bool", "Text", "Float", "Decimal", "Date", "Timestamp", "UUID"): [
-        6,
-        11,
-        [25],
-        5103,
-        30618,
-        30618,
-    ],
-}
 DECIMAL256 = Decimal("12345678901234567890123456789012345678901234567856.7890")
 AMBIENT = (
     "PGHOST",
@@ -184,6 +134,38 @@ CODE_CHANGE = {
 }
 RECORD_NAMES = ["accepted_compatibility", "accepted_producer", "expected_pin"]
 STEPS = ("first", "other_role", "revoked", "granted", "refused_value", "again")
+# The ordered example's statement as the server shows it while it waits.
+ADBC_ACTIVE_STATEMENT = (
+    'WITH "p0" ("c0", "c1") AS (SELECT "s0"."item_id" AS "c0", "s0"."item_label"'
+    ' AS "c1" FROM "fixture"."items" AS "s0" WHERE ("s0"."item_id" > CAST($1 AS'
+    ' pg_catalog.int8))), "p1" ("c0", "c1", "c2") AS (SELECT "t1"."c0" AS "c0",'
+    ' "t1"."c1" AS "c1", "t1"."c0" AS "c2" FROM "p0" AS "t1") SELECT "t0"."c0" AS'
+    ' "id", "t0"."c1" AS "label" FROM "p1" AS "t0" ORDER BY "t0"."c2" ASC'
+)
+
+NATIVE_OIDS = {
+    "id": 20,
+    "v": 20,
+    "k": 20,
+    "flag": 16,
+    "note": 25,
+    "ratio": 701,
+    "price": 1700,
+    "ship_day": 1082,
+    "seen_at": 1114,
+    "token": 2950,
+}
+SERVER_ENCODING = ["SELECT current_setting('server_encoding')", None]
+# The one-column reply each preflight statement's RowDescription announces.
+PREFLIGHT_REPLY = {
+    "SELECT current_setting(": ["current_setting", 25],
+    "SELECT COUNT(*)": ["count", 20],
+    "SELECT COALESCE(": ["coalesce", 23],
+}
+ADBC_QUALIFY = (
+    "SELECT c.oid::bigint FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n"
+    " ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2"
+)
 
 
 class Rejected(ValueError):
@@ -279,20 +261,33 @@ def check_consumer_cases(cases: Any) -> None:
     identity = cases.get("identity") or {}
     clean = result(identity.get("clean"), "IDENTITY")
     stray = result(identity.get("stray"), "IDENTITY")
-    need(len(str(clean.get("identity"))) == 64, "IDENTITY")
-    need(clean.get("identity") == stray.get("identity"), "IDENTITY_FOLLOWS_CWD")
     need(stray.get("metadata") == "9.9.9", "IDENTITY_CONTROL")
     need(clean.get("metadata") != "9.9.9", "IDENTITY_CONTROL")
     # The stray dist-info changes neither the records an export returns nor
-    # what a load accepts; the compatibility is the installed identity.
+    # what a load accepts.
     exported = clean.get("records")
     need(type(exported) is list and len(exported) == 3, "IDENTITY_BUNDLE")
     need(all(hex64(r) for r in exported), "IDENTITY_BUNDLE")
-    need(stray.get("records") == exported, "IDENTITY_BUNDLE")
-    need(exported[2] == clean.get("identity"), "IDENTITY_BUNDLE")
+    strayed = stray.get("records")
+    need(type(strayed) is list and len(strayed) == 3, "IDENTITY_BUNDLE")
+    # No public entry reports the installed code identity itself
+    # (`semantic_build_identity()` is private); the compatibility record
+    # stands in for it: the stray working directory's export names the same.
+    need(strayed[2] == exported[2], "IDENTITY_FOLLOWS_CWD")
+    need(strayed == exported, "IDENTITY_BUNDLE")
     need(clean.get("origin") == stray.get("origin") == "bundle", "IDENTITY_BUNDLE")
     check_bundles(cases.get("bundles"))
     check_code_change(cases.get("code_change") or {})
+    # The compatibility is the installed code's: every export of this install,
+    # from each worker, working directory and project, names the one value
+    # (check_code_change: another one after the code changes).
+    bundles = cases["bundles"]["result"]
+    named = {
+        *(r[2] for r in (exported, strayed, bundles["records"])),
+        bundles.get("other_compatibility"),
+        cases["code_change"]["export"]["result"]["records"]["accepted_compatibility"],
+    }
+    need(named == {exported[2]}, "IDENTITY")
 
 
 def check_bundles(record: Any) -> None:
@@ -541,61 +536,63 @@ def completed(record: Any, rows: Any, reason: str) -> None:
     )
 
 
-def check_nested_preflight(value: Any) -> None:
-    """Independently match the fixed fixture's native source-bound receipt."""
-    need(
-        type(value) is dict and value.get("identity") == [True] * 6,
-        "NESTED_PREFLIGHT_IDENTITY",
-    )
-    # Five parents, eight physical children, Text <= 5 UTF-8 bytes: each
-    # carrier DataRow <= 625 bytes and the five-row batch/total <= 3125.
-    need(
-        json.dumps(value.get("bounds"), allow_nan=False)
-        == json.dumps([5, 8, [5], 625, 3125, 3125]),
-        "NESTED_PREFLIGHT_BOUNDS",
-    )
-    replies = value.get("replies")
-    need(type(replies) is list and len(replies) == 4, "NESTED_PREFLIGHT_REPLIES")
-    assert type(replies) is list
-    expected = (
-        (
-            "SELECT current_setting('server_encoding')",
-            [],
-            "current_setting",
-            25,
-            "UTF8",
-        ),
-        (
-            'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."rows" LIMIT $1) AS "__pietto_nested_bound"',
-            [65],
-            "count",
-            20,
-            5,
-        ),
-        (
-            'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."kids" LIMIT $1) AS "__pietto_nested_bound"',
-            [17],
-            "count",
-            20,
-            8,
-        ),
-        (
-            'SELECT COALESCE(MAX(LEAST(COALESCE(octet_length("t"),0),$1)),0) FROM "public"."kids"',
-            [257],
-            "coalesce",
-            23,
-            5,
-        ),
-    )
-    for reply, (sql, arguments, label, oid, scalar) in zip(
-        replies, expected, strict=True
-    ):
-        need(type(reply) is list and len(reply) == 5, "NESTED_PREFLIGHT_REPLIES")
-        wanted = [sql, arguments, [[0, label, oid]], [[scalar]], 2]
-        need(
-            json.dumps(reply, allow_nan=False) == json.dumps(wanted),
-            "NESTED_PREFLIGHT_REPLY",
-        )
+def witness_statements(record: Any) -> list[list[Any]]:
+    """The statements of the record's sessions in the server's own log, in
+    order, each [sql, parameters] (`DETAIL: Parameters: ...` or None)."""
+    witness = record.get("witness") if type(record) is dict else None
+    sessions = witness.get("log") if type(witness) is dict else None
+    need(type(sessions) is list, "WITNESS_LOG")
+    out: list[list[Any]] = []
+    for session in sessions:
+        need(type(session) is list and len(session) == 2, "WITNESS_LOG")
+        for line in session[1]:
+            severity, message = line
+            if severity == "LOG" and message.startswith(("execute ", "statement: ")):
+                out.append([message.split(": ", 1)[1], None])
+            elif severity == "DETAIL" and message.startswith("Parameters: ") and out:
+                out[-1][1] = message[len("Parameters: ") :]
+    return out
+
+
+def bound(relation: str, cap: int) -> list[Any]:
+    return [
+        f'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."{relation}" LIMIT $1)'
+        ' AS "__pietto_nested_bound"',
+        f"$1 = '{cap}'",
+    ]
+
+
+def text_bound(relation: str, column: str) -> list[Any]:
+    return [
+        f'SELECT COALESCE(MAX(LEAST(COALESCE(octet_length("{column}"),0),$1)),0)'
+        f' FROM "public"."{relation}"',
+        "$1 = '257'",
+    ]
+
+
+def wire_descriptions(record: Any) -> list[list[Any]]:
+    """Each RowDescription the server sent through the relay, [[name, oid]]."""
+    witness = record.get("witness") if type(record) is dict else None
+    wire = witness.get("wire") if type(witness) is dict else None
+    need(type(wire) is list, "WITNESS_WIRE")
+    return [
+        [field[:2] for field in event[1]]
+        for connection in wire
+        for event in connection.get("back", [])
+        if event[0] == "T"
+    ]
+
+
+def check_preflight(record: Any, expected: list[list[Any]], reason: str) -> None:
+    """The source-bound preflight statements and their bind values, as the
+    server logged them for the reader's session, in order."""
+    texts = {sql for sql, _ in expected}
+    found = [s for s in witness_statements(record) if s[0] in texts]
+    need(found == expected, reason)
+    descriptions = wire_descriptions(record)
+    for sql, _ in expected:
+        reply = [v for k, v in PREFLIGHT_REPLY.items() if sql.startswith(k)]
+        need(reply in descriptions, reason)
 
 
 def check_nested(record: Any, *, closed: bool, bundle: bool = False) -> None:
@@ -678,7 +675,16 @@ def check_nested(record: Any, *, closed: bool, bundle: bool = False) -> None:
         "NESTED_END",
     )
     need(value.get("origin") == ("bundle" if bundle else "live"), "NESTED_ORIGIN")
-    check_nested_preflight(value.get("preflight"))
+    check_preflight(
+        record,
+        [
+            SERVER_ENCODING,
+            bound("rows", 65),
+            bound("kids", 17),
+            text_bound("kids", "t"),
+        ],
+        "NESTED_PREFLIGHT_REPLIES",
+    )
     check_effects(value, "NESTED")
 
 
@@ -737,94 +743,6 @@ def _untag(value):
     raise Rejected("NATIVE_TAG")
 
 
-def _unnest_preflight(value: Any, leaves, relation="orders") -> None:
-    need(
-        type(value) is dict and value.get("identity") == [True] * 6,
-        "UNNEST_PREFLIGHT_IDENTITY",
-    )
-    bounds = value.get("bounds")
-    need(bounds == UNNEST_PREFLIGHT[tuple(leaves)], "UNNEST_PREFLIGHT_BOUNDS")
-    replies = [
-        [
-            "SELECT current_setting('server_encoding')",
-            [],
-            [[0, "current_setting", 25]],
-            [["UTF8"]],
-            2,
-        ],
-        [
-            'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."customers" LIMIT $1) AS "__pietto_nested_bound"',
-            [65],
-            [[0, "count", 20]],
-            [[6]],
-            2,
-        ],
-        [
-            f'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."{relation}" LIMIT $1) AS "__pietto_nested_bound"',
-            [17],
-            [[0, "count", 20]],
-            [[11]],
-            2,
-        ],
-    ]
-    if "Text" in leaves:
-        replies.append(
-            [
-                f'SELECT COALESCE(MAX(LEAST(COALESCE(octet_length("note"),0),$1)),0) FROM "public"."{relation}"',
-                [257],
-                [[0, "coalesce", 23]],
-                [[25]],
-                2,
-            ]
-        )
-    need(value.get("replies") == replies, "UNNEST_PREFLIGHT_REPLIES")
-
-
-def _collect_preflight(value: Any, leaves) -> None:
-    need(
-        type(value) is dict and value.get("identity") == [True] * 6,
-        "NESTED_PREFLIGHT_IDENTITY",
-    )
-    need(
-        value.get("bounds") == COLLECT_PREFLIGHT[tuple(leaves)],
-        "NESTED_PREFLIGHT_BOUNDS",
-    )
-    replies = [
-        [
-            "SELECT current_setting('server_encoding')",
-            [],
-            [[0, "current_setting", 25]],
-            [["UTF8"]],
-            2,
-        ],
-        [
-            'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."customers" LIMIT $1) AS "__pietto_nested_bound"',
-            [65],
-            [[0, "count", 20]],
-            [[6]],
-            2,
-        ],
-        [
-            'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."orders" LIMIT $1) AS "__pietto_nested_bound"',
-            [17],
-            [[0, "count", 20]],
-            [[11]],
-            2,
-        ],
-    ]
-    if "Text" in leaves:
-        replies.append(
-            [
-                'SELECT COALESCE(MAX(LEAST(COALESCE(octet_length("note"),0),$1)),0) FROM "public"."orders"',
-                [257],
-                [[0, "coalesce", 23]],
-                [[25]],
-                2,
-            ]
-        )
-    need(value.get("replies") == replies, "NESTED_PREFLIGHT_REPLIES")
-
-
 def _replace_decimal256(value):
     if type(value) is list:
         return [_replace_decimal256(item) for item in value]
@@ -879,15 +797,17 @@ def check_unnest(
         "UNNEST_END",
     )
     need(value.get("origin") == ("bundle" if bundle else "live"), "UNNEST_ORIGIN")
+    # The query's RowDescription as the server sent it, through the relay.
     need(
-        value.get("metadata")
-        == [[label, NATIVE_OIDS[label], None] for label in labels],
+        [[label, NATIVE_OIDS[label]] for label in labels] in wire_descriptions(record),
         "UNNEST_METADATA",
     )
-    _unnest_preflight(
-        value.get("preflight"),
-        leaves,
-        "orders_decimal256" if decimal256 else "orders",
+    relation = "orders_decimal256" if decimal256 else "orders"
+    check_preflight(
+        record,
+        [SERVER_ENCODING, bound("customers", 65), bound(relation, 17)]
+        + ([text_bound(relation, "note")] if "Text" in leaves else []),
+        "UNNEST_PREFLIGHT_REPLIES",
     )
     check_effects(value, "UNNEST")
 
@@ -952,7 +872,12 @@ def check_oracle_nested(
         "NESTED_END",
     )
     need(value.get("origin") == ("bundle" if bundle else "live"), "NESTED_ORIGIN")
-    _collect_preflight(value.get("preflight"), leaves)
+    check_preflight(
+        record,
+        [SERVER_ENCODING, bound("customers", 65), bound("orders", 17)]
+        + ([text_bound("orders", "note")] if "Text" in leaves else []),
+        "NESTED_PREFLIGHT_REPLIES",
+    )
     check_effects(value, "NESTED_FULL")
 
 
@@ -1033,46 +958,12 @@ def composed_expectation(*, outer, grouped=False):
             for child in ((2,) if grouped else (1, 2, 3))
         ]
     )
-    prefix = "pietto_s16_outer_" if outer else "pietto_s16_"
-    sources = (
-        [("tags", 1, 65), ("rows", 0, 17), ("orders", 2, 17)]
-        if outer
-        else [("rows", 2, 17), ("tags", 3, 65), ("orders", 4, 17)]
-    )
-    replies = [
-        [
-            "SELECT current_setting('server_encoding')",
-            [],
-            [[0, "current_setting", 25]],
-            [["UTF8"]],
-            2,
-        ]
-    ]
-    replies.extend(
-        [
-            f'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."{prefix}{name}" LIMIT $1) AS "__pietto_nested_bound"',
-            [cap],
-            [[0, "count", 20]],
-            [[count]],
-            2,
-        ]
-        for name, count, cap in sources
-    )
-    preflight = {
-        "identity": [True] * 6,
-        "bounds": [1, 2, [], 65, 65, 65] if outer else [2, 4, [], 241, 5784, 5784],
-        "source_counts": [
-            ["public", prefix + name, count] for name, count, _ in sources
-        ],
-        "group_counts": [2, 0] if outer else [4, 2],
-        "replies": replies,
-    }
-    return schema, rows, preflight
+    return schema, rows
 
 
 def check_composed_nested(record, *, outer, grouped=False):
     value = result(record, "COMPOSED_NESTED")
-    schema, rows, preflight = composed_expectation(outer=outer, grouped=grouped)
+    schema, rows = composed_expectation(outer=outer, grouped=grouped)
     need(value.get("schema") == schema, "COMPOSED_SCHEMA")
     need(
         type(value.get("rows")) is list
@@ -1086,10 +977,23 @@ def check_composed_nested(record, *, outer, grouped=False):
         == {"closed": False, "end": "NOT_STARTED", "loaded": ["pyarrow"]},
         "COMPOSED_PREOPEN",
     )
-    need(value.get("preflight") == preflight, "COMPOSED_PREFLIGHT")
+    prefix = "pietto_s16_outer_" if outer else "pietto_s16_"
+    sources = (
+        [("tags", 65), ("rows", 17), ("orders", 17)]
+        if outer
+        else [("rows", 17), ("tags", 65), ("orders", 17)]
+    )
+    check_preflight(
+        record,
+        [SERVER_ENCODING, *(bound(prefix + name, cap) for name, cap in sources)],
+        "COMPOSED_PREFLIGHT",
+    )
     need(
         value.get("binding")
-        == {"parameters": [1] if grouped else [], "arguments": [1] if grouped else []},
+        == {
+            "parameters": [["min_child", "Int", False]] if grouped else [],
+            "slots": [],
+        },
         "COMPOSED_BINDING",
     )
     outcome = outcome_of(value, "COMPOSED")
@@ -1308,7 +1212,7 @@ def check_nested_saved(entry, name):
         count = sum(segment.take for segment in expected)
     else:
         need(name in ("retained", "empty"), "SAVED_CASE")
-        schema, rows, _ = composed_expectation(outer=False)
+        schema, rows = composed_expectation(outer=False)
         rows = [] if name == "empty" else rows
         need(
             type(saved.get("rows")) is list
@@ -1336,8 +1240,7 @@ def check_nested_saved(entry, name):
     need(
         type(snapshot) is dict
         and natural(snapshot.get("frontier"))
-        and numeric_rows(snapshot.get("committed"))
-        and numeric_rows(snapshot.get("members")),
+        and numeric_rows(snapshot.get("committed")),
         "SAVED_SNAPSHOT",
     )
     need(
@@ -1346,7 +1249,6 @@ def check_nested_saved(entry, name):
             "frontier": count,
             "committed": ranges,
             "holes": [],
-            "members": [[start, stop, int(stop > start)] for start, stop in ranges],
         },
         "SAVED_SNAPSHOT",
     )
@@ -1543,6 +1445,38 @@ def check_nested_saved(entry, name):
     )
 
 
+MANUAL_FAILURES = [["PIE-R5001", "transaction", "ExecutionError"]]
+# libpq's cancel_safe reading the relay's close of the cancel connection as
+# a failure (R-W9-61).
+CANCEL_FAILURE = ["PIE-R5001", "cancel", "OperationalError"]
+
+
+def check_manual_cancel(record: Any) -> None:
+    """One blocked public statement cancelled by the controller's call."""
+    manual = record or {}
+    manual_result = manual.get("result") or {}
+    manual_outcome = manual_result.get("outcome") or {}
+    need(
+        manual.get("returncode") == 0
+        and manual.get("blocked") == [["active", "Lock"]]
+        and manual_result.get("cancel_return") is True
+        and (manual_result.get("code"), manual_result.get("detail"))
+        == ("PIE-R3009", None)
+        and manual_result.get("shown") is False
+        and manual_result.get("chained") is False
+        and (
+            manual_outcome.get("end"),
+            manual_outcome.get("transaction"),
+            manual_outcome.get("cleanup"),
+        )
+        == ("CANCELLED", "UNKNOWN", "FAILED")
+        and manual_outcome.get("remote") == "REMOTE_QUIESCENCE_UNCONFIRMED"
+        and manual_outcome.get("cancel") == [True, True, True]
+        and manual_outcome.get("cleanup_failures") == MANUAL_FAILURES,
+        "MANUAL_CANCEL",
+    )
+
+
 def check_postgres(report: Any) -> Any:
     check_nested_laws(report.get("nested_laws"))
     check_install(report.get("install", {}), ("execute-postgres",))
@@ -1633,13 +1567,24 @@ def check_postgres(report: Any) -> Any:
     )
     unnest_limit = result(report.get("unnest_limit"), "UNNEST_LIMIT")
     unnest_outcome = outcome_of(unnest_limit, "UNNEST_LIMIT")
+    # Refused at admission: the statement itself is never submitted.
     need(
         (
             unnest_limit.get("code"),
             unnest_limit.get("detail"),
-            unnest_limit.get("submitted"),
+            unnest_outcome["primary"],
         )
-        == ("PIE-R3004", "POSTGRES_SOURCE_RESOURCE_LIMIT", False),
+        == (
+            "PIE-R3004",
+            "POSTGRES_SOURCE_RESOURCE_LIMIT",
+            [
+                "PIE-R3004",
+                "POSTGRES_SOURCE_RESOURCE_LIMIT",
+                "admission",
+                None,
+                "ExecutionError",
+            ],
+        ),
         "UNNEST_LIMIT",
     )
     need(
@@ -1729,8 +1674,8 @@ def check_postgres(report: Any) -> Any:
         and buffered.get("first_row")
         == limited.get("first_row")
         == [{"id": 2, "label": "two"}]
-        and buffered.get("native_buffered_rows") == 4
-        and limited.get("native_buffered_rows") == 1,
+        # Only the delivered row's bytes, though the query had four rows.
+        and buffered.get("bytes") == limited.get("bytes") == 21,
         "NATIVE_BUFFERING",
     )
     need(
@@ -1795,29 +1740,43 @@ def check_postgres(report: Any) -> Any:
         == ("UNKNOWN", "FAILED", [["PIE-R5001", "transaction", "ExecutionError"]]),
         "STATEMENT_TIMEOUT_END",
     )
+    check_manual_cancel(report.get("manual_cancel"))
     manual = report.get("manual_cancel") or {}
-    manual_result = manual.get("result") or {}
-    manual_outcome = manual_result.get("outcome") or {}
+    # The reader's TLS as the server sees it while the statement waits.
+    tls = manual.get("tls") or []
+    need(len(tls) == 1 and tls[0][0] is True and tls[0][1] in TLS, "CANCEL_TLS")
+    # Through the relay the controller's one CancelRequest reached the server
+    # and cancelled the statement. Whether libpq then reports its cancel as
+    # sent depends on when the relay's close of the cancel connection reaches
+    # it (R-W9-61, set membership as R-W9-58): `cancel_sent` True or False and
+    # that cancel's cleanup failure present or absent; every other fact is
+    # the direct cancel's, which the check above judges whole.
+    wired = report.get("manual_cancel_wire") or {}
+    wired_result = wired.get("result") or {}
+    wired_outcome = wired_result.get("outcome") or {}
+    cancel = wired_outcome.get("cancel")
     need(
-        manual.get("returncode") == 0
-        and manual.get("blocked") == [["active", "Lock"]]
-        and manual_result.get("cancel_return") is True
-        and (manual_result.get("code"), manual_result.get("detail"))
-        == ("PIE-R3009", None)
-        and manual_result.get("shown") is False
-        and manual_result.get("chained") is False
-        and (
-            manual_outcome.get("end"),
-            manual_outcome.get("transaction"),
-            manual_outcome.get("cleanup"),
-        )
-        == ("CANCELLED", "UNKNOWN", "FAILED")
-        and manual_outcome.get("remote") == "REMOTE_QUIESCENCE_UNCONFIRMED"
-        and manual_outcome.get("cancel") == [True, True, True]
-        and manual_outcome.get("cleanup_failures")
-        == [["PIE-R5001", "transaction", "ExecutionError"]],
-        "MANUAL_CANCEL",
+        type(cancel) is list
+        and len(cancel) == 3
+        and type(cancel[1]) is bool
+        and wired_outcome.get("cleanup_failures")
+        in (MANUAL_FAILURES, [CANCEL_FAILURE, *MANUAL_FAILURES]),
+        "MANUAL_CANCEL_WIRE",
     )
+    settled = {
+        **wired_result,
+        "outcome": {
+            **wired_outcome,
+            "cancel": [cancel[0], True, cancel[2]],
+            "cleanup_failures": MANUAL_FAILURES,
+        },
+    }
+    need(
+        (wired.get("returncode"), wired.get("blocked"), settled)
+        == (0, manual.get("blocked"), manual.get("result")),
+        "MANUAL_CANCEL_WIRE",
+    )
+    need(cancel_requests(wired) == 1, "MANUAL_CANCEL_REQUEST")
     drop: Any = report.get("dropped") or {}
     value: Any = drop.get("result")
     need(drop.get("returncode") == 0 and type(value) is dict, "DROPPED")
@@ -2010,7 +1969,7 @@ def check_postgres_adbc_native(report: Any) -> Any:
         ),
         "ADBC_CANCEL",
     )
-    need(native.get("qualification") == ["postgres_adbc"] * 5, "ADBC_QUALIFICATION")
+    check_adbc_qualification(report.get("native"))
     check_adbc_active(
         report.get("active_cancel"),
         terminal="CANCELLED",
@@ -2046,6 +2005,8 @@ def check_postgres_adbc_native(report: Any) -> Any:
         ),
         "ADBC_DRIVER_RECORD",
     )
+    # The one driver library the process mapped is the prefix's recorded file.
+    need(native.get("mapped") == [driver["library"]], "ADBC_DRIVER_MAPPED")
     authentication = report.get("authentication") or {}
     methods = ("trust", "password", "md5", "gss", "sspi")
     need(sorted(authentication) == sorted(methods), "ADBC_AUTH_DENOMINATOR")
@@ -2116,11 +2077,44 @@ def check_postgres_adbc_native(report: Any) -> Any:
     return {"family": "postgres_adbc_native", "verdict": "ACCEPTED"}
 
 
+def check_adbc_qualification(record: Any) -> None:
+    """Each of the five executions qualifies its source on the server, in its
+    read-only repeatable-read transaction, before the query runs."""
+    qualified = 0
+    for session in (record.get("witness") or {}).get("log") or []:
+        statements = witness_statements({"witness": {"log": [session]}})
+        if [ADBC_QUALIFY, "$1 = 'fixture', $2 = 'items'"] not in statements:
+            continue
+        at = statements.index([ADBC_QUALIFY, "$1 = 'fixture', $2 = 'items'"])
+        need(
+            session[0] == "pietto_reader"
+            and statements[0]
+            == ["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", None]
+            and any(sql.startswith('WITH "p0"') for sql, _ in statements[at:]),
+            "ADBC_QUALIFICATION",
+        )
+        qualified += 1
+    need(qualified == 5, "ADBC_QUALIFICATION")
+
+
+def cancel_requests(record: Any) -> int:
+    """The CancelRequests that reached the server through the relay."""
+    witness = record.get("witness") if type(record) is dict else None
+    wire = witness.get("wire") if type(witness) is dict else None
+    need(type(wire) is list, "WITNESS_WIRE")
+    return sum(
+        connection.get("first", [None])[-1:] == [["cancel"]] for connection in wire
+    )
+
+
 def check_adbc_active(
     record: Any, *, terminal: str, code: str, reason: str, manual=True
 ) -> None:
-    """An active native query, never merely the worker's declared purpose."""
+    """The route's query active on the server, never merely the worker's
+    declared purpose."""
     need(type(record) is dict and record.get("returncode") == 0, reason)
+    # A manual cancel sends one CancelRequest; the server's timeout none.
+    need(cancel_requests(record) == int(manual), reason + "_CANCEL_REQUEST")
     need(
         record.get("blocked") == [["active", "Lock"]]
         and type(record.get("attempt")) is str
@@ -2128,9 +2122,14 @@ def check_adbc_active(
         reason + "_BARRIER",
     )
     value = result(record, reason)
-    active = value.get("active") or {}
     need(
-        active == {"type": "NativeStatement", "purpose": "query", "native": True},
+        record.get("active")
+        == {
+            "attempt": record["attempt"],
+            "closed": False,
+            "statement": ADBC_ACTIVE_STATEMENT,
+        }
+        and value.get("active") == {"attempt": record["attempt"], "closed": False},
         reason + "_STATEMENT",
     )
     outcome = outcome_of(value, reason)

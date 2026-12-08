@@ -105,14 +105,12 @@ def records(bundle):
         accepted_compatibility=bundle.compatibility)
 if case == "identity":
     from importlib.metadata import version
-    from pietto._project.project_compiled_loading import semantic_build_identity
     import pietto.execution as pe
     exported = pe.export_bundle(pe.compile_query(config["project"],
         module="main.pietto", kind="table", name="active_items", dialect="postgres",
         emission_contract="contract.json", literal_policy="bind-safe"))
     bundled = pe.load_bundle(exported.payload, **records(exported))
-    result.update(identity=semantic_build_identity(),
-        metadata=version("antlr4-python3-runtime"),
+    result.update(metadata=version("antlr4-python3-runtime"),
         records=[exported.pin, exported.producer, exported.compatibility],
         origin=bundled.origin)
     print(json.dumps(result))
@@ -172,18 +170,23 @@ def tagged(value):
         return {"kind": "uuid", "value": value.hex}
     return value
 def workspace_state(reference):
-    from pietto._project import project_job_workspace as workspace
-    opened = workspace.open_workspace(reference.root, expected_identity=reference.identity)
+    # The workspace's durable store read with the standard library, read-only,
+    # never through the installed job store; it creates no file: a store
+    # without its WAL pair is read as immutable.
+    import sqlite3
+    store = Path(reference.root) / "store.sqlite"
+    paired = all(Path(str(store) + s).exists() for s in ("-wal", "-shm"))
+    opened = sqlite3.connect(store.as_uri() + ("?mode=ro" if paired else "?immutable=1"),
+        uri=True, isolation_level=None)
     try:
-        def state(connection):
-            result = {}
-            for table in ("operation", "consumer", "acknowledgement", "replay_session", "runtime_owner", "admission", "admission_settlement"):
-                rows = [[{"bytes": v.hex()} if type(v) is bytes else v for v in row]
-                    for row in connection.execute("SELECT * FROM " + table)]
-                encoded = sorted(json.dumps(row, sort_keys=True) for row in rows)
-                result[table] = [len(rows), hashlib.sha256(json.dumps(encoded).encode()).hexdigest()]
-            return result
-        tables = workspace.read(opened, state)
+        opened.execute("BEGIN")
+        tables = {}
+        for table in ("operation", "consumer", "acknowledgement", "replay_session", "runtime_owner", "admission", "admission_settlement"):
+            rows = [[{"bytes": v.hex()} if type(v) is bytes else v for v in row]
+                for row in opened.execute("SELECT * FROM " + table)]
+            encoded = sorted(json.dumps(row, sort_keys=True) for row in rows)
+            tables[table] = [len(rows), hashlib.sha256(json.dumps(encoded).encode()).hexdigest()]
+        opened.execute("COMMIT")
         files = {}
         for path in Path(reference.root).rglob("*"):
             observed = path.lstat()
@@ -270,11 +273,12 @@ def attempt(**changes):
     arguments.update(changes)
     return pe.execute(query, **arguments)
 if case == "nested_save":
-    from pietto._project import project_job_capture as capture
-    from pietto._project import project_job_workspace as workspace
-    from pietto._project.project_compiled_schema import VERSIONS
+    # Public entries only: the documented minimum budget, inspect_job's
+    # generation, the declared schema of an unopened handle and a verified
+    # export of the committed prefix (never the job store's own readers).
+    import pyarrow as pa
     result["before"] = effects()
-    reference = pe.create_workspace(config["workspace"], budget_bytes=workspace.MIN_BUDGET)
+    reference = pe.create_workspace(config["workspace"], budget_bytes=8 * 1024 * 1024)
     reply = pe.save(reference, query, operation=pe.new_operation(), route="postgres_rows",
         access=access, premise=premise, limits=limits)
     result.update(pid=os.getpid(), project_absent=not Path(config["project"]).exists(),
@@ -282,59 +286,34 @@ if case == "nested_save":
         bundle=dict(pin=exported.pin, producer=exported.producer, compatibility=exported.compatibility))
     if reply.cleanup is not None:
         reply.cleanup.close()
-    opened = workspace.open_workspace(reference.root, expected_identity=reference.identity)
-    try:
-        snapshot = capture.checkpoint_snapshot(opened, reply.job, reply.generation)
-        output = capture.stored_output(opened, reply.job, reply.generation,
-            expected_pin=exported.pin, accepted_producer=exported.producer,
-            accepted_compatibility=(*VERSIONS, exported.compatibility))
-        with capture.SnapshotReader(opened, snapshot, output) as source:
-            chunks = [source.read(i) for i in range(len(snapshot.members))]
-        result["schema"] = [[f.name, str(f.type), f.nullable] for f in chunks[0].table.schema]
-        result["rows"] = tagged([row for chunk in chunks for row in chunk.table.to_pylist()])
-        result["snapshot"] = {"frontier": snapshot.frontier, "committed": snapshot.committed,
-            "holes": snapshot.holes, "members": [[m.start, m.stop, m.batches] for m in snapshot.members]}
-        result["saved"] = dict(root=reference.root, identity=reference.identity, job=reply.job,
-            generation=reply.generation, checkpoint=snapshot.checkpoint, frontier=snapshot.frontier,
-            pin=exported.pin, producer=exported.producer, compatibility=exported.compatibility,
-            project=config["project"])
-    finally:
-        opened.close()
+    (generation,) = [g for g in pe.inspect_job(reference, job=reply.job).generations
+        if g.identity == reply.generation]
+    declared = attempt()
+    result["schema"] = [[f.name, str(f.type), f.nullable] for f in pa.schema(declared)]
+    declared.close()
+    rows = []
+    with pe.verified_export(reference, job=reply.job, generation=reply.generation,
+            checkpoint=generation.checkpoint, expected_pin=exported.pin,
+            accepted_producer=exported.producer, accepted_compatibility=exported.compatibility,
+            values=(), extent=generation.frontier, purpose="nested-native-save",
+            route="postgres_rows", batch_rows=1, seconds=60, scope="committed_prefix") as opened:
+        for item in opened:
+            with item:
+                rows.extend(tagged(pa.record_batch(item).to_pylist()))
+    result["rows"] = rows
+    result["snapshot"] = {"frontier": generation.frontier,
+        "committed": [list(r) for r in generation.committed],
+        "holes": [list(r) for r in generation.holes]}
+    result["saved"] = dict(root=reference.root, identity=reference.identity, job=reply.job,
+        generation=reply.generation, checkpoint=generation.checkpoint, frontier=generation.frontier,
+        pin=exported.pin, producer=exported.producer, compatibility=exported.compatibility,
+        project=config["project"])
     result.update(after=effects(), drivers=loaded())
     print(json.dumps(result))
     raise SystemExit(0)
 
 handle = attempt()
 result["unopened"] = [loaded(), handle.outcome.end, password in repr(handle)]
-def collection_preflight():
-    # Private native receipt only; it is never a public execution API.
-    owner = handle._owner
-    receipt = getattr(owner, "_collection_preflight", None)
-    if receipt is None:
-        return None
-    replies = tuple(receipt.replies)
-    value = {
-        "identity": [
-            receipt.request is owner.request,
-            receipt.output is owner.request.output,
-            receipt.connection is owner._owned_connection,
-            receipt.qualification is owner._qualification,
-            receipt.profile == owner._profile_context,
-            all(reply.connection is receipt.connection for reply in replies),
-        ],
-        "bounds": [receipt.parents, receipt.children, list(receipt.text_bytes),
-            receipt.row_bytes, receipt.batch_bytes, receipt.total_bytes],
-        "replies": [
-            [reply.sql, list(reply.arguments), list(reply.metadata),
-             [list(row) for row in reply.rows], reply.status]
-            for reply in replies
-        ],
-    }
-    if config.get("composition"):
-        value["source_counts"] = [[source.namespace, source.name, count]
-            for source, count in zip(receipt.domain.count_sources, receipt.source_counts, strict=True)]
-        value["group_counts"] = list(receipt.child_counts)
-    return value
 if case == "schema_refused":
     try:
         handle.__arrow_c_schema__()
@@ -406,13 +385,11 @@ elif case in ("nested_rows", "unnest_rows"):
         for batch in handle:
             with batch:
                 rows.extend(tagged(pa.record_batch(batch).to_pylist()))
-    result.update(rows=rows, preflight=collection_preflight(),
-        outcome=facts(handle.outcome), after=effects())
+    result.update(rows=rows, outcome=facts(handle.outcome), after=effects())
     if config.get("composition"):
-        binding = handle._owner.request.binding
-        result["binding"] = {"parameters": list(binding.parameters), "arguments": list(binding.arguments)}
-    if case == "unnest_rows":
-        result["metadata"] = handle._owner.actual_metadata
+        # The declared parameters and slots, never the request's private binding.
+        result["binding"] = {"parameters": [list(p) for p in query.parameters],
+            "slots": list(query.slots)}
 
 elif case == "nested_stopped":
     import pyarrow as pa
@@ -423,7 +400,7 @@ elif case == "nested_stopped":
         first = next(handle)
         result["first_rows"] = first.num_rows
         first.close()
-    result.update(preflight=collection_preflight(), outcome=facts(handle.outcome), after=effects())
+    result.update(outcome=facts(handle.outcome), after=effects())
 elif case == "nested_cancelled":
     result["cancel_return"] = handle.cancel() is None
     try:
@@ -445,8 +422,6 @@ elif case in ("nested_refused", "unnest_refused"):
             result["opened"] = True
     except pe.AttemptFailed as error:
         result.update(refusal(error))
-    if case == "unnest_refused":
-        result["submitted"] = handle._owner._submitted
 elif case == "early_stop":
     result["before"] = effects()
     with handle:
@@ -469,7 +444,6 @@ elif case == "buffer":
         with batch:
             result["first_row"] = pa.record_batch(batch).to_pylist()
         result["delivered_rows"] = batch.num_rows
-        result["native_buffered_rows"] = handle._owner.native_buffered_rows
         try:
             next(handle)
         except StopIteration:
@@ -477,6 +451,7 @@ elif case == "buffer":
         except pe.AttemptFailed as error:
             result.update(second="REFUSED", failure=refusal(error))
     result["outcome"] = facts(handle.outcome)
+    result["bytes"] = handle.outcome.bytes
 elif case == "failure":
     started = time.monotonic()
     try:
@@ -502,7 +477,10 @@ elif case == "dropped":
     result["dropped_at"] = time.monotonic()
 elif case == "bundles":
     import hashlib
-    from pietto._project.project_compiled_schema import content_pin
+    def content_pin(raw):
+        # The documented content pin of a compiled execution's records.
+        return hashlib.sha256(b"pietto.compiled-execution.content.v1\0"
+            + len(raw).to_bytes(8, "big") + raw).hexdigest()
     first, second = pe.export_bundle(query), pe.export_bundle(query)
     bundled = pe.load_bundle(first.payload, **records(first))
     again = pe.export_bundle(bundled)
@@ -537,6 +515,7 @@ elif case == "bundles":
         ("values_list", running([3])))}
     after = pe.export_bundle(bundled)
     result.update(records=[first.pin, first.producer, first.compatibility],
+        other_compatibility=other.compatibility,
         payload_sha256=hashlib.sha256(first.payload).hexdigest(),
         equal=[first == second, first == again, first == after],
         loaded={"origin": bundled.origin, "module": bundled.module,
@@ -593,9 +572,6 @@ from pathlib import Path
 config = json.loads(sys.stdin.readline())
 for entry in reversed(config.get("path", ())):
     sys.path.insert(0, entry)
-from _pietto_execution_rows_cases import build
-from pietto._project.project_execution_template import prepare_live_template
-from pietto.execution._query import _query
 import pietto.execution as pe
 result = {"case": config["case"]}
 drivers = {"mysql", "psycopg", "pyarrow"}
@@ -607,10 +583,8 @@ def refused(call):
     except pe.ExecutionError as error:
         return [error.code, error.detail, error.__cause__ is not None or error.__context__ is not None]
     return None
-outcome = build(Path(config["work"]), "mysql", "G_emission_table_bag", "bag")
-if outcome.status != "VERIFIED" or outcome.artifact is None:
-    raise SystemExit("MYSQL_TEMPLATE")
-query = _query(prepare_live_template(outcome.artifact), "live", b"")
+query = pe.compile_query(config["project"], module="main.pietto", kind="table",
+    name="result", dialect="mysql", emission_contract="contract.json")
 access = pe.MySQLAccess("127.0.0.1", config["port"], "phase66", "pietto_query",
     config["password"], "/explicit/ca.pem", "pietto_query@%")
 premise = pe.MySQLDeploymentPremise(schemas=("phase66",))
@@ -821,8 +795,15 @@ def run(python, arguments, *, cwd, stdin="", extra=None, isolated=True, seconds=
     }
 
 
+# The PostgreSQL families' server log and wire relay while their container runs.
+WITNESS = None
+
+
 def case(python, cwd, config, **options):
-    """One fresh worker; its last stdout line is the case's JSON result."""
+    """One fresh worker; its last stdout line is the case's JSON result.
+    A worker of the witnessed server runs through the relay."""
+    if WITNESS is not None and config.get("port") == WITNESS.port:
+        return WITNESS.observe(lambda c: case(python, cwd, c, **options), config)
     record = run(
         python, ["-c", WORKER], cwd=cwd, stdin=json.dumps(config) + "\n", **options
     )
@@ -1168,9 +1149,17 @@ def mysql(directory, *, wheel, interpreter, house_root=None, cache=None):
         house_root=house_root or directory,
         cache=cache,
     )
+    from _pietto_sql_emission import CONFIG, fixture
+
+    item = fixture("mysql", "G_emission_table_bag", "bag")
+    project = directory / "work" / "project"
+    project.mkdir(parents=True)
+    (project / "pietto.toml").write_text(CONFIG, encoding="utf-8")
+    (project / "main.pietto").write_text(item["source"], encoding="utf-8")
+    (project / "contract.json").write_text(item["contract"], encoding="utf-8")
     base = {
         "path": [str(ROOT / "tests")],
-        "work": str(directory / "work"),
+        "project": str(project),
         "port": 9,
         "password": secrets.token_hex(12),
     }
@@ -1475,6 +1464,12 @@ def manual_cancel(python, cwd, config, manager, quiet):
                 blocked = found
                 break
             time.sleep(0.1)
+        tls = rows(
+            manager,
+            "SELECT s.ssl, s.version FROM pg_stat_activity a JOIN pg_stat_ssl s"
+            " ON s.pid = a.pid WHERE a.usename = 'pietto_reader'"
+            " AND a.pid <> pg_backend_pid()",
+        )
         process.stdin.write("cancel\n")
         process.stdin.flush()
         result_line = process.stdout.readline()
@@ -1483,6 +1478,7 @@ def manual_cancel(python, cwd, config, manager, quiet):
         return {
             "returncode": process.returncode,
             "blocked": blocked,
+            "tls": tls,
             "result": json.loads(result_line) if result_line.strip() else None,
             "stderr": stderr[-16384:],
         }
@@ -1491,6 +1487,8 @@ def manual_cancel(python, cwd, config, manager, quiet):
 
 
 def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
+    global WITNESS
+    import _pietto_execution_pg_witness as pg_witness
     import _pietto_execution_nested_oracle as oracle
     import _pietto_harness_nested_metamorphic as metamorphic
     import _pietto_target_conformance_resources as resources_module
@@ -1617,6 +1615,7 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
         manager = resources.manager
         report["server"] = prepare_server(resources, passwords)
         report["image"] = resources.runtime_image_id
+        WITNESS = pg_witness.Witness(resources)
         port = resources.port
         base = {"project": str(project), "port": port, "user": "pietto_reader"}
         reader = {**base, "password": passwords["pietto_reader"]}
@@ -1925,6 +1924,17 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
         finally:
             with manager.cursor() as cursor:
                 cursor.execute("ROLLBACK")
+        # The same cancel through the relay: the frontend's CancelRequest.
+        with manager.cursor() as cursor:
+            cursor.execute("BEGIN")
+            cursor.execute("LOCK TABLE fixture.items IN ACCESS EXCLUSIVE MODE")
+        try:
+            report["manual_cancel_wire"] = WITNESS.observe(
+                lambda c: manual_cancel(python, work, c, manager, quiet), reader
+            )
+        finally:
+            with manager.cursor() as cursor:
+                cursor.execute("ROLLBACK")
         report["dropped"] = dropped(
             python,
             work,
@@ -1972,6 +1982,9 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
             python, work, port, secret, script="consume_query.py"
         )
     finally:
+        if WITNESS is not None:
+            WITNESS.close()
+            WITNESS = None
         report["cleanup"] = resources.cleanup()
         if resources.offline:
             report["offline_resources"] = resources.events
@@ -2022,8 +2035,11 @@ def stepped(python, cwd, config, manager, quiet):
                 lines.append(process.stdout.readline())
         except BrokenPipeError:
             pass  # the worker ended early; its stderr says why
-        rest, stderr = process.communicate()
-        lines.extend(rest.splitlines())
+        # The rest through the same reader: readline may already hold the
+        # final line, which communicate(), reading the raw pipe, would lose.
+        process.stdin.close()
+        lines.extend(process.stdout.read().splitlines())
+        _rest, stderr = process.communicate()
     finally:
         watchdog.cancel()
         with manager.cursor() as cursor:
@@ -2047,7 +2063,7 @@ def finish(directory, report):
 
 
 ADBC_NATIVE_WORKER = r"""
-import importlib, json, os, sys, threading, time
+import importlib, json, os, sys, threading
 from importlib.metadata import distribution, version
 config = json.loads(sys.stdin.readline())
 TRACK = {"adbc_driver_manager", "adbc_driver_postgresql", "pyarrow"}
@@ -2105,6 +2121,11 @@ def library():
         "module_in_prefix": os.path.commonpath([root, os.path.realpath(module.__file__)]) == root,
         "library_in_prefix": os.path.commonpath([root, path]) == root,
         "library_exists": os.path.isfile(path)}
+def mapped():
+    # Shared objects mapped into this process whose name names a driver.
+    with open("/proc/self/maps", encoding="utf-8") as stream:
+        paths = {line.split(None, 5)[5].strip() for line in stream if len(line.split(None, 5)) == 6}
+    return sorted(p for p in paths if "libadbc" in p or "libpq" in p)
 import pietto.execution as pe
 password = config["password"]
 premise = pe.PostgresDeploymentPremise(schemas=("fixture", "pg_catalog"))
@@ -2142,48 +2163,37 @@ elif config["case"] == "auth":
             outcome=facts(error.outcome))
     result["after_open"] = loaded()
 elif config["case"] == "native":
-    qualification = []
-    import pietto._project.project_execution_postgres_adbc as native
-    original = native.qualify_sources
-    def observed(owner):
-        qualification.append(owner.request.route)
-        return original(owner)
-    native.qualify_sources = observed
+    live = compile(config["project"])
+    bundle = pe.export_bundle(live)
+    loaded_query = pe.load_bundle(bundle.payload, expected_pin=bundle.pin,
+        accepted_producer=bundle.producer, accepted_compatibility=bundle.compatibility)
+    live_rows = rows(live, values=(1,))
+    bundle_rows = rows(loaded_query, values=(1,))
+    live_rows["origin"] = live.origin
+    bundle_rows["origin"] = loaded_query.origin
+    result.update(live=live_rows, bundle=bundle_rows,
+        empty=rows(compile(config["empty"]), values=(100,)),
+        bounded=rows(compile(config["limited"]), values=(1,)),
+        driver=library(), mapped=mapped())
+    handle = attempt(live, values=(1,), limits={"batch_rows": 1})
+    import pyarrow as pa
+    with handle:
+        batch = next(handle)
+        with batch:
+            result["early_rows"] = pa.record_batch(batch).to_pylist()
+    result["early"] = facts(handle.outcome)
+    handle = attempt(live, values=(1,))
+    cancelled = {"cancel_return": handle.cancel() is None}
     try:
-        live = compile(config["project"])
-        bundle = pe.export_bundle(live)
-        loaded_query = pe.load_bundle(bundle.payload, expected_pin=bundle.pin,
-            accepted_producer=bundle.producer, accepted_compatibility=bundle.compatibility)
-        live_rows = rows(live, values=(1,))
-        bundle_rows = rows(loaded_query, values=(1,))
-        live_rows["origin"] = live.origin
-        bundle_rows["origin"] = loaded_query.origin
-        result.update(live=live_rows, bundle=bundle_rows,
-            empty=rows(compile(config["empty"]), values=(100,)),
-            bounded=rows(compile(config["limited"]), values=(1,)),
-            qualification=qualification,
-            driver=library())
-        handle = attempt(live, values=(1,), limits={"batch_rows": 1})
-        import pyarrow as pa
         with handle:
-            batch = next(handle)
-            with batch:
-                result["early_rows"] = pa.record_batch(batch).to_pylist()
-        result["early"] = facts(handle.outcome)
-        handle = attempt(live, values=(1,))
-        cancelled = {"cancel_return": handle.cancel() is None}
-        try:
-            with handle:
-                pass
-        except pe.AttemptFailed as error:
-            cancelled.update(code=error.code, detail=error.detail,
-                shown=password in str(error) + repr(error),
-                chained=error.__cause__ is not None or error.__context__ is not None,
-                outcome=facts(error.outcome))
-        cancelled["closed"] = handle.closed
-        result["cancelled"] = cancelled
-    finally:
-        native.qualify_sources = original
+            pass
+    except pe.AttemptFailed as error:
+        cancelled.update(code=error.code, detail=error.detail,
+            shown=password in str(error) + repr(error),
+            chained=error.__cause__ is not None or error.__context__ is not None,
+            outcome=facts(error.outcome))
+    cancelled["closed"] = handle.closed
+    result["cancelled"] = cancelled
 elif config["case"] in ("active_cancel", "active_server_timeout"):
     live = compile(config["project"])
     handle = attempt(live, values=(1,))
@@ -2205,20 +2215,8 @@ elif config["case"] in ("active_cancel", "active_server_timeout"):
     if sys.stdin.readline() != "go\n":
         raise SystemExit("ADBC_CANCEL_GO")
     go.set()
-    active = None
-    for _ in range(100):
-        candidate = getattr(handle._owner, "_active", None)
-        if (
-            candidate is not None
-            and getattr(candidate, "purpose", None) == "query"
-            and getattr(candidate, "native", None) is not None
-        ):
-            active = candidate
-            break
-        time.sleep(0.01)
-    if active is None:
-        raise SystemExit("ADBC_ACTIVE_NATIVE_STATEMENT")
-    active_record = {"type": type(active).__name__, "purpose": getattr(active, "purpose", None), "native": getattr(active, "native", None) is not None}
+    # The active statement is observed by the server (pg_stat_activity), not here.
+    active_record = {"attempt": handle.attempt, "closed": handle.closed}
     print(json.dumps({"active": active_record}), flush=True)
     if config["case"] == "active_cancel":
         if sys.stdin.readline() != "cancel\n":
@@ -2237,6 +2235,10 @@ print(json.dumps(result), flush=True)
 
 
 def adbc_native_case(python, cwd, config, **options):
+    if WITNESS is not None and config.get("port") == WITNESS.port:
+        return WITNESS.observe(
+            lambda c: adbc_native_case(python, cwd, c, **options), config
+        )
     """One fresh ADBC worker.  Its raw facts never reuse a rows-route child."""
     record = run(
         python,
@@ -2313,25 +2315,19 @@ def adbc_active_cancel(python, cwd, config, manager, quiet, *, deadline=False):
                 return failed("ACTIVE_JSON", raw_ready + raw_active, active=None)
             if set(active) != {"active"}:
                 return failed("ACTIVE_SHAPE", raw_ready + raw_active, active=active)
-            if active["active"] != {
-                "type": "NativeStatement",
-                "purpose": "query",
-                "native": True,
-            }:
-                return failed(
-                    "ACTIVE_NATIVE_STATEMENT",
-                    raw_ready + raw_active,
-                    active=active,
-                )
+            if active["active"] != {"attempt": ready["ready"], "closed": False}:
+                return failed("ACTIVE_HANDLE", raw_ready + raw_active, active=active)
+            # The server, not the worker, shows the route's active statement.
             blocked = None
             for _ in range(50):
                 cursor.execute("SELECT pg_stat_clear_snapshot()")
                 found = rows(
                     manager,
-                    "SELECT state, wait_event_type FROM pg_stat_activity WHERE usename = 'pietto_reader' AND pid <> pg_backend_pid()",
+                    "SELECT state, wait_event_type, query FROM pg_stat_activity WHERE usename = 'pietto_reader' AND pid <> pg_backend_pid()",
                 )
-                if found == [["active", "Lock"]]:
-                    blocked = found
+                if [row[:2] for row in found] == [["active", "Lock"]]:
+                    blocked = [found[0][:2]]
+                    active["active"]["statement"] = found[0][2]
                     break
                 time.sleep(0.1)
             if not deadline:
@@ -2355,6 +2351,9 @@ def adbc_active_cancel(python, cwd, config, manager, quiet, *, deadline=False):
 
 
 def postgres_adbc_native(directory, *, wheel, interpreter, house_root=None, cache=None):
+    global WITNESS
+    import _pietto_execution_pg_witness as pg_witness
+
     """A distinct installed ADBC witness against the PostgreSQL 18.6 fixture.
 
     The ordinary ``postgres_adbc`` consumer family remains service-free.  This
@@ -2414,6 +2413,7 @@ def postgres_adbc_native(directory, *, wheel, interpreter, house_root=None, cach
         resources.acquire()
         report["server"] = prepare_server(resources, passwords)
         report["image"] = resources.runtime_image_id
+        WITNESS = pg_witness.Witness(resources)
         base = {
             "project": str(project),
             "empty": str(empty),
@@ -2424,11 +2424,16 @@ def postgres_adbc_native(directory, *, wheel, interpreter, house_root=None, cach
         report["native"] = adbc_native_case(
             python, work, {**base, "case": "native"}, extra=quiet
         )
-        report["active_cancel"] = adbc_active_cancel(
-            python, work, base, resources.manager, quiet
+        # Through the relay: the frontend's statement and CancelRequest.
+        report["active_cancel"] = WITNESS.observe(
+            lambda c: adbc_active_cancel(python, work, c, resources.manager, quiet),
+            base,
         )
-        report["active_server_timeout"] = adbc_active_cancel(
-            python, work, base, resources.manager, quiet, deadline=True
+        report["active_server_timeout"] = WITNESS.observe(
+            lambda c: adbc_active_cancel(
+                python, work, c, resources.manager, quiet, deadline=True
+            ),
+            base,
         )
         report["authentication"] = {}
         for method in ("trust", "password", "md5", "gss", "sspi"):
@@ -2468,6 +2473,9 @@ def postgres_adbc_native(directory, *, wheel, interpreter, house_root=None, cach
             record["keylog_created"] = keylog.exists()
             report["ambient"][name] = record
     finally:
+        if WITNESS is not None:
+            WITNESS.close()
+            WITNESS = None
         report["cleanup"] = resources.cleanup()
         if resources.offline:
             report["offline_resources"] = resources.events

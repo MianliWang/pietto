@@ -210,6 +210,111 @@ def test_importing_the_witness_modules_acquires_nothing(tmp_path):
     assert result.stdout.strip() == "[]" and list(tmp_path.iterdir()) == []
 
 
+def test_the_pg_witness_records_framing_and_metadata_but_no_values():
+    import struct
+
+    import _pietto_execution_pg_witness as pg_witness
+
+    def message(kind, body):
+        return kind.encode() + struct.pack("!i", 4 + len(body)) + body
+
+    state: dict[str, Any] = {}
+    back = bytearray(
+        message("R", struct.pack("!i", 10) + b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0")
+        + message("S", b"client_encoding\0UTF8\0")
+        + message("K", b"\0" * 8)
+        + message("Z", b"I")
+        + message(
+            "T",
+            struct.pack("!h", 1) + b"id\0" + struct.pack("!IhIhih", 7, 1, 20, 8, -1, 1),
+        )
+        + message("D", struct.pack("!hi", 1, 8) + b"secret!!")
+        + message("D", struct.pack("!hi", 1, 8) + b"secret!!")
+        + message("C", b"SELECT 2\0")
+        + message("E", b"SERROR\0VERROR\0C57014\0Mcanceling secret\0\0")
+        + message("Z", b"T")[:3]
+    )
+    events: list[Any] = []
+    pg_witness.events(back, pg_witness.backend_event, state, events)
+    assert events == [
+        ["R", 10, ["SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"]],
+        ["S", "client_encoding", "UTF8"],
+        ["K"],
+        ["Z", "I"],
+        ["T", [["id", 20, -1, 1]]],
+        ["D", 2, 28],
+        ["C", "SELECT 2"],
+        ["E", "ERROR", "57014"],
+    ]
+    assert len(back) == 3 and state == {"auth": 10}
+    front = bytearray(
+        message(
+            "p",
+            b"SCRAM-SHA-256-PLUS\0"
+            + struct.pack("!i", 9)
+            + b"p=tls-server-end-point,,n=,r=nonce",
+        )
+        + message("P", b"\0SELECT $1\0" + struct.pack("!hI", 1, 20))
+        + message(
+            "B",
+            b"\0\0"
+            + struct.pack("!hhhi", 1, 1, 1, 8)
+            + b"secret!!"
+            + struct.pack("!hh", 1, 1),
+        )
+        + message("D", b"P\0")
+        + message("E", b"\0" + struct.pack("!i", 0))
+        + message("S", b"")
+        + message("Q", b"SELECT 1\0")
+        + message("X", b"")
+    )
+    events = []
+    pg_witness.events(front, pg_witness.frontend_event, state, events)
+    assert events == [
+        ["p", "sasl", "SCRAM-SHA-256-PLUS", "p=tls-server-end-point"],
+        ["P", "", pg_witness.digest(b"SELECT $1"), [20]],
+        ["B", "", "", [1], [8], [1]],
+        ["D", "P", ""],
+        ["E", "", 0],
+        ["S"],
+        ["Q", pg_witness.digest(b"SELECT 1")],
+        ["X"],
+    ]
+    assert "secret" not in json.dumps(events) and "nonce" not in json.dumps(events)
+    startup = (
+        struct.pack("!ii", 0, 196608) + b"user\0pietto_reader\0database\0phase66\0\0"
+    )
+    assert pg_witness.startup_event(startup) == [
+        "startup",
+        3,
+        0,
+        [["user", "pietto_reader"], ["database", "phase66"]],
+    ]
+    assert pg_witness.startup_event(struct.pack("!iiii", 16, 80877102, 1, 2)) == [
+        "cancel"
+    ]
+    assert pg_witness.parse_log(
+        [
+            "@a.1@pietto_reader@ LOG:  execute <unnamed>: SELECT $1",
+            "@a.1@pietto_reader@ DETAIL:  Parameters: $1 = '65'",
+            "@b.2@pietto_manager@ LOG:  pietto-witness end 2",
+            "@c.3@@ LOG:  checkpoint starting: time",
+            "@a.1@pietto_reader@ LOG:  statement: SELECT 1,",
+            "\t2",
+        ],
+        "pietto_manager",
+    ) == [
+        [
+            "pietto_reader",
+            [
+                ["LOG", "execute <unnamed>: SELECT $1"],
+                ["DETAIL", "Parameters: $1 = '65'"],
+                ["LOG", "statement: SELECT 1,\n2"],
+            ],
+        ]
+    ]
+
+
 @pytest.fixture(scope="module")
 def checkout_facts(tmp_path_factory):
     """The consumer cases, each a fresh `-I` worker, with the checkout first on
@@ -276,23 +381,12 @@ def test_checkout_consumer_cases_satisfy_the_checker(checkout_facts):
             "SHADOW_NOT_IMPORTED",
         ),
         (
-            lambda f: f["identity"]["stray"]["result"].update(identity="0" * 64),
-            "IDENTITY_FOLLOWS_CWD",
-        ),
-        (
             lambda f: f["identity"]["stray"]["result"].update(metadata="4.13.2"),
             "IDENTITY_CONTROL",
         ),
         (
             lambda f: f["identity"]["clean"]["result"].update(metadata="9.9.9"),
             "IDENTITY_CONTROL",
-        ),
-        (
-            lambda f: [
-                f["identity"][where]["result"].update(identity="0" * 63)
-                for where in ("clean", "stray")
-            ],
-            "IDENTITY",
         ),
         (lambda f: f["shadow"].update(shadow_imported=False), "SHADOW_NOT_IMPORTED"),
         (lambda f: f.pop("psycopg_c"), "PSYCOPG_C"),
@@ -309,14 +403,30 @@ def test_checkout_consumer_cases_satisfy_the_checker(checkout_facts):
         (lambda f: f["psycopg_c"].update(copy_imported=True), "PSYCOPG_C_IMPORTED"),
         (lambda f: f["psycopg_c"].update(copy_received=True), "PSYCOPG_C_IMPORTED"),
         (
-            lambda f: f["identity"]["stray"]["result"].update(records=["0" * 64] * 3),
-            "IDENTITY_BUNDLE",
+            lambda f: f["identity"]["stray"]["result"]["records"].__setitem__(
+                2, "0" * 64
+            ),
+            "IDENTITY_FOLLOWS_CWD",
         ),
         (
-            lambda f: [
-                f["identity"][where]["result"]["records"].__setitem__(2, "0" * 64)
-                for where in ("clean", "stray")
-            ],
+            lambda f: f["bundles"]["result"]["records"].__setitem__(2, "0" * 64),
+            "IDENTITY",
+        ),
+        (
+            lambda f: f["bundles"]["result"].update(other_compatibility="0" * 64),
+            "IDENTITY",
+        ),
+        (lambda f: f["bundles"]["result"].pop("other_compatibility"), "IDENTITY"),
+        (
+            lambda f: f["code_change"]["export"]["result"]["records"].update(
+                accepted_compatibility="0" * 64
+            ),
+            "IDENTITY",
+        ),
+        (
+            lambda f: f["identity"]["stray"]["result"]["records"].__setitem__(
+                0, "0" * 64
+            ),
             "IDENTITY_BUNDLE",
         ),
         (
@@ -337,7 +447,7 @@ def test_checkout_consumer_cases_satisfy_the_checker(checkout_facts):
                     records=[
                         "X" * 64,
                         "Y" * 64,
-                        f["identity"][where]["result"]["identity"],
+                        f["identity"][where]["result"]["records"][2],
                     ]
                 )
                 for where in ("clean", "stray")
@@ -641,6 +751,43 @@ def _ok(value):
     return {"returncode": 0, "result": value}
 
 
+def _witness(statements=(), descriptions=(), cancels=0):
+    """The server log and relay facts the PostgreSQL witness records."""
+    lines = [["LOG", "connection authorized: user=pietto_reader database=phase66"]]
+    for sql, parameters in statements:
+        lines.append(["LOG", "execute <unnamed>: " + sql])
+        if parameters is not None:
+            lines.append(["DETAIL", "Parameters: " + parameters])
+    replies = [
+        [reply]
+        for sql, _ in statements
+        for prefix, reply in check.PREFLIGHT_REPLY.items()
+        if sql.startswith(prefix)
+    ]
+    connection = {
+        "first": [["ssl", "S"], ["startup", 3, 0, [["user", "pietto_reader"]]]],
+        "tls": ["TLSv1.3", "TLS_AES_256_GCM_SHA384"],
+        "front": [],
+        "back": [
+            ["T", [[n, oid, -1, 1] for n, oid in d]] for d in [*replies, *descriptions]
+        ],
+    }
+    cancel = {"first": [["cancel"]], "tls": None, "front": [], "back": []}
+    return {
+        "log": [["pietto_reader", lines]],
+        "wire": [connection] + [copy.deepcopy(cancel) for _ in range(cancels)],
+    }
+
+
+def _preflight(relation, cap_relation="customers", text=None):
+    return [
+        list(check.SERVER_ENCODING),
+        check.bound(cap_relation, 65),
+        check.bound(relation, 17),
+        *([check.text_bound(relation, text)] if text else []),
+    ]
+
+
 def _failure(
     code, detail, cause, transaction, cleanup="CLOSED", sqlstate=None, **extra
 ):
@@ -694,43 +841,6 @@ def _step(name, attempt, *, rows=None, code=None, sqlstate=None, end="COMPLETE")
     return record
 
 
-def _nested_preflight():
-    return {
-        "identity": [True] * 6,
-        "bounds": [5, 8, [5], 625, 3125, 3125],
-        "replies": [
-            [
-                "SELECT current_setting('server_encoding')",
-                [],
-                [[0, "current_setting", 25]],
-                [["UTF8"]],
-                2,
-            ],
-            [
-                'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."rows" LIMIT $1) AS "__pietto_nested_bound"',
-                [65],
-                [[0, "count", 20]],
-                [[5]],
-                2,
-            ],
-            [
-                'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."kids" LIMIT $1) AS "__pietto_nested_bound"',
-                [17],
-                [[0, "count", 20]],
-                [[8]],
-                2,
-            ],
-            [
-                'SELECT COALESCE(MAX(LEAST(COALESCE(octet_length("t"),0),$1)),0) FROM "public"."kids"',
-                [257],
-                [[0, "coalesce", 23]],
-                [[5]],
-                2,
-            ],
-        ],
-    }
-
-
 def _nested_rows(closed):
     children = copy.deepcopy(check.NESTED_CHILDREN)
     if closed:
@@ -762,11 +872,10 @@ def _nested_record(*, closed, bundle=False):
                 "loaded": ["pyarrow"],
             },
             "rows": _nested_rows(closed),
-            "preflight": _nested_preflight(),
             "outcome": _outcome("COMPLETE", "COMMIT_ACK", rows=5),
             **_effects(),
         }
-    )
+    ) | {"witness": _witness(_preflight("kids", "rows", "t"))}
 
 
 def _unnest_record(name, *, bundle=False):
@@ -792,54 +901,20 @@ def _unnest_record(name, *, bundle=False):
                 "loaded": ["pyarrow"],
             },
             "rows": rows,
-            "metadata": [
-                [label, oid, None]
-                for label, oid in (
-                    ("id", 20),
-                    ("v", 20),
-                    ("k", 20),
-                    ("flag", 16),
-                    ("note", 25),
-                )
-            ],
-            "preflight": {
-                "identity": [True] * 6,
-                "bounds": [6, 11, [25], 217, 14322, 14322],
-                "replies": [
-                    [
-                        "SELECT current_setting('server_encoding')",
-                        [],
-                        [[0, "current_setting", 25]],
-                        [["UTF8"]],
-                        2,
-                    ],
-                    [
-                        'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."customers" LIMIT $1) AS "__pietto_nested_bound"',
-                        [65],
-                        [[0, "count", 20]],
-                        [[6]],
-                        2,
-                    ],
-                    [
-                        'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."orders" LIMIT $1) AS "__pietto_nested_bound"',
-                        [17],
-                        [[0, "count", 20]],
-                        [[11]],
-                        2,
-                    ],
-                    [
-                        'SELECT COALESCE(MAX(LEAST(COALESCE(octet_length("note"),0),$1)),0) FROM "public"."orders"',
-                        [257],
-                        [[0, "coalesce", 23]],
-                        [[25]],
-                        2,
-                    ],
-                ],
-            },
             "outcome": _outcome("COMPLETE", "COMMIT_ACK", rows=len(rows)),
             **_effects(),
         }
-    )
+    ) | {
+        "witness": _witness(
+            _preflight("orders", text="note"),
+            [
+                [
+                    (label, check.NATIVE_OIDS[label])
+                    for label in ("id", "v", "k", "flag", "note")
+                ]
+            ],
+        )
+    }
 
 
 def _wire(value):
@@ -863,82 +938,6 @@ def _wire(value):
     if type(value) is UUID:
         return {"kind": "uuid", "value": value.hex}
     return value
-
-
-def _unnest_preflight(leaves, relation="orders"):
-    bounds = check.UNNEST_PREFLIGHT[tuple(leaves)]
-    replies = [
-        [
-            "SELECT current_setting('server_encoding')",
-            [],
-            [[0, "current_setting", 25]],
-            [["UTF8"]],
-            2,
-        ],
-        [
-            'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."customers" LIMIT $1) AS "__pietto_nested_bound"',
-            [65],
-            [[0, "count", 20]],
-            [[6]],
-            2,
-        ],
-        [
-            f'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."{relation}" LIMIT $1) AS "__pietto_nested_bound"',
-            [17],
-            [[0, "count", 20]],
-            [[11]],
-            2,
-        ],
-    ]
-    if "Text" in leaves:
-        replies.append(
-            [
-                f'SELECT COALESCE(MAX(LEAST(COALESCE(octet_length("note"),0),$1)),0) FROM "public"."{relation}"',
-                [257],
-                [[0, "coalesce", 23]],
-                [[25]],
-                2,
-            ]
-        )
-    return {"identity": [True] * 6, "bounds": bounds, "replies": replies}
-
-
-def _collect_preflight(leaves):
-    bounds = check.COLLECT_PREFLIGHT[tuple(leaves)]
-    replies = [
-        [
-            "SELECT current_setting('server_encoding')",
-            [],
-            [[0, "current_setting", 25]],
-            [["UTF8"]],
-            2,
-        ],
-        [
-            'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."customers" LIMIT $1) AS "__pietto_nested_bound"',
-            [65],
-            [[0, "count", 20]],
-            [[6]],
-            2,
-        ],
-        [
-            'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."orders" LIMIT $1) AS "__pietto_nested_bound"',
-            [17],
-            [[0, "count", 20]],
-            [[11]],
-            2,
-        ],
-    ]
-    if "Text" in leaves:
-        replies.append(
-            [
-                'SELECT COALESCE(MAX(LEAST(COALESCE(octet_length("note"),0),$1)),0) FROM "public"."orders"',
-                [257],
-                [[0, "coalesce", 23]],
-                [[25]],
-                2,
-            ]
-        )
-    return {"identity": [True] * 6, "bounds": bounds, "replies": replies}
 
 
 def _decimal256_rows(rows):
@@ -970,18 +969,22 @@ def _oracle_unnest_record(name, leaves, *, bundle=False, decimal256=False):
                 "loaded": ["pyarrow"],
             },
             "rows": _wire(rows),
-            "metadata": [[label, check.NATIVE_OIDS[label], None] for label in labels],
-            "preflight": _unnest_preflight(
-                leaves, "orders_decimal256" if decimal256 else "orders"
-            ),
             "outcome": _outcome("COMPLETE", "COMMIT_ACK", rows=len(rows)),
             **_effects(),
         }
-    )
+    ) | {
+        "witness": _witness(
+            _preflight(
+                "orders_decimal256" if decimal256 else "orders",
+                text="note" if "Text" in leaves else None,
+            ),
+            [[(label, check.NATIVE_OIDS[label]) for label in labels]],
+        )
+    }
 
 
 def _composed_record(*, outer, grouped=False):
-    schema, rows, preflight = check.composed_expectation(outer=outer, grouped=grouped)
+    schema, rows = check.composed_expectation(outer=outer, grouped=grouped)
     return _ok(
         {
             "origin": "live" if outer else "bundle",
@@ -992,15 +995,30 @@ def _composed_record(*, outer, grouped=False):
                 "loaded": ["pyarrow"],
             },
             "rows": rows,
-            "preflight": preflight,
             "binding": {
-                "parameters": [1] if grouped else [],
-                "arguments": [1] if grouped else [],
+                "parameters": [["min_child", "Int", False]] if grouped else [],
+                "slots": [],
             },
             "outcome": _outcome("COMPLETE", "COMMIT_ACK", rows=len(rows)),
             **_effects(),
         }
-    )
+    ) | {
+        "witness": _witness(
+            [
+                list(check.SERVER_ENCODING),
+                *(
+                    check.bound(
+                        ("pietto_s16_outer_" if outer else "pietto_s16_") + n, cap
+                    )
+                    for n, cap in (
+                        (("tags", 65), ("rows", 17), ("orders", 17))
+                        if outer
+                        else (("rows", 17), ("tags", 65), ("orders", 17))
+                    )
+                ),
+            ]
+        )
+    }
 
 
 def _saved_native_record(name):
@@ -1012,7 +1030,7 @@ def _saved_native_record(name):
         )["result"]
         schema, rows = value["schema"], value["rows"]
     else:
-        schema, rows, _ = check.composed_expectation(outer=False)
+        schema, rows = check.composed_expectation(outer=False)
         rows = [] if name == "empty" else rows
     count = len(rows)
     ranges = [[i, min(i + 2, count)] for i in range(0, count, 2)] or [[0, 0]]
@@ -1069,7 +1087,6 @@ def _saved_native_record(name):
             "frontier": count,
             "committed": ranges,
             "holes": [],
-            "members": [[a, b, int(b > a)] for a, b in ranges],
         },
     }
     reader = {
@@ -1126,11 +1143,14 @@ def _oracle_nested_record(name, leaves, *, bundle=False):
                 "loaded": ["pyarrow"],
             },
             "rows": _wire(rows),
-            "preflight": _collect_preflight(leaves),
             "outcome": _outcome("COMPLETE", "COMMIT_ACK", rows=len(rows)),
             **_effects(),
         }
-    )
+    ) | {
+        "witness": _witness(
+            _preflight("orders", text="note" if "Text" in leaves else None)
+        )
+    }
 
 
 def _native_law_records():
@@ -1201,6 +1221,14 @@ def _native_law_records():
 
 def postgres_report():
     """A report with the facts a passing postgres family records."""
+    report = _postgres_facts()
+    report["manual_cancel_wire"] = copy.deepcopy(report["manual_cancel"]) | {
+        "witness": _witness(cancels=1)
+    }
+    return report
+
+
+def _postgres_facts():
     example = "\n".join(
         (
             check.EXAMPLE_REPR,
@@ -1282,7 +1310,7 @@ def postgres_report():
             "ExecutionError",
             "ROLLBACK_ACK",
             batches=0,
-            submitted=False,
+            phase="admission",
         ),
         "unnest_cross": _unnest_record("U1_cross"),
         "unnest_inner": _unnest_record("U2_inner_true"),
@@ -1329,7 +1357,6 @@ def postgres_report():
             {
                 "schema": copy.deepcopy(check.NESTED_SCHEMA),
                 "first_rows": 1,
-                "preflight": _nested_preflight(),
                 "outcome": _outcome("STOPPED_EARLY", "ROLLBACK_ACK", rows=1),
                 **_effects(),
             }
@@ -1395,7 +1422,7 @@ def postgres_report():
             {
                 "delivered_rows": 1,
                 "first_row": [{"id": 2, "label": "two"}],
-                "native_buffered_rows": 4,
+                "bytes": 21,
                 "second": "REFUSED",
                 "failure": {"code": "PIE-R3004"},
                 "outcome": _outcome("FAILED", "ROLLBACK_ACK", rows=1),
@@ -1405,7 +1432,7 @@ def postgres_report():
             {
                 "delivered_rows": 1,
                 "first_row": [{"id": 2, "label": "two"}],
-                "native_buffered_rows": 1,
+                "bytes": 21,
                 "second": "EOF",
                 "outcome": _outcome("COMPLETE", "COMMIT_ACK", rows=1),
             }
@@ -1438,7 +1465,7 @@ def postgres_report():
                 ),
             }
         )
-        | {"blocked": [["active", "Lock"]]},
+        | {"blocked": [["active", "Lock"]], "tls": [[True, "TLSv1.3"]]},
         "dropped": {
             "returncode": 0,
             "result": {"warnings": [["PIE-R5002", "DROPPED", True]], "dropped_at": 1.0},
@@ -1516,6 +1543,16 @@ def test_the_checker_accepts_the_postgres_oracle_facts():
     expected = {"family": "postgres", "verdict": "ACCEPTED"}
     assert check.check(report) == expected
     assert check.check(json.loads(json.dumps(report, sort_keys=True))) == expected
+    # R-W9-61: through the relay, 0.2.3's cancel may also count as not sent,
+    # with or without its cleanup failure.
+    outcome = report["manual_cancel_wire"]["result"]["outcome"]
+    for sent, failures in (
+        (False, [check.CANCEL_FAILURE, *check.MANUAL_FAILURES]),
+        (False, check.MANUAL_FAILURES),
+        (True, [check.CANCEL_FAILURE, *check.MANUAL_FAILURES]),
+    ):
+        outcome.update(cancel=[True, sent, True], cleanup_failures=failures)
+        assert check.check(report) == expected
 
 
 @pytest.mark.parametrize(
@@ -1535,16 +1572,6 @@ def test_the_checker_accepts_the_postgres_oracle_facts():
         (lambda r: r["unnest_left_on"]["result"]["rows"].pop(), "UNNEST_ROWS"),
         (lambda r: r["unnest_bundle"]["result"].update(origin="live"), "UNNEST_ORIGIN"),
         (
-            lambda r: r["unnest_cross"]["result"]["metadata"][3].__setitem__(1, 20),
-            "UNNEST_METADATA",
-        ),
-        (
-            lambda r: r["unnest_inner"]["result"]["preflight"]["bounds"].__setitem__(
-                1, 10
-            ),
-            "UNNEST_PREFLIGHT_BOUNDS",
-        ),
-        (
             lambda r: _tagged(r, "unnest_float_decimal", "decimal")[
                 "tuple"
             ].__setitem__(2, -5),
@@ -1560,7 +1587,16 @@ def test_the_checker_accepts_the_postgres_oracle_facts():
             ),
             "UNNEST_SCHEMA",
         ),
-        (lambda r: r["unnest_limit"]["result"].update(submitted=True), "UNNEST_LIMIT"),
+        (
+            lambda r: r["unnest_limit"]["result"]["outcome"]["primary"].__setitem__(
+                2, "execute"
+            ),
+            "UNNEST_LIMIT",
+        ),
+        (
+            lambda r: r["native_unlimited"]["result"].update(bytes=84),
+            "NATIVE_BUFFERING",
+        ),
         (lambda r: r.update(format="other"), "ENVELOPE"),
         (lambda r: r.update(family="other"), "ENVELOPE"),
         (lambda r: r["install"].pop("execute-postgres"), "INSTALL"),
@@ -1581,37 +1617,12 @@ def test_the_checker_accepts_the_postgres_oracle_facts():
             "EMPTY_RESULT",
         ),
         (
-            lambda r: r["nested_captured"]["result"]["preflight"][
-                "identity"
-            ].__setitem__(0, False),
-            "NESTED_PREFLIGHT_IDENTITY",
-        ),
-        (
-            lambda r: r["nested_captured"]["result"]["preflight"]["replies"][
-                1
-            ].__setitem__(
-                0,
-                'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."other" LIMIT $1) AS "__pietto_nested_bound"',
-            ),
-            "NESTED_PREFLIGHT_REPLY",
-        ),
-        (
-            lambda r: r["nested_captured"]["result"]["preflight"]["replies"][3][2][
-                0
-            ].__setitem__(2, 20),
-            "NESTED_PREFLIGHT_REPLY",
-        ),
-        (
             lambda r: r["nested_closed"]["result"]["rows"][0]["c"].pop(),
             "NESTED_CLOSED",
         ),
         (
             lambda r: r["nested_bundle"]["result"].update(origin="live"),
             "NESTED_ORIGIN",
-        ),
-        (
-            lambda r: r["native_unlimited"]["result"].update(native_buffered_rows=1),
-            "NATIVE_BUFFERING",
         ),
         (
             lambda r: r["native_unlimited"]["result"]["outcome"].update(rows=0),
@@ -1985,6 +1996,88 @@ def test_the_checker_accepts_the_postgres_oracle_facts():
         ),
         (lambda r: r["bundle_example"].update(shown=True), "CREDENTIAL"),
         (lambda r: r["consume_example"].update(returncode=1), "CONSUME_EXAMPLE"),
+        (
+            lambda r: r["nested_captured"]["witness"]["log"][0][1].__setitem__(
+                5, ["DETAIL", "Parameters: $1 = '66'"]
+            ),
+            "NESTED_PREFLIGHT_REPLIES",
+        ),
+        (
+            lambda r: r["nested_full_bundle"]["witness"]["log"][0][1].pop(),
+            "NESTED_PREFLIGHT_REPLIES",
+        ),
+        (
+            lambda r: r["unnest_cross"]["witness"]["log"][0][1].pop(1),
+            "UNNEST_PREFLIGHT_REPLIES",
+        ),
+        (
+            lambda r: r["unnest_cross"]["witness"]["wire"][0]["back"][-1][1][
+                0
+            ].__setitem__(1, 23),
+            "UNNEST_METADATA",
+        ),
+        (lambda r: r["unnest_temporal"].pop("witness"), "WITNESS_WIRE"),
+        (
+            lambda r: r["nested_outer_null"]["witness"]["log"][0][1].reverse(),
+            "COMPOSED_PREFLIGHT",
+        ),
+        (lambda r: r["nested_closed"]["witness"].update(log=None), "WITNESS_LOG"),
+        (lambda r: r["manual_cancel"].update(tls=[[False, None]]), "CANCEL_TLS"),
+        (lambda r: r["manual_cancel"].pop("tls"), "CANCEL_TLS"),
+        (
+            lambda r: r["manual_cancel_wire"]["witness"]["wire"].pop(),
+            "MANUAL_CANCEL_REQUEST",
+        ),
+        (
+            lambda r: r["manual_cancel_wire"].update(returncode=1),
+            "MANUAL_CANCEL_WIRE",
+        ),
+        (
+            lambda r: r["manual_cancel_wire"]["result"]["outcome"].update(end="FAILED"),
+            "MANUAL_CANCEL_WIRE",
+        ),
+        # R-W9-61: outside the set, or another fact than the direct cancel's.
+        (
+            lambda r: r["manual_cancel_wire"]["result"]["outcome"][
+                "cancel"
+            ].__setitem__(1, None),
+            "MANUAL_CANCEL_WIRE",
+        ),
+        (
+            lambda r: r["manual_cancel_wire"]["result"]["outcome"][
+                "cancel"
+            ].__setitem__(2, False),
+            "MANUAL_CANCEL_WIRE",
+        ),
+        (
+            lambda r: r["manual_cancel_wire"]["result"]["outcome"].update(
+                cleanup_failures=[
+                    ["PIE-R5001", "cancel", "ExecutionError"],
+                    *check.MANUAL_FAILURES,
+                ]
+            ),
+            "MANUAL_CANCEL_WIRE",
+        ),
+        (
+            lambda r: r["manual_cancel_wire"]["result"]["outcome"].update(
+                cleanup_failures=[*check.MANUAL_FAILURES, check.CANCEL_FAILURE]
+            ),
+            "MANUAL_CANCEL_WIRE",
+        ),
+        (
+            lambda r: r["manual_cancel_wire"]["result"]["outcome"].update(
+                cleanup_failures=[]
+            ),
+            "MANUAL_CANCEL_WIRE",
+        ),
+        (
+            lambda r: r["manual_cancel_wire"]["result"].update(shown=True),
+            "MANUAL_CANCEL_WIRE",
+        ),
+        (
+            lambda r: r["nested_captured"]["witness"]["wire"][0]["back"].pop(3),
+            "NESTED_PREFLIGHT_REPLIES",
+        ),
     ),
 )
 def test_the_checker_refuses_each_damaged_postgres_fact(damage, reason):
@@ -1996,6 +2089,23 @@ def test_the_checker_refuses_each_damaged_postgres_fact(damage, reason):
 
 def postgres_adbc_native_report():
     """Literal raw facts for the installed, TCP SCRAM ADBC witness."""
+    report = _postgres_adbc_native_facts()
+    qualified = [
+        ["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", None],
+        [check.ADBC_QUALIFY, "$1 = 'fixture', $2 = 'items'"],
+        [check.ADBC_ACTIVE_STATEMENT, "$1 = '1'"],
+        ["COMMIT", None],
+    ]
+    report["native"]["witness"] = {
+        "log": [_witness(qualified)["log"][0] for _ in range(5)],
+        "wire": [],
+    }
+    report["active_cancel"]["witness"] = _witness(cancels=1)
+    report["active_server_timeout"]["witness"] = _witness()
+    return report
+
+
+def _postgres_adbc_native_facts():
     rows = [[2, "two"], [2, "two"], [3, "three"], [5, "five"]]
 
     def adbc_outcome(*args, **kwargs):
@@ -2053,17 +2163,19 @@ def postgres_adbc_native_report():
             batches=0,
             cleanup="FAILED_REMOTE_UNOBSERVED",
         )
+        attempt = "active-attempt-" + terminal
         return {
             "returncode": 0,
             "blocked": [["active", "Lock"]],
-            "attempt": "active-attempt-" + terminal,
+            "attempt": attempt,
             "purpose": "query",
+            "active": {
+                "attempt": attempt,
+                "closed": False,
+                "statement": check.ADBC_ACTIVE_STATEMENT,
+            },
             "result": {
-                "active": {
-                    "type": "NativeStatement",
-                    "purpose": "query",
-                    "native": True,
-                },
+                "active": {"attempt": attempt, "closed": False},
                 "closed": True,
                 "raised": "AttemptFailed",
                 **({"cancel_return": True} if manual else {}),
@@ -2134,7 +2246,6 @@ def postgres_adbc_native_report():
                     "chained": False,
                     "outcome": cancelled,
                 },
-                "qualification": ["postgres_adbc"] * 5,
                 "driver": {
                     "prefix": "/prefix",
                     "postgresql_version": "1.13.0",
@@ -2148,6 +2259,9 @@ def postgres_adbc_native_report():
                     "library_in_prefix": True,
                     "library_exists": True,
                 },
+                "mapped": [
+                    "/prefix/lib/python3.13/site-packages/adbc_driver_postgresql/libadbc_driver_postgresql.so"
+                ],
             }
         ),
         "authentication": authentication,
@@ -2214,14 +2328,18 @@ def test_finish_checks_the_exclusive_json_report_with_ordered_stub_events(tmp_pa
             "ADBC_EARLY_CLOSE",
         ),
         (
-            lambda r: r["native"]["result"].update(qualification=[]),
-            "ADBC_QUALIFICATION",
-        ),
-        (
             lambda r: r["native"]["result"]["cancelled"]["outcome"].update(
                 transaction="COMMIT_ACK"
             ),
             "ADBC_CANCEL",
+        ),
+        (
+            lambda r: r["native"]["result"]["mapped"].append("/usr/lib/libpq.so.5"),
+            "ADBC_DRIVER_MAPPED",
+        ),
+        (
+            lambda r: r["active_cancel"]["active"].update(statement="SELECT 1"),
+            "ADBC_ACTIVE_CANCEL_STATEMENT",
         ),
         (
             lambda r: r["active_cancel"]["result"].update(active={"purpose": "query"}),
@@ -2284,6 +2402,25 @@ def test_finish_checks_the_exclusive_json_report_with_ordered_stub_events(tmp_pa
                 after_open=["pyarrow"]
             ),
             "ADBC_NATIVE_AMBIENT_OPENSSL_CONF",
+        ),
+        (lambda r: r["native"]["witness"]["log"].pop(), "ADBC_QUALIFICATION"),
+        (
+            lambda r: r["native"]["witness"]["log"][0][1].pop(1),
+            "ADBC_QUALIFICATION",
+        ),
+        (
+            lambda r: r["native"]["witness"]["log"][2][1].pop(4),
+            "ADBC_QUALIFICATION",
+        ),
+        (
+            lambda r: r["active_cancel"]["witness"]["wire"].pop(),
+            "ADBC_ACTIVE_CANCEL_CANCEL_REQUEST",
+        ),
+        (
+            lambda r: r["active_server_timeout"]["witness"]["wire"].append(
+                {"first": [["cancel"]]}
+            ),
+            "ADBC_ACTIVE_SERVER_TIMEOUT_CANCEL_REQUEST",
         ),
         (lambda r: r["cleanup"].update(status="failed"), "RESOURCE_CLEANUP"),
     ),
@@ -3335,7 +3472,7 @@ def test_s05_campaign_parser_defaults_all_and_rejects_unknown_target(monkeypatch
 
 @pytest.mark.parametrize(
     "outer, field",
-    ((False, "rows"), (False, "preflight"), (True, "schema"), (True, "rows")),
+    ((False, "rows"), (True, "schema"), (True, "rows")),
 )
 def test_composed_native_checker_rejects_lost_occurrence_or_nullability(outer, field):
     record = _composed_record(outer=outer)
@@ -3345,10 +3482,8 @@ def test_composed_native_checker_rejects_lost_occurrence_or_nullability(outer, f
             value["rows"][0]["retained"] = []
         else:
             value["rows"][0]["retained"].reverse()
-    elif field == "schema":
-        value["schema"][-1][-1] = False
     else:
-        value["preflight"]["group_counts"][-1] += 1
+        value["schema"][-1][-1] = False
     with pytest.raises(ValueError):
         check.check_composed_nested(record, outer=outer)
 
@@ -3356,7 +3491,7 @@ def test_composed_native_checker_rejects_lost_occurrence_or_nullability(outer, f
 def test_composed_native_checker_rejects_wrong_parameter_binding():
     record = _composed_record(outer=False, grouped=True)
     check.check_composed_nested(record, outer=False, grouped=True)
-    record["result"]["binding"]["arguments"] = [0]
+    record["result"]["binding"]["parameters"] = []
     with pytest.raises(check.Rejected, match="COMPOSED_BINDING"):
         check.check_composed_nested(record, outer=False, grouped=True)
 
@@ -3394,7 +3529,7 @@ def test_native_saved_checker_rejects_lost_child_or_durable_scope(damage):
     elif damage == "ack":
         record["r1"]["result"]["end"][-1] += 1
     elif damage == "scope":
-        record["save"]["result"]["snapshot"]["members"][0][1] += 1
+        record["save"]["result"]["snapshot"]["committed"][0][1] += 1
     elif damage == "source":
         record["r1"]["result"]["drivers"].append("psycopg")
     elif damage == "process":
@@ -3404,7 +3539,7 @@ def test_native_saved_checker_rejects_lost_child_or_durable_scope(damage):
     elif damage == "schema":
         record["export"]["result"]["schema"][-1][-1] = True
     else:
-        record["save"]["result"]["snapshot"]["members"] = []
+        record["save"]["result"]["snapshot"]["committed"] = []
     with pytest.raises(check.Rejected):
         check.check_nested_saved(record, name)
 
