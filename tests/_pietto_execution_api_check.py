@@ -554,12 +554,12 @@ def witness_statements(record: Any) -> list[list[Any]]:
     """The statements of the record's sessions in the server's own log, in
     order, each [sql, parameters] (`DETAIL: Parameters: ...` or None)."""
     witness = record.get("witness") if type(record) is dict else None
-    sessions = witness.get("log") if type(witness) is dict else None
+    sessions: Any = witness.get("log") if type(witness) is dict else None
     need(type(sessions) is list, "WITNESS_LOG")
     out: list[list[Any]] = []
     for session in sessions:
         need(type(session) is list and len(session) == 2, "WITNESS_LOG")
-        for line in session[1]:
+        for line in session[1]:  # pyright: ignore[reportGeneralTypeIssues]
             severity, message = line
             if severity == "LOG" and message.startswith(("execute ", "statement: ")):
                 out.append([message.split(": ", 1)[1], None])
@@ -587,7 +587,7 @@ def text_bound(relation: str, column: str) -> list[Any]:
 def wire_descriptions(record: Any) -> list[list[Any]]:
     """Each RowDescription the server sent through the relay, [[name, oid]]."""
     witness = record.get("witness") if type(record) is dict else None
-    wire = witness.get("wire") if type(witness) is dict else None
+    wire: Any = witness.get("wire") if type(witness) is dict else None
     need(type(wire) is list, "WITNESS_WIRE")
     return [
         [field[:2] for field in event[1]]
@@ -1768,7 +1768,7 @@ def check_postgres(report: Any) -> Any:
     wired = report.get("manual_cancel_wire") or {}
     wired_result = wired.get("result") or {}
     wired_outcome = wired_result.get("outcome") or {}
-    cancel = wired_outcome.get("cancel")
+    cancel: Any = wired_outcome.get("cancel")
     need(
         type(cancel) is list
         and len(cancel) == 3
@@ -2114,7 +2114,7 @@ def check_adbc_qualification(record: Any) -> None:
 def cancel_requests(record: Any) -> int:
     """The CancelRequests that reached the server through the relay."""
     witness = record.get("witness") if type(record) is dict else None
-    wire = witness.get("wire") if type(witness) is dict else None
+    wire: Any = witness.get("wire") if type(witness) is dict else None
     need(type(wire) is list, "WITNESS_WIRE")
     return sum(
         connection.get("first", [None])[-1:] == [["cancel"]] for connection in wire

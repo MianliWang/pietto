@@ -214,7 +214,7 @@ class Relay:
                         client = self.server_context.wrap_socket(
                             client, server_side=True
                         )
-                        record["tls"] = [client.version(), client.cipher()[0]]
+                        record["tls"] = [client.version(), client.cipher()[0]]  # pyright: ignore[reportOptionalSubscript]
                     continue
                 packet = head + _exact(client, length - 8)
                 record["first"].append(startup_event(packet))
@@ -243,7 +243,7 @@ class Relay:
                 for s in (client, upstream)
                 if isinstance(s, ssl.SSLSocket) and s.pending()
             ]
-            ready = [
+            ready: list[Any] = [
                 key.fileobj for key, _ in selector.select(timeout=0 if pending else 300)
             ]
             ready += [s for s in pending if s not in ready]

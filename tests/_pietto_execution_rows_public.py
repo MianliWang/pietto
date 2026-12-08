@@ -19,6 +19,7 @@ run by pytest:
 from __future__ import annotations
 
 import argparse
+import importlib
 from collections import Counter
 from datetime import date, datetime, time as clock
 from decimal import Decimal
@@ -307,7 +308,7 @@ def _read(e: Any, pa: Any, query: Any, route: str, inputs: tuple) -> dict[str, A
 
 def worker() -> int:
     config = json.loads(sys.stdin.readline())
-    import pyarrow as pa
+    pa: Any = importlib.import_module("pyarrow")
     import pietto.execution as e
 
     target = config["target"]
@@ -348,7 +349,7 @@ def worker() -> int:
         except e.ExecutionError as error:
             facts[cell["key"]] = {"compile": {"status": "refused", **_raised(error)}}
             continue
-        document = json.loads(query.emission)
+        document = json.loads(query.emission)  # pyright: ignore[reportArgumentType]
         facts[cell["key"]] = {
             "compile": {
                 "status": "compiled",

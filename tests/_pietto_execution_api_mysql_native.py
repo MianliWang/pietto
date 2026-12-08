@@ -1295,10 +1295,10 @@ def _terminal_child_failure(
     diagnostic = resource.private / ("terminal-" + phase + "-stderr.txt")
     diagnostic.write_text(detail)
     diagnostic.chmod(0o600)
-    match = re.findall(
+    match = re.findall(  # pyright: ignore[reportCallIssue]
         r"^([A-Za-z_.]+(?:Error|Exception|AttemptFailed|CompileRejected|RequestRejected))"
         r": ?(.*)$",
-        detail,
+        detail,  # pyright: ignore[reportArgumentType]
         re.MULTILINE,
     )
     tokens = {
@@ -1465,7 +1465,7 @@ def _terminal_worker(
                     "WHERE THREAD_ID=(SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID=%s)",
                     (session,),
                 )
-                isolation_rows = cursor.fetchall()
+                isolation_rows: Any = cursor.fetchall()
             current = rows[0] if len(rows) == 1 else (None, None, None)
             isolation = (
                 isolation_rows[0][0]

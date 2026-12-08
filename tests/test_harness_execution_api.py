@@ -146,7 +146,7 @@ def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_p
             emission_contract="contract.json",
             literal_policy=cell["policy"],
         )
-        document = json.loads(query.emission)
+        document = json.loads(query.emission)  # pyright: ignore[reportArgumentType]
         want, _ = rows_public.expected(target, case, variant, document["columns"])
         schema = rows_public.expected_schema(case, variant, document["columns"])
         route = {
