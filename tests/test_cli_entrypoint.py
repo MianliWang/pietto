@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import sys
 import tomllib
 from importlib.util import find_spec
 from pathlib import Path
@@ -41,6 +42,23 @@ def test_help_returns_success_and_writes_only_stdout(
     assert "usage: pietto" in captured.out
     assert "--version" in captured.out
     assert captured.err == ""
+
+
+def test_the_native_argparse_text_was_read_for_this_interpreter() -> None:
+    """The extension prints argparse's text from a table read per CPython
+    micro; a micro outside it may print other text, so it fails here and
+    becomes an R-LAG row instead of a silent difference."""
+
+    from pietto import _dispatch
+
+    if not _dispatch.claimed("api.cli"):
+        return
+    read = {
+        first[:2]: (first, last)
+        for first, last in _dispatch.native().argparse_versions()
+    }
+    first, last = read[sys.version_info[:2]]
+    assert first <= tuple(sys.version_info[:3]) <= last
 
 
 def test_public_cli_main_help_and_version_are_available(

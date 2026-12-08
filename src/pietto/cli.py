@@ -6,13 +6,14 @@ import argparse
 import errno
 import io
 import os
+import shutil
 import stat
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, NoReturn
+from typing import IO, TYPE_CHECKING, Any, NoReturn
 
 import pietto.parser_api as parser_api
 import pietto.semantic as semantic_api
@@ -176,12 +177,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
     arguments = list(argv) if argv is not None else sys.argv[1:]
     parser = _build_parser()
     if arguments == []:
-        parser.print_help()
-        return 0
+        # Prints the help, as parser.print_help() does, and exits 0.
+        arguments = ["--help"]
 
     if _is_check_json_request(arguments):
         try:
-            namespace = _build_check_json_parser().parse_args(arguments[1:])
+            namespace = _parse_args(
+                "check-json", _build_check_json_parser(), arguments[1:]
+            )
         except _JsonUsageError as error:
             _print_check_json(
                 path=None,
@@ -216,7 +219,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
         return _run_emit_sql_json_command(arguments[1:])
 
     try:
-        namespace = parser.parse_args(arguments)
+        namespace = _parse_args("main", parser, arguments)
     except SystemExit as error:
         return _system_exit_code(error)
     if namespace.command == "check":
@@ -506,6 +509,53 @@ def _system_exit_code(error: SystemExit) -> int:
     return 1
 
 
+def _parse_args(
+    name: str,
+    parser: argparse.ArgumentParser,
+    arguments: Sequence[str],
+    *,
+    known: bool = False,
+) -> Any:
+    """parser.parse_args(arguments), parse_known_args when known; the
+    extension parses when this build claims api.cli.
+
+    The extension prints what this interpreter's argparse prints (R-W9-45) at
+    the terminal width shutil reports, with this package's version. Its text goes through parser's own
+    _print_message, error and exit, as argparse's would; a Path-typed value
+    (path, output, project) comes back as its raw text.
+    """
+
+    from pietto import _dispatch
+
+    if not _dispatch.claimed("api.cli"):
+        if known:
+            return parser.parse_known_args(arguments)
+        return parser.parse_args(arguments)
+    outcome = _dispatch.native().parse_cli(
+        name,
+        list(arguments),
+        shutil.get_terminal_size().columns,
+        known,
+        _package_version(),
+    )
+    if outcome[0] == "print":
+        parser._print_message(outcome[1], sys.stdout)
+        parser.exit()
+    if outcome[0] == "error":
+        _, prog, usage, message = outcome
+        if isinstance(parser, _JsonArgumentParser):
+            raise _JsonUsageError(message)
+        _write_stderr(f"{usage}{prog}: error: {_escape_cli_text(message)}\n")
+        parser.exit(_EXIT_USAGE_ERROR)
+    _, values, extras = outcome
+    namespace = argparse.Namespace()
+    for dest, value in values:
+        if dest in ("path", "output", "project") and isinstance(value, str):
+            value = Path(value)
+        setattr(namespace, dest, value)
+    return (namespace, extras) if known else namespace
+
+
 def _is_check_json_request(arguments: Sequence[str]) -> bool:
     """Return whether argv reliably selects check JSON presentation."""
 
@@ -624,7 +674,9 @@ def _run_emit_sql_json_command(arguments: Sequence[str]) -> int:
     """Validate one emit-sql JSON command before entering compilation."""
 
     try:
-        namespace, unknown = _build_emit_sql_json_parser().parse_known_args(arguments)
+        namespace, unknown = _parse_args(
+            "emit-json", _build_emit_sql_json_parser(), arguments, known=True
+        )
     except _JsonUsageError as error:
         _print_emit_sql_json(
             path=None,
