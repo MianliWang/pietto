@@ -5,11 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_emit::_project::project_sql_emission_cli::_dependency_package;
 use pietto_project_base::_project::path_trust::{ProjectFilesystemState, ProjectPhysicalIdentity};
 use pietto_project_core::_project::module_carrier::ProjectModuleIdentity;
 use pietto_project_core::_project::module_package_compilation::{
-    ProjectCompiledPackage, ProjectPackageCompilation,
+    _dependency_package, ProjectCompiledPackage, ProjectPackageCompilation,
 };
 
 fn package(name: &str, mount: &str, root: bool, assets: &[&str]) -> ProjectCompiledPackage {

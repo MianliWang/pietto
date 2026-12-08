@@ -101,7 +101,7 @@ fn an_aggregate_over_a_predicate_of_an_unknown_relation_reports_it() {
 #[test]
 fn test_an_enum_whose_declaring_module_is_not_proven_is_unavailable() {
     let (stages, completed) = flat("").completed();
-    let relations = _relations(&stages.ast, &completed).expect("relations");
+    let relations = _relations(&stages.ast, &completed, None).expect("relations");
     // The first enum column `_relations` meets is `flat.status`: the column Python refuses.
     let first_enum = (relations.iter())
         .flat_map(|relation| &relation.columns)

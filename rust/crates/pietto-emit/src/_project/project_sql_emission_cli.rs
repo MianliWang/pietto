@@ -35,12 +35,10 @@ use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_pla
 use pietto_project::_project::check::{_parse_only_admitted, ProjectAdmission};
 use pietto_project_base::_project::project_verification_scope::entry;
 use pietto_project_core::_project::model::build_empty_project_semantic_result_at;
-use pietto_project_core::_project::module_carrier::{
-    ProjectCompilationMode, ProjectLogicalModule, ProjectModuleIdentity,
-};
+use pietto_project_core::_project::module_carrier::{ProjectCompilationMode, ProjectLogicalModule};
 use pietto_project_core::_project::module_catalog::{ProjectDeclarationOccurrence, occ_def_name};
 use pietto_project_core::_project::module_package_compilation::{
-    ProjectCompiledPackage, ProjectPackageCompilation,
+    _dependency_package, ProjectPackageCompilation,
 };
 use pietto_project_core::_project::project_completed_semantics::{
     ProjectCompletedSemanticResult, ProjectConcreteCompletedSemanticResult,
@@ -645,19 +643,6 @@ fn module_path<'a>(
 /// `owner.definition.name`.
 fn owner_name<'a>(ast: &'a Ast, owner: &ProjectDeclarationOccurrence) -> &'a str {
     occ_def_name(ast, &owner.definition).expect("an owner's definition has a name")
-}
-
-/// Native only (package compilation, PC6): the dependency package `module` (a K) belongs to;
-/// `None` for a root package module, an unknown path and every project without packages.
-pub fn _dependency_package<'a>(
-    compilation: Option<&'a ProjectPackageCompilation>,
-    module: &PyStr,
-) -> Option<&'a ProjectCompiledPackage> {
-    let compilation = compilation?;
-    let key = ProjectModuleIdentity {
-        path: module.clone(),
-    };
-    Some(&compilation.packages[*compilation.module_package.get(&key)?]).filter(|p| !p.root)
 }
 
 /// py: `_project/project_sql_emission_cli.py:484`

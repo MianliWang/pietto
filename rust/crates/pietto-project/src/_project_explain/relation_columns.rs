@@ -2,7 +2,9 @@
 //!
 //! `explain --project` routes a schema version 2 configuration here and writes
 //! `pietto.project-relation-columns.v1`: the row field facts the completed project semantics hold
-//! for each table and query, failing closed when a fact is absent.
+//! for each table and query, failing closed when a fact is absent. Native only (PC2): a
+//! schema-4 package root, which only the native seam routes here, is admitted as its package
+//! tree and lists the tables and queries of its root package's modules.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -19,6 +21,9 @@ use pietto_project_core::_project::model::{
 };
 use pietto_project_core::_project::module_carrier::ProjectCompilationMode;
 use pietto_project_core::_project::module_catalog::occ_def_name;
+use pietto_project_core::_project::module_package_compilation::{
+    _dependency_package, ProjectPackageCompilation,
+};
 use pietto_project_core::_project::project_completed_semantics::{
     ProjectCompletedSemanticResult, ProjectConcreteCompletedSemanticResult,
     build_project_completed_semantic_result_at,
@@ -28,7 +33,9 @@ use pietto_project_core::_project::project_ir_properties::ProjectIRCurrentRowSha
 use pyvalue::json::{DumpsOptions, Key, Value, dumps};
 use pyvalue::{PyErrorKind, PyStr, catch_type_or_value_error};
 
-use crate::_project::check::{_parse_only, project_recursion_limit_diagnostic};
+use crate::_project::check::{
+    _parse_only_admitted, ProjectAdmission, project_recursion_limit_diagnostic,
+};
 use crate::_project::json_v2::{
     _cli_error_to_json_dict, _diagnostic_to_json_dict, RelatedLocations, module_related_locations,
 };
@@ -111,19 +118,21 @@ pub struct ProjectRelationColumnsResult {
 }
 
 /// py: `_project_explain/relation_columns.py:115`: list the columns of every table and query of
-/// one schema 2 project.
+/// one schema 2 project. Native only: of a schema-4 package root, those of its root package's
+/// modules.
 pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumnsResult> {
     let mut ast = Ast::new();
     // Python's frames at `load_project_config` on the `explain --project` path: the console
     // script, `main`, `_main`, `_run_explain_command`, `_run_project_explain`,
     // `_run_project_relation_columns`, this, `check_project_parse_only` and
     // `_check_project_parse_only`.
-    let parsed = _parse_only(
+    let parsed = _parse_only_admitted(
         &mut ast,
         &crate::py::StrOrPath::Path(root.to_path_buf()),
         &IndexMap::new(),
         &BTreeSet::new(),
         1000 - 9,
+        ProjectAdmission::PackageRoot,
     );
     let mut related =
         module_related_locations(&Either::ProjectParseCheckResult(Arc::clone(&parsed)));
@@ -131,7 +140,8 @@ pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumns
         return _result(2, &parsed.diagnostics, &related, &parsed.errors, None);
     }
     if parsed.compilation_mode != ProjectCompilationMode::ExplicitModules {
-        // The routing read found schema version 2; the parse read another.
+        // The routing read found schema version 2; the parse read another. A mounted package
+        // tree parses as explicit modules, and its refused front half returned above.
         let changed = Arc::new(ProjectDiscoveryError {
             kind: ProjectDiscoveryErrorKind::ConfigSchema,
             message: "Project configuration changed while explain --project read it.".to_owned(),
@@ -200,20 +210,22 @@ pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumns
     let Some(completed) = completed.filter(|_| ok) else {
         return _result(1, &diagnostics, &related, &[], None);
     };
-    match _relations(&ast, &completed) {
+    match _relations(&ast, &completed, parsed.package_compilation.as_deref()) {
         Ok(relations) => _result(0, &diagnostics, &related, &[], Some(&relations)),
         Err(_Unavailable) => _result(2, &diagnostics, &related, &[_unavailable()], None),
     }
 }
 
 /// py: `_project_explain/relation_columns.py:180`: the tables and queries that emit-sql --project
-/// selects, in its order.
+/// selects, in its order. Native only: on a package root (`compilation`) a dependency package's
+/// owners are left out, as emit-sql --project --all leaves them out.
 ///
 /// # Errors
 /// [`_Unavailable`] when a column's facts are absent.
 pub fn _relations(
     ast: &Ast,
     completed: &ProjectConcreteCompletedSemanticResult,
+    compilation: Option<&ProjectPackageCompilation>,
 ) -> Result<Vec<Arc<RelationColumns>>, _Unavailable> {
     let overlay = &completed.effective_outputs;
     let modules = &completed.semantic_result.modules;
@@ -222,7 +234,11 @@ pub fn _relations(
     let mut relations = Vec::new();
     for (owner, entry) in overlay.owners.iter().zip(&overlay.entries) {
         let kind = owner.identity.declaration_kind.value();
-        if owner.block_local() || !_KINDS.contains(&kind) {
+        let module = usize::try_from(owner.module_position).expect("a module position");
+        if owner.block_local()
+            || !_KINDS.contains(&kind)
+            || _dependency_package(compilation, &modules[module].path).is_some()
+        {
             continue;
         }
         let fields: Vec<Arc<ProjectRowField>> = match entry {
@@ -244,7 +260,6 @@ pub fn _relations(
             // A terminal entry under an ok completion.
             _ => return Err(_Unavailable),
         };
-        let module = usize::try_from(owner.module_position).expect("a module position");
         relations.push(Arc::new(RelationColumns {
             module: modules[module].path.clone(),
             kind: kind.to_owned(),

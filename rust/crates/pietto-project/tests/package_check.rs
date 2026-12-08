@@ -1,6 +1,6 @@
 //! `check --project` on a schema-4 root (PC4): under `PackageRoot` admission the parse-only check
 //! compiles the package tree as explicit modules at their project-relative paths, reading the
-//! bytes the front half verified; every other caller still refuses the root.
+//! bytes the front half verified; Default admission still refuses the root.
 #![cfg(unix)]
 
 use pyvalue::PyStr;
@@ -160,7 +160,7 @@ fn a_package_root_checks_as_its_package_tree_only_when_admitted() {
     let (diagnostics, ok, _) = check_project_semantics(&mut ast, &result);
     assert!(ok && diagnostics.is_empty(), "{diagnostics:?}");
 
-    // Every caller that does not admit the root (the editor, relation columns) refuses it.
+    // Default admission refuses a package root.
     let root = StrOrPath::Path(project.clone());
     let refused = check_project_parse_only(&mut Ast::new(), &root, None, &BTreeSet::new());
     let errors: Vec<_> = refused
@@ -450,4 +450,200 @@ fn pie_s2801_beside_a_cross_package_import_is_the_only_diagnostic() {
             assert_eq!(reported, [expected], "{name} collect={collect}");
         }
     }
+}
+
+// Relation columns on a schema-4 root (PC2): admitted as its package tree, the root package's
+// tables and queries are listed, a dependency package's are left out.
+
+use pietto_project::_project_explain::relation_columns::{
+    ProjectRelationColumnsResult, build_project_relation_columns,
+    serialize_project_relation_columns,
+};
+
+/// PC's split README quick start: the model package's types, and its sources and relationship,
+/// in two modules; the root's queries import them across the package edge.
+const QUICK_TYPES: &str = "shape Customer:\n    id: Int\n    name: Text\n    email: Text | None\n    \
+customer_key = unique(id)\n\nshape Order:\n    id: Int\n    customer_id: Int\n    amount: Int\n\n\
+export (\n    shape Customer,\n    shape Order,\n)\n";
+const QUICK_SHOP: &str = "from \"types.pietto\" import (\n    shape Customer,\n    shape Order,\n)\n\n\
+source customers: Customer = postgres.table(\"shop.customers\")\n\n\
+source orders: Order = postgres.table(\"shop.orders\")\n\n\
+relationship PlacedBy(order: Order, customer: Customer):\n    order.customer_id == customer.id\n\n\
+export (\n    source customers,\n    source orders,\n    relationship PlacedBy,\n)\n";
+const QUICK_QUERIES: &str = "from \"package:example/model/shop.pietto\" import (\n    \
+source customers,\n    source orders,\n    relationship PlacedBy,\n)\n\n\
+query customer_totals:\n    from customers\n    let order = orders\n    \
+left join order on PlacedBy(order, customers)\n    group by customers.id, customers.name\n    \
+select:\n        customer_id = customers.id\n        name = customers.name\n        \
+order_count = count(order.id)\n        total_amount = sum(order.amount)\n\n\
+query customers_to_invite:\n    from customers\n    where:\n        email is not None\n        \
+not any(PlacedBy(order, customers) for order in orders)\n    select:\n        id\n        name\n        \
+email\n\n\
+query order_customers:\n    from orders\n    inner join customers on orders.customer_id == customers.id\n    \
+select:\n        order_id = orders.id\n        name = customers.name\n        amount = orders.amount\n";
+/// A dependency that declares an enum, the source the root reads and a table of its own.
+const ENUM_MODEL: &str = "enum Status:\n    open\n    closed\n\nshape Order:\n    id: Int\n    \
+note: Text | None\n    status: Status\n\nsource orders: Order = postgres.table(\"orders\")\n\n\
+table closed_orders:\n    from orders\n    where status == \"closed\"\n    select:\n        id\n\n\
+export (\n    enum Status,\n    shape Order,\n    source orders,\n)\n";
+const ENUM_MAIN: &str = "from \"package:example/model/model.pietto\" import (\n    enum Status,\n    \
+source orders,\n)\n\nshape Ticket:\n    id: Int\n    status: Status\n\n\
+source tickets: Ticket = postgres.table(\"tickets\")\n\n\
+query open_orders:\n    from orders\n    where status == \"open\"\n    select:\n        id\n        \
+note\n        status\n\n\
+table tickets_by_status:\n    from tickets\n    select:\n        id\n        status\n";
+
+/// The schema-2 twin of `tree(project, main, [("model", model)])`: every module at its key,
+/// each import target spelled project-relative.
+fn twin(project: &Path, main: &str, model: &[(&str, &str)]) {
+    std::fs::write(
+        project.join("pietto.toml"),
+        "schema_version = 2\n\n[sources]\ninclude = [\"*.pietto\", \"deps/model/*.pietto\"]\n",
+    )
+    .unwrap();
+    let main = main.replace("\"package:example/model/", "\"deps/model/");
+    std::fs::write(project.join("main.pietto"), main).unwrap();
+    std::fs::create_dir_all(project.join("deps/model")).unwrap();
+    for (asset, text) in model {
+        let text = text.replace("from \"", "from \"deps/model/");
+        std::fs::write(project.join("deps/model").join(asset), text).unwrap();
+    }
+}
+
+fn listing(result: &ProjectRelationColumnsResult) -> String {
+    String::from_utf8(serialize_project_relation_columns(result)).unwrap()
+}
+
+#[test]
+fn a_package_root_lists_the_relation_columns_of_its_root_modules() {
+    let id = r#"{"name":"id","nullability":"non_null","type":{"kind":"builtin","name":"Int"}}"#;
+    let note =
+        r#"{"name":"note","nullability":"nullable","type":{"kind":"builtin","name":"Text"}}"#;
+    let status = r#"{"name":"status","nullability":"non_null","type":{"kind":"enum","module":"deps/model/model.pietto","name":"Status"}}"#;
+    // Root owners only, each at its key, and the enum at its dependency module's key.
+    let enum_bytes = format!(
+        "{{\"cli_errors\":[],\"diagnostics\":[],\"format\":\"pietto.project-relation-columns.v1\",\
+         \"ok\":true,\"relations\":[{{\"columns\":[{id},{note},{status}],\"kind\":\"query\",\
+         \"module\":\"main.pietto\",\"name\":\"open_orders\"}},{{\"columns\":[{id},{status}],\
+         \"kind\":\"table\",\"module\":\"main.pietto\",\"name\":\"tickets_by_status\"}}]}}\n"
+    );
+    let quick_start: &[(&str, &str)] =
+        &[("types.pietto", QUICK_TYPES), ("shop.pietto", QUICK_SHOP)];
+    let enums: &[(&str, &str)] = &[("model.pietto", ENUM_MODEL)];
+    for (name, main, model, owners, bytes) in [
+        (
+            "quick",
+            QUICK_QUERIES,
+            quick_start,
+            &["customer_totals", "customers_to_invite", "order_customers"][..],
+            None,
+        ),
+        (
+            "enum",
+            ENUM_MAIN,
+            enums,
+            &["open_orders", "tickets_by_status"][..],
+            Some(&enum_bytes),
+        ),
+    ] {
+        let project = scratch(&format!("columns-{name}"));
+        let assets: Vec<(&str, &[u8])> = model.iter().map(|(a, t)| (*a, t.as_bytes())).collect();
+        tree(&project, main.as_bytes(), &[("model", &assets)]);
+        let listed = build_project_relation_columns(&project);
+        assert_eq!(listed.exit_code, 0, "{name}: {}", listing(&listed));
+        let relations = listed.relations.as_ref().expect("a listing");
+        let found: Vec<(&str, &str)> = relations
+            .iter()
+            .map(|r| (r.module.as_str().unwrap(), r.name.as_str()))
+            .collect();
+        let expected: Vec<(&str, &str)> = owners.iter().map(|o| ("main.pietto", *o)).collect();
+        assert_eq!(found, expected, "{name}");
+        if let Some(bytes) = bytes {
+            assert_eq!(&listing(&listed), bytes);
+        }
+        // The schema-2 twin lists the same columns in the same order, and the dependency's own
+        // owners besides.
+        let schema2 = scratch(&format!("columns-{name}-twin"));
+        twin(&schema2, main, model);
+        let all = build_project_relation_columns(&schema2);
+        assert_eq!(all.exit_code, 0, "{name}: {}", listing(&all));
+        let (root, dependency): (Vec<_>, Vec<_>) = (all.relations.iter().flatten().cloned())
+            .partition(|r| r.module.as_str() == Some("main.pietto"));
+        assert_eq!(relations, &root, "{name}");
+        assert_eq!(dependency.len(), usize::from(name == "enum"), "{name}");
+    }
+}
+
+#[test]
+fn a_package_root_lists_no_relation_columns_when_check_refuses_it() {
+    let refused = |project: &Path| {
+        let listed = build_project_relation_columns(project);
+        assert!(listed.relations.is_none(), "{}", listing(&listed));
+        let errors: Vec<_> = (listed.cli_errors.iter())
+            .map(|e| {
+                (
+                    e.kind,
+                    e.path.as_ref().and_then(PyStr::as_str).map(str::to_owned),
+                )
+            })
+            .collect();
+        let diagnostics: Vec<_> = (listed.diagnostics.iter())
+            .map(|d| {
+                let path = d.location.path.as_ref().and_then(PyStr::as_str);
+                (
+                    d.code.clone(),
+                    path.unwrap_or_default().to_owned(),
+                    d.location.line,
+                    d.location.column,
+                )
+            })
+            .collect();
+        (listed.exit_code, errors, diagnostics)
+    };
+    // A stale dependency pin: the front half's error, at the dependency's manifest.
+    let stale = scratch("columns-stale");
+    tree(&stale, MAIN, &[("model", &[("model.pietto", MODEL)])]);
+    std::fs::write(
+        stale.join("deps/model/model.pietto"),
+        b"shape Row:\n    id: Int\n",
+    )
+    .unwrap();
+    let manifest = Some("deps/model/pietto-package.toml".to_owned());
+    assert_eq!(
+        refused(&stale),
+        (
+            2,
+            vec![(ProjectDiscoveryErrorKind::ProjectResource, manifest)],
+            vec![]
+        )
+    );
+    // Schema 3 is refused as check --project refuses it.
+    let schema3 = scratch("columns-schema3");
+    tree(&schema3, MAIN, &[("model", &[("model.pietto", MODEL)])]);
+    let config = std::fs::read_to_string(schema3.join("pietto.toml")).unwrap();
+    let config = config
+        .replace("schema_version = 4", "schema_version = 3")
+        .replace("\n\n[capability_environment]\n", "\n");
+    std::fs::write(schema3.join("pietto.toml"), config).unwrap();
+    assert_eq!(
+        listing(&build_project_relation_columns(&schema3)),
+        "{\"cli_errors\":[{\"kind\":\"config_schema\",\"message\":\"check --project reads \
+         schema_version 1, 2 or 4 projects and emit-sql --project schema_version 2 or 4 ones; \
+         this schema_version 3 package-root project is read by check --project, emit-sql \
+         --project and explain --project once converted to schema_version 4.\",\"path\":\
+         \"pietto.toml\"}],\"diagnostics\":[],\"format\":\"pietto.project-relation-columns.v1\",\
+         \"ok\":false,\"relations\":null}\n"
+    );
+    // A package module with `collect`: PIE-S2801, a source error.
+    let nested = scratch("columns-collect");
+    let main = "from \"package:example/model/model.pietto\" import (\n    source rows,\n)\n\n\
+                query q:\n    let children:\n        from rows\n        select:\n            id\n    \
+                from rows\n    select:\n        id\n        nested = collect children\n";
+    tree(
+        &nested,
+        main.as_bytes(),
+        &[("model", &[("model.pietto", MODEL)])],
+    );
+    let at = ("PIE-S2801".to_owned(), "main.pietto".to_owned(), 13, 18);
+    assert_eq!(refused(&nested), (1, vec![], vec![at]));
 }

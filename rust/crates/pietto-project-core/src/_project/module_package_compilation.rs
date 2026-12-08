@@ -43,6 +43,19 @@ pub struct ProjectPackageCompilation {
     pub module_package: IndexMap<Arc<ProjectModuleIdentity>, usize>,
 }
 
+/// Native only (package compilation, PC6): the dependency package `module` (a K) belongs to;
+/// `None` for a root package module, an unknown path and every project without packages.
+pub fn _dependency_package<'a>(
+    compilation: Option<&'a ProjectPackageCompilation>,
+    module: &pyvalue::PyStr,
+) -> Option<&'a ProjectCompiledPackage> {
+    let compilation = compilation?;
+    let key = ProjectModuleIdentity {
+        path: module.clone(),
+    };
+    Some(&compilation.packages[*compilation.module_package.get(&key)?]).filter(|p| !p.root)
+}
+
 /// The resolution of an import statement's authored target T in a module of the compilation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetResolution {
