@@ -1406,8 +1406,9 @@ jobs:
   native_checks:
     name: Native / Rust checks
     runs-on: ubuntu-24.04
-    # A cold run builds DuckDB's C++ for clippy, then the DuckDB tests' crates.
-    timeout-minutes: 60
+    # A cold run builds DuckDB's C++ for clippy, then the DuckDB tests' crates: L4's first push took
+    # past 60 minutes (clippy 12.6, the DuckDB tests 32.9, the parser oracle cut off at 8.8).
+    timeout-minutes: 90
     env:
       # As in the test jobs: full debuginfo of DuckDB's C++ and of the DuckDB tests
       # below would swell the build cache.
