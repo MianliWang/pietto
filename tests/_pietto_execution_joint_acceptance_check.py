@@ -27,6 +27,8 @@ ROUTES = {
 OPERATIONS = ("execute", "save", "save_recoverable", "recover", "relay_live")
 INTERPRETER = ["CPython", "3.13.13", "Linux", "x86_64"]
 HEX64 = re.compile("[0-9a-f]{64}")
+# The release's wheels: the pure one and the native abi3 ones (support matrix).
+WHEEL = re.compile(r"pietto-[0-9][0-9a-z.]*-(py3-none-any|cp312-abi3-[a-z0-9_.]+)\.whl")
 BIG = 9007199254740993
 TRAIL = "trail 😀  "
 TEXT = "雪?%s $1"
@@ -802,7 +804,7 @@ def _check_native_envelope(report: Any) -> tuple[list[str], list[str]]:
     for key in ("probe", "check", "docs", "wheel_sha256"):
         need(type(context.get(key)) is str and HEX64.fullmatch(context[key]), "CONTEXT")
     wheel = context.get("wheel")
-    need(type(wheel) is str and wheel.endswith("-py3-none-any.whl"), "CONTEXT")
+    need(type(wheel) is str and WHEEL.fullmatch(wheel) is not None, "CONTEXT")
     install = _record(report.get("install"), "INSTALL")
     prefix = _record(install.get("routes"), "INSTALL")
     for step in ("venv", "install", "check"):

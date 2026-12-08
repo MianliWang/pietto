@@ -29,9 +29,11 @@ import _pietto_execution_api as api
 import _pietto_execution_api_check as check
 import _pietto_execution_api_probe as probe
 import _pietto_execution_duckdb_native_check as duckdb_native_check
+import _pietto_execution_duckdb_native_public as duckdb_public
 import _pietto_execution_joint_acceptance as joint
 import _pietto_execution_joint_acceptance_check as joint_check
 import _pietto_execution_rows_probe as rows_probe
+import _pietto_execution_rows_public as rows_public
 import _pietto_sql_sqlite as sqlite_files
 from _pietto_cli_python_route import on_python
 
@@ -72,6 +74,119 @@ def test_the_duckdb_native_checker_accepts_honest_units_and_refuses_each_fabrica
     accepted = [name for name, verdict in verdicts if verdict["verdict"] == "ACCEPTED"]
     honest = [f"honest {unit}" for unit in expected["units"]]
     assert accepted == [*honest, "the other admitted outcome"]
+
+
+def test_the_duckdb_public_port_judges_public_facts_with_the_frozen_matchers(
+    tmp_path, capsys
+):
+    """The public-entry port of the DuckDB matrix: each sub-case it leaves to
+    the Python route is one of the frozen matrix, the frozen checker's honest
+    U2 report passes its judge with only those left out, and one damaged
+    public fact fails it."""
+    run = tmp_path / "run"
+    run.mkdir()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            DUCKDB_ORACLE,
+            str(ROOT / "tests"),
+            str(run / "expected.json"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr
+    expected = json.loads((run / "expected.json").read_text(encoding="utf-8"))
+    for cell, *sub in duckdb_public.PYTHON_ONLY_SUBS:
+        assert all(name in expected["cells"][cell] for name in sub), (cell, sub)
+    report = duckdb_native_check.honest(expected, "U2")
+    prefix = report["identity"]["python"]["prefix"]
+    (run / "identity.json").write_text(json.dumps({"prefix": prefix}))
+
+    def judged(records: list) -> tuple[int, dict]:
+        lines = "".join(json.dumps(record) + "\n" for record in records)
+        (run / "facts.jsonl").write_text(lines, encoding="utf-8")
+        code = duckdb_public.main(["judge", str(run)])
+        return code, json.loads(capsys.readouterr().out)["units"][0]
+
+    code, unit = judged(report["records"])
+    assert (code, unit["not_pass"]) == (0, {})
+    assert unit["counts"]["PASS"] + unit["counts"]["PYTHON_ONLY"] == unit["declared"]
+    first = next(r for r in report["records"] if r["cell"] == "C08")
+    first["facts"]["O"][0] = "CANCELLED"
+    code, unit = judged(report["records"])
+    assert (code, unit["not_pass"]) == (1, {f"C08 {first['sub']}": ["FAIL", ["O"]]})
+
+
+def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_path):
+    """The public-entry port of S05/S06's row cells: honest facts built from
+    the independent oracles of three compiled cases (a join, S06's ordered
+    windows, a seven-type cell whose public SQL is S05's) pass, and one damaged
+    value, a swapped declared order and a widened column each fail."""
+    from pietto.execution import compile_query
+
+    target = "postgres"
+    picked = ("W_join_shapes-cross", "R2_mixed-joint", "R2_seven-65_values")
+    facts = {}
+    for cell, (case, variant, *_) in zip(
+        rows_public.write_cases(tmp_path, target), rows_public.cases(target)
+    ):
+        if cell["key"] not in picked:
+            continue
+        query = compile_query(
+            cell["root"],
+            module="main.pietto",
+            kind=cell["kind"],
+            name="result",
+            dialect=target,
+            emission_contract="contract.json",
+            literal_policy=cell["policy"],
+        )
+        document = json.loads(query.emission)
+        want, _ = rows_public.expected(target, case, variant, document["columns"])
+        schema = rows_public.expected_schema(case, variant, document["columns"])
+        route = {
+            "schema": schema,
+            "raised": None,
+            "rows": [[rows_public.encode(v) for v in row] for row in want],
+            "batch_schemas": [copy.deepcopy(schema)],
+            "outcome": dict(
+                zip(("source", "transaction", "delivery"), rows_public.TERMINAL),
+                rows=len(want),
+                batches=1,
+                primary=None,
+                cleanup_failures=[],
+            ),
+        }
+        facts[cell["key"]] = {
+            "compile": {
+                "status": "compiled",
+                "sql": document["sql"],
+                "columns": document["columns"],
+            },
+            "routes": {r: copy.deepcopy(route) for r in rows_public.ROUTES[target]},
+        }
+    assert sorted(facts) == sorted(picked)
+    for fact in facts.values():
+        for name, route in fact["routes"].items():
+            route["outcome"]["cleanup"] = rows_public.CLEAN[name]
+    verdicts = rows_public.judge_target(target, facts)
+    assert {key: verdicts[key] for key in picked} == {key: [] for key in picked}
+    assert len(verdicts) == len(rows_public.cases(target))
+    facts["W_join_shapes-cross"]["routes"]["postgres_rows"]["rows"][0][0] = ["int", "7"]
+    mixed = facts["R2_mixed-joint"]["routes"]["postgres_adbc"]["rows"]
+    mixed[0], mixed[1] = mixed[1], mixed[0]
+    facts["R2_seven-65_values"]["routes"]["postgres_rows"]["schema"][4][1] = "int64"
+    verdicts = rows_public.judge_target(target, facts)
+    assert {key: verdicts[key] for key in picked} == {
+        "W_join_shapes-cross": ["postgres_rows: values"],
+        "R2_mixed-joint": ["postgres_adbc: declared order"],
+        "R2_seven-65_values": ["postgres_rows: schema", "postgres_rows: batch schema"],
+    }
 
 
 def test_mysql_consumer_checker_accepts_its_literal_facts_and_refuses_damage():
@@ -3215,6 +3330,33 @@ def test_the_joint_checker_refuses_a_damaged_native_envelope(
     damage(report)
     with pytest.raises(joint_check.Rejected, match="^" + reason + "$"):
         joint_check.check(report)
+
+
+@pytest.mark.parametrize(
+    ("wheel", "accepted"),
+    (
+        ("pietto-0.2.3-py3-none-any.whl", True),
+        ("pietto-0.2.3-cp312-abi3-manylinux_2_28_x86_64.whl", True),
+        ("pietto-0.2.3-cp312-abi3-win_amd64.whl", True),
+        ("pietto-0.2.3-cp313-cp313-linux_x86_64.whl", False),
+        ("pietto-0.2.3.tar.gz", False),
+    ),
+)
+def test_the_joint_checker_takes_the_release_wheels_alone(
+    joint_shape, monkeypatch, wheel, accepted
+):
+    """The release's pure wheel and its native abi3 wheels may be a
+    campaign's candidate; any other file is refused as its context."""
+    monkeypatch.setattr(
+        joint_check, "ORACLES", {"let_chain": joint_check.ORACLES["let_chain"]}
+    )
+    report = _joint_native_report(joint_shape, ("let_chain",))
+    report["context"]["wheel"] = wheel
+    if accepted:
+        assert joint_check.check(report)["verdict"] == "ACCEPTED"
+    else:
+        with pytest.raises(joint_check.Rejected, match="^CONTEXT$"):
+            joint_check.check(report)
 
 
 def test_a_joint_campaign_of_some_shapes_is_at_most_matched(joint_shape, monkeypatch):

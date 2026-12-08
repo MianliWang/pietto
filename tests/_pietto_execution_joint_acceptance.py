@@ -870,13 +870,15 @@ class Case:
         }
 
     def requirements(self, access: dict[str, Any], providers: Any) -> tuple:
-        """One R2 source input per compiled source in compiled order (the
-        public R2 witnesses' private reading of that order); a source without
-        a provider gets an input that could never qualify."""
+        """One R2 source input per compiled source in compiled order, read
+        from the public emission document's contract sources; a source
+        without a provider gets an input that could never qualify."""
         role = access.get("account") or access["user"]
         by_source = {(item["namespace"], item["name"]): item for item in providers}
         inputs = []
-        for source in self.query._template.artifact.request.sources:
+        contract = json.loads(self.query.emission)["request"]["contract"]
+        for found in contract["sources"]:
+            source = SimpleNamespace(**found["relation"])
             item = by_source.get((source.namespace, source.name)) or {
                 "provider": "unqualified",
                 "version": "v1",
