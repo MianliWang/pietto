@@ -272,6 +272,11 @@ pub fn _checked_request(
     if route == "mysql_rows" && crate::execution::_handle::_socket_host(access) {
         return Err(_refuse("PIE-R1002", "EXECUTION_ACCESS_PROFILE"));
     }
+    // PC2.02: save, relay, save_recoverable and recover persist records that carry no package
+    // identity, so a package root's query stops here, before any effect.
+    if query._package_root {
+        return Err(_refuse("PIE-R1004", "PACKAGE_ROOT_ENTRY"));
+    }
     let supplied = _values(template, values);
     let (private_limits, overflow) = limits.private();
     let private_limits = Arc::new(private_limits);

@@ -314,6 +314,42 @@ if case == "nested_save":
     print(json.dumps(result))
     raise SystemExit(0)
 
+if case == "package_root":
+    # PC2.02: the schema-4 root's query has its schema-2 twin's facts; the
+    # five routes that export or save a record refuse it before any effect.
+    twin = pe.compile_query(config["twin"], module="main.pietto", kind="table",
+        name="active_items", dialect="postgres", emission_contract="contract.json",
+        literal_policy=config.get("policy", "preserve"))
+    names = ("origin", "module", "kind", "name", "dialect", "release",
+        "literal_policy", "slots", "parameters", "emission")
+    result["facts"] = [getattr(query, n) == getattr(twin, n) for n in names]
+    bundle = pe.export_bundle(twin)
+    reference = pe.create_workspace(config["workspace"], budget_bytes=8 * 1024 * 1024)
+    result["before"] = workspace_state(reference)
+    request = dict(route="postgres_rows", access=access, premise=premise)
+    recoverable = dict(request, source_requirements=(), limits=limits)
+    calls = {
+        "export_bundle": lambda: pe.export_bundle(query),
+        "save": lambda: pe.save(reference, query, operation=pe.new_operation(),
+            **request),
+        "save_recoverable": lambda: pe.save_recoverable(reference, query,
+            operation=pe.new_operation(), **recoverable),
+        "recover": lambda: pe.recover(reference, job="job-" + "5" * 32,
+            generation="gen-" + "6" * 32, checkpoint=None, query=query,
+            operation=pe.new_operation(), expected_pin=bundle.pin,
+            accepted_producer=bundle.producer,
+            accepted_compatibility=bundle.compatibility, purpose="package-root",
+            seconds=1, **recoverable),
+        "relay_live": lambda: pe.relay_live(reference, query,
+            operation=pe.new_operation(), sink_root=config["sink"],
+            expected_sink_identity="sink-" + "0" * 32, sink_namespace="n",
+            sink_epoch=1, sink_retention="r", sink_budget_bytes=1, **request),
+    }
+    result["refusals"] = {name: rejected(call) for name, call in calls.items()}
+    result.update(after=workspace_state(reference), sink=Path(config["sink"]).exists())
+    print(json.dumps(result))
+    raise SystemExit(0)
+
 handle = attempt()
 result["unopened"] = [loaded(), handle.outcome.end, password in repr(handle)]
 if case == "schema_refused":
@@ -1496,6 +1532,7 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
     import _pietto_execution_pg_witness as pg_witness
     import _pietto_execution_nested_oracle as oracle
     import _pietto_harness_nested_metamorphic as metamorphic
+    import _pietto_project_package as package_tree
     import _pietto_target_conformance_resources as resources_module
     from _pietto_execution_api import (
         write_example,
@@ -1510,7 +1547,10 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
     started = time.monotonic()
     pythons, install = prefixes(
         directory,
-        {"execute-postgres": ("execute-postgres",)},
+        {
+            "execute-postgres": ("execute-postgres",),
+            "execute-postgres-adbc": ("execute-postgres-adbc",),
+        },
         wheel=wheel,
         interpreter=interpreter,
         house_root=house_root or directory,
@@ -1526,6 +1566,25 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
     work = directory / "work"
     work.mkdir()
     project = write_example(work)
+    # PC2.02: the same example as a schema-4 package root with one dependency.
+    package_root = write_example(work / "package-root")
+    package_tree._write_package_tree(
+        package_root,
+        package_tree._TreePackage("deps/model", "model"),
+        package_tree._TreePackage(
+            ".",
+            "demo",
+            assets=(("main.pietto", (package_root / "main.pietto").read_bytes()),),
+            dependencies=("deps/model",),
+        ),
+    )
+    # Its schema-2 twin: the same modules, the dependency's included.
+    package_twin = work / "package-twin"
+    shutil.copytree(package_root, package_twin)
+    (package_twin / "pietto.toml").write_text(
+        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto", "deps/model/*.pietto"]\n',
+        encoding="utf-8",
+    )
     ordered = write_example(work / "ordered")
     path = ordered / "main.pietto"
     path.write_text(
@@ -1635,6 +1694,28 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
             python,
             work,
             {**reader, "case": "rows", "policy": "bind-safe", "values": [100]},
+            extra=quiet,
+        )
+        rooted = {**reader, "project": str(package_root), "policy": "bind-safe"}
+        report["package_root_rows"] = case(
+            python, work, {**rooted, "case": "rows"}, extra=quiet
+        )
+        report["package_root_adbc"] = adbc_native_case(
+            pythons["execute-postgres-adbc"],
+            work,
+            {**rooted, "case": "package_root"},
+            extra=quiet,
+        )
+        report["package_root"] = case(
+            python,
+            work,
+            {
+                **rooted,
+                "case": "package_root",
+                "twin": str(package_twin),
+                "workspace": str(work / "package-root-workspace"),
+                "sink": str(work / "package-root-sink"),
+            },
             extra=quiet,
         )
         nested = {
@@ -2199,6 +2280,8 @@ elif config["case"] == "native":
             outcome=facts(error.outcome))
     cancelled["closed"] = handle.closed
     result["cancelled"] = cancelled
+elif config["case"] == "package_root":
+    result["rows"] = rows(compile(config["project"]), values=(1,))
 elif config["case"] in ("active_cancel", "active_server_timeout"):
     live = compile(config["project"])
     handle = attempt(live, values=(1,))

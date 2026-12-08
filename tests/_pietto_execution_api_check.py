@@ -1494,9 +1494,58 @@ def check_manual_cancel(record: Any) -> None:
     )
 
 
+# PC2.02: each route that exports or saves a record refuses a schema-4 package
+# root's query: [code, detail, password shown, chained].
+PACKAGE_ROOT_REFUSALS = {
+    name: ["PIE-R1004", "PACKAGE_ROOT_ENTRY", False, False]
+    for name in ("export_bundle", "save", "save_recoverable", "recover", "relay_live")
+}
+
+
+def check_package_root(report: Any, bind: Any) -> None:
+    """A schema-4 package root of the example runs on postgres_rows and
+    postgres_adbc as its schema-2 twin does, and the five routes that export
+    or save a record refuse it with no workspace, sink or server effect."""
+    rows = result(report.get("package_root_rows"), "PACKAGE_ROOT_ROWS")
+    keys = ("origin", "unopened", "schema", "schema_preopen", "rows", "outcome")
+    need(
+        [rows.get(k) for k in keys] == [bind.get(k) for k in keys], "PACKAGE_ROOT_ROWS"
+    )
+    check_effects(rows, "PACKAGE_ROOT_ROWS")
+    adbc = result(report.get("package_root_adbc"), "PACKAGE_ROOT_ADBC").get("rows")
+    adbc = adbc if type(adbc) is dict else {}
+    outcome = outcome_of(adbc, "PACKAGE_ROOT_ADBC")
+    need(
+        [adbc.get(k) for k in ("route", "sslmode", "schema", "rows")]
+        == ["postgres_adbc", "require", DEMO_SCHEMA, ROWS]
+        and [outcome.get(k) for k in ("end", "source", "transaction", "delivery")]
+        == ["COMPLETE", "EOF", "COMMIT_ACK", "COMPLETE"]
+        and [outcome.get(k) for k in ("rows", "primary", "cleanup_failures")]
+        == [4, None, []],
+        "PACKAGE_ROOT_ADBC",
+    )
+    record = report.get("package_root")
+    value = result(record, "PACKAGE_ROOT")
+    need(value.get("facts") == [True] * 10, "PACKAGE_ROOT_FACTS")
+    need(value.get("refusals") == PACKAGE_ROOT_REFUSALS, "PACKAGE_ROOT_REFUSALS")
+    need(
+        type(value.get("before")) is dict
+        and value.get("after") == value.get("before")
+        and value.get("sink") is False,
+        "PACKAGE_ROOT_EFFECT",
+    )
+    need(
+        (record.get("witness") or {}).get("wire") == []
+        and witness_statements(record) == [],
+        "PACKAGE_ROOT_SERVER",
+    )
+
+
 def check_postgres(report: Any) -> Any:
     check_nested_laws(report.get("nested_laws"))
-    check_install(report.get("install", {}), ("execute-postgres",))
+    check_install(
+        report.get("install", {}), ("execute-postgres", "execute-postgres-adbc")
+    )
     check_server(report.get("server") or {})
     saved = report.get("nested_saved")
     need(
@@ -1536,6 +1585,7 @@ def check_postgres(report: Any) -> Any:
         == ("COMPLETE", "COMMIT_ACK", 0),
         "EMPTY_RESULT",
     )
+    check_package_root(report, bind)
     for key, name in (
         ("unnest_cross", "U1_cross"),
         ("unnest_inner", "U2_inner_true"),

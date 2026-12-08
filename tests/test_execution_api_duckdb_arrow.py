@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 import _pietto_execution_api as api
+import _pietto_project_package as package_tree
 from _pietto_execution_duckdb import (
     CUSTOMERS,
     ROWS,
@@ -1695,6 +1696,30 @@ def test_other_entry_points_refuse_a_duckdb_query(
                 "PUBLIC_ROUTE_UNAVAILABLE",
             ), (name, selected)
     assert not (tmp_path / "absent").exists() and not (tmp_path / "sink").exists()
+
+
+def test_a_package_root_query_returns_its_schema_2_twins_rows(tmp_path: Path) -> None:
+    """PC2.02: a schema-4 package root's query runs on the route and returns
+    the rows of its schema-2 twin (the same module and contract)."""
+    pa = _engine()
+    twin = compiled(tmp_path / "twin")
+    root = tmp_path / "root"
+    compiled(root)
+    source = (root / "main.pietto").read_bytes()
+    package_tree._write_package_tree(
+        root,
+        package_tree._TreePackage(".", "demo", assets=(("main.pietto", source),)),
+    )
+    query = execution.compile_query(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect="duckdb",
+        emission_contract="contract.json",
+    )
+    rows, _ = run(pa, query, orders(pa))
+    assert rows and bag(rows) == bag(run(pa, twin, orders(pa))[0])
 
 
 def test_the_existing_routes_keep_their_premises_and_refusals(tmp_path: Path) -> None:

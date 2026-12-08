@@ -76,10 +76,11 @@ fn test_save_checks_isolation_before_opening_workspace() {
     );
 }
 
-/// `getattr(execution, operation)(workspace, since, **_generation_arguments(operation,
-/// parameters))` with `route` and `access` replaced.
+/// `getattr(execution, operation)(workspace, query, **_generation_arguments(operation,
+/// parameters))` with `route` and `access` replaced (`query` is `since` but in PC2.02's case).
 fn generation(
     operation: &str,
+    query: &Value,
     workspace: &Value,
     route: &str,
     access: &Value,
@@ -89,7 +90,7 @@ fn generation(
     match operation {
         "save" => save(
             workspace,
-            since(),
+            query,
             &operation_id,
             &route,
             access,
@@ -104,7 +105,7 @@ fn generation(
         .map(|_| ()),
         "save_recoverable" => save_recoverable(
             workspace,
-            since(),
+            query,
             &Value::Tuple(vec![]),
             &operation_id,
             &route,
@@ -120,7 +121,7 @@ fn generation(
         .map(|_| ()),
         "relay_live" => relay_live(
             workspace,
-            since(),
+            query,
             &operation_id,
             &route,
             access,
@@ -213,6 +214,7 @@ fn test_saved_operations_bind_parameters_before_the_workspace() {
         let call = |parameters: &Value| {
             generation(
                 operation,
+                since(),
                 &workspace,
                 "postgres_rows",
                 &access(None),
@@ -238,6 +240,7 @@ fn test_saved_operations_check_the_ca_file_before_the_workspace() {
         for route in ["postgres_rows", "postgres_adbc"] {
             passes_the_request_checks(generation(
                 operation,
+                since(),
                 &workspace,
                 route,
                 &access(None),
@@ -246,6 +249,7 @@ fn test_saved_operations_check_the_ca_file_before_the_workspace() {
             assert_eq!(
                 refusal(generation(
                     operation,
+                    since(),
                     &workspace,
                     route,
                     &access(Some("system")),
@@ -479,8 +483,11 @@ pub(super) fn mysql_values_join() -> Value {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/mysql-values-join"
     );
+    // One dir per call, as the postgres witness does: several tests of this binary call it at once.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("forge-l5fp-jobs2-mysql-{}", std::process::id()));
+        .join(format!("forge-l5fp-jobs2-mysql-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("scratch");
     for file in ["pietto.toml", "main.pietto", "contract.json"] {
@@ -601,7 +608,7 @@ fn test_public_save_runs_the_real_runtime_capture_path() {
     );
     let template = super::forge::small().live();
     let query = Value::Object(Instance::CompiledQuery(
-        _query(Template::Live(template), "live", None, None).expect("_query"),
+        _query(Template::Live(template), "live", None, None, false).expect("_query"),
     ));
     let created = create_workspace(
         &s(directory.join("public-workspace").to_str().expect("UTF-8")),
@@ -888,7 +895,7 @@ fn test_adbc_save_cleanup_is_retained_until_explicit_retry() {
     });
     let template = super::forge::small().live();
     let query = Value::Object(Instance::CompiledQuery(
-        _query(Template::Live(template), "live", None, None).expect("_query"),
+        _query(Template::Live(template), "live", None, None, false).expect("_query"),
     ));
     let created = create_workspace(
         &s(directory.join("workspace").to_str().expect("UTF-8")),
@@ -1006,4 +1013,144 @@ fn test_saved_operations_report_a_query_too_deep_to_prepare() {
             "{name}"
         );
     }
+}
+
+/// PC2.02: a package root's query (`compile_query` flags a schema-4 root's, `compile_oracle`)
+/// reaches no saved route. save, save_recoverable, relay_live and recover refuse it PIE-R1004
+/// `PACKAGE_ROOT_ENTRY` after the earlier argument errors and before binding, so before any
+/// workspace opens (ruling Q2 (a)): no operation, job or generation is stored. The unflagged
+/// query, the schema-2 case, still reaches the later stages. MySQL needs no database: its
+/// socket-host profile still comes first.
+#[test]
+fn a_package_root_query_reaches_no_saved_route() {
+    use pietto_execution::execution::_access::{MySQLAccess, MySQLDeploymentPremise};
+    use pietto_execution::execution::_query::{_query, export_bundle};
+    use pietto_execution::execution::_r2::recover;
+    use pietto_execution::py::Instance;
+    use std::sync::Arc;
+    let workspace = not_opened('5');
+    // The same template and facts, flagged as compile_query flags a package root's.
+    let flag = |query: &Value| {
+        let Value::Object(Instance::CompiledQuery(twin)) = query else {
+            unreachable!("a compiled query")
+        };
+        Value::Object(Instance::CompiledQuery(
+            _query(
+                twin._template.clone(),
+                &twin._origin,
+                twin._emission.clone(),
+                twin._main_emits,
+                true,
+            )
+            .expect("_query"),
+        ))
+    };
+    let flagged = flag(since());
+    let bundle = export_bundle(since()).expect("bundle");
+    let recovering = |query: &Value, purpose: &str, parameters: &Value| {
+        recover(
+            &workspace,
+            &s(&format!("job-{}", "5".repeat(32))),
+            &s(&format!("gen-{}", "6".repeat(32))),
+            &Value::None,
+            query,
+            &Value::Tuple(vec![]),
+            &op(),
+            &s("postgres_rows"),
+            &access(None),
+            &premise(),
+            &limits(),
+            &s(&bundle.pin),
+            &s(&bundle.producer),
+            &s(&bundle.compatibility),
+            &s(purpose),
+            &int(1),
+            &s("stable"),
+            &Value::None,
+            parameters,
+            supported(),
+        )
+        .map(|_| ())
+    };
+    let entries = |query: &Value, parameters: &Value| {
+        (OPERATIONS.iter())
+            .map(|operation| {
+                generation(
+                    operation,
+                    query,
+                    &workspace,
+                    "postgres_rows",
+                    &access(None),
+                    parameters,
+                )
+            })
+            .chain([recovering(query, "audit", parameters)])
+            .collect::<Vec<_>>()
+    };
+    for result in entries(since(), &valid()) {
+        passes_the_request_checks(result);
+    }
+    let package = ("PIE-R1004".to_owned(), "PACKAGE_ROOT_ENTRY".to_owned());
+    // Parameters that do not bind (the twin's BINDING_PARAMETERS) are checked after it.
+    for parameters in [valid(), Value::None, dict(&[("low", int(5))])] {
+        for result in entries(&flagged, &parameters) {
+            assert_eq!(refusal(result), package, "{parameters:?}");
+        }
+    }
+    let list = Value::Other {
+        type_name: "list".to_owned(),
+        repr: "[('low', 5)]".to_owned(),
+    };
+    for result in entries(&flagged, &list) {
+        assert_eq!(
+            refusal(result),
+            ("PIE-R1002".to_owned(), "PUBLIC_PARAMETERS_TYPE".to_owned())
+        );
+    }
+    assert_eq!(
+        refusal(recovering(&flagged, "", &valid())),
+        ("PIE-R1002".to_owned(), "ACCEPTANCE_PURPOSE".to_owned())
+    );
+    let mysql = mysql_values_join();
+    let saving = |query: &Value, host: &str| {
+        let access = Value::Object(Instance::MySQLAccess(Arc::new(MySQLAccess {
+            host: s(host),
+            port: int(3306),
+            database: s("phase66"),
+            user: s("u"),
+            password: s("pw"),
+            ca_file: s("/ca.pem"),
+            account: s("u"),
+            roles: s("NONE"),
+        })));
+        let premise = Value::Object(Instance::MySQLDeploymentPremise(Arc::new(
+            MySQLDeploymentPremise {
+                schemas: Value::Tuple(vec![s("phase66")]),
+            },
+        )));
+        save(
+            &workspace,
+            query,
+            &op(),
+            &s("mysql_rows"),
+            &access,
+            &premise,
+            &limits(),
+            &s("stable"),
+            &Value::None,
+            &Value::None,
+            &Value::None,
+            supported(),
+        )
+        .map(|_| ())
+    };
+    reaches_workspace(saving(&mysql, "127.0.0.1"));
+    assert_eq!(refusal(saving(&flag(&mysql), "127.0.0.1")), package);
+    assert_eq!(
+        refusal(saving(&flag(&mysql), "/run/mysqld/mysqld.sock")),
+        (
+            "PIE-R1002".to_owned(),
+            "EXECUTION_ACCESS_PROFILE".to_owned()
+        )
+    );
 }

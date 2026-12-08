@@ -446,13 +446,15 @@ fn a_raised_code_identity_refuses_every_bundle_past_the_argument_checks() {
     }
 }
 
-/// PC6: a schema-4 root's VERIFIED query is PIE-R1004 `PACKAGE_ROOT_ENTRY` on every dialect,
-/// raised before the template (PostgreSQL's build, given no compatibility, is the R1005 above;
-/// DuckDB's and SQLite's would succeed); a refused one, in the back half or the front half (a
-/// wrong root pin), is the command's document. The Python owner (`test_execution_api_errors.py`)
-/// runs on a wheel whose routes take `compile_query` natively (L3).
+/// PC2.02: a schema-4 root's VERIFIED query compiles to an execution on every dialect, with the
+/// fields of its schema-2 twin (the same modules, its dependency's included) and the native-only
+/// package flag; a refused one, in the back half or the front half (a wrong root pin), stays the
+/// command's document.
+/// `export_bundle` refuses a PostgreSQL or MySQL one PIE-R1004 `PACKAGE_ROOT_ENTRY` (its twin
+/// exports); DuckDB and SQLite keep their own details, which come first. The Python owner
+/// (`test_execution_api_errors.py`) drives the routes on the wheel.
 #[test]
-fn a_package_root_query_compiles_only_to_sql() {
+fn a_package_root_query_compiles_to_an_execution() {
     use pietto_emit::_project::project_sql_emission_cli::{emit_project, serialize_emission};
     use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
     use std::path::Path;
@@ -480,22 +482,90 @@ fn a_package_root_query_compiles_only_to_sql() {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     };
+    let text = |t: &str| Value::Str(PyStr::from(t));
+    // `supported_compatibility()`: the schema versions and a code identity of the right shape.
+    let supported: Vec<CompiledValue> = (VERSIONS.iter())
+        .map(|v| CompiledValue::Int(*v))
+        .chain([CompiledValue::Str("0".repeat(64))])
+        .collect();
+    let fields = |q: &_query::CompiledQuery| {
+        (
+            (q._origin.clone(), q._emission.clone(), q._main_emits),
+            (q._module.clone(), q._kind.clone(), q._name.clone()),
+            (
+                q._dialect.clone(),
+                q._release.clone(),
+                q._literal_policy.clone(),
+            ),
+            (q._slots.clone(), q._parameters.clone()),
+        )
+    };
     let bad = b"\nquery bad:\n    from nosuch\n    select:\n        id\n";
-    // Every dialect: the gate comes before AD78.03's DuckDB and SQLite templates too.
-    for (fixture, kind, name, dialect) in [
-        ("postgres-project", "table", "active_items", "postgres"),
-        ("sqlite-project", "query", "joined", "sqlite"),
+    let model = b"shape Row:\n    id: Int\n";
+    for (fixture, kind, name, dialect, bundle) in [
+        (
+            "postgres-project",
+            "table",
+            "active_items",
+            "postgres",
+            "PACKAGE_ROOT_ENTRY",
+        ),
+        (
+            "mysql-values-join",
+            "query",
+            "tagged",
+            "mysql",
+            "PACKAGE_ROOT_ENTRY",
+        ),
+        (
+            "sqlite-project",
+            "query",
+            "joined",
+            "sqlite",
+            "SQLITE_BUNDLE_ENTRY",
+        ),
         (
             "projects/fce817b703147e70/project",
             "query",
             "result",
             "duckdb",
+            "DUCKDB_BUNDLE_ENTRY",
         ),
     ] {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
             .join(fixture);
+        let compile = |root: &Path| {
+            _query::compile_query(
+                &text(root.to_str().unwrap()),
+                &text("main.pietto"),
+                &text(kind),
+                &text(name),
+                &text(dialect),
+                &text("contract.json"),
+                &text("preserve"),
+                &supported,
+            )
+        };
+        let exported = |query: &std::sync::Arc<_query::CompiledQuery>| {
+            _query::export_bundle(&Value::Object(Instance::CompiledQuery(query.clone())))
+        };
         let main = std::fs::read(fixture.join("main.pietto")).unwrap();
+        let twin = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("package-twin-{dialect}"));
+        let _ = std::fs::remove_dir_all(&twin);
+        std::fs::create_dir_all(twin.join("deps/model")).unwrap();
+        std::fs::copy(fixture.join("contract.json"), twin.join("contract.json")).unwrap();
+        std::fs::write(twin.join("main.pietto"), &main).unwrap();
+        std::fs::write(twin.join("deps/model/main.pietto"), model).unwrap();
+        std::fs::write(
+            twin.join("pietto.toml"),
+            "schema_version = 2\n\n[sources]\ninclude = [\"*.pietto\", \"deps/model/*.pietto\"]\n",
+        )
+        .unwrap();
+        let Ok(twin) = compile(&twin) else {
+            panic!("{dialect}: the schema-2 twin does not compile")
+        };
+        assert!(!twin._package_root);
         for (source, status, root_pin) in [
             (main.clone(), "VERIFIED", None),
             ([&main, &bad[..]].concat(), "BLOCKED", None),
@@ -506,12 +576,7 @@ fn a_package_root_query_compiles_only_to_sql() {
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             std::fs::copy(fixture.join("contract.json"), root.join("contract.json")).unwrap();
-            let pin = package(
-                &root.join("deps/model"),
-                "model",
-                b"shape Row:\n    id: Int\n",
-                "",
-            );
+            let pin = package(&root.join("deps/model"), "model", model, "");
             let pin = package(
                 &root,
                 "demo",
@@ -531,44 +596,35 @@ fn a_package_root_query_compiles_only_to_sql() {
                 ),
             )
             .unwrap();
-            let (outcome, _) = emit_project(
-                &pyvalue::os::fsdecode(root.as_os_str()),
-                &"main.pietto".into(),
-                kind,
-                &name.into(),
-                dialect,
-                &"contract.json".into(),
-                ProjectSQLLiteralPolicy::PreserveLiterals,
-                false,
-            );
-            let document = serialize_emission(&outcome);
-            let text = |t: &str| Value::Str(PyStr::from(t));
-            let compiled = _query::compile_query(
-                &text(root.to_str().unwrap()),
-                &text("main.pietto"),
-                &text(kind),
-                &text(name),
-                &text(dialect),
-                &text("contract.json"),
-                &text("preserve"),
-                &[],
-            );
-            match compiled {
-                Err(_query::CompileQueryError::RequestRejected(e)) if status == "VERIFIED" => {
-                    assert!(
-                        String::from_utf8(document)
-                            .unwrap()
-                            .contains(r#""status":"VERIFIED""#)
-                    );
+            match compile(&root) {
+                Ok(query) if status == "VERIFIED" => {
+                    assert!(query._package_root, "{dialect}");
+                    assert_eq!(fields(&query), fields(&twin), "{dialect}");
+                    let refused = exported(&query).expect_err("a package root's bundle");
                     assert_eq!(
-                        *e.failure,
-                        failure("PIE-R1004", Some("PACKAGE_ROOT_ENTRY"), None, None, None)
+                        *refused.failure,
+                        failure("PIE-R1004", Some(bundle), None, None, None),
+                        "{dialect}"
                     );
+                    if bundle == "PACKAGE_ROOT_ENTRY" {
+                        assert!(exported(&twin).is_ok(), "{dialect}: the twin's bundle");
+                    }
                 }
                 Err(_query::CompileQueryError::CompileRejected(e)) if status != "VERIFIED" => {
+                    let (outcome, _) = emit_project(
+                        &pyvalue::os::fsdecode(root.as_os_str()),
+                        &"main.pietto".into(),
+                        kind,
+                        &name.into(),
+                        dialect,
+                        &"contract.json".into(),
+                        ProjectSQLLiteralPolicy::PreserveLiterals,
+                        false,
+                    );
+                    let document = serialize_emission(&outcome);
                     assert_eq!((e.status.as_str(), e.emission), (status, document));
                 }
-                _ => panic!("{dialect} {status}: not the expected refusal"),
+                _ => panic!("{dialect} {status}: not the expected result"),
             }
         }
     }

@@ -8,6 +8,7 @@ import copy
 import importlib
 from pathlib import Path
 import pickle
+import shutil
 
 import pytest
 
@@ -83,10 +84,11 @@ def test_a_result_class_takes_subclasses_and_refuses_calls_as_python_s(name, own
         assert _refused_call(subclass, arguments, keywords) == expected
 
 
-def test_a_package_root_query_compiles_only_to_sql(tmp_path):
-    """PC6: a schema-4 root's VERIFIED emission is PIE-R1004 PACKAGE_ROOT_ENTRY,
-    raised before any template; a refused one is the command's document."""
-    project = api.write_example(tmp_path)
+def test_a_package_root_query_runs_only_on_the_direct_routes(tmp_path):
+    """PC2.02: a schema-4 root's VERIFIED query compiles to an execution with
+    its schema-2 twin's facts; the five routes that export or save a record
+    refuse it PIE-R1004 PACKAGE_ROOT_ENTRY, unchained, before any workspace
+    or sink effect; a BLOCKED one stays the command's document."""
     arguments = {
         "module": "main.pietto",
         "kind": "table",
@@ -94,11 +96,10 @@ def test_a_package_root_query_compiles_only_to_sql(tmp_path):
         "dialect": "postgres",
         "emission_contract": "contract.json",
     }
+    project = api.write_example(tmp_path / "root")
     main = (project / "main.pietto").read_bytes()
-    for source, status in (
-        (main, "VERIFIED"),
-        (main + b"\nquery bad:\n    from nosuch\n    select:\n        id\n", "BLOCKED"),
-    ):
+
+    def tree(source):
         package_tree._write_package_tree(
             project,
             package_tree._TreePackage("deps/model", "model"),
@@ -109,22 +110,88 @@ def test_a_package_root_query_compiles_only_to_sql(tmp_path):
                 dependencies=("deps/model",),
             ),
         )
-        emission = compile_sql(project, **arguments)
-        assert emission.status == status
-        if status == "VERIFIED":
-            with pytest.raises(execution.RequestRejected) as refused:
-                execution.compile_query(project, **arguments)
-            assert refused.value.failure == errors.failure(
-                "PIE-R1004", "PACKAGE_ROOT_ENTRY"
-            )
-            assert refused.value.__cause__ is None and refused.value.__context__ is None
-        else:
-            with pytest.raises(execution.CompileRejected) as rejected:
-                execution.compile_query(project, **arguments)
-            assert (rejected.value.status, rejected.value.emission) == (
-                status,
-                emission.document,
-            )
+
+    tree(main)
+    query = execution.compile_query(project, **arguments)
+    # The schema-2 twin: the same modules, the dependency's included.
+    shutil.copytree(project, tmp_path / "twin")
+    (tmp_path / "twin/pietto.toml").write_text(
+        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto", "deps/model/*.pietto"]\n',
+        encoding="utf-8",
+    )
+    twin = execution.compile_query(tmp_path / "twin", **arguments)
+    facts = ("origin", "module", "kind", "name", "dialect", "release")
+    facts += ("literal_policy", "slots", "parameters", "emission")
+    assert [getattr(query, name) for name in facts] == [
+        getattr(twin, name) for name in facts
+    ]
+    bundle = execution.export_bundle(twin)
+    workspace = execution.create_workspace(
+        tmp_path / "workspace", budget_bytes=64 * 1024 * 1024
+    )
+
+    def state():
+        paths = (tmp_path / "workspace").rglob("*")
+        return {p: p.read_bytes() if p.is_file() else None for p in paths}
+
+    stored = state()
+    request = {
+        "operation": execution.new_operation(),
+        "route": "postgres_rows",
+        "access": execution.PostgresAccess(HOST, 5432, "app", "reader", PASSWORD),
+        "premise": execution.PostgresDeploymentPremise(
+            schemas=("fixture", "pg_catalog")
+        ),
+    }
+    recoverable = {
+        **request,
+        "source_requirements": (),
+        "limits": execution.ExecutionLimits(),
+    }
+    sink = {
+        "sink_root": tmp_path / "sink",
+        "expected_sink_identity": "sink-" + "0" * 32,
+        "sink_namespace": "n",
+        "sink_epoch": 1,
+        "sink_retention": "r",
+        "sink_budget_bytes": 1,
+    }
+    for route in (
+        lambda: execution.export_bundle(query),
+        lambda: execution.save(workspace, query, **request),
+        lambda: execution.save_recoverable(workspace, query, **recoverable),
+        lambda: execution.recover(
+            workspace,
+            job="job-" + "5" * 32,
+            generation="gen-" + "6" * 32,
+            checkpoint=None,
+            query=query,
+            expected_pin=bundle.pin,
+            accepted_producer=bundle.producer,
+            accepted_compatibility=bundle.compatibility,
+            purpose="audit",
+            seconds=1,
+            **recoverable,
+        ),
+        lambda: execution.relay_live(workspace, query, **request, **sink),
+    ):
+        with pytest.raises(execution.RequestRejected) as refused:
+            route()
+        assert refused.value.failure == errors.failure(
+            "PIE-R1004", "PACKAGE_ROOT_ENTRY"
+        )
+        assert refused.value.__cause__ is None and refused.value.__context__ is None
+    assert state() == stored
+    assert not (tmp_path / "sink").exists()
+    tree(main + b"\nquery bad:\n    from nosuch\n    select:\n        id\n")
+    emission = compile_sql(project, **arguments)
+    assert emission.status == "BLOCKED"
+    with pytest.raises(execution.CompileRejected) as rejected:
+        execution.compile_query(project, **arguments)
+    assert (rejected.value.status, rejected.value.emission) == (
+        "BLOCKED",
+        emission.document,
+    )
 
 
 def test_public_surface_is_exactly_these_names():

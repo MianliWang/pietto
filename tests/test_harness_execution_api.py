@@ -1344,6 +1344,28 @@ def postgres_report():
     report["manual_cancel_wire"] = copy.deepcopy(report["manual_cancel"]) | {
         "witness": _witness(cancels=1)
     }
+    # PC2.02: the package root's rows are the bind-safe example's, and its five
+    # refusals reach no workspace, sink or server.
+    report["package_root_rows"] = copy.deepcopy(report["bind_safe"])
+    adbc = {
+        "route": "postgres_adbc",
+        "sslmode": "require",
+        "schema": list(check.DEMO_SCHEMA),
+        "rows": copy.deepcopy(check.ROWS),
+        "outcome": _outcome(
+            "COMPLETE", "COMMIT_ACK", "LOCAL_CLOSED_REMOTE_UNOBSERVED", rows=4
+        ),
+    }
+    report["package_root_adbc"] = _ok({"after_import": [], "rows": adbc})
+    state = {"tables": {"operation": [0, "0" * 64]}, "files": {"store.sqlite": [8]}}
+    refused = {
+        "facts": [True] * 10,
+        "before": state,
+        "refusals": copy.deepcopy(check.PACKAGE_ROOT_REFUSALS),
+        "after": copy.deepcopy(state),
+        "sink": False,
+    }
+    report["package_root"] = _ok(refused) | {"witness": {"log": [], "wire": []}}
     return report
 
 
@@ -1374,7 +1396,7 @@ def _postgres_facts():
     return {
         "format": check.FORMAT,
         "family": "postgres",
-        "install": _install("execute-postgres"),
+        "install": _install("execute-postgres", "execute-postgres-adbc"),
         "server": {
             "version": "180006",
             "ssl": "on",
@@ -2196,6 +2218,39 @@ def test_the_checker_accepts_the_postgres_oracle_facts():
         (
             lambda r: r["nested_captured"]["witness"]["wire"][0]["back"].pop(3),
             "NESTED_PREFLIGHT_REPLIES",
+        ),
+        (lambda r: r["install"].pop("execute-postgres-adbc"), "INSTALL"),
+        (
+            lambda r: r["package_root_rows"]["result"]["rows"].pop(),
+            "PACKAGE_ROOT_ROWS",
+        ),
+        (
+            lambda r: r["package_root_adbc"]["result"]["rows"]["rows"].pop(),
+            "PACKAGE_ROOT_ADBC",
+        ),
+        (
+            lambda r: r["package_root"]["result"]["facts"].__setitem__(9, False),
+            "PACKAGE_ROOT_FACTS",
+        ),
+        (
+            lambda r: r["package_root"]["result"]["refusals"]["recover"].__setitem__(
+                1, "COLLECTION_ENTRY"
+            ),
+            "PACKAGE_ROOT_REFUSALS",
+        ),
+        (
+            lambda r: r["package_root"]["result"]["after"]["tables"].update(
+                operation=[1, "1" * 64]
+            ),
+            "PACKAGE_ROOT_EFFECT",
+        ),
+        (
+            lambda r: r["package_root"]["result"].update(sink=True),
+            "PACKAGE_ROOT_EFFECT",
+        ),
+        (
+            lambda r: r["package_root"].update(witness=_witness()),
+            "PACKAGE_ROOT_SERVER",
         ),
     ),
 )

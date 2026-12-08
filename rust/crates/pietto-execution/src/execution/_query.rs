@@ -81,6 +81,9 @@ pub struct CompiledQuery {
     pub _literal_policy: String,
     pub _slots: Vec<String>,
     pub _parameters: Vec<(String, String, bool)>,
+    /// Native only (PC2.02): compiled from a schema-4 package root. The direct routes run it;
+    /// every route that persists or exports a record refuses it (no Python attribute).
+    pub _package_root: bool,
 }
 impl PartialEq for CompiledQuery {
     /// Python identity (`eq=False` or a plain class).
@@ -316,14 +319,6 @@ pub fn compile_query(
         )))
     };
     let (outcome, main_emits, package_root) = emitted.map_err(|e| refused(&e, false))?;
-    // Native only (PC6): a package root's verified query cannot become an execution; a refused
-    // one is the command's failure document. Neither builds a template.
-    if package_root {
-        if verified(&outcome) {
-            return Err(refuse("PIE-R1004", "PACKAGE_ROOT_ENTRY").into());
-        }
-        return _compiled(&outcome, None, &dialect, main_emits);
-    }
     // AD78.03: a DuckDB or SQLite query becomes its adapter's live template.
     let template = match (dialect.as_str(), &outcome) {
         ("duckdb", Outcome::DuckDBEmission(emission, ast)) => {
@@ -340,7 +335,7 @@ pub fn compile_query(
         _ => composition::live_template(&outcome, supported).map(|t| t.map(Template::Live)),
     }
     .map_err(|e| refused(&e, true))?;
-    _compiled(&outcome, template, &dialect, main_emits)
+    _compiled(&outcome, template, &dialect, main_emits, package_root)
 }
 
 /// `outcome.status == "VERIFIED" and outcome.artifact is not None`.
@@ -370,6 +365,7 @@ fn _compiled(
     template: Option<Template>,
     dialect: &str,
     main_emits: Option<bool>,
+    package_root: bool,
 ) -> Result<std::sync::Arc<CompiledQuery>, CompileQueryError> {
     let emission = serialize_emission(outcome);
     let Some(template) = template else {
@@ -389,7 +385,7 @@ fn _compiled(
     };
     // shortcut: Python lets an exception of the template's facts escape raw; it is a refusal here
     // (a verified template's facts do not raise; add a raw variant when one does).
-    _query(template, "live", Some(emission), main_emits).map_err(|e| {
+    _query(template, "live", Some(emission), main_emits, package_root).map_err(|e| {
         CompileQueryError::RequestRejected(RequestRejected::new(request_failure(
             &Raised::from(&e),
             false,
@@ -397,7 +393,7 @@ fn _compiled(
     })
 }
 
-/// py: `execution/_query.py:254`
+/// py: `execution/_query.py:254`; `package_root` is the native-only flag (PC2.02).
 ///
 /// # Errors
 /// What the template's facts raise.
@@ -406,6 +402,7 @@ pub fn _query(
     origin: &str,
     emission: Option<Vec<u8>>,
     main_emits: Option<bool>,
+    package_root: bool,
 ) -> Result<std::sync::Arc<CompiledQuery>, PlanRaised> {
     let (module, kind, name, dialect, release, literal_policy, slots, parameters) = match &template
     {
@@ -426,6 +423,7 @@ pub fn _query(
         _literal_policy: literal_policy,
         _slots: slots,
         _parameters: parameters,
+        _package_root: package_root,
     }))
 }
 
@@ -441,6 +439,8 @@ pub fn export_bundle(
     match &query._template {
         Template::DuckDB(..) => Err(refuse("PIE-R1004", "DUCKDB_BUNDLE_ENTRY")),
         Template::SQLite(_) => Err(refuse("PIE-R1004", "SQLITE_BUNDLE_ENTRY")),
+        // PC2.02: a bundle has no package identity to carry.
+        Template::Live(_) if query._package_root => Err(refuse("PIE-R1004", "PACKAGE_ROOT_ENTRY")),
         Template::Live(template) => composition::export_facts(template)
             .map(|(payload, pin, producer, compatibility)| {
                 std::sync::Arc::new(QueryBundle {
@@ -485,6 +485,6 @@ pub fn load_bundle(
     )
     .map_err(|e| RequestRejected::new(bundle_failure(&Raised::from(&e))))?;
     composition::bundle_template(&root, supported)
-        .and_then(|template| _query(Template::Live(template), "bundle", None, None))
+        .and_then(|template| _query(Template::Live(template), "bundle", None, None, false))
         .map_err(|e| RequestRejected::new(request_failure(&Raised::from(&e), true)))
 }

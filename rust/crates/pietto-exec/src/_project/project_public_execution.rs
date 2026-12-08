@@ -93,7 +93,8 @@ fn compiled_root(
 /// py: `_project/project_public_execution.py:21`
 /// The shared emission outcome, over the contract's sources the query reads, and whether
 /// `main` emits it too (None unless the statement is a VERIFIED MySQL one), which R2 reads; native
-/// only (PC6), whether the project is a package root, which compile_query refuses to execute.
+/// only (PC6), whether the project is a package root, whose queries the routes that export or
+/// save a record refuse (PC2.02).
 ///
 /// # Errors
 /// `KeyError` for a literal policy that is not a `POLICIES` name.

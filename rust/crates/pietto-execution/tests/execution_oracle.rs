@@ -423,6 +423,7 @@ fn query(dialect: &str, kind: &str) -> CompiledQuery {
         _literal_policy: String::new(),
         _slots: vec![],
         _parameters: vec![],
+        _package_root: false,
     }
 }
 

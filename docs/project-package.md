@@ -367,6 +367,8 @@ module may import from a package that its own package declares in
 `explain --project` keeps its own document
 ([Explaining a package-root project](#explaining-a-package-root-project)): it
 reports the package graph and parses the modules without checking them.
+`pietto.execution.compile_query` compiles a query of the root package for
+`execute()` ([What is emitted](#what-is-emitted)).
 
 This layout splits the README quick start in two packages, a model package
 with the shapes, the sources and the relationship, and the root package with
@@ -528,12 +530,15 @@ from "package:example/model/shop.pietto" import (
   `compile_all_sql` return the command's bytes.
 - The SQL is the SQL that the same modules emit in a `schema_version = 2`
   project at the same root, with each target written as that module's path.
-- `pietto.execution.compile_query` of a VERIFIED query raises
-  `RequestRejected` `PIE-R1004` with the detail `PACKAGE_ROOT_ENTRY` before
-  it builds a template: a query of a package-root project does not become an
-  execution yet, so it has no bundle, saved job or relay. Any other outcome
-  fails as for an explicit-module project, a BLOCKED query with
-  `CompileRejected` and the command's document.
+- `pietto.execution.compile_query` compiles a query of a package-root
+  project as it compiles one of an explicit-module project, and `execute()`
+  runs it on every route. `export_bundle`, `save`, `save_recoverable`,
+  `recover` and `relay_live` refuse it with `RequestRejected` `PIE-R1004`,
+  detail `PACKAGE_ROOT_ENTRY`, before they open a workspace, sink or
+  connection (`export_bundle` of a DuckDB or SQLite query gives that route's
+  own detail first): a compiled record holds no package identity yet. A
+  refused emission fails as for an explicit-module project, a BLOCKED query
+  with `CompileRejected` and the command's document.
 
 ### What stays refused
 
@@ -545,7 +550,8 @@ from "package:example/model/shop.pietto" import (
   by `sha256` changes its digest, so update that pin after formatting;
 - `collect` and `unnest` in a package module (PIE-S2801);
 - emitting a dependency's tables and queries;
-- execution, bundles and saved jobs (`PIE-R1004` `PACKAGE_ROOT_ENTRY`);
+- bundles, saved results and jobs, relay and R2 (`PIE-R1004`
+  `PACKAGE_ROOT_ENTRY`);
 - a command that computes pins, remote packages, version ranges and lockfiles
   ([roadmap](roadmap.md#package-compilation-pc)).
 
@@ -553,7 +559,7 @@ from "package:example/model/shop.pietto" import (
 
 | Spelling | Canonical form | Works with | Errors | Discoverability |
 | --- | --- | --- | --- | --- |
-| `from "package:example/model/shop.pietto" import def large, relationship PlacedBy` in a module of a package-root project | As written; `pietto fmt` keeps the string byte for byte | `check --project`, `emit-sql --project`, `compile_sql` and `compile_all_sql` on `schema_version = 4` | A target that names no module of a direct dependency, or that two dependencies spell: PIE-S2701; an export that is missing or of another kind: PIE-S2705; a name bound twice: PIE-S2706 | This section, [Modules](#modules), the PIE-S2701 row of the [diagnostics](spec/diagnostics.md#semantic-diagnostics) and the release notes |
+| `from "package:example/model/shop.pietto" import def large, relationship PlacedBy` in a module of a package-root project | As written; `pietto fmt` keeps the string byte for byte | `check --project`, `emit-sql --project`, `compile_sql`, `compile_all_sql` and `compile_query` on `schema_version = 4` | A target that names no module of a direct dependency, or that two dependencies spell: PIE-S2701; an export that is missing or of another kind: PIE-S2705; a name bound twice: PIE-S2706 | This section, [Modules](#modules), the PIE-S2701 row of the [diagnostics](spec/diagnostics.md#semantic-diagnostics) and the release notes |
 
 ## Trusted source identity
 

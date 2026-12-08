@@ -28,6 +28,7 @@ from typing import Any
 
 import pytest
 
+import _pietto_project_package as package_tree
 import _pietto_sql_sqlite as files
 
 from pietto import execution
@@ -609,6 +610,31 @@ def test_a_filtered_query_returns_its_rows_and_leaves_the_file_unchanged(
     _judged(relative, [FIRST])
     assert path.read_bytes() == before
     assert sorted(p.name for p in tmp_path.iterdir()) == ["orders.db"]
+
+
+@NATIVE
+def test_a_package_root_query_returns_its_schema_2_twins_rows(
+    filtered_query: execution.CompiledQuery, tmp_path: Path
+) -> None:
+    """PC2.02: a schema-4 package root's query runs on the route and returns
+    the rows of its schema-2 twin (the same module and contract)."""
+    root = files.write(tmp_path / "root", FILTERED, _contract())
+    source = (root / "main.pietto").read_bytes()
+    package_tree._write_package_tree(
+        root,
+        package_tree._TreePackage(".", "demo", assets=(("main.pietto", source),)),
+    )
+    query = execution.compile_query(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="q",
+        dialect="sqlite",
+        emission_contract="contract.json",
+    )
+    path = _database(tmp_path / "orders.db")
+    for compiled in (filtered_query, query):
+        _judged(_handle(compiled, path), [FIRST])
 
 
 @NATIVE
