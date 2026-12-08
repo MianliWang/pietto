@@ -211,7 +211,9 @@ def unopened(value: Any) -> None:
     need(value.get("unopened") == [[], "NOT_STARTED", False], "UNOPENED_EFFECT")
 
 
-def refused(record: Any, code: Any, detail: Any, reason: Any) -> Any:
+def refused(
+    record: Any, code: Any, detail: Any, reason: Any, *, connected: bool = False
+) -> Any:
     value = result(record, reason)
     unopened(value)
     need((value.get("code"), value.get("detail")) == (code, detail), reason)
@@ -222,7 +224,7 @@ def refused(record: Any, code: Any, detail: Any, reason: Any) -> Any:
         == ("FAILED", "NOT_STARTED", "CLOSED"),
         reason,
     )
-    need(record.get("connected") is False, reason)
+    need(record.get("connected") is connected, reason)
     return value
 
 
@@ -245,15 +247,27 @@ def check_consumer_cases(cases: Any) -> None:
         need(ambient[name].get("keylog_created") is False, "KEYLOG_OPENED")
     shadow = cases.get("shadow") or {}
     value = refused(shadow, "PIE-R2002", "EXECUTION_DRIVER_VERSION", "SHADOW")
-    need(value.get("psycopg_file") == shadow.get("shadow"), "SHADOW_NOT_IMPORTED")
-    need(shadow.get("shadow_imported") is True, "SHADOW_NOT_IMPORTED")
+    # Python imports the copy to read its file; where api.execution runs
+    # native (RG-D-L3N2-2) the file is found without running it.
+    native = value.get("native")
+    need(type(native) is bool, "SHADOW")
+    imported = None if native else shadow.get("shadow")
+    need(value.get("psycopg_file") == imported, "SHADOW_NOT_IMPORTED")
+    need(shadow.get("shadow_imported") is not native, "SHADOW_NOT_IMPORTED")
     need(shadow.get("shadow_connected") is False, "SHADOW_CONNECTED")
-    # A psycopg_c copy that calls itself binary is refused before psycopg is
-    # imported: psycopg never loads and the copy is never imported, so it
-    # never receives a connection string.
+    # A psycopg_c copy that calls itself binary is never imported, so it never
+    # receives a connection string. Python refuses it before psycopg is
+    # imported; the native route (RG-D-L3N2-2, PL.149) imports no psycopg
+    # module and connects to the sentinel, which never answers.
     copy = cases.get("psycopg_c") or {}
-    value = refused(copy, "PIE-R2002", "POSTGRES_DRIVER_LIBRARY", "PSYCOPG_C")
-    need(value.get("after_open") == [], "PSYCOPG_C_LOADED")
+    native = result(copy, "PSYCOPG_C").get("native")
+    need(type(native) is bool, "PSYCOPG_C")
+    if native:
+        value = refused(copy, "PIE-R2004", None, "PSYCOPG_C", connected=True)
+    else:
+        value = refused(copy, "PIE-R2002", "POSTGRES_DRIVER_LIBRARY", "PSYCOPG_C")
+    loaded = ["pyarrow"] if native else []
+    need(value.get("after_open") == loaded, "PSYCOPG_C_LOADED")
     need(
         copy.get("copy_imported") is False and copy.get("copy_received") is False,
         "PSYCOPG_C_IMPORTED",

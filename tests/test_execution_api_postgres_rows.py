@@ -1199,7 +1199,8 @@ try:
     with handle:
         pass
 except pe.AttemptFailed as error:
-    print(json.dumps([error.code, error.detail, sys.modules["psycopg"].__file__]))
+    loaded = sys.modules.get("psycopg")
+    print(json.dumps([error.code, error.detail, loaded and loaded.__file__]))
 """
 SHADOW = """
 import pathlib
@@ -1237,7 +1238,9 @@ def test_a_shadowing_driver_copy_never_receives_the_connection(example, tmp_path
     """Trust item 4: a psycopg copy ahead of the installed one on sys.path
     passes the metadata version pin, but its file is not recorded by the
     pinned distribution, so it is refused before any connection value, by the
-    installed Pietto of either build."""
+    installed Pietto of either build. Python imports the copy to read its
+    file; where api.execution runs native (RG-D-L3N2-2) the file is found
+    without running it."""
     if subprocess.run(
         [sys.executable, "-I", "-B", "-c", "import psycopg"], capture_output=True
     ).returncode:
@@ -1265,8 +1268,10 @@ def test_a_shadowing_driver_copy_never_receives_the_connection(example, tmp_path
     assert result.returncode == 0, result.stderr
     code, detail, origin = json.loads(result.stdout)
     assert (code, detail) == ("PIE-R2002", "EXECUTION_DRIVER_VERSION")
-    assert Path(origin) == fake / "__init__.py"
-    assert (fake / "imported").exists() and not (fake / "connected").exists()
+    native = _dispatch.claimed("api.execution")
+    assert origin == (None if native else str(fake / "__init__.py"))
+    assert (fake / "imported").exists() is not native
+    assert not (fake / "connected").exists()
 
 
 def test_a_shadowing_binary_copy_is_refused_before_psycopg_imports_it(
@@ -1324,7 +1329,11 @@ def test_a_non_binary_psycopg_implementation_is_refused_before_the_import(
 ):
     """S01 inventory S2-f: psycopg reads PSYCOPG_IMPL when it is imported, and
     any implementation but binary would load a system libpq (the pure Python
-    one searches for it with ldconfig); the attempt is refused first."""
+    one searches for it with ldconfig); the attempt is refused first.
+
+    RG-D-L3N2-2: where api.execution runs native, psycopg is never imported
+    and its implementation choice selects nothing, so the extension connects
+    (nothing answers on port 9)."""
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", IMPL_CHILD, str(LIBRARY), str(example)],
         capture_output=True,
@@ -1334,7 +1343,16 @@ def test_a_non_binary_psycopg_implementation_is_refused_before_the_import(
         env=child_environment(PSYCOPG_IMPL=impl),
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == ["PIE-R2002", "POSTGRES_DRIVER_LIBRARY", False]
+    if _dispatch.claimed("api.execution"):
+        arrow = importlib.util.find_spec("pyarrow") is not None
+        refused = (
+            ["PIE-R2004", None]
+            if arrow
+            else ["PIE-R2001", "EXECUTION_DEPENDENCY_MISSING"]
+        )
+    else:
+        refused = ["PIE-R2002", "POSTGRES_DRIVER_LIBRARY"]
+    assert json.loads(result.stdout) == [*refused, False]
 
 
 SELECTION_CHILD = r"""
@@ -1453,28 +1471,94 @@ def test_no_other_psycopg_implementation_receives_the_connection(
     import before PSYCOPG_IMPL=binary was set, or the ctypes fallback of a
     binary that cannot be loaded, is refused before any connection value.
 
-    RG-D-L3N2-2: where api.execution runs native, the extension connects with
-    its own client and checks only PSYCOPG_IMPL and the pinned distributions,
-    whose check imports psycopg (and so a findable copy as its implementation):
-    no refusal, and the password never reaches psycopg or the copy."""
+    RG-D-L3N2-2 (PL.149): where api.execution runs native, the extension
+    checks the pinned distributions from their metadata and imports none of
+    psycopg's modules, so only the child's own import selects one; it connects
+    with its own client, and the password never reaches psycopg or the copy."""
     copy, selected = REFUSED_SELECTIONS[scenario]
     outcome, found, package = _select(
         example, tmp_path, scenario, "pietto", sentinel.port, copy=copy, src=LIBRARY
     )
     if _dispatch.claimed("api.execution"):
         arrow = importlib.util.find_spec("pyarrow") is not None
+        # Nothing answers on the sentinel's port.
         assert outcome == (
-            ["PIE-R2004", None]  # nothing answers on the sentinel's port
+            ["PIE-R2004", None]
             if arrow
             else ["PIE-R2001", "EXECUTION_DEPENDENCY_MISSING"]
         )
-        assert found == selected and (package / "imported").exists() is copy
+        imported = scenario == "imported"
+        assert found == (selected if imported else None)
+        assert (package / "imported").exists() is imported
         assert not (package / "received").exists() and sentinel.connected() is arrow
         return
     assert outcome == ["PIE-R2002", "POSTGRES_DRIVER_LIBRARY"]
     assert found == (None if scenario == "copy" else selected)
     assert (package / "imported").exists() is (scenario == "imported")
     assert not (package / "received").exists() and not sentinel.connected()
+
+
+LOUD_CHILD = r"""
+import json, sys
+src, copy, project, port = sys.argv[1:]
+sys.path[:0] = [copy, src]
+import pietto.execution as pe
+query = pe.compile_query(project, module="main.pietto", kind="table",
+    name="active_items", dialect="postgres", emission_contract="contract.json")
+handle = pe.execute(query, route="postgres_rows",
+    access=pe.PostgresAccess("127.0.0.1", int(port), "app", "reader", "pw-loud",
+        "disable"),
+    premise=pe.PostgresDeploymentPremise(schemas=("fixture", "pg_catalog")))
+try:
+    with handle:
+        pass
+except pe.AttemptFailed as error:
+    result = [error.code, error.detail]
+drivers = {"psycopg", "psycopg_binary", "psycopg_c"}
+print(json.dumps([result, sorted({n.split(".")[0] for n in sys.modules} & drivers)]))
+"""
+LOUD_PSYCOPG_C = """
+import pathlib
+pathlib.Path(__file__).with_name("imported").write_text("yes")
+raise SystemExit("a psycopg_c copy was imported")
+"""
+
+
+def test_a_findable_psycopg_c_is_never_imported(example, tmp_path, sentinel):
+    """RG-D-L3N2-2 (PL.149): a psycopg_c copy first on sys.path whose import
+    would end the interpreter. Neither build imports it, and after the attempt
+    none of psycopg, psycopg_binary and psycopg_c is loaded. Python refuses
+    the findable copy before psycopg; where api.execution runs native, the
+    extension checks only the pinned distributions' metadata and its client
+    reaches the server."""
+    package = tmp_path / "copy" / "psycopg_c"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(LOUD_PSYCOPG_C)
+
+    def attempt(port):
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", LOUD_CHILD, str(LIBRARY)]
+            + [str(package.parent), str(example), str(port)],
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+            timeout=120,
+            env=child_environment(),
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    if _dispatch.claimed("api.execution"):
+        pytest.importorskip("pyarrow", reason="the extension needs it to connect")
+        with api.PostgresStub(auth="password") as stub:
+            outcome, loaded = attempt(stub.port)
+        assert outcome == ["PIE-R2004", None]
+        assert stub.events[0] == ("startup", "reader", "app") and not stub.replied
+    else:
+        outcome, loaded = attempt(sentinel.port)
+        assert outcome == ["PIE-R2002", "POSTGRES_DRIVER_LIBRARY"]
+        assert not sentinel.connected()
+    assert loaded == [] and not (package / "imported").exists()
 
 
 @pytest.mark.parametrize("scenario", sorted(REFUSED_SELECTIONS))

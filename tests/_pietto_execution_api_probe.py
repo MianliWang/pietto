@@ -353,6 +353,8 @@ elif case == "refused":
     result["after_open"] = loaded()
     psycopg = sys.modules.get("psycopg")
     result["psycopg_file"] = getattr(psycopg, "__file__", None)
+    from pietto import _dispatch
+    result["native"] = _dispatch.claimed("api.execution")
 elif case == "rows":
     import pyarrow as pa
 
@@ -872,7 +874,8 @@ def consumer_cases(python, work, *, path=()):
     unopened execute load nothing and connect nowhere; request refusals;
     refused environment before the driver (and before PyArrow can open the
     key log); a shadowing psycopg copy; a psycopg_c copy that calls itself
-    binary, refused before psycopg is imported; the ANTLR label, the export records
+    binary, never imported (refused before psycopg is imported, or natively
+    no psycopg module is imported: RG-D-L3N2-2); the ANTLR label, the export records
     and a load under a stray dist-info in the working directory; query
     bundles, their records and refusals and explicit values; a code change
     between an export and a load. `path` puts a checkout first."""

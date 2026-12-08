@@ -461,6 +461,23 @@ def test_checkout_consumer_cases_satisfy_the_checker(checkout_facts):
     )
 
 
+def test_the_checker_accepts_the_native_driver_facts(checkout_facts):
+    """RG-D-L3N2-2 (PL.149): where api.execution runs native the shadowing
+    psycopg is found without being imported, and the psycopg_c copy is never
+    imported while the extension connects to the sentinel."""
+    facts = copy.deepcopy(checkout_facts)
+    facts["shadow"]["result"].update(native=True, psycopg_file=None)
+    facts["shadow"]["shadow_imported"] = False
+    copied = facts["psycopg_c"]
+    copied["result"].update(native=True, code="PIE-R2004", detail=None)
+    copied["result"]["after_open"] = ["pyarrow"]
+    copied["connected"] = True
+    check.check_consumer_cases(facts)
+    copied["result"]["after_open"] = ["psycopg", "psycopg_binary", "pyarrow"]
+    with pytest.raises(check.Rejected, match="^PSYCOPG_C_LOADED$"):
+        check.check_consumer_cases(facts)
+
+
 @pytest.mark.parametrize(
     "damage,reason",
     (
@@ -517,6 +534,10 @@ def test_checkout_consumer_cases_satisfy_the_checker(checkout_facts):
         ),
         (lambda f: f["psycopg_c"].update(copy_imported=True), "PSYCOPG_C_IMPORTED"),
         (lambda f: f["psycopg_c"].update(copy_received=True), "PSYCOPG_C_IMPORTED"),
+        (lambda f: f["shadow"]["result"].update(native=True), "SHADOW_NOT_IMPORTED"),
+        (lambda f: f["shadow"]["result"].pop("native"), "SHADOW"),
+        (lambda f: f["psycopg_c"]["result"].update(native=True), "PSYCOPG_C"),
+        (lambda f: f["psycopg_c"]["result"].pop("native"), "PSYCOPG_C"),
         (
             lambda f: f["identity"]["stray"]["result"]["records"].__setitem__(
                 2, "0" * 64
