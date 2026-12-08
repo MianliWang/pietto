@@ -155,9 +155,8 @@ nested past 450 levels in any selected file, leaves only the project model's
 diagnostics, without PIE-S2006, as a project is not held to that bound. The
 diagnostics that a check mode selects (PIE-S2303 for a source without a shape,
 and PIE-S2304) are not reported, as project commands take no check mode. `emit-sql --project` and the forms that only explicit modules
-admit need `schema_version = 2` or `4`, where a package module still refuses
-`collect` and `unnest` (PIE-S2801,
-[Compiling a package-root project](#compiling-a-package-root-project)).
+admit, `collect` and `unnest` included, need `schema_version = 2` or `4`
+([Compiling a package-root project](#compiling-a-package-root-project)).
 
 A legacy-flat project checks no JOIN and no `any(...)` of the current syntax.
 Each JOIN, of any kind and whatever its target, is one PIE-S2334: at its `on`,
@@ -477,9 +476,8 @@ from "package:example/model/shop.pietto" import (
 ### What is checked
 
 - The whole tree, all or nothing: every module of every package, imported or
-  not, with the forms of an explicit-module project, except `collect` and
-  `unnest`, which a package module refuses (PIE-S2801), as explain does. An
-  error in any module fails `check --project` and makes
+  not, with the forms of an explicit-module project, `collect` and `unnest`
+  included. An error in any module fails `check --project` and makes
   `emit-sql --project` BLOCKED.
 - A module's path is its package's directory, `/` and its path in the
   package, or that path alone in a package at `.`, so the layout above has
@@ -557,7 +555,6 @@ from "package:example/model/shop.pietto" import (
   `fmt --project`'s hint says to format each package module with
   `pietto fmt FILE`: formatting a module of a package that a manifest pins
   by `sha256` changes its digest, so update that pin after formatting;
-- `collect` and `unnest` in a package module (PIE-S2801);
 - emitting a dependency's tables and queries;
 - bundles, saved results and jobs, relay and R2 (`PIE-R1004`
   `PACKAGE_ROOT_ENTRY`);

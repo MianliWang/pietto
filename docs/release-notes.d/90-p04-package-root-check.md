@@ -5,8 +5,7 @@
 package is parsed once, from the bytes the package step verified, and
 checked as an explicit module under its project-relative path (the package
 directory, `/`, its asset path), which names it in `inputs`, in every
-diagnostic and in text output. Any error in any module fails the check.
-`collect` and `unnest` in a package module stay refused as `PIE-S2801`. A
+diagnostic and in text output. Any error in any module fails the check. A
 package tree that cannot be loaded is reported as `cli_errors` only, with
 `inputs: []` and exit 2, with the messages `explain --project` gives the same
 failure: a stale pin as `project_resource` and a module over the size limit

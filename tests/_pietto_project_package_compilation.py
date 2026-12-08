@@ -139,19 +139,28 @@ WITNESS_KEYS = ("deps/model/shop.pietto", "deps/model/types.pietto", "queries.pi
 # is blocked in a schema-2 project (M1 compares the bytes): MySQL's project
 # sum(Int) forms, DuckDB's Arrow route without any(...), SQLite's JOINs
 # without relationship matches or any(...), and on both a query read from a
-# query; and on every dialect a query of a source with an enum field, which
-# has no project SQL representation (PIE-B1003). A tree that checks emits
-# every other root owner VERIFIED.
+# query; on every dialect a query of a source with an enum field, which has
+# no project SQL representation (PIE-B1003); and beyond PostgreSQL the
+# nested case's Collect read and its Unnest (PIE-B1003). A tree that checks
+# emits every other root owner VERIFIED.
 BLOCKED = {
     "postgres": ("gold_badges",),
-    "mysql": ("customer_totals", "gold_badges"),
-    "duckdb": ("customers_to_invite", "big_ids", "gold_badges"),
+    "mysql": ("customer_totals", "gold_badges", "order_lists", "listed_orders"),
+    "duckdb": (
+        "customers_to_invite",
+        "big_ids",
+        "gold_badges",
+        "order_lists",
+        "listed_orders",
+    ),
     "sqlite": (
         "customer_totals",
         "customers_to_invite",
         "big_ids",
         "big_owned",
         "gold_badges",
+        "order_lists",
+        "listed_orders",
     ),
 }
 OWNERS = ("customer_totals", "customers_to_invite", "order_customers")
@@ -300,6 +309,26 @@ query big_owned:
         order_id = orders.id
         name = owner.name
 """
+_NESTED = """
+query order_lists:
+    let placed:
+        capture customers
+        from orders
+        where orders.customer_id == customers.id
+        select id, amount
+        order by id
+    from customers
+    select id, placed_orders = collect placed
+
+query listed_orders:
+    from order_lists
+    let o = unnest(order_lists.placed_orders)
+    cross join o
+    select:
+        customer_id = order_lists.id
+        order_id = o.id
+        amount = o.amount
+"""
 
 
 # Each dialect-neutral case of the corpus, a tree with the given dialect's sources.
@@ -339,6 +368,9 @@ _NEUTRAL = {
     # middle package; the dependency's shapes in the root's relationship.
     "reexport": _reexported,
     "shapes": lambda dialect: tree(dialect, queries=QUERIES + _SHAPES),
+    # Each customer's orders collected across the package edge, and the
+    # Unnest of that collection.
+    "nested": lambda dialect: tree(dialect, queries=QUERIES + _NESTED),
 }
 
 

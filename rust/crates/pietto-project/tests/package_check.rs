@@ -188,7 +188,7 @@ fn a_package_root_checks_as_its_package_tree_only_when_admitted() {
 }
 
 #[test]
-fn a_package_module_keeps_pie_s2801_and_every_module_reports_at_its_key() {
+fn a_package_modules_collect_parses_and_every_module_reports_at_its_key() {
     let project = scratch("modules");
     let nested: &[u8] = concat!(
         "shape Row:\n    id: Int\n    note: Text | None\n",
@@ -212,39 +212,13 @@ fn a_package_module_keeps_pie_s2801_and_every_module_reports_at_its_key() {
     let result = check(&mut ast, &project, ProjectAdmission::PackageRoot);
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     let paths: BTreeSet<String> = located(&result).into_iter().map(|d| d.1).collect();
-    // Parse errors of two dependencies, both at their keys, none prefixed.
+    // Parse errors of two dependencies, both at their keys, none prefixed; the module with
+    // `collect` and `unnest` parses with no diagnostic, as in an explicit-module project.
     assert_eq!(
         paths,
         BTreeSet::from(
-            [
-                "deps/a/bad.pietto",
-                "deps/b/bad.pietto",
-                "deps/c/nested.pietto",
-                "main.pietto"
-            ]
-            .map(str::to_owned)
+            ["deps/a/bad.pietto", "deps/b/bad.pietto", "main.pietto"].map(str::to_owned)
         )
-    );
-    let nested: Vec<_> = located(&result)
-        .into_iter()
-        .filter(|d| d.1 == "deps/c/nested.pietto")
-        .collect();
-    assert_eq!(
-        nested,
-        [
-            (
-                "PIE-S2801".to_owned(),
-                "deps/c/nested.pietto".to_owned(),
-                11,
-                5
-            ),
-            (
-                "PIE-S2801".to_owned(),
-                "deps/c/nested.pietto".to_owned(),
-                15,
-                18
-            ),
-        ]
     );
     let statuses: Vec<&str> = result.inputs.iter().map(|i| i.status.as_str()).collect();
     assert_eq!(statuses, ["error", "error", "parsed", "error"]);
@@ -382,31 +356,31 @@ const ITEMS: &str = "shape Item:\n    id: Int\nsource items: Item = postgres.tab
 const READ_ITEMS: &str = "    from items\n    select:\n        id\n";
 
 #[test]
-fn pie_s2801_beside_a_cross_package_import_is_the_only_diagnostic() {
+fn a_dependencys_collect_no_longer_hides_the_roots_own_error() {
     // Batch integration (lesson 78-11): the root imports a source and a def across its
     // package edge and calls the def, beside a bad import or a semantic error, while a module of
-    // the dependency uses `collect`. PIE-S2801 sits in that module's read gate, so no import
-    // binds and the semantic pass never runs (the CLI's exit 1): one diagnostic, at its K.
+    // the dependency uses `collect`. That module checks as an explicit module does, so the
+    // root's own error is the one diagnostic, at its K, as in the control without `collect`.
     let cross = "from \"package:example/model/model.pietto\" import (\n    source rows,\n    \
                  def large,\n";
     let query = ")\n\nquery big:\n    from rows\n    where large(amount)";
     let bad_import = format!("{cross}    def nope,\n{query}\n    select:\n        id\n");
     let semantic = format!("{cross}{query} and missing > 0\n    select:\n        id\n");
     let nested = format!(
-        "{ITEMS}query q:\n    let children:\n        from items\n        select:\n            id\n\
-         {READ_ITEMS}        nested = collect children\n"
+        "{ITEMS}query q:\n    let children:\n        from items\n        select:\n            id\n        \
+         order by id\n{READ_ITEMS}        nested = collect children\n"
     );
     let plain = format!("{ITEMS}query q:\n{READ_ITEMS}");
     let at =
         |code: &str, path: &str, line, column| (code.to_owned(), path.to_owned(), line, column);
     for (name, main, without) in [
         (
-            "s2801-import",
+            "collect-import",
             &bad_import,
             at("PIE-S2705", "main.pietto", 4, 9),
         ),
         (
-            "s2801-semantic",
+            "collect-semantic",
             &semantic,
             at("PIE-S2102", "main.pietto", 8, 29),
         ),
@@ -441,13 +415,11 @@ fn pie_s2801_beside_a_cross_package_import_is_the_only_diagnostic() {
                     at(&d.code, path, d.location.line, d.location.column)
                 }));
             }
-            let expected = if collect {
-                at("PIE-S2801", "deps/model/nested.pietto", 12, 18)
-            } else {
-                // The same root without `collect` in the dependency: its own error.
-                without.clone()
-            };
-            assert_eq!(reported, [expected], "{name} collect={collect}");
+            assert_eq!(
+                reported,
+                std::slice::from_ref(&without),
+                "{name} collect={collect}"
+            );
         }
     }
 }
@@ -634,18 +606,6 @@ fn a_package_root_lists_no_relation_columns_when_check_refuses_it() {
          \"pietto.toml\"}],\"diagnostics\":[],\"format\":\"pietto.project-relation-columns.v1\",\
          \"ok\":false,\"relations\":null}\n"
     );
-    // A package module with `collect`: PIE-S2801, a source error.
-    let nested = scratch("columns-collect");
-    let main = "from \"package:example/model/model.pietto\" import (\n    source rows,\n)\n\n\
-                query q:\n    let children:\n        from rows\n        select:\n            id\n    \
-                from rows\n    select:\n        id\n        nested = collect children\n";
-    tree(
-        &nested,
-        main.as_bytes(),
-        &[("model", &[("model.pietto", MODEL)])],
-    );
-    let at = ("PIE-S2801".to_owned(), "main.pietto".to_owned(), 13, 18);
-    assert_eq!(refused(&nested), (1, vec![], vec![at]));
 }
 
 // PC2.08: a root without its own `[package] sha256` is read under every trusted-read rule but
@@ -675,4 +635,89 @@ fn an_unpinned_package_root_checks_as_its_pinned_twin() {
     assert_eq!(checked(&project), pinned);
     std::fs::write(project.join("main.pietto"), [MAIN, b"\n"].concat()).unwrap();
     assert_eq!(checked(&project), pinned);
+}
+
+// `collect` and `unnest` in package modules (PC2 S4): a root or dependency module checks them,
+// and lists their columns, as an explicit module of the schema-2 twin does.
+
+/// The model's source of orders.
+const ORDERS: &str = "shape Order:\n    id: Int\n    customer_id: Int\n\n\
+source orders: Order = postgres.table(\"orders\")\n\nexport (\n    shape Order,\n    source orders,\n)\n";
+
+/// The language page's `collect` and `unnest` example over `orders`, imported from `target`.
+fn nested(target: &str) -> String {
+    format!(
+        "from \"{target}\" import (\n    source orders,\n)\n\n\
+         query customers_with_orders:\n    let recent:\n        from orders\n        select:\n            \
+         id\n        order by id\n    from orders\n    select:\n        customer_id\n        \
+         recent_orders = collect recent\n\n\
+         query expanded:\n    from customers_with_orders\n    \
+         let o = unnest(customers_with_orders.recent_orders)\n    cross join o\n    select:\n        \
+         customer_id\n"
+    )
+}
+
+/// Every diagnostic of `project`'s check, the semantic pass's after the parse-only check's.
+fn checked(project: &Path) -> Vec<(String, String, i64, i64)> {
+    let mut ast = Ast::new();
+    let result = check(&mut ast, project, ProjectAdmission::PackageRoot);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let mut reported = located(&result);
+    if result.ok() {
+        let (diagnostics, _, _) = check_project_semantics(&mut ast, &result);
+        reported.extend(diagnostics.iter().map(|d| {
+            let path = d.location.path.as_ref().and_then(PyStr::as_str);
+            (
+                d.code.clone(),
+                path.unwrap_or_default().to_owned(),
+                d.location.line,
+                d.location.column,
+            )
+        }));
+    }
+    reported
+}
+
+#[test]
+fn collect_and_unnest_in_root_and_dependency_modules_check_as_in_schema_2() {
+    let root = nested("package:example/model/orders.pietto");
+    let dependency = nested("orders.pietto");
+    // The same dependency module with a collected let that has no `order by`: PIE-S2804 there.
+    let unordered = dependency.replace("        order by id\n", "");
+    let collection = r#"{"name":"recent_orders","nullability":"non_null","type":{"element":[{"name":"id","nullability":"non_null","type":{"kind":"builtin","name":"Int"}}],"kind":"collection","name":null}}"#;
+    for (name, module, expected) in [
+        ("nested", &dependency, vec![]),
+        (
+            "unordered",
+            &unordered,
+            vec![(
+                "PIE-S2804".to_owned(),
+                "deps/model/nested.pietto".to_owned(),
+                13,
+                25,
+            )],
+        ),
+    ] {
+        let model: &[(&str, &str)] = &[("orders.pietto", ORDERS), ("nested.pietto", module)];
+        let project = scratch(&format!("collect-{name}"));
+        let assets: Vec<(&str, &[u8])> = model.iter().map(|(a, t)| (*a, t.as_bytes())).collect();
+        tree(&project, root.as_bytes(), &[("model", &assets)]);
+        let schema2 = scratch(&format!("collect-{name}-twin"));
+        twin(&schema2, &root, model);
+        let reported = checked(&project);
+        assert_eq!(reported, expected, "{name}");
+        assert_eq!(checked(&schema2), reported, "{name}");
+        if !expected.is_empty() {
+            continue;
+        }
+        // The root's queries list their columns, the collection column too, as in the twin.
+        let listed = build_project_relation_columns(&project);
+        let text = listing(&listed);
+        assert!(listed.exit_code == 0 && text.contains(collection), "{text}");
+        let all = build_project_relation_columns(&schema2);
+        let (twin_root, _): (Vec<_>, Vec<_>) = (all.relations.iter().flatten().cloned())
+            .partition(|r| r.module.as_str() == Some("main.pietto"));
+        assert_eq!(listed.relations.as_ref(), Some(&twin_root));
+        assert_eq!(twin_root.len(), 2);
+    }
 }

@@ -19,9 +19,7 @@ use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::{
     Ast, Definition, FunctionDef, Id, ModuleDeclarationKind, ModuleStatement, Script, Span,
 };
-use pietto_ast::syntax_admission::{
-    nested_relation_syntax_diagnostics, source_order, unadmitted_syntax_diagnostics,
-};
+use pietto_ast::syntax_admission::{source_order, unadmitted_syntax_diagnostics};
 use pietto_diag::errors::{
     Diagnostic, PIPE_HINT, Severity, SourceLocation, StrOrPath as DiagStrOrPath,
     with_unjoined_pipe_hints,
@@ -2284,16 +2282,8 @@ pub fn _read_selected_input(
         );
         any_trace = Some(trace);
     }
-    let mut gate =
+    let gate =
         unadmitted_syntax_diagnostics(ast, script, explicit_modules, false, &SemanticHooksImpl);
-    if let _InputSource::Verified(_) = source {
-        // A package module keeps PIE-S2801 at `collect` and `unnest`, as explain reads it
-        // (PC.02 (3) (v)); first, as outside an EXPLICIT_MODULES project.
-        gate = nested_relation_syntax_diagnostics(ast, script)
-            .into_iter()
-            .chain(gate)
-            .collect();
-    }
     _Read::Input(_ReadInput {
         entry: Arc::clone(selected_input),
         trusted_source,

@@ -384,8 +384,7 @@ emission selects one table or query, one dialect and an emission contract.
 LEGACY_FLAT and PACKAGE_ROOT `explain --project` keep their existing narrower
 availability; modern spelling does not widen those project modes. A
 package-root project's `check --project` and `emit-sql --project` check
-package modules as explicit modules, except `collect` and `unnest`
-(PIE-S2801). Single-file commands refuse the
+package modules as explicit modules, `collect` and `unnest` included. Single-file commands refuse the
 project-only forms with an ERROR: PIE-S2334 for DISTINCT and set operations
 (at the FROM or JOIN for a set-operation input), PIE-S2345 to PIE-S2352 for
 relation lets, header parameters, VALUES bodies, relation reads, `capture`
@@ -2744,9 +2743,9 @@ which includes the package modules that `check --project` and
 `emit-sql --project` compile in a package-root project.
 PACKAGE_ROOT `explain --project` does not read relation bodies, so a package
 module using these forms can be explained; that does not make its relations
-available. The nested-relation spellings below are the exception: a package
-module that uses them is refused with PIE-S2801, by `explain --project`,
-`check --project` and `emit-sql --project` alike.
+available. The nested-relation spellings below are the exception:
+`explain --project` refuses a package module that uses them with PIE-S2801,
+while `check --project` and `emit-sql --project` check them.
 
 ### Nested relations: `collect` and `unnest`
 
@@ -3059,8 +3058,10 @@ query, and read it with `from` in another that does the rest.
 
 A project checks Collect reads and Unnest lets; `emit-sql --project` reports
 PIE-B1003 for them until their lowering is admitted on the selected target.
-Single files, LEGACY_FLAT projects and package modules refuse both spellings
-with PIE-S2801, which says how to make a `schema_version = 2` project.
+A package-root project's modules are checked as a project's, root and
+dependency alike, by `check --project` and `emit-sql --project`. Single
+files, LEGACY_FLAT projects and PACKAGE_ROOT `explain --project` refuse both
+spellings with PIE-S2801, which says how to make a `schema_version = 2` project.
 
 On PostgreSQL, `emit-sql --project` writes each Collect read of the selected
 table or query as one LEFT JOIN LATERAL aggregate: a count column with the

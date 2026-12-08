@@ -1349,14 +1349,14 @@ def test_project_check_reports_parse_errors_of_every_package_at_their_keys(
     )
 
 
-def test_pie_s2801_beside_a_cross_package_import_is_the_only_diagnostic(
+def test_a_dependency_modules_collect_no_longer_hides_the_roots_own_error(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # A dependency module uses `collect` while the root imports a source and
     # a def across its package edge, calls the def and imports a name the
-    # dependency lacks: PIE-S2801 stops the check before any import binds;
-    # explain --project, and emit-sql --project, which reads the same check,
-    # report the same diagnostic.
+    # dependency lacks: that module checks as an explicit module does, so
+    # check --project, and emit-sql --project, which reads the same check,
+    # report only the root's own PIE-S2705.
     root = tmp_path / "project"
     root.mkdir()
     model = (
@@ -1369,8 +1369,8 @@ def test_pie_s2801_beside_a_cross_package_import_is_the_only_diagnostic(
         "shape Item:\n    id: Int\n"
         'source items: Item = postgres.table("items")\n'
         "query q:\n    let children:\n        from items\n        select:\n"
-        "            id\n    from items\n    select:\n        id\n"
-        "        nested = collect children\n"
+        "            id\n        order by id\n    from items\n    select:\n"
+        "        id\n        nested = collect children\n"
     )
     main = (
         'from "package:example/model/model.pietto" import (\n'
@@ -1390,8 +1390,6 @@ def test_pie_s2801_beside_a_cross_package_import_is_the_only_diagnostic(
     (root / "contract.json").write_text('{"format":"pietto.emission-contract.v1"}')
 
     json_code, document, text_code, out, err = _package_check(root, capsys)
-    explain_code = cli.main(["explain", "--project", str(root), "--format", "json"])
-    explained = json.loads(capsys.readouterr().out)
     emit_code = cli.main(
         [
             "emit-sql",
@@ -1408,7 +1406,7 @@ def test_pie_s2801_beside_a_cross_package_import_is_the_only_diagnostic(
     )
     emitted = json.loads(capsys.readouterr().out)
 
-    assert json_code == text_code == explain_code == emit_code == 1
+    assert json_code == text_code == emit_code == 1
     assert document["cli_errors"] == []
     (diagnostic,) = document["diagnostics"]
     location = diagnostic["location"]
@@ -1417,29 +1415,9 @@ def test_pie_s2801_beside_a_cross_package_import_is_the_only_diagnostic(
         location["path"],
         location["line"],
         location["column"],
-    ) == (
-        "PIE-S2801",
-        "deps/model/nested.pietto",
-        12,
-        18,
-    )
+    ) == ("PIE-S2705", "main.pietto", 4, 9)
     message = diagnostic["message"]
-    assert (out, err) == (
-        "",
-        f"deps/model/nested.pietto:12:18 PIE-S2801 error: {message}\n",
-    )
-    assert explained["diagnostics"] == [
-        {
-            "code": "PIE-S2801",
-            "severity": "error",
-            "message": f"In dependency package example/model@1.0.0: {message}",
-            "location": {
-                **location,
-                "path": {"kind": "package_relative", "value": "nested.pietto"},
-            },
-            "suggestion": diagnostic["suggestion"],
-        }
-    ]
+    assert (out, err) == ("", f"main.pietto:4:9 PIE-S2705 error: {message}\n")
     assert (emitted["status"], emitted["items"], emitted["failure"]["diagnostics"]) == (
         "BLOCKED",
         [],
