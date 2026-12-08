@@ -50,7 +50,7 @@ from pietto import _dispatch
 from pietto._project.project_compiled_loading import semantic_build_identity
 for call in (
     _dispatch.implementation,
-    lambda: _dispatch.claimed("api.cli"),
+    lambda: _dispatch.claimed("no.such.key"),
     semantic_build_identity,
 ):
     try:
@@ -99,7 +99,7 @@ def test_the_installed_artifact_names_its_implementation_and_its_claimed_keys():
         for row in csv.reader(record.splitlines())
         if row and row[0].startswith("pietto/_native.")
     )
-    assert not _dispatch.claimed("api.cli")
+    assert not _dispatch.claimed("no.such.key")
     if _dispatch.implementation() == "python":
         assert native == [] and find_spec("pietto._native") is None
         return
@@ -264,8 +264,9 @@ def test_each_claimed_key_runs_the_installed_implementation(tmp_path, monkeypatc
     conversion's batch check), runs native on a native install and Python on a
     pure one: no claimed key falls back (the activity witness)."""
     entries = _entries(tmp_path)
+    # Every CLI entry parses its argv: api.cli's witness.
     public = {
-        *("api.compiler", "api.lsp", "api.execution", "api.interop"),
+        *("api.cli", "api.compiler", "api.lsp", "api.execution", "api.interop"),
         "project.emit.bundle",
     }
     assert ROUTES <= {*entries, *public}, "a claimed key has no witness"
