@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+# Imported before a test stubs open_workspace, which this binds by name on import.
+from pietto._project import project_job_runtime  # noqa: F401
 import pietto.execution as execution
 from pietto._project import project_job_workspace as private_workspace
 import _pietto_execution_jobs_probe as workspace_probe
