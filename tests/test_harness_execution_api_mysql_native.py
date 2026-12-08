@@ -76,6 +76,7 @@ def report():
                     "traceparent": False,
                     "tls": "TLSv1.3",
                     "auth": "caching_sha2_password",
+                    "user": "pietto_query",
                 },
                 {
                     "kind": "control",
@@ -85,6 +86,7 @@ def report():
                     "traceparent": False,
                     "tls": "TLSv1.3",
                     "auth": "caching_sha2_password",
+                    "user": "pietto_query",
                 },
             ],
             "packets": {
@@ -103,7 +105,7 @@ def report():
                     },
                 ],
                 "query": [{"traceparent": False}],
-                "query_attrs": [[]],
+                "query_attrs": [0],
                 "prepare": True,
                 "execute": True,
                 "control": True,
@@ -136,8 +138,9 @@ def report():
                     "session": 1,
                     "event": "statement/sql/select",
                     "sql_sha256": "b" * 64,
-                    "native_statement": "NativeStatement",
+                    "native_statement": "COM_STMT_EXECUTE",
                     "purpose": "query",
+                    "isolation": "SERIALIZABLE",
                     "server": {
                         "current_rows": 1,
                         "statement_event": "statement/com/Execute",
@@ -167,8 +170,9 @@ def report():
                     "session": 2,
                     "event": "statement/sql/select",
                     "sql_sha256": "b" * 64,
-                    "native_statement": "NativeStatement",
+                    "native_statement": "COM_STMT_EXECUTE",
                     "purpose": "query",
+                    "isolation": "SERIALIZABLE",
                     "server": {
                         "current_rows": 1,
                         "statement_event": "statement/com/Execute",
@@ -204,6 +208,37 @@ def test_checker_preserves_a_server_statement_timeout(report):
         control_kill=False,
     )
     assert native.check(report) == {"family": "mysql-native", "verdict": "ACCEPTED"}
+
+
+def test_relay_reads_wire_facts_without_auth_data():
+    flags = (
+        native.CLIENT_CONNECT_WITH_DB
+        | native.CLIENT_SECURE_CONNECTION
+        | native.CLIENT_PLUGIN_AUTH
+        | native.CLIENT_QUERY_ATTRIBUTES
+    )
+    response = (
+        flags.to_bytes(4, "little")
+        + bytes(28)
+        + b"pietto_query\0\x02ab"
+        + b"phase66\0caching_sha2_password\0"
+    )
+    assert native._handshake_facts(response) == {
+        "client_flags": flags,
+        "user": "pietto_query",
+        "plugin": "caching_sha2_password",
+        "connect_args": False,
+        "attribute_encoding": False,
+        "traceparent": False,
+    }
+    kill = native._command_facts(b"\x03\x00\x01KILL QUERY 42", flags, {})
+    assert (kill["attrs"], kill["kill"]) == (0, 42)
+    execute = b"\x17\x07\x00\x00\x00\x08\x01\x00\x00\x00\x02"
+    facts = native._command_facts(execute, flags, {7: ("c" * 64, 1)})
+    assert (facts["attrs"], facts["sql_sha256"]) == (1, "c" * 64)
+    buffer = bytearray(b"\x01\x00\x00\x00\x0e\x02\x00")
+    assert list(native._frames(buffer)) == [(0, b"\x0e")]
+    assert buffer == b"\x02\x00"
 
 
 def test_terminal_readiness_has_a_bounded_wait():
@@ -273,7 +308,7 @@ def test_preterminal_checker_refuses_a_failed_worker_outcome(report):
             "PACKETS",
         ),
         (
-            lambda r: r["profile"]["packets"].update(query_attrs=[["traceparent"]]),
+            lambda r: r["profile"]["packets"].update(query_attrs=[1]),
             "PACKETS",
         ),
         (

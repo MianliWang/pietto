@@ -1,7 +1,10 @@
 """One explicit installed public MySQL witness; imports acquire nothing.
 
 Only campaign opens Docker. Pytest exercises the literal checker, so an
-offline fixture cannot become evidence for the native route.
+offline fixture cannot become evidence for the native route. The worker uses
+only public entries of the installed wheel, so the same witness holds for the
+Python and the native driver: the wire facts come from a TLS relay between the
+worker and the server, the session facts from the server.
 """
 
 from __future__ import annotations
@@ -11,13 +14,24 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import select
+import socket
 import ssl
 import subprocess
+import threading
 import time
 from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[1]
-FORMAT = "pietto.execution-api-mysql-native.v1"
+FORMAT = "pietto.execution-api-mysql-native.v2"
+CLIENT_CONNECT_WITH_DB = 1 << 3
+CLIENT_SSL = 1 << 11
+CLIENT_SECURE_CONNECTION = 1 << 15
+CLIENT_PLUGIN_AUTH = 1 << 19
+CLIENT_CONNECT_ATTRS = 1 << 20
+CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA = 1 << 21
+CLIENT_QUERY_ATTRIBUTES = 1 << 27
+COM_QUERY, COM_STMT_PREPARE, COM_STMT_EXECUTE = 0x03, 0x16, 0x17
 ROWS = [[1, None], [1, None]]
 OTEL_WHEELS = (
     "opentelemetry_api-1.33.1-py3-none-any.whl",
@@ -162,6 +176,7 @@ def check(report: Any) -> dict[str, str]:
         )
         need(
             session.get("auth") == "caching_sha2_password"
+            and session.get("user") == "pietto_query"
             and session.get("tls") in ("TLSv1.2", "TLSv1.3"),
             "CONNECTION_PROFILE",
         )
@@ -182,7 +197,7 @@ def check(report: Any) -> dict[str, str]:
         and all(item.get("traceparent") is False for item in query)
         and type(query_attrs) is list
         and bool(query_attrs)
-        and all(item in (None, []) for item in query_attrs)
+        and all(type(item) is int and item == 0 for item in query_attrs)
         and packets.get("prepare") is True
         and packets.get("execute") is True
         and packets.get("control") is True,
@@ -255,8 +270,9 @@ def check(report: Any) -> dict[str, str]:
             and type(blocked.get("event")) is str
             and type(blocked.get("sql_sha256")) is str
             and re.fullmatch(r"[0-9a-f]{64}", blocked["sql_sha256"]) is not None
-            and blocked.get("native_statement") == "NativeStatement"
-            and blocked.get("purpose") == "query",
+            and blocked.get("native_statement") == "COM_STMT_EXECUTE"
+            and blocked.get("purpose") == "query"
+            and blocked.get("isolation") == "SERIALIZABLE",
             name.upper() + "_BLOCKED",
         )
         server = document(blocked.get("server"), name.upper() + "_SERVER")
@@ -287,38 +303,13 @@ def check(report: Any) -> dict[str, str]:
 
 
 WORKER = r"""
-import hashlib, importlib.metadata, json, platform, sys, threading, time
+import hashlib, importlib.metadata, json, platform, sys, threading
 from pathlib import Path
 config=json.loads(sys.stdin.readline())
-sys.path.insert(0,config["tests"])
-from _pietto_execution_deployment_probe import Calls
 import pietto.execution as pe
 import pyarrow as pa
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
-
-class WitnessCalls(Calls):
- def __init__(self,owner):
-  super().__init__(owner); self.handshake=[]; self.query=[]
- def observe(self,frame,event,result):
-  super().observe(frame,event,result)
-  if event!="return" or frame.f_code.co_filename not in self.files:return
-  local,name=frame.f_locals,frame.f_code.co_name
-  connection=local.get("self")
-  if name=="make_auth":
-   from mysql.connector.constants import ClientFlag
-   flags=local.get("client_flags")
-   if type(flags) is int:
-    data=bytes(result[0])
-    self.handshake.append({"client_flags":flags,
-      "connect_args":bool(flags&ClientFlag.CONNECT_ARGS),
-      "attribute_encoding":bool(flags&ClientFlag.CONNECT_ARGS),
-      "traceparent":b"traceparent" in data})
-  elif name=="_send_cmd" and any(connection is c for c in self.owner._connections):
-   data=local.get("packet") or local.get("argument")
-   if isinstance(data,(bytes,bytearray)):
-    self.query.append({"session":connection.connection_id,"command":local.get("command"),
-      "bytes":len(data),"traceparent":b"traceparent" in bytes(data)})
 
 def outcome(handle):
  value=handle.outcome
@@ -326,56 +317,31 @@ def outcome(handle):
   "delivery":value.delivery,"cleanup":value.cleanup,"remote":value.remote_source_use_end,
   "rows":value.rows,"batches":value.batches,"deadline_expired":value.deadline_expired}
 
-def attributes(owner,observer):
- data,control=owner._owned_connection,owner._owned_control_connection
- ids={"data":data.connection_id,"control":control.connection_id}
- cursor=control.cursor(read_timeout=10,write_timeout=2)
- try:
-  cursor.execute("SELECT PROCESSLIST_ID,ATTR_NAME,ATTR_VALUE FROM performance_schema.session_connect_attrs WHERE PROCESSLIST_ID IN (%s,%s) ORDER BY PROCESSLIST_ID,ORDINAL_POSITION",tuple(ids.values()))
-  found={value:[] for value in ids.values()}
-  for process_id,name,value in cursor.fetchall():found[process_id].append([name,value])
- finally:cursor.close()
- from mysql.connector.constants import ClientFlag
- profiles={kind:(connection._socket.sock.version(),connection._authenticator._auth_strategy.name,
-  bool(connection._client_flags&ClientFlag.CONNECT_ARGS),connection.otel_context_propagation)
-  for kind,connection in (("data",data),("control",control))}
- events=[item["value"].get("query_attrs") for item in observer.events if item["event"]=="make_stmt_execute.call"]
- names={item["event"] for item in observer.events}
- return {"sessions":[{"kind":kind,"attrs":found[session],"connect_args":connect_args,
-   "otel":otel,"traceparent":any(item["traceparent"] for item in observer.handshake+observer.query),
-   "tls":tls,"auth":auth} for kind,session in ids.items() for tls,auth,connect_args,otel in [profiles[kind]]],
-  "packets":{"handshake":observer.handshake,"query":observer.query,"query_attrs":events,
-   "prepare":"cmd_stmt_prepare.call" in names,"execute":"make_stmt_execute.call" in names,
-   "control":"cmd_query.call" in names}}
-
 def query():
  return pe.compile_query(config["project"],module="main.pietto",kind=config.get("kind","table"),name="result",
   dialect="mysql",emission_contract="contract.json")
+def sql_sha256(item):
+ return hashlib.sha256(json.loads(item.emission)["sql"].encode()).hexdigest()
 access=pe.MySQLAccess("localhost",config["port"],"phase66","pietto_query",config["password"],config["ca"],"pietto_query@%")
 premise=pe.MySQLDeploymentPremise(schemas=("phase66",))
 def attempt(item,observe=False,limits=None):
  handle=pe.execute(item,route="mysql_rows",access=access,premise=premise,limits=limits or pe.ExecutionLimits(batch_rows=1,seconds=5))
- rows=[]; schema=None; profile=None
- observer=WitnessCalls(handle._owner) if observe else None
+ rows=[]; schema=None
  try:
-  if observer is None:
-   with handle:
-    for batch in handle:
-     with batch:rows.extend(pa.record_batch(batch).to_pylist())
-  else:
-   with observer:
-    with handle:
-     while True:
-      try:batch=next(handle)
-      except StopIteration:break
-      with batch:
-       if schema is None:schema=[[f.name,str(f.type),f.nullable] for f in pa.record_batch(batch).schema]
-       rows.extend(pa.record_batch(batch).to_pylist())
-      if profile is None:profile=attributes(handle._owner,observer)
+  with handle:
+   for batch in handle:
+    with batch:
+     record=pa.record_batch(batch)
+     if observe and schema is None:
+      schema=[[f.name,str(f.type),f.nullable] for f in record.schema]
+      # The parent reads the open sessions on the server and the relay.
+      print(json.dumps({"first_batch":True}),flush=True)
+      if sys.stdin.readline().strip()!="go":raise RuntimeError("FIRST_BATCH_GO")
+     rows.extend(record.to_pylist())
  except pe.AttemptFailed:pass
  value=outcome(handle); value["rows"]=[[r["left_id"],r["right_key"]] for r in rows]
  if schema is not None:value["schema"]=schema
- return value,profile
+ return value
 
 def terminal(item,kind):
  handle=pe.execute(item,route="mysql_rows",access=access,premise=premise,
@@ -388,20 +354,10 @@ def terminal(item,kind):
    received.update(code=error.code,detail=error.detail)
   finally:done.set()
  with handle:
-  print(json.dumps({"open_ready":{"session":handle._owner.session_id}}),flush=True)
+  print(json.dumps({"open_ready":{"query_sql_sha256":sql_sha256(item)}}),flush=True)
   if sys.stdin.readline().strip()!="go":raise RuntimeError("TERMINAL_GO")
   thread=threading.Thread(target=consume,name="pietto-s06-public-terminal")
   thread.start()
-  until=time.monotonic()+10
-  while handle._owner._statement is None and time.monotonic()<until:time.sleep(.01)
-  active=handle._owner._statement
-  if active is None:raise RuntimeError("SUBMITTED_STATEMENT_NOT_OBSERVED")
-  while handle._owner._active is not active and time.monotonic()<until:time.sleep(.01)
-  if handle._owner._active is not active:raise RuntimeError("ACTIVE_STATEMENT_NOT_OBSERVED")
-  print(json.dumps({"active_ready":{"session":handle._owner.session_id,
-   "native_statement":type(active).__name__,"purpose":active.purpose,
-   "isolation":handle._owner.request.isolation,
-   "sql_sha256":hashlib.sha256(active.sql).hexdigest()}}),flush=True)
   if sys.stdin.readline().strip()!=kind:raise RuntimeError("TERMINAL_GATE")
   if kind=="cancel":received["receipt"]=handle.cancel()
   if not done.wait(20):raise RuntimeError("TERMINAL_THREAD")
@@ -409,8 +365,7 @@ def terminal(item,kind):
  value=outcome(handle); late=value.copy(); late_result=handle.cancel(); late_unchanged=(late_result is None and outcome(handle)==late); actual=handle.outcome; primary=actual.primary
  value.update(cancel={"requested":actual.cancel_requested,"sent":actual.cancel_sent,"observed":actual.cancel_observed},
   primary=None if primary is None else [primary.code,primary.detail,primary.phase],
-  error=received,consumer_thread_joined=not thread.is_alive(),
-  control_kill="kill_query_send_returned" in [event[0] for event in handle._owner.control_events],late_unchanged=late_unchanged)
+  error=received,consumer_thread_joined=not thread.is_alive(),late_unchanged=late_unchanged)
  return value
 
 provider=TracerProvider();trace.set_tracer_provider(provider)
@@ -418,15 +373,15 @@ with trace.get_tracer("pietto.s06.witness").start_as_current_span("mysql-public"
  if not span.is_recording():raise RuntimeError("OTEL_NOT_RECORDING")
  q=query()
  if config["case"]=="empty":
-  result={"empty":attempt(q)[0]}
+  result={"empty":attempt(q)}
  elif config["case"]=="terminal":
   result={"terminal":terminal(q,config["terminal"])}
  else:
-  rows,profile=attempt(q,True)
+  rows=attempt(q,True)
   bundle=pe.export_bundle(q)
   bundled=pe.load_bundle(bundle.payload,expected_pin=bundle.pin,accepted_producer=bundle.producer,accepted_compatibility=bundle.compatibility)
-  loaded,_=attempt(bundled)
-  result={"rows":rows,"bundle":loaded,"schema":{"schema":rows.get("schema")},"profile":profile,
+  loaded=attempt(bundled)
+  result={"rows":rows,"bundle":loaded,"schema":{"schema":rows.get("schema")},"query_sql_sha256":sql_sha256(q),
    "factory":{"origin":q.origin,"module":q.module,"kind":q.kind,"name":q.name,"dialect":q.dialect}}
 result["telemetry"]={"versions":{name:importlib.metadata.version(name) for name in ("opentelemetry-api","opentelemetry-sdk","wrapt")},
  "recording":True,"exporters":[],"selected_wheel":config["selected_wheel"]}
@@ -1003,24 +958,301 @@ query result:
     return project
 
 
-def _worker(python: Path, directory: Path, config: dict[str, Any]) -> dict[str, Any]:
+def _lenenc(data: bytes, offset: int) -> tuple[int, int]:
+    """A length-encoded integer at `offset`: its value and the next offset."""
+    first = data[offset]
+    if first < 0xFB:
+        return first, offset + 1
+    width = {0xFC: 2, 0xFD: 3, 0xFE: 8}[first]
+    return int.from_bytes(data[offset + 1 : offset + 1 + width], "little"), (
+        offset + 1 + width
+    )
+
+
+def _handshake_facts(payload: bytes) -> dict[str, Any]:
+    """HandshakeResponse41's flags, user and plugin; never the auth data."""
+    flags = int.from_bytes(payload[:4], "little")
+    end = payload.index(b"\0", 32)
+    user = payload[32:end].decode()
+    offset = end + 1
+    if flags & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA:
+        size, offset = _lenenc(payload, offset)
+        offset += size
+    elif flags & CLIENT_SECURE_CONNECTION:
+        offset += 1 + payload[offset]
+    else:
+        offset = payload.index(b"\0", offset) + 1
+    if flags & CLIENT_CONNECT_WITH_DB:
+        offset = payload.index(b"\0", offset) + 1
+    plugin = None
+    if flags & CLIENT_PLUGIN_AUTH:
+        end = payload.index(b"\0", offset)
+        plugin, offset = payload[offset:end].decode(), end + 1
+    return {
+        "client_flags": flags,
+        "user": user,
+        "plugin": plugin,
+        "connect_args": bool(flags & CLIENT_CONNECT_ATTRS),
+        "attribute_encoding": bool(flags & CLIENT_CONNECT_ATTRS),
+        "traceparent": b"traceparent" in payload,
+    }
+
+
+def _command_facts(
+    payload: bytes, flags: int, statements: dict[int, tuple[str, int]]
+) -> dict[str, Any]:
+    """One client command: its byte, size, query attributes and statement digest."""
+    command = payload[0]
+    item: dict[str, Any] = {
+        "command": command,
+        "bytes": len(payload),
+        "traceparent": b"traceparent" in payload,
+    }
+    if command == COM_QUERY:
+        text: bytes | None = payload[1:]
+        item["attrs"] = 0
+        if flags & CLIENT_QUERY_ATTRIBUTES:
+            item["attrs"], offset = _lenenc(payload, 1)
+            _sets, offset = _lenenc(payload, offset)
+            text = payload[offset:] if item["attrs"] == 0 else None
+        if text is not None and re.fullmatch(rb"KILL QUERY [0-9]+", text):
+            item["kill"] = int(text[11:])
+    elif command == COM_STMT_PREPARE:
+        item["sql_sha256"] = hashlib.sha256(payload[1:]).hexdigest()
+    elif command == COM_STMT_EXECUTE:
+        statement = int.from_bytes(payload[1:5], "little")
+        digest, parameters = statements.get(statement, (None, 0))
+        item["sql_sha256"] = digest
+        item["attrs"] = 0
+        if flags & CLIENT_QUERY_ATTRIBUTES and payload[5] & 0x08:
+            item["attrs"] = _lenenc(payload, 10)[0] - parameters
+    return item
+
+
+def _frames(buffer: bytearray):
+    """Complete packets taken off the front of `buffer` as (sequence, payload)."""
+    while len(buffer) >= 4:
+        size = int.from_bytes(buffer[:3], "little")
+        if len(buffer) < 4 + size:
+            return
+        sequence, payload = buffer[3], bytes(buffer[4 : 4 + size])
+        del buffer[: 4 + size]
+        yield sequence, payload
+
+
+def _exactly(sock: socket.socket, size: int) -> bytes:
+    data = b""
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise ConnectionError("RELAY_EOF")
+        data += chunk
+    return data
+
+
+def _plain_packet(sock: socket.socket) -> bytes:
+    header = _exactly(sock, 4)
+    return header + _exactly(sock, int.from_bytes(header[:3], "little"))
+
+
+def _send(sock: ssl.SSLSocket, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        try:
+            sent = sock.send(view)
+        except (ssl.SSLWantWriteError, ssl.SSLWantReadError, BlockingIOError):
+            select.select([], [sock], [], 5)
+            continue
+        view = view[sent:]
+
+
+class _Relay:
+    """A TLS relay between the worker and the server that records packet facts.
+
+    It presents the server's own certificate (same CA, same SANs), so a client
+    that verifies the server verifies the relay; it verifies the server in turn.
+    It records command bytes, flags, sizes and SQL digests, never payload text,
+    auth data or secrets.
+    """
+
+    def __init__(self, upstream: int, tls: Path, ca: Path):
+        self.upstream = upstream
+        self.downstream = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.downstream.load_cert_chain(tls / "server-cert.pem", tls / "server-key.pem")
+        self.upstream_context = ssl.create_default_context(cafile=str(ca))
+        # The probe's one-day CA issues no key identifiers, as for the clients.
+        self.upstream_context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.lock = threading.Lock()
+        self.sessions: list[dict[str, Any]] = []
+        self.sockets: list[socket.socket] = []
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return json.loads(json.dumps(self.sessions))
+
+    def close(self) -> None:
+        self.listener.close()
+        with self.lock:
+            for sock in self.sockets:
+                sock.close()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                client, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._session, args=(client,), daemon=True).start()
+
+    def _session(self, client: socket.socket) -> None:
+        record: dict[str, Any] = {"session": None, "commands": [], "end": None}
+        owned = [client]
+        with self.lock:
+            self.sessions.append(record)
+            self.sockets.append(client)
+        try:
+            server = socket.create_connection(("127.0.0.1", self.upstream), timeout=30)
+            owned.append(server)
+            client.settimeout(30)
+            greeting = _plain_packet(server)
+            end = greeting.index(b"\0", 5)
+            with self.lock:
+                self.sockets.append(server)
+                record["session"] = int.from_bytes(
+                    greeting[end + 1 : end + 5], "little"
+                )
+            client.sendall(greeting)
+            request = _plain_packet(client)
+            if not int.from_bytes(request[4:8], "little") & CLIENT_SSL:
+                raise ValueError("RELAY_PLAINTEXT")
+            server.sendall(request)
+            upstream = self.upstream_context.wrap_socket(
+                server, server_hostname="localhost"
+            )
+            owned.append(upstream)
+            downstream = self.downstream.wrap_socket(client, server_side=True)
+            owned.append(downstream)
+            with self.lock:
+                self.sockets += [upstream, downstream]
+            buffer = bytearray()
+            frames: list[tuple[int, bytes]] = []
+            while not frames:
+                chunk = downstream.recv(65536)
+                if not chunk:
+                    raise ConnectionError("RELAY_EOF")
+                buffer += chunk
+                frames = list(_frames(buffer))
+            if len(frames) != 1 or buffer:
+                raise ValueError("RELAY_PIPELINED")
+            sequence, response = frames[0]
+            facts = _handshake_facts(response)
+            with self.lock:
+                record.update(facts, tls=downstream.version(), auth_switch=None)
+            upstream.sendall(
+                len(response).to_bytes(3, "little") + bytes([sequence]) + response
+            )
+            self._pump(record, facts["client_flags"], downstream, upstream, buffer)
+        except BaseException as error:
+            with self.lock:
+                record["end"] = type(error).__name__
+        finally:
+            for sock in owned:
+                sock.close()
+
+    def _pump(self, record, flags, downstream, upstream, client_buffer) -> None:
+        peer = {downstream: upstream, upstream: downstream}
+        buffers = {downstream: client_buffer, upstream: bytearray()}
+        statements: dict[int, tuple[str, int]] = {}
+        pending: list[str] = []
+        authenticated = False
+        for sock in peer:
+            sock.setblocking(False)
+        while True:
+            readable, _, _ = select.select(list(peer), [], [], 300)
+            for sock in readable:
+                while True:
+                    try:
+                        data = sock.recv(65536)
+                    except (ssl.SSLWantReadError, BlockingIOError):
+                        break
+                    except (ssl.SSLZeroReturnError, ConnectionError):
+                        data = b""
+                    if not data:
+                        with self.lock:
+                            record["end"] = "client" if sock is downstream else "server"
+                        return
+                    _send(peer[sock], data)
+                    buffers[sock] += data
+                    for sequence, payload in _frames(buffers[sock]):
+                        with self.lock:
+                            if sock is upstream:
+                                if not authenticated and payload[:1] == b"\xfe":
+                                    record["auth_switch"] = (
+                                        payload[1:].split(b"\0")[0].decode()
+                                    )
+                                elif not authenticated and payload[:1] == b"\x00":
+                                    authenticated = True
+                                elif pending and sequence == 1:
+                                    digest = pending.pop(0)
+                                    if payload[:1] == b"\x00" and len(payload) >= 9:
+                                        statements[
+                                            int.from_bytes(payload[1:5], "little")
+                                        ] = (
+                                            digest,
+                                            int.from_bytes(payload[7:9], "little"),
+                                        )
+                            elif sequence == 0 and authenticated and payload:
+                                item = _command_facts(payload, flags, statements)
+                                record["commands"].append(item)
+                                if item["command"] == COM_STMT_PREPARE:
+                                    pending.append(item["sql_sha256"])
+
+
+def _worker(
+    python: Path, directory: Path, config: dict[str, Any], resource, pause=None
+) -> dict[str, Any]:
+    """One public worker; `pause` runs while its first observed batch is open."""
     from _pietto_target_conformance_resources import clean_environment
 
+    process = subprocess.Popen(
+        [str(python), "-I", "-B", "-c", WORKER],
+        cwd=directory,
+        env=clean_environment(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
     try:
-        result = subprocess.run(
-            [str(python), "-I", "-B", "-c", WORKER],
-            cwd=directory,
-            env=clean_environment(),
-            input=json.dumps(config),
-            text=True,
-            capture_output=True,
-            timeout=120,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise ValueError("MYSQL_NATIVE_WORKER_TIMEOUT") from error
-    lines = result.stdout.splitlines()
-    if result.returncode or not lines:
-        raise ValueError("MYSQL_NATIVE_WORKER:" + str(result.returncode))
+        _send_worker_config(process, config)
+        if pause is not None:
+            ready = document(
+                json.loads(_worker_line(process, "FIRST_BATCH", 60)), "FIRST_BATCH"
+            )
+            need(ready.get("first_batch") is True, "FIRST_BATCH")
+            pause()
+            assert process.stdin is not None
+            process.stdin.write("go\n")
+            process.stdin.flush()
+        try:
+            stdout, stderr = process.communicate(timeout=120)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError("MYSQL_NATIVE_WORKER_TIMEOUT") from error
+    except ValueError:
+        if process.poll() is not None:
+            _terminal_child_failure(resource, process, config["case"])
+        raise
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+    lines = stdout.splitlines()
+    if process.returncode or not lines:
+        _terminal_child_failure(resource, process, config["case"], stderr)
+        raise ValueError("MYSQL_NATIVE_WORKER:" + str(process.returncode))
     try:
         return json.loads(lines[-1])
     except json.JSONDecodeError as error:
@@ -1052,10 +1284,14 @@ def _send_worker_config(process, config: dict[str, Any]) -> None:
     process.stdin.flush()
 
 
-def _terminal_child_failure(resource, process, phase: str) -> None:
-    if process.stderr is None:
-        return
-    detail = resource.without_secrets(process.stderr.read())
+def _terminal_child_failure(
+    resource, process, phase: str, detail: str | None = None
+) -> None:
+    if detail is None:
+        if process.stderr is None or process.stderr.closed:
+            return
+        detail = process.stderr.read()
+    detail = resource.without_secrets(detail)
     diagnostic = resource.private / ("terminal-" + phase + "-stderr.txt")
     diagnostic.write_text(detail)
     diagnostic.chmod(0o600)
@@ -1100,7 +1336,12 @@ def _terminal_child_failure(resource, process, phase: str) -> None:
 
 
 def _terminal_worker(
-    python: Path, directory: Path, config: dict[str, Any], resource, terminal: str
+    python: Path,
+    directory: Path,
+    config: dict[str, Any],
+    resource,
+    terminal: str,
+    relay: _Relay,
 ) -> dict[str, Any]:
     """Observe a public worker's genuinely blocked statement before its terminal."""
     from _pietto_execution_source_assurance_probe import manager
@@ -1118,6 +1359,7 @@ def _terminal_worker(
     )
     started = time.monotonic()
     locked = False
+    first = len(relay.snapshot())
     try:
         assert process.stdin is not None and process.stdout is not None
         _send_worker_config(process, config)
@@ -1131,7 +1373,8 @@ def _terminal_worker(
                 _terminal_child_failure(resource, process, "open")
             raise
         open_ready = document(opened.get("open_ready"), "PUBLIC_OPEN_UNOBSERVED")
-        if open_ready.get("session") is None:
+        query_sha = open_ready.get("query_sql_sha256")
+        if re.fullmatch(r"[0-9a-f]{64}", str(query_sha)) is None:
             raise ValueError("PUBLIC_OPEN_UNOBSERVED")
         manager(resource, "START TRANSACTION")
         manager(
@@ -1142,25 +1385,24 @@ def _terminal_worker(
         locked = True
         process.stdin.write("go\n")
         process.stdin.flush()
-        try:
-            active = document(
-                json.loads(_worker_line(process, "OWNED_QUERY_UNOBSERVED")),
-                "OWNED_QUERY_UNOBSERVED",
-            )
-        except ValueError as error:
-            if str(error) == "OWNED_QUERY_UNOBSERVED_EOF":
-                _terminal_child_failure(resource, process, "active")
-            raise
-        facts = document(active.get("active_ready"), "OWNED_QUERY_UNOBSERVED")
-        if (
-            facts.get("native_statement") != "NativeStatement"
-            or facts.get("purpose") != "query"
-            or facts.get("isolation") != "serializable"
-            or re.fullmatch(r"[0-9a-f]{64}", str(facts.get("sql_sha256"))) is None
-            or type(facts.get("session")) is not int
-        ):
+        # The compiled query's statement is active once its execute reaches the wire.
+        session = None
+        until = time.monotonic() + 10
+        while session is None and time.monotonic() < until:
+            for record in relay.snapshot()[first:]:
+                if any(
+                    item["command"] == COM_STMT_EXECUTE
+                    and item.get("sql_sha256") == query_sha
+                    for item in record["commands"]
+                ):
+                    session = record["session"]
+            if session is None:
+                if process.poll() is not None:
+                    _terminal_child_failure(resource, process, "active")
+                    raise ValueError("OWNED_QUERY_UNOBSERVED")
+                time.sleep(0.01)
+        if type(session) is not int:
             raise ValueError("OWNED_QUERY_UNOBSERVED")
-        session = facts["session"]
         observer = mysql.connector.connect(
             host="localhost",
             port=resource.port,
@@ -1217,7 +1459,21 @@ def _terminal_worker(
                     (session,),
                 )
                 lock_wait_rows = cursor.fetchall()
+                cursor.execute(
+                    "SELECT ISOLATION_LEVEL "
+                    "FROM performance_schema.events_transactions_current "
+                    "WHERE THREAD_ID=(SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID=%s)",
+                    (session,),
+                )
+                isolation_rows = cursor.fetchall()
             current = rows[0] if len(rows) == 1 else (None, None, None)
+            isolation = (
+                isolation_rows[0][0]
+                if len(isolation_rows) == 1
+                and isinstance(isolation_rows[0], tuple)
+                and type(isolation_rows[0][0]) is str
+                else None
+            )
             consumer: tuple[object, ...] = ()
             if len(consumer_rows) == 1 and isinstance(consumer_rows[0], tuple):
                 consumer = tuple(consumer_rows[0])
@@ -1272,12 +1528,20 @@ def _terminal_worker(
         if process.returncode:
             raise ValueError("TERMINAL_WORKER:" + str(process.returncode))
         value = document(result.get("terminal"), "TERMINAL_WORKER")
+        records = relay.snapshot()[first:]
+        value["control_kill"] = any(
+            item.get("kill") == session
+            for record in records
+            if record["session"] != session
+            for item in record["commands"]
+        )
         value["blocked"] = {
             "session": session,
             "event": rows[0][0],
-            "sql_sha256": facts["sql_sha256"],
-            "native_statement": facts["native_statement"],
-            "purpose": facts["purpose"],
+            "sql_sha256": query_sha,
+            "native_statement": "COM_STMT_EXECUTE",
+            "purpose": "query",
+            "isolation": isolation,
             "server": {
                 "current_rows": len(rows),
                 "statement_event": current[0],
@@ -1293,6 +1557,76 @@ def _terminal_worker(
         if process.poll() is None:
             process.kill()
             process.wait(timeout=5)
+
+
+def _profile(
+    records: list[dict[str, Any]], observed: dict[str, Any], query_sha: str
+) -> dict[str, Any]:
+    """The rows attempt's sessions as the relay and the server saw them."""
+    by_id = {record["session"]: record for record in records}
+    sessions, handshake, query, commands = [], [], [], []
+    for session in observed["ids"]:
+        record = by_id[session]
+        traceparent = record["traceparent"] or any(
+            item["traceparent"] for item in record["commands"]
+        )
+        sessions.append(
+            {
+                "kind": "data"
+                if any(
+                    item["command"] == COM_STMT_EXECUTE
+                    and item.get("sql_sha256") == query_sha
+                    for item in record["commands"]
+                )
+                else "control",
+                "attrs": observed["attrs"][session],
+                "connect_args": record["connect_args"],
+                "otel": traceparent
+                or any(item.get("attrs", 0) for item in record["commands"]),
+                "traceparent": traceparent,
+                "tls": record["tls"],
+                "auth": record["plugin"]
+                if record["auth_switch"] is None
+                else "switched:" + record["auth_switch"],
+                "user": observed["users"].get(session),
+            }
+        )
+        handshake.append(
+            {
+                key: record[key]
+                for key in (
+                    "client_flags",
+                    "connect_args",
+                    "attribute_encoding",
+                    "traceparent",
+                )
+            }
+        )
+        query += [
+            {
+                "session": session,
+                "command": item["command"],
+                "bytes": item["bytes"],
+                "traceparent": item["traceparent"],
+            }
+            for item in record["commands"]
+        ]
+        commands += record["commands"]
+    return {
+        "sessions": sessions,
+        "packets": {
+            "handshake": handshake,
+            "query": query,
+            "query_attrs": [
+                item["attrs"]
+                for item in commands
+                if item["command"] == COM_STMT_EXECUTE
+            ],
+            "prepare": any(item["command"] == COM_STMT_PREPARE for item in commands),
+            "execute": any(item["command"] == COM_STMT_EXECUTE for item in commands),
+            "control": any(item["command"] == COM_QUERY for item in commands),
+        },
+    }
 
 
 def campaign(
@@ -1317,6 +1651,7 @@ def campaign(
         "otel_unselected": CP312_WRAPT,
     }
     raw = directory / "report.json"
+    relay: _Relay | None = None
     (directory / "service").mkdir(mode=0o700)
     resource = Resources(
         "mysql",
@@ -1403,19 +1738,55 @@ def campaign(
             resource,
             "GRANT SELECT ON performance_schema.session_connect_attrs TO 'pietto_query'@'%'",
         )
+        stage = "relay"
+        relay = _Relay(resource.port, resource.private / "native-tls", resource.ca_path)
         base = {
-            "tests": str(ROOT / "tests"),
             "project": str(project),
-            "port": resource.port,
+            "port": relay.port,
             "password": resource._passwords[1],
             "ca": str(resource.ca_path),
             "selected_wheel": selected.name,
         }
         stage = "main_worker"
-        main = _worker(python, directory, base | {"case": "main"})
+        observed: dict[str, Any] = {}
+
+        def sessions_open() -> None:
+            """The rows attempt's two sessions on the server while they are open."""
+            ids = [record["session"] for record in relay.snapshot()]
+            need(len(ids) == 2 and all(type(item) is int for item in ids), "SESSIONS")
+            attrs = manager(
+                resource,
+                "SELECT PROCESSLIST_ID,ATTR_NAME,ATTR_VALUE "
+                "FROM performance_schema.session_connect_attrs "
+                "WHERE PROCESSLIST_ID IN (?,?) ORDER BY PROCESSLIST_ID,ORDINAL_POSITION",
+                tuple(ids),
+            )
+            users = manager(
+                resource,
+                "SELECT PROCESSLIST_ID,PROCESSLIST_USER FROM performance_schema.threads "
+                "WHERE PROCESSLIST_ID IN (?,?)",
+                tuple(ids),
+            )
+
+            def text(value: object) -> object:
+                return value.decode("utf-8") if isinstance(value, bytes) else value
+
+            observed.update(
+                ids=ids,
+                attrs={
+                    item: [[text(n), text(v)] for p, n, v in attrs if p == item]
+                    for item in ids
+                },
+                users={p: text(u) for p, u in users},
+            )
+
+        main = _worker(
+            python, directory, base | {"case": "main"}, resource, sessions_open
+        )
+        main["profile"] = _profile(relay.snapshot(), observed, main["query_sql_sha256"])
         manager(resource, "DELETE FROM phase66.s06_public_rows")
         stage = "empty_worker"
-        empty = _worker(python, directory, base | {"case": "empty"})
+        empty = _worker(python, directory, base | {"case": "empty"}, resource)
         _check_nonterminal_cases(
             {
                 "rows": main.get("rows"),
@@ -1468,6 +1839,7 @@ def campaign(
                 },
                 resource,
                 terminal,
+                relay,
             )
         report["identity"] = main["identity"] | {
             "server": "8.4.12",
@@ -1488,7 +1860,14 @@ def campaign(
             {
                 key: value
                 for key, value in main.items()
-                if key not in {"factory", "identity", "telemetry", "profile"}
+                if key
+                not in {
+                    "factory",
+                    "identity",
+                    "telemetry",
+                    "profile",
+                    "query_sql_sha256",
+                }
             }
             | {"empty": empty["empty"]}
             | terminals
@@ -1501,6 +1880,9 @@ def campaign(
             failure["reason"] = reason
         report["failure"] = failure
     finally:
+        if relay is not None:
+            relay.close()
+            report["wire"] = relay.snapshot()
         cleanup = resource.cleanup()
         report["cleanup"] = "PASS" if cleanup["status"] == "success" else "FAILED"
         if report["cleanup"] != "PASS":
