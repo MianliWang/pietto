@@ -383,8 +383,8 @@ header parameters, typed VALUES, `generate_series`, and the existing `exists`,
 emission selects one table or query, one dialect and an emission contract.
 LEGACY_FLAT and PACKAGE_ROOT `explain --project` keep their existing narrower
 availability; modern spelling does not widen those project modes. A
-package-root project's `check --project` and `emit-sql --project` check
-package modules as explicit modules, `collect` and `unnest` included. Single-file commands refuse the
+package-root project's commands (`check --project`, `emit-sql --project`
+and the editor) check package modules as explicit modules, `collect` and `unnest` included. Single-file commands refuse the
 project-only forms with an ERROR: PIE-S2334 for DISTINCT and set operations
 (at the FROM or JOIN for a set-operation input), PIE-S2345 to PIE-S2352 for
 relation lets, header parameters, VALUES bodies, relation reads, `capture`
@@ -4469,7 +4469,8 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
   `check --project` and `emit-sql --project` check package modules as
   explicit modules, so a def crosses into another package by these rules
   through a `package:` import target
-  ([Modules and relationships](#modules-and-relationships)). PACKAGE_ROOT
+  ([Modules and relationships](#modules-and-relationships)); the editor
+  checks them as `check --project` does. PACKAGE_ROOT
   `explain --project` does not check defs, so a package module with a def can
   be explained without being checked.
 - Signature: each parameter and the result have exactly one of the types

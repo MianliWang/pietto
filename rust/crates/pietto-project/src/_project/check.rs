@@ -38,6 +38,7 @@ use pietto_project_core::_project::model::{
 use pietto_project_core::_project::model::{
     ProjectSemanticResult, build_empty_project_semantic_result_at,
 };
+use pietto_project_core::_project::module_bindings::_import_target_path;
 use pietto_project_core::_project::module_bindings::{
     _build_project_module_binding_environment_set, ProjectModuleBindingEnvironmentSet,
 };
@@ -149,12 +150,18 @@ pub struct ProjectEditorDiagnostics {
 /// One import statement of a module as the editor check reads it: its target and spans.
 #[derive(Debug, Clone)]
 pub struct _Import {
+    /// The target module's path: the authored text, or its K in a package tree.
     pub target: String,
     pub span: Span,
     pub target_span: Span,
 }
 
-fn _imports(ast: &Ast, script: Id<Script>) -> Vec<_Import> {
+fn _imports(
+    ast: &Ast,
+    script: Id<Script>,
+    compilation: Option<&ProjectPackageCompilation>,
+    importer: &PyStr,
+) -> Vec<_Import> {
     ast.get(script)
         .module_statements
         .iter()
@@ -162,7 +169,7 @@ fn _imports(ast: &Ast, script: Id<Script>) -> Vec<_Import> {
             ModuleStatement::ImportStatement(id) => {
                 let statement = ast.get(id);
                 Some(_Import {
-                    target: statement.target.clone(),
+                    target: _import_target_path(compilation, importer, &statement.target),
                     span: statement.span.clone(),
                     target_span: statement.target_span.clone(),
                 })
@@ -191,8 +198,10 @@ pub fn check_project_editor_diagnostics(
     let mut blocked: BTreeSet<PyStr> = BTreeSet::new();
     loop {
         let last = passes.last().expect("one pass");
+        let compilation = last.parse.package_compilation.as_deref();
         for parsed in &last.parse.parsed_inputs {
-            imports.insert(parsed.path.clone(), _imports(&last.ast, parsed.script));
+            let found = _imports(&last.ast, parsed.script, compilation, &parsed.path);
+            imports.insert(parsed.path.clone(), found);
         }
         if last.stopped.is_empty() || passes.len() == _PARTIAL_PASSES as usize {
             break;
@@ -346,7 +355,8 @@ pub struct _Pass {
 
 /// py: `_project/check.py:285`: one project check without the modules in `excluded`: its parse
 /// check, the diagnostics and related locations the CLI reports for it, the modules it fails when
-/// it stops, none when it completes, and the editor facts of a pass that completes.
+/// it stops, none when it completes, and the editor facts of a pass that completes. Native only:
+/// a schema-4 root is checked as `check --project` checks it, as its package tree.
 pub fn _check_pass(
     root: &crate::py::StrOrPath,
     excluded: &BTreeSet<PyStr>,
@@ -355,7 +365,14 @@ pub fn _check_pass(
     let mut ast = Ast::new();
     #[cfg(feature = "forge-counters")]
     crate::forge_counters::PASSES.with_borrow_mut(|passes| passes.push(excluded.clone()));
-    let parse = _parse_only(&mut ast, root, overlays, excluded, _PASS_FRAMES);
+    let parse = _parse_only_admitted(
+        &mut ast,
+        root,
+        overlays,
+        excluded,
+        _PASS_FRAMES,
+        ProjectAdmission::PackageRoot,
+    );
     let mut related = module_related_locations(
         &ProjectParseCheckResultOrProjectSemanticResult::ProjectParseCheckResult(Arc::clone(
             &parse,
@@ -513,14 +530,38 @@ pub fn _not_checked(
 }
 
 /// py: `_project/check.py:421`: the project-relative paths that `check --project` selects at
-/// `root`, in input order, without reading them. `frames` is `load_project_config`'s.
+/// `root`, in input order, without reading them. `frames` is `load_project_config`'s. Native only:
+/// a schema-4 root selects every module K of its package tree, root and dependency, which the
+/// front half reads and verifies; none when it refuses the tree.
 pub fn selected_project_paths(root: &PackageStrOrPath, frames: u32) -> Vec<PyStr> {
-    let selection = select_project_sources(&load_project_config(root, frames), &BTreeSet::new());
+    let config_result = load_project_config(root, frames);
+    if _package_tree(&config_result) {
+        // shortcut: each call verifies the tree (reads and hashes every package); share one
+        // verification with the check that follows if an editor session shows the cost.
+        return load_package_compilation(&config_result, frames).map_or_else(
+            |_| Vec::new(),
+            |(_, snapshots)| {
+                let paths = snapshots
+                    .iter()
+                    .map(|s| s.selected_input.identity.path.clone());
+                paths.collect()
+            },
+        );
+    }
+    let selection = select_project_sources(&config_result, &BTreeSet::new());
     selection
         .inputs
         .iter()
         .map(|item| item.path.clone())
         .collect()
+}
+
+/// Native only: whether `config_result` activates a schema-4 package root, which a check admitted
+/// as `PackageRoot` compiles as its package tree.
+fn _package_tree(config_result: &ProjectConfigLoadResult) -> bool {
+    config_result.config.as_ref().is_some_and(|config| {
+        config.compilation_mode == ProjectCompilationMode::PackageRoot && config.schema_version == 4
+    })
 }
 
 /// py: `_project/check.py:429`: check project semantics; every diagnostic a project check reports
@@ -1042,15 +1083,9 @@ pub fn _check_project_parse_only(
     admission: ProjectAdmission,
 ) -> Arc<ProjectParseCheckResult> {
     let config_result = load_project_config(&package_root(root), frames);
-    let package = if admission == ProjectAdmission::PackageRoot
-        && config_result.config.as_ref().is_some_and(|config| {
-            config.compilation_mode == ProjectCompilationMode::PackageRoot
-                && config.schema_version == 4
-        }) {
-        assert!(
-            overlays.is_empty() && exclude.is_empty(),
-            "AssertionError: a package root is checked whole, from its verified bytes"
-        );
+    // The front half reads and verifies the disk bytes before any overlay is looked at, so an
+    // overlay never reaches the compilation or a digest.
+    let package = if admission == ProjectAdmission::PackageRoot && _package_tree(&config_result) {
         match load_package_compilation(&config_result, frames) {
             Ok(found) => Some(found),
             Err(errors) => return _package_front_half_error(&config_result, errors),
@@ -1058,9 +1093,9 @@ pub fn _check_project_parse_only(
     } else {
         None
     };
-    let selection = match &package {
-        Some((_, snapshots)) => _package_selection(&config_result, snapshots),
-        None => select_project_sources(&config_result, exclude),
+    let (selection, snapshots) = match &package {
+        Some((_, snapshots)) => _package_selection(&config_result, snapshots, exclude),
+        None => (select_project_sources(&config_result, exclude), Vec::new()),
     };
     if !selection.errors.is_empty() {
         return Arc::new(ProjectParseCheckResult {
@@ -1089,11 +1124,19 @@ pub fn _check_project_parse_only(
     // before any def call is inlined; each input still reports in selected order.
     let mut read: Vec<_Read> = Vec::new();
     for (position, entry) in index.entries.iter().enumerate() {
-        let source = match &package {
-            Some((_, snapshots)) => _InputSource::Verified(&snapshots[position]),
-            None => overlays
-                .get(&entry.identity.path)
-                .map_or(_InputSource::Disk, |text| _InputSource::Overlay(text)),
+        let overlay = overlays.get(&entry.identity.path);
+        let source = match (&package, overlay) {
+            // D7: editor text stands in for a root package's module only; a dependency's module
+            // is always read from its verified bytes, whatever the editor holds.
+            (Some((compilation, _)), Some(text))
+                if (compilation.module_package.get(&entry.identity))
+                    .is_some_and(|&owner| compilation.packages[owner].root) =>
+            {
+                _InputSource::Overlay(text)
+            }
+            (Some(_), _) => _InputSource::Verified(&snapshots[position]),
+            (None, Some(text)) => _InputSource::Overlay(text),
+            (None, None) => _InputSource::Disk,
         };
         let outcome = _read_selected_input(ast, pinned_root, entry, source, explicit_modules);
         let stop = matches!(&outcome, _Read::Outcome(found) if found.3.first().is_some_and(|error| error.path.is_none()));
@@ -1396,16 +1439,41 @@ fn _package_front_half_error(
 }
 
 /// Native only: the selection of a mounted package tree, every module of every package at its
-/// project-relative path in that order, compiled as explicit modules.
+/// project-relative path in that order but those in `exclude`, compiled as explicit modules; and
+/// the verified snapshots of the modules it keeps, parallel to its entries.
 fn _package_selection(
     config_result: &ProjectConfigLoadResult,
     snapshots: &[Arc<ProjectTrustedSourceSnapshot>],
-) -> Arc<ProjectDiscoveryResult> {
+    exclude: &BTreeSet<PyStr>,
+) -> (
+    Arc<ProjectDiscoveryResult>,
+    Vec<Arc<ProjectTrustedSourceSnapshot>>,
+) {
     let pinned_root = config_result
         .pinned_root
         .clone()
         .expect("AssertionError: a mounted package tree has a pinned root");
-    let entries: Vec<Arc<ProjectSelectedInputEntry>> = snapshots
+    // Positions stay dense: a module after a left-out one moves up, its snapshot with it.
+    let kept: Vec<Arc<ProjectTrustedSourceSnapshot>> = snapshots
+        .iter()
+        .filter(|snapshot| !exclude.contains(&snapshot.selected_input.identity.path))
+        .enumerate()
+        .map(|(position, snapshot)| {
+            let position = i64::try_from(position).expect("a position");
+            if snapshot.selected_input.position == position {
+                return Arc::clone(snapshot);
+            }
+            let selected_input = Arc::new(ProjectSelectedInputEntry {
+                position,
+                ..(*snapshot.selected_input).clone()
+            });
+            Arc::new(ProjectTrustedSourceSnapshot {
+                selected_input,
+                ..(**snapshot).clone()
+            })
+        })
+        .collect();
+    let entries: Vec<Arc<ProjectSelectedInputEntry>> = kept
         .iter()
         .map(|snapshot| Arc::clone(&snapshot.selected_input))
         .collect();
@@ -1418,7 +1486,7 @@ fn _package_selection(
         .unwrap_or_else(|error| panic!("{error}"));
     let index = ProjectSelectedInputIndex::new(Arc::clone(&pinned_root), entries)
         .unwrap_or_else(|error| panic!("{error}"));
-    Arc::new(ProjectDiscoveryResult {
+    let selection = Arc::new(ProjectDiscoveryResult {
         root: Some(config_result.root.clone().unwrap_or_else(|| {
             Arc::new(ProjectRoot {
                 path: PyStr::from(_PROJECT_ROOT_PATH),
@@ -1435,7 +1503,8 @@ fn _package_selection(
         modules,
         pinned_root: Some(pinned_root),
         selected_input_index: Some(Arc::new(index)),
-    })
+    });
+    (selection, kept)
 }
 
 fn source_text(source: &ProjectSource) -> &str {

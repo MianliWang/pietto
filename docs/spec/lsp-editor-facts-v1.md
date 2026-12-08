@@ -56,9 +56,12 @@ current diagnostics. A single file has facts only when its check succeeds, and
 uses the existing semantic result. For an explicit-module project, the editor
 check projects facts from its final partial-analysis pass, only when that pass
 does not stop and stays within the recursion limit;
-`ProjectDiagnosticsReport` remains diagnostics-only. The editor pass projects
-no facts for a legacy-flat (`schema_version = 1`) root, so its selected
-modules have none.
+`ProjectDiagnosticsReport` remains diagnostics-only. From `0.2.5`, under this
+page's alpha change clause, a `schema_version = 4` package root, checked as its
+package tree as [LSP diagnostics v1](lsp-diagnostics-v1.md) states, projects
+facts as an explicit-module project does. The editor pass projects no facts
+for a legacy-flat (`schema_version = 1`) root, so its selected modules have
+none.
 
 Every entry binds its selected-root identity, exact source URI, document epoch,
 and overlay provenance. A snapshot is discarded on open, change, close, root
@@ -167,7 +170,11 @@ analysis resolved, in source order. The link's `range` is the import path's
 string literal, quotes included, and its `target` is the URI of the module
 whose project-relative path is the import string exactly, character for
 character, as `pietto check --project` resolves it; no path is built from the
-string. The target URI follows the rule for returned locations above. Each
+string. In a `schema_version = 4` package root (from `0.2.5`), the target is
+the module that the import resolves to, at its project-relative path, as
+`pietto check --project` resolves it: a `package:` target leads to the
+dependency's module, and any other target in a module of a dependency to that
+package's own module. The target URI follows the rule for returned locations above. Each
 import statement is one link however many items it imports, and two statements
 that import from one module are two links.
 

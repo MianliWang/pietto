@@ -15,7 +15,7 @@ code of its own. Three refusals explain never reaches are `project_path`
 too: two packages' modules at one path, one physical file listed by two
 packages, and a dependency path that resolves to no valid project path.
 `pietto check DIR` and `pietto emit-sql DIR` on such a directory now hint at
-`--project`. `pietto lsp` and the relation columns of
+`--project`. The relation columns of
 `explain --project` still refuse the root, and `schema_version = 3` stays
 refused; the shared refusal now names `check --project`, `emit-sql --project`
 and `explain --project`.
@@ -25,4 +25,4 @@ Every other project checks exactly as before.
 | --- | --- | --- | --- |
 | `check --project` | `schema_version = 4` root | exit 2, `config_schema` | checked with its package tree; exit 0, 1 or 2 |
 | `check DIR`, `emit-sql DIR` | `DIR/pietto.toml` with `schema_version = 4` | no hint | `hint: for a project use pietto ... --project DIR` |
-| `check --project`, `emit-sql --project`, `pietto lsp` | `schema_version = 3` root; `pietto lsp` on a `schema_version = 4` root | `config_schema`: `check --project reads schema_version 1 or 2 projects and emit-sql --project schema_version 2 ones; this schema_version N package-root project is read by explain --project...` | `config_schema`: `check --project reads schema_version 1, 2 or 4 projects and emit-sql --project schema_version 2 or 4 ones; this schema_version N package-root project is read by check --project, emit-sql --project and explain --project...` |
+| `check --project`, `emit-sql --project`, `pietto lsp` | `schema_version = 3` root | `config_schema`: `check --project reads schema_version 1 or 2 projects and emit-sql --project schema_version 2 ones; this schema_version N package-root project is read by explain --project...` | `config_schema`: `check --project reads schema_version 1, 2 or 4 projects and emit-sql --project schema_version 2 or 4 ones; this schema_version N package-root project is read by check --project, emit-sql --project and explain --project...` |

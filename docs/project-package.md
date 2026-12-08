@@ -373,8 +373,8 @@ module may import from a package that its own package declares in
 `explain --project` keeps its own document
 ([Explaining a package-root project](#explaining-a-package-root-project)): it
 reports the package graph and parses the modules without checking them.
-`fmt --project` formats the root package's modules, and
-`pietto.execution.compile_query` compiles a query of the root package for
+`fmt --project` formats the root package's modules, `pietto lsp` checks the
+tree as `check --project` does, and `pietto.execution.compile_query` compiles a query of the root package for
 `execute()` ([What is emitted](#what-is-emitted)).
 
 This layout splits the README quick start in two packages, a model package
@@ -526,6 +526,14 @@ from "package:example/model/shop.pietto" import (
   An import cycle between modules stays PIE-S2703.
 - `[capability_environment]` is read as configuration only: portability stays
   explain's, and an extension function still fails with PIE-S2103.
+- `pietto lsp` (alpha) checks the same tree as `check --project`, and
+  publishes each module's diagnostics at its project-relative path; it
+  follows `package:` imports for links, definitions and hover. An unsaved
+  buffer stands in only for a module of the root package: a dependency's
+  module is always read from the bytes its pin verified, and a pin that no
+  longer matches after a save is reported at its package's
+  `pietto-package.toml` with the error `check --project` reports, while the
+  root selects no module. The server never writes a pin.
 - `fmt --project` formats the root package's modules, read from the bytes
   the package step verified, in module order, and exits as on
   `schema_version = 2`. A dependency's modules, every manifest and
@@ -559,8 +567,8 @@ from "package:example/model/shop.pietto" import (
 ### What stays refused
 
 - `schema_version = 3` (`config_schema`; convert it to `4`);
-- `pietto lsp` on a schema 4 root, and relation columns
-  (`explain --project` writes the package explain document instead);
+- relation columns (`explain --project` writes the package explain document
+  instead);
 - emitting a dependency's tables and queries;
 - bundles, saved results and jobs, relay and R2 (`PIE-R1004`
   `PACKAGE_ROOT_ENTRY`);
@@ -571,7 +579,7 @@ from "package:example/model/shop.pietto" import (
 
 | Spelling | Canonical form | Works with | Errors | Discoverability |
 | --- | --- | --- | --- | --- |
-| `from "package:example/model/shop.pietto" import def large, relationship PlacedBy` in a module of a package-root project | As written; `pietto fmt` keeps the string byte for byte | `check --project`, `emit-sql --project`, `compile_sql`, `compile_all_sql` and `compile_query` on `schema_version = 4` | A target that names no module of a direct dependency, or that two dependencies spell: PIE-S2701; an export that is missing or of another kind: PIE-S2705; a name bound twice: PIE-S2706 | This section, [Modules](#modules), the PIE-S2701 row of the [diagnostics](spec/diagnostics.md#semantic-diagnostics) and the release notes |
+| `from "package:example/model/shop.pietto" import def large, relationship PlacedBy` in a module of a package-root project | As written; `pietto fmt` keeps the string byte for byte | `check --project`, `emit-sql --project`, `compile_sql`, `compile_all_sql`, `compile_query` and `pietto lsp` on `schema_version = 4` | A target that names no module of a direct dependency, or that two dependencies spell: PIE-S2701; an export that is missing or of another kind: PIE-S2705; a name bound twice: PIE-S2706 | This section, [Modules](#modules), the PIE-S2701 row of the [diagnostics](spec/diagnostics.md#semantic-diagnostics) and the release notes |
 
 ## Trusted source identity
 

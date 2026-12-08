@@ -1,6 +1,7 @@
 //! `_Server` against `tools/lspcli/dump_lsp.py`'s oracle sessions: the scripted inbox of
 //! `tests/test_cli_lsp.py`, then stdout bytes, stderr text and the exit code. The committed
 //! fixture is the dump at step 200; `PIETTO_LSP_SESSIONS=<file>` runs another dump instead.
+//! One session over a schema-4 root, which the oracle refused, states its own expectations.
 
 use std::collections::VecDeque;
 
@@ -138,4 +139,143 @@ fn sessions_match(text: &str, version: &str) -> usize {
     }
     assert!(failures.is_empty(), "{} / {cells} sessions differ:\n{}", failures.len(), failures.join("\n"));
     cells
+}
+
+/// PC2 S3, no oracle session (0.2.3 refused the root): a session over a schema-4 root checks it
+/// as `check --project` does, as its package tree. Diagnostics reach the root's and the
+/// dependency's module URIs and none reaches pietto.toml; an unsaved root buffer is analysed and
+/// an unsaved dependency buffer is not; hover, definition and documentLink follow a `package:`
+/// import.
+#[test]
+fn a_package_root_session_checks_its_package_tree() {
+    use pietto_package::_project::package_loader::_compute_package_content_sha256;
+    use pyvalue::PyStr;
+    use pyvalue::path::PurePath;
+    use serde_json::{Value as J, json};
+
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("package-root-session");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("deps/model")).expect("a scratch directory");
+    let root = std::fs::canonicalize(root).expect("a scratch directory");
+    // Without canonicalize's `\\?\` prefix on Windows, as `Path.resolve()` spells the root.
+    let root = std::path::PathBuf::from(root.to_str().expect("UTF-8").trim_start_matches(r"\\?\"));
+    // Each package's manifest and modules; its pin, the digest of those bytes.
+    let package = |mount: &str, name: &str, assets: &[(&str, &str)], dependency: Option<&str>| {
+        let mut manifest =
+            format!("schema_version = 1\nnamespace = \"example\"\nname = \"{name}\"\nversion = \"1.0.0\"\n");
+        for (asset, text) in assets {
+            manifest.push_str(&format!("\n[[assets]]\nkind = \"module_source\"\npath = \"{asset}\"\n"));
+            std::fs::write(root.join(mount).join(asset), text).expect("a module");
+        }
+        if let Some(pin) = dependency {
+            manifest.push_str(&format!(
+                "\n[[dependencies]]\nnamespace = \"example\"\nname = \"model\"\nversion = \"1.0.0\"\n\
+                 sha256 = \"{pin}\"\npath = \"deps/model\"\n"
+            ));
+        }
+        std::fs::write(root.join(mount).join("pietto-package.toml"), &manifest).expect("a manifest");
+        let bytes: Vec<(&str, &[u8])> = assets.iter().map(|(asset, text)| (*asset, text.as_bytes())).collect();
+        _compute_package_content_sha256(manifest.as_bytes(), &bytes)
+    };
+    let model = "shape Row:\n    id: Int\n\nsource rows: Row = postgres.table(\"rows\")\n\n\
+                 export (\n    shape Row,\n    source rows,\n)\n";
+    let main = "from \"package:example/model/model.pietto\" import (\n    source rows,\n)\n\n\
+                query ids:\n    from rows\n    select:\n        id\n";
+    let broken = "shape Broken:\n    id Int\n";
+    let pin = package("deps/model", "model", &[("model.pietto", model), ("broken.pietto", broken)], None);
+    let pin = package(".", "root", &[("main.pietto", main)], Some(&pin));
+    std::fs::write(
+        root.join("pietto.toml"),
+        format!(
+            "schema_version = 4\n\n[package]\npath = \".\"\nnamespace = \"example\"\nname = \"root\"\n\
+             version = \"1.0.0\"\nsha256 = \"{pin}\"\n\n[capability_environment]\n"
+        ),
+    )
+    .expect("pietto.toml");
+
+    // `path.as_uri()` in the platform's path flavour (`file:///C:/...` on Windows).
+    let uri = |path: &str| {
+        let path = PurePath::new(&PyStr::from(root.join(path).to_str().expect("UTF-8")));
+        path.as_uri().expect("an absolute path").as_str().expect("UTF-8").to_owned()
+    };
+    let (main_uri, model_uri, broken_uri) =
+        (uri("main.pietto"), uri("deps/model/model.pietto"), uri("deps/model/broken.pietto"));
+    let unsaved = main.replace("        id\n", "        nope\n");
+    let message =
+        |value: J| Inbound::Message(loads(&value.to_string().as_str().into(), &mut Hooks::default()).expect("JSON"));
+    let opened = |uri: &str, text: &str| {
+        json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument":
+            {"uri": uri, "languageId": "pietto", "version": 1, "text": text}}})
+    };
+    let request = |id: i64, method: &str, position: Option<(i64, i64)>| {
+        let mut params = json!({"textDocument": {"uri": main_uri}});
+        if let Some((line, character)) = position {
+            params["position"] = json!({"line": line, "character": character});
+        }
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    };
+    let batches: Vec<Vec<J>> = vec![
+        vec![
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {"initializationOptions": {"projectRoots": [root.to_str().expect("UTF-8")]}}}),
+            json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+        ],
+        vec![opened(&main_uri, &unsaved), opened(&model_uri, broken)],
+        vec![json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": main}]}})],
+        vec![
+            request(1, "textDocument/hover", Some((5, 9))),
+            request(2, "textDocument/definition", Some((5, 9))),
+            request(3, "textDocument/documentLink", None),
+        ],
+        vec![json!({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}), json!({"jsonrpc": "2.0", "method": "exit"})],
+    ];
+    let script = Script(batches.into_iter().map(|batch| batch.into_iter().map(message).collect()).collect());
+    let mut server = _Server::new(script, Vec::new(), Vec::new(), "test");
+    assert_eq!(server.run(), 0);
+    assert_eq!(String::from_utf8(server.stderr).expect("UTF-8"), "");
+    let stdout = String::from_utf8(server.stdout).expect("UTF-8");
+    let (mut messages, mut rest): (Vec<J>, &str) = (Vec::new(), &stdout);
+    while let Some((header, body)) = rest.split_once("\r\n\r\n") {
+        let length: usize = header.strip_prefix("Content-Length: ").and_then(|n| n.parse().ok()).expect("a header");
+        messages.push(serde_json::from_str(&body[..length]).expect("a message"));
+        rest = &body[length..];
+    }
+    assert_eq!(rest, "");
+    let publishes = |uri: &str| -> Vec<J> {
+        (messages.iter())
+            .filter(|m| m["method"] == "textDocument/publishDiagnostics" && m["params"]["uri"] == uri)
+            .map(|m| m["params"].clone())
+            .collect()
+    };
+    let response = |id: i64| messages.iter().find(|m| m["id"] == id).expect("a response")["result"].clone();
+    assert_eq!(publishes(&uri("pietto.toml")), Vec::<J>::new());
+    // The dependency's own module reports at its K, from its verified bytes.
+    let failed = publishes(&broken_uri);
+    assert!(failed.iter().all(|p| p["diagnostics"].as_array().is_some_and(|d| !d.is_empty())), "{failed:?}");
+    assert!(!failed.is_empty());
+    // The unsaved root buffer is analysed; its saved twin is clean.
+    let root_sets = publishes(&main_uri);
+    let lines: Vec<J> = root_sets[0]["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .map(|d| d["range"]["start"]["line"].clone())
+        .collect();
+    assert_eq!((root_sets[0]["version"].clone(), lines), (json!(1), vec![json!(7)]));
+    assert_eq!(root_sets.last().expect("a publish")["diagnostics"], json!([]));
+    assert_eq!(root_sets.last().expect("a publish")["version"], json!(2));
+    // The unsaved dependency buffer is not: no parse error of its text is shown.
+    let dependency_sets = publishes(&model_uri);
+    assert!(!dependency_sets.is_empty() && dependency_sets.iter().all(|p| p["diagnostics"] == json!([])));
+    // Hover (at its `from` clause), definition and documentLink follow the `package:` import to
+    // the dependency.
+    let range = |line: i64, start: i64, end: i64| json!({"start": {"line": line, "character": start}, "end": {"line": line, "character": end}});
+    assert_eq!(
+        response(1),
+        json!({"contents": {"language": "pietto", "value": "source rows"}, "range": range(5, 4, 13)})
+    );
+    assert_eq!(response(2)["uri"], json!(model_uri));
+    assert_eq!(response(2)["range"]["start"]["line"], json!(3));
+    assert_eq!(response(3), json!([{"range": range(0, 5, 41), "target": model_uri}]));
 }

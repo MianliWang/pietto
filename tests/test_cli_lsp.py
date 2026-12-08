@@ -316,12 +316,15 @@ class ProcessClient:
         return self.process.wait(timeout=DEADLINE)
 
 
-def test_a_package_root_that_check_compiles_is_still_refused_by_the_server(
-    tmp_path: Path,
-) -> None:
-    # PC4: check --project compiles a schema-4 root as its package tree; the
-    # editor keeps refusing it, at its pietto.toml, in its own process.
-    root = tmp_path / "shop"
+ROOT_MAIN = (
+    'from "package:example/model/model.pietto" import (\n    source users,\n)\n\n'
+    "query ids:\n    from users\n    select:\n        id\n"
+)
+
+
+def package_root(root: Path, main: str = ROOT_MAIN) -> None:
+    """A schema-4 root whose module imports its dependency's, pinned as
+    `_write_package_tree` pins them."""
     root.mkdir()
     _write_package_tree(
         root,
@@ -338,20 +341,123 @@ def test_a_package_root_that_check_compiles_is_still_refused_by_the_server(
                 ),
             ),
         ),
-        _TreePackage(
-            ".",
-            "shop",
-            (("main.pietto", b"shape Row:\n    id: Int\n"),),
-            ("deps/model",),
-        ),
+        _TreePackage(".", "shop", (("main.pietto", main.encode()),), ("deps/model",)),
     )
+
+
+def test_a_package_root_is_checked_as_its_package_tree_by_the_server(
+    tmp_path: Path,
+) -> None:
+    # The server checks a schema-4 root as check --project does, as its package
+    # tree: an unsaved buffer of a root module shows what that module reports
+    # once saved, and nothing is published at pietto.toml.
+    root, saved = tmp_path / "shop", tmp_path / "saved"
+    unsaved = ROOT_MAIN.replace("        id\n", "        nope\n")
+    package_root(root)
+    package_root(saved, unsaved)
     assert cli.main(["check", "--project", str(root)]) == 0
-    toml_uri = (root / "pietto.toml").as_uri()
+    expected = cli_json("check", "--project", str(saved))["diagnostics"]
+    assert expected
+    uri = (root / "main.pietto").as_uri()
+    client = ProcessClient()
+    client.send(init(root), notify("initialized"), opened(uri, unsaved))
+    while not publishes(client.received, uri):
+        assert client.receive() is not None
+    assert client.finish() == 0
+    assert publishes(client.received, (root / "pietto.toml").as_uri()) == []
+    shown = publishes(client.received, uri)[-1]
+    assert shown["version"] == 1
+    assert [
+        (item["code"], item["range"]["start"]) for item in shown["diagnostics"]
+    ] == [
+        (
+            item["code"],
+            {
+                "line": item["location"]["line"] - 1,
+                "character": item["location"]["column"] - 1,
+            },
+        )
+        for item in expected
+    ]
+
+
+@pytest.mark.parametrize("case", ["dependency", "root", "unpinned-root"])
+def test_a_saved_package_module_is_checked_against_its_pin_by_the_server(
+    tmp_path: Path, case: str
+) -> None:
+    # A module rewritten on disk under an open root: on the next change the
+    # server shows what check --project shows. A dependency module, or a root
+    # module under a root pin, refuses the whole tree at its package's
+    # manifest, where the root then selects nothing (its open module is
+    # checked as a file of its own); without a root pin the saved root module
+    # is checked. The server never writes a pin.
+    root = tmp_path / "shop"
+    package_root(root)
+    config = root / "pietto.toml"
+    if case == "unpinned-root":
+        lines = config.read_bytes().splitlines(keepends=True)
+        config.write_bytes(b"".join(x for x in lines if not x.startswith(b"sha256 = ")))
+    written = config.read_bytes()
+    uri = (root / "main.pietto").as_uri()
+    client = ProcessClient()
+    client.send(init(root), notify("initialized"), opened(uri, ROOT_MAIN))
+    while not publishes(client.received, uri):
+        assert client.receive() is not None
+    module = "deps/model/model.pietto" if case == "dependency" else "main.pietto"
+    (root / module).write_bytes((root / module).read_bytes() + b"\n")
+    client.send(changed(uri, (root / "main.pietto").read_text(encoding="utf-8"), 2))
+    while not any(p.get("version") == 2 for p in publishes(client.received, uri)):
+        assert client.receive() is not None
+    assert client.finish() == 0
+    assert config.read_bytes() == written
+    shown = {p["uri"]: p["diagnostics"] for p in publishes(client.received)}
+    errors = cli_json("check", "--project", str(root))["cli_errors"]
+    if case == "unpinned-root":
+        assert (errors, shown) == ([], {uri: []})
+        return
+    [error] = errors
+    assert ("(found " in error["message"]) == (case == "root")
+    assert set(shown) == {(root / error["path"]).as_uri(), uri}
+    assert shown[(root / error["path"]).as_uri()] == [
+        {
+            "range": {
+                "start": {"line": 0, "character": 0},
+                "end": {"line": 0, "character": 0},
+            },
+            "severity": 1,
+            "source": "pietto",
+            "message": f"project error: {error['kind']}: {error['message']}",
+        }
+    ]
+
+
+def test_a_schema_3_package_root_is_still_refused_by_the_server(
+    tmp_path: Path,
+) -> None:
+    # Schema 3 keeps check --project's config_schema refusal, at pietto.toml.
+    root = tmp_path / "shop"
+    package_root(root)
+    config = root / "pietto.toml"
+    config.write_bytes(
+        config.read_bytes()
+        .replace(b"schema_version = 4", b"schema_version = 3")
+        .replace(b"\n\n[capability_environment]\n", b"\n")
+    )
+    toml_uri = config.as_uri()
     client = ProcessClient()
     client.send(init(root), notify("initialized"))
     while not publishes(client.received, toml_uri):
         assert client.receive() is not None
     assert client.finish() == 0
+    message = (
+        "check --project reads schema_version 1, 2 or 4 projects and emit-sql"
+        " --project schema_version 2 or 4 ones; this schema_version 3"
+        " package-root project is read by check --project, emit-sql --project"
+        " and explain --project once converted to schema_version 4."
+    )
+    assert cli_json("check", "--project", str(root))["cli_errors"] == [
+        {"kind": "config_schema", "message": message, "path": "pietto.toml"}
+    ]
     assert publishes(client.received, toml_uri) == [
         {
             "uri": toml_uri,
@@ -363,11 +469,7 @@ def test_a_package_root_that_check_compiles_is_still_refused_by_the_server(
                     },
                     "severity": 1,
                     "source": "pietto",
-                    "message": "project error: config_schema: check --project reads"
-                    " schema_version 1, 2 or 4 projects and emit-sql --project"
-                    " schema_version 2 or 4 ones; this schema_version 4 package-root"
-                    " project is read by check --project, emit-sql --project and"
-                    " explain --project.",
+                    "message": f"project error: config_schema: {message}",
                 }
             ],
         }

@@ -20,7 +20,8 @@ states.
 Hover describes resolved type and `from` references, field and `let` reads
 and relationship calls. Go-to-definition follows their exact declaration,
 including supported imports and re-exports inside a configured schema-v2
-project. Builtin types have a hover description but no authored definition.
+project or schema-v4 package root, where a `package:` import leads to the
+dependency's module. Builtin types have a hover description but no authored definition.
 The type references with these facts are the base of a type alias and the type
 of a shape field and, in a single file, also the parameter and return types of
 a `constraint` or `derive` and the type that a conversion such as `Text(n)`
@@ -45,8 +46,9 @@ other open documents in URI order, each in source order. A declaration is
 listed when the characters of the query appear in its name in order, ignoring
 the case of ASCII letters, and every declaration is listed for an empty query;
 a name declared twice is listed twice. The path of each import in a schema-v2
-project module is a link to the module whose project-relative path it names
-exactly, as `pietto check --project` resolves it, even when that module has
+project module, or in a module of a schema-v4 package root, is a link to the
+module that `pietto check --project` resolves it to (in a package root, a
+`package:` target links to the dependency's module), even when that module has
 errors of its own. There is no link in a single file, and none to a module
 that the check left out, whose file shows a root, URI or file-name conflict
 diagnostic, or whose open document had a change refused, until that document

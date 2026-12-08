@@ -107,19 +107,27 @@ file. Roots are fixed for the session; changing them requires a new server.
 
 For every root, the server uses the same project selection as
 `pietto check --project ROOT`. It publishes diagnostics for selected open and
-closed modules. A `schema_version = 4` package root, which `check --project`
-compiles as its package tree from `0.2.5`, is not
-checked by the server: it publishes that root's `config_schema` refusal at
-`pietto.toml`, under the alpha change clause of this page. A selected module with exactly one open `file:` URI uses that
-whole unsaved buffer as a diagnostic overlay. The overlay changes no source
-file and is never a trusted source read, compilation input, emission input,
-package input, or execution input.
+closed modules. A `schema_version = 4` package root is checked, from
+`0.2.5` and under the alpha change clause of this page, as `check --project`
+checks it, as its package tree: every module of the root package and of every
+dependency is published at its project-relative path. A selected module with
+exactly one open `file:` URI uses that whole unsaved buffer as a diagnostic
+overlay; in a package root only a module of the root package does, and a
+dependency's module is always read from the bytes its pin verified. The
+overlay changes no source file and is never a trusted source read,
+compilation input, emission input, package input, or execution input. When the
+package step refuses the tree, such as for a pin that no longer matches, the
+server publishes that `check --project` error at the package's
+`pietto-package.toml` and the root selects no module; it never writes a pin.
 
-For a schema-version-2 project, partial analysis may omit an erroneous module
-and its direct or transitive importers, then check the remaining modules. It
-uses at most five passes. An omitted importer receives the Information
-diagnostic described below. Other schema versions retain the command-line
-all-or-nothing project behavior.
+For a schema-version-2 project and a schema-version-4 package root, partial
+analysis may omit an erroneous module and its direct or transitive importers,
+then check the remaining modules; in a package root an import target,
+`package:` included, names the module it resolves to by its project-relative
+path. It uses at most five passes. An omitted importer receives the
+Information diagnostic described below. Schema version 1 retains the
+command-line all-or-nothing project behavior, and schema version 3 is
+refused at `pietto.toml` with `config_schema`.
 
 A document that no configured root selects is checked as the equivalent of
 `pietto check FILE` against its whole open text. An isolated module can

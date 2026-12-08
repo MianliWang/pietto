@@ -877,3 +877,294 @@ fn fmt_reads_only_the_root_packages_modules_of_a_package_root() {
         assert!(sources.is_empty() && parents.is_empty(), "{mount}");
     }
 }
+
+// PC2 S3: the editor checks a schema-4 root as `check --project` does, as its package tree, past
+// each stop in at most `_PARTIAL_PASSES` passes. D7: an unsaved buffer stands in for a root
+// package's module only, after the front half verified the disk bytes.
+
+use indexmap::IndexMap;
+use pietto_project::_project::check::{
+    ProjectEditorDiagnostics, check_project_editor_diagnostics, selected_project_paths,
+};
+use std::sync::Arc;
+
+fn editor(project: &Path, overlays: &[(&str, &str)]) -> Arc<ProjectEditorDiagnostics> {
+    let overlays: IndexMap<PyStr, String> = (overlays.iter())
+        .map(|(path, text)| (PyStr::from(*path), (*text).to_owned()))
+        .collect();
+    check_project_editor_diagnostics(&StrOrPath::Path(project.to_path_buf()), &overlays)
+}
+
+/// `tree`, with the root package's modules `assets` and one dependency `model`.
+fn rooted(project: &Path, assets: Assets, model: Assets) {
+    let pin = package(project, "deps/model", "model", model, &[]);
+    let root = package(
+        project,
+        ".",
+        "root",
+        assets,
+        &[("model", &pin, "deps/model")],
+    );
+    activate(project, ".", &root);
+}
+
+fn at(path: &Option<PyStr>) -> &str {
+    path.as_ref().and_then(PyStr::as_str).unwrap_or_default()
+}
+
+const NOPE: &str = "from \"package:example/model/model.pietto\" import (\n    source rows,\n)\n\n\
+query ids:\n    from rows\n    select:\n        nope\n";
+const BROKEN: &str = "shape Row:\n    id Int\n";
+
+#[test]
+fn an_editor_check_of_a_package_root_overlays_root_modules_only() {
+    let project = scratch("editor-overlays");
+    tree(&project, MAIN, &[("model", &[("model.pietto", MODEL)])]);
+    let disk = editor(&project, &[]);
+    let keys = ["deps/model/model.pietto", "main.pietto"].map(PyStr::from);
+    assert_eq!(disk.report.paths, keys);
+    assert!(disk.report.errors.is_empty() && disk.report.diagnostics.is_empty());
+    assert_eq!(disk.facts.keys().cloned().collect::<Vec<_>>(), keys);
+    // An unsaved root buffer is checked in place of the file.
+    let root = editor(&project, &[("main.pietto", NOPE)]);
+    let found: Vec<&str> = (root.report.diagnostics.iter())
+        .map(|d| at(&d.location.path))
+        .collect();
+    assert!(!found.is_empty() && found.iter().all(|path| *path == "main.pietto"));
+    assert_eq!(root.report.texts[&PyStr::from("main.pietto")], NOPE);
+    // An unsaved dependency buffer is not: its module is read from the verified bytes.
+    let broken = [("deps/model/model.pietto", BROKEN)];
+    assert_eq!(editor(&project, &broken), disk);
+    let both = editor(&project, &[("main.pietto", NOPE), broken[0]]);
+    assert_eq!(both, root);
+    let model = String::from_utf8(MODEL.to_vec()).unwrap();
+    assert_eq!(
+        both.report.texts[&PyStr::from("deps/model/model.pietto")],
+        model
+    );
+}
+
+/// pietto-cli-core's partial-check case "def import": a module per stage that stops a pass.
+const MODELS: &str = "shape User:\n    id: UUID\n    email: Text | None\n\n\
+source users: User = postgres.table(\"public.users\")\n\n\
+def pos(x: Int) -> Bool:\n    return x > 0\n\n\
+export (\n    shape User,\n    source users,\n    def pos,\n)\n";
+const USES: &str = "from \"models.pietto\" import (\n    source users,\n)\n\n";
+
+fn stages() -> Vec<(&'static str, String)> {
+    let plain = |name: &str| format!("table {name}:\n    from users\n    select:\n        id\n");
+    let bad_import = |item: &str, name: &str| {
+        let head = "from \"models.pietto\" import (\n    source users,\n";
+        format!("{head}    {item},\n)\n\n{}", plain(name))
+    };
+    vec![
+        ("models.pietto", MODELS.to_owned()),
+        (
+            "a.pietto",
+            format!(
+                "{USES}table active:\n    from users\n    where nope is None\n    select:\n        id\n"
+            ),
+        ),
+        ("b.pietto", bad_import("def nope", "b_rows")),
+        (
+            "c.pietto",
+            "table broken:\n    from users\n    select\n        id\n".to_owned(),
+        ),
+        (
+            "d.pietto",
+            format!(
+                "{USES}query emails:\n    from users\n    let n = 1\n    let n = 2\n    select:\n        email\n"
+            ),
+        ),
+        (
+            "e.pietto",
+            format!(
+                "{USES}query lagged(p: Int):\n    from users\n    let held = p + 1\n    select:\n        n = lag(id, 1) window(order by held)\n"
+            ),
+        ),
+        ("g.pietto", bad_import("shape Nope", "g_rows")),
+    ]
+}
+
+#[test]
+fn an_editor_check_of_a_package_root_leaves_out_a_failed_module_and_its_importers() {
+    // A dependency module that does not parse, a module of its package that imports it under
+    // the mount `deps/model`, and a root module that imports that one through `package:`: both
+    // importers are left out and say why at their imports; a root module that imports neither is
+    // checked past the stop, with its facts.
+    let project = scratch("editor-partial");
+    let shop = "from \"types.pietto\" import (\n    shape Row,\n)\n\n\
+                source rows: Row = postgres.table(\"rows\")\n\nexport (\n    source rows,\n)\n";
+    let main = String::from_utf8(MAIN.to_vec()).unwrap();
+    let main = main.replace("model/model.pietto", "model/shop.pietto");
+    let own = "shape Item:\n    id: Int\n\nsource items: Item = postgres.table(\"items\")\n\n\
+               query item_ids:\n    from items\n    select:\n        id\n";
+    rooted(
+        &project,
+        &[
+            ("main.pietto", main.as_bytes()),
+            ("own.pietto", own.as_bytes()),
+        ],
+        &[
+            ("shop.pietto", shop.as_bytes()),
+            ("types.pietto", BROKEN.as_bytes()),
+        ],
+    );
+    let checked = editor(&project, &[]);
+    let report = &checked.report;
+    let keys = [
+        "deps/model/shop.pietto",
+        "deps/model/types.pietto",
+        "main.pietto",
+        "own.pietto",
+    ];
+    assert_eq!(report.paths, keys.map(PyStr::from));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let erring: BTreeSet<&str> = (report.diagnostics.iter())
+        .map(|d| at(&d.location.path))
+        .collect();
+    assert_eq!(erring, BTreeSet::from(["deps/model/types.pietto"]));
+    let message = "Not checked: this module imports deps/model/types.pietto, which has errors.";
+    let not_checked: Vec<(&str, i64, i64, &str)> = (report.not_checked.iter())
+        .map(|(location, text)| {
+            let text = text.as_str().unwrap();
+            (at(&location.path), location.line, location.column, text)
+        })
+        .collect();
+    assert_eq!(
+        not_checked,
+        [
+            ("deps/model/shop.pietto", 1, 6, message),
+            ("main.pietto", 1, 6, message)
+        ]
+    );
+    let facts: Vec<&str> = checked.facts.keys().map(|k| k.as_str().unwrap()).collect();
+    assert_eq!(facts, ["own.pietto"]);
+
+    // The same modules as the root package's own at "." report as their schema-2 twin, whose
+    // passes stop at most `_PARTIAL_PASSES` times (five here: pietto-cli-core pins them).
+    let (tree_root, twin) = (scratch("editor-stages"), scratch("editor-stages-twin"));
+    let modules = stages();
+    let assets: Vec<(&str, &[u8])> = (modules.iter())
+        .map(|(path, text)| (*path, text.as_bytes()))
+        .collect();
+    let pin = package(&tree_root, ".", "root", &assets, &[]);
+    activate(&tree_root, ".", &pin);
+    for (path, text) in &modules {
+        std::fs::write(twin.join(path), text).unwrap();
+    }
+    let config = "schema_version = 2\n\n[sources]\ninclude = [\"*.pietto\"]\n";
+    std::fs::write(twin.join("pietto.toml"), config).unwrap();
+    let staged = editor(&tree_root, &[]);
+    assert_eq!(staged, editor(&twin, &[]));
+    let codes: BTreeSet<(&str, &str)> = (staged.report.diagnostics.iter())
+        .map(|d| (at(&d.location.path), d.code.as_str()))
+        .collect();
+    assert!(codes.contains(&("g.pietto", "PIE-S2705")), "{codes:?}");
+}
+
+#[test]
+fn a_changed_pin_refuses_the_whole_tree_in_the_editor() {
+    // The front half refuses the disk bytes before any overlay is read: the editor shows the
+    // errors check --project shows, selects nothing, and never writes a pin.
+    let refused = |project: &Path| {
+        let checked = check(&mut Ast::new(), project, ProjectAdmission::PackageRoot);
+        let config = std::fs::read(project.join("pietto.toml")).unwrap();
+        let shown = editor(project, &[]);
+        let unsaved = [("main.pietto", NOPE), ("deps/model/model.pietto", BROKEN)];
+        assert_eq!(editor(project, &unsaved), shown);
+        assert_eq!(std::fs::read(project.join("pietto.toml")).unwrap(), config);
+        let root = pietto_package::py::StrOrPath::Path(project.to_path_buf());
+        assert!(selected_project_paths(&root, 900).is_empty());
+        let report = &shown.report;
+        assert!(report.paths.is_empty() && report.diagnostics.is_empty());
+        assert!(report.not_checked.is_empty() && shown.facts.is_empty());
+        assert_eq!(report.errors, checked.errors);
+        let errors = report.errors.iter().map(|e| {
+            let path = at(&e.path).to_owned();
+            (e.kind, path, e.message.clone())
+        });
+        errors.collect::<Vec<_>>()
+    };
+    let saved = [MAIN, b"\n"].concat();
+    // A dependency module saved after pinning: the stale pin at the dependency's manifest.
+    let dependency = scratch("editor-stale-dependency");
+    tree(&dependency, MAIN, &[("model", &[("model.pietto", MODEL)])]);
+    std::fs::write(dependency.join("deps/model/model.pietto"), BROKEN).unwrap();
+    let errors = refused(&dependency);
+    let [(kind, path, message)] = &errors[..] else {
+        panic!("{errors:?}")
+    };
+    assert_eq!(
+        (*kind, path.as_str()),
+        (
+            ProjectDiscoveryErrorKind::ProjectResource,
+            "deps/model/pietto-package.toml"
+        )
+    );
+    assert!(
+        message.contains("Package content digest does not match the sha256 pinned by")
+            && !message.contains("found"),
+        "{message}"
+    );
+    // A root module saved under a root pin (O2): the stale root pin, with the digest found.
+    let pinned = scratch("editor-stale-root");
+    tree(&pinned, MAIN, &[("model", &[("model.pietto", MODEL)])]);
+    std::fs::write(pinned.join("main.pietto"), &saved).unwrap();
+    let manifest = std::fs::read(pinned.join("pietto-package.toml")).unwrap();
+    let found = _compute_package_content_sha256(&manifest, &[("main.pietto", saved.as_slice())]);
+    let text =
+        format!("Package content digest does not match the declared root sha256 (found {found}).");
+    let root_errors = refused(&pinned);
+    assert_eq!(
+        root_errors,
+        [(
+            ProjectDiscoveryErrorKind::ProjectResource,
+            "pietto-package.toml".to_owned(),
+            text
+        )]
+    );
+    // Without a root pin (O2) the saved root module is checked: the editor never re-pins.
+    let unpinned = scratch("editor-unpinned-root");
+    tree(&unpinned, MAIN, &[("model", &[("model.pietto", MODEL)])]);
+    let config = std::fs::read_to_string(unpinned.join("pietto.toml")).unwrap();
+    let config: String = (config.lines())
+        .filter(|line| !line.starts_with("sha256 = "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(unpinned.join("pietto.toml"), &config).unwrap();
+    std::fs::write(unpinned.join("main.pietto"), &saved).unwrap();
+    let shown = editor(&unpinned, &[]);
+    assert!(shown.report.errors.is_empty() && shown.report.diagnostics.is_empty());
+    let saved = String::from_utf8(saved).unwrap();
+    assert_eq!(shown.report.texts[&PyStr::from("main.pietto")], saved);
+    assert_eq!(
+        std::fs::read_to_string(unpinned.join("pietto.toml")).unwrap(),
+        config
+    );
+}
+
+#[test]
+fn selected_project_paths_lists_every_module_of_a_package_tree_at_k() {
+    let project = scratch("editor-paths");
+    let extra: &[u8] = b"shape Extra:\n    id: Int\n";
+    rooted(
+        &project,
+        &[("main.pietto", MAIN), ("sub/extra.pietto", extra)],
+        &[("model.pietto", MODEL), ("more/types.pietto", extra)],
+    );
+    let root = pietto_package::py::StrOrPath::Path(project.clone());
+    let listed = selected_project_paths(&root, 900);
+    let keys = [
+        "deps/model/model.pietto",
+        "deps/model/more/types.pietto",
+        "main.pietto",
+        "sub/extra.pietto",
+    ];
+    assert_eq!(listed, keys.map(PyStr::from));
+    // The paths check --project reads and the editor reports, in that order.
+    let checked = check(&mut Ast::new(), &project, ProjectAdmission::PackageRoot);
+    let inputs: Vec<PyStr> = checked.inputs.iter().map(|i| i.path.clone()).collect();
+    assert_eq!(inputs, listed);
+    assert_eq!(editor(&project, &[]).report.paths, listed);
+}
