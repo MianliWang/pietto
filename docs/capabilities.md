@@ -329,14 +329,16 @@ claims, and this page stays a hand-kept snapshot.
 - Every row describes the default install, the Python implementation. A
   native build, which a checkout makes through its second build entry and
   which no release ships before `0.3.0`, gives the same bytes in `check`,
-  `emit-sql`, `fmt`, `migrate`, `explain`, `pietto.compiler` and
-  `pietto lsp`, and in execution: the bundle calls, `execute` on every
-  route, the workspace, job, sink and saved-result calls and
-  `pietto.interop`, but for the differences that
-  `tests/conformance/register.toml` registers and the known ones, fixed
-  forward, that the
-  [Phase90 route's L3 entry](phases/phase-90/route.md#l3-runtime-side)
-  lists; among the registered ones are that its own SQLite 3.53.1 serves
+  `emit-sql`, `fmt`, `migrate`, `explain`, their command line included,
+  `pietto.compiler` and `pietto lsp`, and in execution: the bundle calls,
+  `execute` on every route, the workspace, job, sink and saved-result
+  calls and `pietto.interop`, but for the differences
+  that `tests/conformance/register.toml` registers, those that its
+  native release-note fragments list, such as over-refusals of deeply
+  nested expressions and command-line texts on a CPython release outside
+  its read table, and the known ones that the
+  [Phase90 route's L4 entry](phases/phase-90/route.md#l4-surfaces)
+  keeps; among the registered ones are that its own SQLite 3.53.1 serves
   `sqlite_file`, the job store and the sink, that its TLS refuses a
   certificate that names the host only in its common name, and that it
   refuses some altered installs that the pure build accepts; this page
