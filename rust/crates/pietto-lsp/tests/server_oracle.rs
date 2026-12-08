@@ -86,8 +86,9 @@ fn sessions_match_the_oracle() {
 /// frames) at each bound's edges. It refuses a buffer's alias chain of 986 links, a `from` chain
 /// of 491 relations, a root's pietto.toml nested 492 levels and its module's `from` chain of 975
 /// relations (986 in a schema_version = 1 root), each of which `check` accepts (r19 4.1: no
-/// native bound above the oracle's), a JOIN chain of 164 relations and a root's WHERE of 490
-/// conjuncts.
+/// native bound above the oracle's), a JOIN chain of 164 relations, a root's WHERE of 490
+/// conjuncts and a root's `let` relation (capture or join) whose WHERE has 489, which its
+/// completion types 3 frames deeper than `check --project`'s (lane capbound2).
 #[test]
 #[cfg_attr(windows, ignore = "a POSIX-recorded oracle: Windows spells these paths with \\")]
 fn deep_sessions_match_the_oracle() {
@@ -99,7 +100,7 @@ fn deep_sessions_match_the_oracle() {
         .expect("a thread")
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    assert_eq!(cells, 17);
+    assert_eq!(cells, 24);
 }
 
 /// Run each session of `text`, assert each matches, and count them.

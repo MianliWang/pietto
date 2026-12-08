@@ -8,27 +8,27 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::Ast;
 use pietto_cli_text::cli_json::{json_opt_str, json_str};
 use pietto_diag::errors::{Diagnostic, SourceLocation};
 use pietto_project_core::_project::model::{
     NESTED_RELATION_TYPE_NAME, ProjectDiscoveryError, ProjectDiscoveryErrorKind,
     ProjectResolvedTypeKind, ProjectRowField, ProjectSymbolKind,
-    build_empty_project_semantic_result,
+    build_empty_project_semantic_result_at,
 };
 use pietto_project_core::_project::module_carrier::ProjectCompilationMode;
 use pietto_project_core::_project::module_catalog::occ_def_name;
 use pietto_project_core::_project::project_completed_semantics::{
     ProjectCompletedSemanticResult, ProjectConcreteCompletedSemanticResult,
-    build_project_completed_semantic_result,
+    build_project_completed_semantic_result_at,
 };
 use pietto_project_core::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry as Entry;
 use pietto_project_core::_project::project_ir_properties::ProjectIRCurrentRowShape;
 use pyvalue::json::{DumpsOptions, Key, Value, dumps};
 use pyvalue::{PyErrorKind, PyStr};
 
-use crate::_project::check::{check_project_parse_only, project_recursion_limit_diagnostic};
+use crate::_project::check::{_parse_only, project_recursion_limit_diagnostic};
 use crate::_project::json_v2::{
     _cli_error_to_json_dict, _diagnostic_to_json_dict, RelatedLocations, module_related_locations,
 };
@@ -114,11 +114,16 @@ pub struct ProjectRelationColumnsResult {
 /// one schema 2 project.
 pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumnsResult> {
     let mut ast = Ast::new();
-    let parsed = check_project_parse_only(
+    // Python's frames at `load_project_config` on the `explain --project` path: the console
+    // script, `main`, `_main`, `_run_explain_command`, `_run_project_explain`,
+    // `_run_project_relation_columns`, this, `check_project_parse_only` and
+    // `_check_project_parse_only`.
+    let parsed = _parse_only(
         &mut ast,
         &crate::py::StrOrPath::Path(root.to_path_buf()),
-        None,
+        &IndexMap::new(),
         &BTreeSet::new(),
+        1000 - 9,
     );
     let mut related =
         module_related_locations(&Either::ProjectParseCheckResult(Arc::clone(&parsed)));
@@ -137,16 +142,21 @@ pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumns
     if !parsed.ok() {
         return _result(1, &parsed.diagnostics, &related, &[], None);
     }
-    let semantic = match build_empty_project_semantic_result(&mut ast, &parsed) {
+    // Python's `except RecursionError`, with the related locations its try had set.
+    let recursion = |ast: &Ast, related: &RelatedLocations| {
+        let diagnostics: IndexSet<Arc<Diagnostic>> = parsed
+            .diagnostics
+            .iter()
+            .cloned()
+            .chain([project_recursion_limit_diagnostic(ast, &parsed)])
+            .collect();
+        _result(1, &Vec::from_iter(diagnostics), related, &[], None)
+    };
+    // Python's frame depth at `build_empty_project_semantic_result` here, as the completion's.
+    let semantic = match build_empty_project_semantic_result_at(&mut ast, &parsed, 8) {
         Ok(semantic) => semantic,
         Err(error) if error.kind == PyErrorKind::RecursionError => {
-            let diagnostics: IndexSet<Arc<Diagnostic>> = parsed
-                .diagnostics
-                .iter()
-                .cloned()
-                .chain([project_recursion_limit_diagnostic(&ast, &parsed)])
-                .collect();
-            return _result(1, &Vec::from_iter(diagnostics), &related, &[], None);
+            return recursion(&ast, &related);
         }
         Err(error) if matches!(error.kind, PyErrorKind::TypeError | PyErrorKind::ValueError) => {
             return _result(2, &parsed.diagnostics, &related, &[_unavailable()], None);
@@ -156,15 +166,17 @@ pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumns
     related.extend(module_related_locations(&Either::ProjectSemanticResult(
         Arc::clone(&semantic),
     )));
-    let (completed, ok, found) = match build_project_completed_semantic_result(&mut ast, &semantic)
-    {
-        ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) => {
+    // Python's frame depth at `build_project_completed_semantic_result` here: this is the 7th.
+    let completed = build_project_completed_semantic_result_at(&mut ast, &semantic, 8);
+    let (completed, ok, found) = match completed {
+        Err(_) => return recursion(&ast, &related),
+        Ok(ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed)) => {
             let (ok, found) = (completed.ok, completed.diagnostics.clone());
             (Some(completed), ok, found)
         }
-        ProjectCompletedSemanticResult::ProjectNonConcreteCompletedSemanticResult(completed) => {
-            (None, completed.ok, completed.diagnostics.clone())
-        }
+        Ok(ProjectCompletedSemanticResult::ProjectNonConcreteCompletedSemanticResult(
+            completed,
+        )) => (None, completed.ok, completed.diagnostics.clone()),
     };
     // As check --project reports them: a diagnostic equal to an earlier one once, at its first
     // position.

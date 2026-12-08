@@ -379,11 +379,13 @@ impl std::fmt::Display for CompiledError {
 
 /// What a record helper raises: a `CompiledError`, or the Python exception a
 /// malformed (unverified) record graph raises (`KeyError`, `ValueError`,
-/// `TypeError`, `AttributeError`, `IndexError`), named by its class.
+/// `TypeError`, `AttributeError`, `IndexError`), named by its class, or by its
+/// class and message (`str(error)`) when the message is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaError {
     Compiled(CompiledError),
     Python(&'static str),
+    Raised(&'static str, &'static str),
 }
 
 impl From<CompiledError> for SchemaError {

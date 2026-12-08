@@ -25,12 +25,12 @@ use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_pla
 use pietto_project_base::_project::project_compiled_schema::{SchemaError, Value as CompiledValue};
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::model::{
-    ProjectParseCheckResult, ProjectParsedInput, build_empty_project_semantic_result,
+    ProjectParseCheckResult, ProjectParsedInput, build_empty_project_semantic_result_at,
 };
 use pietto_project_core::_project::module_carrier::ProjectLogicalModule;
 use pietto_project_core::_project::project_completed_semantics::{
     ProjectCompletedSemanticResult, ProjectConcreteCompletedSemanticResult,
-    build_project_completed_semantic_result, with_project_single_match_requests,
+    build_project_completed_semantic_result_at, with_project_single_match_requests,
 };
 use pietto_qbir::_project::project_query_block_ir::build_project_query_block_ir;
 use pietto_qbir::_project::project_query_block_ir_verification::{
@@ -433,13 +433,21 @@ pub fn _specialize(
     }
     let parsed = check::parse_root(&template.artifact)?;
     let (mut ast, parsed, image) = _syntax_image(&base.arena, &parsed, &replacements)?;
-    let semantic = build_empty_project_semantic_result(&mut ast, &parsed)
-        .map_err(|e| Raised::new(e.kind.name(), &format!("{e:?}")))?;
-    let completed = match build_project_completed_semantic_result(&mut ast, &semantic) {
-        ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(c) => c,
-        // `completed.roots`: a non-concrete result has none.
-        _ => return Err(Raised::new("AttributeError", "roots")),
-    };
+    // Both passes' Python frame on `execute`'s path: a script's `<module>`, `execute`, `call`,
+    // `prepare_attempt`, `call`, `bind_values` (6, `tools/capbound4/frames.py`), this, the pass.
+    // No 0.2.3 path gets here: every template is compiled, so `bind_values` takes `emit_compiled`.
+    const PASS_FRAMES: i64 = 8;
+    let raised = |e: pyvalue::PyError| Raised::new(e.kind.name(), &format!("{e:?}"));
+    let semantic =
+        build_empty_project_semantic_result_at(&mut ast, &parsed, PASS_FRAMES).map_err(raised)?;
+    let completed =
+        match build_project_completed_semantic_result_at(&mut ast, &semantic, PASS_FRAMES as usize)
+            .map_err(raised)?
+        {
+            ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(c) => c,
+            // `completed.roots`: a non-concrete result has none.
+            _ => return Err(Raised::new("AttributeError", "roots")),
+        };
     let completed = _requests(
         &base.arena,
         &ast,
@@ -971,6 +979,7 @@ pub(crate) fn schema_raised(error: SchemaError) -> Raised {
         // The compiled exporter's one BindingError is `inspect`'s.
         SchemaError::Python("BindingError") => binding_raised("BINDING_ARTIFACT"),
         SchemaError::Python(class) => Raised::new(class, ""),
+        SchemaError::Raised(class, message) => Raised::new(class, message),
     }
 }
 

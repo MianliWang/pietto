@@ -1281,6 +1281,7 @@ pub fn build_stage(
     position_base: i64,
     mut native: Option<&mut Uses>,
 ) -> Result<(Vec<Arc<WindowColumn>>, Arc<WindowStage>), Arc<Blocker>> {
+    let _frame = crate::frames::enter("build_stage");
     let target = request.family.as_str();
     let paired = pairing::project_form(request).is_some();
     let mut columns: Vec<Arc<WindowColumn>> = Vec::new();

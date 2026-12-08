@@ -611,12 +611,13 @@ fn build_refined(
     )
 }
 
-/// The dump's `[class, text]` of a refusal; `build_compiled`'s `SchemaError` holds a raised
-/// refusal's class only, so its text is the oracle's when the class is (`exact` false).
+/// The dump's `[class, text]` of a refusal; a `SchemaError` that holds a raised refusal's class
+/// only has the oracle's text when the class is (`exact` false).
 fn refused(error: &SchemaError, want: &Value, exact: bool) -> bool {
     let (class, message) = match error {
         SchemaError::Compiled(error) => ("CompiledError", Some(error.0.as_str())),
         SchemaError::Python(class) => (*class, None),
+        SchemaError::Raised(class, message) => (*class, Some(*message)),
     };
     let Value::Array(want) = want else {
         return false;

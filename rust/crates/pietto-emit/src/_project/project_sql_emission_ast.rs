@@ -1625,6 +1625,7 @@ pub fn emission_blockers(
     request: &Arc<PreparedEmission>,
     guarded: Option<&dyn Fn(&PreparedEmission)>,
 ) -> Vec<Arc<Blocker>> {
+    let _frame = crate::frames::enter("emission_blockers");
     rows::as_main_if_refused(
         ast,
         request,
@@ -1696,6 +1697,7 @@ pub fn _emission_blockers(
     request: &Arc<PreparedEmission>,
     guarded: Option<&dyn Fn(&PreparedEmission)>,
 ) -> Vec<Arc<Blocker>> {
+    let _frame = crate::frames::enter("_emission_blockers");
     use pietto_plan::_project::project_sql_plan_aggregation::Evidence as A;
     use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLScalarEvidence as S;
     use pietto_plan::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSiteEtce96421 as Site;
@@ -3680,6 +3682,7 @@ pub fn _join_body(
     uses: &mut Uses,
     mut lateral: Option<&mut Lateral<'_>>,
 ) -> Result<Arc<joining::JoinBody>, Arc<Blocker>> {
+    let _frame = crate::frames::enter("_join_body");
     use StageColumnOrNestedRead as Read;
     let plan = request_plan(request);
     let family = request.family.as_str();
@@ -4698,6 +4701,7 @@ impl Realizer<'_> {
         captures: Option<&IndexMap<Arc<Ref>, Arc<rows::SQLCaptureScope>>>,
         uses: &mut Uses,
     ) -> Option<Vec<Unit>> {
+        let _frame = crate::frames::enter("realize_stages");
         use StageColumnOrNestedRead as Read;
         let ast = self.ast;
         let plan = &*self.plan;
@@ -5825,6 +5829,7 @@ fn nested_roots(parts: &[(Vec<Root>, Vec<Root>)], count: usize) -> Vec<Root> {
 /// py: `_project/project_sql_emission_ast.py:2120`
 /// Realize every stage body once; construction and checking share this walk.
 pub fn realize_rows(ast: &Ast, request: &Arc<PreparedEmission>) -> Realized {
+    let _frame = crate::frames::enter("realize_rows");
     use pietto_plan::_project::project_sql_emission_parameters as parameters;
     let plan = request_plan(request);
     let family = request.family.as_str();

@@ -35,7 +35,7 @@ use pietto_project_core::_project::model::{
     ProjectInput, ProjectParseCheckResult, ProjectParsedInput, ProjectRoot,
 };
 use pietto_project_core::_project::model::{
-    ProjectSemanticResult, build_empty_project_semantic_result,
+    ProjectSemanticResult, build_empty_project_semantic_result_at,
 };
 use pietto_project_core::_project::module_bindings::{
     _build_project_module_binding_environment_set, ProjectModuleBindingEnvironmentSet,
@@ -52,7 +52,7 @@ use pietto_project_core::_project::module_graph::{
     ProjectModuleGraph, import_hints,
 };
 use pietto_project_core::_project::project_completed_semantics::{
-    ProjectCompletedSemanticResult, build_project_completed_semantic_result,
+    ProjectCompletedSemanticResult, build_project_completed_semantic_result_at,
 };
 use pietto_project_core::_project::project_relationship_predicates::normalize_project_query_names;
 use pietto_project_core::_project::query_parameters::{
@@ -86,7 +86,7 @@ use pietto_semantic::semantic::inline_functions::{
     DefTemplate, drop_repeated_operand_diagnostics, inline_functions, reserved_import_name,
 };
 use pietto_semantic::semantic::modern_inputs::normalize_query_names;
-use pietto_semantic::semantic::type_aliases::with_caller_frames;
+use pietto_semantic::semantic::type_aliases::{DepthExceeded, caller_frames, with_caller_frames};
 use pietto_syntax::parser_api::{parse_source, source_declares_concat};
 use pyvalue::{PyErrorKind, PyStr};
 
@@ -548,14 +548,21 @@ pub fn _check_project_semantics_with_facts(
     let mut related = RelatedLocations::new();
     let mut stopped = BTreeSet::new();
     let mut facts = IndexMap::new();
-    let (mut diagnostics, ok) = match build_empty_project_semantic_result(ast, parse_result) {
-        Ok(semantic_result) => {
+    // Python's try: what it set before a RecursionError (`related`) stays.
+    // Python's frame depth at `build_empty_project_semantic_result` here: a frame above the
+    // completion's (the LSP root adds its caller frames).
+    let depth = i64::try_from(_COMPLETION_DEPTH - 1 + caller_frames()).expect("a frame depth");
+    let checked =
+        build_empty_project_semantic_result_at(ast, parse_result, depth).and_then(|semantic| {
             related = module_related_locations(
                 &ProjectParseCheckResultOrProjectSemanticResult::ProjectSemanticResult(Arc::clone(
-                    &semantic_result,
+                    &semantic,
                 )),
             );
-            let (diagnostics, ok) = project_semantic_boundary(ast, &semantic_result);
+            project_semantic_boundary(ast, &semantic).map(|found| (semantic, found))
+        });
+    let (mut diagnostics, ok) = match checked {
+        Ok((semantic_result, (diagnostics, ok))) => {
             if editor_facts {
                 stopped = _stopped_modules(ast, parse_result, ok);
                 if stopped.is_empty() {
@@ -844,15 +851,28 @@ pub fn _reference_uses(
     uses
 }
 
+/// Python's frame depth at `build_project_completed_semantic_result` on the `check --project`
+/// path (CPython 3.13.13, `tools/capbound2/frames_probe.py`): `_check_project_semantics_with_facts`
+/// is the 7th frame, then `project_semantic_boundary` and itself. The LSP's is 3 deeper
+/// (`caller_frames`).
+const _COMPLETION_DEPTH: usize = 9;
+
 /// py: `_project/check.py:688`: the completed boundary for explicit-module project checks and the
 /// legacy-flat semantic checks for legacy-flat ones.
+///
+/// # Errors
+/// The completion's `RecursionError`.
 pub fn project_semantic_boundary(
     ast: &mut Ast,
     semantic_result: &Arc<ProjectSemanticResult>,
-) -> (Vec<Arc<Diagnostic>>, bool) {
-    match semantic_result.compilation_mode {
+) -> Result<(Vec<Arc<Diagnostic>>, bool), pyvalue::PyError> {
+    Ok(match semantic_result.compilation_mode {
         ProjectCompilationMode::ExplicitModules => {
-            match build_project_completed_semantic_result(ast, semantic_result) {
+            match build_project_completed_semantic_result_at(
+                ast,
+                semantic_result,
+                _COMPLETION_DEPTH + caller_frames(),
+            )? {
                 ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(found) => {
                     (found.diagnostics.clone(), found.ok)
                 }
@@ -863,14 +883,13 @@ pub fn project_semantic_boundary(
         }
         ProjectCompilationMode::LegacyFlat => check_legacy_flat_semantics(ast, semantic_result),
         _ => (semantic_result.diagnostics.clone(), semantic_result.ok()),
-    }
+    })
 }
 
-/// Python's frames at `load_project_config` on the `check --project` path: the console script,
-/// `main`, `_main`, `_run_check_command`, `_run_project_check`, `check_project_parse_only` and
-/// `_check_project_parse_only`.
-// shortcut: emit-sql and explain --project sit a few frames deeper; only a pietto.toml nested
-// about 490 levels deep tells them apart. Pass frames in when a cell needs it.
+/// Python's frames at `load_project_config` (and `_finish_selected_input`, its sibling) on the
+/// `check --project` path: the console script, `main`, `_main`, `_run_check_command`,
+/// `_run_project_check`, `check_project_parse_only` and `_check_project_parse_only`. A deeper
+/// caller (`explain --project`, `emit-sql --project`) passes its own to [`_parse_only`].
 const _CHECK_FRAMES: u32 = 1000 - 7;
 
 /// Python's frames there on the LSP's path: the console script, `main`, `_main`, `serve`,
@@ -898,8 +917,9 @@ pub fn check_project_parse_only(
     )
 }
 
-/// `check_project_parse_only` with `frames` at `load_project_config`.
-fn _parse_only(
+/// `check_project_parse_only` with `frames` at `load_project_config`: the Python frames it may
+/// push, its own included (the recursion limit, 1000, less the frames above it).
+pub fn _parse_only(
     ast: &mut Ast,
     root: &crate::py::StrOrPath,
     overlays: &IndexMap<PyStr, String>,
@@ -1044,6 +1064,7 @@ pub fn _check_project_parse_only(
             Some(&mut captured),
             Some(&mut parameter_positions),
             Some(&mut unadmitted_paths),
+            frames,
         );
         finished.insert(position, (outcome, captured, parameter_positions));
         templates.insert(path, own);
@@ -1188,7 +1209,9 @@ pub fn _check_project_parse_only(
                 .iter()
                 .zip(&naming_input.parsed_inputs)
             {
-                let mut captured = capture_diagnostics(ast, source.script);
+                // One frame shallower than the first pass, which admitted the same script.
+                let mut captured = capture_diagnostics(ast, source.script, frames)
+                    .expect("the first capture pass admitted this script");
                 captured.sort_by(|left, right| source_order(left).cmp(&source_order(right)));
                 admission.extend(
                     captured
@@ -1960,7 +1983,8 @@ pub enum _Read {
     Outcome(_InputOutcome),
 }
 
-/// py: `_project/check.py:1543`: read, parse and admit one selected input that imports no def.
+/// py: `_project/check.py:1543`: read, parse and admit one selected input that imports no def;
+/// `frames` are the Python frames it may push, its own included.
 pub fn _parse_selected_input(
     ast: &mut Ast,
     pinned_root: &ProjectPinnedRoot,
@@ -1969,6 +1993,7 @@ pub fn _parse_selected_input(
     capture_diagnostics_out: Option<&mut Vec<Arc<Diagnostic>>>,
     parameter_positions_out: Option<&mut Vec<Arc<Diagnostic>>>,
     unadmitted_paths_out: Option<&mut BTreeSet<PyStr>>,
+    frames: u32,
 ) -> _InputOutcome {
     match _read_selected_input(ast, pinned_root, selected_input, None, explicit_modules) {
         _Read::Outcome(outcome) => outcome,
@@ -1987,6 +2012,7 @@ pub fn _parse_selected_input(
                 capture_diagnostics_out,
                 parameter_positions_out,
                 unadmitted_paths_out,
+                frames.saturating_sub(1),
             )
         }
     }
@@ -2093,7 +2119,9 @@ pub fn _read_selected_input(
 /// py: `_project/check.py:1660`: inline the def calls of a read input, with the defs it imports in
 /// `imported`, and run its capture and header checks. A `blocked` input keeps its def calls; when
 /// it imports a def that `failed` in its own module, its own defs are still checked. `any_trace`
-/// is the read's, taken out of it.
+/// is the read's, taken out of it. `frames` are the Python frames it may push, its own included:
+/// a capture check that exceeds them is Python's RecursionError, which refuses the whole input
+/// with PIE-S2006 and leaves it unadmitted.
 pub fn _finish_selected_input(
     ast: &mut Ast,
     read: &_ReadInput,
@@ -2107,6 +2135,7 @@ pub fn _finish_selected_input(
     capture_diagnostics_out: Option<&mut Vec<Arc<Diagnostic>>>,
     parameter_positions_out: Option<&mut Vec<Arc<Diagnostic>>>,
     unadmitted_paths_out: Option<&mut BTreeSet<PyStr>>,
+    frames: u32,
 ) -> _InputOutcome {
     let path = &read.entry.identity.path;
     let mut script = read.script;
@@ -2156,12 +2185,18 @@ pub fn _finish_selected_input(
     if let Some(trace) = &any_trace {
         existence_values = collect_any_values(ast, script, trace);
     }
+    let mut recursion = false;
     if explicit_modules && inlined.is_empty() {
-        captures = capture_diagnostics(ast, script);
+        match capture_diagnostics(ast, script, frames.saturating_sub(1)) {
+            Ok(found) => captures = found,
+            Err(DepthExceeded) => recursion = true,
+        }
     }
     // A comparison chain's inner operand is read once per comparison and written once, so each
     // error in it is reported once, as in a file.
-    let admission = if inlined.is_empty() {
+    let admission = if recursion {
+        vec![recursion_limit_diagnostic(ast, &[read.ast])]
+    } else if inlined.is_empty() {
         // Capture refusals are pre-admission diagnostics: one source order with the gate's, then
         // the header checks.
         let mut found: Vec<Arc<Diagnostic>> = existence_diagnostics
@@ -2182,7 +2217,7 @@ pub fn _finish_selected_input(
     } else {
         drop_repeated_operand_diagnostics(ast, read.ast, &inlined)
     };
-    if (!gate.is_empty() || !existence_diagnostics.is_empty())
+    if (recursion || !gate.is_empty() || !existence_diagnostics.is_empty())
         && let Some(out) = unadmitted_paths_out
     {
         out.insert(path.clone());

@@ -926,8 +926,12 @@ pub fn finish(
         .expect("finish runs once the parser has its tokens");
     let src = out.src.as_str();
     let (nodes, fail, ok) = parse(tokens, 0, true);
-    if let Some(f) = fail.as_ref().filter(|f| f.kind == FailKind::TooDeep) {
-        out.diags = vec![_recursion_diagnostic(Some(&tokens[f.at]), &starts, tokens)];
+    let deep = fail
+        .as_ref()
+        .filter(|f| f.kind == FailKind::TooDeep)
+        .map(|f| f.at);
+    if let Some(at) = out_of_frames(&nodes, tokens, deep, ok || deep.is_some(), ok) {
+        out.diags = vec![_recursion_diagnostic(Some(&tokens[at]), &starts, tokens)];
         return;
     }
     let reported = diag_tokens(tokens, src);
@@ -946,8 +950,12 @@ pub fn finish(
         steps_of(&c, 1, &mut reporter);
     } else {
         let (recovered, fails, _) = parse_h1(tokens);
-        if let Some(f) = fails.iter().find(|f| f.kind == FailKind::TooDeep) {
-            out.diags = vec![_recursion_diagnostic(Some(&tokens[f.at]), &starts, tokens)];
+        let deep = fails
+            .iter()
+            .find(|f| f.kind == FailKind::TooDeep)
+            .map(|f| f.at);
+        if let Some(at) = out_of_frames(&recovered, tokens, deep, true, false) {
+            out.diags = vec![_recursion_diagnostic(Some(&tokens[at]), &starts, tokens)];
             return;
         }
         for f in &fails {
@@ -1046,6 +1054,32 @@ pub fn finish(
             d.push(Diag::err("PIE-P1000", e.message, e.line, e.column));
             out.diags = source_ordered(d);
         }
+    }
+}
+
+/// Where the oracle's parse runs out of frames, if it does: the parser's
+/// nesting past [`crate::parser::MAX_RULE_DEPTH`] at `deep`, or a long
+/// prediction ([`crate::frames::prediction_overflow`]), whichever the parse
+/// meets first. A parse that runs out with a guessed decision is parsed again
+/// with ANTLR deciding (py: `_parse_source`), so the place is the unguessed one;
+/// so is every decision of a parse with errors (`clean` false).
+fn out_of_frames(
+    nodes: &[Node],
+    tokens: &[Tok],
+    deep: Option<usize>,
+    model: bool,
+    clean: bool,
+) -> Option<usize> {
+    let guessed = clean && deep.is_none();
+    let predicted = if model && crate::frames::prediction_overflow(nodes, tokens, guessed).is_some()
+    {
+        crate::frames::prediction_overflow(nodes, tokens, false)
+    } else {
+        None
+    };
+    match (deep, predicted) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 

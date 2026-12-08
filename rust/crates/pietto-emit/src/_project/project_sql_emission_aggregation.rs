@@ -471,8 +471,12 @@ pub fn stage_schedule_valid(kinds: &[&str], aggregated: bool, windowed: bool) ->
 /// The retained aggregate function identity; never re-read from source text.
 pub fn function_name(ast: &Ast, source: &Aggregate) -> Option<String> {
     use pietto_project_core::py::ProjectAggregateResultFactOrProjectAggregateLeafFact as Fact;
+    let _frame = crate::frames::enter("function_name");
     match source {
         Aggregate::ProjectAggregateExpressionAnalysis(analysis) => {
+            // `filtered_function(aggregate_call(source))` of another module: `generator_of`
+            // casts the call (`typing.cast`, a Python function).
+            crate::frames::peak(&["filtered_function", "generator_of", "cast"]);
             let call = plan_aggregation::aggregate_call(ast, source);
             plan_aggregation::filtered_function(ast, pietto_ast::ast_nodes::Expr::CallExpr(call))
                 .filter(|name| !name.is_empty())
@@ -3095,6 +3099,7 @@ pub fn build_stage(
     ),
     Vec<Arc<crate::_project::project_sql_emission_contract::Blocker>>,
 > {
+    let _frame = crate::frames::enter("build_stage");
     use crate::_project::project_sql_emission_ast::{RowColumn, problem};
     use crate::_project::project_sql_emission_contract::Blocker;
     use crate::_project::project_sql_emission_results::PortObject;
@@ -3254,6 +3259,7 @@ pub fn build_stage(
     let mut value_column = |offset: usize,
                             value: &Arc<ProjectSQLAggregate>|
      -> Result<Arc<AggregateValueColumn>, Arc<Blocker>> {
+        let _frame = crate::frames::enter("value_column");
         let index = keys.len() + offset;
         let export = &exports[index];
         if !Arc::ptr_eq(&export.source, &value.r#ref) {

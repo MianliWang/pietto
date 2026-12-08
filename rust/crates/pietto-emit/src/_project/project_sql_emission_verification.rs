@@ -94,6 +94,10 @@ pub const _KNOWN_EXPRESSIONS: &[NodeKind] = &[
 /// Equal length and each item `is` its pair: for the plan and emission types, whose `==` is
 /// Python identity.
 pub fn _same<T: PartialEq>(actual: &[T], expected: &[T]) -> bool {
+    let _frame = crate::frames::enter("_same");
+    if actual.len() == expected.len() {
+        crate::frames::peak(&["<genexpr>"]);
+    }
     actual == expected
 }
 
@@ -340,6 +344,7 @@ pub fn _structural_blockers(
     request: &Arc<PreparedEmission>,
     guarded: Option<&dyn crate::ports::GuardPort>,
 ) -> Check<Vec<Arc<crate::_project::project_sql_emission_contract::Blocker>>> {
+    let _frame = crate::frames::enter("_structural_blockers");
     match guarded {
         None => {
             Ok(crate::_project::project_sql_emission_ast::emission_blockers(ast, request, None))
@@ -1196,6 +1201,7 @@ impl<'a> Tokens<'a> {
         expected: Option<&str>,
         identifier: bool,
     ) -> Check<(String, i64, i64)> {
+        let _frame = crate::frames::enter("take");
         let event = self.events.next().ok_or("StopIteration")?;
         let length = i64::try_from(self.data.len()).map_err(|_| "ValueError")?;
         if event.kind != kind
@@ -1866,6 +1872,7 @@ pub fn verify_project_sql_emission(
     artifact: &Arc<dyn EmissionArtifact>,
     request: &Arc<PreparedEmission>,
 ) -> EmissionVerification {
+    let _frame = crate::frames::enter("verify_project_sql_emission");
     EmissionVerification {
         issues: _verify_emission_structure(artifact, request, None)
             .into_iter()
@@ -1884,6 +1891,7 @@ pub fn _verify_emission_structure(
     request: &Arc<PreparedEmission>,
     guarded: Option<&dyn crate::ports::GuardPort>,
 ) -> Vec<&'static str> {
+    let _frame = crate::frames::enter("_verify_emission_structure");
     _verify_base_structure(artifact.base(), request, guarded)
 }
 
@@ -2310,6 +2318,7 @@ pub fn _row_realization(
     operands: &[Arc<Realization>],
     operand_values: &[RowValue],
 ) -> Check<Arc<Realization>> {
+    let _frame = crate::frames::enter("_row_realization");
     use crate::_project::project_sql_emission_paired as pairing;
     let kind = match expression {
         E::ProjectSQLIsNull(_) => "null_test",
@@ -2338,7 +2347,7 @@ pub fn _row_realization(
         None
     };
     let at = |index: usize| operands.get(index).ok_or("IndexError");
-    let rows_both_sides = operand_values.iter().all(_reads_row);
+    let rows_both_sides = crate::frames::genexpr(|| operand_values.iter().all(_reads_row));
     let float_cell = (mysql
         && rows_both_sides
         && (matches!(operator, Some("==" | "!="))
@@ -2380,7 +2389,7 @@ pub fn _row_realization(
         "conditional" => rows::resolved_conditional_realization(family, tag, &nullable, operands),
         "membership" => {
             let row_option_pair = _reads_row(operand_values.first().ok_or("IndexError")?)
-                && operand_values[1..].iter().any(_reads_row);
+                && crate::frames::genexpr(|| operand_values[1..].iter().any(_reads_row));
             rows::resolved_membership_realization(family, tag, &nullable, operands, row_option_pair)
         }
         "cast" => rows::resolved_cast_realization(family, tag, &nullable, at(0)?),
@@ -3217,9 +3226,11 @@ pub fn _float_carrier(realization: &Realization, family: Option<&str>, distribut
 /// Independent row-read test: only a literal chain, a header parameter or an operation over
 /// those reads no row.
 pub fn _reads_row(value: &RowValue) -> bool {
+    let _frame = crate::frames::enter("_reads_row");
     match value {
         RowValue::SQLOperation(operation) => {
-            operation.operands.is_empty() || operation.operands.iter().any(_reads_row)
+            operation.operands.is_empty()
+                || crate::frames::genexpr(|| operation.operands.iter().any(_reads_row))
         }
         RowValue::SQLParameterRead(_)
         | RowValue::SQLAnchor(_)
@@ -5711,6 +5722,7 @@ pub fn _verify_row_value(
     state: &mut State,
     reference_type: rows::ReferenceNode,
 ) -> Check<Arc<Realization>> {
+    let _frame = crate::frames::enter("_verify_row_value");
     let plan = request.plan().map_err(|_| "ValueError")?;
     let expression = usize::try_from(reference.position)
         .ok()
@@ -9725,6 +9737,7 @@ pub fn verify_row_query(
     query: &crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
     _guarded: Option<&dyn crate::ports::GuardPort>,
 ) -> bool {
+    let _frame = crate::frames::enter("verify_row_query");
     // Python's `except (AttributeError, TypeError, ValueError, IndexError, KeyError)`; each of
     // its `return False` is an `Err` here too (nothing in between tells the two apart).
     _verify_row_query(ast, request, query, _guarded).is_ok()
@@ -10461,6 +10474,7 @@ impl RowCheck<'_> {
         by_join: &ByJoin,
         state: &mut State,
     ) -> Check<()> {
+        let _frame = crate::frames::enter("verify_stage");
         use crate::_project::project_sql_emission_ast::{RETENTION, RowColumn, Scan, ValueItem};
         use crate::_project::project_sql_emission_results::projection_terminals;
         use pietto_plan::_project::project_sql_plan_aggregation::satisfying_effects;
@@ -11350,6 +11364,7 @@ pub fn verify_row_bytes(
     query: &crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
     rendered: &RenderedSQL,
 ) -> Check<bool> {
+    let _frame = crate::frames::enter("verify_row_bytes");
     // Python's `except (AttributeError, TypeError, ValueError, IndexError, KeyError,
     // StopIteration, UnicodeError)`: every raise answers False.
     Ok(row_bytes::verify(ast, query, rendered).unwrap_or(false))
@@ -11676,6 +11691,7 @@ mod row_bytes {
             position: usize,
             alias: &str,
         ) -> Check<()> {
+            let _frame = crate::frames::enter("operation_operand");
             let start = self.t.offset;
             let whole = RowValue::SQLOperation(value.clone());
             let operand = value.operands.get(position).ok_or("IndexError")?;
@@ -11701,6 +11717,7 @@ mod row_bytes {
         }
 
         fn scalar(&mut self, value: &RowValue, alias: &str) -> Check<()> {
+            let _frame = crate::frames::enter("scalar");
             let start = self.t.offset;
             match value {
                 RowValue::SQLListOperation(v) => self.list_operation(v, alias, start),
@@ -12644,6 +12661,7 @@ mod row_bytes {
 
         /// One stage body: its columns, its scan (or MySQL's ranked rows), then its tail.
         fn select(&mut self, body: &RowBody) -> Check<()> {
+            let _frame = crate::frames::enter("select");
             let scan = &body.scan;
             let alias = scan.symbol().name.as_str();
             let stage = body.aggregation.as_deref();

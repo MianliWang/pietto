@@ -625,6 +625,7 @@ pub fn build_project_joined_row_filter(
     entry: &Terminal,
     current_semantics: Option<&Joined>,
 ) -> ProjectJoinedRowFilterResult {
+    let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: itself
     let joined = _admitted_joined_semantics(completion, entry, current_semantics);
     let definition = _definition(entry);
     let current = current_semantics.cloned();
@@ -797,6 +798,7 @@ pub fn build_project_joined_row_filters(
     ast: &mut Ast,
     completion: &Arc<ProjectCompletion>,
 ) -> Arc<ProjectJoinedRowFilterSet> {
+    let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: itself
     let entries: Vec<Terminal> = completion
         .entries
         .iter()

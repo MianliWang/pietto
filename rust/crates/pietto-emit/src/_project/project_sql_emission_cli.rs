@@ -32,21 +32,22 @@ use pietto_ast::ast_nodes::{Ast, Id, Script};
 use pietto_diag::errors::Diagnostic;
 use pietto_plan::_project::project_sql_plan::build_project_sql_plan;
 use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
-use pietto_project::_project::check::check_project_parse_only;
+use pietto_project::_project::check::_parse_only;
 use pietto_project_base::_project::project_verification_scope::entry;
-use pietto_project_core::_project::model::build_empty_project_semantic_result;
+use pietto_project_core::_project::model::build_empty_project_semantic_result_at;
 use pietto_project_core::_project::module_carrier::{ProjectCompilationMode, ProjectLogicalModule};
 use pietto_project_core::_project::module_catalog::{ProjectDeclarationOccurrence, occ_def_name};
 use pietto_project_core::_project::project_completed_semantics::{
     ProjectCompletedSemanticResult, ProjectConcreteCompletedSemanticResult,
-    build_project_completed_semantic_result,
+    build_project_completed_semantic_result_at,
 };
 use pietto_qbir::_project::project_query_block_ir::build_project_query_block_ir;
 use pietto_qbir::_project::project_query_block_ir_verification::{
     ProjectIRQueryBlockAnalysisBundle, build_project_query_block_ir_analysis_bundle,
     verify_project_query_block_ir,
 };
-use pietto_semantic::semantic::analyzer::{_expression_levels, recursion_limit_diagnostic};
+use pietto_semantic::semantic::analyzer::recursion_limit_diagnostic;
+use pietto_semantic::semantic::type_aliases::caller_frames;
 use pyvalue::{PyError, PyErrorKind};
 
 use crate::_project::project_duckdb_emission::{
@@ -651,7 +652,19 @@ pub fn _emit_selected(
     read_sources_only: bool,
     as_main: bool,
 ) -> (Outcome, _Protected, Option<bool>) {
-    let context = match _prepared(project, contract) {
+    // This Python frame's depth: on `emit-sql --project` the console script, `main`, `_main`,
+    // `_run_project_emit_sql`, `run_project_emit_sql`, `call`, `_run_project_emit_sql_single`,
+    // `emit_project` and this (9); on the compile entry (`as_main`) called from a script's top
+    // level, `<module>`, `compile_query`, `emit_live`, `emit_project_as_main` and this (5,
+    // `tools/capbound4/frames.py`). `load_project_config` is three deeper
+    // (`_prepare_emission_context`, `check_project_parse_only`, `_check_project_parse_only`).
+    // A deeper Python caller (`with_caller_frames`, which the native compile entry reads from its
+    // caller's stack and recursion limit, `tools/apidepth`) refuses that many frames sooner.
+    let at = u32::try_from(caller_frames()).map_or(u32::MAX, |deeper| {
+        deeper.saturating_add(if as_main { 5 } else { 9 })
+    });
+    let frames = 1000_u32.saturating_sub(at.saturating_add(3));
+    let context = match _prepared(project, contract, frames) {
         Ok(context) => context,
         Err(common) => return (Outcome::EmissionOutcome(common), vec![], None),
     };
@@ -681,14 +694,24 @@ pub fn _emit_selected(
     if owners.len() != 1 {
         return rejected(&PyStr::from("Selected owner is absent or ambiguous."));
     }
-    let outcome = _emit_owner(&context, owners[0], dialect, policy, read_sources_only);
+    let owner_frames = i64::from(at) + 1;
+    let outcome = _emit_owner_at(
+        owner_frames,
+        &context,
+        owners[0],
+        dialect,
+        policy,
+        read_sources_only,
+    );
     if status(&outcome) != "VERIFIED" {
         return (outcome, vec![], None);
     }
     let main_emits = (as_main && dialect == "mysql").then(|| {
         // `except Exception: main_emits = False`: a raised defect is a panic here.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pairing::closed(|| _emit_owner(&context, owners[0], dialect, policy, true))
+            pairing::closed(|| {
+                _emit_owner_at(owner_frames, &context, owners[0], dialect, policy, true)
+            })
         }))
         .is_ok_and(|again| status(&again) == "VERIFIED")
     });
@@ -723,9 +746,10 @@ pub fn _emission_failure(
 fn _prepared(
     project: &PyStr,
     contract: &PyStr,
+    frames: u32,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     match pyvalue::os::fsencode(project) {
-        Ok(root) => _prepare_emission_context(&root, contract),
+        Ok(root) => _prepare_emission_context_at(&root, contract, frames),
         Err(_) => Err(_emission_failure(
             "INPUT_REJECTED",
             &[],
@@ -786,10 +810,21 @@ fn planning_failure(
 }
 
 /// py: `_project/project_sql_emission_cli.py:566`: prepare one project once for either one owner
-/// or a batch; `Err` is the common failure.
+/// or a batch; `Err` is the common failure. Python's frames at `load_project_config` are those of
+/// `check --project` here; the CLI's own paths pass theirs to [`_prepare_emission_context_at`].
 pub fn _prepare_emission_context(
     project: &Path,
     contract: &PyStr,
+) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
+    _prepare_emission_context_at(project, contract, 1000 - 7)
+}
+
+/// [`_prepare_emission_context`] with `frames`, Python's at `load_project_config` (`_parse_only`),
+/// which differ between one owner and a batch.
+pub fn _prepare_emission_context_at(
+    project: &Path,
+    contract: &PyStr,
+    frames: u32,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     let rejected = |diagnostics: &[Arc<Diagnostic>], error: InputError| {
         _emission_failure("INPUT_REJECTED", diagnostics, &[Arc::new(error)])
@@ -802,11 +837,12 @@ pub fn _prepare_emission_context(
     let mut ast = Ast::new();
     // shortcut: check_project_parse_only does not raise (Python's OSError and ValueError, which
     // this maps to project_root "Project root could not be pinned."): no Rust path fails there.
-    let parsed = check_project_parse_only(
+    let parsed = _parse_only(
         &mut ast,
         &pietto_project::py::StrOrPath::Path(project.to_path_buf()),
-        None,
+        &indexmap::IndexMap::new(),
         &std::collections::BTreeSet::new(),
+        frames,
     );
     let mut diagnostics = parsed.diagnostics.clone();
     let unnamed: Vec<PyStr> = parsed
@@ -883,11 +919,21 @@ pub fn _prepare_emission_context(
         .iter()
         .map(|item| item.script)
         .collect();
-    let semantic = match build_empty_project_semantic_result(&mut ast, &parsed) {
+    // Python's depth at `build_empty_project_semantic_result` and
+    // `build_project_completed_semantic_result`: a frame below this function, whose
+    // `_check_project_parse_only` (2 below) is at `1000 - frames`.
+    let depth = 999 - frames as usize;
+    let semantic = match build_empty_project_semantic_result_at(
+        &mut ast,
+        &parsed,
+        i64::try_from(depth).expect("a frame depth"),
+    ) {
         Ok(semantic) => semantic,
         Err(raised) => return Err(planning_failure(&ast, raised, &diagnostics, &scripts)),
     };
-    let completed = match build_project_completed_semantic_result(&mut ast, &semantic) {
+    let completed = match build_project_completed_semantic_result_at(&mut ast, &semantic, depth)
+        .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?
+    {
         ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) => {
             diagnostics = completed.diagnostics.clone();
             completed
@@ -977,11 +1023,10 @@ pub fn serialize_emission(outcome: &Outcome) -> Vec<u8> {
     }
 }
 
-/// The most expression levels the oracle's PostgreSQL realization accepts in the selected module:
-/// it recurses three Python frames per level (`build_row_value`, `_binary`, `_operands`) and
-/// raises RecursionError one level deeper (CPython 3.13.13, `emit-sql --project`, measured by
-/// `stage2/prep/depthfix/threshold.py`; blueprint 3.5: Rust refuses no less, R-CPY above).
-pub const MAX_POSTGRES_REALIZATION_LEVELS: i64 = 326;
+/// The depth of `_emit_owner`'s Python frame in the oracle's CLI (`<module>` 1, `main` 2, ...,
+/// CPython 3.13.13): 10 for a selected owner; a batch item's is one shallower
+/// (`_emit_batch_owner` straight from `_run_project_emit_sql_batch`).
+pub const EMIT_OWNER_FRAMES: i64 = 10;
 
 /// py: `_project/project_sql_emission_cli.py:703`: run the existing per-owner plan,
 /// verification, preparation and realization tail.
@@ -990,6 +1035,25 @@ pub const MAX_POSTGRES_REALIZATION_LEVELS: i64 = 326;
 /// public document that fails `canonical`: one whose selected sources include a path that is not
 /// UTF-8 (`context.unnamed`).
 pub fn _emit_owner(
+    context: &_EmissionContext,
+    owner: &Arc<ProjectDeclarationOccurrence>,
+    dialect: &str,
+    policy: ProjectSQLLiteralPolicy,
+    read_sources_only: bool,
+) -> Outcome {
+    _emit_owner_at(
+        EMIT_OWNER_FRAMES,
+        context,
+        owner,
+        dialect,
+        policy,
+        read_sources_only,
+    )
+}
+
+/// `_emit_owner` with its Python frame `frames` deep in the oracle's CLI.
+pub fn _emit_owner_at(
+    frames: i64,
     context: &_EmissionContext,
     owner: &Arc<ProjectDeclarationOccurrence>,
     dialect: &str,
@@ -1130,21 +1194,14 @@ pub fn _emit_owner(
             Some("target/family"),
         );
     }
-    if dialect == "postgres" {
-        let module = &context.modules[usize::try_from(owner.module_position).expect("a position")];
-        let script = module
-            .parsed_input
-            .as_ref()
-            .expect("a parsed module")
-            .script;
-        if _expression_levels(ast, script) > MAX_POSTGRES_REALIZATION_LEVELS {
-            return recursion(&pietto_plan::_project::project_sql_plan::Raised::new(
-                "RecursionError",
-                "maximum recursion depth exceeded",
-            ));
-        }
+    // The oracle's realization raises RecursionError once a Python frame passes the limit.
+    let (outcome, deepest) = crate::frames::measure(frames, || realize_project_sql(ast, &prepared));
+    if deepest > crate::frames::RECURSION_LIMIT {
+        return recursion(&pietto_plan::_project::project_sql_plan::Raised::new(
+            "RecursionError",
+            "maximum recursion depth exceeded",
+        ));
     }
-    let outcome = realize_project_sql(ast, &prepared);
     if outcome.status == "VERIFIED" {
         if let Some(unnamed) = context.unnamed.first() {
             return Outcome::EmissionOutcome(_emission_failure(
@@ -1294,7 +1351,14 @@ pub fn _emit_batch_owner(
     policy: ProjectSQLLiteralPolicy,
 ) -> (String, Vec<u8>) {
     entry(|| {
-        let outcome = _emit_owner(context, owner, dialect, policy, false);
+        let outcome = _emit_owner_at(
+            EMIT_OWNER_FRAMES - 1,
+            context,
+            owner,
+            dialect,
+            policy,
+            false,
+        );
         (status(&outcome).to_owned(), serialize_emission(&outcome))
     })
 }
@@ -1345,7 +1409,10 @@ pub fn _run_project_emit_sql_batch(
     if let Some(problem) = output.and_then(|output| _validate_batch_output(output, python)) {
         return failed(&_emission_failure("INPUT_REJECTED", &[], &[problem]), false);
     }
-    let context = match _prepared(project, contract) {
+    // Python's frames at `load_project_config` on `emit-sql --project --all`'s path: the console
+    // script, `main`, `_main`, `_run_project_emit_sql`, `run_project_emit_sql`, this,
+    // `_prepare_emission_context`, `check_project_parse_only` and `_check_project_parse_only`.
+    let context = match _prepared(project, contract, 1000 - 9) {
         Ok(context) => context,
         Err(common) => return failed(&common, true),
     };

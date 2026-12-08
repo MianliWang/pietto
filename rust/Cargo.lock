@@ -1339,6 +1339,7 @@ dependencies = [
  "pietto-observe",
  "pietto-project-base",
  "pietto-semantic",
+ "pietto-syntax",
  "pyvalue",
  "sha2",
 ]

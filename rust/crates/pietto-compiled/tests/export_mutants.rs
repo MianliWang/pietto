@@ -48,7 +48,7 @@ fn rendered(result: Result<(), SchemaError>) -> String {
     match result {
         Ok(()) => "ok".to_owned(),
         Err(SchemaError::Compiled(e)) => format!("CompiledError:{}", e.0),
-        Err(SchemaError::Python(name)) => name.to_owned(),
+        Err(SchemaError::Python(name) | SchemaError::Raised(name, _)) => name.to_owned(),
     }
 }
 

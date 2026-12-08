@@ -231,6 +231,7 @@ pub fn realize_project_sql(
     ast: &Arc<Ast>,
     request: &Arc<PreparedEmission>,
 ) -> Arc<EmissionOutcome> {
+    let _frame = crate::frames::enter("realize_project_sql");
     use crate::_project::project_sql_emission_paired as pairing;
     use crate::_project::project_sql_emission_verification::prepared_current;
     let current = prepared_current(ast, request)
@@ -368,6 +369,7 @@ pub fn _realize_prepared_sql(
     ast: &Arc<Ast>,
     request: &Arc<PreparedEmission>,
 ) -> Arc<EmissionOutcome> {
+    let _frame = crate::frames::enter("_realize_prepared_sql");
     use crate::_project::project_sql_emission_ast::{
         build_requirements, build_sql_ast, emission_blockers, projection_chain_shape,
     };
@@ -430,6 +432,7 @@ pub fn _realize_row_query(
     request: &Arc<PreparedEmission>,
     diagnostics: &[Arc<Diagnostic>],
 ) -> Arc<EmissionOutcome> {
+    let _frame = crate::frames::enter("_realize_row_query");
     use crate::_project::project_sql_emission_ast::{
         build_row_requirements, query_units, realize_rows, row_parameter_leaves,
     };

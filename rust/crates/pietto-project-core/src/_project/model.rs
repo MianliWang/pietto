@@ -2196,34 +2196,54 @@ pub fn _recursion_error() -> pyvalue::PyError {
     }
 }
 
-/// The most expression levels in a parsed project module that every measured oracle command
-/// accepts (CPython 3.13.13, `stage2/prep/depthfix/threshold.py`): `check` and `explain --project`
-/// accept 492 and `emit-sql --project --dialect mysql` 490, past the single-file bound
-/// (`_MAX_EXPRESSION_LEVELS`), which a project is not held to. Blueprint 3.5: Rust refuses no
-/// less; 491 and 492 are R-CPY.
-pub const MAX_PROJECT_EXPRESSION_LEVELS: i64 = 490;
+/// Python's frame depth at `build_empty_project_semantic_result` on the deepest caller measured
+/// (`emit-sql --project` for one owner, the LSP root), for the callers that do not give theirs.
+/// shortcut: `project_execution_template`'s `_specialize` is not measured; give it its own depth
+/// when an execution lane measures it.
+pub const SEMANTIC_DEPTH: i64 = 11;
 
 /// py: `_project/model.py:1860`: build the private project semantic scaffold from parse-only
-/// input. Python's exact-type `TypeError` has no Rust image.
-///
-/// Python's stages recurse with the expressions they read (dataclass `__hash__`,
-/// `contains_semantic_aggregate`, ...) until RecursionError; here a module whose expressions
-/// nest deeper than [`MAX_PROJECT_EXPRESSION_LEVELS`] raises it up front.
+/// input, as Python runs it with its frame at [`SEMANTIC_DEPTH`]. Python's exact-type
+/// `TypeError` has no Rust image.
 ///
 /// # Errors
-/// The `ValueError` of a stage or of a result's `__post_init__`; that `RecursionError`.
+/// As [`build_empty_project_semantic_result_at`].
 pub fn build_empty_project_semantic_result(
     ast: &mut pietto_ast::ast_nodes::Ast,
     parse_result: &std::sync::Arc<crate::_project::model::ProjectParseCheckResult>,
 ) -> Result<std::sync::Arc<crate::_project::model::ProjectSemanticResult>, pyvalue::PyError> {
-    use pietto_semantic::semantic::analyzer::_expression_levels;
-    if parse_result.parsed_inputs.iter().any(|parsed| {
-        [Some(parsed.script), parsed.authored_script]
-            .into_iter()
+    build_empty_project_semantic_result_at(ast, parse_result, SEMANTIC_DEPTH)
+}
+
+/// [`build_empty_project_semantic_result`] with Python's frame at `depth` (frames from the
+/// console script's). Python's stages recurse with the expressions they read until
+/// RecursionError; here the frames they need ([`crate::_project::semantic_frames`]) raise it up front.
+///
+/// # Errors
+/// The `ValueError` of a stage or of a result's `__post_init__`; that `RecursionError`.
+pub fn build_empty_project_semantic_result_at(
+    ast: &mut pietto_ast::ast_nodes::Ast,
+    parse_result: &std::sync::Arc<crate::_project::model::ProjectParseCheckResult>,
+    depth: i64,
+) -> Result<std::sync::Arc<crate::_project::model::ProjectSemanticResult>, pyvalue::PyError> {
+    use crate::_project::module_carrier::ProjectCompilationMode as Mode;
+    use crate::_project::semantic_frames::{Pass, RECURSION_LIMIT, deepest_frame};
+    // `_project_semantic_result` walks the expressions only past its early returns.
+    let walks = parse_result.compilation_mode != Mode::PackageRoot
+        && parse_result.ok()
+        && parse_result.root.is_some()
+        && parse_result.config_path.is_some();
+    if walks {
+        let scripts: Vec<_> = parse_result
+            .parsed_inputs
+            .iter()
+            .flat_map(|parsed| [Some(parsed.script), parsed.authored_script])
             .flatten()
-            .any(|script| _expression_levels(ast, script) > MAX_PROJECT_EXPRESSION_LEVELS)
-    }) {
-        return Err(_recursion_error());
+            .collect();
+        let legacy = parse_result.compilation_mode == Mode::LegacyFlat;
+        if depth + deepest_frame(ast, &scripts, legacy, Pass::Semantic) > RECURSION_LIMIT {
+            return Err(_recursion_error());
+        }
     }
     let parsed = &parse_result.parsed_inputs;
     let shadows = pietto_semantic::_builtin_shadows::builtin_shadows(

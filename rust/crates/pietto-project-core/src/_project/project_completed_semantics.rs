@@ -562,6 +562,7 @@ impl _ProjectCompletedSemanticRoots {
         shadows: &pietto_semantic::_builtin_shadows::ShadowScope,
         semantic_result: Arc<crate::_project::model::ProjectSemanticResult>,
     ) -> Arc<Self> {
+        let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(2); // py: `__init__`, `__post_init__`
         use crate::_project::project_final_outputs::{
             ProjectEffectiveOutputCompletionEntry as E, completed_set_admission_diagnostics,
         };
@@ -3199,6 +3200,44 @@ pub fn _build_phase62_verification(
         &join_regions,
     );
     crate::_project::project_phase62_verification::verify_project_phase62(ast, &analysis)
+}
+
+/// [`build_project_completed_semantic_result`] as Python runs it with its own frame at `depth`
+/// (frames from the console script's): Python's RecursionError when one of its walks needs a
+/// frame past the recursion limit, counted up front from the expressions
+/// ([`crate::_project::semantic_frames`]) or along its row typings (`PythonFrames`; the walk
+/// itself still runs to the end, and the caller answers as Python's handler does).
+///
+/// # Errors
+/// That `RecursionError`.
+pub fn build_project_completed_semantic_result_at(
+    ast: &mut Ast,
+    semantic_result: &std::sync::Arc<crate::_project::model::ProjectSemanticResult>,
+    depth: usize,
+) -> Result<ProjectCompletedSemanticResult, pyvalue::PyError> {
+    use crate::_project::semantic_frames::{Pass, RECURSION_LIMIT, deepest_frame};
+    use pietto_semantic::semantic::expressions::{PythonFrames, take_python_recursion};
+    if _non_concrete_reason(semantic_result).is_none() {
+        let scripts: Vec<_> = semantic_result
+            .modules
+            .iter()
+            .filter_map(|module| module.parsed_input.as_ref())
+            .map(|parsed| parsed.script)
+            .collect();
+        let frames = deepest_frame(ast, &scripts, false, Pass::Completion);
+        if i64::try_from(depth).expect("a frame depth") + frames > RECURSION_LIMIT {
+            return Err(crate::_project::model::_recursion_error());
+        }
+    }
+    take_python_recursion();
+    let completed = {
+        let _frames = PythonFrames::enter(depth);
+        build_project_completed_semantic_result(ast, semantic_result)
+    };
+    if take_python_recursion() {
+        return Err(crate::_project::model::_recursion_error());
+    }
+    Ok(completed)
 }
 
 /// py: `_project/project_completed_semantics.py:2403`. Complete explicit-module Project
@@ -7270,13 +7309,21 @@ fn _window_default(
     })
 }
 
-/// A raised exception of an emission law (a port call's `Err`): its class, or a ValueError for a
-/// message.
+/// A raised exception of an emission law (a port call's `Err`: `Class`, `Class: message`, or a
+/// ValueError's bare message): its class, with Python's message when the port carries one.
 fn _raised(error: &'static str) -> SchemaError {
-    SchemaError::Python(match error {
-        "KeyError" | "TypeError" | "IndexError" | "AttributeError" => error,
-        _ => "ValueError",
-    })
+    const CLASSES: [&str; 5] = [
+        "KeyError",
+        "TypeError",
+        "IndexError",
+        "AttributeError",
+        "ValueError",
+    ];
+    match error.split_once(": ") {
+        _ if CLASSES.contains(&error) => SchemaError::Python(error),
+        Some((class, message)) if CLASSES.contains(&class) => SchemaError::Raised(class, message),
+        _ => SchemaError::Raised("ValueError", error),
+    }
 }
 
 /// `name, nullable = value` of a record's `(name, nullability)` pair, read as
@@ -8955,6 +9002,20 @@ pub fn verify_compiled_semantics(
 mod tests {
     use super::*;
     use crate::_project::module_semantic_fact_preservation::merge_in_source_order;
+
+    #[test]
+    fn raised_keeps_the_class_and_python_message() {
+        assert_eq!(_raised("KeyError"), SchemaError::Python("KeyError"));
+        assert_eq!(_raised("ValueError"), SchemaError::Python("ValueError"));
+        assert_eq!(
+            _raised("ValueError: scalar call arity"),
+            SchemaError::Raised("ValueError", "scalar call arity")
+        );
+        assert_eq!(
+            _raised("float result outside finite range"),
+            SchemaError::Raised("ValueError", "float result outside finite range")
+        );
+    }
 
     fn at(code: &str, path: &str, line: i64, column: i64) -> Arc<Diagnostic> {
         Arc::new(Diagnostic::new(

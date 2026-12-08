@@ -37,7 +37,7 @@ fn address(value: &Json) -> Address {
 fn shown<T>(result: _Compiled<T>, show: impl Fn(&T) -> Json) -> Json {
     match result {
         Ok(value) => show(&value),
-        Err(SchemaError::Python(class)) => Json::Object(vec![(
+        Err(SchemaError::Python(class) | SchemaError::Raised(class, _)) => Json::Object(vec![(
             Key::Str(pyvalue::PyStr::from("exc")),
             Json::Str(pyvalue::PyStr::from(class)),
         )]),

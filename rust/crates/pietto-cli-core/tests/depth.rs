@@ -14,6 +14,7 @@ use pyvalue::PyStr;
 const HEAD: &str = include_str!("fixtures/depth/head.pietto");
 const CONFIG: &str = include_str!("fixtures/depth/pietto.toml");
 const CONTRACT: &str = include_str!("fixtures/depth/contract.json");
+const MYSQL_CONTRACT: &str = include_str!("fixtures/depth/mysql-contract.json");
 
 /// A fresh directory holding `main.pietto`, and with `project` the project's config and contract.
 fn scratch(name: &str, source: &str, project: bool) -> PathBuf {
@@ -172,25 +173,596 @@ fn a_project_relation_chain_is_refused_past_the_visit_frames() {
     }
 }
 
+/// `(site, last accepted size n, source of a size, paths)`: one site's project check (and
+/// explain) at `n` and `n + 1`, measured on 0.2.3 with `tools/capbound3/edge.py`; the edge is
+/// the project semantic passes' Python frames, which differ per site and node kind
+/// (`pietto_project_core::_project::semantic_frames`).
+type SemanticEdge = (
+    &'static str,
+    usize,
+    fn(usize) -> String,
+    &'static [&'static str],
+);
+
+const CHECK: &[&str] = &["check", "--project", ".", "--format", "json"];
+const EXPLAIN: &[&str] = &["explain", "--project", ".", "--format", "json"];
+const JOINED: &str = "    let r = rows\n    inner join r on rows.id == r.id\n";
+
+fn semantic_edges() -> Vec<SemanticEdge> {
+    vec![
+        ("where", 491, deep_where, &["check", "explain"]),
+        (
+            "having flags",
+            490,
+            |n| {
+                let having = chain("flag", " and ", n);
+                owner(
+                    "query",
+                    &format!(
+                        "    group by:\n        id\n    select:\n        id\n        c = count()\n    having:\n        {having}\n"
+                    ),
+                )
+            },
+            &["check", "explain"],
+        ),
+        (
+            "select",
+            492,
+            |n| {
+                owner(
+                    "table",
+                    &format!("    select:\n        v = {}\n", chain("id", " + ", n)),
+                )
+            },
+            &["check"],
+        ),
+        (
+            "aggregate",
+            489,
+            |n| {
+                owner(
+                    "query",
+                    &format!("    select:\n        s = sum({})\n", chain("id", " + ", n)),
+                )
+            },
+            &["check", "explain"],
+        ),
+        (
+            "let value",
+            491,
+            |n| {
+                owner(
+                    "query",
+                    &format!(
+                        "    let k = {}\n    select:\n        v = k\n",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            &["check"],
+        ),
+        (
+            "order by",
+            491,
+            |n| {
+                owner(
+                    "query",
+                    &format!(
+                        "    select:\n        id\n    order by:\n        {}\n",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            &["check", "explain"],
+        ),
+        (
+            "window partition",
+            491,
+            |n| {
+                owner(
+                    "query",
+                    &format!(
+                        "    select:\n        id\n        r = row_number() window(partition by {} order by id)\n",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            &["check"],
+        ),
+        (
+            "qualify",
+            490,
+            |n| {
+                owner(
+                    "table",
+                    &format!(
+                        "    select:\n        id\n        r = row_number() window(order by id)\n    qualify:\n        {}\n",
+                        chain("id == 1", " and ", n)
+                    ),
+                )
+            },
+            &["check", "explain"],
+        ),
+        (
+            "join on",
+            488,
+            |n| {
+                owner(
+                    "query",
+                    &format!(
+                        "    let r = rows\n    inner join r on rows.id == r.id and {}\n    select:\n        a = rows.id\n",
+                        chain("rows.id == 1", " and ", n)
+                    ),
+                )
+            },
+            &["check", "explain"],
+        ),
+        (
+            "joined where",
+            489,
+            |n| {
+                owner(
+                    "query",
+                    &format!(
+                        "{JOINED}    where {}\n    select:\n        a = rows.id\n",
+                        chain("rows.flag", " and ", n)
+                    ),
+                )
+            },
+            &["check", "explain"],
+        ),
+        (
+            "let relation where",
+            489,
+            |n| {
+                format!(
+                    "{HEAD}query result:\n    let w:\n        from rows\n        where {}\n        select:\n            id\n    from rows\n    let o = w\n    cross join o\n    select:\n        id\n        oid = o.id\n",
+                    chain("id == 1", " and ", n)
+                )
+            },
+            &["check", "explain"],
+        ),
+    ]
+}
+
 #[test]
-fn a_project_expression_is_refused_past_490_levels() {
-    // Past the single-file bound of 450; the oracle refuses past 492 here, so 491 and 492 are R-CPY.
-    for (conjuncts, expected) in [(489, false), (490, true)] {
-        let dir = scratch(
-            &format!("project-{conjuncts}"),
-            &deep_where(conjuncts),
-            true,
-        );
-        for args in [
-            &["check", "--project", ".", "--format", "json"][..],
-            &["explain", "--project", ".", "--format", "json"],
-        ] {
-            let code = i32::from(expected);
-            assert_eq!(
-                outcome(&dir, args),
-                (Some(code), expected),
-                "{conjuncts}, {args:?}"
+fn each_site_is_refused_past_the_semantic_frames() {
+    for (site, n, source, commands) in semantic_edges() {
+        for size in [n, n + 1] {
+            let dir = scratch(
+                &format!("semantic-{}-{size}", site.replace(' ', "-")),
+                &source(size),
+                true,
             );
+            for command in commands {
+                let args = if *command == "check" { CHECK } else { EXPLAIN };
+                let (code, refused) = outcome(&dir, args);
+                assert_eq!(refused, size > n, "{site} at {size}, {command}");
+                if size > n {
+                    assert_eq!(code, Some(1), "{site} at {size}, {command}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_having_chain_is_refused_past_the_emission_s_semantic_frames() {
+    // DV-emitdepth2-1: `emit-sql --project` for one owner runs the semantic pass 3 frames deeper
+    // than `check --project` (0.2.3 accepts 488 here, 490 on check).
+    for (size, refused) in [(488, false), (489, true)] {
+        let having = chain("flag", " and ", size);
+        let text = owner(
+            "query",
+            &format!(
+                "    group by:\n        id\n    select:\n        id\n        c = count()\n    having:\n        {having}\n"
+            ),
+        );
+        let dir = scratch(&format!("emit-having-{size}"), &text, true);
+        let args = [
+            "emit-sql",
+            "--project",
+            ".",
+            "--module",
+            "main.pietto",
+            "--kind",
+            "query",
+            "--name",
+            "result",
+            "--dialect",
+            "postgres",
+            "--emission-contract",
+            "contract.json",
+        ];
+        assert_eq!(outcome(&dir, &args).1, refused, "{size}");
+    }
+}
+
+/// `owner` (`result`) of the given kind holding `body`, after the fixture's head.
+fn owner(kind: &str, body: &str) -> String {
+    format!("{HEAD}{kind} result:\n    from rows\n{body}")
+}
+
+/// `n` copies of `item` joined by `op`: a left-nested chain of `n - 1` binaries.
+fn chain(item: &str, op: &str, n: usize) -> String {
+    vec![item; n].join(op)
+}
+
+/// `(site, exit code at n, n, source of a size, batch)`.
+type Edge = (&'static str, i32, usize, fn(usize) -> String, bool);
+
+/// One site's emission at its last accepted size `n` and at `n + 1`, measured on 0.2.3 with
+/// `stage2/prep/emitdepth2/check.py` (the edge is the oracle realization's Python frames, which
+/// differ per site and node kind, not its expression levels): `(exit at n, size, source)`.
+fn realization_edges() -> Vec<Edge> {
+    vec![
+        (
+            "select item",
+            0,
+            325,
+            |n| {
+                owner(
+                    "table",
+                    &format!("    select:\n        v = {}\n", chain("id", " + ", n)),
+                )
+            },
+            false,
+        ),
+        (
+            "select comparisons",
+            0,
+            323,
+            |n| {
+                owner(
+                    "table",
+                    &format!(
+                        "    select:\n        v = {}\n",
+                        chain("id == 1", " and ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "where",
+            1,
+            327,
+            |n| {
+                owner(
+                    "table",
+                    &format!(
+                        "    where {}\n    select:\n        id\n",
+                        chain("flag", " and ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "join on",
+            1,
+            324,
+            |n| {
+                owner(
+                    "query",
+                    &format!(
+                        "    let r = rows\n    inner join r on rows.id == r.id and {}\n    select:\n        a = rows.id\n",
+                        chain("rows.id == 1", " and ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "aggregate argument",
+            1,
+            326,
+            |n| {
+                owner(
+                    "query",
+                    &format!("    select:\n        s = sum({})\n", chain("id", " + ", n)),
+                )
+            },
+            false,
+        ),
+        (
+            "let value",
+            1,
+            326,
+            |n| {
+                owner(
+                    "query",
+                    &format!(
+                        "    let k = {}\n    select:\n        v = k\n",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "group key",
+            1,
+            326,
+            |n| {
+                owner(
+                    "query",
+                    &format!(
+                        "    let k = {}\n    group by:\n        k\n    select:\n        k\n        c = count()\n",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "having",
+            1,
+            325,
+            |n| {
+                owner(
+                    "query",
+                    &format!(
+                        "    group by:\n        id\n    select:\n        id\n        c = count()\n    having:\n        {}\n",
+                        chain("id == 1", " and ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "qualify",
+            1,
+            325,
+            |n| {
+                owner(
+                    "table",
+                    &format!(
+                        "    select:\n        id\n        r = row_number() window(order by id)\n    qualify:\n        {} == 1\n",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        // A batch item's `_emit_owner` is one Python frame shallower than a selected owner's.
+        (
+            "batch where",
+            1,
+            326,
+            |n| {
+                owner(
+                    "table",
+                    &format!(
+                        "    where {} == 1\n    select:\n        id\n",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            true,
+        ),
+        (
+            "batch select",
+            0,
+            325,
+            |n| {
+                owner(
+                    "table",
+                    &format!(
+                        "    select:\n        v = ({}) is not None\n",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            true,
+        ),
+    ]
+}
+
+/// MySQL's edges (the same fixture on a MySQL source): its `_binary` also asks the MySQL cells,
+/// whose first `_mysql_float_statement` of a plan walks the plan's items (Python caches it).
+fn mysql_realization_edges() -> Vec<Edge> {
+    vec![
+        (
+            "select item",
+            1,
+            326,
+            |n| {
+                owner(
+                    "table",
+                    &format!(
+                        "    select:
+        v = {}
+",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "select comparison",
+            1,
+            325,
+            |n| {
+                owner(
+                    "table",
+                    &format!(
+                        "    select:
+        v = {} == 1
+",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "float select item",
+            1,
+            325,
+            |n| {
+                owner(
+                    "table",
+                    &format!(
+                        "    select:
+        v = {}
+",
+                        chain("ratio", " + ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "where",
+            1,
+            325,
+            |n| {
+                owner(
+                    "table",
+                    &format!(
+                        "    where {} == 1
+    select:
+        id
+",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "join on",
+            1,
+            324,
+            |n| {
+                owner(
+                    "query",
+                    &format!(
+                        "    let r = rows
+    inner join r on rows.id == r.id and {} == 1
+    select:
+        a = rows.id
+",
+                        chain("rows.id", " + ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "aggregate argument",
+            1,
+            325,
+            |n| {
+                owner(
+                    "query",
+                    &format!(
+                        "    select:
+        s = sum({})
+",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "let value",
+            1,
+            326,
+            |n| {
+                owner(
+                    "query",
+                    &format!(
+                        "    let k = {}
+    select:
+        v = k
+",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "qualify",
+            1,
+            325,
+            |n| {
+                owner(
+                    "table",
+                    &format!(
+                        "    select:
+        id
+        r = row_number() window(order by id)
+    qualify:
+        {} == 1
+",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            false,
+        ),
+        (
+            "batch select item",
+            1,
+            326,
+            |n| {
+                owner(
+                    "table",
+                    &format!(
+                        "    select:
+        v = {}
+",
+                        chain("id", " + ", n)
+                    ),
+                )
+            },
+            true,
+        ),
+    ]
+}
+
+#[test]
+fn each_site_is_refused_past_the_realization_frames() {
+    let dialects = [
+        ("postgres", CONTRACT, realization_edges()),
+        ("mysql", MYSQL_CONTRACT, mysql_realization_edges()),
+    ];
+    for (dialect, contract, edges) in dialects {
+        for (site, accepted, n, source, batch) in edges {
+            for (size, expected) in [(n, (Some(accepted), false)), (n + 1, (Some(1), true))] {
+                let kind = if source(1).contains("query result:") {
+                    "query"
+                } else {
+                    "table"
+                };
+                let text = source(size).replace("postgres.table", &format!("{dialect}.table"));
+                let dir = scratch(
+                    &format!("site-{dialect}-{}-{size}", site.replace(' ', "-")),
+                    &text,
+                    true,
+                );
+                std::fs::write(dir.join("contract.json"), contract).expect("the contract");
+                let mut args = vec!["emit-sql", "--project", ".", "--dialect", dialect];
+                args.extend(["--emission-contract", "contract.json"]);
+                if !batch {
+                    args.extend([
+                        "--module",
+                        "main.pietto",
+                        "--kind",
+                        kind,
+                        "--name",
+                        "result",
+                    ]);
+                } else {
+                    args.push("--all");
+                }
+                assert_eq!(outcome(&dir, &args), expected, "{dialect} {site} at {size}");
+            }
         }
     }
 }
@@ -219,4 +791,33 @@ fn a_postgres_emission_is_refused_past_the_realization_bound() {
         // The fixture's contract declares no identifier case: PIE-B1004 blocks either way.
         assert_eq!(outcome(&dir, &args), (Some(1), expected), "{conjuncts}");
     }
+}
+
+#[test]
+fn a_shallow_owner_beside_a_deep_one_is_realized() {
+    // The bound is the levels the owner's own plan realizes, not its module's (DV-l5tcli-1).
+    let source = deep_where(340)
+        + "\nquery selected:\n    from rows\n    select:\n        selected_id = id\n";
+    let dir = scratch("emit-beside", &source, true);
+    let emit = |kind, name| {
+        [
+            "emit-sql",
+            "--project",
+            ".",
+            "--module",
+            "main.pietto",
+            "--kind",
+            kind,
+            "--name",
+            name,
+            "--dialect",
+            "postgres",
+            "--emission-contract",
+            "contract.json",
+            "--format",
+            "json",
+        ]
+    };
+    assert_eq!(outcome(&dir, &emit("query", "selected")), (Some(0), false));
+    assert_eq!(outcome(&dir, &emit("table", "result")), (Some(1), true));
 }

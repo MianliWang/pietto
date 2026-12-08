@@ -52,7 +52,8 @@ pub fn as_main_if_refused<T>(
     derive: impl Fn() -> T,
     refused: impl Fn(&T) -> bool,
 ) -> T {
-    let result = derive();
+    let _frame = crate::frames::enter("as_main_if_refused");
+    let result = crate::frames::genexpr(&derive);
     if AS_MAIN.get()
         || !refused(&result)
         || request.family != "mysql" && nullsafe_join_cell(ast, request, false).is_none()
@@ -69,7 +70,7 @@ pub fn as_main_if_refused<T>(
     let main = {
         AS_MAIN.set(true);
         let _reset = Reset;
-        derive()
+        crate::frames::genexpr(&derive)
     };
     let plan = request.plan().unwrap_or_else(|error| raise(error));
     if !refused(&main) && !mysql_float_memberships(&plan).is_empty() {
@@ -929,6 +930,7 @@ pub fn mysql_join_law(
 /// A source field column, read directly or carried by the query's own stages, never a
 /// literal, aggregate or window result.
 pub fn mysql_field_column(column: &StageColumn) -> bool {
+    let _frame = crate::frames::enter("mysql_field_column");
     column.field.is_some()
         && column.source_port.is_some()
         && column.literal.is_none()
@@ -938,6 +940,7 @@ pub fn mysql_field_column(column: &StageColumn) -> bool {
 
 /// py: `_project/project_sql_emission_rows.py:662`
 pub fn mysql_field(value: &RowValue) -> bool {
+    let _frame = crate::frames::enter("mysql_field");
     matches!(value, RowValue::SQLStageReference(r) if mysql_field_column(&r.column))
 }
 
@@ -951,6 +954,7 @@ pub fn mysql_checked_cell(
     expression: &PlanExpr,
     values: &[RowValue],
 ) -> bool {
+    let _frame = crate::frames::enter("mysql_checked_cell");
     let ProjectSQLSite::ProjectSQLExpressionSite(site) = expression.site() else {
         return false;
     };
@@ -958,7 +962,7 @@ pub fn mysql_checked_cell(
     site.role == Role::Select
         && occurrence.raw() == expression.node()
         && !values.is_empty()
-        && values.iter().all(mysql_field)
+        && crate::frames::genexpr(|| values.iter().all(mysql_field))
         && mysql_checked_query(ast, plan, false, false, false, false, false, false, false)
 }
 
@@ -1977,6 +1981,7 @@ pub const E4_OPERATORS: &[(&str, &[&str])] = &[("binary", &["+", "-", "*"]), ("u
 /// An E4 literal operand: a finite Float literal token, or one `-` over one; never a slot, a
 /// header parameter, a field or another sign.
 pub fn mysql_float_literal(ast: &Ast, value: &RowValue) -> bool {
+    let _frame = crate::frames::enter("mysql_float_literal");
     use pietto_plan::_project::project_sql_emission_parameters::{ValueNode, tag_of, value_nodes};
     // `parameters.value_nodes` raises ValueError for any other node.
     let Some(constant) = constant_of(value) else {
@@ -2023,6 +2028,7 @@ pub fn mysql_float_arithmetic_cell(
     expression: &PlanExpr,
     values: &[RowValue],
 ) -> bool {
+    let _frame = crate::frames::enter("mysql_float_arithmetic_cell");
     let Some(kind) = e4_kind(Some(expression)) else {
         return false;
     };
@@ -2036,10 +2042,12 @@ pub fn mysql_float_arithmetic_cell(
         }
         _ => false,
     };
-    if values.iter().filter(|value| mysql_field(value)).count() == 1
-        && values
-            .iter()
-            .all(|value| mysql_field(value) || mysql_float_literal(ast, value))
+    if crate::frames::genexpr(|| values.iter().filter(|value| mysql_field(value)).count()) == 1
+        && crate::frames::genexpr(|| {
+            values
+                .iter()
+                .all(|value| mysql_field(value) || mysql_float_literal(ast, value))
+        })
         && selected
         && mysql_checked_query(ast, plan, false, false, false, false, false, false, false)
         && mysql_float_select(ast, plan)
@@ -2048,11 +2056,13 @@ pub fn mysql_float_arithmetic_cell(
     }
     let cells = mysql_float_statement(ast, plan);
     cells.contains(expression.r#ref())
-        && values.iter().all(|value| {
-            mysql_field(value)
-                || mysql_float_literal(ast, value)
-                || matches!(value, RowValue::SQLOperation(operation) if cells.contains(operation.original.r#ref()))
-                || matches!(value, RowValue::SQLParameterRead(read) if read.realization.tag == "Float")
+        && crate::frames::genexpr(|| {
+            values.iter().all(|value| {
+                mysql_field(value)
+                    || mysql_float_literal(ast, value)
+                    || matches!(value, RowValue::SQLOperation(operation) if cells.contains(operation.original.r#ref()))
+                    || matches!(value, RowValue::SQLParameterRead(read) if read.realization.tag == "Float")
+            })
         })
 }
 
@@ -2122,6 +2132,13 @@ fn e4_operands<'a>(plan: &'a ProjectSQLPlan, expression: &PlanExpr) -> Vec<Optio
         PlanExpr::ProjectSQLUnary(unary) => vec![_planned(plan, &unary.operand)],
         _ => panic!("E4 operands of a plan expression that is no unary or binary"),
     }
+}
+
+/// E4B's `operands`: the operands of a unary or binary, each through its `node`.
+fn e4b_operands<'a>(plan: &'a ProjectSQLPlan, expression: &PlanExpr) -> Vec<Option<&'a PlanExpr>> {
+    let _frame = crate::frames::enter("operands");
+    crate::frames::peak(&["node", "_planned"]);
+    e4_operands(plan, expression)
 }
 
 /// Two planned expressions are one (`is`).
@@ -2220,6 +2237,7 @@ pub const E4B_COMPARISONS: &[&str] = &["<", "<=", ">", ">=", "==", "!="];
 /// E4B: the plan expressions of the statement's operations in their cells, inner ones
 /// included, or none; never while emission derives as main (AS_MAIN).
 pub fn mysql_float_statement(ast: &Ast, plan: &ProjectSQLPlan) -> PlanCells {
+    let _frame = crate::frames::enter("mysql_float_statement");
     if AS_MAIN.get() {
         PlanCells::new()
     } else {
@@ -2235,27 +2253,50 @@ struct E4bLaw<'a> {
 
 impl<'a> E4bLaw<'a> {
     fn field(&self, expression: Option<&PlanExpr>) -> bool {
+        let _frame = crate::frames::enter("field");
+        crate::frames::peak(&["key"]);
         read_field(self.plan, expression)
     }
 
     fn literal(&self, expression: Option<&PlanExpr>) -> bool {
+        let _frame = crate::frames::enter("literal");
+        let resolved = match expression {
+            Some(PlanExpr::ProjectSQLUnary(unary))
+                if self.ast.get(unary.expression).operator == "-" =>
+            {
+                crate::frames::peak(&["node", "_planned"]);
+                _planned(self.plan, &unary.operand)
+            }
+            other => other,
+        };
+        if matches!(resolved, Some(PlanExpr::ProjectSQLLiteral(_))) {
+            crate::frames::peak(&["value_tag"]);
+        }
         float_literal(self.ast, self.plan, expression)
     }
 
     fn parameter(&self, expression: Option<&PlanExpr>) -> bool {
-        matches!(expression, Some(e @ PlanExpr::ProjectSQLParameterRead(_)) if value_tag(e).as_deref() == Some("Float"))
+        let _frame = crate::frames::enter("parameter");
+        matches!(expression, Some(e @ PlanExpr::ProjectSQLParameterRead(_))
+            if { crate::frames::peak(&["value_tag"]); value_tag(e).as_deref() == Some("Float") })
+    }
+
+    fn operands(&self, expression: &PlanExpr) -> Vec<Option<&'a PlanExpr>> {
+        e4b_operands(self.plan, expression)
     }
 
     /// "narrow", "fields" (two fields), "parameter" or "nested" for an operation, else None.
     fn operation(&self, expression: Option<&PlanExpr>, inner: bool) -> Option<&'static str> {
+        let _frame = crate::frames::enter("operation");
         let kind = e4_kind(expression)?;
         let expression = expression.expect("kinded");
-        if !e4_operator(self.ast, expression, kind)
-            || value_tag(expression).as_deref() != Some("Float")
-        {
+        if !e4_operator(self.ast, expression, kind) || {
+            crate::frames::peak(&["value_tag"]);
+            value_tag(expression).as_deref() != Some("Float")
+        } {
             return None;
         }
-        let items = e4_operands(self.plan, expression);
+        let items = self.operands(expression);
         let nested: Vec<&PlanExpr> = items
             .iter()
             .filter(|o| !inner && self.operation(**o, true).is_some())
@@ -2264,10 +2305,14 @@ impl<'a> E4bLaw<'a> {
         let fields = items.iter().filter(|o| self.field(**o)).count();
         if nested.len() > 1
             || fields == 0 && nested.is_empty()
-            || items.iter().any(|o| {
-                !self.field(*o)
-                    && nested.iter().all(|n| !same_expression(*o, Some(n)))
-                    && (!self.literal(*o) && !self.parameter(*o) || kind == "unary")
+            || crate::frames::genexpr(|| {
+                items.iter().any(|o| {
+                    !self.field(*o)
+                        && crate::frames::genexpr(|| {
+                            nested.iter().all(|n| !same_expression(*o, Some(n)))
+                        })
+                        && (!self.literal(*o) && !self.parameter(*o) || kind == "unary")
+                })
             })
         {
             return None;
@@ -2293,7 +2338,8 @@ impl<'a> E4bLaw<'a> {
 
     /// The field and parameter operands, depth first in written order.
     fn leaves(&self, expression: &PlanExpr, out: &mut Vec<&'a PlanExpr>) {
-        for o in e4_operands(self.plan, expression) {
+        let _frame = crate::frames::enter("leaves");
+        for o in self.operands(expression) {
             if self.operation(o, true).is_some() {
                 self.leaves(o.expect("an operation is planned"), out);
             } else if self.field(o) || self.parameter(o) {
@@ -2310,17 +2356,23 @@ impl<'a> E4bLaw<'a> {
 
     /// Some field or parameter operand is nullable (law (4)).
     fn nullable(&self, expression: &PlanExpr) -> bool {
-        self.leaves_of(expression)
-            .into_iter()
-            .any(|o| matches!(value_nullable(o), Some(crate::py::BoolOrStr::Bool(true))))
+        let _frame = crate::frames::enter("nullable");
+        crate::frames::genexpr(|| {
+            self.leaves_of(expression)
+                .into_iter()
+                .any(|o| matches!(value_nullable(o), Some(crate::py::BoolOrStr::Bool(true))))
+        })
     }
 
     /// A field operand has the value's nullability (law (4)).
     fn substitutable(&self, expression: &PlanExpr) -> bool {
-        let nullable = self.nullable(expression);
-        self.leaves_of(expression).into_iter().any(|o| {
-            self.field(Some(o))
-                && matches!(value_nullable(o), Some(crate::py::BoolOrStr::Bool(true))) == nullable
+        let _frame = crate::frames::enter("substitutable");
+        crate::frames::genexpr(|| {
+            self.leaves_of(expression).into_iter().any(|o| {
+                self.field(Some(o))
+                    && matches!(value_nullable(o), Some(crate::py::BoolOrStr::Bool(true)))
+                        == self.nullable(expression)
+            })
         })
     }
 }
@@ -2328,14 +2380,33 @@ impl<'a> E4bLaw<'a> {
 /// py: `_project/project_sql_emission_rows.py:1760`
 /// MC E4B's four conditions (the Python comment above E4B_PLAN_TABLES) over one plan, or
 /// P9's JOIN statement. (Python keeps the last plan's answer in an `lru_cache`; it is
-/// recomputed here.)
-pub fn _mysql_float_statement<'p>(ast: &Ast, plan: &'p ProjectSQLPlan) -> PlanCells {
+/// recomputed here, without the frames Python's cache hit never enters.)
+pub fn _mysql_float_statement(ast: &Ast, plan: &ProjectSQLPlan) -> PlanCells {
+    if crate::frames::cached("_mysql_float_statement", std::ptr::from_ref(plan).addr()) {
+        return crate::frames::hidden(|| mysql_float_statement_cells(ast, plan));
+    }
+    let _frame = crate::frames::enter("_mysql_float_statement");
+    mysql_float_statement_cells(ast, plan)
+}
+
+/// The clauses of a definition (dataclasses: comparing one with `None` or `()` runs its
+/// generated `__eq__`) that E4B_AUTHORED leaves out.
+const E4B_OTHER_CLAUSES: &[&str] = &[
+    "limit_clause",
+    "satisfying_clause",
+    "qualify_clause",
+    "let_clause",
+    "distinct_clause",
+];
+
+fn mysql_float_statement_cells<'p>(ast: &Ast, plan: &'p ProjectSQLPlan) -> PlanCells {
     use crate::_project::project_sql_emission_aggregation::function_name;
     use pietto_plan::_project::project_sql_plan_results::ProjectSQLResultPortKey as ResultKey;
     use pietto_plan::py::ProjectRowFieldOrLetBindingEtc4210bf as Key;
     use pietto_plan::py::ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary;
     let owner = &plan.scope.selected_owner;
     let module = &plan.scope.completed.semantic_result.modules[owner.module_position as usize];
+    crate::frames::peak(&["authored_definitions"]);
     let authored = authored_definitions(ast, module)[owner.declaration_position as usize];
     if !plan.joins.is_empty() {
         return _mysql_float_join_statement(ast, plan, authored, module);
@@ -2344,6 +2415,21 @@ pub fn _mysql_float_statement<'p>(ast: &Ast, plan: &'p ProjectSQLPlan) -> PlanCe
     let Some(body) = authored_body(ast, authored) else {
         return PlanCells::new();
     };
+    // Python's generator expressions over the plan's and the definition's fields; the first
+    // field the latter stops at, a clause, compares through its `__eq__`.
+    crate::frames::peak(&["<genexpr>"]);
+    let tables = plan_tables(plan)
+        .iter()
+        .any(|(name, held)| *held && !E4B_PLAN_TABLES(name));
+    if !tables
+        && body
+            .set
+            .iter()
+            .find(|name| !E4B_AUTHORED.contains(name))
+            .is_some_and(|name| E4B_OTHER_CLAUSES.contains(name))
+    {
+        crate::frames::peak(&["<genexpr>", "__eq__"]);
+    }
     let kinds: Vec<Stage> = plan.blocks.iter().map(|block| block.kind).collect();
     let expected: Vec<Stage> = std::iter::repeat_n(Stage::Let, lets.len())
         .chain(std::iter::repeat_n(Stage::Where, plan.filters.len()))
@@ -2353,9 +2439,7 @@ pub fn _mysql_float_statement<'p>(ast: &Ast, plan: &'p ProjectSQLPlan) -> PlanCe
         ))
         .chain([Stage::Projection])
         .collect();
-    if plan_tables(plan)
-        .iter()
-        .any(|(name, held)| *held && !E4B_PLAN_TABLES(name))
+    if tables
         || body.set.iter().any(|name| !E4B_AUTHORED.contains(name))
         || body.naming_declarations.len() != lets.len()
         || kinds != expected
@@ -2371,28 +2455,41 @@ pub fn _mysql_float_statement<'p>(ast: &Ast, plan: &'p ProjectSQLPlan) -> PlanCe
         return PlanCells::new();
     }
     let law = E4bLaw { ast, plan };
-    let node = |reference: &std::sync::Arc<ProjectSQLPlanRef>| _planned(plan, reference);
+    let node = |reference: &std::sync::Arc<ProjectSQLPlanRef>| {
+        let _frame = crate::frames::enter("node");
+        crate::frames::peak(&["_planned"]);
+        _planned(plan, reference)
+    };
     // The `let` a direct read reads (`key(expression) in carried` reads only `let` keys).
     let let_key = |key: Option<&Key>| match key {
         Some(Key::LetBinding(id)) => Some(id.raw()),
         _ => None,
     };
-    let key = |expression: Option<&PlanExpr>| let_key(read_key(plan, expression));
+    let key = |expression: Option<&PlanExpr>| {
+        let _frame = crate::frames::enter("key");
+        let_key(read_key(plan, expression))
+    };
     let mut cells: indexmap::IndexMap<*const ProjectSQLPlanRef, &'p PlanExpr> =
         indexmap::IndexMap::new();
     let mut operations: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
     let mut admit = |expression: Option<&'p PlanExpr>, counted: bool| -> Option<&'static str> {
+        let _frame = crate::frames::enter("admit");
         let kind = law
             .operation(expression, false)
             .filter(|_| law.substitutable(expression.expect("an operation is planned")))?;
         let expression = expression.expect("an operation is planned");
         cells.insert(std::sync::Arc::as_ptr(expression.r#ref()), expression);
-        for o in e4_operands(plan, expression) {
-            if law.operation(o, true).is_some() {
-                let o = o.expect("an operation is planned");
-                cells.insert(std::sync::Arc::as_ptr(o.r#ref()), o);
+        // `cells.update(o for o in operands(expression) if operation(o, True))`: the operands
+        // are read before the generator runs.
+        let operands = e4b_operands(plan, expression);
+        crate::frames::genexpr(|| {
+            for o in operands {
+                if law.operation(o, true).is_some() {
+                    let o = o.expect("an operation is planned");
+                    cells.insert(std::sync::Arc::as_ptr(o.r#ref()), o);
+                }
             }
-        }
+        });
         // (3): a `count` argument of any kind stands in either P6 shape.
         if !counted {
             operations.insert(kind);
@@ -2516,9 +2613,11 @@ pub fn _mysql_float_statement<'p>(ast: &Ast, plan: &'p ProjectSQLPlan) -> PlanCe
         if !plan.filters.is_empty()
             || keyed != all_carried
             || operations.iter().any(|kind| *kind != "narrow")
-            || plan.aggregates.iter().any(|aggregate| {
-                function_name(ast, &aggregate.source).as_deref() != Some("count")
-                    || !aggregate.arguments.is_empty()
+            || crate::frames::genexpr(|| {
+                plan.aggregates.iter().any(|aggregate| {
+                    function_name(ast, &aggregate.source).as_deref() != Some("count")
+                        || !aggregate.arguments.is_empty()
+                })
             })
         {
             return PlanCells::new();
@@ -2561,9 +2660,13 @@ pub fn _mysql_float_statement<'p>(ast: &Ast, plan: &'p ProjectSQLPlan) -> PlanCe
             // P7: the statement's one header parameter, read once.
             || plan.parameters.len() != 1
             || read_parameters.len() != 1
-            || !read_parameters.iter().all(|item| {
-                cells.values().any(|cell| {
-                    e4_operands(plan, cell).into_iter().any(|o| same_expression(o, Some(item)))
+            || !crate::frames::genexpr(|| {
+                read_parameters.iter().all(|item| {
+                    crate::frames::genexpr(|| {
+                        cells.values().any(|cell| {
+                            law.operands(cell).into_iter().any(|o| same_expression(o, Some(item)))
+                        })
+                    })
                 })
             })
             || read_parameters.len()
@@ -4206,6 +4309,7 @@ pub fn _mysql_float_join_statement(
     module: &std::sync::Arc<ProjectLogicalModule>,
 ) -> PlanCells {
     use pietto_plan::py::ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary;
+    let _frame = crate::frames::enter("_mysql_float_join_statement");
     let Some(body) = authored_body(ast, authored) else {
         return PlanCells::new();
     };
@@ -4213,6 +4317,29 @@ pub fn _mysql_float_join_statement(
     let expected: Vec<Stage> = std::iter::repeat_n(Stage::Where, plan.filters.len())
         .chain([Stage::Projection])
         .collect();
+    // Python's generator expressions over the sources and the fields; the first definition
+    // field the last one stops at, a clause, compares through its `__eq__`.
+    if plan.joins.len() == 1
+        && matches!(plan.joins[0].kind.value(), "inner" | "left")
+        && plan.sources.len() == 2
+    {
+        crate::frames::peak(&["<genexpr>"]);
+        if plan
+            .sources
+            .iter()
+            .all(|binding| std::sync::Arc::ptr_eq(&binding.module, module))
+            && !plan_tables(plan)
+                .iter()
+                .any(|(name, held)| *held && !E4B_JOIN_PLAN_TABLES(name))
+            && body
+                .set
+                .iter()
+                .find(|name| !E4B_JOIN_AUTHORED.contains(name))
+                .is_some_and(|name| E4B_OTHER_CLAUSES.contains(name))
+        {
+            crate::frames::peak(&["<genexpr>", "__eq__"]);
+        }
+    }
     if plan.joins.len() != 1
         || !matches!(plan.joins[0].kind.value(), "inner" | "left")
         || plan.sources.len() != 2
@@ -4235,19 +4362,45 @@ pub fn _mysql_float_join_statement(
     {
         return PlanCells::new();
     }
-    let node = |reference: &std::sync::Arc<ProjectSQLPlanRef>| _planned(plan, reference);
-    let field = |expression: Option<&PlanExpr>| matches!(expression, Some(e @ PlanExpr::ProjectSQLJoinedReference(_)) if value_tag(e).as_deref() == Some("Float"));
-    let literal = |expression: Option<&PlanExpr>| float_literal(ast, plan, expression);
+    let node = |reference: &std::sync::Arc<ProjectSQLPlanRef>| {
+        let _frame = crate::frames::enter("node");
+        crate::frames::peak(&["_planned"]);
+        _planned(plan, reference)
+    };
+    let field = |expression: Option<&PlanExpr>| {
+        let _frame = crate::frames::enter("field");
+        matches!(expression, Some(e @ PlanExpr::ProjectSQLJoinedReference(_))
+            if { crate::frames::peak(&["value_tag"]); value_tag(e).as_deref() == Some("Float") })
+    };
+    let literal = |expression: Option<&PlanExpr>| {
+        let _frame = crate::frames::enter("literal");
+        let resolved = match expression {
+            Some(PlanExpr::ProjectSQLUnary(unary)) if ast.get(unary.expression).operator == "-" => {
+                crate::frames::peak(&["node", "_planned"]);
+                _planned(plan, &unary.operand)
+            }
+            other => other,
+        };
+        if matches!(resolved, Some(PlanExpr::ProjectSQLLiteral(_))) {
+            crate::frames::peak(&["value_tag"]);
+        }
+        float_literal(ast, plan, expression)
+    };
     let arithmetic = |expression: Option<&PlanExpr>| {
+        let _frame = crate::frames::enter("arithmetic");
         e4_kind(expression).is_some_and(|kind| {
             let expression = expression.expect("kinded");
             e4_operator(ast, expression, kind)
-                && value_tag(expression).as_deref() == Some("Float")
+                && {
+                    crate::frames::peak(&["value_tag"]);
+                    value_tag(expression).as_deref() == Some("Float")
+                }
                 && !literal(Some(expression))
         })
     };
     // A comparison by `operator` of a field of each JOIN input, both of one tag in `tags`.
     let pair = |expression: Option<&PlanExpr>, operator: &str, tags: &[&str]| {
+        let _frame = crate::frames::enter("pair");
         let Some(PlanExpr::ProjectSQLComparison(comparison)) = expression else {
             return false;
         };
@@ -4255,6 +4408,8 @@ pub fn _mysql_float_join_statement(
             return false;
         }
         let sides = [node(&comparison.left), node(&comparison.right)];
+        // `next(<genexpr>)` per side, then `all(<genexpr>)` and `value_tag`.
+        crate::frames::peak(&["<genexpr>"]);
         let inputs: Vec<Option<&std::sync::Arc<ProjectSQLPlanRef>>> = sides
             .iter()
             .map(|side| {
@@ -4281,11 +4436,17 @@ pub fn _mysql_float_join_statement(
             && tag == sides[1].and_then(value_tag)
             && tag.as_deref().is_some_and(|tag| tags.contains(&tag))
     };
-    let float_key = |expression: Option<&PlanExpr>| match expression {
-        Some(PlanExpr::ProjectSQLUnary(unary)) if ast.get(unary.expression).operator == "not" => {
-            plan.joins[0].kind.value() == "inner" && pair(node(&unary.operand), "!=", &["Float"])
+    let float_key = |expression: Option<&PlanExpr>| {
+        let _frame = crate::frames::enter("float_key");
+        match expression {
+            Some(PlanExpr::ProjectSQLUnary(unary))
+                if ast.get(unary.expression).operator == "not" =>
+            {
+                plan.joins[0].kind.value() == "inner"
+                    && pair(node(&unary.operand), "!=", &["Float"])
+            }
+            _ => pair(expression, "==", &["Float"]),
         }
-        _ => pair(expression, "==", &["Float"]),
     };
     let on = plan.joins[0].on.as_ref().and_then(&node);
     if !(pair(on, "==", &["Int", "Text"])
@@ -4314,7 +4475,7 @@ pub fn _mysql_float_join_statement(
         };
         let fields = operands.iter().filter(|o| field(**o)).count();
         if !(arithmetic(Some(expression))
-            && operands.iter().all(|o| field(*o) || literal(*o))
+            && crate::frames::genexpr(|| operands.iter().all(|o| field(*o) || literal(*o)))
             && (fields == 1 && (operands.len() == 2 || !literal(operands[0]))
                 || fields == 2
                     && matches!(plan_operator(ast, Some(expression)), Some("+" | "*"))
@@ -4325,10 +4486,11 @@ pub fn _mysql_float_join_statement(
         cells.insert(expression.r#ref().clone());
     }
     if cells.is_empty()
-        || plan
-            .expressions
-            .iter()
-            .any(|item| arithmetic(Some(item)) && !cells.contains(item.r#ref()))
+        || crate::frames::genexpr(|| {
+            plan.expressions
+                .iter()
+                .any(|item| arithmetic(Some(item)) && !cells.contains(item.r#ref()))
+        })
     {
         return PlanCells::new();
     }
@@ -9379,6 +9541,7 @@ pub fn block_read_column(target: &SQLBlockTarget) -> Option<(String, std::sync::
 
 /// py: `_project/project_sql_emission_rows.py:6570`
 pub fn signed_range(storage: &Dict) -> Option<(i64, i64)> {
+    let _frame = crate::frames::enter("signed_range");
     let kind = storage.get("kind").expect("storage[\"kind\"]");
     let bits = INT_WIDTHS
         .iter()
@@ -9411,6 +9574,7 @@ pub fn int_bounds(realization: &Realization) -> Option<(i64, i64)> {
 
 /// py: `_project/project_sql_emission_rows.py:6584`
 pub fn proven_int_bounds(realization: &Realization) -> Option<(i64, i64)> {
+    let _frame = crate::frames::enter("proven_int_bounds");
     if realization.tag != "Int" {
         return None;
     }
@@ -9552,6 +9716,7 @@ pub fn constant_realization(
     value: &RowValue,
     family: &str,
 ) -> Result<std::sync::Arc<Realization>, pietto_plan::_project::project_sql_plan::Raised> {
+    let _frame = crate::frames::enter("constant_realization");
     use pietto_plan::_project::project_sql_emission_parameters::{
         PyValue, representation, result_value, tag_of,
     };
@@ -9585,6 +9750,7 @@ pub fn constant_realization(
         C::SQLAnchor(anchor) => &anchor.original,
         C::SQLUnary(unary) => &unary.original,
     };
+    crate::frames::peak(&["representation", "result_value", "value_nodes"]);
     let described = representation(ast, &constant, family)?;
     let tag = tag_of(ast, original)
         .expect("assert tag is not None")
@@ -10242,6 +10408,8 @@ pub fn build_row_value(
     reference_type: ReferenceNode,
     mysql_cells: &PlanCells,
 ) -> Result<RowValue, Problem> {
+    let _frame = crate::frames::enter("build_row_value");
+    crate::frames::peak(&["plan"]);
     use crate::py::BoolOrStr;
     use pietto_plan::_project::project_sql_emission_parameters::{
         self as parameters, OriginalRef, Parameter, PyValue,
@@ -10697,6 +10865,7 @@ pub fn _checked_int(
     high: i64,
     nullable: crate::py::BoolOrStr,
 ) -> Option<std::sync::Arc<Realization>> {
+    let _frame = crate::frames::enter("_checked_int");
     let storage = storage?;
     let limits = signed_range(storage)?;
     if low < limits.0 || high > limits.1 {
@@ -10748,6 +10917,7 @@ pub fn _target_checked_int(
     nullable: &crate::py::BoolOrStr,
     mysql_operands: &[std::sync::Arc<Realization>],
 ) -> Option<std::sync::Arc<Realization>> {
+    let _frame = crate::frames::enter("_target_checked_int");
     if family == "mysql" {
         // Its storage is always my_signed_int (_arithmetic_storage).
         if !mysql_checked_operands(mysql_operands) {
@@ -10877,6 +11047,7 @@ pub fn _widened_int(
     high: i128,
     nullable: &crate::py::BoolOrStr,
 ) -> Option<std::sync::Arc<Realization>> {
+    let _frame = crate::frames::enter("_widened_int");
     let storage = storage.filter(|_| family == "postgres")?;
     let kind = storage.get("kind").expect("storage[\"kind\"]");
     if !NARROW_PG_INTS.iter().any(|narrow| str_is(kind, narrow)) {
@@ -10944,6 +11115,7 @@ pub fn _unary_int(
     nullable: &crate::py::BoolOrStr,
     mysql_checked: bool,
 ) -> Option<std::sync::Arc<Realization>> {
+    let _frame = crate::frames::enter("_unary_int");
     let storage = _arithmetic_storage(family, inner, inner);
     let checked = checked_wide(storage.as_ref(), low, high, nullable)
         .or_else(|| _widened_int(family, storage.as_ref(), low, high, nullable));
@@ -11055,10 +11227,12 @@ pub fn decimal_sum_realization(
 /// py: `_project/project_sql_emission_rows.py:7653`
 /// One exact finite Float literal/sign value, never a field value.
 pub fn _float_literal_value(ast: &Ast, value: &RowValue) -> Option<f64> {
+    let _frame = crate::frames::enter("_float_literal_value");
     use pietto_plan::_project::project_sql_emission_parameters::{
         PyValue, ValueNode, result_value, tag_of, value_nodes,
     };
     // `parameters.value_nodes` raises ValueError for any other node.
+    crate::frames::peak(&["value_nodes"]);
     let constant = constant_of(value)?;
     let nodes = value_nodes(&constant);
     let leaf = nodes.last()?;
@@ -11067,6 +11241,7 @@ pub fn _float_literal_value(ast: &Ast, value: &RowValue) -> Option<f64> {
     {
         return None;
     }
+    crate::frames::peak(&["result_value", "value_nodes"]);
     match result_value(ast, &constant) {
         Ok(PyValue::Float(result)) if result.is_finite() => Some(result),
         Ok(_) => None,
@@ -11077,6 +11252,7 @@ pub fn _float_literal_value(ast: &Ast, value: &RowValue) -> Option<f64> {
 /// py: `_project/project_sql_emission_rows.py:7670`
 /// The E9 operand class retained by the row tree, never an inferred value.
 pub fn decimal_operand_origin(ast: &Ast, value: &RowValue, family: &str) -> Option<&'static str> {
+    let _frame = crate::frames::enter("decimal_operand_origin");
     use pietto_plan::_project::project_sql_emission_parameters::PyValue;
     let realization = realization_of(ast, value, family);
     let source_field = matches!(value, RowValue::SQLStageReference(r)
@@ -11116,6 +11292,7 @@ pub fn _operands(
     uses: &mut Uses,
     reference_type: ReferenceNode,
 ) -> Result<Vec<RowValue>, Problem> {
+    let _frame = crate::frames::enter("_operands");
     refs.iter()
         .map(|reference| {
             build_row_value(
@@ -11144,6 +11321,7 @@ pub fn _binary(
     reference_type: ReferenceNode,
     cell: bool,
 ) -> Result<RowValue, Problem> {
+    let _frame = crate::frames::enter("_binary");
     let operator = ast.get(binary.expression).operator.as_str();
     if !ARITHMETIC.contains(&operator) && !LOGICAL.contains(&operator) {
         return Err(("PIE-B1003", "binary_operator_not_admitted"));
@@ -11158,19 +11336,27 @@ pub fn _binary(
     )?;
     let family = request.family.as_str();
     let plan = request.plan().unwrap_or_else(|error| raise(error));
-    let left = realization_of(ast, &values[0], family);
-    let right = realization_of(ast, &values[1], family);
-    let floats = (
-        _float_literal_value(ast, &values[0]),
-        _float_literal_value(ast, &values[1]),
-    );
+    let (left, right) = crate::frames::genexpr(|| {
+        (
+            realization_of(ast, &values[0], family),
+            realization_of(ast, &values[1], family),
+        )
+    });
+    let floats = crate::frames::genexpr(|| {
+        (
+            _float_literal_value(ast, &values[0]),
+            _float_literal_value(ast, &values[1]),
+        )
+    });
     let direct = values.iter().all(|value| {
         matches!(value, RowValue::SQLStageReference(r)
             if r.column.field.is_some() && r.column.source_port.is_some())
     });
     let origins: Vec<Option<String>> = values
         .iter()
-        .map(|value| decimal_operand_origin(ast, value, family).map(str::to_owned))
+        .map(|value| {
+            crate::frames::genexpr(|| decimal_operand_origin(ast, value, family).map(str::to_owned))
+        })
         .collect();
     let float_values = match floats {
         (Some(left), Some(right)) => Some((left, right)),
@@ -11220,6 +11406,7 @@ pub fn resolved_binary_realization(
     mysql_float: bool,
     paired: bool,
 ) -> Resolved {
+    let _frame = crate::frames::enter("resolved_binary_realization");
     let pair = [left.clone(), right.clone()];
     let not_false = !matches!(nullable, crate::py::BoolOrStr::Bool(false));
     let remainder = mysql_remainder
@@ -11486,6 +11673,7 @@ pub fn _comparison(
     uses: &mut Uses,
     reference_type: ReferenceNode,
 ) -> Result<RowValue, Problem> {
+    let _frame = crate::frames::enter("_comparison");
     let operator = ast.get(comparison.expression).operator.as_str();
     if !COMPARISONS.iter().any(|(known, _)| *known == operator) {
         return Err(("PIE-B1003", "comparison_operator_not_admitted"));
@@ -11499,12 +11687,16 @@ pub fn _comparison(
         reference_type,
     )?;
     let family = request.family.as_str();
-    let left = realization_of(ast, &values[0], family);
-    let right = realization_of(ast, &values[1], family);
+    let (left, right) = crate::frames::genexpr(|| {
+        (
+            realization_of(ast, &values[0], family),
+            realization_of(ast, &values[1], family),
+        )
+    });
     let checked = if matches!(operator, "like" | "not like") {
         resolved_like_realization(family, tag, nullable, &left, &right)
     } else {
-        let rows_both_sides = values.iter().all(_reads_row);
+        let rows_both_sides = crate::frames::genexpr(|| values.iter().all(_reads_row));
         let float_cell = (family == "mysql"
             && rows_both_sides
             && left.tag == "Float"
@@ -11551,6 +11743,7 @@ pub fn _between(
 /// py: `_project/project_sql_emission_rows.py:8129`
 /// A field, captured outer field or block read; a literal or a header parameter reads no row.
 pub fn _reads_row(value: &RowValue) -> bool {
+    let _frame = crate::frames::enter("_reads_row");
     value_nodes(value).iter().any(|node| {
         matches!(
             node,
@@ -13030,6 +13223,7 @@ pub fn _scalar_call(
     uses: &mut Uses,
     reference_type: ReferenceNode,
 ) -> Result<RowValue, Problem> {
+    let _frame = crate::frames::enter("_scalar_call");
     let (symbol, arguments) = match expression {
         PlanExpr::ProjectSQLScalarCall(call) => (&call.callee_symbol, &call.arguments),
         PlanExpr::ProjectSQLAggregateArgumentCall(call) => (&call.callee_symbol, &call.arguments),
@@ -13039,15 +13233,19 @@ pub fn _scalar_call(
     let values = _operands(ast, request, columns, &refs, uses, reference_type)?;
     let family = request.family.as_str();
     let plan = request.plan().unwrap_or_else(|error| raise(error));
-    let realized: Vec<_> = values
-        .iter()
-        .map(|value| realization_of(ast, value, family))
-        .collect();
-    let rows_both_sides = values.iter().all(_reads_row);
-    let statics: Vec<StaticValue> = values
-        .iter()
-        .map(|value| _static_literal_value(ast, value))
-        .collect();
+    let realized: Vec<_> = crate::frames::genexpr(|| {
+        values
+            .iter()
+            .map(|value| realization_of(ast, value, family))
+            .collect()
+    });
+    let rows_both_sides = crate::frames::genexpr(|| values.iter().all(_reads_row));
+    let statics: Vec<StaticValue> = crate::frames::genexpr(|| {
+        values
+            .iter()
+            .map(|value| _static_literal_value(ast, value))
+            .collect()
+    });
     let float_cell = (family == "mysql" && rows_both_sides && symbol.name == "same_value")
         .then(|| mysql_float_cell(ast, request, expression))
         .flatten();
@@ -13083,6 +13281,7 @@ pub fn _conditional(
     uses: &mut Uses,
     reference_type: ReferenceNode,
 ) -> Result<RowValue, Problem> {
+    let _frame = crate::frames::enter("_conditional");
     let refs = [
         &conditional.condition,
         &conditional.when_true,
@@ -13091,10 +13290,12 @@ pub fn _conditional(
     let mut values = _operands(ast, request, columns, &refs, uses, reference_type)?;
     values.swap(0, 1);
     let family = request.family.as_str();
-    let realized: Vec<_> = values
-        .iter()
-        .map(|value| realization_of(ast, value, family))
-        .collect();
+    let realized: Vec<_> = crate::frames::genexpr(|| {
+        values
+            .iter()
+            .map(|value| realization_of(ast, value, family))
+            .collect()
+    });
     let checked = resolved_conditional_realization(family, tag, nullable, &realized)?;
     Ok(operation(expression, "conditional", values, checked))
 }
@@ -13156,16 +13357,20 @@ pub fn _membership(
     uses: &mut Uses,
     reference_type: ReferenceNode,
 ) -> Result<RowValue, Problem> {
+    let _frame = crate::frames::enter("_membership");
     let refs: Vec<_> = std::iter::once(&membership.value)
         .chain(&membership.options)
         .collect();
     let values = _operands(ast, request, columns, &refs, uses, reference_type)?;
     let family = request.family.as_str();
-    let realized: Vec<_> = values
-        .iter()
-        .map(|value| realization_of(ast, value, family))
-        .collect();
-    let row_option_pair = _reads_row(&values[0]) && values[1..].iter().any(_reads_row);
+    let realized: Vec<_> = crate::frames::genexpr(|| {
+        values
+            .iter()
+            .map(|value| realization_of(ast, value, family))
+            .collect()
+    });
+    let row_option_pair =
+        _reads_row(&values[0]) && crate::frames::genexpr(|| values[1..].iter().any(_reads_row));
     let checked =
         resolved_membership_realization(family, tag, nullable, &realized, row_option_pair)?;
     Ok(operation(expression, "membership", values, checked))
@@ -13383,20 +13588,26 @@ pub fn resolved_cast_realization(
 /// py: `_project/project_sql_emission_rows.py:9531`
 /// A literal or carried literal-only LET, never an inferred value range.
 pub fn _static_literal_value(ast: &Ast, value: &RowValue) -> StaticValue {
+    let _frame = crate::frames::enter("_static_literal_value");
     use pietto_plan::_project::project_sql_emission_parameters::{
         ValueNode, result_value, tag_of, value_nodes,
     };
     let candidate = match value {
         RowValue::SQLStageReference(r) => r.column.literal.as_ref()?.value.clone(),
         // `parameters.value_nodes` raises ValueError for any other node.
-        other => constant_of(other)?,
+        other => {
+            crate::frames::peak(&["value_nodes"]);
+            constant_of(other)?
+        }
     };
+    crate::frames::peak(&["value_nodes"]);
     let nodes = value_nodes(&candidate);
     let leaf = nodes.last()?;
     if !matches!(leaf, ValueNode::SQLLiteral(_) | ValueNode::SQLParameter(_)) {
         return None;
     }
     let tag = tag_of(ast, leaf.original())?.to_owned();
+    crate::frames::peak(&["result_value", "value_nodes"]);
     let result = match result_value(ast, &candidate) {
         Ok(result) => result,
         Err(raised) => return caught(raised),
@@ -13462,6 +13673,7 @@ pub fn resolved_scalar_call_realization(
     cell: Option<&Cell>,
     mysql_checked: bool,
 ) -> Resolved {
+    let _frame = crate::frames::enter("resolved_scalar_call_realization");
     use pietto_ir::ir::model::SymbolNamespace;
     const SIGNATURE: Problem = ("PIE-B1003", "scalar_call_signature_not_admitted");
     let postgres = family == "postgres";
@@ -13886,6 +14098,7 @@ pub fn block_read_operands(
 
 /// py: `_project/project_sql_emission_rows.py:10022`
 pub fn realization_of(ast: &Ast, value: &RowValue, family: &str) -> std::sync::Arc<Realization> {
+    let _frame = crate::frames::enter("realization_of");
     match value {
         RowValue::SQLStageReference(v) => v.realization.clone(),
         RowValue::SQLOperation(v) => v.realization.clone(),
@@ -13905,6 +14118,7 @@ pub fn realization_of(ast: &Ast, value: &RowValue, family: &str) -> std::sync::A
 /// py: `_project/project_sql_emission_rows.py:10035`
 /// Preorder image of one admitted tree; constant chains stay a single leaf.
 pub fn value_nodes(value: &RowValue) -> Vec<RowValue> {
+    let _frame = crate::frames::enter("value_nodes");
     _value_nodes(value, false)
 }
 
@@ -13916,6 +14130,7 @@ pub fn rendered_value_nodes(value: &RowValue) -> Vec<RowValue> {
 
 /// py: `_project/project_sql_emission_rows.py:10045`
 pub fn _value_nodes(value: &RowValue, render_order: bool) -> Vec<RowValue> {
+    let _frame = crate::frames::enter("_value_nodes");
     let mut result = vec![value.clone()];
     let mut extend = |operands: &mut dyn Iterator<Item = &RowValue>| {
         for operand in operands {
@@ -13924,8 +14139,13 @@ pub fn _value_nodes(value: &RowValue, render_order: bool) -> Vec<RowValue> {
     };
     match value {
         // A membership read renders its operand before the read relation.
-        RowValue::SQLBlockRead(read) => extend(&mut read.operands.iter().chain(&read.predicate)),
-        RowValue::SQLListOperation(list) => extend(&mut list.operands.iter()),
+        // Python reads these operands through a generator expression (one more frame).
+        RowValue::SQLBlockRead(read) => crate::frames::genexpr(|| {
+            extend(&mut read.operands.iter().chain(&read.predicate));
+        }),
+        RowValue::SQLListOperation(list) => {
+            crate::frames::genexpr(|| extend(&mut list.operands.iter()));
+        }
         RowValue::SQLOperation(operation) => {
             let order = if render_order {
                 rendered_operand_order(&operation.kind, operation.operands.len())
@@ -14344,12 +14564,16 @@ fn checked_wide(
     high: i128,
     nullable: &crate::py::BoolOrStr,
 ) -> Option<std::sync::Arc<Realization>> {
-    _checked_int(
-        storage,
-        i64::try_from(low).ok()?,
-        i64::try_from(high).ok()?,
-        nullable.clone(),
-    )
+    let (Ok(low), Ok(high)) = (i64::try_from(low), i64::try_from(high)) else {
+        // Python's `_checked_int` refuses a range past 64 bits after its `signed_range`.
+        crate::frames::peak(if storage.is_some() {
+            &["_checked_int", "signed_range"]
+        } else {
+            &["_checked_int"]
+        });
+        return None;
+    };
+    _checked_int(storage, low, high, nullable.clone())
 }
 
 /// A `(code, detail)` refusal.

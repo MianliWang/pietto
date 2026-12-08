@@ -337,7 +337,7 @@ fn rendered(result: &R<()>) -> String {
     match result {
         Ok(()) => "ok".into(),
         Err(SchemaError::Compiled(e)) => format!("CompiledError:{}", e.0),
-        Err(SchemaError::Python(name)) => (*name).to_owned(),
+        Err(SchemaError::Python(name) | SchemaError::Raised(name, _)) => (*name).to_owned(),
     }
 }
 
@@ -347,7 +347,7 @@ fn expected(outcome: &Json) -> String {
     }
     match raised(outcome) {
         SchemaError::Compiled(e) => format!("CompiledError:{}", e.0),
-        SchemaError::Python(name) => name.to_owned(),
+        SchemaError::Python(name) | SchemaError::Raised(name, _) => name.to_owned(),
     }
 }
 

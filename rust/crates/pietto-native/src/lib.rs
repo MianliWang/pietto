@@ -709,6 +709,23 @@ mod _native {
         }
     }
 
+    /// How many Python frames deeper than a script's top level the shell's `compile_query` runs,
+    /// as CPython counts them against `sys.getrecursionlimit()` (D-capbound4-1): its frames on
+    /// this thread less 2 (`<module>` and itself), plus 1000 less the limit. A limit above
+    /// 1000 + that gives 0: a Rust bound cannot rise past 1000's (R-CPY R-apidepth-1).
+    fn caller_frames(py: Python<'_>) -> PyResult<usize> {
+        let sys = py.import("sys")?;
+        let limit: i64 = sys.call_method0("getrecursionlimit")?.extract()?;
+        let mut frames = 0_i64;
+        // ValueError without a Python frame (a call from C alone): none.
+        let mut frame = sys.call_method0("_getframe").ok();
+        while let Some(current) = frame.filter(|frame| !frame.is_none()) {
+            frames += 1;
+            frame = Some(current.getattr("f_back")?);
+        }
+        Ok(usize::try_from(frames - 2 + 1000 - limit).unwrap_or(0))
+    }
+
     /// `pietto.execution.compile_query` (route key `project.emit.bundle`) with the shell's
     /// `supported_compatibility` function: `("ok", template)`, `("request", *failure)` or
     /// `("compile", status, emission, text)`. A `str` with a lone surrogate keeps it, as the
@@ -760,9 +777,11 @@ mod _native {
             Root::Raised(error) => return request_refusal(py, &request_failed(py, &error, false)),
         };
         let (compatibility, unsupported) = self::compatibility(compatibility)?;
+        let frames = caller_frames(py)?;
         let result = py.detach(|| {
             on_command_stack(|| {
-                _query::compile_query(
+                _query::compile_query_at(
+                    frames,
                     &project,
                     module,
                     kind,

@@ -61,14 +61,20 @@ use crate::_project::project_refinement_enumeration::{
 use crate::py::{ArtifactFields, PostgresAccessOrMySQLAccess as Access};
 
 /// py: `_project/project_execution_postgres.py:59`
-/// The pinned driver closure of `pietto[execute-postgres]`.
+/// The pinned driver closure of `pietto[execute-postgres]`; the client is compiled in, so no
+/// module of it is ever imported (PL.149, owner option C).
 pub const DRIVERS: &[(&str, &str, Option<&str>)] = &[
-    ("psycopg", "3.3.9", Some("psycopg")),
+    ("psycopg", "3.3.9", None),
     ("psycopg-binary", "3.3.9", None),
 ];
 
 /// py: `_project/project_execution_postgres.py:60`
-pub const DRIVER_ORIGINS: &[(&str, &str, &str)] = &[("psycopg-binary", "3.3.9", "psycopg_binary")];
+/// Each pinned package's file, found without running it and owned by its pinned distribution's
+/// RECORD: a shadowing copy is still refused (EXECUTION_DRIVER_VERSION).
+pub const DRIVER_ORIGINS: &[(&str, &str, &str)] = &[
+    ("psycopg-binary", "3.3.9", "psycopg_binary"),
+    ("psycopg", "3.3.9", "psycopg"),
+];
 
 /// What an attempt raises: Pietto's own exception (class and code), or the driver's unchanged
 /// (its class and SQLSTATE; its message is read only for the cancel observation).
@@ -132,19 +138,13 @@ fn utf8(sql: &[u8]) -> Result<String, OwnerError> {
 }
 
 /// py: `_project/project_execution_postgres.py:63`
-/// psycopg selects its implementation from `PSYCOPG_IMPL`: any other than "binary" would load a
-/// system libpq, so it is refused; then the pinned distributions (`pinned_modules`).
+/// The pinned distributions from their metadata alone (`pinned_modules` with no import): psycopg,
+/// psycopg-binary and a findable `psycopg_c` never load, so `PSYCOPG_IMPL` and psycopg's
+/// implementation choice, which 0.2.3 refuses, select nothing here (PL.149, ALPHA-COMPAT).
 ///
 /// # Errors
-/// `POSTGRES_DRIVER_LIBRARY`, `pinned_modules`'s (EXECUTION_DRIVER_VERSION).
+/// `pinned_modules`'s (EXECUTION_DEPENDENCY_MISSING, EXECUTION_DRIVER_VERSION).
 pub fn drivers() -> Result<(), Raised> {
-    // shortcut: Python also refuses a findable `psycopg_c` module before the pins and checks the
-    // imported implementation (`pq.__impl__`, its owner) after them (POSTGRES_DRIVER_LIBRARY);
-    // the client here is compiled in, so only the environment selection and the pins are
-    // mirrored. Upgrade if a corpus cell installs a `psycopg_c`.
-    if std::env::var_os("PSYCOPG_IMPL").is_some_and(|value| value != "binary") {
-        return Err(ExecutionError::new("POSTGRES_DRIVER_LIBRARY").into());
-    }
     pinned_modules(DRIVERS, "EXECUTION_DRIVER_VERSION", DRIVER_ORIGINS)
 }
 

@@ -57,7 +57,7 @@ fn text(value: &Value) -> String {
 fn failure(error: &SchemaError) -> String {
     match error {
         SchemaError::Compiled(error) => format!("CompiledError:{}", error.0),
-        SchemaError::Python(name) => (*name).to_owned(),
+        SchemaError::Python(name) | SchemaError::Raised(name, _) => (*name).to_owned(),
     }
 }
 

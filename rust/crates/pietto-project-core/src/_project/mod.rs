@@ -64,6 +64,7 @@ pub mod row_expression_schema;
 pub mod row_expression_type_facts;
 pub mod row_lineage;
 pub mod selected_input_index;
+pub mod semantic_frames;
 pub mod trusted_source;
 pub mod window_persistence;
 pub mod window_semantics;

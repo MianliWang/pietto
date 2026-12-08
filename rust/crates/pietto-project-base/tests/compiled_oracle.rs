@@ -53,7 +53,9 @@ fn outcome<T>(result: Result<T, SchemaError>, render: impl FnOnce(T) -> Json) ->
     match result {
         Ok(v) => object("ok", render(v)),
         Err(SchemaError::Compiled(e)) => object("compiled", text(&e.0)),
-        Err(SchemaError::Python(name)) => object("python", text(name)),
+        Err(SchemaError::Python(name) | SchemaError::Raised(name, _)) => {
+            object("python", text(name))
+        }
     }
 }
 

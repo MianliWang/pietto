@@ -15,7 +15,8 @@ use pietto_ast::ast_nodes::{
 };
 use pietto_ast::syntax_admission::explicit_modules_admits;
 use pietto_diag::errors::{Diagnostic, Severity};
-use pietto_semantic::semantic::aggregates::contains_semantic_aggregate;
+use pietto_semantic::semantic::aggregates::contains_semantic_aggregate_within;
+use pietto_semantic::semantic::type_aliases::DepthExceeded;
 
 use crate::_project::project_values::span_location;
 
@@ -309,38 +310,60 @@ pub fn takes_order_and_limit(
 /// py: `_project/relation_captures.py:261` — FROM a relation (not a table
 /// function), an optional WHERE and an ungrouped, window-free SELECT; when
 /// `ordered` it may end in ORDER BY and LIMIT whose ORDER BY reads no
-/// captured field and no aggregate.
-#[must_use]
-pub fn admitted_capture_body(ast: &Ast, r#let: Id<LetRelationDef>, ordered: bool) -> bool {
+/// captured field and no aggregate. `frames` are the Python frames it may push, its own
+/// included: `Err` where its aggregate walks raise RecursionError.
+pub fn admitted_capture_body(
+    ast: &Ast,
+    r#let: Id<LetRelationDef>,
+    ordered: bool,
+    frames: u32,
+) -> Result<bool, DepthExceeded> {
     let Some(body) = select_body(ast, ast.get(r#let).body) else {
-        return false;
+        return Ok(false);
     };
-    matches!(body.from_clause, SelectFrom::FromClause(_))
+    // Python walks each item inside an `any(...)` genexpr, one frame below this one.
+    let item_frames = frames.saturating_sub(2);
+    if !(matches!(body.from_clause, SelectFrom::FromClause(_))
         && body.join_clauses.is_empty()
         && body.let_clause.is_none()
-        && body.group_by_clause.is_none()
-        && body.order_by_clause.is_none_or(|order_by| {
-            ordered
-                && _captured_reads(ast, &[order_by.raw()]).is_empty()
-                && !ast
-                    .get(order_by)
-                    .items
-                    .iter()
-                    .any(|item| contains_semantic_aggregate(ast, ast.get(*item).expression))
-        })
-        && (ordered || body.limit_clause.is_none())
+        && body.group_by_clause.is_none())
+    {
+        return Ok(false);
+    }
+    if let Some(order_by) = body.order_by_clause {
+        if !ordered || !_captured_reads(ast, &[order_by.raw()]).is_empty() {
+            return Ok(false);
+        }
+        for item in &ast.get(order_by).items {
+            if contains_semantic_aggregate_within(ast, ast.get(*item).expression, item_frames)? {
+                return Ok(false);
+            }
+        }
+    }
+    if !((ordered || body.limit_clause.is_none())
         && body.satisfying_clause.is_none()
         && body.qualify_clause.is_none()
         && body.named_windows.is_empty()
-        && body.distinct_clause.is_none()
-        && !body.select_items.iter().any(|item| {
-            let expression = ast.get(*item).expression;
-            ast.kind(expression.raw()) == NodeKind::WindowExpr
-                || contains_semantic_aggregate(ast, expression)
-        })
-        && body
-            .where_clause
-            .is_none_or(|clause| !contains_semantic_aggregate(ast, ast.get(clause).expression))
+        && body.distinct_clause.is_none())
+    {
+        return Ok(false);
+    }
+    for item in &body.select_items {
+        let expression = ast.get(*item).expression;
+        if ast.kind(expression.raw()) == NodeKind::WindowExpr
+            || contains_semantic_aggregate_within(ast, expression, item_frames)?
+        {
+            return Ok(false);
+        }
+    }
+    match body.where_clause {
+        None => Ok(true),
+        Some(clause) => Ok(!contains_semantic_aggregate_within(
+            ast,
+            ast.get(clause).expression,
+            frames.saturating_sub(1),
+        )?),
+    }
 }
 
 /// py: `_project/relation_captures.py:307` — collect relation names read by
@@ -380,9 +403,12 @@ pub fn _read_name(ast: &Ast, node: NodeId) -> String {
         .expect("a relation read has a relation name")
 }
 
-/// py: `_project/relation_captures.py:337`
-#[must_use]
-pub fn _block_diagnostics(ast: &Ast, block_id: Id<BlockRelationDef>) -> Vec<Arc<Diagnostic>> {
+/// py: `_project/relation_captures.py:337`; `frames` as in [`capture_diagnostics`].
+pub fn _block_diagnostics(
+    ast: &Ast,
+    block_id: Id<BlockRelationDef>,
+    frames: u32,
+) -> Result<Vec<Arc<Diagnostic>>, DepthExceeded> {
     let block = ast.get(block_id);
     let mut found = Vec::new();
     let outer = outer_row_bindings(ast, block_id);
@@ -439,7 +465,8 @@ pub fn _block_diagnostics(ast: &Ast, block_id: Id<BlockRelationDef>) -> Vec<Arc<
             && !explicit_modules_admits(NodeKind::ValuesBody))
             || (table_function && !explicit_modules_admits(NodeKind::TableFunctionFromClause));
         let ordered = takes_order_and_limit(ast, block_id, *let_id);
-        if !gated && !admitted_capture_body(ast, *let_id, ordered) {
+        let callee_frames = frames.saturating_sub(1);
+        if !gated && !admitted_capture_body(ast, *let_id, ordered, callee_frames)? {
             let message = if table_function {
                 format!(
                     "Let {} with capture lines reads a table function; \
@@ -456,7 +483,7 @@ pub fn _block_diagnostics(ast: &Ast, block_id: Id<BlockRelationDef>) -> Vec<Arc<
                 format!(
                     "Let {} with capture lines may use only FROM, WHERE and an ungrouped SELECT.{}",
                     r#let.name,
-                    if admitted_capture_body(ast, *let_id, true) {
+                    if admitted_capture_body(ast, *let_id, true, callee_frames)? {
                         _ORDER_HINT
                     } else {
                         ""
@@ -467,7 +494,7 @@ pub fn _block_diagnostics(ast: &Ast, block_id: Id<BlockRelationDef>) -> Vec<Arc<
         }
     }
     if captured.is_empty() {
-        return found;
+        return Ok(found);
     }
     let names: BTreeMap<&str, Id<LetRelationDef>> = captured
         .iter()
@@ -519,7 +546,7 @@ pub fn _block_diagnostics(ast: &Ast, block_id: Id<BlockRelationDef>) -> Vec<Arc<
             node_span(ast, node),
         ));
     }
-    found
+    Ok(found)
 }
 
 /// py: `_project/relation_captures.py:441` — a JOIN of the declaration body
@@ -588,14 +615,20 @@ pub fn _lateral_diagnostics(
 }
 
 /// py: `_project/relation_captures.py:490` — structural capture refusals of
-/// one EXPLICIT_MODULES file.
-#[must_use]
-pub fn capture_diagnostics(ast: &Ast, script: Id<Script>) -> Vec<Arc<Diagnostic>> {
+/// one EXPLICIT_MODULES file. `frames` are the Python frames it may push, its own included
+/// (the recursion limit less its caller's stack depth): `Err` where Python raises RecursionError,
+/// which only the aggregate walks of a let body's expressions can (each nesting level is 2
+/// frames, `contains_semantic_aggregate_within`).
+pub fn capture_diagnostics(
+    ast: &Ast,
+    script: Id<Script>,
+    frames: u32,
+) -> Result<Vec<Arc<Diagnostic>>, DepthExceeded> {
     let mut found = Vec::new();
     for definition in &ast.get(script).definitions {
         if let Definition::BlockRelationDef(block) = definition {
-            found.extend(_block_diagnostics(ast, *block));
+            found.extend(_block_diagnostics(ast, *block, frames.saturating_sub(1))?);
         }
     }
-    found
+    Ok(found)
 }

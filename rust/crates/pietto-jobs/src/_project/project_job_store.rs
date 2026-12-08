@@ -1286,6 +1286,9 @@ fn schema_error(error: schema::SchemaError) -> JobError {
     match error {
         schema::SchemaError::Compiled(error) => JobError::Compiled(error),
         schema::SchemaError::Python(class) => JobError::Raised(Raised::new(class, "")),
+        schema::SchemaError::Raised(class, message) => {
+            JobError::Raised(Raised::new(class, message))
+        }
     }
 }
 

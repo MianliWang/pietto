@@ -14,6 +14,7 @@ use pietto_diag::errors::{Diagnostic, Severity};
 use crate::semantic::model::{
     EffectiveNullability, ResolvedType, RowSchema, TypeKind, ValueType, ValueTypeKind,
 };
+use crate::semantic::type_aliases::DepthExceeded;
 
 /// py: `semantic/aggregates.py:37`
 pub const COUNT_AGGREGATE_NAME: &str = "count";
@@ -224,6 +225,40 @@ pub fn contains_semantic_aggregate(ast: &Ast, expression: Expr) -> bool {
         || child_expressions(ast, expression)
             .into_iter()
             .any(|child| contains_semantic_aggregate(ast, child))
+}
+
+/// [`contains_semantic_aggregate`] counting Python's frames as CPython 3.13.13 pushes them, with
+/// `frames` left (its own included): `Err` where Python raises RecursionError. A level is 2
+/// frames (the call and its `any` genexpr). Below a node, `is_semantic_aggregate_call` calls
+/// `semantic_aggregate_call_name`, which for a call of a simple name calls `list_generator_of`,
+/// which for `sum` or `any` calls `_generator_argument`; a call's `child_expressions` runs that
+/// name test once more, inside `aggregate_order_expressions`.
+pub fn contains_semantic_aggregate_within(
+    ast: &Ast,
+    expression: Expr,
+    frames: u32,
+) -> Result<bool, DepthExceeded> {
+    let call = call_of(expression);
+    let name_frames = match call.and_then(|call| simple_callee(ast, call)) {
+        Some(SUM_AGGREGATE_NAME | "any") => 3,
+        Some(_) => 2,
+        None => 1,
+    };
+    if frames < 2 + name_frames {
+        return Err(DepthExceeded);
+    }
+    if is_semantic_aggregate_call(ast, expression) {
+        return Ok(true);
+    }
+    if call.is_some() && frames < 3 + name_frames {
+        return Err(DepthExceeded);
+    }
+    for child in child_expressions(ast, expression) {
+        if contains_semantic_aggregate_within(ast, child, frames - 2)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// py: `semantic/aggregates.py:259` — the first aggregate call in source traversal order.

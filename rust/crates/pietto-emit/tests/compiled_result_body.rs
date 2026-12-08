@@ -485,7 +485,7 @@ fn cell(
         (Err(error), expected) if has(expected, "exc") => {
             let mine = match &error {
                 SchemaError::Compiled(c) => format!("CompiledError {}", c.0),
-                SchemaError::Python(name) => (*name).to_owned(),
+                SchemaError::Python(name) | SchemaError::Raised(name, _) => (*name).to_owned(),
             };
             let theirs = match has(expected, "category") {
                 true => format!("CompiledError {}", text(get(expected, "category"))),

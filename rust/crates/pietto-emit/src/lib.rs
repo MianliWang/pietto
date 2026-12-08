@@ -15,6 +15,7 @@ macro_rules! name_debug {
 }
 
 pub mod _project;
+pub mod frames;
 pub mod moved;
 pub mod ports;
 pub mod py;

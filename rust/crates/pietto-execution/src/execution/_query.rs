@@ -231,6 +231,39 @@ pub fn _checked_arguments(
     Ok(())
 }
 
+/// [`compile_query`] called from `frames` Python frames below a script's top level, as CPython
+/// counts them against a recursion limit of 1000 (the native entry reads its caller's stack and
+/// limit): every frame bound of the compile refuses that many frames sooner, as 0.2.3's
+/// RecursionError does (D-capbound4-1).
+///
+/// # Errors
+/// [`compile_query`]'s.
+#[allow(clippy::too_many_arguments)] // compile_query's arguments, after the caller's frames
+pub fn compile_query_at(
+    frames: usize,
+    project: &Value,
+    module: &Value,
+    kind: &Value,
+    name: &Value,
+    dialect: &Value,
+    emission_contract: &Value,
+    literal_policy: &Value,
+    supported: &[CompiledValue],
+) -> Result<std::sync::Arc<crate::execution::_query::CompiledQuery>, CompileQueryError> {
+    pietto_semantic::semantic::type_aliases::with_caller_frames(frames, || {
+        compile_query(
+            project,
+            module,
+            kind,
+            name,
+            dialect,
+            emission_contract,
+            literal_policy,
+            supported,
+        )
+    })
+}
+
 /// py: `execution/_query.py:186`. `supported` is the composition root's
 /// `supported_compatibility()` (crate-dag 4.2, context value).
 ///

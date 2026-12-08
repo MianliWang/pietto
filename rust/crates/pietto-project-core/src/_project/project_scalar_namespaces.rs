@@ -1035,6 +1035,7 @@ fn _infer(
     relation_columns: Option<&TypeMap>,
     failed: &[Arc<RelationshipCallFailure>],
 ) -> Arc<ValueType> {
+    let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: `infer`
     let mut copy = ast.clone();
     let shadows = ShadowScope::current();
     let row = RowSchema {
@@ -1082,6 +1083,7 @@ pub fn analyze_project_joined_namespace_expression(
     expression: Expr,
     read_types: Option<&TypeMap>,
 ) -> ProjectJoinedNamespaceExpressionResult {
+    let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: itself
     let environment = &namespace.binding_environment;
     let record = select_project_predicate_expression(
         ast,

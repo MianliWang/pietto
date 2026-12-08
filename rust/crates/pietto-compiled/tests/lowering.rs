@@ -61,7 +61,7 @@ fn int(json: &Json) -> i64 {
 fn rendered(error: &SchemaError) -> String {
     match error {
         SchemaError::Compiled(e) => format!("CompiledError:{}", e.0),
-        SchemaError::Python(name) => (*name).to_owned(),
+        SchemaError::Python(name) | SchemaError::Raised(name, _) => (*name).to_owned(),
     }
 }
 

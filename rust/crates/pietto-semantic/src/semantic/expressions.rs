@@ -2828,6 +2828,72 @@ pub fn rejected_let_names<V>(
         .collect()
 }
 
+/// CPython's recursion limit: a frame past it raises RecursionError.
+const PYTHON_RECURSION_LIMIT: usize = 1000;
+
+thread_local! {
+    /// Python's frame depth at the innermost frame the project completion models (lane
+    /// capbound2): the caller of `infer_row_expression` when it types a row expression.
+    static PYTHON_FRAMES: Cell<usize> = const { Cell::new(0) };
+    /// Whether a typing under [`PYTHON_FRAMES`] needed a frame past the recursion limit.
+    static PYTHON_RECURSION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `frames` more Python frames until it drops: placed in a Rust function whose Python twin
+/// holds that many frames (itself, a closure it calls) on the way to `infer_row_expression`.
+/// The outermost one gives the caller's depth ([`take_python_recursion`]).
+#[must_use]
+pub struct PythonFrames(usize);
+
+impl PythonFrames {
+    pub fn enter(frames: usize) -> Self {
+        let outer = PYTHON_FRAMES.get();
+        PYTHON_FRAMES.set(outer + frames);
+        Self(outer)
+    }
+}
+
+impl Drop for PythonFrames {
+    fn drop(&mut self) {
+        PYTHON_FRAMES.set(self.0);
+    }
+}
+
+/// Whether a row typing since the last call would have raised Python's RecursionError, at the
+/// depths [`PythonFrames`] gave (the walk itself runs to the end; the caller raises).
+pub fn take_python_recursion() -> bool {
+    PYTHON_RECURSION.replace(false)
+}
+
+/// The deepest Python frame `_infer` of `expression` reaches when it runs at frame `depth`,
+/// counting only the frames every such walk holds (a lower bound, so never a refusal Python
+/// does not make): a binary node types its operands through `_binary_value_type` (2 frames a
+/// level), a comparison other than LIKE types them itself and then reads them through
+/// `_reads_null_literal`, its two generator expressions and `_let_chain` (4 frames); a node
+/// already typed returns at once. Measured on CPython 3.13.13 (`tools/capbound2`).
+fn _infer_frames(ast: &Ast, expression: Expr, types: &ValueTypes, depth: usize) -> usize {
+    let mut deepest = depth;
+    let mut pending = vec![(expression, depth)];
+    while let Some((node, depth)) = pending.pop() {
+        deepest = deepest.max(depth);
+        if types.contains_key(&node) {
+            continue;
+        }
+        let (left, right, depth) = match node {
+            Expr::BinaryExpr(id) => (ast.get(id).left, ast.get(id).right, depth + 2),
+            Expr::ComparisonExpr(id) => {
+                if !matches!(ast.get(id).operator.as_str(), "like" | "not like") {
+                    deepest = deepest.max(depth + 4);
+                }
+                (ast.get(id).left, ast.get(id).right, depth + 1)
+            }
+            _ => continue,
+        };
+        pending.extend([(left, depth), (right, depth)]);
+    }
+    deepest
+}
+
 /// py: `semantic/expressions.py:2276` in the skeleton's shape, which lane sem2's window
 /// analysis calls: plain `let:` values, a plain `value_types` dict.
 ///
@@ -2942,6 +3008,11 @@ pub fn infer_row_expression_in(
     } else {
         value_types
     };
+    // Python's `_infer` of the expression runs 2 frames below the modelled caller.
+    let frames = PYTHON_FRAMES.get();
+    if frames > 0 && _infer_frames(ast, expression, types, frames + 2) > PYTHON_RECURSION_LIMIT {
+        PYTHON_RECURSION.set(true);
+    }
     let seed = types.get(&expression).cloned();
     let mut refused: Diags = Vec::new();
     if let Some(captured_value_types) = captured_value_types.filter(|types| !types.is_empty()) {

@@ -57,7 +57,9 @@ fn shown_set(set: &BTreeSet<Address>) -> String {
 fn shown<T>(result: _Compiled<T>, show: impl Fn(&T) -> String) -> String {
     match result {
         Ok(value) => show(&value),
-        Err(SchemaError::Python(class)) => format!("{{\"exc\":\"{class}\"}}"),
+        Err(SchemaError::Python(class) | SchemaError::Raised(class, _)) => {
+            format!("{{\"exc\":\"{class}\"}}")
+        }
         Err(SchemaError::Compiled(error)) => {
             format!("{{\"exc\":\"CompiledError\",\"category\":\"{}\"}}", error.0)
         }

@@ -10,15 +10,16 @@
 //! the open reader's statement (a statement borrows its connection), so a
 //! [`Connection`] and its open reader are one plain value the caller keeps
 //! between batches; every call is a request to that thread and waits for its
-//! reply. An interrupt goes straight to the engine.
+//! reply. An interrupt goes straight to the engine and is recorded for the
+//! open reader.
 
 mod session;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
-pub use duckdb::InterruptHandle;
 pub use duckdb::arrow;
 use duckdb::arrow::array::{Array, AsArray};
 use duckdb::arrow::datatypes::{
@@ -98,6 +99,22 @@ const ENGINE_CLASSES: &[(&str, &str)] = &[
     ("Invalid type", "InvalidTypeException"),
     ("Not implemented", "NotImplementedException"),
 ];
+
+/// `connection.interrupt()`, usable from any thread: the engine's interrupt,
+/// recorded for the open reader, which hands out the rows it holds without
+/// asking the engine.
+pub struct InterruptHandle {
+    engine: Arc<duckdb::InterruptHandle>,
+    requested: AtomicBool,
+}
+
+impl InterruptHandle {
+    /// Interrupts the running statement.
+    pub fn interrupt(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+        self.engine.interrupt();
+    }
+}
 
 /// A statement parameter as Pietto passes it (a `Decimal` goes as its text).
 #[derive(Clone, Debug, PartialEq)]

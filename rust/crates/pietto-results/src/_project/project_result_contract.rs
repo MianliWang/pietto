@@ -87,6 +87,7 @@ impl From<SchemaError> for Raise {
         Self::Other(match error {
             SchemaError::Compiled(error) => Raised::new("CompiledError", &error.0),
             SchemaError::Python(class) => Raised::new(class, ""),
+            SchemaError::Raised(class, message) => Raised::new(class, message),
         })
     }
 }

@@ -48,6 +48,9 @@ fn structural(ast: &Ast, script: pietto_ast::ast_nodes::Id<Script>) -> Vec<Strin
     lines
 }
 
+/// Python's recursion limit: the dump's corpus nests far less deep.
+const FRAMES: u32 = 1000;
+
 fn semantic(ast: &Ast, script: pietto_ast::ast_nodes::Id<Script>) -> Vec<String> {
     let mut lines = Vec::new();
     for definition in &ast.get(script).definitions {
@@ -59,12 +62,13 @@ fn semantic(ast: &Ast, script: pietto_ast::ast_nodes::Id<Script>) -> Vec<String>
             lines.push(format!(
                 "Z {head} L {} A {} {}",
                 span(&ast.get(*r#let).span),
-                py_bool(rc::admitted_capture_body(ast, *r#let, false)),
-                py_bool(rc::admitted_capture_body(ast, *r#let, true)),
+                py_bool(rc::admitted_capture_body(ast, *r#let, false, FRAMES).expect("in bounds")),
+                py_bool(rc::admitted_capture_body(ast, *r#let, true, FRAMES).expect("in bounds")),
             ));
         }
     }
-    for (index, diagnostic) in rc::capture_diagnostics(ast, script).iter().enumerate() {
+    let found = rc::capture_diagnostics(ast, script, FRAMES).expect("in bounds");
+    for (index, diagnostic) in found.iter().enumerate() {
         lines.push(format!("Z D{index:04} {}", diagnostic.repr()));
     }
     lines

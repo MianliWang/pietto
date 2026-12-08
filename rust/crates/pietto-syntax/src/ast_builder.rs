@@ -3,7 +3,8 @@
 //! `AstBuilder` over the CST. It writes the dataclass tree as a generic [`J`]
 //! (`$type`, `$enum`, `$float`), which `json::ast_value` turns into pietto-ast-1.
 
-use crate::cst::{Ch, Cst};
+use crate::cst::{Ch, Cst, NO_PARENT};
+use crate::frames_bases::{BASES, DEEPEST_BASE};
 use crate::json::{J, py_float_repr};
 use crate::tokens::*;
 
@@ -14,16 +15,24 @@ pub struct BuildError {
 }
 type BR<T> = Result<T, BuildError>;
 
-/// The most Python frames the oracle's builder may stand at when it visits a
-/// node (blueprint 3.5): past it, the visit stops the build, as the oracle
-/// runs out of frames (calibrated by tools/syntax/depth_probe.py).
-pub const MAX_VISIT_FRAMES: usize = 972;
+/// CPython's recursion limit (blueprint 3.5): a visit whose oracle frames
+/// reach past it stops the build, as the oracle runs out of frames.
+pub const MAX_VISIT_FRAMES: usize = 1000;
+
+/// Calibration trace (tests/depth.rs `visit_frames`, stage2/prep/syntaxdepth/vcompare.py):
+/// (start token, rule, frames plus the peak above) per visit, while `TRACING` is set.
+#[doc(hidden)]
+pub static TRACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[doc(hidden)]
+pub static TRACE: std::sync::Mutex<Vec<(u32, u16, usize)>> = std::sync::Mutex::new(Vec::new());
 
 /// The most Python frames from the oracle's visit of a context of `rule`
 /// (after its stepping) to a nested visit, over the corpus
-/// (tools/syntax/depth_frames.py on 191f0eed); a rule the corpus never
-/// nested a visit under counts the largest.
-/// shortcut: a per-rule maximum, so the build over-refuses where a rule's path to a nested visit is shorter (R-CPY); model each path when question 4.1 asks for exact depth.
+/// (tools/syntax/depth_frames.py; stage2/prep/syntaxdepth/vcompare.py on
+/// 0.2.3); a rule the corpus never nested a visit under counts the largest.
+/// Primaries and comparisons count their least path here and add the rest
+/// where their longer paths branch (`deeper`).
+/// shortcut: a per-rule maximum elsewhere, so the build over-refuses where a rule's path to a nested visit is shorter (R-CPY); add `deeper` where such a band shows.
 fn frames_to_nested_visit(rule: u16) -> usize {
     match rule {
         RULE_anyExpression
@@ -39,6 +48,9 @@ fn frames_to_nested_visit(rule: u16) -> usize {
         | RULE_limitClause
         | RULE_moduleStatement
         | RULE_parameter
+        | RULE_primaryExpression
+        | RULE_qualifyPrimaryExpression
+        | RULE_qualifyUnaryExpression
         | RULE_queryLetDeclaration
         | RULE_script
         | RULE_selectItem
@@ -49,6 +61,7 @@ fn frames_to_nested_visit(rule: u16) -> usize {
         | RULE_unaryExpression => 3,
         RULE_additiveExpression
         | RULE_andExpression
+        | RULE_comparisonExpression
         | RULE_conditionalExpression
         | RULE_exportStatement
         | RULE_fieldDefinition
@@ -63,6 +76,7 @@ fn frames_to_nested_visit(rule: u16) -> usize {
         | RULE_qualifyAdditiveExpression
         | RULE_qualifyAndExpression
         | RULE_qualifyClause
+        | RULE_qualifyComparisonExpression
         | RULE_qualifyConditionalExpression
         | RULE_qualifyNotExpression
         | RULE_qualifyOrExpression
@@ -72,19 +86,13 @@ fn frames_to_nested_visit(rule: u16) -> usize {
         | RULE_typeDefinition
         | RULE_valuesBody
         | RULE_valuesRow => 4,
-        RULE_comparisonExpression
-        | RULE_constraintDefinition
+        RULE_constraintDefinition
         | RULE_deriveDefinition
-        | RULE_qualifyComparisonExpression
-        | RULE_qualifyPrimaryExpression
         | RULE_satisfyingClause
         | RULE_typeExpression
         | RULE_whereClause => 5,
         RULE_namedWindowDeclaration | RULE_qualifyInlineWindowSpec | RULE_windowSpec => 6,
-        RULE_letRelationDefinition
-        | RULE_primaryExpression
-        | RULE_qualifyWindowExpression
-        | RULE_windowExpression => 7,
+        RULE_letRelationDefinition | RULE_qualifyWindowExpression | RULE_windowExpression => 7,
         _ => 8,
     }
 }
@@ -163,7 +171,7 @@ pub struct B<'c, 'a> {
     copies: u64,
     /// The private 0.1.4 reader: a bare type is IMPLICIT and a `def` type states it.
     legacy: bool,
-    /// The oracle's Python frames at the visit being built (3 at the root's).
+    /// The oracle's Python depth at the visit being built (0: no visit yet).
     frames: usize,
     /// The start token of the visit that passed [`MAX_VISIT_DEPTH`]
     /// (py: `deepest` when the build raised `RecursionError`); the build failed.
@@ -175,7 +183,7 @@ impl<'c, 'a> B<'c, 'a> {
         B {
             c,
             legacy,
-            frames: 3,
+            frames: 0,
             deep: None,
             path: path.cloned(),
             header: Vec::new(),
@@ -1514,10 +1522,12 @@ impl<'c, 'a> B<'c, 'a> {
         use_kind: (&str, &str),
         base: Option<J>,
     ) -> BR<J> {
+        // py: its tail's token lookups climb 13 frames above its visit.
+        self.touch(n, 13)?;
         let call = self.call_expr(
             self.r(n, RULE_dottedName).unwrap(),
             self.r(n, RULE_callSuffix).unwrap(),
-            true,
+            0,
         )?;
         let callee = get(&call, "callee").unwrap();
         let parts: Vec<String> = match type_of(callee) {
@@ -1576,11 +1586,15 @@ impl<'c, 'a> B<'c, 'a> {
         if self.c.rule_of(spec_ctx) == RULE_windowSpec {
             self.reject_inline_window_clause(spec_ctx)?;
         }
-        let spec = if self.c.rule_of(spec_ctx) == RULE_windowSpec {
-            self.window_spec(spec_ctx)?
-        } else {
-            self.qualify_inline_window_spec(spec_ctx)?
-        };
+        // py: the spec is a visit of its own, 4 frames below the window
+        // expression's and 6 above its expressions; the call's are 7 below.
+        let spec = self.deeper(3, |b| {
+            if b.c.rule_of(spec_ctx) == RULE_windowSpec {
+                b.window_spec(spec_ctx)
+            } else {
+                b.qualify_inline_window_spec(spec_ctx)
+            }
+        })?;
         let namespace: Vec<J> = parts[..parts.len() - 1]
             .iter()
             .map(|s| J::s(s.clone()))
@@ -1609,6 +1623,59 @@ impl<'c, 'a> B<'c, 'a> {
                 ("null_treatment", opt(nulls)),
             ],
         ))
+    }
+    /// The deepest frame the oracle reaches above its visit of `n` before a
+    /// visit this builder makes too (stage2/prep/syntaxdepth/vcompare.py over
+    /// the corpus and the lane's shapes); 11 for a kind not measured.
+    fn peak_above(&self, n: u32) -> usize {
+        match self.c.rule_of(n) {
+            RULE_primaryExpression | RULE_qualifyPrimaryExpression
+                if self.c.kid_count(n) == 1
+                    && (self.r(n, RULE_literal).is_some()
+                        || self.r(n, RULE_dottedName).is_some()) =>
+            {
+                9
+            }
+            RULE_qualifyWindowExpression => 13,
+            RULE_comparisonExpression | RULE_qualifyComparisonExpression => 8,
+            RULE_conditionalExpression
+            | RULE_orExpression
+            | RULE_andExpression
+            | RULE_notExpression
+            | RULE_additiveExpression
+            | RULE_multiplicativeExpression
+            | RULE_qualifyConditionalExpression
+            | RULE_qualifyOrExpression
+            | RULE_qualifyAndExpression
+            | RULE_qualifyNotExpression
+            | RULE_qualifyAdditiveExpression => 7,
+            RULE_unaryExpression | RULE_qualifyUnaryExpression | RULE_frameBound => 6,
+            _ => 11,
+        }
+    }
+    /// Stops the build where the oracle runs out of frames `peak` above a
+    /// context of `n` it visits and this builder walks inline.
+    fn touch(&mut self, n: u32, peak: usize) -> BR<()> {
+        if self.frames > 0 && self.frames + peak > MAX_VISIT_FRAMES {
+            self.deep = Some(self.c.n(n).start);
+            return Err(self.err("", self.c.n(n).start));
+        }
+        if TRACING.load(std::sync::atomic::Ordering::Relaxed) && self.frames > 0 {
+            TRACE
+                .lock()
+                .unwrap()
+                .push((self.c.n(n).start, self.c.rule_of(n), self.frames + peak));
+        }
+        Ok(())
+    }
+    /// Runs `f` with `k` more oracle frames below the current visit, where the
+    /// oracle visits a context this builder walks inline.
+    fn deeper<T>(&mut self, k: usize, f: impl FnOnce(&mut Self) -> BR<T>) -> BR<T> {
+        let k = if self.frames == 0 { 0 } else { k };
+        self.frames += k;
+        let r = f(self);
+        self.frames -= k;
+        r
     }
     fn reject_inline_window_clause(&self, n: u32) -> BR<()> {
         if let Some(i) = self.r(n, RULE_windowInlineClause) {
@@ -1808,6 +1875,8 @@ impl<'c, 'a> B<'c, 'a> {
         ]))
     }
     fn frame_bound(&mut self, n: u32) -> BR<J> {
+        // py: a visit of its own.
+        self.touch(n, self.peak_above(n))?;
         let bound = |kind: (&str, &str), offset: J| {
             let mut f = vec![
                 ("kind", en("WindowFrameBoundKind", kind.0, kind.1)),
@@ -1832,7 +1901,8 @@ impl<'c, 'a> B<'c, 'a> {
         } else {
             ("OFFSET_FOLLOWING", "offset_following")
         };
-        let offset = self.visit(self.r(n, RULE_expression).unwrap())?;
+        // py: the bound is a visit of its own, 3 frames above its offset's.
+        let offset = self.deeper(3, |b| b.visit(b.r(n, RULE_expression).unwrap()))?;
         Ok(bound(k, offset))
     }
     fn satisfying_clause(&mut self, n: u32) -> BR<J> {
@@ -2075,11 +2145,40 @@ impl<'c, 'a> B<'c, 'a> {
     // ---- expressions -------------------------------------------------------
     /// py: `AstBuilder.visit`; `frames` counts the oracle's Python frames at
     /// this visit, and past [`MAX_VISIT_FRAMES`] the build stops.
-    pub fn visit(&mut self, mut n: u32) -> BR<J> {
-        if self.frames > MAX_VISIT_FRAMES {
-            self.deep = Some(self.c.n(n).start);
-            return Err(self.err("", self.c.n(n).start));
+    pub fn visit(&mut self, n: u32) -> BR<J> {
+        let root = self.frames == 0;
+        if root {
+            self.frames = self.base(n);
         }
+        let built = self.visit_at(n);
+        if root {
+            self.frames = 0;
+        }
+        built
+    }
+    /// The oracle's depth at the first visit of an expression: by the rules
+    /// above it (the trailing operand-only ones dropped), else the deepest seen.
+    fn base(&self, n: u32) -> usize {
+        let mut rules = Vec::new();
+        let mut a = self.c.n(n).parent;
+        while a != NO_PARENT && self.c.rule_of(a) != u16::MAX {
+            rules.push(self.c.rule_of(a));
+            a = self.c.n(a).parent;
+        }
+        let trailing = rules.iter().take_while(|r| is_pass_through(**r)).count();
+        let key: Vec<&str> = rules[trailing..]
+            .iter()
+            .rev()
+            .map(|r| RULES[*r as usize])
+            .collect();
+        let key = key.join("/");
+        let base = BASES
+            .binary_search_by(|(k, _)| (*k).cmp(key.as_str()))
+            .map_or(DEEPEST_BASE, |i| BASES[i].1);
+        usize::from(base)
+    }
+    fn visit_at(&mut self, mut n: u32) -> BR<J> {
+        let start = self.c.n(n).start;
         loop {
             let r = self.c.rule_of(n);
             let count = self.c.kid_count(n);
@@ -2093,6 +2192,17 @@ impl<'c, 'a> B<'c, 'a> {
             } else {
                 break;
             }
+        }
+        if self.frames + self.peak_above(n) > MAX_VISIT_FRAMES {
+            self.deep = Some(start);
+            return Err(self.err("", start));
+        }
+        if TRACING.load(std::sync::atomic::Ordering::Relaxed) {
+            let rule = self.c.rule_of(n);
+            TRACE
+                .lock()
+                .unwrap()
+                .push((self.c.n(n).start, rule, self.frames + self.peak_above(n)));
         }
         let weight = frames_to_nested_visit(self.c.rule_of(n));
         self.frames += weight;
@@ -2231,7 +2341,8 @@ impl<'c, 'a> B<'c, 'a> {
         if !operators.is_empty() {
             let mut values = vec![left];
             for &o in &operands[1..] {
-                values.push(self.visit(o)?);
+                // py: operands after the first are visited from a generator, a frame deeper.
+                values.push(self.deeper(1, |b| b.visit(o))?);
             }
             if operators.len() == 2 && operators.iter().all(|&o| self.text(o) == "<=") {
                 let mut it = values.into_iter();
@@ -2254,7 +2365,8 @@ impl<'c, 'a> B<'c, 'a> {
                 let left = if index == 0 {
                     values[0].take().unwrap()
                 } else {
-                    self.copy(operands[index])?
+                    // py: `_copy` is a frame of its own.
+                    self.deeper(1, |b| b.copy(operands[index]))?
                 };
                 let text = self.text(op);
                 let operator = if text == "notlike" {
@@ -2334,7 +2446,8 @@ impl<'c, 'a> B<'c, 'a> {
                     RULE_expression
                 },
             ) {
-                options.push(self.visit(o)?);
+                // py: the options are visited from a generator, a frame deeper.
+                options.push(self.deeper(1, |b| b.visit(o))?);
             }
             return Ok(obj(
                 "MembershipExpr",
@@ -2350,8 +2463,13 @@ impl<'c, 'a> B<'c, 'a> {
     }
     fn primary(&mut self, n: u32) -> BR<J> {
         let q = self.c.rule_of(n) == RULE_qualifyPrimaryExpression;
+        // py: a primary's nested visits are 3 frames below it (an any expression's
+        // own visit, a literal's, a window's), a call's arguments 6 (a qualify
+        // call's 5), its order items 7, a generator's 4 and a cast's value 4 at most.
         if let Some(a) = self.r(n, RULE_anyExpression) {
-            return self.any_expression(a);
+            return self.deeper(frames_to_nested_visit(RULE_anyExpression), |b| {
+                b.any_expression(a)
+            });
         }
         if q && let Some(w) = self.r(n, RULE_qualifyWindowExpression) {
             return self.visit(w);
@@ -2366,7 +2484,7 @@ impl<'c, 'a> B<'c, 'a> {
         };
         if self.t(n, CAST).is_some() {
             let span = self.span(n);
-            let value = self.visit(self.r(n, expr_rule).unwrap())?;
+            let value = self.deeper(1, |b| b.visit(b.r(n, expr_rule).unwrap()))?;
             let target = self.type_expression(self.r(n, RULE_typeExpression).unwrap())?;
             return Ok(obj(
                 "CastExpr",
@@ -2413,7 +2531,7 @@ impl<'c, 'a> B<'c, 'a> {
                     let span = self.span_between(dotted, cs);
                     let mut args = Vec::new();
                     for e in self.rs(cs, RULE_qualifyExpression) {
-                        args.push(self.visit(e)?);
+                        args.push(self.deeper(2, |b| b.visit(e))?);
                     }
                     Ok(obj(
                         "CallExpr",
@@ -2433,7 +2551,7 @@ impl<'c, 'a> B<'c, 'a> {
         };
         if self.r(arguments, RULE_generatorTail).is_some() {
             let span = self.span_between(dotted, arguments);
-            let generator = self.generator(arguments)?;
+            let generator = self.deeper(1, |b| b.generator(arguments))?;
             return Ok(obj(
                 "CallExpr",
                 vec![
@@ -2444,18 +2562,20 @@ impl<'c, 'a> B<'c, 'a> {
                 ],
             ));
         }
-        self.call_expr(dotted, arguments, false)
+        self.call_expr(dotted, arguments, 3)
     }
-    fn call_expr(&mut self, dotted: u32, suffix: u32, _window: bool) -> BR<J> {
+    /// `deeper`: the oracle's frames to the arguments' visits past the caller's
+    /// weight (a window call's are its weight); order items take one more.
+    fn call_expr(&mut self, dotted: u32, suffix: u32, deeper: usize) -> BR<J> {
         let span = self.span_between(dotted, suffix);
         let callee = self.dotted_name_expr(dotted);
         let mut args = Vec::new();
         for e in self.rs(suffix, RULE_expression) {
-            args.push(self.visit(e)?);
+            args.push(self.deeper(deeper, |b| b.visit(e))?);
         }
         let mut order = Vec::new();
         for o in self.rs(suffix, RULE_orderItem) {
-            order.push(self.order_item(o, true)?);
+            order.push(self.deeper(deeper + 1, |b| b.order_item(o, true))?);
         }
         Ok(obj(
             "CallExpr",

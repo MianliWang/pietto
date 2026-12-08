@@ -50,7 +50,7 @@ fn shown(result: _Compiled<Option<Address>>) -> Json {
             Json::Str(pyvalue::PyStr::from(at.kind.as_str())),
             Json::Int(pyvalue::PyInt::from(at.position)),
         ]),
-        Err(SchemaError::Python(class)) => Json::Object(vec![(
+        Err(SchemaError::Python(class) | SchemaError::Raised(class, _)) => Json::Object(vec![(
             Key::Str(pyvalue::PyStr::from("exc")),
             Json::Str(pyvalue::PyStr::from(class)),
         )]),

@@ -21,3 +21,7 @@ sha2 = { version = "=0.11.1", default-features = false }
 [features]
 # The derive differential test (`tests/derive_compiled.rs`): its port stub follows the trait.
 oracle-derive = []
+
+[dev-dependencies]
+# tests/semantic_frames.rs parses its sources (capbound3); the same dev edge as sandbox main's.
+pietto-syntax = { path = "../pietto-syntax" }

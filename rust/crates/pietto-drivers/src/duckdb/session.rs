@@ -2,7 +2,7 @@
 //! and the open reader's statement, and answers one request at a time.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -18,9 +18,9 @@ use duckdb::vtab::{
     BindInfo, InitInfo, TableFunctionInfo, VTab, record_batch_to_duckdb_data_chunk,
     to_duckdb_logical_type_for_field,
 };
-use duckdb::{InterruptHandle, Statement, params_from_iter};
+use duckdb::{Statement, params_from_iter};
 
-use super::{DuckError, Param, rows};
+use super::{DuckError, InterruptHandle, Param, rows};
 use crate::value::Value;
 
 pub(super) enum Request {
@@ -57,8 +57,12 @@ pub(super) fn serve(database: &str, inbox: &Receiver<Request>, outbox: &Sender<R
             return;
         }
     };
+    let interrupt = Arc::new(InterruptHandle {
+        engine: conn.interrupt_handle(),
+        requested: AtomicBool::new(false),
+    });
     if outbox
-        .send(Reply::Opened(Ok(conn.interrupt_handle())))
+        .send(Reply::Opened(Ok(Arc::clone(&interrupt))))
         .is_err()
     {
         return;
@@ -81,7 +85,9 @@ pub(super) fn serve(database: &str, inbox: &Receiver<Request>, outbox: &Sender<R
             ),
             Request::OpenReader(sql, params, batch_rows) => {
                 reader = None;
-                Reply::Done(open(&conn, &sql, &params, batch_rows).map(|r| reader = Some(r)))
+                Reply::Done(
+                    open(&conn, &sql, &params, batch_rows, &interrupt).map(|r| reader = Some(r)),
+                )
             }
             Request::ReadNext => Reply::Batch(reader.as_mut().map_or(Ok(None), Reader::next)),
             Request::CloseReader => {
@@ -269,6 +275,9 @@ struct Reader<'c> {
     /// Whether a chunk shorter than the vector size ends a run ([`runs`]).
     runs: bool,
     ended: bool,
+    /// Whether a read has returned the end.
+    stopped: bool,
+    interrupt: Arc<InterruptHandle>,
 }
 
 /// Whether the statement can feed its result from a second producer (a
@@ -294,6 +303,7 @@ fn open<'c>(
     sql: &str,
     params: &[Param],
     batch_rows: usize,
+    interrupt: &Arc<InterruptHandle>,
 ) -> Result<Reader<'c>, DuckError> {
     if batch_rows == 0 {
         return Err(DuckError::new(
@@ -301,6 +311,8 @@ fn open<'c>(
             "Approximate Batch Size of Record Batch MUST be higher than 0",
         ));
     }
+    // A statement starts with the engine's interrupt cleared.
+    interrupt.requested.store(false, Ordering::SeqCst);
     Ok(Reader {
         stmt: stream(conn, sql, params)?,
         held: VecDeque::new(),
@@ -308,6 +320,8 @@ fn open<'c>(
         batch_rows,
         runs: runs(sql),
         ended: false,
+        stopped: false,
+        interrupt: Arc::clone(interrupt),
     })
 }
 
@@ -356,8 +370,18 @@ impl Reader<'_> {
     /// chunk shorter than the engine's vector size stands for it. A batch is
     /// delivered only whole: rows fetched for one that then fails are lost
     /// with it. Every engine error here is `OSError`, as PyArrow raises the
-    /// stream's `EIO`.
+    /// stream's `EIO`. The package asks the engine on every read, so an
+    /// interrupt is raised by each read until the end has been read, also
+    /// where the rows were produced before it.
     fn next(&mut self) -> Result<Option<RecordBatch>, DuckError> {
+        // Rows held or the end fetched: the engine is not asked below.
+        let ahead = self.ended || !self.held.is_empty();
+        if ahead && !self.stopped && self.interrupt.requested.load(Ordering::SeqCst) {
+            self.ended = true;
+            self.held.clear();
+            self.offset = 0;
+            return Err(DuckError::new("OSError", "INTERRUPT Error: Interrupted!"));
+        }
         // shortcut: in such a statement a filter's or a window's short chunk
         // ends a run here but not in the package, and a run of a multiple of
         // 2048 rows runs on into the next (progress/drivers3.md, class A);
@@ -392,7 +416,10 @@ impl Reader<'_> {
             }
         }
         match (parts.len(), whole) {
-            (0, _) => Ok(None),
+            (0, _) => {
+                self.stopped = true;
+                Ok(None)
+            }
             // A whole chunk goes as DuckDB's own Arrow export made it.
             (1, Some(chunk)) => Ok(Some(chunk)),
             _ => concat_batches(&parts[0].schema(), &parts)

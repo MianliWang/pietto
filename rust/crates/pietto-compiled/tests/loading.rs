@@ -71,7 +71,7 @@ fn rendered(result: &Result<impl Sized, SchemaError>) -> String {
     match result {
         Ok(_) => "ok".into(),
         Err(SchemaError::Compiled(e)) => format!("CompiledError:{}", e.0),
-        Err(SchemaError::Python(name)) => (*name).to_owned(),
+        Err(SchemaError::Python(name) | SchemaError::Raised(name, _)) => (*name).to_owned(),
     }
 }
 

@@ -5519,6 +5519,7 @@ pub fn _analyze_no_join_scalar_record(
     >,
     record: Option<Arc<crate::_project::project_relationship_predicates::ProjectRelationshipPredicateExpression>>,
 ) -> Arc<ProjectNoJoinScalarExpression> {
+    let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: `_analyze_no_join_scalar`
     use crate::_project::existence_values::{ProjectAnyField, ProjectAnyLetValue};
     let definition = _derived_definition(owner);
     let normalized = record
@@ -5611,6 +5612,7 @@ pub fn _analyze_no_join_scalar_record(
     let infer = |schema: &pietto_semantic::semantic::model::RowSchema,
                  found: &mut Vec<Arc<Diagnostic>>,
                  types: &mut IndexMap<Expr, Arc<ValueType>>| {
+        let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: `infer`
         pietto_semantic::semantic::expressions::infer_row_expression(
             ast,
             normalized,
@@ -5694,6 +5696,7 @@ pub fn _no_join_where(
         crate::_project::project_relationship_predicates::ProjectRelationshipPredicateExpression,
     >],
 ) -> crate::py::ProjectConcreteNoJoinWhereOrProjectNoJoinScalarExpression {
+    let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: itself
     use crate::py::ProjectConcreteNoJoinWhereOrProjectNoJoinScalarExpression as Where;
     let definition = _derived_definition(owner);
     let Some(clause) = *derived!(ast, &definition, where_clause) else {
@@ -10481,6 +10484,7 @@ pub fn _complete_no_join_output(
     upstream_entry: &crate::_project::project_final_outputs::ProjectConcreteEffectiveOutputEntry,
     available: &[crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry],
 ) -> crate::py::ProjectCompletedEffectiveOutputOrProjectEffectiveOutputCompletionTerminalEtc1461a2 {
+    let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: itself
     use crate::_project::aggregate_grouped_clause_facts::ProjectAggregateGroupedClauseReadinessStatus as ReadinessStatus;
     use crate::_project::existence_values::{ProjectAnyField, ProjectAnyLetValue};
     use crate::_project::model::{
@@ -11250,6 +11254,7 @@ pub fn _promoted_scalar_producer(
 ) -> Option<
     crate::py::ProjectCompletedEffectiveOutputOrProjectEffectiveOutputCompletionTerminalEtc1461a2,
 > {
+    let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: itself
     use crate::_project::aggregate_grouped_clause_facts::ProjectAggregateGroupedClauseReadinessStatus as ReadinessStatus;
     use crate::py::ProjectCompletedEffectiveOutputOrProjectEffectiveOutputCompletionTerminalEtc1461a2 as Finished;
     use crate::py::WindowComputationAnalysisOrAggregateWindowComputationEtc306895 as Analysis;
@@ -11956,6 +11961,7 @@ impl _CurrentJoinBuild {
         >,
         available: &[crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry],
     ) -> Option<crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry> {
+        let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: itself
         use crate::_project::project_current_join_inputs::{
             ProjectCurrentBindingInput, ProjectCurrentInputAuthority, ProjectCurrentInputBlocker,
             ProjectCurrentJoinInputFailure, ProjectCurrentJoinInputScope,
@@ -12365,6 +12371,7 @@ impl _CurrentJoinBuild {
     ) -> Option<
         std::sync::Arc<crate::_project::project_final_outputs::ProjectCompletedEffectiveOutput>,
     > {
+        let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: itself
         // Python restores the mutable maps and truncates the append-only lists: the same state.
         let saved = self.clone();
         if let Some(ProjectEffectiveOutputCompletionEntry::ProjectCompletedEffectiveOutput(
@@ -12441,6 +12448,7 @@ pub fn build_project_effective_output_completion(
         &std::sync::Arc<crate::_project::project_join_conditions::ProjectJoinConditionSet>,
     >,
 ) -> std::sync::Arc<crate::_project::project_final_outputs::ProjectEffectiveOutputCompletion> {
+    let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: itself
     use crate::_project::project_completion::ProjectEffectiveOutputTerminalReason as BaseReason;
     use crate::py::DefinitionOrValuesRelationDefEtcab6652 as Occ;
     use crate::py::ProjectCompletedEffectiveOutputOrProjectEffectiveOutputCompletionTerminalEtc1461a2 as Finished;

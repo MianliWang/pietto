@@ -32,8 +32,10 @@ pub enum FailKind {
 }
 
 /// The deepest rule nesting the parser enters (blueprint 3.5): the parse
-/// stops past it, as the oracle's parser runs out of Python frames.
-/// shortcut: a fixed bound calibrated by tools/syntax/depth_probe.py, which only over-refuses (R-CPY); model the oracle's frames when question 4.1 asks for exact depth.
+/// stops past it, as the oracle's parser runs out of Python frames. ANTLR's
+/// long predictions, whose closures climb far above the nesting, are counted
+/// on the parsed tree ([`crate::frames`]).
+/// shortcut: a fixed bound calibrated by tools/syntax/depth_probe.py that keeps 127 frames for the predictions at the deepest rule, so it only over-refuses (R-CPY: parentheses, calls, in-lists); count those predictions as `frames` does to close the band.
 pub const MAX_RULE_DEPTH: usize = 872;
 
 /// H1 counters: where the probe's imitation of DefaultErrorStrategy is known to be
