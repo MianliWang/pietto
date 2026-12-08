@@ -1,0 +1,282 @@
+# The release recipe's four native wheels, off every push (PL.141 (3)): they run each day on
+# main's head and, by workflow_dispatch, on each release commit, which the release script requires
+# green, as it does windows.yml's run. Each platform is built by two independent jobs whose wheels
+# must be byte-equal; compare keeps one set and its SHA256SUMS, and installs resolves pietto from
+# that set on each platform's interpreters. The wheels and SHA256SUMS stay run artifacts: nothing
+# here signs, attests or uploads them anywhere else, and the token is read-only. Actions are
+# pinned by commit SHA to ci.yml's pins, with no cache (pinned actions and generated artifacts are
+# trust boundaries); the manylinux_2_28 images are pinned by digest, Rust by rustup-init's sha256
+# and maturin and delocate by hash.
+name: Release wheels
+
+on:
+  schedule:
+    - cron: "43 8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: Wheel ${{ matrix.platform }} (${{ matrix.replica }})
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - linux-x86_64
+          - linux-aarch64
+          - macos-arm64
+          - windows-x86_64
+        replica:
+          - a
+          - b
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:d086f64cddcace250ef0f0073583c51b8298159303290a730c9f59bd91edfd2c
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:34a5e614a4eb26f73f8bf44cbbf2acf8011620453d03ea35a58537bb3cde44de
+          - platform: macos-arm64
+            os: macos-15
+          - platform: windows-x86_64
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      SMOKE_PYTHONS: "3.12.10 3.13.15 3.14.10"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Commit time as SOURCE_DATE_EPOCH
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Build in the pinned manylinux_2_28 container (gcc-toolset, auditwheel show)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/wheel"
+          docker run --rm -e SOURCE_DATE_EPOCH -e HOST_UID="$(id -u)" \
+            -v "$PWD:/io:ro" -v "$RUNNER_TEMP/wheel:/out" "${{ matrix.image }}" \
+            bash /io/tools/native/release/build-manylinux.sh
+
+      - name: Set up the build Python (the abi3 floor; also runs the checks)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+      - name: Build natively (macOS clang and libc++, Windows MSVC with a static CRT)
+        if: runner.os != 'Linux'
+        env:
+          # The wheel tag follows the minimum macOS version; pinned so it never drifts with the image.
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+          python -m pip install --require-hashes --no-deps --only-binary :all: \
+            -r ci/maturin-requirements.txt
+          if [ "$RUNNER_OS" = Windows ]; then w() { cygpath -w "$1"; }; else w() { printf '%s' "$1"; }; fi
+          export CARGO_TARGET_DIR="$(w "$RUNNER_TEMP/target")"
+          maps="$(w "$GITHUB_WORKSPACE")=/src $(w "${CARGO_HOME:-$HOME/.cargo}")=/cargo"
+          maps+=" $(w "${RUSTUP_HOME:-$HOME/.rustup}")=/rustup $CARGO_TARGET_DIR=/target"
+          RUSTFLAGS=""
+          for m in $maps; do RUSTFLAGS+=" --remap-path-prefix=$m"; done
+          if [ "$RUNNER_OS" = Windows ]; then
+            # Static CRT: DuckDB's C++ would otherwise import MSVCP140.dll, which CPython does not
+            # ship (it ships vcruntime140.dll and vcruntime140_1.dll); /Brepro: no PE timestamp.
+            RUSTFLAGS+=" -C target-feature=+crt-static -C link-arg=/Brepro"
+          else
+            for m in $maps; do CFLAGS+=" -ffile-prefix-map=$m"; done
+            export CFLAGS CXXFLAGS="$CFLAGS"
+          fi
+          export RUSTFLAGS
+          python -m maturin build --release --locked --out "$RUNNER_TEMP/wheel"
+
+      - name: macOS check (delocate-listdeps, minimum macOS version)
+        if: runner.os == 'macOS'
+        run: |
+          python -m pip install --require-hashes --no-deps --only-binary :all: \
+            -r tools/native/release/requirements-macos-check.txt
+          delocate-listdeps --all "$RUNNER_TEMP"/wheel/*.whl
+          # Without --all it lists only libraries outside /usr/lib and /System: there must be none.
+          test -z "$(delocate-listdeps "$RUNNER_TEMP"/wheel/*.whl)"
+          python -I -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract('pietto/_native.abi3.so', sys.argv[2])" \
+            "$RUNNER_TEMP"/wheel/*.whl "$RUNNER_TEMP/ext"
+          minos=$(otool -l "$RUNNER_TEMP/ext/pietto/_native.abi3.so" | awk '/LC_BUILD_VERSION/{f=1} f && $1 == "minos" {print $2; exit}')
+          echo "minos $minos"; test "$minos" = 11.0
+      - name: Windows check (imports; delvewheel is needed only if a non-system DLL shows up)
+        if: runner.os == 'Windows'
+        run: |
+          python -I -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract('pietto/_native.pyd', sys.argv[2])" \
+            "$RUNNER_TEMP"/wheel/*.whl "$RUNNER_TEMP/ext"
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          dumpbin=$("$vswhere" -latest -products '*' -find 'VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe' | head -n 1)
+          "$dumpbin" -nologo -dependents "$(cygpath -w "$RUNNER_TEMP/ext/pietto/_native.pyd")" | tee "$RUNNER_TEMP/imports.txt"
+          ! grep -Eiq '(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt)' "$RUNNER_TEMP/imports.txt"
+      - name: Wheel shape (tag, abi3 floor, one extension, RECORD, no build-host paths)
+        run: |
+          forbid=()
+          # Windows: cl.exe has no -ffile-prefix-map, so __FILE__ strings keep the fixed D:\a\ paths.
+          if [ "$RUNNER_OS" = Linux ]; then forbid=("$GITHUB_WORKSPACE" /root/.cargo /root/.rustup); fi
+          if [ "$RUNNER_OS" = macOS ]; then forbid=("$GITHUB_WORKSPACE" "$HOME/.cargo" "$HOME/.rustup"); fi
+          python -I tools/native/release/check_wheel.py "$RUNNER_TEMP"/wheel/*.whl "${{ matrix.platform }}" "${forbid[@]}"
+
+      - name: Set up the smoke Pythons
+        if: matrix.replica == 'a'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: |
+            3.12.10
+            3.13.15
+            3.14.10
+      - name: Set up uv
+        if: matrix.replica == 'a'
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.19"
+          enable-cache: false
+          prune-cache: true
+      - name: Smoke in a clean venv per Python (CLI, project emit-sql, LSP round trip)
+        if: matrix.replica == 'a'
+        run: |
+          for v in $SMOKE_PYTHONS; do
+            uv venv --python "$v" "$RUNNER_TEMP/smoke-$v"
+            bin="$RUNNER_TEMP/smoke-$v/${{ runner.os == 'Windows' && 'Scripts' || 'bin' }}"
+            # uv takes the environment's directory on every platform (an interpreter path
+            # would need Windows' .exe), as ci.yml's native smoke does.
+            uv pip install --python "$RUNNER_TEMP/smoke-$v" "$RUNNER_TEMP"/wheel/*.whl
+            "$bin/python" -I tools/native/release/smoke.py "$GITHUB_WORKSPACE"
+          done
+
+      - name: Keep the wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.platform }}-${{ matrix.replica }}
+          path: ${{ runner.temp }}/wheel/*.whl
+          if-no-files-found: error
+
+  compare:
+    name: Replicas byte-equal, SHA256SUMS
+    needs: wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the eight wheels
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          path: wheels
+      - name: Compare each platform's two builds and record the hashes
+        working-directory: wheels
+        run: |
+          status=0
+          for p in linux-x86_64 linux-aarch64 macos-arm64 windows-x86_64; do
+            a=$(sha256sum wheel-$p-a/*.whl | cut -d' ' -f1)
+            b=$(sha256sum wheel-$p-b/*.whl | cut -d' ' -f1)
+            echo "$p a=$a b=$b"
+            [ "$a" = "$b" ] || status=1
+          done
+          mkdir release && cp wheel-*-a/*.whl release/
+          (cd release && sha256sum *.whl > SHA256SUMS && cat SHA256SUMS)
+          exit $status
+      - name: Keep the release set as this run's artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-wheels-${{ github.sha }}
+          path: wheels/release/
+          if-no-files-found: error
+
+  installs:
+    # What an installer picks from the release set on each platform's runner, per interpreter:
+    # 3.12-3.14 must install the platform's abi3 wheel and load the extension; free-threaded 3.14t
+    # cannot load abi3 and must fall back to 0.2.3's py3-none-any wheel; 3.15 installs abi3 and
+    # gets the import smoke. Only 3.14t and 3.15 may be missing from a runner image: their two
+    # setup steps alone continue on error, and install_matrix.py then reports them skipped.
+    name: Installs ${{ matrix.platform }}
+    needs: compare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+          - platform: macos-arm64
+            os: macos-15
+          - platform: windows-x86_64
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the release set
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-wheels-${{ github.sha }}
+          path: release
+      - name: Fetch 0.2.3's pure wheel and its runtime from the package index, checked by sha256
+        run: |
+          mkdir fallback && cd fallback
+          curl -fsSLO https://files.pythonhosted.org/packages/92/a5/3544b11319a8f3b0d6b56bd2c0f476dc3c71d0577183d7d2a4507d16de86/pietto-0.2.3-py3-none-any.whl
+          curl -fsSLO https://files.pythonhosted.org/packages/89/03/a851e84fcbb85214dc637b6378121ef9a0dd61b4c65264675d8a5c9b1ae7/antlr4_python3_runtime-4.13.2-py3-none-any.whl
+          printf '%s  %s\n' \
+            5c2da5bfd50b3164414a39a789ebc3f6853bf15558187a8f11da9e07c3ff6ac2 pietto-0.2.3-py3-none-any.whl \
+            fe3835eb8d33daece0e799090eda89719dbccee7aa39ef94eed3818cafa5a7e8 antlr4_python3_runtime-4.13.2-py3-none-any.whl \
+            | sha256sum -c -
+          rm ../release/SHA256SUMS
+      - name: Set up 3.12
+        id: py312
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+      - name: Set up 3.13
+        id: py313
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.15"
+      - name: Set up 3.14
+        id: py314
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.10"
+      - name: Set up free-threaded 3.14t where the image has it
+        id: py314t
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.10"
+          freethreaded: true
+      - name: Set up 3.15 where the image has it
+        id: py315
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+          allow-prereleases: true
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.19"
+          enable-cache: false
+          prune-cache: true
+      - name: Install by resolution with pip and uv on each interpreter
+        env:
+          UV_PYTHON_DOWNLOADS: never
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+        run: |
+          "${{ steps.py313.outputs.python-path }}" -I tools/native/release/install_matrix.py \
+            "$GITHUB_WORKSPACE/release" "$GITHUB_WORKSPACE/fallback" "${{ matrix.platform }}" \
+            "3.12=${{ steps.py312.outputs.python-path }}" "3.13=${{ steps.py313.outputs.python-path }}" \
+            "3.14=${{ steps.py314.outputs.python-path }}" \
+            "3.14t=${{ steps.py314t.outcome == 'success' && steps.py314t.outputs.python-path || '' }}" \
+            "3.15=${{ steps.py315.outcome == 'success' && steps.py315.outputs.python-path || '' }}"

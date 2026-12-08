@@ -10,11 +10,13 @@ take, reads no credential and opens no network connection.
 --execute is refused before anything else where the environment variable CI or
 GITHUB_ACTIONS is set: CI runs only the dry run and the self-tests. Otherwise
 it performs the actions in this order, stopping at the first failure:
-remote state, natural CI of the commit and its Windows run, tag, GitHub
-pre-release, PyPI upload, channel checks. The Windows workflow, which also holds
-the native 3.13 context from topology 6, runs on no push (topology 5, PL.140):
-the operator dispatches it on main once main is the commit, and --execute needs that one run green, all its jobs successful, and
-every other Windows run on the commit, a daily one, green on attempt 1. It
+remote state, natural CI of the commit, its Windows run and its release-wheel
+run, tag, GitHub pre-release, PyPI upload, channel checks. The Windows workflow,
+which also holds the native 3.13 context from topology 6, runs on no push
+(topology 5, PL.140), nor does the release-wheel workflow (PL.141 (3)): the
+operator dispatches each on main once main is the commit, and --execute needs
+that one run of each green, all its jobs successful, and every other run of
+that workflow on the commit, a daily one, green on attempt 1. It
 reads the tokens only from the environment variables
 PIETTO_RELEASE_GH_TOKEN and PIETTO_PYPI_TOKEN and never prints them; set them
 in the command line that runs it, never with `set -x`. Each token is stripped of
@@ -82,6 +84,10 @@ CI_VARIABLES = ("CI", "GITHUB_ACTIONS")
 # 3.13 context's ten: the Linux wheel, its package and seven shards, and its completion.
 WINDOWS_WORKFLOW = ".github/workflows/windows.yml"
 WINDOWS_JOBS = 19
+# The release recipe's four native wheels off every push (PL.141 (3)): each platform's two
+# replicas, the job that compares them and the four platforms' installs.
+RELEASE_WORKFLOW = ".github/workflows/rust-release.yml"
+RELEASE_JOBS = 13
 # git grep -E patterns that the tag would freeze, with the paths each reads (between releases only the third
 # matches: README's links to main, which `release_prep.py bump` pins): a fill
 # placeholder or the rehearsal's stand-in for one, a candidate's <FACT-NAME> placeholder, a README link to main
@@ -520,13 +526,14 @@ def must(status_body: tuple[int, bytes], *ok: int) -> dict:
 
 def check_ci(commit: str, jobs: int, token: str) -> str:
     """The lines to print (they quote the server's run ids) when the natural CI of
-    commit and the Windows run dispatched on it passed."""
+    commit and the Windows and release-wheel runs dispatched on it passed."""
     lines = ""
     for label, event, query, path, count in (
         ("natural CI", "push", "&event=push", ".github/workflows/ci.yml", jobs),
         # Every event: a daily run on the commit counts too, so a green dispatch
         # never stands in for a failed or unfinished one.
         ("Windows", "workflow_dispatch", "", WINDOWS_WORKFLOW, WINDOWS_JOBS),
+        ("release wheels", "workflow_dispatch", "", RELEASE_WORKFLOW, RELEASE_JOBS),
     ):
         runs = must(
             http(
@@ -538,8 +545,8 @@ def check_ci(commit: str, jobs: int, token: str) -> str:
         ci = [r for r in runs["workflow_runs"] if r["path"] == path]
         own = [r for r in ci if r["event"] == event]
         # One run on the event, and every run completed, green and on attempt 1, never
-        # a rerun (Lean Gate v3): a failed Windows run is repaired in a child commit,
-        # not dispatched again.
+        # a rerun (Lean Gate v3): a failed Windows or release-wheel run is repaired in a
+        # child commit, not dispatched again.
         if len(own) != 1 or any(
             (r["run_attempt"], r["status"], r["conclusion"])
             != (1, "completed", "success")
@@ -635,6 +642,7 @@ def main(argv: list[str]) -> int:
         f"git ls-remote {REMOTE} refs/heads/main refs/tags/{tag}: main must be {commit}, no tag",
         f"GET {API}/repos/{OWNER_REPO}/actions/runs?head_sha={commit}&event=push&branch=main: CI {args.ci_jobs}/{args.ci_jobs} success",
         f"GET {API}/repos/{OWNER_REPO}/actions/runs?head_sha={commit}&branch=main: every Windows run success, one dispatched, its {WINDOWS_JOBS}/{WINDOWS_JOBS} jobs success",
+        f"GET {API}/repos/{OWNER_REPO}/actions/runs?head_sha={commit}&branch=main: every release-wheel run success, one dispatched, its {RELEASE_JOBS}/{RELEASE_JOBS} jobs success",
         f"GET {API}/repos/{OWNER_REPO}/releases/tags/{tag}: must be 404",
         f"GET {PYPI_JSON.format(version=version)}: must be 404",
         f"git -c user.name='{NAME}' -c user.email={EMAIL} tag -a {tag} -m 'pietto {version}' {commit}",

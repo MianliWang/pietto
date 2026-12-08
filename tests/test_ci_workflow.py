@@ -30,6 +30,20 @@ DAILY_NATIVE_JOBS = (
     "native_thirteen",
 )
 DAILY_JOBS = (*WINDOWS_JOBS, *DAILY_NATIVE_JOBS)
+# The release recipe's four native wheels, off every push too (PL.141 (3)): each
+# platform built twice on its runner, the Linux ones in the manylinux_2_28 image
+# pinned by digest.
+RELEASE_PATH = REPO_ROOT / ".github/workflows/rust-release.yml"
+RELEASE_RUNNERS = {
+    "linux-x86_64": "ubuntu-24.04",
+    "linux-aarch64": "ubuntu-24.04-arm",
+    "macos-arm64": "macos-15",
+    "windows-x86_64": "windows-2025",
+}
+RELEASE_IMAGES = {
+    "linux-x86_64": "quay.io/pypa/manylinux_2_28_x86_64@sha256:d086f64cddcace250ef0f0073583c51b8298159303290a730c9f59bd91edfd2c",
+    "linux-aarch64": "quay.io/pypa/manylinux_2_28_aarch64@sha256:34a5e614a4eb26f73f8bf44cbbf2acf8011620453d03ea35a58537bb3cde44de",
+}
 WINDOWS_SHARDS = ("sql-a-f-and-areas", "sql-g-and-semantic", "sql-h-z")
 PYTHON_VERSION_PATH = REPO_ROOT / ".python-version"
 PRIMARY = (("3.12", "twelve"), ("3.13", "thirteen"), ("3.14", "fourteen"))
@@ -497,6 +511,59 @@ def test_daily_jobs_run_each_day_and_on_dispatch_but_on_no_push() -> None:
     assert push[-1].startswith("Compare the native wheel with its Python path ")
 
 
+def test_release_wheels_run_each_day_and_on_dispatch_but_on_no_push() -> None:
+    release = RELEASE_PATH.read_text(encoding="utf-8")
+    assert re.search(
+        r'(?m)^on:\n  schedule:\n    - cron: "\d+ \d+ \* \* \*"\n  workflow_dispatch:\n\n'
+        r"permissions:\n  contents: read\n\njobs:\n",
+        release,
+    )
+    jobs = re.findall(r"(?m)^  ([a-z_]+):$", release.split("jobs:\n", 1)[1])
+    assert jobs == ["wheel", "compare", "installs"]
+    wheel, compare, installs = (_job(release, job) for job in jobs)
+    platforms = re.findall(r"(?m)^          - platform: ([\w-]+)$", wheel)
+    assert platforms == re.findall(r"(?m)^          - platform: ([\w-]+)$", installs)
+    assert platforms == list(RELEASE_RUNNERS)
+    for block in (wheel, installs):
+        assert re.findall(r"(?m)^            os: (\S+)$", block) == list(
+            RELEASE_RUNNERS.values()
+        )
+        assert block.count("runs-on: ${{ matrix.os }}") == 1
+    assert re.findall(r"(?m)^            image: (\S+)$", wheel) == list(
+        RELEASE_IMAGES.values()
+    )
+    assert "\n        replica:\n          - a\n          - b\n" in wheel
+    assert "\n    needs: wheel\n" in compare and "\n    needs: compare\n" in installs
+    # The release script requires each job green on the release commit.
+    assert (
+        2 * len(RELEASE_RUNNERS) + 1 + len(RELEASE_RUNNERS)
+        == publish_release.RELEASE_JOBS
+    )
+    assert (
+        publish_release.RELEASE_WORKFLOW
+        == RELEASE_PATH.relative_to(REPO_ROOT).as_posix()
+    )
+    # Pinned actions and nothing cached: generated artifacts are trust boundaries.
+    uses = re.findall(r"(?m)^        uses: (\S+)@([0-9a-f]{40}) # (v[0-9.]+)$", release)
+    assert len(uses) == release.count("uses:")
+    assert all(ACTIONS[action] == (sha, version) for action, sha, version in uses)
+    assert "actions/cache" not in release and "enable-cache: false" in release
+    assert release.count("persist-credentials: false") == release.count(
+        "actions/checkout@"
+    )
+    # Only the two interpreters a runner image may lack may fail to set up.
+    assert release.count("continue-on-error: true") == 2
+    for step in ("py314t", "py315"):
+        assert f"id: {step}\n        continue-on-error: true\n" in installs
+    lowered = release.lower().replace("macosx_deployment_target", "")
+    assert not [
+        f
+        for f in FORBIDDEN
+        if f not in ("workflow_dispatch:", "continue-on-error") and f in lowered
+    ]
+    assert "github-token:" not in release and "run-id:" not in release
+
+
 def test_ci_invokes_only_the_accepted_release_readiness_commands() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
     assert workflow.count(" --common") == 1
@@ -625,7 +692,11 @@ def test_ci_has_no_write_credentials_and_only_scoped_evidence_artifacts() -> Non
     assert aggregate.count("skip-decompress: true") == 2
 
 
-@pytest.mark.parametrize("path", (WORKFLOW_PATH, WINDOWS_PATH), ids=("ci", "windows"))
+@pytest.mark.parametrize(
+    "path",
+    (WORKFLOW_PATH, WINDOWS_PATH, RELEASE_PATH),
+    ids=("ci", "windows", "release"),
+)
 def test_ci_does_not_rewrite_repository_outputs(path: Path) -> None:
     workflow = path.read_text(encoding="utf-8")
     for forbidden in (
@@ -639,12 +710,18 @@ def test_ci_does_not_rewrite_repository_outputs(path: Path) -> None:
         assert forbidden not in workflow
 
 
-@pytest.mark.parametrize("path", (WORKFLOW_PATH, WINDOWS_PATH), ids=("ci", "windows"))
+@pytest.mark.parametrize(
+    "path",
+    (WORKFLOW_PATH, WINDOWS_PATH, RELEASE_PATH),
+    ids=("ci", "windows", "release"),
+)
 def test_ci_python_entrypoints_are_current_files(path: Path) -> None:
     workflow = path.read_text(encoding="utf-8")
     entrypoints = {
         Path(path)
-        for path in re.findall(r"(?:scripts|tests)/[A-Za-z0-9_./-]+\.py", workflow)
+        for path in re.findall(
+            r"(?:scripts|tests|tools|ci)/[A-Za-z0-9_./-]+\.(?:py|sh|txt)", workflow
+        )
     }
     assert entrypoints
     assert all((REPO_ROOT / entrypoint).is_file() for entrypoint in entrypoints)

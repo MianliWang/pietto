@@ -92,7 +92,7 @@ them, and is refused where `CI` or `GITHUB_ACTIONS` is set. It stops at the
 first failure and undoes nothing: a stop after the tag push can leave the tag
 on the remote, the GitHub release a draft or public, and PyPI without one or
 both files. A rerun then stops at its remote check, so the operator finishes
-the release by hand. Before it tags, `--execute` checks two green runs on the
+the release by hand. Before it tags, `--execute` checks three green runs on the
 release commit. Natural CI is the one `push` run of `ci.yml` on `main`, attempt 1,
 with exactly `--ci-jobs` jobs, all successful (43 from CI topology 6). The
 Windows workflow, which holds the native 3.13 context too from topology 6
@@ -102,9 +102,13 @@ commit and its natural CI is green, the operator dispatches it on `main`
 release's authorization; `--execute` then needs its one `workflow_dispatch`
 run on that commit, attempt 1, with all 19 jobs successful, and every other
 Windows run on that commit, such as a daily run while it was `main`'s head,
-completed and green on attempt 1. A failed Windows run, daily or dispatched,
-is kept and repaired in a child commit, as a failed natural CI is; it is not
-dispatched again on the same commit. CI runs only their tests, in
+completed and green on attempt 1. From L4 the release wheels' workflow,
+`rust-release.yml`, runs on no push either (PL.141 (3)): the operator
+dispatches it on `main` too (`gh workflow run rust-release.yml --ref main`),
+and `--execute` holds it to the same rule with all 13 jobs successful. A
+failed Windows or release-wheel run, daily or dispatched, is kept and
+repaired in a child commit, as a failed natural CI is; it is not dispatched
+again on the same commit. CI runs only their tests, in
 `tests/test_repo_release_notes_fragments.py`, which read no credential and use
 no network.
 
@@ -434,6 +438,27 @@ pytest owner `tests/test_execution_api_duckdb_arrow.py` with
 `tests/test_sql_duckdb_emission.py`, admitting no skip and no failure,
 since every other pytest environment that holds the extra runs the pure
 build.
+
+From L4 the release recipe is in the tree, and its workflow
+`.github/workflows/rust-release.yml` runs each day on `main`'s head and, by
+`workflow_dispatch`, on the release commit, never on a push (PL.141 (3)). It
+builds each of the four platforms' wheels twice, in independent jobs: Linux
+x86-64 and aarch64 in the `manylinux_2_28` images pinned by digest by
+`tools/native/release/build-manylinux.sh` (Rust from `rustup-init` checked by
+sha256, maturin by hash, `auditwheel`), the same command that builds Gate 2's
+qualified wheel; macOS arm64 at deployment target 11.0, checked by
+`delocate-listdeps` (delocate by hash, `tools/native/release/requirements-macos-check.txt`)
+and its `LC_BUILD_VERSION`; Windows x86-64 with MSVC and a static CRT, checked
+by its import table. Each wheel passes `tools/native/release/check_wheel.py`
+(tag, abi3 floor, one extension, RECORD, no build-host path) and, for the
+first replica, `tools/native/release/smoke.py` on CPython 3.12, 3.13 and 3.14.
+The compare job requires each platform's two wheels byte-equal and keeps one
+set with its `SHA256SUMS` as the run's artifact; the installs job resolves
+`pietto` from that set and `0.2.3`'s pure wheel with pip and uv on each
+platform's interpreters (`tools/native/release/install_matrix.py`). Nothing is
+cached, signed or uploaded elsewhere, and the token is read-only.
+`tests/test_release_native_wheels.py` owns the two checks' rules and
+`tests/test_ci_workflow.py` the workflow's pins.
 
 The crate graph layers the crates: base crates depend only on base crates,
 compile crates also on compile crates, runtime crates also on runtime crates,

@@ -591,12 +591,20 @@ WINDOWS_RUN = {
     "conclusion": "success",
 }
 DAILY_RUN = WINDOWS_RUN | {"id": 6, "event": "schedule"}
+RELEASE_RUN = WINDOWS_RUN | {"id": 11, "path": ".github/workflows/rust-release.yml"}
+RELEASE_DAILY_RUN = RELEASE_RUN | {"id": 10, "event": "schedule"}
 
 
-def _runs(url, run_id: object = 7, windows: list[dict] | None = None):
+def _runs(
+    url,
+    run_id: object = 7,
+    windows: list[dict] | None = None,
+    release: list[dict] | None = None,
+):
     """The runs of the commit: a green natural CI on push and, of every event, a
     green daily Windows run (id 6) and a green dispatched one (id 8), or the
-    Windows runs given."""
+    Windows runs given, and a green daily release-wheel run (id 10) and a green
+    dispatched one (id 11), or the release-wheel runs given."""
     if "&event=push&" in url:
         runs = [
             WINDOWS_RUN
@@ -605,11 +613,12 @@ def _runs(url, run_id: object = 7, windows: list[dict] | None = None):
     else:
         assert "&event=" not in url, url
         runs = [DAILY_RUN, WINDOWS_RUN] if windows is None else windows
+        runs += [RELEASE_DAILY_RUN, RELEASE_RUN] if release is None else release
     return 200, json.dumps({"workflow_runs": runs}).encode()
 
 
-def _jobs(url, run_id: object = 7, windows: int = 19):
-    count = windows if "/runs/8/" in url else 21
+def _jobs(url, run_id: object = 7, windows: int = 19, release: int = 13):
+    count = windows if "/runs/8/" in url else release if "/runs/11/" in url else 21
     return 200, json.dumps(
         {"total_count": count, "jobs": [{"conclusion": "success"}] * count}
     ).encode()
@@ -973,7 +982,7 @@ def test_publish_release_dry_run_keeps_a_preflight_traceback(tmp_path: Path) -> 
         _run(tmp_path, {}, _github, preflight=_crashing_preflight, execute=False)
 
 
-def test_publish_release_checks_natural_ci_and_then_the_windows_run() -> None:
+def test_publish_release_checks_natural_ci_then_the_windows_and_release_runs() -> None:
     urls: list[str] = []
 
     def http(url, token=None, *rest):
@@ -986,12 +995,15 @@ def test_publish_release_checks_natural_ci_and_then_the_windows_run() -> None:
     assert lines == (
         "natural CI run 7 attempt 1: 21/21 jobs succeeded\n"
         "Windows run 8 attempt 1: 19/19 jobs succeeded\n"
+        "release wheels run 11 attempt 1: 13/13 jobs succeeded\n"
     )
     assert [url.split("/actions/")[1] for url in urls] == [
         f"runs?head_sha={COMMIT}&event=push&branch=main&per_page=100",
         "runs/7/jobs?per_page=100",
         f"runs?head_sha={COMMIT}&branch=main&per_page=100",
         "runs/8/jobs?per_page=100",
+        f"runs?head_sha={COMMIT}&branch=main&per_page=100",
+        "runs/11/jobs?per_page=100",
     ]
 
 
@@ -1078,6 +1090,65 @@ def test_publish_release_needs_one_dispatched_windows_run_and_every_one_green(
 
 
 @pytest.mark.parametrize(
+    ("release", "jobs", "stop"),
+    [
+        pytest.param([], 13, "release wheels of 111111111111: []", id="no run"),
+        pytest.param(
+            [RELEASE_DAILY_RUN],
+            13,
+            "release wheels of 111111111111: [(10, 'schedule', 1, 'completed', 'success')]",
+            id="a daily run but no dispatched one",
+        ),
+        pytest.param(
+            [RELEASE_DAILY_RUN | {"conclusion": "failure"}, RELEASE_RUN],
+            13,
+            "release wheels of 111111111111: [(10, 'schedule', 1, 'completed', 'failure'), (11, ",
+            id="a failed daily run before a green dispatch",
+        ),
+        pytest.param(
+            [RELEASE_RUN | {"status": "in_progress", "conclusion": None}],
+            13,
+            "release wheels of 111111111111: [(11, 'workflow_dispatch', 1, 'in_progress', None)]",
+            id="a run still going",
+        ),
+        pytest.param(
+            [RELEASE_RUN | {"run_attempt": 2}],
+            13,
+            "release wheels of 111111111111: [(11, 'workflow_dispatch', 2, 'completed', 'success')]",
+            id="a rerun",
+        ),
+        pytest.param(
+            [RELEASE_RUN, RELEASE_RUN | {"id": 12}],
+            13,
+            "release wheels of 111111111111: [(11, 'workflow_dispatch', 1, 'completed', 'success'), (12, ",
+            id="a second dispatch",
+        ),
+        pytest.param(
+            [RELEASE_RUN],
+            9,
+            "release wheels run 11: 9 of 9 jobs succeeded, need 13/13",
+            id="the wheels and compare without the installs",
+        ),
+    ],
+)
+def test_publish_release_needs_one_dispatched_release_wheel_run_and_every_one_green(
+    release: list[dict], jobs: int, stop: str
+) -> None:
+    # After a green Windows run: the release wheels are held to the Windows rule.
+    def http(url, token=None, *rest):
+        if "/actions/runs?" in url:
+            return _runs(url, release=release)
+        return _jobs(url, release=jobs)
+
+    with (
+        mock.patch.object(publish_release, "http", http),
+        pytest.raises(publish_release.Stop) as stopped,
+    ):
+        publish_release.check_ci(COMMIT, 21, GH)
+    assert str(stopped.value).startswith(stop)
+
+
+@pytest.mark.parametrize(
     ("run", "count", "stop"),
     [
         pytest.param(
@@ -1088,6 +1159,12 @@ def test_publish_release_needs_one_dispatched_windows_run_and_every_one_green(
         ),
         pytest.param(
             8, 19, "Windows run 8: 18 of 19 jobs succeeded, need 19/19", id="Windows"
+        ),
+        pytest.param(
+            11,
+            13,
+            "release wheels run 11: 12 of 13 jobs succeeded, need 13/13",
+            id="release wheels",
         ),
     ],
 )
