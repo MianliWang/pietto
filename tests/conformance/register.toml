@@ -2070,72 +2070,30 @@ id = "RG-PC-3"
 category = "R-REPAIR"
 between = "anchor~current"
 cells = [
-    "project.check.fmt::check-tree::harvest-project/02522d22cd11ecc6::E0",
     "project.check.fmt::check-tree::harvest-project/0259059d1e17d632::E0",
-    "project.check.fmt::check-tree::harvest-project/045a3a4ed753cd05::E0",
-    "project.check.fmt::check-tree::harvest-project/06b3fa5225b74e0c::E0",
-    "project.check.fmt::check-tree::harvest-project/08a5d45e4ce07943::E0",
-    "project.check.fmt::check-tree::harvest-project/120f92471068713e::E0",
-    "project.check.fmt::check-tree::harvest-project/12464b5fab10ed99::E0",
-    "project.check.fmt::check-tree::harvest-project/188b8848ba5382d8::E0",
-    "project.check.fmt::check-tree::harvest-project/1b97bf297aa72340::E0",
     "project.check.fmt::check-tree::harvest-project/1cf3415e29e30071::E0",
-    "project.check.fmt::check-tree::harvest-project/1d9f6c1e022282a7::E0",
-    "project.check.fmt::check-tree::harvest-project/21388d2dc46d4449::E0",
-    "project.check.fmt::check-tree::harvest-project/216d91b9cd4daedc::E0",
     "project.check.fmt::check-tree::harvest-project/21dca67fd528dc76::E0",
-    "project.check.fmt::check-tree::harvest-project/22975516c13a97e5::E0",
-    "project.check.fmt::check-tree::harvest-project/27f2b4582841c509::E0",
-    "project.check.fmt::check-tree::harvest-project/2aa16f1680766b89::E0",
-    "project.check.fmt::check-tree::harvest-project/2afcf620f08ab1a8::E0",
     "project.check.fmt::check-tree::harvest-project/2f18bfa9941a6385::E0",
-    "project.check.fmt::check-tree::harvest-project/377c6a4198ed147f::E0",
     "project.check.fmt::check-tree::harvest-project/4154983d77a1ba43::E0",
     "project.check.fmt::check-tree::harvest-project/469f4128e51699be::E0",
     "project.check.fmt::check-tree::harvest-project/4e162db6ac01c9fb::E0",
     "project.check.fmt::check-tree::harvest-project/4f7df16cf1e3464e::E0",
-    "project.check.fmt::check-tree::harvest-project/4fbcdbccd125316d::E0",
-    "project.check.fmt::check-tree::harvest-project/54151f262a1c661a::E0",
-    "project.check.fmt::check-tree::harvest-project/5ea3014d09e0e8c6::E0",
     "project.check.fmt::check-tree::harvest-project/639f2f37268a18da::E0",
-    "project.check.fmt::check-tree::harvest-project/66a70210f83e2008::E0",
     "project.check.fmt::check-tree::harvest-project/72ac7f59684a9991::E0",
-    "project.check.fmt::check-tree::harvest-project/77acb6e612cf459a::E0",
-    "project.check.fmt::check-tree::harvest-project/7b0c372ea7e0c7a9::E0",
-    "project.check.fmt::check-tree::harvest-project/7cce8f8880b9dd41::E0",
-    "project.check.fmt::check-tree::harvest-project/870b526c398f9f31::E0",
-    "project.check.fmt::check-tree::harvest-project/8d43c6dda7f22a02::E0",
     "project.check.fmt::check-tree::harvest-project/93b2c97938b78dd6::E0",
-    "project.check.fmt::check-tree::harvest-project/94e86444c3514c80::E0",
-    "project.check.fmt::check-tree::harvest-project/9bc1c12d1dbacc02::E0",
-    "project.check.fmt::check-tree::harvest-project/9e65064649794d9a::E0",
     "project.check.fmt::check-tree::harvest-project/a01f78e207d85dd0::E0",
     "project.check.fmt::check-tree::harvest-project/a03be7bb5019edd9::E0",
     "project.check.fmt::check-tree::harvest-project/afb074bfff9196c2::E0",
     "project.check.fmt::check-tree::harvest-project/b632b97e09ead1bc::E0",
-    "project.check.fmt::check-tree::harvest-project/b636a78e71f98f37::E0",
     "project.check.fmt::check-tree::harvest-project/b98b2d877d125e1d::E0",
-    "project.check.fmt::check-tree::harvest-project/ba21c9bd0e6cbc5d::E0",
-    "project.check.fmt::check-tree::harvest-project/c4895126615022c6::E0",
     "project.check.fmt::check-tree::harvest-project/c751b827e03e1f9f::E0",
-    "project.check.fmt::check-tree::harvest-project/d0b628f44ff432cc::E0",
     "project.check.fmt::check-tree::harvest-project/d20353e794f89aab::E0",
     "project.check.fmt::check-tree::harvest-project/d7991388e57ce29a::E0",
-    "project.check.fmt::check-tree::harvest-project/d9ffb097bd4d9d4f::E0",
-    "project.check.fmt::check-tree::harvest-project/dcf005a54328c2fe::E0",
-    "project.check.fmt::check-tree::harvest-project/e0ce73de39a788ec::E0",
-    "project.check.fmt::check-tree::harvest-project/eca4bff722850bf5::E0",
-    "project.check.fmt::check-tree::harvest-project/ecb9f07a49405a45::E0",
-    "project.check.fmt::check-tree::harvest-project/ef975bddb62a955e::E0",
-    "project.check.fmt::check-tree::harvest-project/f4170d0b968b4937::E0",
-    "project.check.fmt::check-tree::harvest-project/fb28a741ec8a69c0::E0",
-    "project.check.fmt::check-tree::harvest-project/fbb78d164822e752::E0",
-    "project.check.fmt::check-tree::harvest-project/fdcb6d22f920c6f6::E0",
 ]
-match = { count = 61, ids_sha256 = "09581e67c1c49c94498cba60f14e5a451c0f28823949a4b64d396b5beacf0072" }
-approved = { by = "lead", record = "PC.01-PC.03; lead 2026-12-10T14:4xZ (review rounds 1-3)" }
+match = { count = 19, ids_sha256 = "7291f2ecde75af352c488b2991108856958f5bebd600eac2f9b838799326986e" }
+approved = { by = "lead", record = "PC.01-PC.03; lead 2026-12-10T14:4xZ (review rounds 1-3); revised with PC2's batch (PC2.01-PC2.09); lead 2026-12-11T01:5xZ (PC2 review rounds 1-2)" }
 release = "next"
-reason = "fmt --project on a package root (schema_version 3 or 4) still refuses with config_schema and writes nothing, but its hint says Format each package module with pietto fmt FILE. instead of suggesting a schema_version = 2 pietto.toml in the package directory, which for a root package at . would replace the project's own configuration (PC4); exit 2 as before. Each cell's stderr with the old hint put back equals its anchor."
+reason = "fmt --project on a package root (schema_version 3; a schema_version 4 root formats since PC2 S1, RG-PC2-1) still refuses with config_schema and writes nothing, but its hint says Format each package module with pietto fmt FILE. instead of suggesting a schema_version = 2 pietto.toml in the package directory, which for a root package at . would replace the project's own configuration (PC4); exit 2 as before. Each cell's stderr with the old hint put back equals its anchor."
 
 [[row]]
 id = "RG-PC-4"
@@ -2151,6 +2109,59 @@ match = { count = 4, ids_sha256 = "95cf73f99328b86f59235d51b672a620b61bb30a07da1
 approved = { by = "lead", record = "PC.01-PC.03; lead 2026-12-10T14:4xZ (review rounds 1-3)" }
 authority = "PC.02 (3); docs/spec/lsp-diagnostics-v1.md (a schema_version = 4 package root is not checked by the server)"
 reason = "pietto lsp still does not check a schema_version 4 package root and publishes its config_schema refusal at pietto.toml (PC.02 (3) (v)), but the shared refusal's wording is PC4's and PC6's: check --project reads schema_version 1, 2 or 4 projects and emit-sql --project schema_version 2 or 4 ones, and the root is read by check --project, emit-sql --project and explain --project. Each session's stdout with 0.2.3's wording put back and its serverInfo version written as 0.2.3 (every frame's Content-Length recomputed) equals its anchor; RG-0002 leaves these four sessions to this row, since their stdout differs beyond the version."
+
+[[row]]
+id = "RG-PC2-1"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "project.check.fmt::check-tree::harvest-project/02522d22cd11ecc6::E0",
+    "project.check.fmt::check-tree::harvest-project/045a3a4ed753cd05::E0",
+    "project.check.fmt::check-tree::harvest-project/06b3fa5225b74e0c::E0",
+    "project.check.fmt::check-tree::harvest-project/08a5d45e4ce07943::E0",
+    "project.check.fmt::check-tree::harvest-project/120f92471068713e::E0",
+    "project.check.fmt::check-tree::harvest-project/12464b5fab10ed99::E0",
+    "project.check.fmt::check-tree::harvest-project/188b8848ba5382d8::E0",
+    "project.check.fmt::check-tree::harvest-project/1b97bf297aa72340::E0",
+    "project.check.fmt::check-tree::harvest-project/1d9f6c1e022282a7::E0",
+    "project.check.fmt::check-tree::harvest-project/21388d2dc46d4449::E0",
+    "project.check.fmt::check-tree::harvest-project/216d91b9cd4daedc::E0",
+    "project.check.fmt::check-tree::harvest-project/22975516c13a97e5::E0",
+    "project.check.fmt::check-tree::harvest-project/27f2b4582841c509::E0",
+    "project.check.fmt::check-tree::harvest-project/2aa16f1680766b89::E0",
+    "project.check.fmt::check-tree::harvest-project/2afcf620f08ab1a8::E0",
+    "project.check.fmt::check-tree::harvest-project/377c6a4198ed147f::E0",
+    "project.check.fmt::check-tree::harvest-project/4fbcdbccd125316d::E0",
+    "project.check.fmt::check-tree::harvest-project/54151f262a1c661a::E0",
+    "project.check.fmt::check-tree::harvest-project/5ea3014d09e0e8c6::E0",
+    "project.check.fmt::check-tree::harvest-project/66a70210f83e2008::E0",
+    "project.check.fmt::check-tree::harvest-project/77acb6e612cf459a::E0",
+    "project.check.fmt::check-tree::harvest-project/7b0c372ea7e0c7a9::E0",
+    "project.check.fmt::check-tree::harvest-project/7cce8f8880b9dd41::E0",
+    "project.check.fmt::check-tree::harvest-project/870b526c398f9f31::E0",
+    "project.check.fmt::check-tree::harvest-project/8d43c6dda7f22a02::E0",
+    "project.check.fmt::check-tree::harvest-project/94e86444c3514c80::E0",
+    "project.check.fmt::check-tree::harvest-project/9bc1c12d1dbacc02::E0",
+    "project.check.fmt::check-tree::harvest-project/9e65064649794d9a::E0",
+    "project.check.fmt::check-tree::harvest-project/b636a78e71f98f37::E0",
+    "project.check.fmt::check-tree::harvest-project/ba21c9bd0e6cbc5d::E0",
+    "project.check.fmt::check-tree::harvest-project/c4895126615022c6::E0",
+    "project.check.fmt::check-tree::harvest-project/d0b628f44ff432cc::E0",
+    "project.check.fmt::check-tree::harvest-project/d9ffb097bd4d9d4f::E0",
+    "project.check.fmt::check-tree::harvest-project/dcf005a54328c2fe::E0",
+    "project.check.fmt::check-tree::harvest-project/e0ce73de39a788ec::E0",
+    "project.check.fmt::check-tree::harvest-project/eca4bff722850bf5::E0",
+    "project.check.fmt::check-tree::harvest-project/ecb9f07a49405a45::E0",
+    "project.check.fmt::check-tree::harvest-project/ef975bddb62a955e::E0",
+    "project.check.fmt::check-tree::harvest-project/f4170d0b968b4937::E0",
+    "project.check.fmt::check-tree::harvest-project/fb28a741ec8a69c0::E0",
+    "project.check.fmt::check-tree::harvest-project/fbb78d164822e752::E0",
+    "project.check.fmt::check-tree::harvest-project/fdcb6d22f920c6f6::E0",
+]
+match = { count = 42, ids_sha256 = "d13c785c9a38aa2d25c447126c96899e3007df01783b6e742450f49861fee2b8" }
+approved = { by = "lead", record = "PC2.01-PC2.09; lead 2026-12-11T01:5xZ (review rounds 1-2)" }
+authority = "PC2.01 (D6); PC2.08; docs/project-package.md (Compiling a package-root project); docs/spec/pietto-config-v1.md (schema_version 4 row)"
+reason = "fmt --project formats a schema_version 4 package root (PC2 S1, D6): the reference release refused every such root with config_schema (exit 2). A tree whose package front half passes formats the root package's own modules, read from the bytes the front half verified, in module order, and exits as on schema_version 2: exit 0 with no output when they are formatted, exit 1 with would reformat, or exit 1 refusing the whole project for a parse error. A dependency's modules, every manifest and pietto.toml are never written and nothing is re-pinned. A tree that fails the front half reports exactly check --project's cli_errors (exit 2) and writes nothing. Every cell's anchor is 0.2.3's schema-4 fmt refusal."
 
 [[row]]
 id = "RG-PL109-7"

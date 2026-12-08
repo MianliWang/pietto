@@ -15,9 +15,10 @@ code of its own. Three refusals explain never reaches are `project_path`
 too: two packages' modules at one path, one physical file listed by two
 packages, and a dependency path that resolves to no valid project path.
 `pietto check DIR` and `pietto emit-sql DIR` on such a directory now hint at
-`--project`. `pietto lsp`, `fmt --project` and the relation columns of
+`--project`. `pietto lsp` and the relation columns of
 `explain --project` still refuse the root, and `schema_version = 3` stays
-refused; the shared refusal now names the commands that read a schema 4 root.
+refused; the shared refusal now names `check --project`, `emit-sql --project`
+and `explain --project`.
 Every other project checks exactly as before.
 
 | Entry point | Case | Before | After |

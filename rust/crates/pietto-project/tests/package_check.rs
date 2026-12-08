@@ -721,3 +721,159 @@ fn collect_and_unnest_in_root_and_dependency_modules_check_as_in_schema_2() {
         assert_eq!(twin_root.len(), 2);
     }
 }
+
+// PC2 S1 (D6): `fmt --project` on a schema-4 root reads the root package's own modules only, in K
+// order, from the bytes the front half verified; a refused front half reads nothing.
+
+use pietto_project::_project::check::{DirectoryIdentities, read_explicit_module_sources};
+use pietto_project_core::py::ProjectTrustedSourceSnapshotOrDiagnostic as FmtSource;
+
+#[test]
+fn fmt_reads_only_the_root_packages_modules_of_a_package_root() {
+    let other: &[u8] = b"shape Other:\n    id: Int\n";
+    for mount in [".", "pkg"] {
+        let project = scratch(&format!("fmt-{}", mount.replace('.', "dot")));
+        let dependency = package(
+            &project,
+            "deps/model",
+            "model",
+            &[("model.pietto", MODEL)],
+            &[],
+        );
+        let authored = if mount == "." {
+            "deps/model"
+        } else {
+            "../deps/model"
+        };
+        let declared = [("model", dependency.as_str(), authored)];
+        // Not in K order: with the root at ".", the dependency's K sorts between the root's two.
+        let pin_root = |main: &[u8]| {
+            let assets = [("main.pietto", main), ("a/b.pietto", other)];
+            let pin = package(&project, mount, "root", &assets, &declared);
+            activate(&project, mount, &pin);
+        };
+        pin_root(MAIN);
+        let key = |path: &str| {
+            if mount == "." {
+                path.to_owned()
+            } else {
+                format!("{mount}/{path}")
+            }
+        };
+        let read = || {
+            let mut identities = DirectoryIdentities::new();
+            let root = pietto_package::py::StrOrPath::Path(project.clone());
+            let (errors, sources) =
+                read_explicit_module_sources(&root, "fmt --project", Some(&mut identities), 995);
+            let sources: Vec<(String, String)> = sources
+                .iter()
+                .map(|(entry, source)| {
+                    let FmtSource::ProjectTrustedSourceSnapshot(snapshot) = source else {
+                        panic!("a package module is never a PIE-P1006 diagnostic")
+                    };
+                    assert!(std::sync::Arc::ptr_eq(entry, &snapshot.selected_input));
+                    (
+                        entry.identity.path.as_str().unwrap().to_owned(),
+                        snapshot.source_text.clone(),
+                    )
+                })
+                .collect();
+            let parents: Vec<PathBuf> = identities
+                .keys()
+                .map(|parent| parent.strip_prefix(&project).unwrap().to_path_buf())
+                .collect();
+            (errors, sources, parents)
+        };
+        let checked = || {
+            check(&mut Ast::new(), &project, ProjectAdmission::PackageRoot)
+                .errors
+                .clone()
+        };
+
+        let (errors, sources, parents) = read();
+        assert!(errors.is_empty(), "{mount}: {errors:?}");
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+        assert_eq!(
+            sources,
+            [
+                (key("a/b.pietto"), text(other)),
+                (key("main.pietto"), text(MAIN))
+            ],
+            "{mount}"
+        );
+        let root = PathBuf::from(if mount == "." { "" } else { mount });
+        assert_eq!(parents, [root.join("a"), root], "{mount}");
+
+        // A stale dependency pin, then a stale root pin: the front half's errors, as check reports
+        // them, and nothing read.
+        for (stale, edited) in [
+            ("deps/model/model.pietto", MODEL),
+            (&*key("main.pietto"), MAIN),
+        ] {
+            std::fs::write(project.join(stale), [edited, b"\n"].concat()).unwrap();
+            let (errors, sources, parents) = read();
+            assert!(
+                !errors.is_empty() && errors == checked(),
+                "{mount} {stale}: {errors:?}"
+            );
+            assert!(sources.is_empty() && parents.is_empty(), "{mount} {stale}");
+            std::fs::write(project.join(stale), edited).unwrap();
+        }
+        assert!(checked().is_empty(), "{mount}");
+
+        // A root module over the size limit: the loader's error, not PIE-P1006.
+        pin_root(&vec![b'#'; 1_048_577]);
+        let (errors, sources, _) = read();
+        let found: Vec<_> = (errors.iter())
+            .map(|e| {
+                (
+                    e.kind,
+                    e.message.as_str(),
+                    e.path.as_ref().and_then(PyStr::as_str),
+                )
+            })
+            .collect();
+        let main = key("main.pietto");
+        assert_eq!(
+            found,
+            [(
+                ProjectDiscoveryErrorKind::SourceRead,
+                "Package asset exceeds the maximum supported size of 1048576 bytes.",
+                Some(main.as_str()),
+            )],
+            "{mount}"
+        );
+        assert!(errors == checked() && sources.is_empty(), "{mount}");
+        pin_root(MAIN);
+
+        // Schema 3 keeps its refusal and hint.
+        let config = std::fs::read_to_string(project.join("pietto.toml")).unwrap();
+        let schema_3 = config.replace("schema_version = 4", "schema_version = 3");
+        std::fs::write(
+            project.join("pietto.toml"),
+            schema_3.replace("[capability_environment]\n", ""),
+        )
+        .unwrap();
+        let (errors, sources, parents) = read();
+        let found: Vec<_> = (errors.iter())
+            .map(|e| {
+                (
+                    e.kind,
+                    e.message.as_str(),
+                    e.path.as_ref().and_then(PyStr::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [(
+                ProjectDiscoveryErrorKind::ConfigSchema,
+                "fmt --project needs schema_version = 2 (explicit modules); this project uses \
+                 schema_version 3. Format each package module with pietto fmt FILE.",
+                Some("pietto.toml"),
+            )],
+            "{mount}"
+        );
+        assert!(sources.is_empty() && parents.is_empty(), "{mount}");
+    }
+}

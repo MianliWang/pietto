@@ -93,7 +93,7 @@ Each project command reads only some schema versions:
 | `1` legacy-flat | `[sources]` | yes | no | no | no |
 | `2` explicit modules | `[sources]` | yes | yes | yes: [relation columns](#listing-relation-columns) | yes |
 | `3` package root | `[package]` | no | no | no; convert it to `4` | no |
-| `4` package root | `[package]`, `[capability_environment]` | yes: [every package](#compiling-a-package-root-project) | yes: the root package's tables and queries | yes: [the package graph](#explaining-a-package-root-project) | no |
+| `4` package root | `[package]`, `[capability_environment]` | yes: [every package](#compiling-a-package-root-project) | yes: the root package's tables and queries | yes: [the package graph](#explaining-a-package-root-project) | yes: the root package's modules |
 
 A command given another version fails with `config_schema`.
 Schema 3 and 4 select no source files, so `[sources]` is rejected there; they
@@ -373,6 +373,7 @@ module may import from a package that its own package declares in
 `explain --project` keeps its own document
 ([Explaining a package-root project](#explaining-a-package-root-project)): it
 reports the package graph and parses the modules without checking them.
+`fmt --project` formats the root package's modules, and
 `pietto.execution.compile_query` compiles a query of the root package for
 `execute()` ([What is emitted](#what-is-emitted)).
 
@@ -525,6 +526,14 @@ from "package:example/model/shop.pietto" import (
   An import cycle between modules stays PIE-S2703.
 - `[capability_environment]` is read as configuration only: portability stays
   explain's, and an extension function still fails with PIE-S2103.
+- `fmt --project` formats the root package's modules, read from the bytes
+  the package step verified, in module order, and exits as on
+  `schema_version = 2`. A dependency's modules, every manifest and
+  `pietto.toml` are never written, and nothing is re-pinned: after
+  `--write` a root that keeps its own `sha256` needs a new pin or can leave it
+  out. A failure of the package step refuses the whole run with the errors
+  `check --project` reports, and a root module over the size limit is
+  `source_read`.
 
 ### What is emitted
 
@@ -550,11 +559,8 @@ from "package:example/model/shop.pietto" import (
 ### What stays refused
 
 - `schema_version = 3` (`config_schema`; convert it to `4`);
-- `pietto lsp` on a schema 4 root, `fmt --project`, and relation columns
+- `pietto lsp` on a schema 4 root, and relation columns
   (`explain --project` writes the package explain document instead);
-  `fmt --project`'s hint says to format each package module with
-  `pietto fmt FILE`: formatting a module of a package that a manifest pins
-  by `sha256` changes its digest, so update that pin after formatting;
 - emitting a dependency's tables and queries;
 - bundles, saved results and jobs, relay and R2 (`PIE-R1004`
   `PACKAGE_ROOT_ENTRY`);

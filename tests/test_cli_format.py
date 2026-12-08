@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 
 from pietto import cli
-from _pietto_project_package import _TreePackage, _write_package_tree
+from _pietto_project_package import _TreePackage, _digest, _write_package_tree
+from _pietto_project_package_compilation import QUERIES, tree, write, write_twin
 
 MESSY = b"shape A:\r\n  id: Int   \r\n"
 FORMATTED = b"shape A:\r\n    id: Int\r\n"
@@ -573,16 +574,13 @@ PACKAGE_ROOT = (
             "Set schema_version = 2 and declare the names a file uses from "
             "another file with import and export.",
         ),
-        *(
-            (
-                f"schema_version = {version}\n{PACKAGE_ROOT}{tables}",
-                version,
-                "Format each package module with pietto fmt FILE.",
-            )
-            for version, tables in ((3, ""), (4, "[capability_environment]\n"))
+        (
+            f"schema_version = 3\n{PACKAGE_ROOT}",
+            3,
+            "Format each package module with pietto fmt FILE.",
         ),
     ],
-    ids=["v1", "v3", "v4"],
+    ids=["v1", "v3"],
 )
 @pytest.mark.parametrize("mode", ["--check", "--write"])
 def test_fmt_project_refuses_another_schema_version_with_a_hint(
@@ -607,31 +605,137 @@ def test_fmt_project_refuses_another_schema_version_with_a_hint(
     assert (root / "a.pietto").read_bytes() == MESSY
 
 
-def test_fmt_project_refuses_a_package_root_that_check_compiles(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    # PC4: check --project compiles a schema-4 root as its package tree;
-    # fmt --project still refuses it and writes nothing.
-    root = tmp_path / "project"
+def _shop_tree(root: Path, main: bytes = MESSY) -> None:
+    """Schema-4 root package ``shop`` at ``root`` with ``main.pietto``, and
+    its pinned dependency ``model`` with one messy module."""
     root.mkdir()
     _write_package_tree(
         root,
         _TreePackage("deps/model", "model", (("model.pietto", MESSY),)),
-        _TreePackage(".", "shop", (("main.pietto", MESSY),), ("deps/model",)),
+        _TreePackage(".", "shop", (("main.pietto", main),), ("deps/model",)),
     )
-    modules = (root / "main.pietto", root / "deps/model/model.pietto")
+
+
+def _drop_root_pin(root: Path) -> None:
+    """Remove the root package's optional ``sha256`` line from pietto.toml."""
+    config = root / "pietto.toml"
+    lines = config.read_bytes().splitlines(keepends=True)
+    config.write_bytes(b"".join(x for x in lines if not x.startswith(b"sha256 = ")))
+
+
+@pytest.mark.parametrize("root_pin", [True, False], ids=["root_pin", "no_root_pin"])
+def test_fmt_project_formats_only_the_root_packages_modules(
+    root_pin: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # D6: a schema-4 root formats its own package's modules only; the pinned
+    # dependency's module, every manifest and pietto.toml keep their bytes,
+    # and nothing is re-pinned.
+    root = tmp_path / "project"
+    _shop_tree(root)
+    if not root_pin:
+        _drop_root_pin(root)
+    before = _contents(root)
     assert cli.main(["check", "--project", str(root)]) == 0
     capsys.readouterr()
 
-    assert cli.main(["fmt", "--write", "--project", str(root)]) == 2
+    assert cli.main(["fmt", "--project", str(root), "--check"]) == 1
+    assert capsys.readouterr() == ("", "would reformat: main.pietto\n")
+    assert _contents(root) == before
 
-    assert capsys.readouterr() == (
-        "",
-        "project error: config_schema: fmt --project needs schema_version = 2"
-        " (explicit modules); this project uses schema_version 4. Format each"
-        " package module with pietto fmt FILE. (path: pietto.toml)\n",
+    assert cli.main(["fmt", "--write", "--project", str(root)]) == 0
+    assert capsys.readouterr() == ("", "")
+    assert _contents(root) == {**before, "main.pietto": FORMATTED}
+
+    status = cli.main(["check", "--project", str(root)])
+    if not root_pin:
+        assert (status, capsys.readouterr().err) == (0, "")
+        return
+    found = _digest(before["pietto-package.toml"], (("main.pietto", FORMATTED),))
+    assert (status, capsys.readouterr()) == (
+        2,
+        (
+            "",
+            "project error: project_resource: Package content digest does not"
+            f" match the declared root sha256 (found {found}). (path:"
+            " pietto-package.toml)\n",
+        ),
     )
-    assert [module.read_bytes() for module in modules] == [MESSY, MESSY]
+
+
+def test_fmt_project_formats_the_readme_split_as_a_schema_2_project(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The README quick start split in two packages, its root's queries
+    # with trailing spaces, formats and exits as its schema-2 twin (every
+    # module at its K) does; the root's queries become the README's text and
+    # the model package is not written (D6). With no root pin, check passes
+    # afterwards, as on schema 2.
+    packages = tree(queries=QUERIES.replace(":\n", ":   \n"))
+    package = write(tmp_path / "package", packages)
+    _drop_root_pin(package)
+    twin = write_twin(tmp_path / "twin", packages)
+    before = _contents(package)
+
+    for mode, status, err in (
+        ("--check", 1, "would reformat: queries.pietto\n"),
+        ("--write", 0, ""),
+        ("--check", 0, ""),
+    ):
+        for project in (package, twin):
+            assert cli.main(["fmt", mode, "--project", str(project)]) == status
+            assert capsys.readouterr() == ("", err)
+
+    assert _contents(package) == {**before, "queries.pietto": QUERIES.encode()}
+    assert (twin / "queries.pietto").read_bytes() == QUERIES.replace(
+        '"package:example/model/shop.pietto"', '"deps/model/shop.pietto"'
+    ).encode()
+    assert cli.main(["check", "--project", str(package)]) == 0
+
+
+@pytest.mark.parametrize(
+    ("main", "edited", "detail"),
+    [
+        (
+            MESSY,
+            "deps/model/model.pietto",
+            " does not match the sha256 pinned by [[dependencies]] in ",
+        ),
+        (MESSY, "main.pietto", " does not match the declared root sha256 (found "),
+        (
+            b"#" * (1024 * 1024 + 1),
+            None,
+            "Package asset exceeds the maximum supported size of 1048576 bytes.",
+        ),
+    ],
+    ids=["stale_dependency_pin", "stale_root_pin", "oversize_root_module"],
+)
+@pytest.mark.parametrize("mode", ["--check", "--write"])
+def test_fmt_project_reports_a_package_roots_front_half_errors_as_check_does(
+    main: bytes,
+    edited: str | None,
+    detail: str,
+    mode: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A stale pin anywhere refuses the whole run as check --project does; a
+    # root module over the size limit is the package loader's error, not
+    # schema 2's PIE-P1006. Nothing is written.
+    root = tmp_path / "project"
+    _shop_tree(root, main)
+    if edited is not None:
+        with (root / edited).open("ab") as file:
+            file.write(b"\n")
+    before = _contents(root)
+    assert cli.main(["check", "--project", str(root)]) == 2
+    expected = capsys.readouterr()
+
+    assert cli.main(["fmt", mode, "--project", str(root)]) == 2
+
+    assert capsys.readouterr() == expected
+    assert expected.err.startswith("project error: ") and detail in expected.err
+    assert "PIE-P1006" not in expected.err
+    assert _contents(root) == before
 
 
 @pytest.mark.parametrize(

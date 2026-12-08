@@ -2504,9 +2504,12 @@ pub type ReadSource = (
 /// py: `_project/check.py:1833`: read, without parsing, every selected source of a
 /// schema_version 2 project in module order: its selected entry with the trusted text, or with
 /// the PIE-P1006 diagnostic of a source over the size limit, and the project errors; one without
-/// a path stops the reading. `command` names the caller in the refusal of any other schema
-/// version. The formatter may record in `directory_identities` the identity of each parent
-/// opened while reading, closed at once, so that its write refuses another one. `frames` is
+/// a path stops the reading. Native only (PC2 D6): a schema_version 4 root gives the root
+/// package's own modules in K order, from the bytes the front half verified, or the front half's
+/// errors and nothing; a dependency package's module is never given, so never written. `command`
+/// names the caller in the refusal of any other schema version. The formatter may record in
+/// `directory_identities` the identity of each parent opened while reading (on schema 4, after
+/// the verified read), closed at once, so that its write refuses another one. `frames` is
 /// `load_project_config`'s.
 pub fn read_explicit_module_sources(
     root: &PackageStrOrPath,
@@ -2515,6 +2518,32 @@ pub fn read_explicit_module_sources(
     frames: u32,
 ) -> (Vec<Arc<ProjectDiscoveryError>>, Vec<ReadSource>) {
     let config_result = load_project_config(root, frames);
+    if config_result.config.as_ref().is_some_and(|config| {
+        config.compilation_mode == ProjectCompilationMode::PackageRoot && config.schema_version == 4
+    }) {
+        let (compilation, snapshots) = match load_package_compilation(&config_result, frames) {
+            Ok(found) => found,
+            Err(errors) => return (errors, Vec::new()),
+        };
+        let pinned_root = (config_result.pinned_root.as_ref())
+            .expect("AssertionError: a mounted package tree has a pinned root");
+        let (mut errors, mut sources) = (Vec::new(), Vec::new());
+        for snapshot in snapshots {
+            let entry = Arc::clone(&snapshot.selected_input);
+            if !compilation.packages[compilation.module_package[&entry.identity]].root {
+                continue;
+            }
+            if let Err(error) =
+                _record_parent_identity(directory_identities.as_deref_mut(), pinned_root, &entry)
+            {
+                errors.push(error);
+                continue;
+            }
+            let source = ProjectTrustedSourceSnapshotOrDiagnostic::ProjectTrustedSourceSnapshot;
+            sources.push((entry, source(snapshot)));
+        }
+        return (errors, sources);
+    }
     if let Some(config) = &config_result.config
         && config.compilation_mode != ProjectCompilationMode::ExplicitModules
     {
@@ -2548,29 +2577,11 @@ pub fn read_explicit_module_sources(
     };
     let (mut errors, mut sources) = (Vec::new(), Vec::new());
     for entry in &index.entries {
-        if let Some(identities) = directory_identities.as_deref_mut()
-            && _supports_directory_relative_open()
+        if let Err(error) =
+            _record_parent_identity(directory_identities.as_deref_mut(), pinned_root, entry)
         {
-            let parent = entry
-                .canonical_path
-                .parent()
-                .expect("a selected source has a parent directory")
-                .to_path_buf();
-            if !identities.contains_key(&parent) {
-                match _open_pinned_directory(pinned_root, &parent).and_then(_fstat_state) {
-                    Ok(identity) => {
-                        identities.insert(parent, (Arc::clone(pinned_root), identity));
-                    }
-                    Err(_) => {
-                        errors.push(Arc::new(ProjectDiscoveryError {
-                            kind: ProjectDiscoveryErrorKind::SourceRead,
-                            message: "Project source file is not readable.".to_owned(),
-                            path: Some(entry.identity.path.clone()),
-                        }));
-                        continue;
-                    }
-                }
-            }
+            errors.push(error);
+            continue;
         }
         match _read_selected_source(pinned_root, entry) {
             Ok(source) => sources.push((Arc::clone(entry), source)),
@@ -2584,6 +2595,35 @@ pub fn read_explicit_module_sources(
         }
     }
     (errors, sources)
+}
+
+/// With `identities` and directory-relative opens, record once the identity of `entry`'s parent,
+/// opened under `pinned_root` and closed at once; or the project error that refuses the entry.
+fn _record_parent_identity(
+    identities: Option<&mut DirectoryIdentities>,
+    pinned_root: &Arc<ProjectPinnedRoot>,
+    entry: &ProjectSelectedInputEntry,
+) -> Result<(), Arc<ProjectDiscoveryError>> {
+    let Some(identities) = identities.filter(|_| _supports_directory_relative_open()) else {
+        return Ok(());
+    };
+    let parent = entry
+        .canonical_path
+        .parent()
+        .expect("a selected source has a parent directory")
+        .to_path_buf();
+    if !identities.contains_key(&parent) {
+        let Ok(identity) = _open_pinned_directory(pinned_root, &parent).and_then(_fstat_state)
+        else {
+            return Err(Arc::new(ProjectDiscoveryError {
+                kind: ProjectDiscoveryErrorKind::SourceRead,
+                message: "Project source file is not readable.".to_owned(),
+                path: Some(entry.identity.path.clone()),
+            }));
+        };
+        identities.insert(parent, (Arc::clone(pinned_root), identity));
+    }
+    Ok(())
 }
 
 /// py: `_project/check.py:1911`: the trusted text of one selected source, the PIE-P1006
