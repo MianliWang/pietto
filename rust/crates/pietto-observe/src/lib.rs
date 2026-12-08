@@ -11,10 +11,7 @@
 
 pub mod _project {
     //! Mirror of `pietto._project`.
-    pub mod capability_pure_boundary;
-    pub mod extension_catalog_inspection_pure_boundary;
     pub mod module_pure_boundary;
-    pub mod package_pure_boundary;
     pub mod project_query_block_ir_pure_boundary;
     pub mod project_result_contract_pure_boundary;
     pub mod project_sql_emission_portable_schema;

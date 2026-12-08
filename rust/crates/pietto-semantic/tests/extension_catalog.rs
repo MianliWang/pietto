@@ -21,8 +21,6 @@ use pietto_semantic::semantic::capability_profiles::{
     CapabilityRequirementOccurrence,
 };
 use pietto_semantic::semantic::extension_catalog::{self as ec, _ExtensionCatalogEntry as Entry};
-use pietto_semantic::semantic::extension_catalog_pg_trgm::PG_TRGM_V16_POSTGRESQL18_CATALOG;
-use pietto_semantic::semantic::extension_catalog_pgvector::PGVECTOR_V086_POSTGRESQL18_CATALOG;
 use pietto_semantic::semantic::extension_signature_requirements as esr;
 use pietto_semantic::semantic::generic_compatibility::LogicalTypeIdentity;
 use pietto_semantic::semantic::model::TypeKind;
@@ -413,28 +411,6 @@ fn construct_case(spec: &Value) -> Value {
     }
 }
 
-fn builtin_case(name: &str) -> Value {
-    let catalog = match name {
-        "pg_trgm" => &*PG_TRGM_V16_POSTGRESQL18_CATALOG,
-        "pgvector" => &*PGVECTOR_V086_POSTGRESQL18_CATALOG,
-        other => panic!("catalog {other}"),
-    };
-    arr(vec![
-        s(&hex(&catalog.canonical_bytes)),
-        s(&catalog.content_sha256),
-        arr(catalog
-            .entries
-            .iter()
-            .map(|e| s(ec::_entry_family(e).value()))
-            .collect()),
-        arr(catalog
-            .exact_entry_groups
-            .iter()
-            .map(|g| s(g.state.value()))
-            .collect()),
-    ])
-}
-
 fn selectors_case(spec: &Value) -> Value {
     let (keys, occurrences) = (list(&list(spec)[0]), list(&list(spec)[1]));
     let built = (|| -> R<()> {
@@ -503,7 +479,8 @@ fn extension_catalog_matches_the_oracle() {
         let t = txt(field(&case, "t"));
         let input = field(&case, "in");
         let got = match t.as_str() {
-            "builtin" => builtin_case(&txt(input)),
+            // The two built-in catalogs (pg_trgm, pgvector) retired with PC2.09's dead closure.
+            "builtin" => continue,
             "ctor" => ctor_case(input),
             "construct" => construct_case(input),
             "bridge" => bridge_case(input),
@@ -538,9 +515,7 @@ fn extension_catalog_matches_the_oracle() {
 }
 
 #[test]
-fn builtin_catalogs_build_and_locators_follow_pathlib() {
-    assert_eq!(PG_TRGM_V16_POSTGRESQL18_CATALOG.entries.len(), 42);
-    assert_eq!(PGVECTOR_V086_POSTGRESQL18_CATALOG.content_sha256.len(), 64);
+fn locators_follow_pathlib() {
     for (locator, ok) in [
         ("a/b", true),
         ("C:x", true),

@@ -1355,8 +1355,8 @@ def test_a_dependency_modules_collect_no_longer_hides_the_roots_own_error(
     # A dependency module uses `collect` while the root imports a source and
     # a def across its package edge, calls the def and imports a name the
     # dependency lacks: that module checks as an explicit module does, so
-    # check --project, and emit-sql --project, which reads the same check,
-    # report only the root's own PIE-S2705.
+    # check --project, and explain --project and emit-sql --project, which
+    # read the same check, report only the root's own PIE-S2705.
     root = tmp_path / "project"
     root.mkdir()
     model = (
@@ -1390,6 +1390,8 @@ def test_a_dependency_modules_collect_no_longer_hides_the_roots_own_error(
     (root / "contract.json").write_text('{"format":"pietto.emission-contract.v1"}')
 
     json_code, document, text_code, out, err = _package_check(root, capsys)
+    explain_code = cli.main(["explain", "--project", str(root), "--format", "json"])
+    explained = json.loads(capsys.readouterr().out)
     emit_code = cli.main(
         [
             "emit-sql",
@@ -1406,7 +1408,7 @@ def test_a_dependency_modules_collect_no_longer_hides_the_roots_own_error(
     )
     emitted = json.loads(capsys.readouterr().out)
 
-    assert json_code == text_code == emit_code == 1
+    assert json_code == text_code == explain_code == emit_code == 1
     assert document["cli_errors"] == []
     (diagnostic,) = document["diagnostics"]
     location = diagnostic["location"]
@@ -1418,6 +1420,10 @@ def test_a_dependency_modules_collect_no_longer_hides_the_roots_own_error(
     ) == ("PIE-S2705", "main.pietto", 4, 9)
     message = diagnostic["message"]
     assert (out, err) == ("", f"main.pietto:4:9 PIE-S2705 error: {message}\n")
+    assert (explained["relations"], explained["diagnostics"]) == (
+        None,
+        document["diagnostics"],
+    )
     assert (emitted["status"], emitted["items"], emitted["failure"]["diagnostics"]) == (
         "BLOCKED",
         [],
@@ -1606,11 +1612,9 @@ def test_project_check_reads_a_package_roots_capability_environment_as_configura
 
 _EX = "namespace='example', name="
 # Each refused package tree's one CLI error at a project-relative path: the
-# loader's kind and message, as explain --project reports them, except that a
-# dependency cycle, conflict or diamond keeps only explain's message (explain
-# gives it the code cycle, conflict or diamond; check gives project_path), and
-# one-path, one-file and dependency-path-drive are refusals explain --project
-# never reaches. Only a root pin's mismatch states the digest found (PC2.08).
+# loader's kind and message as check --project (and so explain --project)
+# reports them; a dependency cycle, conflict or diamond is project_path. Only a
+# root pin's mismatch states the digest found (PC2.08).
 _REFUSED = {
     "stale-root-pin": (
         "project_resource",
@@ -1664,7 +1668,6 @@ _REFUSED = {
         " deduplication.",
         "b/pietto-package.toml",
     ),
-    # The three refusals explain --project never reaches.
     "one-path": (
         "project_path",
         "Package modules of two packages share one project path:"

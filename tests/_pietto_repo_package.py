@@ -30,7 +30,6 @@ smoke = cast(Any, _load_module("pietto_package_smoke", SMOKE_PATH))
 LICENSE_FILES = (
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
-    "LICENSES/pgvector-0.8.6.txt",
     "LICENSES/PostgreSQL-18.6.txt",
     "LICENSES/SOURCES.md",
     "LICENSES/Apache-2.0.txt",

@@ -5,12 +5,8 @@
 
 mod support;
 
-#[path = "capability_pure_boundary.rs"]
-mod capability_pure_boundary;
 #[path = "emission_portable_schema.rs"]
 mod emission_portable_schema;
-#[path = "extension_catalog_inspection_pure_boundary.rs"]
-mod extension_catalog_inspection_pure_boundary;
 #[path = "extension_catalog_pure_boundary.rs"]
 mod extension_catalog_pure_boundary;
 #[path = "forge_l5fp_front1.rs"]
@@ -21,8 +17,6 @@ mod forge_l5fp_front2;
 mod module_pure_boundary;
 #[path = "module_pure_ports.rs"]
 mod module_pure_ports;
-#[path = "package_pure_boundary.rs"]
-mod package_pure_boundary;
 #[path = "plan_portable_schema.rs"]
 mod plan_portable_schema;
 #[path = "project_query_block_ir_pure_boundary.rs"]

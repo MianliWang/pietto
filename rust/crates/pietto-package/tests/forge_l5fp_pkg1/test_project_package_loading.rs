@@ -2,11 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pietto_package::_project::package_loader::{
-    _compute_package_content_sha256, _load_root_package, LoadedRootPackage, PackageFileSnapshot,
-    PackageLoadResult,
+    _compute_package_content_sha256, _load_root_package_with, LoadedRootPackage,
+    PackageFileSnapshot, PackageLoadResult,
 };
 use pietto_package::_project::package_locator::{_locate_root_package, LocatedRootPackage};
-use pietto_package::seam::PARSE;
 use pietto_project_base::_project::path_trust::{_pin_project_root, seam};
 use pietto_project_core::_project::model::ProjectDiscoveryErrorKind;
 use pyvalue::PyStr;
@@ -37,7 +36,6 @@ fn test_loader_carriers_are_private_canonical_and_exactly_root_bound() {
             catalog,
             asset_snapshots,
             content_digest,
-            modules,
         },
         PackageFileSnapshot {
             located_root,
@@ -46,23 +44,14 @@ fn test_loader_carriers_are_private_canonical_and_exactly_root_bound() {
             opened_state,
         },
     );
-    let _ = |result: &PackageLoadResult| result.ok();
-    assert!(Arc::ptr_eq(
-        &loaded.modules.as_ref().expect("parsed")[0].catalog,
-        &loaded.catalog
-    ));
-    assert!(Arc::ptr_eq(
-        &loaded.modules.as_ref().expect("parsed")[0].asset,
-        &loaded.catalog.assets[0]
-    ));
     assert!(Arc::ptr_eq(
         &loaded.manifest_snapshot.located_root,
         &loaded.located_root
     ));
 }
 
-// The trusted-read races, driven through `_load_root_package` (`crate::forge_l5fp_pkg1::race`; Python's
-// `parser_api.parse_source` patch is `seam::PARSE`).
+// The trusted-read races, driven through `_load_root_package_with` (`crate::forge_l5fp_pkg1::race`).
+// No load parses (PC2.09), so Python's `parser_api.parse_source` patch has no counterpart.
 
 const SOURCE_A: &[u8] = b"shape Alpha:\n    id: Int\n";
 
@@ -101,7 +90,7 @@ fn package(
         &pinned,
         &activation("pkg", "example", "demo", "1.2.3", &digest),
     );
-    assert!(located.ok(), "{:?}", located.errors);
+    assert!(located.located_root.is_some(), "{:?}", located.errors);
     located.located_root.unwrap()
 }
 
@@ -128,16 +117,12 @@ fn nested_asset_package(
 }
 
 fn load(located: &Arc<LocatedRootPackage>) -> PackageLoadResult {
-    _load_root_package(located, FRAMES)
+    _load_root_package_with(located, FRAMES)
 }
 
 /// `(result.errors[0].path, result.errors[0].message)` of a refused load.
 fn first_error(result: &PackageLoadResult) -> (Option<PyStr>, String) {
-    assert!(
-        !result.ok() && result.loaded_package.is_none(),
-        "{:?}",
-        result.errors
-    );
+    assert!(result.loaded_package.is_none(), "{:?}", result.errors);
     (
         result.errors[0].path.clone(),
         result.errors[0].message.clone(),
@@ -174,7 +159,7 @@ fn test_fallback_open_race_fails_closed_with_precise_message() {
         let result = load(&located);
         assert_eq!(*fired.borrow(), [true], "{target} {mutation}");
         let Some(suffix) = suffix else {
-            assert!(result.ok(), "{:?}", result.errors);
+            assert!(result.loaded_package.is_some(), "{:?}", result.errors);
             continue;
         };
         assert_eq!(
@@ -275,45 +260,15 @@ fn test_matching_pin_succeeds_and_mismatch_never_enters_parser() {
         assets,
         Some(&"0".repeat(64)),
     );
-    assert!(load(&matching).ok());
-    PARSE.set(Some(Box::new(|_| panic!("digest mismatch entered parser"))));
+    assert!(load(&matching).loaded_package.is_some());
     let result = load(&mismatch);
-    PARSE.set(None);
-    assert!(!result.ok() && result.loaded_package.is_none());
+    assert!(result.loaded_package.is_none());
     assert_eq!(
         result.errors[0].kind,
         ProjectDiscoveryErrorKind::ProjectResource
     );
     assert_eq!(result.errors[0].path, Some(PyStr::from(MANIFEST_PATH)));
     assert!(result.diagnostics.is_empty());
-}
-
-/// tests/test_project_package_loading.py::test_package_root_replacement_during_parse_is_rejected_before_success
-#[test]
-fn test_package_root_replacement_during_parse_is_rejected_before_success() {
-    let race = Race::new("loading-parse-replacement");
-    let root = race.0.join("project");
-    let located = package(
-        &root,
-        &manifest(&["main.pietto"]),
-        &[("main.pietto", SOURCE_A)],
-        None,
-    );
-    let (package_root, displaced) = (root.join("pkg"), root.join("displaced"));
-    PARSE.set(Some(Box::new(move |parsed| {
-        if parsed {
-            std::fs::rename(&package_root, &displaced).unwrap();
-            std::fs::create_dir(&package_root).unwrap();
-        }
-    })));
-    let result = load(&located);
-    PARSE.set(None);
-    assert!(!result.ok() && result.loaded_package.is_none());
-    assert_eq!(
-        result.errors[0].kind,
-        ProjectDiscoveryErrorKind::ProjectResource
-    );
-    assert_eq!(result.errors[0].path, None);
 }
 
 /// tests/test_project_package_loading.py::test_asset_parent_junction_traversal_is_rejected
@@ -332,7 +287,7 @@ fn test_asset_parent_junction_traversal_is_rejected() {
         let located = package(&root, &manifest(&[asset]), &[(asset, SOURCE_A)], None);
         seam::FALLBACK.set(fallback);
         let result = load(&located);
-        assert!(!result.ok());
+        assert!(result.loaded_package.is_none());
         assert_eq!(
             result.errors[0],
             error(

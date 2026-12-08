@@ -199,38 +199,32 @@ failures use the existing kinds: `output_path` for an existing or linked DIR
 or a missing parent, and `output_write` for any failure while writing,
 including a reparse point and a changed identity.
 
-Project `explain` is not a JSON v2 command either. For a
-`schema_version = 4` package-root project it writes the Project Explain
-Artifact v1 (`pietto.project-explain.v1`) defined by the
-[Phase 58 Slice 8 JSON contract](phase58-slice8-project-explain-json-v1.md)
-and the [Phase 58 Slice 14 CLI contract](phase58-slice14-project-explain-cli-text-json-v1.md).
-For a `schema_version = 2` explicit-module project it writes the
-[relation columns document](project-relation-columns-v1.md)
+Project `explain` is not a JSON v2 command either. For every project it
+writes the [relation columns document](project-relation-columns-v1.md)
 (`pietto.project-relation-columns.v1`), whose diagnostic and CLI error
-objects are the ones below. A configuration that does not load, and schema
-versions 1 and 3, get the Project Explain Artifact v1 failure, which reports
-`config_schema` at `pietto.toml` for schema versions 1 and 3. Readers branch
-on `format` first. `check --project` reads schema versions 1, 2 and 4, and
+objects are the ones below: the relations of a `schema_version = 2` project
+or of a `schema_version = 4` root package, and for a configuration that does
+not load or schema versions 1 and 3 a failure with the errors that
+`check --project` reports (schema version 1 with a `config_schema` error of
+its own). Through `0.2.4` a schema 4 root and those failures got the retired
+Project Explain Artifact v1 (`pietto.project-explain.v1`) instead.
+`check --project` reads schema versions 1, 2 and 4, and
 `emit-sql --project` reads schema versions 2 and 4; see
 [Schema compatibility](../project-package.md#schema-compatibility) and
-[Explaining a package-root project](../project-package.md#explaining-a-package-root-project).
+[Laying out a package-root project](../project-package.md#laying-out-a-package-root-project).
 On a `schema_version = 4` package root (from `0.2.5`)
 both commands compile the whole package tree as explicit modules, with no new
 member: `inputs` lists every module of every package once, by its
 project-relative path (the package directory, `/`, its asset path), in that
 path's code-point order, and every diagnostic and related location uses that
 path. When the package tree cannot be loaded, the check reports the
-`cli_errors` of that step only, with `inputs: []`, no diagnostics and exit 2.
-A failure that `explain --project` also reports has explain's message: a
-stale pin is `project_resource` and a module over the size limit or not valid
-UTF-8 is `source_read`, explain's kinds too, while a dependency cycle,
-conflict or diamond is `project_path`, where explain reports it under a code
-of its own, such as `diamond`, with exit 1. The messages are explain's, not
-its set or order of errors: once the pin, graph, refusal and collision steps
-pass, the check lists every module that is not valid UTF-8, across packages,
-in path order, where explain stops at the first dependency that fails.
-Three more refusals, which explain never reaches, are `project_path` naming
-the occurrences: two packages' modules at one path, one physical file listed
+`cli_errors` of that step only, with `inputs: []`, no diagnostics and exit 2,
+and `explain --project` reports the same errors: a stale pin is
+`project_resource`, a module over the size limit or not valid UTF-8 is
+`source_read`, and a dependency cycle, conflict or diamond is `project_path`.
+Once the pin, graph, refusal and collision steps pass, the check lists every
+module that is not valid UTF-8, across packages, in path order. Three more
+refusals are `project_path` naming the occurrences: two packages' modules at one path, one physical file listed
 by two packages, and a dependency path that resolves to no valid project
 path. Each `path` is project-relative: an error in a `[[dependencies]]` entry
 that the structure check of the declaring manifest reports

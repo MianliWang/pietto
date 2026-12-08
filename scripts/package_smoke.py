@@ -881,7 +881,11 @@ def _smoke_installed_cli(
         b'version = "1.0.0"\n\n[[assets]]\nkind = "module_source"\n'
         b'path = "main.pietto"\n'
     )
-    project_explain_source = b"shape Row:\n    id: Int\n"
+    project_explain_source = (
+        b"shape Row:\n    id: Int\n"
+        b'source rows: Row = postgres.table("rows")\n'
+        b"query ids:\n    from rows\n    select:\n        id\n"
+    )
     (project_explain_package / "pietto-package.toml").write_bytes(
         project_explain_manifest
     )
@@ -909,17 +913,10 @@ def _smoke_installed_cli(
         stage="installed CLI project explain text",
         environment=environment,
     )
-    for marker in (
-        b"Project Explain Artifact v1\n",
-        b"Targets (0)\n    none\n",
-        b"project: indeterminate reason=no-evaluated-targets requirements=0\n",
+    if project_explain_text.stderr or project_explain_text.stdout != (
+        b"package/main.pietto query ids\n  id: Int kind=builtin nullability=non_null\n"
     ):
-        if marker not in project_explain_text.stdout:
-            raise SmokeFailure(
-                f"installed CLI project explain text is missing {marker!r}"
-            )
-    if project_explain_text.stderr:
-        raise SmokeFailure("installed CLI project explain text wrote unexpected stderr")
+        raise SmokeFailure("installed CLI project explain text is unexpected")
 
     project_explain_json = _run_installed_cli(
         cli_path,
@@ -931,35 +928,17 @@ def _smoke_installed_cli(
             "json",
         ),
         scratch_dir=scratch_dir,
-        stage="installed CLI project explain JSON v1",
+        stage="installed CLI project explain JSON",
         environment=environment,
     )
-    try:
-        project_explain_document = json.loads(project_explain_json.stdout)
-    except (UnicodeError, json.JSONDecodeError) as error:
-        raise SmokeFailure(f"cannot decode Project Explain JSON v1: {error}") from error
-    if tuple(project_explain_document) != (
-        "format",
-        "ok",
-        "diagnostics",
-        "payload",
+    if project_explain_json.stderr or project_explain_json.stdout != (
+        b'{"cli_errors":[],"diagnostics":[],'
+        b'"format":"pietto.project-relation-columns.v1","ok":true,"relations":'
+        b'[{"columns":[{"name":"id","nullability":"non_null",'
+        b'"type":{"kind":"builtin","name":"Int"}}],'
+        b'"kind":"query","module":"package/main.pietto","name":"ids"}]}\n'
     ):
-        raise SmokeFailure("installed Project Explain JSON field order is unexpected")
-    payload = project_explain_document.get("payload")
-    if (
-        project_explain_document.get("format") != "pietto.project-explain.v1"
-        or project_explain_document.get("ok") is not True
-        or not isinstance(payload, dict)
-        or payload.get("compatibility", {}).get("targets") != []
-        or {"outcome", "exit_code"} & project_explain_document.keys()
-    ):
-        raise SmokeFailure("installed Project Explain JSON v1 envelope is unexpected")
-    if (
-        project_explain_json.stderr
-        or not project_explain_json.stdout.endswith(b"\n")
-        or project_explain_json.stdout.endswith(b"\n\n")
-    ):
-        raise SmokeFailure("installed Project Explain JSON stream is unexpected")
+        raise SmokeFailure("installed CLI project explain document is unexpected")
 
     explain_text = _run_installed_cli(
         cli_path,

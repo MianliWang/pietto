@@ -1,22 +1,22 @@
-//! Differential test of `package_load_plan._build_package_load_plan`,
-//! `package_rejection._diagnose_package_load_result` and
-//! `package_inspection._build_package_inspection_fact_set` against the oracle dump
-//! (`tools/pbase/dump_plan.py`): each case writes its packages, loads the root package, plans
-//! from the loaded or verified root with the recorded frames and inspects the plan result.
+//! Differential test of `package_load_plan._build_package_load_plan` (`_build_package_load_plan_with`)
+//! and its rejection diagnostics (`package_rejection._diagnose_blocker` for each blocker) against
+//! the oracle dump (`tools/pbase/dump_plan.py`): each case writes its packages, loads the root
+//! package, plans with the recorded frames and diagnoses the blockers. Python parses each module;
+//! no Rust load does since PC2.09, so the cases a parse decides ([`PARSED`]) are skipped, and the
+//! dump's package inspection, retired with the explain document, is not compared.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pietto_diag::errors::Diagnostic;
-use pietto_package::_project::package_inspection::_build_package_inspection_fact_set;
 use pietto_package::_project::package_load_plan::{
-    _build_package_load_plan, _coordinate_text, _package_coordinate, _package_project_path,
-    DeclaringPackage, LoadedPackage, PackageDependencyOccurrence,
+    _build_package_load_plan_with, _coordinate_text, _package_coordinate, _package_project_path,
+    DeclaringPackage, DependencyLocatorKind, LoadedPackage, PackageDependencyOccurrence,
 };
-use pietto_package::_project::package_loader::_load_root_package;
+use pietto_package::_project::package_loader::_load_root_package_with;
 use pietto_package::_project::package_locator::_locate_root_package;
-use pietto_package::_project::package_rejection::_diagnose_package_load_result;
+use pietto_package::_project::package_rejection::_diagnose_blocker;
 use pietto_package::py::LoadedRootPackageOrVerifiedRootPackage;
 use pietto_project_base::_project::path_trust::_pin_project_root;
 use pietto_project_core::_project::model::{ProjectDiscoveryError, ProjectRootPackageActivation};
@@ -118,7 +118,10 @@ fn occurrence(o: &PackageDependencyOccurrence) -> Json {
         text(Some(&o.declaration.path)),
         text(Some(&_coordinate_text(&o.coordinate))),
         text(Some(&o.content_digest_pin)),
-        text(Some(o.locator_kind.value())),
+        // Python's `DependencyLocatorKind.value` (the Rust enum has no production reader left).
+        text(Some(match o.locator_kind {
+            DependencyLocatorKind::LocalDirectory => "local_directory",
+        })),
         text(Some(&o.resolved_project_path)),
     ])
 }
@@ -140,6 +143,15 @@ fn apply(base: &Path, ops: &[Json]) {
         }
     }
 }
+
+/// The cases whose Python outcome a module parse decides (a dependency's or the root's module
+/// does not parse); no Rust load parses.
+const PARSED: &[&str] = &[
+    "dep_syntax",
+    "verified_root",
+    "verified_root_dep_error",
+    "verified_cycle",
+];
 
 #[test]
 fn plan_matches_the_oracle() {
@@ -171,6 +183,9 @@ fn plan_matches_the_oracle() {
             &mut pyvalue::json_read::Hooks::default(),
         )
         .unwrap();
+        if PARSED.contains(&s(get(&line, "name")).as_str()) {
+            continue;
+        }
         let case = base.join("c");
         std::fs::create_dir_all(&case).unwrap();
         apply(&case, items(get(&line, "ops")));
@@ -186,7 +201,7 @@ fn plan_matches_the_oracle() {
         let located = _locate_root_package(&pinned, &activation)
             .located_root
             .unwrap();
-        let load = _load_root_package(&located, 990);
+        let load = _load_root_package_with(&located, 990);
         let root = match (&load.loaded_package, &load.verified_package) {
             (Some(p), _) => Some(LoadedRootPackageOrVerifiedRootPackage::LoadedRootPackage(
                 Arc::clone(p),
@@ -201,15 +216,7 @@ fn plan_matches_the_oracle() {
                 panic!("frames")
             };
             let frames: u32 = frames.repr().unwrap().parse().unwrap();
-            let result = Arc::new(_build_package_load_plan(&root, frames));
-            let product = _diagnose_package_load_result(&result).unwrap();
-            let inspection = match _build_package_inspection_fact_set(&result) {
-                Ok(facts) => arr([
-                    text(Some(facts.inspection.outcome.value())),
-                    text(Some(std::str::from_utf8(&facts.canonical_bytes).unwrap())),
-                ]),
-                Err(error) => arr([text(Some(error.kind.name())), text(Some(&error.message))]),
-            };
+            let result = Arc::new(_build_package_load_plan_with(&root, frames));
             let relative = |p: &Path| p.strip_prefix(&case).unwrap().to_str().unwrap().to_owned();
             obj(vec![
                 ("errors", errors(&result.errors)),
@@ -246,29 +253,39 @@ fn plan_matches_the_oracle() {
                 (
                     "rejection",
                     arr([
-                        Json::Bool(product.rejected()),
-                        arr(product.diagnostics.iter().map(|d| {
+                        Json::Bool(result.plan.is_none()),
+                        arr(result.blockers.iter().map(|b| {
+                            let d = _diagnose_blocker(b);
                             arr([
-                                text(Some(d.kind().value())),
+                                text(Some(d.blocker.kind.value())),
                                 arr(d.conflict_reasons.iter().map(|r| text(Some(r.value())))),
                                 text(Some(&d.message)),
-                                num(d.occurrences().len() as i64),
+                                num(d.blocker.occurrences.len() as i64),
                             ])
                         })),
                     ]),
                 ),
-                ("inspection", inspection),
             ])
         });
         let got_load = arr([errors(&load.errors), diagnostics(&load.diagnostics)]);
+        let want_plan = match get(&line, "plan") {
+            Json::Object(pairs) => Json::Object(
+                pairs
+                    .iter()
+                    .filter(|(k, _)| !matches!(k, Key::Str(s) if s.as_str() == Some("inspection")))
+                    .cloned()
+                    .collect(),
+            ),
+            other => other.clone(),
+        };
         cells += 1;
-        if got_load != *get(&line, "load") || plan != *get(&line, "plan") {
+        if got_load != *get(&line, "load") || plan != want_plan {
             failures += 1;
             eprintln!(
                 "case {}\n want {} {}\n got  {} {}",
                 dump(get(&line, "name")),
                 dump(get(&line, "load")),
-                dump(get(&line, "plan")),
+                dump(&want_plan),
                 dump(&got_load),
                 dump(&plan),
             );

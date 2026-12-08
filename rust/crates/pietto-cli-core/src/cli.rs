@@ -1383,7 +1383,7 @@ fn _run_explain_command(namespace: &Namespace) -> Out<i64> {
         return Ok(_EXIT_USAGE_ERROR);
     }
     if let Some(root) = project_root {
-        return _run_project_explain(&root, &output_format);
+        return _run_project_relation_columns(&root, &output_format);
     }
     let path = path.expect("explain path was required before file mode");
     _run_explain(&path, &output_format, check_mode, &settings)
@@ -1398,43 +1398,6 @@ fn _print_explain_usage_error(message: impl Into<PyStr>) {
         _escape_cli_text_py(&message.into()),
         "\n"
     ));
-}
-
-/// py: `cli.py:1389` — one project explain runtime result through the selected surface, or the
-/// relation columns of a schema version 2 project. Python's frames here: the console script,
-/// `main`, `_main`, `_run_explain_command` and this one.
-pub fn _run_project_explain(root: &PyStr, output_format: &str) -> Out<i64> {
-    use pietto_explain::_project_explain::runtime_builder::{
-        _build_project_explain_runtime, _lists_relation_columns, ProjectExplainRuntimeOutcome,
-    };
-    let frames = 1000 - 5;
-    let project = pietto_package::py::StrOrPath::Path(os_path(root)?);
-    if _lists_relation_columns(&project, frames) {
-        return _run_project_relation_columns(root, output_format);
-    }
-    let result = _build_project_explain_runtime(&project, frames).unwrap_or_else(|e| uncaught(e));
-    if output_format == _FORMAT_JSON {
-        let document =
-            pietto_explain::_project_explain::json_v1::serialize_project_explain_json_document(
-                &result.envelope,
-            )
-            .unwrap_or_else(|e| uncaught(e));
-        _write_stdout_bytes(&document)?;
-    } else {
-        let text =
-            pietto_explain::_project_explain::text::render_project_explain_text(&result.envelope)
-                .unwrap_or_else(|e| uncaught(e));
-        if result.outcome == ProjectExplainRuntimeOutcome::Success {
-            _write_stdout(text.as_bytes())?;
-        } else {
-            _write_stderr(&text);
-        }
-    }
-    Ok(match result.outcome {
-        ProjectExplainRuntimeOutcome::Success => 0,
-        ProjectExplainRuntimeOutcome::DiagnosticError => _EXIT_DIAGNOSTIC_ERROR,
-        ProjectExplainRuntimeOutcome::UsageOrResourceError => _EXIT_USAGE_ERROR,
-    })
 }
 
 /// py: `cli.py:1421` — `pietto.project-relation-columns.v1` as JSON, or as text with the errors

@@ -1,5 +1,5 @@
-//! `tests/test_cli_project_explain.py`: the schema 2 route of `explain --project` (relation
-//! columns) reads its configuration once.
+//! `tests/test_cli_project_explain.py`: `explain --project` (relation columns) reads its
+//! configuration once.
 
 use std::path::PathBuf;
 
@@ -23,18 +23,21 @@ fn project(tag: &str, config: &str) -> PathBuf {
 
 /// tests/test_cli_project_explain.py::test_the_schema_2_decision_and_the_parsed_project_come_from_one_read
 ///
-/// Inject row (INDEX §4, route (a)): Python rewrites `pietto.toml` right after the CLI's
-/// routing read (a monkeypatched `load_project_config`), so the pinned parse of the relation
-/// columns builder reads the rewritten file; the Rust CLI has no seam between the two reads.
-/// The stage test hands the builder the rewritten configuration itself (the schema 2 decision
-/// already taken), over the same cases, and compares the document with 0.2.3's bytes.
+/// Since PC2.09 every `explain --project` goes to the relation columns builder, whose one read
+/// decides: schema version 1 is refused whole after its selection, before any source is read, so
+/// without the diagnostics its flat parse would find (`broken.pietto`) or the error of a source
+/// it cannot read (`hidden.pietto`), and a schema-4 configuration without `[package]` fails as
+/// `check --project` fails.
 #[test]
 fn test_the_schema_2_decision_and_the_parsed_project_come_from_one_read() {
-    for (tag, rewritten, message) in [
+    for (tag, config, message) in [
         (
             "schema1",
             "schema_version = 1\n[sources]\ninclude = [\"*.pietto\"]\n",
-            "Project configuration changed while explain --project read it.",
+            "explain --project reads a schema version 2 explicit-module project or a schema \
+             version 4 package-root project. Use check --project for this schema version 1 \
+             project, or set schema_version = 2 and declare the names a file uses from another \
+             file with import and export.",
         ),
         (
             "schema4",
@@ -43,7 +46,17 @@ fn test_the_schema_2_decision_and_the_parsed_project_come_from_one_read() {
              root table.",
         ),
     ] {
-        let root = project(tag, rewritten);
+        let root = project(tag, config);
+        std::fs::write(root.join("broken.pietto"), "query broken:\n    from\n").unwrap();
+        // Not UTF-8: reading it would fail on every platform and uid.
+        std::fs::write(root.join("bad.pietto"), b"\xff\xfe bad\n").unwrap();
+        let hidden = root.join("hidden.pietto");
+        std::fs::write(&hidden, SCHEMA2_DECLARATIONS).unwrap();
+        #[cfg(unix)] // a POSIX mode 000; the refusal is the same where it does not bind (root)
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
         let result = build_project_relation_columns(&root);
         assert_eq!(result.exit_code, 2);
         assert_eq!(

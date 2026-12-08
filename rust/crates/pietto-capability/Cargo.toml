@@ -13,12 +13,12 @@ workspace = true
 [dependencies]
 indexmap = "=2.14.2"
 pyvalue = { path = "../pyvalue" }
-pietto-observe = { path = "../pietto-observe" }
 pietto-semantic = { path = "../pietto-semantic" }
 pietto-project-core = { path = "../pietto-project-core" }
-pietto-package = { path = "../pietto-package" }
 
 [dev-dependencies]
+# The pkg group's forge fixtures (`../pietto-package/tests/forge/mod.rs`) name it.
+pietto-package = { path = "../pietto-package" }
 pietto-project-base = { path = "../pietto-project-base" }
 regex = "=1.13.1"
 sha2 = { version = "=0.11.1", default-features = false }

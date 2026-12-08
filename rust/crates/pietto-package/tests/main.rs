@@ -9,8 +9,6 @@ mod forge;
 mod config_oracle;
 #[path = "discovery_oracle.rs"]
 mod discovery_oracle;
-#[path = "forge_l5fp_front1.rs"]
-mod forge_l5fp_front1;
 #[path = "forge_l5fp_pkg1.rs"]
 mod forge_l5fp_pkg1;
 #[path = "forge_l5fp_pkg2.rs"]

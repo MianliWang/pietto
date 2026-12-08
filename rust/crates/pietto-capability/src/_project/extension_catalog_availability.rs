@@ -1,8 +1,11 @@
 //! Mirror of `pietto._project.extension_catalog_availability` (`src/pietto/_project/extension_catalog_availability.py`, 288 lines; Pietto 191f0eed).
 //!
-//! Private extension-catalog availability and exact target selection. The constructors return
-//! the `ValueError` text of `__post_init__`; the exact-type and iterable checks and the
-//! `__new__` refusals are the Rust types.
+//! Private extension-catalog availability and exact target selection: the records `pietto-plan`
+//! encodes, and the only builder of its two selection records, [`select_extension_catalog`],
+//! which no production code calls since the package explain document retired (PC2.09); plan's
+//! target request tests build their catalog context with it. The constructors return the
+//! `ValueError` text of `__post_init__`; the exact-type and iterable checks and the `__new__`
+//! refusals are the Rust types.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -87,20 +90,10 @@ impl ExtensionCatalogAvailabilityDeclaration {
             project,
         })
     }
-    /// py: line 46
-    #[must_use]
-    pub fn reference(&self) -> &Arc<ExtensionCatalogReference> {
-        &self.catalog.metadata.catalog
-    }
     /// py: line 50
     #[must_use]
     pub fn target(&self) -> &Arc<ExtensionCatalogTarget> {
         &self.catalog.metadata.target
-    }
-    /// py: line 54
-    #[must_use]
-    pub fn content_sha256(&self) -> &str {
-        &self.catalog.content_sha256
     }
 }
 

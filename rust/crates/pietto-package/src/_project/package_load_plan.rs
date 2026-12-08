@@ -16,9 +16,8 @@ use pietto_project_base::_project::path_trust::{
 use pietto_project_core::_project::model::{ProjectDiscoveryError, ProjectDiscoveryErrorKind};
 
 use crate::_project::package_loader::{
-    _LoadedPackageContent, _PackageModuleContent, _error, _load_package_content,
-    _verify_package_root, LoadedRootPackage, ManifestValidation, PackageContentMode,
-    VerifiedRootPackage,
+    _LoadedPackageContent, _error, _load_package_content, _verify_package_root, LoadedRootPackage,
+    ManifestValidation, VerifiedRootPackage,
 };
 use crate::_project::package_manifest::{
     _PACKAGE_MANIFEST_FILENAME, _is_strict_semver, _is_valid_content_digest_pin,
@@ -35,15 +34,6 @@ pub enum DependencyLocatorKind {
     /// `LOCAL_DIRECTORY`
     LocalDirectory,
 }
-impl DependencyLocatorKind {
-    pub const ALL: &'static [Self] = &[Self::LocalDirectory];
-    #[must_use]
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::LocalDirectory => "local_directory",
-        }
-    }
-}
 
 /// py: `_project/package_load_plan.py:51`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -56,7 +46,6 @@ pub enum PackageLoadPlanBlockerKind {
     Diamond,
 }
 impl PackageLoadPlanBlockerKind {
-    pub const ALL: &'static [Self] = &[Self::Cycle, Self::Conflict, Self::Diamond];
     #[must_use]
     pub fn value(self) -> &'static str {
         match self {
@@ -130,11 +119,6 @@ impl LoadedDependencyPackage {
     pub fn content_digest(&self) -> &str {
         &self.content.content_digest
     }
-    /// py: line 120 (`None`: loaded verify-only, unparsed)
-    #[must_use]
-    pub fn modules(&self) -> Option<&[Arc<_PackageModuleContent>]> {
-        self.content.modules.as_deref()
-    }
 }
 
 /// py: `_project/package_load_plan.py:124`: `LoadedRootPackage | LoadedDependencyPackage`.
@@ -206,15 +190,7 @@ pub struct PackageLoadPlanResult {
     /// Native only: the located dependency package whose step failed (its load, one of its
     /// declarations, or locating a package it declares), so the package-relative paths of
     /// `errors` are relative to its directory; `None` when the root's step failed or none did.
-    /// Explain ignores it.
     pub failed: Option<Arc<LocatedDependencyPackage>>,
-}
-impl PackageLoadPlanResult {
-    /// py: line 179
-    #[must_use]
-    pub fn ok(&self) -> bool {
-        self.plan.is_some()
-    }
 }
 
 /// py: `_project/package_load_plan.py:184`
@@ -414,7 +390,6 @@ pub fn _locate_dependency_package(
 #[must_use]
 pub fn _load_dependency_package(
     location: &Arc<LocatedDependencyPackage>,
-    mode: PackageContentMode,
     frames: u32,
 ) -> (
     Option<Arc<LoadedDependencyPackage>>,
@@ -438,7 +413,6 @@ pub fn _load_dependency_package(
                 _coordinate_text(_package_coordinate(&occurrence.declaring_package))
             )
         },
-        mode,
     );
     // A package-relative location names no package, so each error and diagnostic of a
     // dependency names it.
@@ -472,7 +446,7 @@ pub fn _load_dependency_package(
 }
 
 /// The prefix of each error and diagnostic of a dependency (py: `_project/package_load_plan.py:363`,
-/// inline there), shared with package compilation so its texts and explain's cannot drift.
+/// inline there), shared with package compilation so its texts and the planner's cannot drift.
 #[must_use]
 pub fn _dependency_prefix(coordinate: &PackageCoordinate) -> String {
     format!("In dependency package {}: ", _coordinate_text(coordinate))
@@ -576,20 +550,10 @@ fn failed(
 
 /// py: `_project/package_load_plan.py:439`: iteratively build declaration-order DFS postorder or
 /// fail closed. A verified root that did not load yields no plan, only the failures of the
-/// dependencies it declares.
-#[must_use]
-pub fn _build_package_load_plan(
-    root_package: &LoadedRootPackageOrVerifiedRootPackage,
-    frames: u32,
-) -> PackageLoadPlanResult {
-    _build_package_load_plan_with(root_package, PackageContentMode::Parse, frames)
-}
-
-/// Native only: [`_build_package_load_plan`] loading each dependency in `mode`.
+/// dependencies it declares. Each dependency is loaded unparsed (see `package_loader`).
 #[must_use]
 pub fn _build_package_load_plan_with(
     root_package: &LoadedRootPackageOrVerifiedRootPackage,
-    mode: PackageContentMode,
     frames: u32,
 ) -> PackageLoadPlanResult {
     let root = match root_package {
@@ -723,7 +687,7 @@ pub fn _build_package_load_plan_with(
 
         // `_build_package_load_plan` calls `_load_dependency_package`.
         let (loaded, load_errors, load_diagnostics) =
-            _load_dependency_package(&location, mode, frames.saturating_sub(1));
+            _load_dependency_package(&location, frames.saturating_sub(1));
         diagnostics.extend(load_diagnostics);
         let Some(child) = loaded else {
             return failed(load_errors, diagnostics, Some(location));

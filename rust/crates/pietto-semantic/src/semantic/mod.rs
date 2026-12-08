@@ -21,8 +21,6 @@ pub mod emission_warnings;
 pub mod existence_generators;
 pub mod expressions;
 pub mod extension_catalog;
-pub mod extension_catalog_pg_trgm;
-pub mod extension_catalog_pgvector;
 pub mod extension_signature_requirements;
 pub mod field_derive_cycles;
 pub mod generators;

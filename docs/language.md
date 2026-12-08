@@ -381,10 +381,11 @@ imports/exports, set operations, DISTINCT, relation blocks (`let name:`), query
 header parameters, typed VALUES, `generate_series`, and the existing `exists`,
 `scalar` and `in` relation reads within their documented scopes. Project SQL
 emission selects one table or query, one dialect and an emission contract.
-LEGACY_FLAT and PACKAGE_ROOT `explain --project` keep their existing narrower
-availability; modern spelling does not widen those project modes. A
-package-root project's commands (`check --project`, `emit-sql --project`
-and the editor) check package modules as explicit modules, `collect` and `unnest` included. Single-file commands refuse the
+LEGACY_FLAT keeps its existing narrower availability; modern spelling does
+not widen that project mode. A package-root project's commands
+(`check --project`, `emit-sql --project`, `explain --project` and the editor)
+check package modules as explicit modules, `collect` and `unnest` included.
+Single-file commands refuse the
 project-only forms with an ERROR: PIE-S2334 for DISTINCT and set operations
 (at the FROM or JOIN for a set-operation input), PIE-S2345 to PIE-S2352 for
 relation lets, header parameters, VALUES bodies, relation reads, `capture`
@@ -1841,9 +1842,8 @@ proof; PIE-S2340 rejects a hidden representative. Unsupported visible-field
 equivalence emits PIE-S2339 ERROR in all check modes, with no successful quotient.
 
 Named DISTINCT outputs compose through imports/reexports, replay and supported
-JOIN inputs, across packages in a package-root project too. Single-file/LEGACY_FLAT,
-Project Explain (PACKAGE_ROOT included) and old IR/SQL keep their existing
-availability boundaries. Private combined DISTINCT IR
+JOIN inputs, across packages in a package-root project too. Single-file/LEGACY_FLAT
+and old IR/SQL keep their existing availability boundaries. Private combined DISTINCT IR
 retains the exact visible comparison, quotient origin and ORDER/type proofs
 for independent verification and inspection, and project SQL emission
 (`emit-sql --project`) emits it as `SELECT DISTINCT`.
@@ -2736,16 +2736,11 @@ semantic diagnostic. Single-file `check`, `explain` and `emit-sql` report them
 from semantic analysis; LEGACY_FLAT and EXPLICIT_MODULES project checks, project
 `emit-sql` and `compile_query` report them with the owning file's parse
 diagnostics, alongside other files' parse errors.
-Single-file/LEGACY_FLAT/PACKAGE_ROOT retain their existing availability
+Single-file/LEGACY_FLAT retain their existing availability
 boundaries: relation lets, entry-query header parameters, `exists`, `scalar` and
 `in` reads and every later family become available only for EXPLICIT_MODULES,
-which includes the package modules that `check --project` and
-`emit-sql --project` compile in a package-root project.
-PACKAGE_ROOT `explain --project` does not read relation bodies, so a package
-module using these forms can be explained; that does not make its relations
-available. The nested-relation spellings below are the exception:
-`explain --project` refuses a package module that uses them with PIE-S2801,
-while `check --project` and `emit-sql --project` check them.
+which includes the package modules that a package-root project's commands
+compile, the nested-relation spellings below included.
 
 ### Nested relations: `collect` and `unnest`
 
@@ -3059,9 +3054,8 @@ query, and read it with `from` in another that does the rest.
 A project checks Collect reads and Unnest lets; `emit-sql --project` reports
 PIE-B1003 for them until their lowering is admitted on the selected target.
 A package-root project's modules are checked as a project's, root and
-dependency alike, by `check --project` and `emit-sql --project`. Single
-files, LEGACY_FLAT projects and PACKAGE_ROOT `explain --project` refuse both
-spellings with PIE-S2801, which says how to make a `schema_version = 2` project.
+dependency alike. Single files and LEGACY_FLAT projects refuse both spellings
+with PIE-S2801, which says how to make a `schema_version = 2` project.
 
 On PostgreSQL, `emit-sql --project` writes each Collect read of the selected
 table or query as one LEFT JOIN LATERAL aggregate: a count column with the
@@ -4040,9 +4034,8 @@ select item that holds the call, also through a `def` body), as it refuses
 storage lengths and counts the literal anchors project SQL writes by their
 UTF-8 bytes, so the result type would not be the declared width. A query
 header parameter read in a `concat` argument is PIE-S2355, as for `replace`.
-Single-file `explain` types each `concat`; `explain --project` keeps its
-scope (an explicit-module project is `config_schema`, and a package-root
-explain does not type expressions).
+Single-file `explain` types each `concat`; `explain --project` lists the
+column types that `check --project` computes, in a package-root project too.
 
 `lpad(s, width, fill)` pads `s` on the left with `fill` until it has `width`
 characters, and never shortens it: a `s` of `width` characters or more, and
@@ -4469,10 +4462,8 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
   `check --project` and `emit-sql --project` check package modules as
   explicit modules, so a def crosses into another package by these rules
   through a `package:` import target
-  ([Modules and relationships](#modules-and-relationships)); the editor
-  checks them as `check --project` does. PACKAGE_ROOT
-  `explain --project` does not check defs, so a package module with a def can
-  be explained without being checked.
+  ([Modules and relationships](#modules-and-relationships)); `explain
+  --project` and the editor check them as `check --project` does.
 - Signature: each parameter and the result have exactly one of the types
   `Bool`, `Int`, `Float`, `Decimal`, `Text`, `Date`, `Timestamp` or `UUID`,
   without type arguments, bare when the value is never None and with

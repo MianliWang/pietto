@@ -352,8 +352,12 @@ def test_computed_let_keys_and_let_extrema_follow_their_mode_law(
     code = cli.main(["explain", "--project", str(root), "--format", "json"])
     document = _read_json(capsys)
     if schema_version == 1:
-        assert (code, document["format"]) == (2, "pietto.project-explain.v1")
-        assert [item["code"] for item in document["diagnostics"]] == ["config_schema"]
+        assert (code, document["format"], document["diagnostics"]) == (
+            2,
+            "pietto.project-relation-columns.v1",
+            [],
+        )
+        assert [item["kind"] for item in document["cli_errors"]] == ["config_schema"]
         return
     assert (code, document["format"], document["ok"]) == (
         0,

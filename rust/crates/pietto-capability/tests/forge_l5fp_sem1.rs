@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use pietto_capability::_project::capability_inspection::CapabilityInspectionFormat;
 use pietto_capability::_project::extension_catalog_availability::{
     DeclaredExtensionCatalogAvailability, ExtensionCatalogAvailabilityDeclaration,
     ExtensionCatalogAvailabilityOwner, ExtensionCatalogSelectionOutcome, select_extension_catalog,
@@ -27,8 +26,8 @@ use pietto_semantic::semantic::extension_signature_requirements::{
 /// tests/test_project_extension_selectors.py::test_predecessor_artifact_selection_inspection_and_corpus_remain_frozen
 ///
 /// `_artifact()` through `_construct_extension_catalog`, its selection, a
-/// CAST selector sidecar beside it, the unchanged bytes and digest, and the
-/// inspection format value. The corpus half (`_pietto_harness_capability_vectors`'
+/// CAST selector sidecar beside it, and the unchanged bytes and digest (the inspection format
+/// retired with the package explain document, PC2.09). The corpus half (`_pietto_harness_capability_vectors`'
 /// 125/16/109 vectors and their digest) checks a Python test-side harness
 /// module with no Rust product code: not ported (that harness retires with
 /// the Python tests).
@@ -126,8 +125,4 @@ fn test_predecessor_artifact_selection_inspection_and_corpus_remain_frozen() {
     ));
     assert_eq!(artifact.canonical_bytes, before_bytes);
     assert_eq!(artifact.content_sha256, before_digest);
-    assert_eq!(
-        CapabilityInspectionFormat::CapabilityInspectionV1.value(),
-        "pietto.capability-inspection.v1"
-    );
 }

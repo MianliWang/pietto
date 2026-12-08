@@ -1,17 +1,16 @@
 ### Imports across packages
 
 In a package-root project (`schema_version = 4`), a module imports from a
-package that its own package declares in `[[dependencies]]` with a
-`package:` target: the dependency's namespace and name, and the path of the
-module in that package, each separated by `/`. Every kind crosses (`type`,
-`enum`, `shape`, `source`, `table`, `query`, `def` and `relationship`), and an
+package that its own package declares in `[[dependencies]]` with a `package:`
+target: the dependency's namespace and name, and the path of the module in
+that package, each separated by `/`. Every kind crosses (`type`, `enum`,
+`shape`, `source`, `table`, `query`, `def` and `relationship`), and an
 importer sees every export of every module of a direct dependency, re-exports
 included. Inside a package a target stays the path of a module of that
 package, relative to the package directory; it is never read as a
-project-relative path. `check --project`, `emit-sql --project` and
-`pietto lsp` resolve these targets; `explain --project` still only parses
-them. A `package:` target in a `schema_version = 2` project or a
-single file reads as it did.
+project-relative path. `check --project`, `emit-sql --project`,
+`explain --project` and `pietto lsp` resolve these targets. A `package:`
+target in a `schema_version = 2` project or a single file reads as it did.
 
 ```pietto
 from "package:example/model/shop.pietto" import def large, relationship PlacedBy

@@ -2,15 +2,6 @@
 //! doctests, compiled only by `cargo test --doc`; L5-FORGE-INDEX Q1). Stable rustdoc checks
 //! only that a block fails; each was checked to fail with exactly the one error it names.
 //!
-//! A binding for anything but a loaded package
-//! (`test_project_package_capability_requirements.py::test_root_and_dependency_packages_retain_only_their_own_declarations`:
-//! `_package_capability_requirement_binding(object())` raises `TypeError`):
-//!
-//! ```compile_fail,E0308
-//! use pietto_capability::_project::package_capability_requirements::_package_capability_requirement_binding;
-//! let _ = _package_capability_requirement_binding(&());
-//! ```
-//!
 //! A selection candidate or result built outside `select_extension_catalog`
 //! (`test_project_extension_catalog_selection.py::test_selection_result_is_private_immutable_and_slice7_ready`:
 //! `ExtensionCatalogSelectionCandidate()` and `ExtensionCatalogSelectionResult()` raise

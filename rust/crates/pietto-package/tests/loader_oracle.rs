@@ -1,13 +1,15 @@
-//! Differential test of `package_loader._load_root_package` against the oracle dump
-//! (`tools/pbase/dump_loader.py`): each case rebuilds its tree, pins it, locates the activation
-//! and loads the located root with the recorded frames.
+//! Differential test of `package_loader._load_root_package` (`_load_root_package_with`) against
+//! the oracle dump (`tools/pbase/dump_loader.py`): each case rebuilds its tree, pins it, locates
+//! the activation and loads the located root with the recorded frames. Python parses each
+//! module; no Rust load does since PC2.09, so the dump's parsed `modules` are not compared and
+//! the cases a parse decides ([`PARSED`]) are skipped.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pietto_package::_project::package_loader::{_load_root_package, PackageLoadResult};
+use pietto_package::_project::package_loader::{_load_root_package_with, PackageLoadResult};
 use pietto_package::_project::package_locator::_locate_root_package;
 use pietto_project_base::_project::path_trust::_pin_project_root;
 use pietto_project_core::_project::model::{ProjectDiscoveryError, ProjectRootPackageActivation};
@@ -111,18 +113,6 @@ fn render(result: &PackageLoadResult) -> Json {
                     .iter()
                     .map(|s| arr([text(Some(&s.logical_path)), num(s.content.len() as i64)]))),
             ),
-            (
-                "modules",
-                arr(p.modules.iter().flatten().map(|m| {
-                    arr([
-                        text(Some(m.identity.path.as_str().unwrap())),
-                        num(m.position),
-                        text(Some(&m.asset.path)),
-                        text(Some(&m.source.logical_path)),
-                        num(m.nodes.0.get(m.script).definitions.len() as i64),
-                    ])
-                })),
-            ),
         ])
     });
     let verified = result.verified_package.as_ref().map_or(Json::Null, |v| {
@@ -190,12 +180,41 @@ fn unlock(path: &Path) {
     }
 }
 
-/// Rows kept as the oracle's output that the native loader must no longer match. `items` (PC1,
-/// F4): 0.2.3 refused each def or relationship item of a package module (PIE-S2707); package
-/// compilation accepts them (PC.01), as `package_modules_import_and_export_defs_and_relationships`
-/// shows. `wrong_pin` (PC2.08): a stale root pin's message names the digest found, as
+/// The cases whose Python outcome a module parse decides (a module that does not parse, or, for
+/// `items`, PC1's def and relationship items, which 0.2.3 refused with PIE-S2707 and package
+/// compilation's check accepts); no Rust load parses.
+const PARSED: &[&str] = &["syntax_error", "bad_utf8", "items", "nested"];
+
+/// Rows kept as the oracle's output that the native loader must no longer match. `wrong_pin`
+/// (PC2.08): a stale root pin's message names the digest found, as
 /// `package_compilation::root_load_errors_are_rebased_onto_the_root_mount` shows.
-const REGISTERED_DIFFERENCES: &[&str] = &["items", "wrong_pin"];
+const REGISTERED_DIFFERENCES: &[&str] = &["wrong_pin"];
+
+/// The dump's `result` without the parsed `modules` of a loaded package.
+fn unparsed(result: &Json) -> Json {
+    let drop = |value: &Json, key: &str| match value {
+        Json::Object(pairs) => Json::Object(
+            pairs
+                .iter()
+                .filter(|(k, _)| !matches!(k, Key::Str(s) if s.as_str() == Some(key)))
+                .cloned()
+                .collect(),
+        ),
+        other => other.clone(),
+    };
+    match result {
+        Json::Object(pairs) => Json::Object(
+            pairs
+                .iter()
+                .map(|(k, v)| match k {
+                    Key::Str(s) if s.as_str() == Some("loaded") => (k.clone(), drop(v, "modules")),
+                    _ => (k.clone(), v.clone()),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
 
 #[test]
 fn loader_matches_the_oracle() {
@@ -229,6 +248,9 @@ fn loader_matches_the_oracle() {
             &mut pyvalue::json_read::Hooks::default(),
         )
         .unwrap();
+        if PARSED.contains(&s(get(&line, "name")).as_str()) {
+            continue;
+        }
         let case = base.join("c");
         std::fs::create_dir_all(&case).unwrap();
         apply(&case, items(get(&line, "ops")));
@@ -246,11 +268,15 @@ fn loader_matches_the_oracle() {
             None => (errors(&location.errors), Json::Null),
             Some(located) => {
                 let frames = u32::try_from(int(get(&line, "frames"))).unwrap();
-                (Json::Null, render(&_load_root_package(located, frames)))
+                (
+                    Json::Null,
+                    render(&_load_root_package_with(located, frames)),
+                )
             }
         };
         cells += 1;
-        let equal = located == *get(&line, "located") && result == *get(&line, "result");
+        let want = unparsed(get(&line, "result"));
+        let equal = located == *get(&line, "located") && result == want;
         let registered = REGISTERED_DIFFERENCES.contains(&s(get(&line, "name")).as_str());
         if equal == registered {
             failures += 1;
@@ -263,7 +289,7 @@ fn loader_matches_the_oracle() {
                     ""
                 },
                 dump(get(&line, "located")),
-                dump(get(&line, "result")),
+                dump(&want),
                 dump(&located),
                 dump(&result),
             );
@@ -272,63 +298,10 @@ fn loader_matches_the_oracle() {
         std::fs::remove_dir_all(&case).unwrap();
     }
     eprintln!(
-        "loader: {} / {cells} cells as expected ({} registered differences)",
+        "loader: {} / {cells} cells as expected ({} parsed cases skipped, {} registered differences)",
         cells - failures,
+        PARSED.len(),
         REGISTERED_DIFFERENCES.len()
     );
     assert_eq!(failures, 0);
-}
-
-#[test]
-fn package_modules_import_and_export_defs_and_relationships() {
-    let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("loader-items");
-    let _ = std::fs::remove_dir_all(&scratch);
-    let package = scratch.join("pkg");
-    std::fs::create_dir_all(&package).unwrap();
-    let manifest =
-        b"schema_version = 1\nnamespace = \"example\"\nname = \"demo\"\nversion = \"1.0.0\"\n\n\
-        [[assets]]\nkind = \"module_source\"\npath = \"geo.pietto\"\n\n\
-        [[assets]]\nkind = \"module_source\"\npath = \"main.pietto\"\n";
-    let geo: &[u8] = b"export (\n    def positive,\n    relationship Near)\n\
-        shape Station:\n    id: Int\n\
-        def positive(x: Int) -> Bool:\n    return x > 0\n\
-        relationship Near(a: Station, b: Station):\n    a.id == b.id\n";
-    let main: &[u8] = b"from \"geo.pietto\" import def positive as p, relationship Near\n\
-        export (\n    def p,\n    relationship Near)\n";
-    std::fs::write(package.join("pietto-package.toml"), manifest).unwrap();
-    std::fs::write(package.join("geo.pietto"), geo).unwrap();
-    std::fs::write(package.join("main.pietto"), main).unwrap();
-    let sha256 = pietto_package::_project::package_loader::_compute_package_content_sha256(
-        manifest,
-        &[("geo.pietto", geo), ("main.pietto", main)],
-    );
-    let activation = Arc::new(ProjectRootPackageActivation {
-        path: "pkg".to_owned(),
-        namespace: "example".to_owned(),
-        name: "demo".to_owned(),
-        version: "1.0.0".to_owned(),
-        sha256: Some(sha256.clone()),
-    });
-    let pinned = Arc::new(_pin_project_root(&std::fs::canonicalize(&scratch).unwrap()).unwrap());
-    let location = _locate_root_package(&pinned, &activation);
-    let result = _load_root_package(location.located_root.as_ref().unwrap(), 997);
-
-    assert!(result.ok(), "{result:#?}");
-    assert!(result.errors.is_empty() && result.diagnostics.is_empty());
-    let loaded = result.loaded_package.unwrap();
-    assert_eq!(loaded.content_digest, sha256);
-    let modules: Vec<(&str, usize)> = loaded
-        .modules
-        .iter()
-        .flatten()
-        .map(|m| {
-            let script = m.nodes.0.get(m.script);
-            (
-                m.identity.path.as_str().unwrap(),
-                script.module_statements.len(),
-            )
-        })
-        .collect();
-    assert_eq!(modules, [("geo.pietto", 1), ("main.pietto", 2)]);
-    std::fs::remove_dir_all(&scratch).unwrap();
 }

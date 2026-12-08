@@ -4,10 +4,9 @@
 //! (`_activation`, `_valid_manifest`, `_pietto_project_requirements`,
 //! `_pietto_project_extension_selectors`, `_write_package`, `_load`).
 //!
-//! Every pkg-group crate above `pietto-package` (capability, explain, project, metadata) takes it
-//! with `#[path = "../../pietto-package/tests/forge/mod.rs"] mod forge;` at its test binary's
-//! root, plus the dev-dependencies `regex` and `pietto-project-base`; a crate below
-//! `pietto-package` first takes `pietto-package` as a dev-dependency (INDEX §3).
+//! A pkg-group crate (today `pietto-capability`) takes it with
+//! `#[path = "../../pietto-package/tests/forge/mod.rs"] mod forge;` at its test binary's
+//! root, plus the dev-dependencies `pietto-package`, `regex` and `pietto-project-base`.
 #![allow(dead_code, unused_imports, unused_macros)]
 
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -16,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pietto_package::_project::package_loader::{
-    _compute_package_content_sha256, _load_root_package, LoadedRootPackage,
+    _compute_package_content_sha256, _load_root_package_with, LoadedRootPackage,
 };
 use pietto_package::_project::package_locator::_locate_root_package;
 use pietto_package::_project::package_manifest::{
@@ -28,7 +27,7 @@ use pietto_project_core::_project::model::{
 };
 use pyvalue::{PyError, PyErrorKind};
 
-/// The frames the product's entry points leave the package readers (`capinspect_oracle.rs`).
+/// The frames the product's entry points leave the package readers.
 pub const FRAMES: u32 = 990;
 /// `SOURCE` of the helpers: the one module every written package carries as `main.pietto`.
 pub const SOURCE: &[u8] = b"shape Row:\n    id: Int\n";
@@ -594,13 +593,19 @@ pub fn write_package(root: &Path, package_path: &str, manifest: &[u8]) -> String
 }
 
 /// `_load_root(project, package_path, digest)` / `_load(...)`: pin `root`, locate
-/// `package_path` activated as `example`/`root`/`1.0.0` with `digest`, and load it.
+/// `package_path` activated as `example`/`root`/`1.0.0` with `digest`, and load it (unparsed:
+/// no load parses since PC2.09).
 pub fn load_root(root: &Path, package_path: &str, digest: &str) -> Arc<LoadedRootPackage> {
     let pinned = Arc::new(_pin_project_root(root).expect("a pinned root"));
     let activation = activation(package_path, "example", "root", "1.0.0", digest);
     let located = _locate_root_package(&pinned, &activation);
-    assert!(located.ok(), "{:?}", located.errors);
-    let loaded = _load_root_package(located.located_root.as_ref().expect("located"), FRAMES);
-    assert!(loaded.ok(), "{:?} {:?}", loaded.errors, loaded.diagnostics);
+    assert!(located.located_root.is_some(), "{:?}", located.errors);
+    let loaded = _load_root_package_with(located.located_root.as_ref().expect("located"), FRAMES);
+    assert!(
+        loaded.loaded_package.is_some(),
+        "{:?} {:?}",
+        loaded.errors,
+        loaded.diagnostics
+    );
     loaded.loaded_package.expect("a loaded root")
 }

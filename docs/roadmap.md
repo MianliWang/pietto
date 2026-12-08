@@ -701,12 +701,9 @@ and implement them later:
 - Explain for explicit-module (`schema_version = 2`) projects. Phase75 added
   their relation columns (alpha; see
   [Listing relation columns](project-package.md#listing-relation-columns)).
-  Source columns, `schema_version = 4` columns, canonical type names,
-  `Decimal` precision and scale, and single-file relations with a JOIN, let,
-  capture or Collect stay with this follow-up (D75.14). The Project Explain
-  artifact still reads only `schema_version = 4` package-root projects and
-  only parses their modules; see
-  [Explaining a package-root project](project-package.md#explaining-a-package-root-project).
+  Source columns, canonical type names, `Decimal` precision and scale, and
+  single-file relations with a JOIN, let, capture or Collect stay with this
+  follow-up (D75.14); `schema_version = 4` columns came with PC2 (`0.2.5`).
 - Wider project SQL emission. Of the forms that `check --project` accepts
   but `emit-sql --project` refuses, listed in
   [Project SQL emission](project-package.md#project-sql-emission), Phase76

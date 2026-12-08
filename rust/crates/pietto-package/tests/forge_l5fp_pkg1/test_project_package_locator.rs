@@ -33,7 +33,7 @@ fn test_locator_carriers_are_private_frozen_and_canonical() {
     let root = temp_dir("l5fp-locator-carriers").join("project");
     std::fs::create_dir_all(root.join("pkg")).unwrap();
     let result = locate(&root, "pkg");
-    assert!(result.ok() && result.errors.is_empty());
+    assert!(result.located_root.is_some() && result.errors.is_empty());
     exact_fields!(LocatedRootPackage {
         pinned_root,
         activation,
@@ -157,7 +157,7 @@ fn test_identity_verified_fallback_locates_without_directory_open() {
     })));
     let result = locate(&root, "pkg");
     seam::OPEN.set(None);
-    assert!(result.ok(), "{:?}", result.errors);
+    assert!(result.located_root.is_some(), "{:?}", result.errors);
     let located = result.located_root.expect("located");
     assert_eq!(
         located.directory_state,

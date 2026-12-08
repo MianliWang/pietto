@@ -5,13 +5,12 @@
 
 use std::sync::Arc;
 
+use pyvalue::PyStr;
 use pyvalue::repr::repr_str;
-use pyvalue::{PyError, PyStr};
 
 use crate::_project::package_load_plan::{
     _package_content_digest, _package_coordinate, _package_physical_identity,
     PackageDependencyOccurrence, PackageLoadPlanBlocker, PackageLoadPlanBlockerKind,
-    PackageLoadPlanResult,
 };
 use crate::_project::package_manifest::PackageCoordinate;
 
@@ -28,12 +27,6 @@ pub enum PackageConflictReason {
     IncompatibleOccurrences,
 }
 impl PackageConflictReason {
-    pub const ALL: &'static [Self] = &[
-        Self::IdentityDifferentPhysicalRoot,
-        Self::PhysicalRootIncompatibleCoordinate,
-        Self::IncompatibleContentDigestPin,
-        Self::IncompatibleOccurrences,
-    ];
     #[must_use]
     pub fn value(self) -> &'static str {
         match self {
@@ -62,55 +55,6 @@ pub struct PackageRejectionDiagnostic {
     pub blocker: Arc<PackageLoadPlanBlocker>,
     pub conflict_reasons: Vec<PackageConflictReason>,
     pub message: String,
-}
-impl PackageRejectionDiagnostic {
-    /// py: line 41
-    #[must_use]
-    pub fn kind(&self) -> PackageLoadPlanBlockerKind {
-        self.blocker.kind
-    }
-    /// py: line 45
-    #[must_use]
-    pub fn occurrences(&self) -> &[Arc<PackageDependencyOccurrence>] {
-        &self.blocker.occurrences
-    }
-}
-
-/// py: `_project/package_rejection.py:51`
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PackageRejectionProduct {
-    pub plan_result: Arc<PackageLoadPlanResult>,
-    pub diagnostics: Vec<Arc<PackageRejectionDiagnostic>>,
-}
-impl PackageRejectionProduct {
-    /// py: line 59
-    #[must_use]
-    pub fn rejected(&self) -> bool {
-        self.plan_result.plan.is_none()
-    }
-}
-
-/// py: `_project/package_rejection.py:63`: transform exact blockers into ordered private
-/// rejection diagnostics.
-///
-/// # Errors
-/// `ValueError` for a successful plan that carries errors or blockers (a forged result; L5,
-/// INDEX Q3).
-pub fn _diagnose_package_load_result(
-    plan_result: &Arc<PackageLoadPlanResult>,
-) -> Result<PackageRejectionProduct, PyError> {
-    if plan_result.plan.is_some()
-        && (!plan_result.errors.is_empty() || !plan_result.blockers.is_empty())
-    {
-        return Err(PyError {
-            kind: pyvalue::PyErrorKind::ValueError,
-            message: "Successful package plans forbid rejection evidence.".to_owned(),
-        });
-    }
-    Ok(PackageRejectionProduct {
-        plan_result: Arc::clone(plan_result),
-        diagnostics: plan_result.blockers.iter().map(_diagnose_blocker).collect(),
-    })
 }
 
 fn occurrences_text(blocker: &PackageLoadPlanBlocker) -> String {

@@ -6,8 +6,6 @@ mod common;
 
 #[path = "forge_l5fp_pkg1/catalog.rs"]
 pub mod catalog;
-#[path = "forge_l5fp_pkg1/phase56.rs"]
-pub mod phase56;
 #[path = "forge_l5fp_pkg1/test_project_extension_catalog_selection.rs"]
 mod test_project_extension_catalog_selection;
 #[path = "forge_l5fp_pkg1/test_project_extension_checking.rs"]

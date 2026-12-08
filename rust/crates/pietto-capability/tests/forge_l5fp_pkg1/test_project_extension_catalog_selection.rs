@@ -70,9 +70,7 @@ fn test_declaration_owners_project_root_and_collection_invariants_are_exact() {
         },
         ProjectRoot { path },
     );
-    assert!(Arc::ptr_eq(compiler.reference(), &catalog.metadata.catalog));
     assert!(Arc::ptr_eq(compiler.target(), &catalog.metadata.target));
-    assert_eq!(compiler.content_sha256(), catalog.content_sha256);
     assert_eq!(availability.declarations, declarations);
 
     assert_py_err!(

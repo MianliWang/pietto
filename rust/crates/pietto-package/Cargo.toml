@@ -13,8 +13,6 @@ workspace = true
 [dependencies]
 indexmap = "=2.14.2"
 pyvalue = { path = "../pyvalue" }
-pietto-observe = { path = "../pietto-observe" }
-pietto-ast = { path = "../pietto-ast" }
 pietto-semantic = { path = "../pietto-semantic" }
 pietto-project-base = { path = "../pietto-project-base" }
 pietto-project-core = { path = "../pietto-project-core" }
@@ -23,15 +21,9 @@ pietto-syntax = { path = "../pietto-syntax" }
 sha2 = { version = "=0.11.1", default-features = false }
 pietto-diag = { path = "../pietto-diag" }
 
-[features]
-# Test seam (L5 rulings 2026-12-07 09:18Z and 10:37Z): `seam::PARSE`, the parse Python's tests
-# patch on `package_loader`. Dev-dependencies only; no release build sets it.
-forge-hooks = []
-
 [dev-dependencies]
 regex = "=1.13.1"
-# Forge ports drive races through this crate's re-checks (`path_trust::seam`, `seam::PARSE`).
-pietto-package = { path = ".", features = ["forge-hooks"] }
+# Forge ports drive races through this crate's re-checks (`path_trust::seam`).
 pietto-project-base = { path = "../pietto-project-base", features = ["forge-hooks"] }
 
 [[test]]

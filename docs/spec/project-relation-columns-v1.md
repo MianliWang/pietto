@@ -1,8 +1,9 @@
 # Project relation columns v1
 
 `pietto explain --project ROOT [--format text|json]` on a `schema_version = 2`
-(explicit-module) project lists the output columns of every table and query.
-The JSON document is `pietto.project-relation-columns.v1`. It is frozen from
+(explicit-module) project lists the output columns of every table and query,
+and on a `schema_version = 4` package root those of the root package's
+modules ([Package roots](#package-roots)). The JSON document is `pietto.project-relation-columns.v1`. It is frozen from
 the freeze release `0.2.3` as this page states it, with nothing narrowed:
 within `0.2.x` its fields stay, with the type kinds `type_alias` and
 `unknown`, which no project produces today, and the `module` field of an
@@ -17,35 +18,44 @@ no SQL. When a fact it needs is absent, the whole document fails (see
 
 ## Dispatch
 
-`explain --project` first loads `pietto.toml`:
+`explain --project` writes this document for every project. It reads
+`pietto.toml` once, with the same pinned reads as `check --project`:
 
 | Configuration | Result |
 |---|---|
-| does not load (unreadable, malformed, unknown key, ...) | `pietto.project-explain.v1` failure, exit 2, as before |
-| `schema_version = 2` | this document |
-| `schema_version = 4` | `pietto.project-explain.v1`, unchanged |
-| `schema_version = 1` or `3` | `pietto.project-explain.v1` failure with `config_schema` at `pietto.toml` |
+| does not load (unreadable, malformed, unknown key, ...) | failure, exit 2, with the CLI errors `check --project` reports |
+| `schema_version = 2` | the project's relations |
+| `schema_version = 4` | the root package's relations ([Package roots](#package-roots)) |
+| `schema_version = 3` | failure, exit 2, with `check --project`'s `config_schema` refusal |
+| `schema_version = 1` | failure, exit 2, with one `config_schema` error at `pietto.toml` |
 
-One command can therefore write two formats. A reader branches on `format`
-first.
+A failure has `relations: null`. The schema version 1 error reads
+`explain --project reads a schema version 2 explicit-module project or a
+schema version 4 package-root project. Use check --project for this schema
+version 1 project, or set schema_version = 2 and declare the names a file
+uses from another file with import and export.` and comes with no
+diagnostics: the schema 1 sources are not read for this document. A schema 1
+project that `check --project` refuses before it reads its sources (a
+configuration or source-selection error: a glob, path or `source_read`
+error) reports those errors instead.
 
-The schema version 1 refusal reads `Project Explain runtime requires project
-schema version 2 or 4. Use check --project for this schema version 1 project,
-or set schema_version = 2 and declare the names a file uses from another file
-with import and export.` Schema 3 reads `Project Explain runtime requires
-project schema version 2 or 4.` Both have the suggestion `explain --project
-reads a schema version 2 explicit-module project or a schema version 4
-package-root project, and changing schema_version alone does not convert a
-project.`; schema 3 adds its one-step conversion to schema 4.
+Through `0.2.4` a `schema_version = 4` root, a
+configuration that did not load and a schema 1 or 3 project got the Project
+Explain Artifact v1 (`pietto.project-explain.v1`) instead; `0.2.5` retired
+that document, so a reader no longer branches on `format`.
 
-The schema version 2 branch parses the project with the same pinned reads as
-`check --project`, which read `pietto.toml` again. When that read no longer
-finds an explicit-module project, the command fails closed with exit 2: a
-schema version 1 configuration gives the `config_schema` CLI error `Project
-configuration changed while explain --project read it.` at `pietto.toml`, and
-any other configuration gives the error that the parse reports for it. A
-configuration rewritten to schema version 2 after the first read gives the
-`pietto.project-explain.v1` failure `config_schema` with the same message.
+### Package roots
+
+On a `schema_version = 4` root the command reads the package tree as
+`check --project` does: a stale pin, a manifest error or a package-graph
+failure is that command's error (exit 2), before any module is parsed, and
+an error in any module of any package fails the document (exit 1). Otherwise
+it lists the tables and queries of the root package's modules, in the order
+`emit-sql --project --all` emits them, each `module` the module's
+project-relative path. A dependency package's tables and queries are left
+out, as `emit-sql --project --all` leaves them out; a column whose enum or
+shape a dependency declares names that dependency module's project-relative
+path, such as `deps/model/model.pietto`.
 
 `explain DIR` on a directory whose `pietto.toml` says `schema_version = 2` or
 `4` prints the hint `hint: for a project use pietto explain --project DIR`.

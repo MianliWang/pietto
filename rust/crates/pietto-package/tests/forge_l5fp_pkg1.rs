@@ -12,7 +12,6 @@ mod forge_l5fp_pkg1 {
     mod test_project_config_loader;
     #[cfg(unix)]
     mod test_project_module_identity_selected_input_index_trusted_local_loader;
-    mod test_project_package_inspection_canonical_serialization;
     #[cfg(unix)]
     mod test_project_package_loading;
     #[cfg(unix)]

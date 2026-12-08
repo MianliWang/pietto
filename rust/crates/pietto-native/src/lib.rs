@@ -398,9 +398,9 @@ mod _native {
     }
 
     /// A `cli.py` path entry (project check, explain or fmt, file fmt or migrate) as
-    /// `(exit_code, stdout, stderr)`: `seam` is `project-check`, `project-explain`,
-    /// `project-relation-columns` (keys `project.check.check`, `project.emit.explain`,
-    /// `project.check.relation-columns`; `output_format` is text or json), `project-fmt`
+    /// `(exit_code, stdout, stderr)`: `seam` is `project-check` or `project-relation-columns`
+    /// (keys `project.check.check`, and `project.check.relation-columns`, which is also what
+    /// `project.emit.explain` writes; `output_format` is text or json), `project-fmt`
     /// (`project.check.fmt`; `write`), `fmt` (`file.fmt`; `check`, `write`) or `migrate`
     /// (`file.migrate`). `path` is `str(Path)`. As in `run_file`, stdout is written last, so the
     /// shell replays stderr first; a path with a lone surrogate is kept, as in `run_file`.
@@ -417,7 +417,6 @@ mod _native {
         use pyo3::exceptions::PyValueError;
         let run: fn(&pyvalue::PyStr, &str, bool, bool) -> cli::Out<i64> = match seam {
             "project-check" => |path, format, _, _| cli::_run_project_check(path, format),
-            "project-explain" => |path, format, _, _| cli::_run_project_explain(path, format),
             "project-relation-columns" => {
                 |path, format, _, _| cli::_run_project_relation_columns(path, format)
             }

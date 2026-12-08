@@ -24,7 +24,6 @@ pietto-sql = { path = "../pietto-sql" }
 pietto-cli-text = { path = "../pietto-cli-text" }
 pietto-metadata = { path = "../pietto-metadata" }
 pietto-emit = { path = "../pietto-emit" }
-pietto-explain = { path = "../pietto-explain" }
 pietto-package = { path = "../pietto-package" }
 pietto-project = { path = "../pietto-project" }
 pietto-lsp = { path = "../pietto-lsp" }

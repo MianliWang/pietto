@@ -35,14 +35,6 @@ pub struct PackageRootLocationResult {
     pub errors: Vec<Arc<ProjectDiscoveryError>>,
 }
 
-impl PackageRootLocationResult {
-    /// py: line 51: whether one trusted located root was produced.
-    #[must_use]
-    pub fn ok(&self) -> bool {
-        self.located_root.is_some()
-    }
-}
-
 fn failed(spec: _ErrorSpec) -> PackageRootLocationResult {
     let (kind, message, path) = spec;
     PackageRootLocationResult {

@@ -48,7 +48,7 @@ the [Phase66 Slice13 contract](phase66-slice13-project-emit-sql-cli-explicit-con
 sections behind `pietto.sql-emission.v1`, the
 [Phase58 Slice8](phase58-slice8-project-explain-json-v1.md) and
 [Slice14](phase58-slice14-project-explain-cli-text-json-v1.md) sections
-behind `pietto.project-explain.v1`, and the
+behind `pietto.project-explain.v1` until `0.2.5` retired that document, and the
 [capability page](../capabilities.md)'s `check`, refused and BLOCKED cells
 that the [support matrix](support-matrix-v1.md#refusals) relies on. Where
 such a page or section and a contract page conflict, the contract page
@@ -200,7 +200,7 @@ have these classes:
 
 | Class | Rule | Identifiers |
 | --- | --- | --- |
-| P, public | Frozen with its contract; it changes only as [compatible changes](#compatible-changes) allow. | `pietto.emission-contract.v1`, `pietto.sql-emission.v1`, `pietto.sql-emission.v2`, `pietto.sql-emission.batch.v1`, `pietto.project-explain.v1`, `pietto.project-relation-columns.v1` |
+| P, public | Frozen with its contract; it changes only as [compatible changes](#compatible-changes) allow. | `pietto.emission-contract.v1`, `pietto.sql-emission.v1`, `pietto.sql-emission.v2`, `pietto.sql-emission.batch.v1`, `pietto.project-relation-columns.v1`; `pietto.project-explain.v1` until `0.2.5`, which retired it (no command writes it) |
 | B, bound | Bound to the installed code and never misread: an artifact is refused when its format version differs or, for bundles and saved jobs, when the code that made it differs, as [bundles and saved jobs](#bundles-and-saved-jobs) states with its restart condition; a record embedded in a bundle or saved job is checked through the bundle or job that carries it; its version number may change. | `pietto.binding-vector.v2`, `pietto.compiled-build.v1`, `pietto.compiled-execution.v1`, `pietto.compiled-execution.v2`, `pietto.compiled-execution.content.v1`, `pietto.compiled-result-contract.v1`, `pietto.compiled-result-contract.v2`, `pietto.compiled-semantic-code.v1`, `pietto.coordinate-atoms.v1`, `pietto.extraction-spec.v1`, `pietto.job-workspace.v1` to `pietto.job-workspace.v7`, `pietto.publication.v1`, `pietto.reference-sink.v1`, `pietto.result-chunk.v1`, `pietto.result-contract.v1`, `pietto.result-contract.v2`, `pietto.scalar-meaning.v1`, `pietto.sink-layout.v1`, `pietto.sink-retention.v1` |
 | I, internal | Any `0.2.x` release may change it. `pietto.sql-emission-observation.v1` and `pietto.package-inspection.v1` are conformance aids, not contracts. | `pietto.capability-inspection.v1`, `pietto.capability-profile.v1`, `pietto.extension-catalog.v1`, `pietto.extension-catalog-differential.v1`, `pietto.extension-catalog-inspection.v1`, `pietto.module-inspection.v1`, `pietto.package-inspection.v1`, `pietto.phase62-inspection.v1`, `pietto.phase63-query-block-ir-inspection.v1`, `pietto.phase64-flat-relational-ir-inspection.v1`, `pietto.phase65-sql-plan-observation.v1`, `pietto.project-ir-inspection.v1`, `pietto.sql-emission-observation.v1`, `pietto.target-conformance-receipt.v1` to `pietto.target-conformance-receipt.v3`, `pietto.validation-resource-pressure.v1` |
 

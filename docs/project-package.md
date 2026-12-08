@@ -93,13 +93,14 @@ Each project command reads only some schema versions:
 | `1` legacy-flat | `[sources]` | yes | no | no | no |
 | `2` explicit modules | `[sources]` | yes | yes | yes: [relation columns](#listing-relation-columns) | yes |
 | `3` package root | `[package]` | no | no | no; convert it to `4` | no |
-| `4` package root | `[package]`, `[capability_environment]` | yes: [every package](#compiling-a-package-root-project) | yes: the root package's tables and queries | yes: [the package graph](#explaining-a-package-root-project) | yes: the root package's modules |
+| `4` package root | `[package]`, `[capability_environment]` | yes: [every package](#compiling-a-package-root-project) | yes: the root package's tables and queries | yes: the root package's [relation columns](#listing-relation-columns) | yes: the root package's modules |
 
-A command given another version fails with `config_schema`.
+A command given another version fails with `config_schema`; `explain
+--project` writes that failure in the relation columns document.
 Schema 3 and 4 select no source files, so `[sources]` is rejected there; they
 name one package instead, whose manifest lists its modules (see
-[Compiling a package-root project](#compiling-a-package-root-project) and
-[Explaining a package-root project](#explaining-a-package-root-project)).
+[Laying out a package-root project](#laying-out-a-package-root-project) and
+[Compiling a package-root project](#compiling-a-package-root-project)).
 
 The modes are explicit compatibility boundaries. A newer branch does not
 silently fall back to an older catalog or source-selection path, and private
@@ -186,9 +187,8 @@ relationship OrderCustomer`).
 
 Schema v4 has no implicit or default target or compiler profile. Package
 manifest v2 capability requirements remain owned by their declaring packages;
-the profile/target environment is project-owned. Bundled catalog availability
-is compiler-owned and does not claim selection, installation, or live database
-state.
+the profile/target environment is project-owned. From `0.2.5` Pietto bundles
+no extension catalog.
 
 Package manifest schema v3 retains the exact v2 semantic requirements and adds
 a separate package-owned typed physical selector sidecar for
@@ -199,7 +199,8 @@ digest. Schema-v2 extension requirements remain valid legacy unbound data.
 ## Listing relation columns
 
 `pietto explain --project ROOT [--format json]` on a `schema_version = 2`
-project lists the output columns of every table and query, in the order
+project, or on the root package of a `schema_version = 4` project, lists the
+output columns of every table and query, in the order
 `emit-sql --project --all` emits them: each column's name, its type and
 whether it may be None (`non_null`, `nullable`, or `unknown` where the check
 does not compute it). An enum or shape type also names the module that
@@ -219,34 +220,26 @@ failure states by the [relation columns contract](spec/project-relation-columns-
 It reads the facts `check --project` computes and lists no columns while the
 project has an error: diagnostics and errors then go to stderr in the
 `check --project` style, with exit 1 for a source error and exit 2 for a
-root, configuration or file problem. Other explain for explicit-module
-projects remains a [roadmap](roadmap.md#project-mode-follow-up) item.
+root, configuration or file problem. A configuration that does not load, and
+a schema 1 or 3 project, fail with exit 2 in the same document, with the
+errors `check --project` reports (schema 1 has a `config_schema` error of its
+own, naming `check --project` and the conversion to schema 2). On a package
+root the list holds the root package's tables and queries only, as
+`emit-sql --project --all` emits them, each `module` a project-relative path;
+a dependency's enum or shape names the dependency module's path. Other
+explain for explicit-module projects remains a
+[roadmap](roadmap.md#project-mode-follow-up) item.
 
-## Explaining a package-root project
+## Laying out a package-root project
 
-`pietto explain --project ROOT [--format json]` on a `schema_version = 4`
-project writes the Project Explain Artifact v1
-(`pietto.project-explain.v1`), not a project JSON v2 envelope; see the
-[JSON contract](spec/phase58-slice8-project-explain-json-v1.md) and the
-[CLI contract](spec/phase58-slice14-project-explain-cli-text-json-v1.md).
-A configuration that does not load also gets that artifact's failure. For a
-schema 1 or 3 project it fails with `config_schema` at `pietto.toml`; the
-schema 1 message names `check --project` and the conversion to schema 2. A
-schema 3 project converts in one step: set `schema_version = 4` and add an
-empty `[capability_environment]` table.
-
-Explain reports the package graph, each package's content digest, the declared
-capability requirements, and their portability across the targets of
-`[capability_environment]`. It parses the package modules and reports their
-syntax errors, but it does not check their semantics: an unknown import, a
-duplicate declaration or an unknown type still gives `ok: true`.
-`check --project` on the same root checks them (see
-[Compiling a package-root project](#compiling-a-package-root-project)). In
+A `schema_version = 4` project names one package, the root package, whose
+manifest lists its modules. A schema 3 project converts in one step: set
+`schema_version = 4` and add an empty `[capability_environment]` table. In
 this layout the package is the README quick-start file:
 
 ```text
 shop/
-├── pietto.toml            schema 4: pietto explain --project shop
+├── pietto.toml            schema 4: pietto check --project shop
 └── pkg/
     ├── pietto-package.toml
     └── shop.pietto
@@ -317,11 +310,11 @@ Run it again after every edit of the manifest or a module of a pinned
 package: a stale root pin is `project_resource` ("Package content digest does
 not match the declared root sha256 (found <64 hex>).", with the digest the
 files have now), and a stale dependency pin states no digest, so that a pin is
-never copied from the error into another package's manifest unseen. After a
-successful explain, the text output shows the digest as `content_sha256`.
+never copied from the error into another package's manifest unseen.
 
-With an empty `[capability_environment]`, portability is `indeterminate`
-(`no-evaluated-targets`). A target makes it evaluate, for example:
+`[capability_environment]` is read as configuration only: no command
+evaluates the portability of its targets (the capability-portability report of
+`explain --project` was retired in `0.2.5`). A target looks like this:
 
 ```toml
 [[capability_environment.profiles]]
@@ -344,23 +337,7 @@ The [capability environment contract](spec/phase58-slice11-project-capability-en
 defines profile facts, overlays and the other keys. A package may also declare
 `[[dependencies]]` (`namespace`, `name`, `version`, `sha256`, and a `path` to
 the dependency's directory relative to the declaring package), each pinned by
-its own digest. Explain reads the root's manifest and every asset file and
-checks their content against the root's pin before it parses any module. When
-that check passes and a root module then fails the package parse step, the
-verified manifest still declares the `[[dependencies]]`, so explain loads them
-and lists their diagnostics after the root's, as it does once the root loads.
-That step fails when a module is not UTF-8 (`source_read`) or reports an error
-diagnostic as it is parsed: a syntax error, `PIE-S2801` for `collect` or
-`unnest`, or any other. The exit status then follows the whole list, as it
-does once the root loads: 2 when the root or a dependency reports a project
-error, such as `source_read` for a module that is not UTF-8 or
-`project_resource` for a missing dependency directory, and 1 otherwise. A root
-that fails before that check has no verified dependency declarations, so
-explain reports only the root's diagnostics and loads no dependency, and a
-dependency's errors appear once the root loads. This happens when the root's
-manifest or typed-asset validation fails, when an asset read fails
-(`source_read` for a module file that is missing or not accessible), or when
-the content does not match the pin, for example because of a stale pin.
+its own digest, which is required; the next section has an example.
 
 ## Compiling a package-root project
 
@@ -370,12 +347,11 @@ every package it depends on are checked as one set of explicit modules, and a
 module may import from a package that its own package declares in
 `[[dependencies]]`. Through `0.2.4` these commands refused schema 4 with
 `config_schema`; `0.2.5`, which opened package compilation, reads it.
-`explain --project` keeps its own document
-([Explaining a package-root project](#explaining-a-package-root-project)): it
-reports the package graph and parses the modules without checking them.
+`explain --project` lists the root package's
+[relation columns](#listing-relation-columns) from the same check,
 `fmt --project` formats the root package's modules, `pietto lsp` checks the
-tree as `check --project` does, and `pietto.execution.compile_query` compiles a query of the root package for
-`execute()` ([What is emitted](#what-is-emitted)).
+tree as `check --project` does, and `pietto.execution.compile_query` compiles
+a query of the root package for `execute()` ([What is emitted](#what-is-emitted)).
 
 This layout splits the README quick start in two packages, a model package
 with the shapes, the sources and the relationship, and the root package with
@@ -431,7 +407,7 @@ sha256 = "<what python package_digest.py shop prints>"
 [capability_environment]
 ```
 
-The [digest script](#explaining-a-package-root-project) prints each pin. A
+The [digest script](#laying-out-a-package-root-project) prints each pin. A
 dependency's pin is part of the manifest that declares it, so pin from the
 leaves up: the model package first, then the root, whose digest covers the new
 pin. An edit of a module or a manifest needs a new pin for its package and for
@@ -496,17 +472,13 @@ from "package:example/model/shop.pietto" import (
   located dependency's manifest, assets or pin starts with
   `In dependency package NAMESPACE/NAME@VERSION:`, except the errors in its
   `[[dependencies]]` entries that the structure check of its manifest does
-  not report (below). A failure that explain
-  also reports has explain's text: a stale pin is `project_resource` (a stale
-  root pin states the digest found) and a module over the size limit or not valid UTF-8 is `source_read`, at the
-  module's path, explain's kinds too; a cycle, conflicting declarations or a
+  not report (below). A stale pin is `project_resource`, and a stale root pin
+  states the digest found; a module over the size limit or not valid UTF-8 is
+  `source_read`, at the module's path; a cycle, conflicting declarations or a
   diamond in the package graph is `project_path`, at the declaring package's
-  `pietto-package.toml`, with explain's message only, where explain reports
-  it under a code of its own, such as `diamond`, with exit 1. The texts are
-  explain's, not its set or order of errors: once the pin, graph, refusal
-  and collision steps pass, the check lists every module that is not valid
-  UTF-8, in path order across packages, where explain stops at the first
-  dependency that fails. Three more refusals, which explain never reaches,
+  `pietto-package.toml`. Once the pin, graph, refusal and collision steps
+  pass, the check lists every module that is not valid UTF-8, in path order
+  across packages. Three more refusals
   are `project_path` naming the occurrences: two modules at one path and one
   file that two packages list, each at the later module's path, and a
   dependency path that resolves to no valid project path. An error in a
@@ -524,8 +496,9 @@ from "package:example/model/shop.pietto" import (
   its pin, is that dependency's error: its text starts with the prefix of the
   coordinate the entry declares, at that dependency's `pietto-package.toml`.
   An import cycle between modules stays PIE-S2703.
-- `[capability_environment]` is read as configuration only: portability stays
-  explain's, and an extension function still fails with PIE-S2103.
+- `[capability_environment]` is read as configuration only: no command
+  evaluates portability, and an extension function still fails with
+  PIE-S2103.
 - `pietto lsp` (alpha) checks the same tree as `check --project`, and
   publishes each module's diagnostics at its project-relative path; it
   follows `package:` imports for links, definitions and hover. An unsaved
@@ -567,8 +540,6 @@ from "package:example/model/shop.pietto" import (
 ### What stays refused
 
 - `schema_version = 3` (`config_schema`; convert it to `4`);
-- relation columns (`explain --project` writes the package explain document
-  instead);
 - emitting a dependency's tables and queries;
 - bundles, saved results and jobs, relay and R2 (`PIE-R1004`
   `PACKAGE_ROOT_ENTRY`);
@@ -579,7 +550,7 @@ from "package:example/model/shop.pietto" import (
 
 | Spelling | Canonical form | Works with | Errors | Discoverability |
 | --- | --- | --- | --- | --- |
-| `from "package:example/model/shop.pietto" import def large, relationship PlacedBy` in a module of a package-root project | As written; `pietto fmt` keeps the string byte for byte | `check --project`, `emit-sql --project`, `compile_sql`, `compile_all_sql`, `compile_query` and `pietto lsp` on `schema_version = 4` | A target that names no module of a direct dependency, or that two dependencies spell: PIE-S2701; an export that is missing or of another kind: PIE-S2705; a name bound twice: PIE-S2706 | This section, [Modules](#modules), the PIE-S2701 row of the [diagnostics](spec/diagnostics.md#semantic-diagnostics) and the release notes |
+| `from "package:example/model/shop.pietto" import def large, relationship PlacedBy` in a module of a package-root project | As written; `pietto fmt` keeps the string byte for byte | `check --project`, `emit-sql --project`, `explain --project`, `compile_sql`, `compile_all_sql`, `compile_query` and `pietto lsp` on `schema_version = 4` | A target that names no module of a direct dependency, or that two dependencies spell: PIE-S2701; an export that is missing or of another kind: PIE-S2705; a name bound twice: PIE-S2706 | This section, [Modules](#modules), the PIE-S2701 row of the [diagnostics](spec/diagnostics.md#semantic-diagnostics) and the release notes |
 
 ## Trusted source identity
 

@@ -25,7 +25,7 @@ use crate::_project::package_load_plan::{
     _build_package_load_plan_with, _dependency_prefix, _package_canonical_path, _package_catalog,
     _package_coordinate, _package_project_path, DeclaringPackage, LoadedPackage, same_package,
 };
-use crate::_project::package_loader::{_error, _load_root_package_with, PackageContentMode};
+use crate::_project::package_loader::{_error, _load_root_package_with};
 use crate::_project::package_locator::_locate_root_package;
 use crate::_project::package_manifest::_PACKAGE_MANIFEST_FILENAME;
 use crate::_project::package_rejection::{_coordinate_text, _diagnose_blocker, _occurrence_text};
@@ -138,14 +138,10 @@ pub fn load_package_compilation(
     };
 
     // Root manifest validation names the manifest by its K already; every other root-load path
-    // is package-relative, as explain reads them.
+    // is package-relative, as the loader reports them.
     let root_mount = activation.path.as_str();
     let root_manifest = rebase(root_mount, _PACKAGE_MANIFEST_FILENAME);
-    let load = _load_root_package_with(
-        located_root,
-        PackageContentMode::VerifyOnly,
-        frames.saturating_sub(1),
-    );
+    let load = _load_root_package_with(located_root, frames.saturating_sub(1));
     let Some(root) = &load.loaded_package else {
         return Err(load
             .errors
@@ -166,7 +162,6 @@ pub fn load_package_compilation(
 
     let plan_result = _build_package_load_plan_with(
         &LoadedRootPackageOrVerifiedRootPackage::LoadedRootPackage(Arc::clone(root)),
-        PackageContentMode::VerifyOnly,
         frames.saturating_sub(1),
     );
     let Some(plan) = &plan_result.plan else {

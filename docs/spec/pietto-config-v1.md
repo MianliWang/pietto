@@ -35,7 +35,7 @@ number alone does not convert a project.
 | `1` | legacy-flat | `schema_version`, `[sources]` | `check --project` |
 | `2` | explicit modules | `schema_version`, `[sources]` | `check --project`, `emit-sql --project`, `explain --project`, `fmt --project` |
 | `3` | package root | `schema_version`, `[package]` | no command; set `4` and add an empty `[capability_environment]` to check, emit or explain it |
-| `4` | package root with a capability environment | `schema_version`, `[package]`, `[capability_environment]` | `check --project`, `emit-sql --project`, `explain --project`, `fmt --project` (the root package's modules), `pietto lsp` (`check`, `emit-sql`, `fmt` and `lsp` from `0.2.5`) |
+| `4` | package root with a capability environment | `schema_version`, `[package]`, `[capability_environment]` | `check --project`, `emit-sql --project`, `explain --project`, `fmt --project` (the root package's modules), `pietto lsp` (`check`, `emit-sql`, `fmt` and `lsp`, and `explain`'s relation columns, from `0.2.5`) |
 
 [Projects and packages](../project-package.md#schema-compatibility) describes
 what each mode checks.
@@ -97,7 +97,7 @@ mismatch is `project_resource` with a message that states the digest found
 (`(found <64 hex>)`). Every `[[dependencies]]` pin of a package manifest stays
 required and checked, and its mismatch states no digest.
 
-[Explaining a package-root project](../project-package.md#explaining-a-package-root-project)
+[Laying out a package-root project](../project-package.md#laying-out-a-package-root-project)
 gives a complete example, the manifest keys, and a script that computes the
 digest.
 

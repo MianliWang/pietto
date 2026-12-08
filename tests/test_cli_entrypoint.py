@@ -217,7 +217,7 @@ _UNIQUE_PREFIXES = [
 _FLAGS = frozenset({"-h/--help", "--check", "--write", "--stdio"})
 _PROJECT_DOCUMENTS = {
     "check": ("mode", "project"),
-    "explain": ("format", "pietto.project-explain.v1"),
+    "explain": ("format", "pietto.project-relation-columns.v1"),
 }
 
 

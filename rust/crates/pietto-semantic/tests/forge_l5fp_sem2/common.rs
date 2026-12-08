@@ -92,8 +92,7 @@ pub fn target(kind: CapabilityProfileTargetKind, release: &str) -> Arc<Capabilit
 /// domain) gets empty, incomplete provider inputs without a reason, which
 /// look up as `Unknown(NOT_EVIDENCED)`. The 0.2.3 capability pure-boundary
 /// corpus these tests also digest (its malformed documents are the forged
-/// part) is witnessed by `pietto-observe/tests/capability_pure_boundary.rs::capability_pure_boundary_matches_the_oracle`
-/// over the committed `fixtures/capability.vectors`.
+/// part) retired with that boundary (PC2.09).
 pub fn assert_extension_signature_predecessor_posture(key: &Arc<CapabilityKey>) {
     use pietto_semantic::semantic::{
         capability_aggregates::_AGGREGATE_CAPABILITY_FACTS,

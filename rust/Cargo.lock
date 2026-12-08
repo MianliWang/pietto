@@ -995,7 +995,6 @@ name = "pietto-capability"
 version = "0.0.0"
 dependencies = [
  "indexmap",
- "pietto-observe",
  "pietto-package",
  "pietto-project-base",
  "pietto-project-core",
@@ -1014,7 +1013,6 @@ dependencies = [
  "pietto-cli-text",
  "pietto-diag",
  "pietto-emit",
- "pietto-explain",
  "pietto-ir",
  "pietto-lsp",
  "pietto-metadata",
@@ -1174,21 +1172,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pietto-explain"
-version = "0.0.0"
-dependencies = [
- "pietto-capability",
- "pietto-cli-text",
- "pietto-diag",
- "pietto-package",
- "pietto-project-base",
- "pietto-project-core",
- "pietto-semantic",
- "pyvalue",
- "regex",
-]
-
-[[package]]
 name = "pietto-interop"
 version = "0.0.0"
 dependencies = [
@@ -1295,7 +1278,6 @@ version = "0.0.0"
 dependencies = [
  "indexmap",
  "pyvalue",
- "sha2",
 ]
 
 [[package]]
@@ -1303,10 +1285,7 @@ name = "pietto-package"
 version = "0.0.0"
 dependencies = [
  "indexmap",
- "pietto-ast",
  "pietto-diag",
- "pietto-observe",
- "pietto-package",
  "pietto-project-base",
  "pietto-project-core",
  "pietto-semantic",

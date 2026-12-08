@@ -7,12 +7,9 @@ use std::sync::Arc;
 
 use pietto_package::_project::config::load_project_config;
 use pietto_package::_project::package_compilation::load_package_compilation;
-use pietto_package::_project::package_load_plan::{
-    _build_package_load_plan, _build_package_load_plan_with, LoadedPackage,
-};
+use pietto_package::_project::package_load_plan::_build_package_load_plan_with;
 use pietto_package::_project::package_loader::{
-    _compute_package_content_sha256, _load_root_package, _load_root_package_with,
-    PackageContentMode,
+    _compute_package_content_sha256, _load_root_package_with,
 };
 use pietto_package::_project::package_locator::_locate_root_package;
 use pietto_package::_project::package_rejection::_diagnose_blocker;
@@ -109,8 +106,8 @@ fn error(kind: Kind, message: &str, path: Option<&str>) -> (Kind, String, Option
     (kind, message.to_owned(), path.map(str::to_owned))
 }
 
-/// The root of `project`'s activation, loaded in `mode`.
-fn root(project: &Path, mode: PackageContentMode) -> LoadedRootPackageOrVerifiedRootPackage {
+/// The root of `project`'s activation, loaded.
+fn root(project: &Path) -> LoadedRootPackageOrVerifiedRootPackage {
     let config = load_project_config(&StrOrPath::Path(project.to_path_buf()), FRAMES);
     let activation = config
         .config
@@ -120,7 +117,7 @@ fn root(project: &Path, mode: PackageContentMode) -> LoadedRootPackageOrVerified
         .clone()
         .unwrap();
     let location = _locate_root_package(config.pinned_root.as_ref().unwrap(), &activation);
-    let load = _load_root_package_with(location.located_root.as_ref().unwrap(), mode, FRAMES);
+    let load = _load_root_package_with(location.located_root.as_ref().unwrap(), FRAMES);
     LoadedRootPackageOrVerifiedRootPackage::LoadedRootPackage(load.loaded_package.unwrap())
 }
 
@@ -262,77 +259,6 @@ fn a_nested_package_tree_mounts_every_module_once_in_k_order() {
             .collect(),
     )
     .unwrap();
-    std::fs::remove_dir_all(&project).unwrap();
-}
-
-#[test]
-fn a_verify_only_plan_is_explains_plan_with_its_packages_unparsed() {
-    let project = scratch("modes");
-    let util = package(
-        &project,
-        "deps/util",
-        "util",
-        &[("u.pietto", b"shape U:\n    id: Int\n")],
-        &[],
-    );
-    let root_digest = package(
-        &project,
-        "root",
-        "root",
-        &[("main.pietto", b"shape Row:\n    id: Int\n")],
-        &[("util", &util, "../deps/util")],
-    );
-    activate(&project, "root", "root", &root_digest);
-
-    let parsed_root = root(&project, PackageContentMode::Parse);
-    let explain = _build_package_load_plan(&parsed_root, FRAMES);
-    let unparsed_root = root(&project, PackageContentMode::VerifyOnly);
-    let verified =
-        _build_package_load_plan_with(&unparsed_root, PackageContentMode::VerifyOnly, FRAMES);
-    let (explain, verified) = (explain.plan.unwrap(), verified.plan.unwrap());
-    assert_eq!(explain.entries.len(), 2);
-    for (parsed, unparsed) in explain.entries.iter().zip(&verified.entries) {
-        let (parsed_modules, unparsed_modules, parsed_digest, unparsed_digest) =
-            match (&parsed.package, &unparsed.package) {
-                (
-                    LoadedPackage::LoadedDependencyPackage(p),
-                    LoadedPackage::LoadedDependencyPackage(u),
-                ) => (
-                    p.modules().map(<[_]>::len),
-                    u.modules().map(<[_]>::len),
-                    p.content_digest(),
-                    u.content_digest(),
-                ),
-                (LoadedPackage::LoadedRootPackage(p), LoadedPackage::LoadedRootPackage(u)) => (
-                    p.modules.as_ref().map(Vec::len),
-                    u.modules.as_ref().map(Vec::len),
-                    p.content_digest.as_str(),
-                    u.content_digest.as_str(),
-                ),
-                _ => panic!("one postorder"),
-            };
-        assert_eq!((parsed_modules, unparsed_modules), (Some(1), None));
-        assert_eq!(parsed_digest, unparsed_digest);
-        assert_eq!(parsed.dependencies.len(), unparsed.dependencies.len());
-    }
-    // The explain path is the parse mode, byte for byte.
-    let LoadedRootPackageOrVerifiedRootPackage::LoadedRootPackage(parsed) = &parsed_root else {
-        unreachable!()
-    };
-    let config = load_project_config(&StrOrPath::Path(project.clone()), FRAMES);
-    let activation = config
-        .config
-        .as_ref()
-        .unwrap()
-        .root_package
-        .clone()
-        .unwrap();
-    let location = _locate_root_package(config.pinned_root.as_ref().unwrap(), &activation);
-    let load = _load_root_package(location.located_root.as_ref().unwrap(), FRAMES);
-    assert_eq!(
-        load.loaded_package.unwrap().modules.as_ref().map(Vec::len),
-        parsed.modules.as_ref().map(Vec::len)
-    );
     std::fs::remove_dir_all(&project).unwrap();
 }
 
@@ -484,11 +410,11 @@ fn dependency_errors_keep_their_prefix_at_the_failing_package_mount() {
     std::fs::remove_dir_all(&project).unwrap();
 }
 
-/// The blocker error of `project`, checked against explain's rejection text of the same tree.
+/// The blocker error of `project`, checked against the planner's rejection text of the same tree.
 fn blocker(project: &Path) -> (Kind, String, Option<String>) {
-    let explain = _build_package_load_plan(&root(project, PackageContentMode::Parse), FRAMES);
-    let [blocker] = explain.blockers.as_slice() else {
-        panic!("one blocker: {explain:?}")
+    let planned = _build_package_load_plan_with(&root(project), FRAMES);
+    let [blocker] = planned.blockers.as_slice() else {
+        panic!("one blocker: {planned:?}")
     };
     let [refused] = errors(project).try_into().unwrap();
     assert_eq!(refused.1, _diagnose_blocker(blocker).message);

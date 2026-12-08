@@ -1,10 +1,11 @@
 //! Mirror of `pietto._project_explain.relation_columns` (`src/pietto/_project_explain/relation_columns.py`, 388 lines; Pietto 191f0eed).
 //!
-//! `explain --project` routes a schema version 2 configuration here and writes
-//! `pietto.project-relation-columns.v1`: the row field facts the completed project semantics hold
-//! for each table and query, failing closed when a fact is absent. Native only (PC2): a
-//! schema-4 package root, which only the native seam routes here, is admitted as its package
-//! tree and lists the tables and queries of its root package's modules.
+//! `explain --project` routes every project here and writes `pietto.project-relation-columns.v1`
+//! (native only, PC2.09): the row field facts the completed project semantics hold for each table
+//! and query of a schema version 2 project, failing closed when a fact is absent. A schema-4
+//! package root is admitted as its package tree and lists the tables and queries of its root
+//! package's modules. Any other configuration fails with exit 2 and the errors `check --project`
+//! reports, and schema version 1 with a refusal of its own.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -119,20 +120,20 @@ pub struct ProjectRelationColumnsResult {
 
 /// py: `_project_explain/relation_columns.py:115`: list the columns of every table and query of
 /// one schema 2 project. Native only: of a schema-4 package root, those of its root package's
-/// modules.
+/// modules; schema version 1 is refused.
 pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumnsResult> {
     let mut ast = Ast::new();
-    // Python's frames at `load_project_config` on the `explain --project` path: the console
-    // script, `main`, `_main`, `_run_explain_command`, `_run_project_explain`,
-    // `_run_project_relation_columns`, this, `check_project_parse_only` and
-    // `_check_project_parse_only`.
+    // 0.2.3's Python frames at `load_project_config` on the `explain --project` path, kept as the
+    // depth threshold: the console script, `main`, `_main`, `_run_explain_command`,
+    // `_run_project_explain`, `_run_project_relation_columns`, this, `check_project_parse_only`
+    // and `_check_project_parse_only`.
     let parsed = _parse_only_admitted(
         &mut ast,
         &crate::py::StrOrPath::Path(root.to_path_buf()),
         &IndexMap::new(),
         &BTreeSet::new(),
         1000 - 9,
-        ProjectAdmission::PackageRoot,
+        ProjectAdmission::RelationColumns,
     );
     let mut related =
         module_related_locations(&Either::ProjectParseCheckResult(Arc::clone(&parsed)));
@@ -140,14 +141,19 @@ pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumns
         return _result(2, &parsed.diagnostics, &related, &parsed.errors, None);
     }
     if parsed.compilation_mode != ProjectCompilationMode::ExplicitModules {
-        // The routing read found schema version 2; the parse read another. A mounted package
-        // tree parses as explicit modules, and its refused front half returned above.
-        let changed = Arc::new(ProjectDiscoveryError {
+        // Schema version 1 stops after its selection, before any source is read, and is refused
+        // whole. A mounted package tree parses as explicit modules, and a refused front half
+        // returned above.
+        let flat = Arc::new(ProjectDiscoveryError {
             kind: ProjectDiscoveryErrorKind::ConfigSchema,
-            message: "Project configuration changed while explain --project read it.".to_owned(),
+            message: "explain --project reads a schema version 2 explicit-module project or a \
+                      schema version 4 package-root project. Use check --project for this \
+                      schema version 1 project, or set schema_version = 2 and declare the names \
+                      a file uses from another file with import and export."
+                .to_owned(),
             path: Some(PyStr::from("pietto.toml")),
         });
-        return _result(2, &parsed.diagnostics, &related, &[changed], None);
+        return _result(2, &[], &RelatedLocations::new(), &[flat], None);
     }
     if !parsed.ok() {
         return _result(1, &parsed.diagnostics, &related, &[], None);

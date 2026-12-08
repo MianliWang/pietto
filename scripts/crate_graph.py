@@ -77,7 +77,6 @@ ROLES = {
             "pietto-qbir",
             "pietto-plan",
             "pietto-emit",
-            "pietto-explain",
             "pietto-lsp",
             "pietto-cli-core",
         ),

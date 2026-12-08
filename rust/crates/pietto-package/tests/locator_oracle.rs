@@ -90,7 +90,7 @@ fn locator_matches_the_oracle() {
         });
         let got = Json::Object(
             [
-                ("ok", Json::Bool(result.ok())),
+                ("ok", Json::Bool(result.located_root.is_some())),
                 ("canonical", text(canonical.as_deref())),
                 (
                     "type",

@@ -954,6 +954,9 @@ pub enum ProjectAdmission {
     Default,
     /// Also a schema-4 package root, compiled as its package tree (PC4).
     PackageRoot,
+    /// As `PackageRoot`, and a schema 1 root stops after its selection, before any source is
+    /// read: `explain --project` refuses it whole (PC2.09).
+    RelationColumns,
 }
 
 /// py: `_project/check.py:706`: load, select, read and parse the project's sources into `ast`
@@ -1085,7 +1088,7 @@ pub fn _check_project_parse_only(
     let config_result = load_project_config(&package_root(root), frames);
     // The front half reads and verifies the disk bytes before any overlay is looked at, so an
     // overlay never reaches the compilation or a digest.
-    let package = if admission == ProjectAdmission::PackageRoot && _package_tree(&config_result) {
+    let package = if admission != ProjectAdmission::Default && _package_tree(&config_result) {
         match load_package_compilation(&config_result, frames) {
             Ok(found) => Some(found),
             Err(errors) => return _package_front_half_error(&config_result, errors),
@@ -1097,12 +1100,13 @@ pub fn _check_project_parse_only(
         Some((_, snapshots)) => _package_selection(&config_result, snapshots, exclude),
         None => (select_project_sources(&config_result, exclude), Vec::new()),
     };
-    if !selection.errors.is_empty() {
-        return Arc::new(ProjectParseCheckResult {
+    // The selection alone, with no source read.
+    let selected = |errors: &[Arc<ProjectDiscoveryError>]| {
+        Arc::new(ProjectParseCheckResult {
             root: selection.root.clone(),
             config_path: selection.config_path.clone(),
             inputs: selection.inputs.clone(),
-            errors: selection.errors.clone(),
+            errors: errors.to_vec(),
             diagnostics: Vec::new(),
             parsed_inputs: Vec::new(),
             compilation_mode: selection.compilation_mode,
@@ -1112,13 +1116,21 @@ pub fn _check_project_parse_only(
             trusted_source_snapshots: Vec::new(),
             module_diagnostic_facts: None,
             package_compilation: None,
-        });
+        })
+    };
+    if !selection.errors.is_empty() {
+        return selected(&selection.errors);
     }
     let (Some(pinned_root), Some(index)) =
         (&selection.pinned_root, &selection.selected_input_index)
     else {
         return _selection_resource_error(&selection);
     };
+    if admission == ProjectAdmission::RelationColumns
+        && selection.compilation_mode == ProjectCompilationMode::LegacyFlat
+    {
+        return selected(&[]);
+    }
     let explicit_modules = selection.compilation_mode == ProjectCompilationMode::ExplicitModules;
     // Every input is read and admitted first, so imports bind each def to its declaring module
     // before any def call is inlined; each input still reports in selected order.

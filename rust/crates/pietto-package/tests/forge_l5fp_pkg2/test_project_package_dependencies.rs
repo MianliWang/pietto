@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use pietto_package::_project::package_load_plan::{
-    _build_package_load_plan, _validate_dependency_occurrences, DeclaringPackage, LoadedPackage,
-    PackageLoadPlan, PackageLoadPlanResult,
+    _build_package_load_plan_with, _validate_dependency_occurrences, DeclaringPackage,
+    LoadedPackage, PackageLoadPlan, PackageLoadPlanResult,
 };
 use pietto_package::_project::package_loader::LoadedRootPackage;
 use pietto_package::py::LoadedRootPackageOrVerifiedRootPackage;
@@ -112,11 +112,11 @@ fn test_paths_normalize_from_declaring_package_and_escape_fails() {
 #[test]
 fn test_plan_boundary_is_private_canonical_and_has_no_forbidden_products() {
     let root = root_with("plan-boundary", "root", &[]);
-    let result: PackageLoadPlanResult = _build_package_load_plan(
+    let result: PackageLoadPlanResult = _build_package_load_plan_with(
         &LoadedRootPackageOrVerifiedRootPackage::LoadedRootPackage(Arc::clone(&root)),
         FRAMES,
     );
-    assert!(result.ok());
+    assert!(result.plan.is_some());
     let plan: &Arc<PackageLoadPlan> = result.plan.as_ref().unwrap();
     assert!(Arc::ptr_eq(&plan.root_package, &root));
 }
