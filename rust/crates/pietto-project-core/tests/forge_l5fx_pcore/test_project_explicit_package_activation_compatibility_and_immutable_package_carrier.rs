@@ -28,7 +28,7 @@ fn activation(values: [&str; 5]) -> ProjectRootPackageActivation {
         namespace,
         name,
         version,
-        sha256,
+        sha256: Some(sha256),
     }
 }
 

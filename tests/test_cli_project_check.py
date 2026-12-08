@@ -8,7 +8,12 @@ from typing import Any, cast
 
 import pytest
 
-from _pietto_project_package import _TreePackage, _write_package, _write_package_tree
+from _pietto_project_package import (
+    _digest,
+    _TreePackage,
+    _write_package,
+    _write_package_tree,
+)
 import pietto.cli as cli
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1283,6 +1288,22 @@ def test_project_check_compiles_a_package_root_as_its_package_tree(
     assert (out, err) == ("Project check OK: .\nFiles checked: 2\n", "")
 
 
+def test_project_check_reads_an_unpinned_package_root_as_its_pinned_twin(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Without its own [package] sha256 the root is read but compared with no
+    # pin, also after one of its modules changes (PC2.08).
+    root = _model_tree(tmp_path / "project")
+    pinned = _package_check(root, capsys)
+    _drop_pin(root / "pietto.toml")
+
+    assert _package_check(root, capsys) == pinned
+    with (root / "queries.pietto").open("a") as file:
+        file.write("\n")
+    assert _package_check(root, capsys) == pinned
+    assert pinned[0] == pinned[2] == 0
+
+
 def test_project_check_reports_parse_errors_of_every_package_at_their_keys(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1454,6 +1475,7 @@ def test_project_check_never_imports_a_dependency_module_by_its_project_path(
     [
         "stale-root-pin",
         "stale-dependency-pin",
+        "unpinned-dependency",
         "dependency-manifest",
         "cycle",
         "conflict",
@@ -1478,7 +1500,13 @@ def test_project_check_reports_a_refused_package_tree_as_cli_errors_only(
     json_code, document, text_code, out, err = _package_check(root, capsys)
 
     assert json_code == text_code == 2
-    expected = _REFUSED[case]
+    kind, message, path = _REFUSED[case]
+    if "{found}" in message:
+        queries = (root / "queries.pietto").read_bytes()
+        manifest = (root / "pietto-package.toml").read_bytes()
+        message = message.format(
+            found=_digest(manifest, (("queries.pietto", queries),))
+        )
     assert document == {
         "schema_version": 2,
         "command": "check",
@@ -1487,10 +1515,9 @@ def test_project_check_reports_a_refused_package_tree_as_cli_errors_only(
         "project": {"root": ".", "config_path": "pietto.toml"},
         "inputs": [],
         "diagnostics": [],
-        "cli_errors": [dict(zip(("kind", "message", "path"), expected))],
+        "cli_errors": [{"kind": kind, "message": message, "path": path}],
         "result": {"check": {"files_total": 0, "files_ok": 0, "files_with_errors": 0}},
     }
-    kind, message, path = expected
     assert (out, err) == ("", f"project error: {kind}: {message} (path: {path})\n")
 
 
@@ -1605,11 +1632,12 @@ _EX = "namespace='example', name="
 # dependency cycle, conflict or diamond keeps only explain's message (explain
 # gives it the code cycle, conflict or diamond; check gives project_path), and
 # one-path, one-file and dependency-path-drive are refusals explain --project
-# never reaches.
+# never reaches. Only a root pin's mismatch states the digest found (PC2.08).
 _REFUSED = {
     "stale-root-pin": (
         "project_resource",
-        "Package content digest does not match the declared root sha256.",
+        "Package content digest does not match the declared root sha256"
+        " (found {found}).",
         "pietto-package.toml",
     ),
     "stale-dependency-pin": (
@@ -1617,6 +1645,11 @@ _REFUSED = {
         "In dependency package example/model@1.0.0: Package content digest does"
         " not match the sha256 pinned by [[dependencies]] in example/shop@1.0.0.",
         "deps/model/pietto-package.toml",
+    ),
+    "unpinned-dependency": (
+        "config_schema",
+        "Package manifest dependencies[0].sha256 must be a non-empty string.",
+        "pietto-package.toml",
     ),
     "dependency-manifest": (
         "config_schema",
@@ -1704,9 +1737,21 @@ def _dependency(name: str, digest: str, path: str) -> tuple[str, str, str, str, 
     return ("example", name, "1.0.0", digest, path)
 
 
+def _drop_pin(path: Path) -> None:
+    """Remove the one ``sha256 = ...`` line of a pietto.toml or a manifest."""
+
+    lines = path.read_bytes().splitlines(keepends=True)
+    path.write_bytes(
+        b"".join(line for line in lines if not line.startswith(b"sha256 = "))
+    )
+
+
 def _refused_tree(root: Path, case: str) -> Path:
     """A schema-4 root whose package tree the front half refuses as ``case``."""
 
+    if case == "unpinned-dependency":
+        _drop_pin(_model_tree(root) / "pietto-package.toml")
+        return root
     if case.startswith("stale") or case == "dependency-manifest":
         _model_tree(root)
         edited = {

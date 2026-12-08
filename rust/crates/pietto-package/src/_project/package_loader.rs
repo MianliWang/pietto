@@ -237,7 +237,11 @@ pub fn _load_root_package_with(
         &|manifest_bytes| {
             _validate_root_manifest(located_root, manifest_bytes, frames.saturating_sub(3))
         },
-        "Package content digest does not match the declared root sha256.",
+        &|found| {
+            format!(
+                "Package content digest does not match the declared root sha256 (found {found})."
+            )
+        },
         mode,
     );
     let Some(content) = content_result.content else {
@@ -338,7 +342,8 @@ fn content_result(
 }
 
 /// py: `_project/package_loader.py:345`: trusted-load one package island for an exact expected
-/// manifest authority; `digest_mismatch` names the pin its content digest is checked against.
+/// manifest authority; `digest_mismatch` gives, from the digest found, the message that names
+/// the pin its content digest is checked against.
 /// Verifies ([`_verify_package_content`]), parses in [`PackageContentMode::Parse`]
 /// ([`_parse_package_content`]), then re-verifies the package root, as Python does.
 #[must_use]
@@ -347,7 +352,7 @@ pub fn _load_package_content(
     package_root_path: &Path,
     package_root_state: &ProjectFilesystemState,
     validate_manifest: &dyn Fn(&[u8]) -> ManifestValidation,
-    digest_mismatch: &str,
+    digest_mismatch: &dyn Fn(&str) -> String,
     mode: PackageContentMode,
 ) -> _PackageContentLoadResult {
     let verified = match _verify_package_content(
@@ -400,7 +405,8 @@ pub fn _load_package_content(
 }
 
 /// The verify half of `_load_package_content` (py: lines 345-440): the manifest, the typed
-/// assets, every trusted read, the in-package physical alias refusal and the content digest.
+/// assets, every trusted read, the in-package physical alias refusal and the content digest,
+/// which an unpinned root (PC2.08) is not compared against.
 /// The content it returns is unparsed (`modules` is `None`).
 ///
 /// # Errors
@@ -410,7 +416,7 @@ pub fn _verify_package_content(
     package_root_path: &Path,
     package_root_state: &ProjectFilesystemState,
     validate_manifest: &dyn Fn(&[u8]) -> ManifestValidation,
-    digest_mismatch: &str,
+    digest_mismatch: &dyn Fn(&str) -> String,
 ) -> Result<_LoadedPackageContent, Vec<Error>> {
     let manifest_snapshot = Arc::new(
         _read_trusted_package_file_at(
@@ -476,10 +482,14 @@ pub fn _verify_package_content(
         .map(|(asset, snapshot)| (asset.path.as_str(), snapshot.content.as_slice()))
         .collect();
     let content_digest = _compute_package_content_sha256(&manifest_snapshot.content, &records);
-    if content_digest != root_package.content_digest_pin {
+    if root_package
+        .content_digest_pin
+        .as_ref()
+        .is_some_and(|pin| *pin != content_digest)
+    {
         return Err(vec![_error(
             ProjectDiscoveryErrorKind::ProjectResource,
-            digest_mismatch,
+            &digest_mismatch(&content_digest),
             Some(_PACKAGE_MANIFEST_FILENAME),
         )]);
     }

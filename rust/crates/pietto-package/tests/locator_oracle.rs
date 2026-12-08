@@ -78,7 +78,7 @@ fn locator_matches_the_oracle() {
             namespace: "ns".into(),
             name: "n".into(),
             version: "1.0.0".into(),
-            sha256: "0".repeat(64),
+            sha256: Some("0".repeat(64)),
         });
         let result = _locate_root_package(&pinned, &activation);
         let located = result.located_root.as_ref();

@@ -496,7 +496,8 @@ pub fn _validate_manifest_extension_signature_selectors(
 pub struct ValidatedRootPackage {
     pub manifest_path: String,
     pub coordinate: Arc<PackageCoordinate>,
-    pub content_digest_pin: String,
+    /// `None` only for an unpinned project root (PC2.08); a dependency always has its pin.
+    pub content_digest_pin: Option<String>,
     pub manifest: Arc<PackageManifest>,
 }
 impl ValidatedRootPackage {
@@ -506,7 +507,11 @@ impl ValidatedRootPackage {
     /// The `TypeError`s and `ValueError`s Python raises.
     pub fn __post_init__(&self) -> Result<(), PyError> {
         _require_non_empty_text(Some(&self.manifest_path), "Validated manifest path")?;
-        if !_is_valid_content_digest_pin(&self.content_digest_pin) {
+        if self
+            .content_digest_pin
+            .as_deref()
+            .is_some_and(|pin| !_is_valid_content_digest_pin(pin))
+        {
             return Err(value_error(
                 "Package content digest pin must be exactly 64 lowercase hexadecimal characters.",
             ));
@@ -786,7 +791,11 @@ pub fn _validate_root_package_manifest(
             "Project package activation version must exactly match package manifest version.",
         );
     }
-    if !_is_valid_content_digest_pin(&root_package.sha256) {
+    if root_package
+        .sha256
+        .as_deref()
+        .is_some_and(|pin| !_is_valid_content_digest_pin(pin))
+    {
         add_error(
             "Project package activation sha256 must be exactly 64 lowercase hexadecimal characters.",
         );

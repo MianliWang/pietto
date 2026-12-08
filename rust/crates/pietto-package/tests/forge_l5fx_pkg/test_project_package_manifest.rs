@@ -417,7 +417,7 @@ fn test_slice4_accepts_matching_root_coordinate_and_declared_digest_pin() {
             exact_version: "1.2.3".to_owned(),
         }
     );
-    assert_eq!(*content_digest_pin, "a".repeat(64));
+    assert_eq!(*content_digest_pin, Some("a".repeat(64)));
 }
 
 /// tests/test_project_package_manifest.py::test_slice4_rejects_each_root_coordinate_mismatch

@@ -180,7 +180,7 @@ fn plan_matches_the_oracle() {
             namespace: fields[1].clone(),
             name: fields[2].clone(),
             version: fields[3].clone(),
-            sha256: fields[4].clone(),
+            sha256: Some(fields[4].clone()),
         });
         let pinned = Arc::new(_pin_project_root(&case).unwrap());
         let located = _locate_root_package(&pinned, &activation)

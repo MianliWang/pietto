@@ -102,7 +102,7 @@ fn test_project_model_carriers_and_schema_tagged_union_are_exact() {
         namespace: "example".to_owned(),
         name: "root".to_owned(),
         version: "1.0.0".to_owned(),
-        sha256: "pin".to_owned(),
+        sha256: Some("pin".to_owned()),
     });
     let source = Arc::new(ProjectSourceConfig {
         include_patterns: vec!["*.pietto".to_owned()],

@@ -185,7 +185,7 @@ pub fn activation(
         namespace: namespace.to_owned(),
         name: name.to_owned(),
         version: version.to_owned(),
-        sha256: sha256.to_owned(),
+        sha256: Some(sha256.to_owned()),
     };
     activation.__post_init__().expect("a valid activation");
     Arc::new(activation)

@@ -430,10 +430,14 @@ pub fn _load_dependency_package(
         &|manifest_bytes| {
             _validate_dependency_manifest(occurrence, manifest_bytes, frames.saturating_sub(3))
         },
-        &format!(
-            "Package content digest does not match the sha256 pinned by [[dependencies]] in {}.",
-            _coordinate_text(_package_coordinate(&occurrence.declaring_package))
-        ),
+        // No found digest here, so nobody pastes another package's digest as its pin (PC2.08).
+        &|_found| {
+            format!(
+                "Package content digest does not match the sha256 pinned by [[dependencies]] \
+                 in {}.",
+                _coordinate_text(_package_coordinate(&occurrence.declaring_package))
+            )
+        },
         mode,
     );
     // A package-relative location names no package, so each error and diagnostic of a
@@ -524,7 +528,7 @@ pub fn _validate_dependency_manifest(
     let package = ValidatedRootPackage {
         manifest_path: _PACKAGE_MANIFEST_FILENAME.to_owned(),
         coordinate: Arc::clone(&occurrence.coordinate),
-        content_digest_pin: occurrence.content_digest_pin.clone(),
+        content_digest_pin: Some(occurrence.content_digest_pin.clone()),
         manifest,
     };
     package

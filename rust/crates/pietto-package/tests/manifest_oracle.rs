@@ -218,7 +218,7 @@ fn roots(data: &[u8], frames: u32) -> Json {
                 namespace: (*namespace).to_owned(),
                 name: (*name).to_owned(),
                 version: (*version).to_owned(),
-                sha256: (*sha256).to_owned(),
+                sha256: Some((*sha256).to_owned()),
             };
             let root = _validate_root_package_manifest(&activation, data, frames);
             let (package, typed) = root.package.as_ref().map_or((Json::Null, Json::Null), |p| {
@@ -229,7 +229,7 @@ fn roots(data: &[u8], frames: u32) -> Json {
                         text(Some(&p.coordinate.identity.namespace)),
                         text(Some(&p.coordinate.identity.name)),
                         text(Some(&p.coordinate.exact_version)),
-                        text(Some(&p.content_digest_pin)),
+                        text(p.content_digest_pin.as_deref()),
                         manifest(Some(&p.manifest)),
                     ]),
                     arr([

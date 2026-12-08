@@ -1579,7 +1579,12 @@ pub fn _validate_root_package_config(
         ));
     }
     for key in _PACKAGE_KEYS {
-        if !matches!(package.get(*key), Some(Value::Str(value)) if !value.is_empty()) {
+        let value = package.get(*key);
+        // The root's own pin is optional (PC2.08); a dependency's never is.
+        if value.is_none() && *key == "sha256" {
+            continue;
+        }
+        if !matches!(value, Some(Value::Str(value)) if !value.is_empty()) {
             return schema_error(&format!(
                 "Project [package].{key} must be a non-empty string."
             ));
@@ -1608,7 +1613,7 @@ pub fn _validate_root_package_config(
         namespace: text(package, "namespace").to_owned(),
         name: text(package, "name").to_owned(),
         version: text(package, "version").to_owned(),
-        sha256: text(package, "sha256").to_owned(),
+        sha256: optional_text(package, "sha256").map(str::to_owned),
     };
     activation.__post_init__().expect("checked package fields");
     let config = ProjectConfig {

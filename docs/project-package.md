@@ -284,10 +284,15 @@ sha256 = "<the digest that package_digest.py prints>"
 [capability_environment]
 ```
 
-`sha256` pins the exact bytes of the manifest and every asset, framed as
-described in [Package activation](#package-activation-manifest-normalization-and-root-validation).
-No Pietto command computes it. This standard-library script prints it for one
-package directory:
+`sha256` is optional. Without it the root package is read under every
+trusted-read rule (containment, read-only regular files, no aliases, one
+read, the verified snapshot) but compared with no pin, so editing or
+formatting its modules needs no new pin. With it, it pins the exact bytes of
+the manifest and every asset, framed as described in
+[Package activation](#package-activation-manifest-normalization-and-root-validation),
+and every command that reads the tree checks it. A dependency's pin
+(`[[dependencies]]`, below) is always required. No Pietto command computes a
+pin. This standard-library script prints it for one package directory:
 
 ```python
 # package_digest.py: python package_digest.py shop/pkg
@@ -309,10 +314,12 @@ for path, content in records:
 print(digest.hexdigest())
 ```
 
-Run it again after every edit of the manifest or a module: a stale pin is
-`project_resource` ("Package content digest does not match the declared root
-sha256."). After a successful explain, the text output shows the digest as
-`content_sha256`.
+Run it again after every edit of the manifest or a module of a pinned
+package: a stale root pin is `project_resource` ("Package content digest does
+not match the declared root sha256 (found <64 hex>).", with the digest the
+files have now), and a stale dependency pin states no digest, so that a pin is
+never copied from the error into another package's manifest unseen. After a
+successful explain, the text output shows the digest as `content_sha256`.
 
 With an empty `[capability_environment]`, portability is `indeterminate`
 (`no-evaluated-targets`). A target makes it evaluate, for example:
@@ -408,7 +415,8 @@ sha256 = "<what python package_digest.py shop/deps/model prints>"
 path = "deps/model"
 ```
 
-`shop/pietto.toml` names the root package and pins it:
+`shop/pietto.toml` names the root package; this one also pins it, which is
+optional:
 
 ```toml
 schema_version = 4
@@ -427,8 +435,8 @@ The [digest script](#explaining-a-package-root-project) prints each pin. A
 dependency's pin is part of the manifest that declares it, so pin from the
 leaves up: the model package first, then the root, whose digest covers the new
 pin. An edit of a module or a manifest needs a new pin for its package and for
-every package above it; no Pietto command computes them, and a stale pin is
-`project_resource`.
+every package above it, the root only while it keeps its own pin; no Pietto
+command computes or rewrites a pin, and a stale pin is `project_resource`.
 
 ### Imports across packages
 
@@ -482,15 +490,16 @@ from "package:example/model/shop.pietto" import (
   project. A message prints an import target as written and names a module
   to import from as the importing module spells it, such as
   `package:example/model/shop.pietto` in a hint for `queries.pietto`.
-- Before it parses a module, the check verifies every package against its pin
-  and builds the package graph. A failure there is a project error with no
+- Before it parses a module, the check verifies every pinned package against
+  its pin (every dependency, and the root when it keeps a pin) and builds the
+  package graph. A failure there is a project error with no
   inputs (exit 2) at a project-relative path, and the text of an error in a
   located dependency's manifest, assets or pin starts with
   `In dependency package NAMESPACE/NAME@VERSION:`, except the errors in its
   `[[dependencies]]` entries that the structure check of its manifest does
   not report (below). A failure that explain
-  also reports has explain's text: a stale pin is `project_resource` and a
-  module over the size limit or not valid UTF-8 is `source_read`, at the
+  also reports has explain's text: a stale pin is `project_resource` (a stale
+  root pin states the digest found) and a module over the size limit or not valid UTF-8 is `source_read`, at the
   module's path, explain's kinds too; a cycle, conflicting declarations or a
   diamond in the package graph is `project_path`, at the declaring package's
   `pietto-package.toml`, with explain's message only, where explain reports
@@ -685,9 +694,9 @@ A second private pure boundary runs only after successful normalization. It
 defines logical package identity as the exact, case-sensitive, Unicode-exact
 `(namespace, name)` pair; validates and preserves one strict SemVer 2.0.0
 release string; forms the exact identity-plus-version coordinate; requires the
-activation and manifest identity/version declarations to agree exactly; and
-validates the root activation `sha256` as exactly 64 lowercase hexadecimal
-characters. Dependency declarations remain structurally retained and otherwise
+activation and manifest identity/version declarations to agree exactly; and,
+when the activation declares a `sha256`, validates it as exactly 64 lowercase
+hexadecimal characters. Dependency declarations remain structurally retained and otherwise
 unvalidated.
 
 A third private pure boundary types the already-normalized root assets without
@@ -725,8 +734,9 @@ RECORD(path, content) =
 `U64_BE` is exactly eight unsigned big-endian bytes. Assets retain typed-manifest
 source order. No newline, Unicode, or TOML normalization occurs; host, project,
 activation, and canonical filesystem paths never enter the digest, so
-relocation does not change it. Only a digest matching the root activation pin
-may produce package-owned, package-local parsed modules. Dependency declarations
+relocation does not change it. When the root activation declares a pin, only
+a digest matching it may produce package-owned, package-local modules; a root
+without a pin yields its verified snapshot uncompared. Dependency declarations
 remain retained manifest data and are not loaded or validated in this boundary.
 
 A sixth private boundary validates every ordered dependency occurrence as one

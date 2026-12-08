@@ -134,12 +134,12 @@ fn render(result: &ProjectConfigLoadResult, base: &Path) -> Json {
             (
                 "package",
                 config.root_package.as_ref().map_or(Json::Null, |p| {
-                    texts(&[
-                        p.path.clone(),
-                        p.namespace.clone(),
-                        p.name.clone(),
-                        p.version.clone(),
-                        p.sha256.clone(),
+                    arr([
+                        text(Some(&p.path)),
+                        text(Some(&p.namespace)),
+                        text(Some(&p.name)),
+                        text(Some(&p.version)),
+                        text(p.sha256.as_deref()),
                     ])
                 }),
             ),

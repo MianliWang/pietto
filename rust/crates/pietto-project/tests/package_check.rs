@@ -647,3 +647,32 @@ fn a_package_root_lists_no_relation_columns_when_check_refuses_it() {
     let at = ("PIE-S2801".to_owned(), "main.pietto".to_owned(), 13, 18);
     assert_eq!(refused(&nested), (1, vec![], vec![at]));
 }
+
+// PC2.08: a root without its own `[package] sha256` is read under every trusted-read rule but
+// compared with no pin, so it checks as its pinned twin does, also after a root module changes.
+
+#[test]
+fn an_unpinned_package_root_checks_as_its_pinned_twin() {
+    let project = scratch("unpinned");
+    tree(&project, MAIN, &[("model", &[("model.pietto", MODEL)])]);
+    let checked = |project: &Path| {
+        let mut ast = Ast::new();
+        let result = check(&mut ast, project, ProjectAdmission::PackageRoot);
+        assert!(result.ok(), "{:?} {:?}", result.errors, result.diagnostics);
+        let (diagnostics, ok, _) = check_project_semantics(&mut ast, &result);
+        assert!(ok && diagnostics.is_empty(), "{diagnostics:?}");
+        let inputs = result.inputs.iter().map(|i| i.path.as_str().unwrap());
+        inputs.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let pinned = checked(&project);
+    let config = std::fs::read_to_string(project.join("pietto.toml")).unwrap();
+    let unpinned: String = (config.lines())
+        .filter(|line| !line.starts_with("sha256 = "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(unpinned, config);
+    std::fs::write(project.join("pietto.toml"), unpinned).unwrap();
+    assert_eq!(checked(&project), pinned);
+    std::fs::write(project.join("main.pietto"), [MAIN, b"\n"].concat()).unwrap();
+    assert_eq!(checked(&project), pinned);
+}

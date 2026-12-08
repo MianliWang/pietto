@@ -356,14 +356,22 @@ fn root_load_errors_are_rebased_onto_the_root_mount() {
             Some("pkg/pietto-package.toml")
         )]
     );
-    // A stale root pin.
+    // A stale root pin names the digest found (PC2.08).
     activate(&project, "pkg", "root", &digest);
-    std::fs::write(project.join("pkg/a.pietto"), b"shape A:\n    id: Text\n").unwrap();
+    let found = package(
+        &project,
+        "pkg",
+        "root",
+        &[("a.pietto", b"shape A:\n    id: Text\n")],
+        &[],
+    );
     assert_eq!(
         errors(&project),
         [error(
             Kind::ProjectResource,
-            "Package content digest does not match the declared root sha256.",
+            &format!(
+                "Package content digest does not match the declared root sha256 (found {found})."
+            ),
             Some("pkg/pietto-package.toml")
         )]
     );
@@ -991,5 +999,93 @@ fn a_dependency_without_a_valid_project_path_is_refused_once_before_the_collisio
             )]
         );
     }
+    std::fs::remove_dir_all(&project).unwrap();
+}
+
+// PC2.08: the root's own `[package] sha256` is optional. Without it the root is read under every
+// trusted-read rule but not compared; a present root pin is checked as before; every dependency
+// pin stays mandatory and checked, and its mismatch names no digest.
+
+/// The schema-4 `pietto.toml` that activates root package `root` at `app` with `package` lines.
+fn activate_with(project: &Path, package: &str) {
+    let config = format!(
+        "schema_version = 4\n\n[package]\npath = \"app\"\nnamespace = \"example\"\n\
+         name = \"root\"\nversion = \"1.0.0\"\n{package}\n[capability_environment]\n"
+    );
+    std::fs::write(project.join("pietto.toml"), config).unwrap();
+}
+
+#[test]
+fn an_unpinned_root_loads_and_its_dependency_pins_stay_mandatory() {
+    let project = scratch("unpinned-root");
+    let geo = package(
+        &project,
+        "deps/geo",
+        "geo",
+        &[("model.pietto", b"shape Station:\n    id: Int\n")],
+        &[],
+    );
+    let root = |geo_pin: &str| {
+        package(
+            &project,
+            "app",
+            "root",
+            &[ROW],
+            &[("geo", geo_pin, "../deps/geo")],
+        )
+    };
+    root(&geo);
+    activate_with(&project, "");
+    let (compilation, _) = compile(&project).expect("an unpinned root loads");
+    assert_eq!(compilation.packages.len(), 2);
+    // Its modules may change: no pin compares them.
+    std::fs::write(
+        project.join("app/main.pietto"),
+        b"shape Row:\n    id: Text\n",
+    )
+    .unwrap();
+    assert!(compile(&project).is_ok());
+
+    // A stale dependency pin still refuses the tree and names no digest.
+    root(PIN);
+    assert_eq!(
+        errors(&project),
+        [error(
+            Kind::ProjectResource,
+            "In dependency package example/geo@1.0.0: Package content digest does not match the \
+             sha256 pinned by [[dependencies]] in example/root@1.0.0.",
+            Some("deps/geo/pietto-package.toml")
+        )]
+    );
+    // So does a dependency declared without its pin.
+    let manifest = project.join("app/pietto-package.toml");
+    let unpinned = std::fs::read_to_string(&manifest)
+        .unwrap()
+        .replace(&format!("sha256 = \"{PIN}\"\n"), "");
+    std::fs::write(&manifest, unpinned).unwrap();
+    assert_eq!(
+        errors(&project),
+        [error(
+            Kind::ConfigSchema,
+            "Package manifest dependencies[0].sha256 must be a non-empty string.",
+            Some("app/pietto-package.toml")
+        )]
+    );
+
+    // A root pin that is present is as strict as before: an empty one is a schema error.
+    activate_with(&project, "sha256 = \"\"\n");
+    let config = load_project_config(&StrOrPath::Path(project.clone()), FRAMES);
+    let refused: Vec<_> = config
+        .errors
+        .iter()
+        .map(|e| (e.kind, e.message.as_str()))
+        .collect();
+    assert_eq!(
+        refused,
+        [(
+            Kind::ConfigSchema,
+            "Project [package].sha256 must be a non-empty string."
+        )]
+    );
     std::fs::remove_dir_all(&project).unwrap();
 }

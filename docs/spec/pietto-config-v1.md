@@ -80,16 +80,22 @@ exclusion precedence, symbolic links, duplicate files and ordering.
 
 ## Package Table
 
-Schema 3 and 4 require an exact `[package]` root table with exactly these
-non-empty string keys:
+Schema 3 and 4 require an exact `[package]` root table with these non-empty
+string keys and no other:
 
 | Key | Rule |
 |---|---|
-| `path` | `"."` or a normalized project-relative directory that holds `pietto-package.toml` |
-| `namespace` | Must equal the manifest's `namespace` |
-| `name` | Must equal the manifest's `name` |
-| `version` | A strict SemVer 2.0.0 release that must equal the manifest's `version` |
-| `sha256` | 64 lowercase hexadecimal characters: the whole-package content digest |
+| `path` | Required: `"."` or a normalized project-relative directory that holds `pietto-package.toml` |
+| `namespace` | Required; must equal the manifest's `namespace` |
+| `name` | Required; must equal the manifest's `name` |
+| `version` | Required: a strict SemVer 2.0.0 release that must equal the manifest's `version` |
+| `sha256` | Optional (from `0.2.5`): 64 lowercase hexadecimal characters, the whole-package content digest |
+
+Without `sha256` the root package is read under every trusted-read rule but
+compared with no pin. With it, the root's content must match it, and a
+mismatch is `project_resource` with a message that states the digest found
+(`(found <64 hex>)`). Every `[[dependencies]]` pin of a package manifest stays
+required and checked, and its mismatch states no digest.
 
 [Explaining a package-root project](../project-package.md#explaining-a-package-root-project)
 gives a complete example, the manifest keys, and a script that computes the

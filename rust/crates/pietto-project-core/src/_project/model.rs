@@ -205,7 +205,9 @@ pub struct ProjectRootPackageActivation {
     pub namespace: String,
     pub name: String,
     pub version: String,
-    pub sha256: String,
+    /// `None`: an unpinned root, read under every trusted-read rule but compared with no pin
+    /// (PC2.08).
+    pub sha256: Option<String>,
 }
 impl ProjectRootPackageActivation {
     /// py: line 309
@@ -218,9 +220,10 @@ impl ProjectRootPackageActivation {
                         .to_owned(),
             });
         }
-        if [&self.namespace, &self.name, &self.version, &self.sha256]
+        if [&self.namespace, &self.name, &self.version]
             .iter()
             .any(|v| v.is_empty())
+            || self.sha256.as_deref() == Some("")
         {
             return Err(pyvalue::PyError {
                 kind: pyvalue::PyErrorKind::ValueError,

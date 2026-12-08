@@ -2,7 +2,7 @@
 
 `pietto check --project` now checks a package-root project
 (`schema_version = 4`) with its whole package tree: every module of every
-package is parsed once, from the bytes its pinned `sha256` verified, and
+package is parsed once, from the bytes the package step verified, and
 checked as an explicit module under its project-relative path (the package
 directory, `/`, its asset path), which names it in `inputs`, in every
 diagnostic and in text output. Any error in any module fails the check.

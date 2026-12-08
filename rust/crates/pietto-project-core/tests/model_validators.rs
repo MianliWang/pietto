@@ -66,7 +66,7 @@ fn oracle_validators() {
                     namespace: text(&args[1]),
                     name: text(&args[2]),
                     version: text(&args[3]),
-                    sha256: text(&args[4]),
+                    sha256: Some(text(&args[4])),
                 }
                 .__post_init__(),
             ),
@@ -91,7 +91,7 @@ fn oracle_validators() {
                             namespace: "n".into(),
                             name: "n".into(),
                             version: "1".into(),
-                            sha256: "x".into(),
+                            sha256: Some("x".into()),
                         })
                     }),
                     capability_environment: flag(&args[4]).then(|| {

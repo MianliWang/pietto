@@ -193,8 +193,9 @@ fn unlock(path: &Path) {
 /// Rows kept as the oracle's output that the native loader must no longer match. `items` (PC1,
 /// F4): 0.2.3 refused each def or relationship item of a package module (PIE-S2707); package
 /// compilation accepts them (PC.01), as `package_modules_import_and_export_defs_and_relationships`
-/// shows.
-const REGISTERED_DIFFERENCES: &[&str] = &["items"];
+/// shows. `wrong_pin` (PC2.08): a stale root pin's message names the digest found, as
+/// `package_compilation::root_load_errors_are_rebased_onto_the_root_mount` shows.
+const REGISTERED_DIFFERENCES: &[&str] = &["items", "wrong_pin"];
 
 #[test]
 fn loader_matches_the_oracle() {
@@ -237,7 +238,7 @@ fn loader_matches_the_oracle() {
             namespace: fields[1].clone(),
             name: fields[2].clone(),
             version: fields[3].clone(),
-            sha256: fields[4].clone(),
+            sha256: Some(fields[4].clone()),
         });
         let pinned = Arc::new(_pin_project_root(&case).unwrap());
         let location = _locate_root_package(&pinned, &activation);
@@ -306,7 +307,7 @@ fn package_modules_import_and_export_defs_and_relationships() {
         namespace: "example".to_owned(),
         name: "demo".to_owned(),
         version: "1.0.0".to_owned(),
-        sha256: sha256.clone(),
+        sha256: Some(sha256.clone()),
     });
     let pinned = Arc::new(_pin_project_root(&std::fs::canonicalize(&scratch).unwrap()).unwrap());
     let location = _locate_root_package(&pinned, &activation);
