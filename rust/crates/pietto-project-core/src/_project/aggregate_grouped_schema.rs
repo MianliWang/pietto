@@ -2747,14 +2747,17 @@ pub fn _project_aggregate_argument_type_attempt(
     );
     let is_direct_row_let = is_let_extremum
         || agg::aggregate_argument_can_use_let_scope(ast, function_name, argument, let_expansions);
-    let analysis = pretyped_arguments.and_then(|pretyped| pretyped.get(&argument));
+    // An argument whose predicate reads no known relation has no checked predicate to pretype:
+    // it is typed as written, which reports the unknown relation (0.2.3 raised ValueError).
+    let analysis = pretyped_arguments
+        .and_then(|pretyped| pretyped.get(&argument))
+        .filter(|analysis| analysis.predicate_expression.is_some());
     let argument_type: Option<Arc<ValueType>>;
     let effective_value_types: TypeMap;
     if let Some(analysis) = analysis {
         if !owns(&analysis.owner.definition, definition)
             || !Arc::ptr_eq(&analysis.input_schema, input_schema)
             || analysis.expression != argument
-            || analysis.predicate_expression.is_none()
             || analysis.status != ProjectNoJoinScalarStatus::Concrete
             || !analysis.diagnostics.is_empty()
             || analysis.value_type.is_none()

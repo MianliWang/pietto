@@ -31,13 +31,40 @@ fn flat(extra: &str) -> Project {
 
 /// tests/test_project_relation_columns.py::test_a_completion_that_raises_is_reported_without_relations
 ///
-/// A completion that raises `ValueError` (a panic in the port): an aggregate over a scalar
-/// function of a predicate that reads an unknown relation (fuzz case FZP1, `l5pt1` 4212522) is
-/// 0.2.3's exit 2 with the one project_resource error and no relations, not a panic; the unforged
-/// project lists its relations.
+/// A completion that raises `ValueError` or `TypeError` (a panic in the port; Python's
+/// `monkeypatch.setattr(..., raising)`) is exit 2 with the one project_resource error and no
+/// diagnostics or relations, not a panic; the unforged project lists its relations.
 #[test]
 fn test_a_completion_that_raises_is_reported_without_relations() {
-    let raising = Project::new(
+    use pietto_project_core::_project::forge_hooks::patch;
+    let raisers: [fn(); 2] = [
+        || panic!("ValueError: forged"),
+        || panic!("TypeError: forged"),
+    ];
+    for raising in raisers {
+        let _patched = patch(
+            "project_completed_semantics.build_project_completed_semantic_result",
+            raising,
+        );
+        let result = build_project_relation_columns(flat("").path());
+        assert_eq!(result.exit_code, 2);
+        assert!(result.diagnostics.is_empty() && result.relations.is_none());
+        let errors: Vec<_> = (result.cli_errors.iter())
+            .map(|e| e.message.as_str())
+            .collect();
+        assert_eq!(errors, [UNAVAILABLE]);
+    }
+    let result = build_project_relation_columns(flat("").path());
+    assert_eq!(result.exit_code, 0);
+    assert!(result.cli_errors.is_empty() && result.relations.is_some());
+}
+
+/// Native, a case that fuzzing found: an aggregate over a scalar function of a predicate
+/// that reads an unknown relation reports that relation (PIE-S2301, exit 1), as the same
+/// predicate without `lower(...)` does; 0.2.3 raised `ValueError` in the completion.
+#[test]
+fn an_aggregate_over_a_predicate_of_an_unknown_relation_reports_it() {
+    let project = Project::new(
         "rc",
         &[
             ("pietto.toml", CONFIG),
@@ -47,18 +74,23 @@ fn test_a_completion_that_raises_is_reported_without_relations() {
             ),
         ],
     );
-    let result = build_project_relation_columns(raising.path());
-    assert_eq!(result.exit_code, 2);
-    assert!(result.diagnostics.is_empty() && result.relations.is_none());
-    let errors: Vec<_> = result
-        .cli_errors
-        .iter()
-        .map(|e| e.message.as_str())
+    let result = build_project_relation_columns(project.path());
+    assert_eq!(result.exit_code, 1);
+    assert!(result.cli_errors.is_empty() && result.relations.is_none());
+    let found: Vec<_> = (result.diagnostics.iter())
+        .map(|d| {
+            (
+                d.code.as_str(),
+                d.message.as_str(),
+                d.location.line,
+                d.location.column,
+            )
+        })
         .collect();
-    assert_eq!(errors, [UNAVAILABLE]);
-    let result = build_project_relation_columns(flat("").path());
-    assert_eq!(result.exit_code, 0);
-    assert!(result.cli_errors.is_empty() && result.relations.is_some());
+    assert_eq!(
+        found,
+        [("PIE-S2301", Some("Unknown relation: others"), 9, 25)]
+    );
 }
 
 /// tests/test_project_relation_columns.py::test_an_enum_whose_declaring_module_is_not_proven_is_unavailable

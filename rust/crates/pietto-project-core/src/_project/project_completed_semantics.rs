@@ -3226,6 +3226,11 @@ pub fn build_project_completed_semantic_result_at(
 ) -> Result<ProjectCompletedSemanticResult, pyvalue::PyError> {
     use crate::_project::semantic_frames::{Pass, RECURSION_LIMIT, deepest_frame};
     use pietto_semantic::semantic::expressions::run_python_frames;
+    // A forge test's completion that raises (Python's `monkeypatch.setattr(..., raising)`).
+    #[cfg(feature = "forge-hooks")]
+    crate::_project::forge_hooks::called(
+        "project_completed_semantics.build_project_completed_semantic_result",
+    );
     if _non_concrete_reason(semantic_result).is_none() {
         let scripts: Vec<_> = semantic_result
             .modules
