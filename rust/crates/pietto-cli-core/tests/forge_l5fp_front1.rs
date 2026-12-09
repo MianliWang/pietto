@@ -161,6 +161,7 @@ pub fn public_documents(
         selected_input_index: None,
         trusted_source_snapshots: Vec::new(),
         module_diagnostic_facts: None,
+        package_compilation: None,
     });
     let project = pietto_project::_project::json_v2::project_check_result_to_json_dict(
         &project,

@@ -286,6 +286,7 @@ fn run_semantic(case: &Value, rebuilt: Rebuilt) -> Vec<String> {
         selected_input_index: Some(index),
         trusted_source_snapshots,
         module_diagnostic_facts: None,
+        package_compilation: None,
     });
     let result = match _project_semantic_result(&mut ast, &parse_result) {
         Ok(result) => result,

@@ -49,6 +49,7 @@ fn test_private_model_is_frozen_tuple_based_and_not_reexported() {
         selected_input_index: None,
         trusted_source_snapshots: Vec::new(),
         module_diagnostic_facts: None,
+        package_compilation: None,
     };
     assert!(parse_result.ok());
 }

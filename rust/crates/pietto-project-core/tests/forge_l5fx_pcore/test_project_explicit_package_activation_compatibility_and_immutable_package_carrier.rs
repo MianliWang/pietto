@@ -153,6 +153,7 @@ fn test_package_semantic_guard_precedes_error_short_circuit_and_rejects_grafts()
             selected_input_index: None,
             trusted_source_snapshots: Vec::new(),
             module_diagnostic_facts: None,
+            package_compilation: None,
         };
         let mut ast = Ast::new();
         let semantic = pietto_project_core::_project::model::build_empty_project_semantic_result(

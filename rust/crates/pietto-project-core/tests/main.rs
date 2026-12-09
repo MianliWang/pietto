@@ -54,6 +54,8 @@ mod model_states;
 mod model_validators;
 #[path = "module_facts.rs"]
 mod module_facts;
+#[path = "package_compilation.rs"]
+mod package_compilation;
 #[path = "pcore4_expression_values.rs"]
 mod pcore4_expression_values;
 #[path = "pcore4_unnest.rs"]

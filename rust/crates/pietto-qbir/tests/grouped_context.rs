@@ -146,6 +146,7 @@ fn parse_result(case: &Value) -> (pietto_ast::ast_nodes::Ast, Arc<ProjectParseCh
         selected_input_index: Some(index),
         trusted_source_snapshots,
         module_diagnostic_facts: None,
+        package_compilation: None,
     });
     (ast, result)
 }

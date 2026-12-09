@@ -202,6 +202,7 @@ fn parse_result(case: &Value) -> (Ast, Arc<ProjectParseCheckResult>) {
         selected_input_index: Some(index),
         trusted_source_snapshots,
         module_diagnostic_facts: None,
+        package_compilation: None,
     });
     (ast, result)
 }

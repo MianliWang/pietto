@@ -904,6 +904,15 @@ const _CHECK_FRAMES: u32 = 1000 - 7;
 /// pietto.toml nested 492 levels here, 494 on `check --project`).
 const _PASS_FRAMES: u32 = 1000 - 11;
 
+/// Native only (package compilation): which roots a parse-only check admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectAdmission {
+    /// Schema 1 and 2 roots; a package root (schema 3 or 4) is refused, as in Python.
+    Default,
+    /// Also a schema-4 package root, compiled as its package tree (PC4).
+    PackageRoot,
+}
+
 /// py: `_project/check.py:706`: load, select, read and parse the project's sources into `ast`
 /// (the call's one arena) without semantic analysis, leaving out each project-relative path in
 /// `exclude`. A selected path in `overlays` is read from that editor text instead of the disk.
@@ -913,13 +922,25 @@ pub fn check_project_parse_only(
     overlays: Option<&IndexMap<PyStr, String>>,
     exclude: &BTreeSet<PyStr>,
 ) -> Arc<ProjectParseCheckResult> {
+    check_project_parse_only_admitted(ast, root, overlays, exclude, ProjectAdmission::Default)
+}
+
+/// Native only: [`check_project_parse_only`] under `admission`.
+pub fn check_project_parse_only_admitted(
+    ast: &mut Ast,
+    root: &crate::py::StrOrPath,
+    overlays: Option<&IndexMap<PyStr, String>>,
+    exclude: &BTreeSet<PyStr>,
+    admission: ProjectAdmission,
+) -> Arc<ProjectParseCheckResult> {
     let empty = IndexMap::new();
-    _parse_only(
+    _parse_only_admitted(
         ast,
         root,
         overlays.unwrap_or(&empty),
         exclude,
         _CHECK_FRAMES,
+        admission,
     )
 }
 
@@ -932,7 +953,26 @@ pub fn _parse_only(
     exclude: &BTreeSet<PyStr>,
     frames: u32,
 ) -> Arc<ProjectParseCheckResult> {
-    let result = _check_project_parse_only(ast, root, overlays, exclude, frames);
+    _parse_only_admitted(
+        ast,
+        root,
+        overlays,
+        exclude,
+        frames,
+        ProjectAdmission::Default,
+    )
+}
+
+/// Native only: [`_parse_only`] under `admission`.
+pub fn _parse_only_admitted(
+    ast: &mut Ast,
+    root: &crate::py::StrOrPath,
+    overlays: &IndexMap<PyStr, String>,
+    exclude: &BTreeSet<PyStr>,
+    frames: u32,
+    admission: ProjectAdmission,
+) -> Arc<ProjectParseCheckResult> {
+    let result = _check_project_parse_only(ast, root, overlays, exclude, frames, admission);
     if result.compilation_mode != ProjectCompilationMode::ExplicitModules {
         return result;
     }
@@ -981,13 +1021,15 @@ fn package_root(root: &crate::py::StrOrPath) -> PackageStrOrPath {
     }
 }
 
-/// py: `_project/check.py:753`; `frames` is `load_project_config`'s.
+/// py: `_project/check.py:753`; `frames` is `load_project_config`'s. (`_admission` is native
+/// only; the package-root branch, PC4, reads it.)
 pub fn _check_project_parse_only(
     ast: &mut Ast,
     root: &crate::py::StrOrPath,
     overlays: &IndexMap<PyStr, String>,
     exclude: &BTreeSet<PyStr>,
     frames: u32,
+    _admission: ProjectAdmission,
 ) -> Arc<ProjectParseCheckResult> {
     let config_result = load_project_config(&package_root(root), frames);
     let selection = select_project_sources(&config_result, exclude);
@@ -1005,6 +1047,7 @@ pub fn _check_project_parse_only(
             selected_input_index: selection.selected_input_index.clone(),
             trusted_source_snapshots: Vec::new(),
             module_diagnostic_facts: None,
+            package_compilation: None,
         });
     }
     let (Some(pinned_root), Some(index)) =
@@ -1156,6 +1199,7 @@ pub fn _check_project_parse_only(
         selected_input_index: Some(Arc::clone(index)),
         trusted_source_snapshots,
         module_diagnostic_facts: None,
+        package_compilation: None,
     });
     if result.compilation_mode == ProjectCompilationMode::ExplicitModules {
         // These occurrences need canonical aliases/LET dependencies. All other header errors stop
@@ -2538,6 +2582,7 @@ pub fn _root_error(
         selected_input_index: None,
         trusted_source_snapshots: Vec::new(),
         module_diagnostic_facts: None,
+        package_compilation: None,
     })
 }
 
@@ -2562,5 +2607,6 @@ pub fn _selection_resource_error(
         selected_input_index: selection_result.selected_input_index.clone(),
         trusted_source_snapshots: Vec::new(),
         module_diagnostic_facts: None,
+        package_compilation: None,
     })
 }

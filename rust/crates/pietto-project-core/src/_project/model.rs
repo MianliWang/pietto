@@ -530,6 +530,11 @@ pub struct ProjectParseCheckResult {
     pub trusted_source_snapshots: Vec<crate::_project::trusted_source::ProjectSource>,
     pub module_diagnostic_facts:
         Option<std::sync::Arc<crate::_project::module_graph::ProjectModuleDiagnosticSet>>,
+    /// Native only (package compilation): the package tree a schema-4 root compiles; `None`
+    /// for every other project.
+    pub package_compilation: Option<
+        std::sync::Arc<crate::_project::module_package_compilation::ProjectPackageCompilation>,
+    >,
 }
 impl ProjectParseCheckResult {
     /// py: line 606
@@ -539,6 +544,21 @@ impl ProjectParseCheckResult {
                 .diagnostics
                 .iter()
                 .any(|d| d.severity == pietto_diag::errors::Severity::Error)
+    }
+    /// Native only: a package compilation rides only on an EXPLICIT_MODULES result.
+    ///
+    /// # Errors
+    /// `ValueError` when a package compilation sits on another compilation mode.
+    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
+        if self.package_compilation.is_some()
+            && self.compilation_mode
+                != crate::_project::module_carrier::ProjectCompilationMode::ExplicitModules
+        {
+            return Err(value_error(
+                "Project package compilation requires explicit-module compilation.",
+            ));
+        }
+        Ok(())
     }
 }
 

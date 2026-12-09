@@ -16,6 +16,7 @@ pub mod module_catalog;
 pub mod module_exports;
 pub mod module_graph;
 pub mod module_inspection;
+pub mod module_package_compilation;
 pub mod module_package_neutral_identity;
 pub mod module_relation_resolution;
 pub mod module_resolution;

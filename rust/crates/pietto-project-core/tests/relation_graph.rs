@@ -235,6 +235,7 @@ fn semantic_facts(
         selected_input_index: None,
         trusted_source_snapshots: Vec::new(),
         module_diagnostic_facts: None,
+        package_compilation: None,
     });
     let mut scratch = ast.clone();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
