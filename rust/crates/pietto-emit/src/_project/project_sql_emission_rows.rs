@@ -6430,7 +6430,7 @@ pub fn mysql_s03_statement(ast: &Ast, request: &PreparedEmission) -> bool {
     }
     use crate::_project::project_sql_emission_aggregation::function_name;
     use crate::_project::project_sql_emission_sum_forms::{self as forms, Lv};
-    use pietto_ast::ast_nodes::{AuthoredJoinKind, ModuleDeclarationKind, ModuleStatement};
+    use pietto_ast::ast_nodes::{AuthoredJoinKind, ModuleDeclarationKind};
     use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
     let plan = request.plan().unwrap_or_else(|error| raise(error));
     let plan = &*plan;
@@ -6487,26 +6487,31 @@ pub fn mysql_s03_statement(ast: &Ast, request: &PreparedEmission) -> bool {
         if !parsed.imported_relationships.is_empty() {
             return false;
         }
-        let script = ast.get(parsed.authored_script.unwrap_or(parsed.script));
-        let imports: Vec<(&str, ModuleDeclarationKind, &str, bool)> = script
-            .module_statements
+        // PC3: each import's resolved module, never its authored target, is compared with
+        // the declaring module.
+        let Some(environment) = plan
+            .scope
+            .completed
+            .semantic_result
+            .module_bindings
+            .as_ref()
+            .and_then(|bindings| bindings.find_module_path(&module.path).into_iter().next())
+        else {
+            return false;
+        };
+        let imports: Vec<(&str, ModuleDeclarationKind, &str, bool)> = environment
+            .requests
             .iter()
-            .filter_map(|statement| match statement {
-                ModuleStatement::ImportStatement(id) => Some(ast.get(*id)),
-                _ => None,
-            })
-            .flat_map(|statement| {
-                statement.items.iter().map(move |item| {
-                    let item = ast.get(*item);
-                    (
-                        statement.target.as_str(),
-                        item.declaration_kind,
-                        item.exported_name.as_str(),
-                        item.local_name
-                            .as_ref()
-                            .is_none_or(|local| *local == item.exported_name),
-                    )
-                })
+            .map(|request| {
+                let item = ast.get(request.source_item);
+                (
+                    request.target_module_path.as_str(),
+                    item.declaration_kind,
+                    item.exported_name.as_str(),
+                    item.local_name
+                        .as_ref()
+                        .is_none_or(|local| *local == item.exported_name),
+                )
             })
             .collect();
         let name = ast.get(first.declaration).name.as_str();

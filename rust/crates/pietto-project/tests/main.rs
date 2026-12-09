@@ -24,6 +24,8 @@ mod forge_l5fp_pkg2;
 mod key_transfer;
 #[path = "let_visibility.rs"]
 mod let_visibility;
+#[path = "package_resolution.rs"]
+mod package_resolution;
 #[path = "query_block.rs"]
 mod query_block;
 #[path = "result_roles.rs"]

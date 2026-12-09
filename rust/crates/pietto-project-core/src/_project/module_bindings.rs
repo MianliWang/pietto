@@ -24,12 +24,40 @@ use crate::_project::module_exports::{
     ProjectImportedBindingCandidateProof, ProjectImportedExportCandidate, ProjectModuleExportEntry,
     ProjectModuleExportSurface, ProjectModuleExportSurfaceSet,
 };
+use crate::_project::module_package_compilation::{ProjectPackageCompilation, TargetResolution};
 use crate::_project::selected_input_index::ProjectSelectedInputIndex;
 
 fn value_error(message: &str) -> PyError {
     PyError {
         kind: PyErrorKind::ValueError,
         message: message.to_owned(),
+    }
+}
+
+/// Native only (PC3): the module path an import of `target` written in the module `importer`
+/// requests, through the one resolution seam. Without a package compilation it is `target`
+/// itself (schema 2, byte for byte). With one it is the resolved K or, for a target that does not
+/// resolve, `/` + `target`: no module path is absolute, so it never equals a K and every lookup
+/// refuses it before searching (`ProjectModuleIdentity` validation).
+pub fn _import_target_path(
+    compilation: Option<&ProjectPackageCompilation>,
+    importer: &pyvalue::PyStr,
+    target: &str,
+) -> String {
+    let Some(compilation) = compilation else {
+        return target.to_owned();
+    };
+    // Every K is built from manifest text: a path that is not UTF-8 is no module of the tree.
+    match importer
+        .as_str()
+        .map(|importer| compilation.resolve(importer, target))
+    {
+        Some(TargetResolution::Resolved(module)) => module
+            .path
+            .as_str()
+            .expect("a K is built from manifest text")
+            .to_owned(),
+        _ => format!("/{target}"),
     }
 }
 
@@ -126,6 +154,8 @@ impl ProjectImportedBindingIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProjectModuleImportRequest {
     pub identity: Arc<ProjectImportedBindingIdentity>,
+    /// The resolution of the statement's target ([`_import_target_path`]); messages print the
+    /// authored target, the statement's.
     pub target_module_path: String,
     pub exported_name: String,
     pub module_statement_position: i64,
@@ -134,8 +164,12 @@ pub struct ProjectModuleImportRequest {
     pub source_item: Id<ImportItem>,
 }
 impl ProjectModuleImportRequest {
-    /// py: line 135
-    pub fn __post_init__(&self, ast: &Ast) -> Result<(), PyError> {
+    /// py: line 135; native: `compilation`, the package compilation the target resolves in (PC3).
+    pub fn __post_init__(
+        &self,
+        ast: &Ast,
+        compilation: Option<&ProjectPackageCompilation>,
+    ) -> Result<(), PyError> {
         if self.exported_name.is_empty() {
             return Err(value_error(
                 "Module import request requires an exported name.",
@@ -154,7 +188,12 @@ impl ProjectModuleImportRequest {
         let (statement, item) = (ast.get(self.source_statement), ast.get(self.source_item));
         let (namespace, kind) = _import_kind(item.declaration_kind);
         let local = item.local_name.as_ref().unwrap_or(&item.exported_name);
-        if statement.target != self.target_module_path
+        let resolved = _import_target_path(
+            compilation,
+            &self.identity.owning_module_path,
+            &statement.target,
+        );
+        if resolved != self.target_module_path
             || statement.items.get(self.item_position as usize) != Some(&self.source_item)
             || namespace != self.identity.namespace
             || kind != self.identity.declaration_kind
@@ -447,6 +486,7 @@ impl ProjectModuleBindingEnvironment {
     /// `ProjectModuleBindingEnvironment(...)`, validated, with its lookup map.
     pub fn new(
         ast: &Ast,
+        compilation: Option<&ProjectPackageCompilation>,
         module: Arc<ProjectLogicalModule>,
         requests: Vec<Arc<ProjectModuleImportRequest>>,
         bindings: Vec<Arc<ProjectResolvedImportedBinding>>,
@@ -459,11 +499,15 @@ impl ProjectModuleBindingEnvironment {
             issues,
             _bindings_by_identity: IndexMap::new(),
         };
-        environment.__post_init__(ast)?;
+        environment.__post_init__(ast, compilation)?;
         Ok(environment)
     }
-    /// py: line 501
-    pub fn __post_init__(&mut self, ast: &Ast) -> Result<(), PyError> {
+    /// py: line 501; native: `compilation`, as the builder's.
+    pub fn __post_init__(
+        &mut self,
+        ast: &Ast,
+        compilation: Option<&ProjectPackageCompilation>,
+    ) -> Result<(), PyError> {
         if self.module.compilation_mode != ProjectCompilationMode::ExplicitModules {
             return Err(value_error(
                 "Module binding environment requires explicit mode.",
@@ -474,7 +518,7 @@ impl ProjectModuleBindingEnvironment {
                 "Module binding environment requires a parsed module.",
             ));
         }
-        if self.requests != _build_import_requests(ast, &self.module)? {
+        if self.requests != _build_import_requests(ast, &self.module, compilation)? {
             return Err(value_error(
                 "Module binding environment must retain every request.",
             ));
@@ -694,6 +738,9 @@ impl ProjectModuleBindingEnvironment {
 pub struct ProjectModuleBindingEnvironmentSet {
     pub environments: Vec<Arc<ProjectModuleBindingEnvironment>>,
     pub imported_export_candidates: Vec<Arc<ProjectImportedExportCandidate>>,
+    /// Native only (PC3): the package compilation every request's target resolved in; the
+    /// diagnostics and hints spell targets through it.
+    pub package_compilation: Option<Arc<ProjectPackageCompilation>>,
 }
 impl ProjectModuleBindingEnvironmentSet {
     /// py: line 733
@@ -746,25 +793,39 @@ impl ProjectModuleBindingEnvironmentSet {
     }
 }
 
-/// py: `_project/module_bindings.py:783`
+/// py: `_project/module_bindings.py:783`; native: `compilation`, the admitted package
+/// compilation the targets resolve in (PC3; `None` resolves each target to itself).
 pub fn _build_project_module_binding_environment_set(
     ast: &Ast,
     selected_input_index: &ProjectSelectedInputIndex,
     modules: &[Arc<ProjectLogicalModule>],
     catalogs: &ProjectModuleCatalogSet,
+    compilation: Option<&Arc<ProjectPackageCompilation>>,
 ) -> Result<Arc<ProjectModuleBindingEnvironmentSet>, PyError> {
     _validate_builder_inputs(selected_input_index, modules, catalogs)?;
     let facades = _build_project_module_export_surface_set(ast, catalogs, &[])?;
-    let mut environments =
-        _resolve_binding_environments(ast, selected_input_index, modules, catalogs, &facades)?;
+    let mut environments = _resolve_binding_environments(
+        ast,
+        selected_input_index,
+        modules,
+        catalogs,
+        &facades,
+        compilation,
+    )?;
     loop {
         let facades = _build_project_module_export_surface_set(
             ast,
             catalogs,
             &environments.imported_export_candidates,
         )?;
-        let backfilled =
-            _resolve_binding_environments(ast, selected_input_index, modules, catalogs, &facades)?;
+        let backfilled = _resolve_binding_environments(
+            ast,
+            selected_input_index,
+            modules,
+            catalogs,
+            &facades,
+            compilation,
+        )?;
         let (before, after) = (
             &environments.imported_export_candidates,
             &backfilled.imported_export_candidates,
@@ -783,18 +844,19 @@ pub fn _build_project_module_binding_environment_set(
     }
 }
 
-/// py: `_project/module_bindings.py:825`
+/// py: `_project/module_bindings.py:825`; native: `compilation`, as the builder's.
 pub fn _resolve_binding_environments(
     ast: &Ast,
     selected_input_index: &ProjectSelectedInputIndex,
     modules: &[Arc<ProjectLogicalModule>],
     catalogs: &ProjectModuleCatalogSet,
     facades: &ProjectModuleExportSurfaceSet,
+    compilation: Option<&Arc<ProjectPackageCompilation>>,
 ) -> Result<Arc<ProjectModuleBindingEnvironmentSet>, PyError> {
     use ProjectModuleBindingIssueStatus as S;
     let mut environments = Vec::new();
     for module in modules {
-        let requests = _build_import_requests(ast, module)?;
+        let requests = _build_import_requests(ast, module, compilation.map(|c| &**c))?;
         let mut exact_prior: HashMap<RequestKey, Vec<Arc<ProjectModuleImportRequest>>> =
             HashMap::new();
         let mut by_local_name: HashMap<&str, Vec<Arc<ProjectModuleImportRequest>>> = HashMap::new();
@@ -822,6 +884,8 @@ pub fn _resolve_binding_environments(
             }
             prior.push(request.clone());
 
+            // An unresolved target (`/` + T) is no module identity: `find_path` refuses it
+            // before any search.
             if selected_input_index
                 .find_path(&pyvalue::PyStr::from(&request.target_module_path))
                 .is_none()
@@ -953,8 +1017,14 @@ pub fn _resolve_binding_environments(
                 ordered.push(Arc::new(issue));
             }
         }
-        let environment =
-            ProjectModuleBindingEnvironment::new(ast, module.clone(), requests, bindings, ordered)?;
+        let environment = ProjectModuleBindingEnvironment::new(
+            ast,
+            compilation.map(|c| &**c),
+            module.clone(),
+            requests,
+            bindings,
+            ordered,
+        )?;
         environments.push(Arc::new(environment));
     }
     let candidates = environments
@@ -965,15 +1035,18 @@ pub fn _resolve_binding_environments(
     let set = ProjectModuleBindingEnvironmentSet {
         environments,
         imported_export_candidates: candidates,
+        package_compilation: compilation.cloned(),
     };
     set.__post_init__(ast)?;
     Ok(Arc::new(set))
 }
 
-/// py: `_project/module_bindings.py:1049`
+/// py: `_project/module_bindings.py:1049`; native: `compilation`, the package compilation the
+/// targets resolve in (PC3): each request's `target_module_path` is [`_import_target_path`].
 pub fn _build_import_requests(
     ast: &Ast,
     module: &ProjectLogicalModule,
+    compilation: Option<&ProjectPackageCompilation>,
 ) -> Result<Vec<Arc<ProjectModuleImportRequest>>, PyError> {
     if module.compilation_mode != ProjectCompilationMode::ExplicitModules {
         return Err(value_error(
@@ -1003,14 +1076,14 @@ pub fn _build_import_requests(
             identity.__post_init__()?;
             let request = ProjectModuleImportRequest {
                 identity: Arc::new(identity),
-                target_module_path: s.target.clone(),
+                target_module_path: _import_target_path(compilation, &module.path, &s.target),
                 exported_name: item.exported_name.clone(),
                 module_statement_position: statement_position as i64,
                 item_position: item_position as i64,
                 source_statement: statement,
                 source_item: *source_item,
             };
-            request.__post_init__(ast)?;
+            request.__post_init__(ast, compilation)?;
             requests.push(Arc::new(request));
         }
     }

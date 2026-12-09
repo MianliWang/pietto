@@ -2319,6 +2319,7 @@ pub fn normalize_project_query_names(
         selected_input_index,
         &parsed.modules,
         &catalogs,
+        parsed.package_compilation.as_ref(),
     )
     .unwrap_or_else(|error| panic!("{error}"));
     let names = Names {

@@ -112,8 +112,9 @@ fn exports(
     });
     let index = ProjectSelectedInputIndex::new(root, entries).map_err(|e| e.to_string())?;
     let catalogs = _build_project_module_catalog_set(ast, &modules).map_err(|e| e.to_string())?;
-    let bindings = _build_project_module_binding_environment_set(ast, &index, &modules, &catalogs)
-        .map_err(|e| e.to_string())?;
+    let bindings =
+        _build_project_module_binding_environment_set(ast, &index, &modules, &catalogs, None)
+            .map_err(|e| e.to_string())?;
     _build_project_module_export_surface_set(ast, &catalogs, &bindings.imported_export_candidates)
         .map_err(|e| e.to_string())
 }
@@ -201,7 +202,7 @@ fn run_case(case: &Value) -> Result<Vec<String>, String> {
         asked.set(true);
         built.clone().expect("the export surfaces build")
     };
-    let hinted = import_hints(&ast, &diagnostics, &parsed, &surfaces);
+    let hinted = import_hints(&ast, &diagnostics, &parsed, &surfaces, None);
     let mut lines: Vec<String> = hinted.iter().map(|d| d.repr()).collect();
     if hinted
         .iter()

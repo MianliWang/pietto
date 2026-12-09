@@ -420,6 +420,10 @@ pub fn _named_calls(
         ),
         &parsed,
         &exports,
+        semantic_result
+            .module_bindings
+            .as_ref()
+            .and_then(|bindings| bindings.package_compilation.as_deref()),
     )
 }
 

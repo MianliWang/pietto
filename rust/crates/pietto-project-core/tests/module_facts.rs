@@ -331,11 +331,12 @@ fn run_case(case: &Value) -> Result<Vec<String>, String> {
         Ok(c) => c,
         Err(e) => return Ok(err(e)),
     };
-    let bindings =
-        match _build_project_module_binding_environment_set(&ast, &index, &modules, &catalogs) {
-            Ok(b) => b,
-            Err(e) => return Ok(err(e)),
-        };
+    let bindings = match _build_project_module_binding_environment_set(
+        &ast, &index, &modules, &catalogs, None,
+    ) {
+        Ok(b) => b,
+        Err(e) => return Ok(err(e)),
+    };
     let exports = match _build_project_module_export_surface_set(
         &ast,
         &catalogs,

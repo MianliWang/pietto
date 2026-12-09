@@ -51,6 +51,7 @@ use pietto_project_core::_project::module_graph::{
     _build_project_module_diagnostic_set, _build_project_module_graph, ProjectModuleDiagnosticSet,
     ProjectModuleGraph, import_hints,
 };
+use pietto_project_core::_project::module_package_compilation::ProjectPackageCompilation;
 use pietto_project_core::_project::project_completed_semantics::{
     ProjectCompletedSemanticResult, build_project_completed_semantic_result_at,
 };
@@ -992,6 +993,7 @@ pub fn _parse_only_admitted(
             index,
             &result.modules,
             &catalogs,
+            result.package_compilation.as_ref(),
         )
         .unwrap_or_else(|error| panic!("{error}"));
         _build_project_module_export_surface_set(
@@ -1001,7 +1003,13 @@ pub fn _parse_only_admitted(
         )
         .unwrap_or_else(|error| panic!("{error}"))
     };
-    let hinted = import_hints(ast, &result.diagnostics, &result.parsed_inputs, &exports);
+    let hinted = import_hints(
+        ast,
+        &result.diagnostics,
+        &result.parsed_inputs,
+        &exports,
+        result.package_compilation.as_deref(),
+    );
     // As the project JSON v2 contract states, an explicit-module check reports a diagnostic equal
     // to an earlier one once, at its first position.
     let unique: IndexSet<Arc<Diagnostic>> = hinted.iter().cloned().collect();
@@ -1074,7 +1082,7 @@ pub fn _check_project_parse_only(
         }
     }
     let def_imports = if explicit_modules {
-        _def_imports(ast, index, &read)
+        _def_imports(ast, index, &read, None)
     } else {
         None
     };
@@ -1434,7 +1442,13 @@ pub fn _module_diagnostics(
         .selected_input_index
         .as_ref()
         .expect("AssertionError: selected_input_index is not None");
-    _module_facts(ast, index, &result.modules).3
+    _module_facts(
+        ast,
+        index,
+        &result.modules,
+        result.package_compilation.as_ref(),
+    )
+    .3
 }
 
 /// py: `_project/check.py:1061`: the import bindings, export surfaces, import graph and module
@@ -1443,6 +1457,7 @@ pub fn _module_facts(
     ast: &mut Ast,
     selected_input_index: &Arc<ProjectSelectedInputIndex>,
     modules: &[Arc<ProjectLogicalModule>],
+    compilation: Option<&Arc<ProjectPackageCompilation>>,
 ) -> (
     Arc<ProjectModuleBindingEnvironmentSet>,
     Arc<ProjectModuleExportSurfaceSet>,
@@ -1456,6 +1471,7 @@ pub fn _module_facts(
         selected_input_index,
         modules,
         &catalogs,
+        compilation,
     )
     .unwrap_or_else(|e| fail(e));
     let exports = _build_project_module_export_surface_set(
@@ -1499,6 +1515,7 @@ pub fn _def_imports(
     ast: &mut Ast,
     selected_input_index: &Arc<ProjectSelectedInputIndex>,
     read: &[_Read],
+    compilation: Option<&Arc<ProjectPackageCompilation>>,
 ) -> Option<_DefImports> {
     let inputs: Vec<&_ReadInput> = read
         .iter()
@@ -1540,7 +1557,8 @@ pub fn _def_imports(
         &parsed,
     )
     .unwrap_or_else(|error| panic!("{error}"));
-    let (bindings, exports, graph, facts) = _module_facts(ast, selected_input_index, &modules);
+    let (bindings, exports, graph, facts) =
+        _module_facts(ast, selected_input_index, &modules, compilation);
     let cycle_of: HashMap<&PyStr, usize> = graph
         .components
         .iter()

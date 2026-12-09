@@ -61,3 +61,71 @@ pub enum UnresolvedTarget {
     /// coordinate, none chosen.
     Ambiguous(Vec<String>),
 }
+
+/// The scheme of a target that names a module of a direct dependency (PC5); no asset path starts
+/// with it (`package_manifest.rs` `_URI_SCHEME`).
+const PACKAGE_SCHEME: &str = "package:";
+
+impl ProjectPackageCompilation {
+    /// PC3: the resolution of the target T written in the module whose K is `importer`. A
+    /// `package:` target names a module of a direct dependency; any other target is an asset path
+    /// of the importer's own package, never a project-relative spelling. A module outside the
+    /// compilation resolves nothing.
+    pub fn resolve(&self, importer: &str, target: &str) -> TargetResolution {
+        let Some(package) = self.package_of(importer) else {
+            return TargetResolution::Unresolved(UnresolvedTarget::NotOwnModule);
+        };
+        match target.strip_prefix(PACKAGE_SCHEME) {
+            Some(rest) => self.resolve_package(package, rest),
+            None => self.resolve_own(package, target),
+        }
+    }
+
+    /// PC3: how the module whose K is `importer` writes the module whose K is `exporter` as an
+    /// import target, or `None` when it cannot import it.
+    pub fn spell(&self, importer: &str, exporter: &str) -> Option<String> {
+        let (from, to) = (self.package_of(importer)?, self.package_of(exporter)?);
+        if from == to {
+            self.spell_own(to, exporter)
+        } else {
+            self.spell_dependency(from, to, exporter)
+        }
+    }
+
+    fn package_of(&self, module: &str) -> Option<usize> {
+        let key = ProjectModuleIdentity {
+            path: module.into(),
+        };
+        self.module_package.get(&key).copied()
+    }
+
+    fn resolve_own(&self, package: usize, target: &str) -> TargetResolution {
+        match self.packages[package].assets.get(target) {
+            Some(module) => TargetResolution::Resolved(Arc::clone(module)),
+            None => TargetResolution::Unresolved(UnresolvedTarget::NotOwnModule),
+        }
+    }
+
+    fn spell_own(&self, package: usize, exporter: &str) -> Option<String> {
+        self.packages[package]
+            .assets
+            .iter()
+            .find(|(_, module)| module.path == exporter)
+            .map(|(asset, _)| asset.clone())
+    }
+
+    /// Fail closed until PC5: no `package:` target resolves.
+    fn resolve_package(&self, _importer_package: usize, _rest: &str) -> TargetResolution {
+        TargetResolution::Unresolved(UnresolvedTarget::NotADirectDependency)
+    }
+
+    /// Fail closed until PC5: no module of another package is spellable.
+    fn spell_dependency(
+        &self,
+        _importer_package: usize,
+        _exporter_package: usize,
+        _exporter: &str,
+    ) -> Option<String> {
+        None
+    }
+}

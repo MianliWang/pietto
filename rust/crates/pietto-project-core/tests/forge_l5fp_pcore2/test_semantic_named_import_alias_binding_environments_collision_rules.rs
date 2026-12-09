@@ -102,7 +102,7 @@ fn test_binding_carrier_constructors_reject_wrong_types_and_identity_rewrites() 
         "exact identities"
     );
     assert_py_err!(
-        replace!(&*environment => &stages.ast; bindings = Vec::new(), issues = Vec::new()),
+        replace!(&*environment => &stages.ast, None; bindings = Vec::new(), issues = Vec::new()),
         ValueError,
         "resolution outcome"
     );
@@ -120,7 +120,7 @@ fn test_binding_carrier_constructors_reject_wrong_types_and_identity_rewrites() 
     let local_collision = environment_of(&local_semantic, "main.pietto");
     let forged_local_winner = resolved_binding(&local_semantic, &local_collision.requests[0]);
     assert_py_err!(
-        replace!(&*local_collision => &local_stages.ast; bindings = vec![forged_local_winner], issues = Vec::new()),
+        replace!(&*local_collision => &local_stages.ast, None; bindings = vec![forged_local_winner], issues = Vec::new()),
         ValueError,
         "collision"
     );
@@ -158,7 +158,7 @@ fn test_binding_carrier_constructors_reject_wrong_types_and_identity_rewrites() 
         .cloned()
         .collect();
     assert_py_err!(
-        replace!(&*import_collision => &import_stages.ast; bindings = vec![forged_import_winner], issues = second_request_issues),
+        replace!(&*import_collision => &import_stages.ast, None; bindings = vec![forged_import_winner], issues = second_request_issues),
         ValueError,
         "collisions require exact evidence"
     );

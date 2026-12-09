@@ -27,8 +27,9 @@ use pyvalue::{PyError, PyErrorKind, PyStr};
 
 use crate::_project::model::{_classify_project_definition, ProjectParsedInput, ProjectSymbolKind};
 use crate::_project::module_bindings::{
-    ProjectModuleBindingEnvironment, ProjectModuleBindingEnvironmentSet, ProjectModuleBindingIssue,
-    ProjectModuleBindingIssueStatus as BindingStatus, ProjectModuleImportRequest,
+    _import_target_path, ProjectModuleBindingEnvironment, ProjectModuleBindingEnvironmentSet,
+    ProjectModuleBindingIssue, ProjectModuleBindingIssueStatus as BindingStatus,
+    ProjectModuleImportRequest,
 };
 use crate::_project::module_carrier::{ProjectCompilationMode, ProjectModuleIdentity};
 use crate::_project::module_catalog::{
@@ -40,6 +41,7 @@ use crate::_project::module_exports::{
     ProjectModuleExportIssueStatus as ExportStatus, ProjectModuleExportSurface,
     ProjectModuleExportSurfaceSet,
 };
+use crate::_project::module_package_compilation::ProjectPackageCompilation;
 use crate::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
 use crate::py::ProjectDeclarationOccurrenceOrProjectImportedExportCandidate as ResolvedFrom;
 
@@ -76,6 +78,28 @@ fn definition_span(
 
 fn target_span(ast: &Ast, request: &ProjectModuleImportRequest) -> Span {
     ast.get(request.source_statement).target_span.clone()
+}
+
+/// The target T as the import statement writes it, which every message prints (PC3); without a
+/// package compilation it is the request's `target_module_path`.
+fn authored_target<'a>(ast: &'a Ast, request: &ProjectModuleImportRequest) -> &'a str {
+    &ast.get(request.source_statement).target
+}
+
+/// Native only (PC3): how the module `importer` writes the module `exporter` as an import
+/// target, or `None` when it cannot import it; without a package compilation, the path itself.
+fn spelled(
+    compilation: Option<&ProjectPackageCompilation>,
+    importer: Option<&PyStr>,
+    exporter: &PyStr,
+) -> Option<PyStr> {
+    match compilation {
+        None => Some(exporter.clone()),
+        // Every K is built from manifest text: a path that is not UTF-8 is no module of the tree.
+        Some(compilation) => compilation
+            .spell(importer?.as_str()?, exporter.as_str()?)
+            .map(PyStr::from),
+    }
 }
 
 /// py: `_project/module_graph.py:48`
@@ -880,7 +904,14 @@ pub fn _derive_project_module_diagnostic_products(
     let mut facts = graph
         .issues
         .iter()
-        .map(|issue| _diagnostic_fact_from_graph_issue(ast, issue, &module_paths))
+        .map(|issue| {
+            _diagnostic_fact_from_graph_issue(
+                ast,
+                issue,
+                &module_paths,
+                bindings.package_compilation.as_deref(),
+            )
+        })
         .collect::<Result<Vec<_>, PyError>>()?;
     let unresolved_requests: HashSet<&Arc<ProjectModuleImportRequest>> = graph
         .issues
@@ -1418,11 +1449,13 @@ pub fn _shortest_dependency_path(
     Vec::new()
 }
 
-/// py: `_project/module_graph.py:1450`
+/// py: `_project/module_graph.py:1450`; native: `compilation`, through which the importer spells
+/// the suggested targets (PC3).
 pub fn _diagnostic_fact_from_graph_issue(
     ast: &Ast,
     issue: &std::sync::Arc<crate::_project::module_graph::ProjectModuleGraphIssue>,
     module_paths: &[PyStr],
+    compilation: Option<&ProjectPackageCompilation>,
 ) -> Result<std::sync::Arc<crate::_project::module_graph::ProjectModuleDiagnosticFact>, PyError> {
     let owner = &issue.owning_vertex.identity.path;
     let request_location = |request: &ProjectModuleImportRequest, fallback: &PyStr| {
@@ -1439,10 +1472,10 @@ pub fn _diagnostic_fact_from_graph_issue(
         ProjectModuleGraphIssueStatus::UnresolvedTargetModule => {
             let request = &issue.requests[0];
             let primary = request_location(request, owner);
-            let candidates = _unresolved_target_candidates(request, module_paths);
+            let candidates = _unresolved_target_candidates(ast, request, module_paths, compilation);
             let mut message = PyStr::from(format!(
                 "Unresolved module import target: {}",
-                _copyable_target(&request.target_module_path)
+                _copyable_target(authored_target(ast, request))
             ));
             if !candidates.is_empty() {
                 let spelled: Vec<PyStr> = candidates.iter().map(_copyable_path).collect();
@@ -1533,7 +1566,7 @@ pub fn _diagnostic_fact_from_graph_issue(
                     "PIE-S2707",
                     pycat!(
                         "Unsupported explicit-module reference: ",
-                        _copyable_path(&PyStr::from(&request.target_module_path))
+                        _copyable_path(&PyStr::from(authored_target(ast, request)))
                     ),
                     &primary,
                 ),
@@ -1747,7 +1780,7 @@ pub fn _diagnostic_fact_from_binding_issues(
     let item = ast.get(request.source_item);
     let kind = item.declaration_kind.value();
     let exported_name = &request.exported_name;
-    let target = _copyable_target(&request.target_module_path);
+    let target = _copyable_target(authored_target(ast, request));
     let mut target_spans: Vec<Span> = Vec::new();
     let (code, message, primary_span) = match issue.status {
         BindingStatus::UnknownExportedName => {
@@ -2061,7 +2094,7 @@ pub fn _kind_mismatch(
         "{} {} from {}",
         ast.get(request.source_item).declaration_kind.value(),
         request.exported_name,
-        _copyable_target(&request.target_module_path)
+        _copyable_target(authored_target(ast, request))
     );
     if issue.target_occurrences.iter().any(|occurrence| {
         occurrence.identity.namespace == request.identity.namespace
@@ -2211,21 +2244,29 @@ fn posix_join(base: &PyStr, part: &PyStr) -> PyStr {
     }
 }
 
-/// py: `_project/module_graph.py:2052`
+/// py: `_project/module_graph.py:2052`; native: `ast` for the authored target and
+/// `compilation`, through which the importer spells each module, its own included; a module it
+/// cannot spell is no candidate (PC3).
 pub fn _unresolved_target_candidates(
+    ast: &Ast,
     request: &std::sync::Arc<crate::_project::module_bindings::ProjectModuleImportRequest>,
     module_paths: &[PyStr],
+    compilation: Option<&ProjectPackageCompilation>,
 ) -> Vec<PyStr> {
+    let owner = &request.identity.owning_module_path;
+    let spell = |path: &PyStr| spelled(compilation, Some(owner), path);
     let written = PyStr::from(
-        request
-            .target_module_path
+        authored_target(ast, request)
             .replace('\\', "/")
             .trim_matches('/'),
     );
     if written.is_empty() {
         return Vec::new();
     }
-    let importer = posix_dirname(&request.identity.owning_module_path);
+    let Some(own) = spell(owner) else {
+        return Vec::new();
+    };
+    let importer = posix_dirname(&own);
     let folded: Vec<PyStr> = [written.clone(), posix_join(&importer, &written)]
         .iter()
         .flat_map(|base| [base.clone(), pycat!(base, ".pietto")])
@@ -2234,6 +2275,7 @@ pub fn _unresolved_target_candidates(
     let tail = pycat!("/", posix_normpath(&written));
     let mut found: Vec<PyStr> = module_paths
         .iter()
+        .filter_map(spell)
         .filter(|path| {
             (folded.contains(&pyvalue::unicode::casefold(path))
                 || path
@@ -2241,7 +2283,6 @@ pub fn _unresolved_target_candidates(
                     .ends_with(tail.as_surrogatepass_bytes()))
                 && _spellable(path)
         })
-        .cloned()
         .collect();
     found.sort();
     found.truncate(_TARGET_CANDIDATE_LIMIT as usize);
@@ -2306,7 +2347,8 @@ pub static _IMPORT_HINT_KINDS: std::sync::LazyLock<
 /// py: `_project/module_graph.py:2137`
 pub const _IMPORT_HINT_LIMIT: i64 = 3;
 
-/// py: `_project/module_graph.py:2140`
+/// py: `_project/module_graph.py:2140`; native: `compilation`, through which a hint spells each
+/// module it names, as the diagnostic's module writes it, and omits a module it cannot (PC3).
 pub fn import_hints(
     ast: &Ast,
     diagnostics: &[std::sync::Arc<pietto_diag::errors::Diagnostic>],
@@ -2314,6 +2356,7 @@ pub fn import_hints(
     exports: &dyn Fn() -> std::sync::Arc<
         crate::_project::module_exports::ProjectModuleExportSurfaceSet,
     >,
+    compilation: Option<&ProjectPackageCompilation>,
 ) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
     let limit = _IMPORT_HINT_LIMIT as usize;
     let mut surfaces: Option<Arc<ProjectModuleExportSurfaceSet>> = None;
@@ -2342,9 +2385,10 @@ pub fn import_hints(
             continue;
         };
         let path = diagnostic.location.path.as_ref();
+        let spell = |module: &PyStr| spelled(compilation, path, module);
         let others: Vec<Arc<ProjectParsedInput>> = by_path
             .iter()
-            .filter(|module| Some(&module.path) != path)
+            .filter(|module| Some(&module.path) != path && spell(&module.path).is_some())
             .cloned()
             .collect();
         let with_hint = |hint: PyStr| {
@@ -2354,7 +2398,9 @@ pub fn import_hints(
             Arc::new(new)
         };
         if kinds.is_empty() {
-            if let Some(hint) = _callable_import_hint(ast, name, path, modules, &others) {
+            if let Some(hint) =
+                _callable_import_hint(ast, name, path, modules, &others, compilation)
+            {
                 hinted[position] = with_hint(hint);
             }
             continue;
@@ -2364,7 +2410,7 @@ pub fn import_hints(
             continue;
         }
         let surfaces = surfaces.get_or_insert_with(exports);
-        let cyclic = _importers(ast, modules, path);
+        let cyclic = _importers(ast, modules, path, compilation);
         let candidates: Vec<Arc<ProjectModuleExportSurface>> = others
             .iter()
             .filter(|module| _spellable(&module.path) && !cyclic.contains(&module.path))
@@ -2386,7 +2432,7 @@ pub fn import_hints(
                     })
                 {
                     let item = (
-                        surface.module.path.clone(),
+                        spell(&surface.module.path).expect("a spellable candidate"),
                         as_module_kind(entry.declaration_kind),
                     );
                     if !found.contains(&item) {
@@ -2409,7 +2455,12 @@ pub fn import_hints(
                     _declared_kinds(ast, &surface.module, name)
                         .into_iter()
                         .filter(|kind| wanted.contains(&kind.value()))
-                        .map(|kind| (surface.module.path.clone(), as_module_kind(kind)))
+                        .map(|kind| {
+                            (
+                                spell(&surface.module.path).expect("a spellable candidate"),
+                                as_module_kind(kind),
+                            )
+                        })
                 })
                 .collect();
             verb = "declared but not exported by";
@@ -2460,13 +2511,15 @@ pub fn import_hints(
     hinted
 }
 
-/// py: `_project/module_graph.py:2301`
+/// py: `_project/module_graph.py:2301`; native: `compilation`, as `import_hints`'s (`others` are
+/// the modules `path` can spell).
 pub fn _callable_import_hint(
     ast: &Ast,
     name: &str,
     path: Option<&pyvalue::PyStr>,
     modules: &[std::sync::Arc<crate::_project::model::ProjectParsedInput>],
     others: &[std::sync::Arc<crate::_project::model::ProjectParsedInput>],
+    compilation: Option<&ProjectPackageCompilation>,
 ) -> Option<PyStr> {
     let called = name.rsplit_once('.').map_or(name, |(_, tail)| tail);
     let mut kind = "relationship";
@@ -2499,7 +2552,7 @@ pub fn _callable_import_hint(
     } else {
         String::new()
     };
-    let cyclic = _importers(ast, modules, path);
+    let cyclic = _importers(ast, modules, path, compilation);
     let candidates: Vec<&Arc<ProjectParsedInput>> = if _binds(ast, modules, path, called) {
         Vec::new()
     } else {
@@ -2509,8 +2562,11 @@ pub fn _callable_import_hint(
             .filter(|module| !cyclic.contains(&module.path) && _spellable(&module.path))
             .collect()
     };
+    let spell = |module: &Arc<ProjectParsedInput>| {
+        spelled(compilation, path, &module.path).expect("a spellable module")
+    };
     let paths = |items: &[&Arc<ProjectParsedInput>]| -> Vec<PyStr> {
-        items.iter().map(|module| module.path.clone()).collect()
+        items.iter().map(|module| spell(module)).collect()
     };
     if candidates.is_empty() {
         return Some(pycat!(
@@ -2530,7 +2586,7 @@ pub fn _callable_import_hint(
             };
             exported.iter().any(|item| item == called)
         })
-        .map(|module| module.path.clone())
+        .map(|module| spell(module))
         .collect();
     if files.is_empty() {
         verb = "declared but not exported by";
@@ -2614,18 +2670,24 @@ pub fn _at_collect_read(
         })
 }
 
-/// py: `_project/module_graph.py:2410`
+/// py: `_project/module_graph.py:2410`; native: `compilation`, in which each import's target
+/// resolves to the module it requests (PC3).
 pub fn _importers(
     ast: &Ast,
     modules: &[std::sync::Arc<crate::_project::model::ProjectParsedInput>],
     path: Option<&pyvalue::PyStr>,
+    compilation: Option<&ProjectPackageCompilation>,
 ) -> std::collections::BTreeSet<PyStr> {
-    let mut imported_by: HashMap<&str, BTreeSet<&PyStr>> = HashMap::new();
+    let mut imported_by: HashMap<String, BTreeSet<&PyStr>> = HashMap::new();
     for module in modules {
         for statement in &ast.get(module.script).module_statements {
             if let ModuleStatement::ImportStatement(id) = statement {
                 imported_by
-                    .entry(ast.get(*id).target.as_str())
+                    .entry(_import_target_path(
+                        compilation,
+                        &module.path,
+                        &ast.get(*id).target,
+                    ))
                     .or_default()
                     .insert(&module.path);
             }

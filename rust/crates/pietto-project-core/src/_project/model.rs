@@ -2358,6 +2358,7 @@ pub fn _project_semantic_result(
             selected_input_index,
             modules,
             &module_catalogs,
+            parse_result.package_compilation.as_ref(),
         )?;
         let module_exports = module_exports::_build_project_module_export_surface_set(
             ast,
