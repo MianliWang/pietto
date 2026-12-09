@@ -54,7 +54,9 @@ fn package(
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(directory.join("pietto-package.toml"), &manifest).unwrap();
     for (asset, content) in assets {
-        std::fs::write(directory.join(asset), content).unwrap();
+        let file = directory.join(asset);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, content).unwrap();
     }
     _compute_package_content_sha256(manifest.as_bytes(), assets)
 }
@@ -78,10 +80,15 @@ fn tree(project: &Path, main: &[u8], dependencies: &[(&str, Assets)]) {
         .map(|(name, pin, path)| (name.as_str(), pin.as_str(), path.as_str()))
         .collect();
     let pin = package(project, ".", "root", &[("main.pietto", main)], &declared);
+    activate(project, ".", &pin);
+}
+
+/// The schema-4 `pietto.toml` that activates root package `root` at `path`.
+fn activate(project: &Path, path: &str, pin: &str) {
     std::fs::write(
         project.join("pietto.toml"),
         format!(
-            "schema_version = 4\n\n[package]\npath = \".\"\nnamespace = \"example\"\n\
+            "schema_version = 4\n\n[package]\npath = \"{path}\"\nnamespace = \"example\"\n\
              name = \"root\"\nversion = \"1.0.0\"\nsha256 = \"{pin}\"\n\n\
              [capability_environment]\n"
         ),
@@ -120,8 +127,8 @@ fn located(result: &ProjectParseCheckResult) -> Vec<(String, String, i64, i64)> 
 
 const MODEL: &[u8] = b"shape Row:\n    id: Int\n\nsource rows: Row = postgres.table(\"rows\")\n\n\
 export (\n    shape Row,\n    source rows,\n)\n";
-/// The root reads its own source (a `package:` import opens with the next slice, PC5).
-const MAIN: &[u8] = b"shape Row:\n    id: Int\n\nsource rows: Row = postgres.table(\"rows\")\n\n\
+const MAIN: &[u8] =
+    b"from \"package:example/model/model.pietto\" import (\n    source rows,\n)\n\n\
 query ids:\n    from rows\n    select:\n        id\n";
 
 #[test]
@@ -286,4 +293,161 @@ fn a_package_module_is_parsed_from_the_bytes_the_front_half_verified() {
         panic!("not a verified snapshot")
     };
     assert_eq!(source.source_text, verified);
+}
+
+/// A query of `own` that joins `name` through a let, which the parse-only check reports unknown.
+fn joined(query: &str, name: &str) -> String {
+    format!(
+        "query {query}:\n    from own\n    let x = {name}\n    inner join x on own.id == x.id\n    \
+         select:\n        id = own.id\n"
+    )
+}
+
+#[test]
+fn a_parse_stage_hint_spells_an_exporter_as_the_importer_writes_it_and_omits_a_transitive_one() {
+    let project = scratch("hints");
+    let source = |shape: &str, name: &str| {
+        format!(
+            "shape {shape}:\n    id: Int\n\nsource {name}: {shape} = postgres.table(\"{name}\")\n\n\
+             export (\n    source {name},\n)\n"
+        )
+    };
+    let leaf = package(
+        &project,
+        "deps/leaf",
+        "leaf",
+        &[("leaf.pietto", source("Leaf", "leaves").as_bytes())],
+        &[],
+    );
+    let geo = package(
+        &project,
+        "deps/geo",
+        "geo",
+        &[("model.pietto", source("Place", "places").as_bytes())],
+        &[("leaf", &leaf, "../leaf")],
+    );
+    let importer = format!(
+        "shape Own:\n    id: Int\n\nsource own: Own = postgres.table(\"own\")\n\n{}\n{}\n{}",
+        joined("q1", "rows"),
+        joined("q2", "places"),
+        joined("q3", "leaves")
+    );
+    let pin = package(
+        &project,
+        "pkg",
+        "root",
+        &[("b.pietto", MODEL), ("sub/c.pietto", importer.as_bytes())],
+        &[("geo", &geo, "../deps/geo")],
+    );
+    activate(&project, "pkg", &pin);
+    let result = check(&mut Ast::new(), &project, ProjectAdmission::PackageRoot);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let found: Vec<(&str, Option<&str>, &str)> = result
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.code.as_str(),
+                d.location.path.as_ref().and_then(PyStr::as_str),
+                d.message.as_str().unwrap(),
+            )
+        })
+        .collect();
+    let unknown = |message: &'static str| ("PIE-S2301", Some("pkg/sub/c.pietto"), message);
+    // The root's own module package-relative, the direct dependency's `package:`; the transitive
+    // dependency's module is no import of the root's, so it gets no hint.
+    assert_eq!(
+        found,
+        [
+            unknown(
+                "Unknown relation: rows; rows is a source exported by b.pietto: import it with \
+                 from \"b.pietto\" import (source rows)"
+            ),
+            unknown(
+                "Unknown relation: places; places is a source exported by \
+                 package:example/geo/model.pietto: import it with from \
+                 \"package:example/geo/model.pietto\" import (source places)"
+            ),
+            unknown("Unknown relation: leaves"),
+        ]
+    );
+}
+
+/// The model package's exporting module, beside a module of its own that the root never imports.
+const MODEL_DEFS: &[u8] = b"shape Row:\n    id: Int\n    amount: Int\n\n\
+source rows: Row = postgres.table(\"rows\")\n\n\
+def large(x: Int) -> Bool:\n    return x > 10\n\n\
+export (\n    shape Row,\n    source rows,\n    def large,\n)\n";
+const ITEMS: &str = "shape Item:\n    id: Int\nsource items: Item = postgres.table(\"items\")\n";
+const READ_ITEMS: &str = "    from items\n    select:\n        id\n";
+
+#[test]
+fn pie_s2801_beside_a_cross_package_import_is_the_only_diagnostic() {
+    // Batch integration (lesson 78-11): the root imports a source and a def across its
+    // package edge and calls the def, beside a bad import or a semantic error, while a module of
+    // the dependency uses `collect`. PIE-S2801 sits in that module's read gate, so no import
+    // binds and the semantic pass never runs (the CLI's exit 1): one diagnostic, at its K.
+    let cross = "from \"package:example/model/model.pietto\" import (\n    source rows,\n    \
+                 def large,\n";
+    let query = ")\n\nquery big:\n    from rows\n    where large(amount)";
+    let bad_import = format!("{cross}    def nope,\n{query}\n    select:\n        id\n");
+    let semantic = format!("{cross}{query} and missing > 0\n    select:\n        id\n");
+    let nested = format!(
+        "{ITEMS}query q:\n    let children:\n        from items\n        select:\n            id\n\
+         {READ_ITEMS}        nested = collect children\n"
+    );
+    let plain = format!("{ITEMS}query q:\n{READ_ITEMS}");
+    let at =
+        |code: &str, path: &str, line, column| (code.to_owned(), path.to_owned(), line, column);
+    for (name, main, without) in [
+        (
+            "s2801-import",
+            &bad_import,
+            at("PIE-S2705", "main.pietto", 4, 9),
+        ),
+        (
+            "s2801-semantic",
+            &semantic,
+            at("PIE-S2102", "main.pietto", 8, 29),
+        ),
+    ] {
+        for (module, collect) in [(&nested, true), (&plain, false)] {
+            let project = scratch(&format!("{name}-{collect}"));
+            tree(
+                &project,
+                main.as_bytes(),
+                &[(
+                    "model",
+                    &[
+                        ("model.pietto", MODEL_DEFS),
+                        ("nested.pietto", module.as_bytes()),
+                    ],
+                )],
+            );
+            let mut ast = Ast::new();
+            let result = check(&mut ast, &project, ProjectAdmission::PackageRoot);
+            assert!(result.errors.is_empty(), "{name}: {:?}", result.errors);
+            let mut reported = located(&result);
+            if result.ok() {
+                let (diagnostics, ok, _) = check_project_semantics(&mut ast, &result);
+                assert!(!ok, "{name}");
+                reported.extend(diagnostics.iter().map(|d| {
+                    let path = d
+                        .location
+                        .path
+                        .as_ref()
+                        .and_then(PyStr::as_str)
+                        .unwrap_or_default();
+                    at(&d.code, path, d.location.line, d.location.column)
+                }));
+            }
+            let expected = if collect {
+                at("PIE-S2801", "deps/model/nested.pietto", 12, 18)
+            } else {
+                // The same root without `collect` in the dependency: its own error.
+                without.clone()
+            };
+            assert_eq!(reported, [expected], "{name} collect={collect}");
+        }
+    }
 }

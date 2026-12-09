@@ -359,15 +359,109 @@ the content does not match the pin, for example because of a stale pin.
 ## Compiling a package-root project
 
 `check --project` compiles a `schema_version = 4` project: the root package
-and every package it depends on are checked as one set of explicit modules.
-Through `0.2.4` it refused schema 4 with `config_schema`; `0.2.5`, which
-opened package compilation, reads it.
+and every package it depends on are checked as one set of explicit modules,
+and a module may import from a package that its own package declares in
+`[[dependencies]]`. Through `0.2.4` it refused schema 4 with `config_schema`;
+`0.2.5`, which opened package compilation, reads it.
 `explain --project` keeps its own document
 ([Explaining a package-root project](#explaining-a-package-root-project)): it
 reports the package graph and parses the modules without checking them.
 
+This layout splits the README quick start in two packages, a model package
+with the shapes, the sources and the relationship, and the root package with
+the queries:
+
+```text
+shop/
+├── pietto.toml              schema 4: the root package is "."
+├── pietto-package.toml      example/shop: queries.pietto and one dependency
+├── queries.pietto
+└── deps/
+    └── model/
+        ├── pietto-package.toml  example/model: types.pietto, shop.pietto
+        ├── types.pietto
+        └── shop.pietto
+```
+
+`shop/pietto-package.toml` lists the root's module and declares the model
+package, with the path of its directory relative to the declaring package and
+its pin:
+
+```toml
+schema_version = 1
+namespace = "example"
+name = "shop"
+version = "1.0.0"
+
+[[assets]]
+kind = "module_source"
+path = "queries.pietto"
+
+[[dependencies]]
+namespace = "example"
+name = "model"
+version = "1.0.0"
+sha256 = "<what python package_digest.py shop/deps/model prints>"
+path = "deps/model"
+```
+
+`shop/pietto.toml` names the root package and pins it:
+
+```toml
+schema_version = 4
+
+[package]
+path = "."
+namespace = "example"
+name = "shop"
+version = "1.0.0"
+sha256 = "<what python package_digest.py shop prints>"
+
+[capability_environment]
+```
+
+The [digest script](#explaining-a-package-root-project) prints each pin. A
+dependency's pin is part of the manifest that declares it, so pin from the
+leaves up: the model package first, then the root, whose digest covers the new
+pin. An edit of a module or a manifest needs a new pin for its package and for
+every package above it; no Pietto command computes them, and a stale pin is
+`project_resource`.
+
+### Imports across packages
+
 Inside a package, an import target is the path of a module of that package
-relative to its directory, as its manifest lists it.
+relative to its directory, as its manifest lists it, so
+`deps/model/shop.pietto` imports its shapes `from "types.pietto"`. A module
+imports from a direct dependency with a `package:` target: `package:`, the
+dependency's namespace and name, and the path of the module in that package,
+each separated by `/`:
+
+```pietto
+from "package:example/model/shop.pietto" import (
+    source customers,
+    source orders,
+    relationship PlacedBy,
+)
+```
+
+- Every kind crosses: `type`, `enum`, `shape`, `source`, `table`, `query`,
+  `def` and `relationship`. An importer sees every export of every module of
+  a direct dependency, re-exports included, under the rules of
+  [Modules](#modules).
+- Only a dependency that the importer's own package declares is a target. A
+  dependency of a dependency is not, but the direct dependency may re-export
+  its declarations. A package that two packages declare (a diamond) is
+  refused: where the root and a package it depends on both need a third, only
+  that package declares it and re-exports what the root needs.
+- A target is never a project-relative path: in the root above,
+  `"deps/model/shop.pietto"` is PIE-S2701, although it names that file. When
+  two direct dependencies spell one target, which happens only when a
+  namespace or name contains `/`, it is PIE-S2701 naming each candidate;
+  Pietto never picks one.
+- Elsewhere a `package:` string is an ordinary target: in a
+  `schema_version = 2` project it is an ordinary project-relative path,
+  PIE-S2701 unless a selected source has that path, and in a single file a
+  warning like any import (PIE-S2708).
 
 ### What is checked
 
@@ -376,12 +470,13 @@ relative to its directory, as its manifest lists it.
   `unnest`, which a package module refuses (PIE-S2801), as explain does. An
   error in any module fails `check --project`.
 - A module's path is its package's directory, `/` and its path in the
-  package, or that path alone in a package at `.`, such as
-  `deps/model/shop.pietto` for the module `shop.pietto` of a package at
-  `deps/model`. `inputs[].path` and diagnostic locations use it, and moving a
+  package, or that path alone in a package at `.`, so the layout above has
+  `deps/model/shop.pietto`, `deps/model/types.pietto` and `queries.pietto`, in
+  that order. `inputs[].path` and diagnostic locations use it, and moving a
   dependency's directory moves them, as moving a file does in a
-  `schema_version = 2` project. A message prints an import target as
-  written.
+  `schema_version = 2` project. A message prints an import target as written and names a module
+  to import from as the importing module spells it, such as
+  `package:example/model/shop.pietto` in a hint for `queries.pietto`.
 - Before it parses a module, the check verifies every package against its pin
   and builds the package graph. A failure there is a project error with no
   inputs (exit 2) at a project-relative path, and the text of an error in a
@@ -499,13 +594,24 @@ statements are read only in a `schema_version = 2` project and in the package
 modules of a `schema_version = 4` one: a LEGACY_FLAT project check refuses
 each one, and a single-file command warns at each one (PIE-S2708).
 
+In a package-root project the modules of every package are checked as one set
+of explicit modules, each keyed by its project-relative path. A module's
+target is the path of a module of its own package, relative to the package
+directory, or `package:NAMESPACE/NAME/PATH` for a module of a package that its
+package declares in `[[dependencies]]`; each package keeps its own module
+namespace, so two packages' `shop.pietto` never meet, and a target is never
+read as a project-relative path
+([Imports across packages](#imports-across-packages)). PIE-S2701's
+suggestions there are only targets the importing module can write.
+
 The target module must export the requested declarations, with the kind they
 are exported as; a module may re-export an imported declaration, and such
 re-exports chain through any number of modules. Kinds are `type`, `enum`,
 `shape`, `source`, `table`, `query`, `def` and `relationship` in an
-EXPLICIT_MODULES project; `constraint` and `derive` declarations are not
-importable or exportable. Through `0.2.4` a package module refused each
-`def` or `relationship` item (PIE-S2707).
+EXPLICIT_MODULES project, and across packages in a package-root project;
+`constraint` and `derive` declarations are not importable or exportable.
+Through `0.2.4` a package module refused each `def` or `relationship` item
+(PIE-S2707).
 A relationship call uses the exact declared shapes and actual row occurrences,
 including identities reached through imported shape/source aliases. A table or
 query row binds by its output columns, as in a single file, also one imported
@@ -601,9 +707,11 @@ The local load plan uses iterative declaration-order DFS and emits successful
 packages in postorder, including the root as the final entry. Exact duplicate
 occurrences remain separate edges. Cycles, conflicting identities/releases/
 digests/physical roots, and diamonds produce private blocker evidence without
-selecting a winner; Slice 9 owns their final diagnostic product. Every loaded
-package remains an independent compilation island, so equal package-local
-module paths are never flattened or merged.
+selecting a winner; Slice 9 owns their final diagnostic product. Each loaded
+package keeps its own module namespace, and equal package-local module paths
+are never flattened or merged; a module imports from another package only
+through a direct dependency
+([Compiling a package-root project](#compiling-a-package-root-project)).
 
 The seventh private boundary converts existing load-plan blockers into ordered,
 canonical rejection diagnostics without re-running traversal or filesystem

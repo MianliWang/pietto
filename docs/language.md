@@ -381,8 +381,11 @@ imports/exports, set operations, DISTINCT, relation blocks (`let name:`), query
 header parameters, typed VALUES, `generate_series`, and the existing `exists`,
 `scalar` and `in` relation reads within their documented scopes. Project SQL
 emission selects one table or query, one dialect and an emission contract.
-LEGACY_FLAT and PACKAGE_ROOT keep their existing narrower availability; modern
-spelling does not widen those project modes. Single-file commands refuse the
+LEGACY_FLAT and PACKAGE_ROOT `explain --project` keep their existing narrower
+availability; modern spelling does not widen those project modes. A
+package-root project's `check --project` checks
+package modules as explicit modules, except `collect` and `unnest`
+(PIE-S2801). Single-file commands refuse the
 project-only forms with an ERROR: PIE-S2334 for DISTINCT and set operations
 (at the FROM or JOIN for a set-operation input), PIE-S2345 to PIE-S2352 for
 relation lets, header parameters, VALUES bodies, relation reads, `capture`
@@ -1839,8 +1842,9 @@ proof; PIE-S2340 rejects a hidden representative. Unsupported visible-field
 equivalence emits PIE-S2339 ERROR in all check modes, with no successful quotient.
 
 Named DISTINCT outputs compose through imports/reexports, replay and supported
-JOIN inputs. Single-file/LEGACY_FLAT/PACKAGE_ROOT, Project Explain and old IR/SQL
-keep their existing availability boundaries. Private combined DISTINCT IR
+JOIN inputs, across packages in a package-root project too. Single-file/LEGACY_FLAT,
+Project Explain (PACKAGE_ROOT included) and old IR/SQL keep their existing
+availability boundaries. Private combined DISTINCT IR
 retains the exact visible comparison, quotient origin and ORDER/type proofs
 for independent verification and inspection, and project SQL emission
 (`emit-sql --project`) emits it as `SELECT DISTINCT`.
@@ -2735,11 +2739,14 @@ from semantic analysis; LEGACY_FLAT and EXPLICIT_MODULES project checks, project
 diagnostics, alongside other files' parse errors.
 Single-file/LEGACY_FLAT/PACKAGE_ROOT retain their existing availability
 boundaries: relation lets, entry-query header parameters, `exists`, `scalar` and
-`in` reads and every later family become available only for EXPLICIT_MODULES.
+`in` reads and every later family become available only for EXPLICIT_MODULES,
+which includes the package modules that `check --project` compiles in a
+package-root project.
 PACKAGE_ROOT `explain --project` does not read relation bodies, so a package
 module using these forms can be explained; that does not make its relations
 available. The nested-relation spellings below are the exception: a package
-module that uses them is refused with PIE-S2801.
+module that uses them is refused with PIE-S2801, by `explain --project` and
+`check --project` alike.
 
 ### Nested relations: `collect` and `unnest`
 
@@ -4457,10 +4464,13 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
   item that fails, or a def import along an import cycle (PIE-S2703), stops
   the check before semantic analysis, as a def error does. `def *` and a
   `constraint` or `derive` item are PIE-P1000. A LEGACY_FLAT project check
-  refuses every def with PIE-S2379, and a PACKAGE_ROOT package module refuses
-  each def or relationship item with PIE-S2707. PACKAGE_ROOT
+  refuses every def with PIE-S2379. In a package-root project,
+  `check --project` checks package modules as explicit modules, so a
+  def crosses into another package by these rules
+  through a `package:` import target
+  ([Modules and relationships](#modules-and-relationships)). PACKAGE_ROOT
   `explain --project` does not check defs, so a package module with a def can
-  be explained; that does not make the def available.
+  be explained without being checked.
 - Signature: each parameter and the result have exactly one of the types
   `Bool`, `Int`, `Float`, `Decimal`, `Text`, `Date`, `Timestamp` or `UUID`,
   without type arguments, bare when the value is never None and with
@@ -6963,6 +6973,20 @@ meant (relative to the importing file, with another letter case or a
 different separator, or without `.pietto`), the message names it. A source
 that `[sources]` excludes is not selected, so no module can import it.
 
+In a package-root project (`schema_version = 4`), compiled by
+`check --project`, a module imports from its own
+package by the path of a module of that package relative to the package
+directory, as its manifest lists it, and from a package that its package
+declares in `[[dependencies]]` by `package:`, that dependency's namespace and
+name, and the module's path in it, each separated by `/`:
+`from "package:example/model/shop.pietto" import def large, relationship PlacedBy`.
+Every kind crosses. A dependency of a dependency, the importing package itself
+and a project-relative path are PIE-S2701, as is a target that two direct
+dependencies spell (a namespace or name containing `/`), whose message names
+each candidate; none is ever chosen. The message suggests only targets the
+importing module can write. Elsewhere `package:` starts an ordinary path. See
+[Compiling a package-root project](project-package.md#compiling-a-package-root-project).
+
 The admitted kinds are `type`, `enum`, `shape`, `source`, `table`, `query`,
 `def` and `relationship`. An import must name the kind that the target exports: `shape customers` for an
 exported `source customers` is PIE-S2705, which names the exported kind.
@@ -7002,8 +7026,10 @@ another import binding is PIE-S2706 (`; import relationship OrderCustomer as
 relationship import. A binding named like a built-in function, `Float`,
 `Text` or `concat` included, is PIE-S2398. A def or relationship import or
 export item that fails, or one along an import cycle (PIE-S2703), stops the
-check before semantic analysis. A PACKAGE_ROOT package module refuses each
-def or relationship item with PIE-S2707.
+check before semantic analysis. In a package-root project a def or
+relationship crosses packages by the same rules; through `0.2.4` a
+PACKAGE_ROOT package module refused each def or relationship item with
+PIE-S2707.
 Their validation and callable-resolution errors use PIE-S2604. Old endpoint
 metadata, source-bound one-line relationships and VIA paths are legacy forms:
 the modern public parser refuses them, and `migrate` requests manual identity

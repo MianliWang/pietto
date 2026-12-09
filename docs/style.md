@@ -1087,6 +1087,11 @@ Not this:
   `def pos as p` (PIE-S2706).
 - `import def pos as concat` (also `Float`, `Text`, `round`): a def cannot take
   a built-in name (PIE-S2398).
+- `from "deps/model/a.pietto" import def pos` in a package-root project,
+  for a module of another package: write the target as the importer's package
+  spells it, `"package:example/model/a.pietto"` for a module of a direct
+  dependency (PIE-S2701; see
+  [Compiling a package-root project](project-package.md#compiling-a-package-root-project)).
 - calling `pos` without importing it: PIE-S2103 names the export and import to
   write.
 - `a.pos(x)`: import `pos` and call `pos(x)` (PIE-S2103 says so).

@@ -3,7 +3,9 @@
 A relationship is bound by the same exports and imports as every other
 declaration, before any call is bound; its body and parameter shapes are
 checked once, in the module that declares it, and a call in an importer binds
-its rows as a call of a local relationship does.
+its rows as a call of a local relationship does. In a package-root project the
+same holds across packages, through a `package:NAMESPACE/NAME/PATH` target:
+each row binds by the declaring package's declarations.
 """
 
 from __future__ import annotations
@@ -12,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from _pietto_project_check import _check
+from _pietto_project_check import _check, _check_packages, _package
+from _pietto_project_package import _TreePackage
 
 SHAPES = (
     "shape Order:\n"
@@ -540,3 +543,250 @@ def test_a_call_that_no_import_can_bind_is_told_to_declare_it_in_its_module(
     expected: list[tuple[str, str, int, int, str]],
 ) -> None:
     assert _check(tmp_path, capsys, files) == expected
+
+
+MODEL = "deps/model"
+MODEL_TARGET = "package:example/model/a.pietto"
+PACKAGE_IMPORT = IMPORT.replace('"a.pietto"', f'"{MODEL_TARGET}"')
+# The target grew by this many characters, so every item after it moved right.
+SHIFT = len(MODEL_TARGET) - len("a.pietto")
+TIERED = (
+    MODELS.replace("export shape Order,", "export enum Tier, shape Order,")
+    .replace("shape Order:", "enum Tier: gold, silver\nshape Order:", 1)
+    .replace("    status: Text | None\n", "    status: Text | None\n    tier: Tier\n")
+)
+
+
+def _model(files: dict[str, str]) -> _TreePackage:
+    return _package(MODEL, "model", files)
+
+
+def _root(files: dict[str, str], dependency: str = MODEL) -> _TreePackage:
+    return _package(".", "app", files, (dependency,))
+
+
+def _rows(head: str, select: str = "id, status") -> str:
+    """``head``, then a query of ``buyers``' rows (or another relation of
+    ``head``) joined through ``OrderCustomer``."""
+
+    return head + (
+        "query active:\n"
+        "    from buyers\n"
+        f"    select {select}\n"
+        "query q:\n"
+        "    from orders\n"
+        "    let buyer = active\n"
+        "    left join buyer on OrderCustomer(orders, buyer)\n"
+        "    select order_id = orders.id, customer_id = buyer.id\n"
+    )
+
+
+def _tiered(enum: str) -> str:
+    """A root module whose ``buyers`` have a ``tier`` of ``enum``'s Tier."""
+
+    return _rows(
+        PACKAGE_IMPORT
+        + enum
+        + "shape Buyer:\n    id: Int\n    status: Text | None\n    tier: Tier\n"
+        'source buyers: Buyer = postgres.table("shop.buyers")\n',
+        "id, status, tier",
+    )
+
+
+@pytest.mark.parametrize(
+    "packages",
+    (
+        (_model({"a.pietto": MODELS}), _root({"b.pietto": PACKAGE_IMPORT + _query()})),
+        # A query row binds by its columns.
+        (
+            _model({"a.pietto": MODELS}),
+            _root(
+                {
+                    "b.pietto": _rows(PACKAGE_IMPORT).replace(
+                        "from buyers", "from customers"
+                    )
+                }
+            ),
+        ),
+        # And a table row.
+        (
+            _model({"a.pietto": MODELS}),
+            _root(
+                {
+                    "b.pietto": _rows(PACKAGE_IMPORT)
+                    .replace("from buyers", "from customers")
+                    .replace("query active:", "table active:")
+                }
+            ),
+        ),
+        # An enum column binds the field of the enum it is declared with.
+        (
+            _model({"a.pietto": TIERED}),
+            _root({"b.pietto": _tiered(f'from "{MODEL_TARGET}" import enum Tier\n')}),
+        ),
+        # A re-export through a middle package, renamed on the way.
+        (
+            _model({"a.pietto": MODELS}),
+            _package(
+                "deps/mid",
+                "mid",
+                {
+                    "m.pietto": f'from "{MODEL_TARGET}" import relationship '
+                    "OrderCustomer as Buys, source orders, source customers\n"
+                    "export relationship Buys, source orders, source customers\n"
+                },
+                (MODEL,),
+            ),
+            _root(
+                {
+                    "b.pietto": 'from "package:example/mid/m.pietto" import source '
+                    "orders, source customers, relationship Buys\n" + _query("Buys")
+                },
+                "deps/mid",
+            ),
+        ),
+        # Each package's `shop.pietto` keeps its own relationship and shapes.
+        (
+            _model({"shop.pietto": MODELS}),
+            _root(
+                {
+                    "shop.pietto": "export relationship OrderCustomer\n"
+                    + SHAPES
+                    + DECLARED,
+                    "b.pietto": 'from "shop.pietto" import relationship OrderCustomer '
+                    "as Local\n"
+                    + PACKAGE_IMPORT.replace("/a.pietto", "/shop.pietto")
+                    + _query(),
+                }
+            ),
+        ),
+    ),
+    ids=("source-rows", "query-rows", "table-rows", "enum", "re-export", "two-shops"),
+)
+def test_a_relationship_crosses_packages_by_its_package_target(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    packages: tuple[_TreePackage, ...],
+) -> None:
+    assert _check_packages(tmp_path, capsys, *packages) == []
+
+
+@pytest.mark.parametrize(
+    ("models", "importer", "expected"),
+    (
+        # A source of the importer's own `Order` has another shape identity.
+        (
+            MODELS,
+            PACKAGE_IMPORT
+            + "shape Order:\n    id: Int\n    customer_id: Int\n"
+            + 'source own: Order = postgres.table("own")\n'
+            + "query q:\n"
+            + "    from own\n"
+            + "    let buyer = customers\n"
+            + "    left join buyer on OrderCustomer(own, buyer)\n"
+            + "    select:\n"
+            + "        id = own.id\n",
+            (
+                9,
+                38,
+                "Relationship OrderCustomer parameter order requires declared "
+                "shape Order; the actual row has a different shape identity",
+            ),
+        ),
+        (
+            MODELS,
+            _rows(PACKAGE_IMPORT, "id, status = customers.id").replace(
+                "from buyers", "from customers"
+            ),
+            (
+                8,
+                46,
+                "Unavailable row argument for relationship OrderCustomer "
+                "parameter customer: column status is Int, field status is "
+                "Text | None",
+            ),
+        ),
+        # The importer's own `Tier` is another enum.
+        (
+            TIERED,
+            _tiered("enum Tier: gold, silver\n"),
+            (
+                14,
+                46,
+                "Unavailable row argument for relationship OrderCustomer "
+                'parameter customer: column tier is Tier from "b.pietto", field '
+                'tier is Tier from "deps/model/a.pietto"',
+            ),
+        ),
+    ),
+    ids=("own-shape", "query-column", "own-enum"),
+)
+def test_a_row_binds_by_the_declarations_of_the_relationships_package(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    models: str,
+    importer: str,
+    expected: tuple[int, int, str],
+) -> None:
+    assert _check_packages(
+        tmp_path, capsys, _model({"a.pietto": models}), _root({"b.pietto": importer})
+    ) == [("PIE-S2604", "b.pietto", *expected)]
+
+
+@pytest.mark.parametrize(
+    ("importer", "expected"),
+    (
+        (
+            PACKAGE_IMPORT
+            + "def OrderCustomer(x: Int, y: Int) -> Bool:\n    return x == y\n",
+            [("PIE-S2706", 1, 70 + SHIFT, COLLISION + HINT)],
+        ),
+        (
+            f'from "{MODEL_TARGET}" import source orders, source customers\n'
+            f'from "{MODEL_TARGET}" import relationship OrderCustomer as concat, '
+            "relationship OrderCustomer as round\n",
+            [
+                (
+                    "PIE-S2398",
+                    2,
+                    column + SHIFT,
+                    f"Import binding {name} has the name of a built-in function; a "
+                    "relationship cannot shadow one",
+                )
+                for column, name in ((24, "concat"), (62, "round"))
+            ],
+        ),
+        (
+            f'from "{MODEL_TARGET}" import source orders, source customers\n'
+            f'from "{MODEL_TARGET}" import def OrderCustomer\n',
+            [
+                (
+                    "PIE-S2705",
+                    2,
+                    28 + SHIFT,
+                    "Imported declaration has another kind: def OrderCustomer from "
+                    f'"{MODEL_TARGET}" is a relationship; write relationship '
+                    "OrderCustomer",
+                )
+            ],
+        ),
+    ),
+    ids=("collision", "builtin", "kind"),
+)
+def test_each_failed_cross_package_relationship_import_is_reported_at_its_item(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    importer: str,
+    expected: list[tuple[str, int, int, str]],
+) -> None:
+    # As inside a project, a failed import stops the check before semantic
+    # analysis: the unknown field is not reported.
+    assert _check_packages(
+        tmp_path,
+        capsys,
+        _model({"a.pietto": MODELS}),
+        _root({"b.pietto": importer + _query(where="missing > 0")}),
+    ) == [
+        (code, "b.pietto", line, column, message)
+        for code, line, column, message in expected
+    ]

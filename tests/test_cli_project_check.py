@@ -1226,13 +1226,6 @@ _PACKAGE_QUERIES = (
     "query ids:\n    from rows\n    select:\n        id\n"
 )
 _ROW = b"shape Row:\n    id: Int\n"
-# The root reads its own source (a `package:` import opens with the next
-# slice, PC5).
-_OWN_QUERIES = (
-    "shape Row:\n    id: Int\n\n"
-    'source rows: Row = postgres.table("rows")\n\n'
-    "query ids:\n    from rows\n    select:\n        id\n"
-)
 
 
 def _package_check(
@@ -1268,7 +1261,7 @@ def _model_tree(
 def test_project_check_compiles_a_package_root_as_its_package_tree(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    root = _model_tree(tmp_path / "project", queries=_OWN_QUERIES)
+    root = _model_tree(tmp_path / "project")
 
     json_code, document, text_code, out, err = _package_check(root, capsys)
 

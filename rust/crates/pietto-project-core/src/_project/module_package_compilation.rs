@@ -114,18 +114,72 @@ impl ProjectPackageCompilation {
             .map(|(asset, _)| asset.clone())
     }
 
-    /// Fail closed until PC5: no `package:` target resolves.
-    fn resolve_package(&self, _importer_package: usize, _rest: &str) -> TargetResolution {
-        TargetResolution::Unresolved(UnresolvedTarget::NotADirectDependency)
+    /// PC5 (PC.02 (1)): `rest` is `NAMESPACE/NAME/R` for a direct dependency D of the importer's
+    /// package and R an asset of D. Each dependency counts once however many edges declare it;
+    /// the only candidate resolves, several are ambiguous (a namespace or name with `/`), and
+    /// none (a transitive or unknown package, the importer's own, or R no asset) is no direct
+    /// dependency.
+    fn resolve_package(&self, importer_package: usize, rest: &str) -> TargetResolution {
+        let mut found: Vec<(usize, &Arc<ProjectModuleIdentity>)> = Vec::new();
+        for &dependency in &self.packages[importer_package].dependencies {
+            if found.iter().any(|(seen, _)| *seen == dependency) {
+                continue;
+            }
+            let package = &self.packages[dependency];
+            let module = rest
+                .strip_prefix(&format!("{}/{}/", package.namespace, package.name))
+                .and_then(|asset| package.assets.get(asset));
+            if let Some(module) = module {
+                found.push((dependency, module));
+            }
+        }
+        match found.as_slice() {
+            [] => TargetResolution::Unresolved(UnresolvedTarget::NotADirectDependency),
+            [(_, module)] => TargetResolution::Resolved(Arc::clone(module)),
+            _ => TargetResolution::Unresolved(UnresolvedTarget::Ambiguous(
+                found
+                    .iter()
+                    .map(|(dependency, _)| self.packages[*dependency].coordinate_text())
+                    .collect(),
+            )),
+        }
     }
 
-    /// Fail closed until PC5: no module of another package is spellable.
+    /// PC5: `package:NAMESPACE/NAME/R` for a module of a direct dependency, unless that spelling
+    /// is ambiguous; nothing for any other package.
     fn spell_dependency(
         &self,
-        _importer_package: usize,
-        _exporter_package: usize,
-        _exporter: &str,
+        importer_package: usize,
+        exporter_package: usize,
+        exporter: &str,
     ) -> Option<String> {
-        None
+        if !self.packages[importer_package]
+            .dependencies
+            .contains(&exporter_package)
+        {
+            return None;
+        }
+        let package = &self.packages[exporter_package];
+        let asset = self.spell_own(exporter_package, exporter)?;
+        let rest = format!("{}/{}/{asset}", package.namespace, package.name);
+        matches!(
+            self.resolve_package(importer_package, &rest),
+            TargetResolution::Resolved(_)
+        )
+        .then(|| format!("{PACKAGE_SCHEME}{rest}"))
+    }
+}
+
+impl ProjectCompiledPackage {
+    /// The coordinate as an ambiguity names it: each part quoted, since a namespace or name may
+    /// hold `/`.
+    fn coordinate_text(&self) -> String {
+        let repr = |text: &str| pyvalue::repr::repr_str(&pyvalue::PyStr::from(text));
+        format!(
+            "namespace={}, name={}, version={}",
+            repr(&self.namespace),
+            repr(&self.name),
+            repr(&self.version)
+        )
     }
 }

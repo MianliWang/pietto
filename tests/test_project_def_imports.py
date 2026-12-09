@@ -3,7 +3,9 @@
 A def is bound by the same exports and imports as every other declaration,
 before any call is inlined; its body and signature are
 checked once, in the module that declares it, and a call inlines there as a
-call of a local def does.
+call of a local def does. In a package-root project the same holds across
+packages: a `package:NAMESPACE/NAME/PATH` target names a module of a direct
+dependency, and no other spelling, package or candidate is ever taken.
 """
 
 from __future__ import annotations
@@ -12,7 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from _pietto_project_check import _check
+from _pietto_project_check import _check, _check_packages, _package
+from _pietto_project_package import _TreePackage
+import pietto.cli as cli
 
 SOURCE = (
     "shape Row:\n"
@@ -520,3 +524,356 @@ def test_a_local_def_never_collides_with_an_import_of_another_kind(
         if stopped
         else []
     )
+
+
+MODEL = "deps/model"
+MODEL_TARGET = "package:example/model/a.pietto"
+CROSS_IMPORT = f'from "{MODEL_TARGET}" import def pos, source rows\n'
+
+
+def _root(files: dict[str, str], *dependencies: str) -> _TreePackage:
+    return _package(".", "app", files, dependencies or (MODEL,))
+
+
+@pytest.mark.parametrize(
+    "packages",
+    (
+        (
+            _package(MODEL, "model", {"a.pietto": DEFS}),
+            _root({"b.pietto": CROSS_IMPORT + _query("pos(amount)")}),
+        ),
+        # Two edges to one package are one candidate.
+        (
+            _package(MODEL, "model", {"a.pietto": DEFS}),
+            _root({"b.pietto": CROSS_IMPORT + _query("pos(amount)")}, MODEL, MODEL),
+        ),
+        # A re-export through a middle package, renamed on the way.
+        (
+            _package(MODEL, "model", {"a.pietto": DEFS}),
+            _package(
+                "deps/mid",
+                "mid",
+                {
+                    "m.pietto": f'from "{MODEL_TARGET}" import def pos as positive, '
+                    "source rows\nexport def positive, source rows\n"
+                },
+                (MODEL,),
+            ),
+            _root(
+                {
+                    "b.pietto": 'from "package:example/mid/m.pietto" import def positive, '
+                    "source rows\n" + _query("positive(amount)")
+                },
+                "deps/mid",
+            ),
+        ),
+        # Each package's `shop.pietto` keeps its own def: the root's takes Text.
+        (
+            _package(MODEL, "model", {"shop.pietto": DEFS}),
+            _root(
+                {
+                    "shop.pietto": 'export def pos\ndef pos(x: Text) -> Bool:\n    return x == "a"\n',
+                    "b.pietto": 'from "shop.pietto" import def pos as text_pos\n'
+                    'from "package:example/model/shop.pietto" import def pos, source rows\n'
+                    + _query('pos(amount) and text_pos("a")'),
+                }
+            ),
+        ),
+    ),
+    ids=("direct", "duplicate-edges", "re-export", "two-shops"),
+)
+def test_a_def_crosses_packages_by_its_package_target(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    packages: tuple[_TreePackage, ...],
+) -> None:
+    assert _check_packages(tmp_path, capsys, *packages) == []
+
+
+def test_every_kind_crosses_packages(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The relationship's own owner crosses the eighth kind.
+    model = (
+        "export type Amount, enum Tier, shape Row, source rows, table big, "
+        "query small, def pos\n"
+        "type Amount = Int\nenum Tier: gold, silver\n"
+        "shape Row:\n    id: Int\n    amount: Amount\n    tier: Tier\n"
+        'source rows: Row = postgres.table("rows")\n'
+        "def pos(x: Int) -> Bool:\n    return x > 0\n"
+        "table big:\n    from rows\n    where amount > 10\n    select:\n        id\n"
+        "query small:\n    from rows\n    where amount < 10\n    select:\n        id\n"
+    )
+    importer = (
+        f'from "{MODEL_TARGET}" import type Amount, enum Tier, shape Row, '
+        "source rows, table big, query small, def pos\n"
+        "shape Mine:\n    id: Int\n    amount: Amount\n    tier: Tier\n"
+        'source mine: Mine = postgres.table("mine")\n'
+        'source theirs: Row = postgres.table("theirs")\n'
+        + _query("pos(amount)")
+        + "query from_big:\n    from big\n    select:\n        id\n"
+        "query from_small:\n    from small\n    select:\n        id\n"
+        "query mine_rows:\n    from mine\n    select:\n        id\n        tier\n"
+        "query their_rows:\n    from theirs\n    select:\n        id\n"
+    )
+    assert (
+        _check_packages(
+            tmp_path,
+            capsys,
+            _package(MODEL, "model", {"a.pietto": model}),
+            _root({"b.pietto": importer}),
+        )
+        == []
+    )
+
+
+def test_two_dependencies_exporting_one_name_are_ambiguous(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The schema-2 case above across two package edges: no winner.
+    other = "export def pos\ndef pos(x: Int) -> Bool:\n    return x > 1\n"
+    importer = (
+        CROSS_IMPORT
+        + 'from "package:example/other/c.pietto" import def pos\n'
+        + _query("pos(amount)")
+    )
+    assert _check_packages(
+        tmp_path,
+        capsys,
+        _package(MODEL, "model", {"a.pietto": DEFS}),
+        _package("deps/other", "other", {"c.pietto": other}),
+        _root({"b.pietto": importer}, MODEL, "deps/other"),
+    ) == [
+        (
+            "PIE-S2706",
+            "b.pietto",
+            1,
+            28 + len(MODEL_TARGET) - len("a.pietto"),
+            "Import binding name is ambiguous: pos; import def pos as <name>",
+        )
+    ]
+
+
+def test_each_failed_cross_package_def_import_is_reported_at_its_item_and_none_wins(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The schema-2 case above across a package edge: each row is that case's,
+    # its message naming the package target.
+    importer = (
+        f'from "{MODEL_TARGET}" import (\n'
+        "    def helper,\n"
+        "    def pos,\n"
+        "    def pos as concat,\n"
+        "    def pos as Float,\n"
+        "    def pos as round,\n"
+        "    def pos as rel,\n"
+        "    source rows,\n"
+        ")\n"
+        "constraint pos(x: Int) -> Bool:\n    return x > 2\n"
+        "relationship rel(a: Row, b: Row): a.id == b.id\n" + _query("missing > 0")
+    )
+    collision = "Import binding collides with a local declaration"
+    assert _check_packages(
+        tmp_path,
+        capsys,
+        _package(MODEL, "model", {"a.pietto": DEFS}),
+        _root({"b.pietto": importer}),
+    ) == [
+        (
+            "PIE-S2705",
+            "b.pietto",
+            2,
+            9,
+            "Imported declaration is private or not exported: def helper from "
+            f'"{MODEL_TARGET}"',
+        ),
+        ("PIE-S2706", "b.pietto", 3, 9, f"{collision}: pos; import def pos as <name>"),
+        ("PIE-S2706", "b.pietto", 7, 16, f"{collision}: rel; import def pos as <name>"),
+        *(
+            (
+                "PIE-S2398",
+                "b.pietto",
+                line,
+                5,
+                f"Import binding {name} has the name of a built-in function; a def "
+                "cannot shadow one",
+            )
+            for line, name in ((4, "concat"), (5, "Float"), (6, "round"))
+        ),
+    ]
+
+
+_SPELLING = (
+    "An import path is the path of a module in the importing package, or "
+    "package:NAMESPACE/NAME/PATH for a module of a direct dependency, with / "
+    "separators"
+)
+
+
+@pytest.mark.parametrize(
+    ("target", "suggestion"),
+    (
+        # A dependency of a dependency, the importer's own package and a
+        # project-relative path name no module, although each file exists.
+        (MODEL_TARGET, None),
+        ("package:example/app/b.pietto", None),
+        ("deps/mid/m.pietto", None),
+        ("package:example/mid/b.pietto", None),
+        # No part is normalized, case-folded or completed.
+        ("package:", None),
+        ("package:/", None),
+        ("package:example/mid", None),
+        ("package:example/mid/", None),
+        ("package:/example/mid/m.pietto", None),
+        ("package:example/mid/M.pietto", "package:example/mid/m.pietto"),
+        ("package:Example/mid/m.pietto", "package:example/mid/m.pietto"),
+        ("package:example/mid/m", "package:example/mid/m.pietto"),
+        ("package:example/mid/./m.pietto", "package:example/mid/m.pietto"),
+        ("package:example/mid/../mid/m.pietto", "package:example/mid/m.pietto"),
+        ("package:example\\mid\\m.pietto", "package:example/mid/m.pietto"),
+        ("package:example/mid/m.pietto/", "package:example/mid/m.pietto"),
+        ("package:example//mid/m.pietto", "package:example/mid/m.pietto"),
+        ("m.pietto", "package:example/mid/m.pietto"),
+        ("./m.pietto", "package:example/mid/m.pietto"),
+    ),
+)
+def test_a_package_target_names_a_module_of_a_direct_dependency_only(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+    suggestion: str | None,
+) -> None:
+    # The root declares mid twice; mid depends on model and re-exports its def.
+    written = target.replace("\\", "\\\\")
+    message = f'Unresolved module import target: "{written}"'
+    if suggestion is not None:
+        message += f'; did you mean "{suggestion}"? {_SPELLING}'
+    assert _check_packages(
+        tmp_path,
+        capsys,
+        _package(MODEL, "model", {"a.pietto": DEFS}),
+        _package(
+            "deps/mid",
+            "mid",
+            {"m.pietto": CROSS_IMPORT + "export def pos, source rows\n"},
+            (MODEL,),
+        ),
+        _root(
+            {
+                "b.pietto": f'from "{written}" import def pos, source rows\n'
+                + _query("pos(amount)")
+            },
+            "deps/mid",
+            "deps/mid",
+        ),
+    ) == [("PIE-S2701", "b.pietto", 1, 6, message)]
+
+
+def test_a_package_target_two_dependencies_spell_binds_neither(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # namespace a/b, name c and namespace a, name b/c both spell package:a/b/c/.
+    target = "package:a/b/c/x.pietto"
+    assert _check_packages(
+        tmp_path,
+        capsys,
+        _package("deps/one", "c", {"x.pietto": DEFS}, namespace="a/b"),
+        _package("deps/two", "b/c", {"x.pietto": DEFS}, namespace="a"),
+        _root(
+            {
+                "b.pietto": f'from "{target}" import def pos, source rows\n'
+                + _query("pos(amount)")
+            },
+            "deps/one",
+            "deps/two",
+        ),
+    ) == [
+        (
+            "PIE-S2701",
+            "b.pietto",
+            1,
+            6,
+            f'Unresolved module import target: "{target}"; more than one direct '
+            "dependency has that module: namespace='a/b', name='c', "
+            "version='1.0.0' and namespace='a', name='b/c', version='1.0.0'",
+        )
+    ]
+
+
+def test_a_def_imported_from_a_cycle_inside_a_package_is_blocked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Package edges cannot form a cycle, so a module cycle lies inside one
+    # package; it is named by project-relative paths.
+    first = (
+        DEFS.replace(
+            "export def pos, source rows", "export def pos, source rows, shape Row"
+        )
+        + 'from "c2.pietto" import shape Other\n'
+    )
+    second = (
+        'from "c1.pietto" import shape Row\nexport shape Other\n'
+        "shape Other:\n    id: Int\n"
+    )
+    assert _check_packages(
+        tmp_path,
+        capsys,
+        _package(MODEL, "model", {"c1.pietto": first, "c2.pietto": second}),
+        _root(
+            {
+                "b.pietto": 'from "package:example/model/c1.pietto" import def pos, '
+                "source rows\n" + _query("pos(amount)")
+            }
+        ),
+    ) == [
+        (
+            "PIE-S2703",
+            "deps/model/c2.pietto",
+            1,
+            6,
+            "Module import cycle detected: deps/model/c1.pietto -> "
+            "deps/model/c2.pietto -> deps/model/c1.pietto",
+        )
+    ]
+
+
+def test_a_def_error_in_a_dependency_fails_the_root_once_at_the_def(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _check_packages(
+        tmp_path,
+        capsys,
+        _package(
+            MODEL,
+            "model",
+            {"a.pietto": DEFS.replace("return x > 0", "return x + True")},
+        ),
+        _root({"b.pietto": CROSS_IMPORT + _query("pos(amount)")}),
+    ) == [
+        (
+            "PIE-S2105",
+            "deps/model/a.pietto",
+            7,
+            12,
+            "Invalid operands for operator +: expected numeric operands",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        CROSS_IMPORT,
+        f'from "{MODEL_TARGET}" import (\n    def pos,\n    source rows,\n)\n',
+    ),
+)
+def test_fmt_keeps_a_package_target_as_written(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str
+) -> None:
+    formatted = text + "\n" + _query("pos(amount)")
+    path = tmp_path / "b.pietto"
+    path.write_text(text + _query("pos(amount)"))
+    assert cli.main(["fmt", str(path)]) == 0
+    assert capsys.readouterr().out == formatted
+    path.write_text(formatted)
+    assert cli.main(["fmt", "--check", str(path)]) == 0

@@ -41,7 +41,9 @@ use crate::_project::module_exports::{
     ProjectModuleExportIssueStatus as ExportStatus, ProjectModuleExportSurface,
     ProjectModuleExportSurfaceSet,
 };
-use crate::_project::module_package_compilation::ProjectPackageCompilation;
+use crate::_project::module_package_compilation::{
+    ProjectPackageCompilation, TargetResolution, UnresolvedTarget,
+};
 use crate::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
 use crate::py::ProjectDeclarationOccurrenceOrProjectImportedExportCandidate as ResolvedFrom;
 
@@ -1473,18 +1475,39 @@ pub fn _diagnostic_fact_from_graph_issue(
             let request = &issue.requests[0];
             let primary = request_location(request, owner);
             let candidates = _unresolved_target_candidates(ast, request, module_paths, compilation);
+            let target = authored_target(ast, request);
             let mut message = PyStr::from(format!(
                 "Unresolved module import target: {}",
-                _copyable_target(authored_target(ast, request))
+                _copyable_target(target)
             ));
+            // PC5: an ambiguous `package:` target names every candidate, none chosen.
+            if let Some(TargetResolution::Unresolved(UnresolvedTarget::Ambiguous(coordinates))) =
+                compilation
+                    .zip(owner.as_str())
+                    .map(|(compilation, owner)| compilation.resolve(owner, target))
+            {
+                message = pycat!(
+                    message,
+                    "; more than one direct dependency has that module: ",
+                    coordinates.join(" and ")
+                );
+            }
             if !candidates.is_empty() {
                 let spelled: Vec<PyStr> = candidates.iter().map(_copyable_path).collect();
+                let tail = if compilation.is_some() {
+                    "An import path is the path of a module in the importing package, or \
+                     package:NAMESPACE/NAME/PATH for a module of a direct dependency, with / \
+                     separators"
+                } else {
+                    "An import path is the project-root-relative path of a selected source, with \
+                     / separators"
+                };
                 message = pycat!(
                     message,
                     "; did you mean ",
                     PyStr::join(" or ", &spelled),
-                    "? An import path is the project-root-relative path of a selected source, \
-                     with / separators"
+                    "? ",
+                    tail
                 );
             }
             (
