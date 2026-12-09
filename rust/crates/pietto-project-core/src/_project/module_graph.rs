@@ -2460,59 +2460,6 @@ pub fn import_hints(
     hinted
 }
 
-/// py: `_project/module_graph.py:2279`
-pub fn module_item_refusals(
-    ast: &pietto_ast::ast_nodes::Ast,
-    script: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::Script>,
-) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
-    let mut refusals = Vec::new();
-    for statement in &ast.get(script).module_statements {
-        let items: Vec<(ModuleDeclarationKind, &str, &Span)> = match *statement {
-            ModuleStatement::ImportStatement(id) => ast
-                .get(id)
-                .items
-                .iter()
-                .map(|item| {
-                    let item = ast.get(*item);
-                    (
-                        item.declaration_kind,
-                        item.exported_name.as_str(),
-                        &item.span,
-                    )
-                })
-                .collect(),
-            ModuleStatement::ExportStatement(id) => ast
-                .get(id)
-                .items
-                .iter()
-                .map(|item| {
-                    let item = ast.get(*item);
-                    (item.declaration_kind, item.local_name.as_str(), &item.span)
-                })
-                .collect(),
-        };
-        for (kind, name, span) in items {
-            if matches!(
-                kind,
-                ModuleDeclarationKind::Def | ModuleDeclarationKind::Relationship
-            ) {
-                let mut refusal = Diagnostic::new(
-                    "PIE-S2707",
-                    Severity::Error,
-                    format!("Unsupported module item: {} {name}", kind.value()),
-                    _location(span, &PyStr::new()),
-                    None,
-                );
-                refusal.suggestion = Some(PyStr::from(
-                    "Package modules do not support def/relationship imports yet.",
-                ));
-                refusals.push(Arc::new(refusal));
-            }
-        }
-    }
-    refusals
-}
-
 /// py: `_project/module_graph.py:2301`
 pub fn _callable_import_hint(
     ast: &Ast,

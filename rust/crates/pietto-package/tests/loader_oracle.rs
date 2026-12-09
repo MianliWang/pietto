@@ -190,6 +190,12 @@ fn unlock(path: &Path) {
     }
 }
 
+/// Rows kept as the oracle's output that the native loader must no longer match. `items` (PC1,
+/// F4): 0.2.3 refused each def or relationship item of a package module (PIE-S2707); package
+/// compilation accepts them (PC.01), as `package_modules_import_and_export_defs_and_relationships`
+/// shows.
+const REGISTERED_DIFFERENCES: &[&str] = &["items"];
+
 #[test]
 fn loader_matches_the_oracle() {
     let data = std::fs::read_to_string(concat!(
@@ -243,11 +249,18 @@ fn loader_matches_the_oracle() {
             }
         };
         cells += 1;
-        if located != *get(&line, "located") || result != *get(&line, "result") {
+        let equal = located == *get(&line, "located") && result == *get(&line, "result");
+        let registered = REGISTERED_DIFFERENCES.contains(&s(get(&line, "name")).as_str());
+        if equal == registered {
             failures += 1;
             eprintln!(
-                "case {}\n want {} {}\n got  {} {}",
+                "case {}{}\n want {} {}\n got  {} {}",
                 dump(get(&line, "name")),
+                if registered {
+                    " (registered difference)"
+                } else {
+                    ""
+                },
                 dump(get(&line, "located")),
                 dump(get(&line, "result")),
                 dump(&located),
@@ -257,6 +270,63 @@ fn loader_matches_the_oracle() {
         unlock(&case);
         std::fs::remove_dir_all(&case).unwrap();
     }
-    eprintln!("loader: {} / {cells} cells equal", cells - failures);
+    eprintln!(
+        "loader: {} / {cells} cells as expected ({} registered differences)",
+        cells - failures,
+        REGISTERED_DIFFERENCES.len()
+    );
     assert_eq!(failures, 0);
+}
+
+#[test]
+fn package_modules_import_and_export_defs_and_relationships() {
+    let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("loader-items");
+    let _ = std::fs::remove_dir_all(&scratch);
+    let package = scratch.join("pkg");
+    std::fs::create_dir_all(&package).unwrap();
+    let manifest =
+        b"schema_version = 1\nnamespace = \"example\"\nname = \"demo\"\nversion = \"1.0.0\"\n\n\
+        [[assets]]\nkind = \"module_source\"\npath = \"geo.pietto\"\n\n\
+        [[assets]]\nkind = \"module_source\"\npath = \"main.pietto\"\n";
+    let geo: &[u8] = b"export (\n    def positive,\n    relationship Near)\n\
+        shape Station:\n    id: Int\n\
+        def positive(x: Int) -> Bool:\n    return x > 0\n\
+        relationship Near(a: Station, b: Station):\n    a.id == b.id\n";
+    let main: &[u8] = b"from \"geo.pietto\" import def positive as p, relationship Near\n\
+        export (\n    def p,\n    relationship Near)\n";
+    std::fs::write(package.join("pietto-package.toml"), manifest).unwrap();
+    std::fs::write(package.join("geo.pietto"), geo).unwrap();
+    std::fs::write(package.join("main.pietto"), main).unwrap();
+    let sha256 = pietto_package::_project::package_loader::_compute_package_content_sha256(
+        manifest,
+        &[("geo.pietto", geo), ("main.pietto", main)],
+    );
+    let activation = Arc::new(ProjectRootPackageActivation {
+        path: "pkg".to_owned(),
+        namespace: "example".to_owned(),
+        name: "demo".to_owned(),
+        version: "1.0.0".to_owned(),
+        sha256: sha256.clone(),
+    });
+    let pinned = Arc::new(_pin_project_root(&std::fs::canonicalize(&scratch).unwrap()).unwrap());
+    let location = _locate_root_package(&pinned, &activation);
+    let result = _load_root_package(location.located_root.as_ref().unwrap(), 997);
+
+    assert!(result.ok(), "{result:#?}");
+    assert!(result.errors.is_empty() && result.diagnostics.is_empty());
+    let loaded = result.loaded_package.unwrap();
+    assert_eq!(loaded.content_digest, sha256);
+    let modules: Vec<(&str, usize)> = loaded
+        .modules
+        .iter()
+        .map(|m| {
+            let script = m.nodes.0.get(m.script);
+            (
+                m.identity.path.as_str().unwrap(),
+                script.module_statements.len(),
+            )
+        })
+        .collect();
+    assert_eq!(modules, [("geo.pietto", 1), ("main.pietto", 2)]);
+    std::fs::remove_dir_all(&scratch).unwrap();
 }

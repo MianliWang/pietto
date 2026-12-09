@@ -1,14 +1,11 @@
 //! `module_graph` readers that need no module carrier, against the oracle:
 //!
 //! ```text
-//! PIETTO_AST_DUMPS=<dump_ast.py OUT_DIR> PIETTO_MGRAPH_HANDMADE=<HANDMADE_OUT> \
-//! PIETTO_MGRAPH_FACTS=<dump_mgraph.py OUT.jsonl> PIETTO_MGRAPH_UNITS=<UNITS.jsonl> \
-//!     cargo test -p pietto-project-core --test mgraph
+//! PIETTO_MGRAPH_UNITS=<UNITS.jsonl> cargo test -p pietto-project-core --test mgraph
 //! ```
 
 use crate::common;
 
-use pietto_ast::ast_nodes::Script;
 use pietto_project_core::_project::model::ProjectSymbolKind;
 use pietto_project_core::_project::module_graph as mg;
 use pyvalue::PyStr;
@@ -31,43 +28,6 @@ fn field<'v>(value: &'v Value, name: &str) -> &'v Value {
         .find(|(key, _)| matches!(key, Key::Str(key) if key.as_str() == Some(name)))
         .expect(name)
         .1
-}
-
-#[test]
-fn corpus_module_item_refusals() {
-    let expected = common::expected("PIETTO_MGRAPH_FACTS", "mgraph.jsonl.zst");
-    let needles = ["\"ImportStatement\"", "\"ExportStatement\""];
-    let (mut total, mut with_facts, mut failures) = (0, 0, Vec::new());
-    for (name, ast, root) in common::sources(
-        "PIETTO_MGRAPH_HANDMADE",
-        "mgraph-handmade.pack.zst",
-        &needles,
-    ) {
-        let Some(script) = root.and_then(|root| ast.cast::<Script>(root)) else {
-            continue;
-        };
-        let mut found: Vec<String> = mg::module_item_refusals(&ast, script)
-            .iter()
-            .enumerate()
-            .map(|(index, diagnostic)| format!("D{index:04} {}", diagnostic.repr()))
-            .collect();
-        found.sort();
-        total += 1;
-        with_facts += usize::from(!found.is_empty());
-        let want = expected.get(&name).cloned().unwrap_or_default();
-        if found != want {
-            failures.push(format!(
-                "{name}:\n{}",
-                common::first_difference(&found, &want)
-            ));
-        }
-    }
-    println!(
-        "{} of {total} sources agree ({with_facts} with facts)",
-        total - failures.len()
-    );
-    assert_eq!(with_facts, expected.len());
-    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]

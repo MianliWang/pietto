@@ -1087,8 +1087,6 @@ Not this:
   `def pos as p` (PIE-S2706).
 - `import def pos as concat` (also `Float`, `Text`, `round`): a def cannot take
   a built-in name (PIE-S2398).
-- a def or relationship item in a package module: package modules do not
-  support them yet (PIE-S2707).
 - calling `pos` without importing it: PIE-S2103 names the export and import to
   write.
 - `a.pos(x)`: import `pos` and call `pos(x)` (PIE-S2103 says so).

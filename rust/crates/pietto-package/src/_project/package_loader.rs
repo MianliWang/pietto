@@ -23,7 +23,6 @@ use pietto_project_base::_project::path_trust::{
 };
 use pietto_project_core::_project::model::{ProjectDiscoveryError, ProjectDiscoveryErrorKind};
 use pietto_project_core::_project::module_carrier::ProjectModuleIdentity;
-use pietto_project_core::_project::module_graph::module_item_refusals;
 #[cfg(not(feature = "forge-hooks"))]
 use pietto_syntax::parser_api;
 use sha2::{Digest, Sha256};
@@ -441,7 +440,6 @@ pub fn _load_package_content(
         // outside any EXPLICIT_MODULES project (D71.05).
         let nodes = parse_result.nodes;
         diagnostics.extend(nested_relation_syntax_diagnostics(&nodes, script));
-        diagnostics.extend(module_item_refusals(&nodes, script));
         module_contents.push(Arc::new(_PackageModuleContent {
             asset: Arc::clone(asset),
             identity: Arc::new(

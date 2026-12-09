@@ -7,6 +7,7 @@ from typing import Any, cast
 
 import pytest
 
+from _pietto_project_package import _TreePackage, _write_package_tree
 import pietto.cli as cli
 
 
@@ -467,3 +468,22 @@ def test_a_configuration_that_fails_before_dispatch_keeps_the_v1_document(
     assert document["format"] == "pietto.project-explain.v1"
     assert document["payload"] is None
     assert [item["code"] for item in document["diagnostics"]] == ["config_schema"]
+
+
+def test_package_root_explain_accepts_def_and_relationship_items(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # PC1: a package module's def and relationship import and export items no
+    # longer refuse explain --project (0.2.3: PIE-S2707 for each).
+    items = b'from "other.pietto" import def pos as p\nexport (\n    relationship R)\n'
+    _write_package_tree(
+        tmp_path,
+        _TreePackage("deps/dependency", "dependency", (("main.pietto", SOURCE),)),
+        _TreePackage(".", "root", (("main.pietto", items),), ("deps/dependency",)),
+    )
+
+    assert cli.main(["explain", "--project", str(tmp_path), "--format", "json"]) == 0
+    captured = capsys.readouterr()
+    document = json.loads(captured.out)
+    assert document["ok"] is True and document["diagnostics"] == []
+    assert captured.err == ""

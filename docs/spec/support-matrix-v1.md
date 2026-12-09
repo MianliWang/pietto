@@ -38,6 +38,9 @@ Each cell also says which release carries it:
 - **from 0.2.4**: `0.2.4`, the first release of the native build, is the
   first release that carries the cell as this page states it; until it is
   published the cell describes `main`.
+- **from 0.2.5**: `0.2.5`, the first release of package compilation, is
+  the first release that carries the cell as this page states it; until it
+  is published the cell describes `main`.
 - **no release yet**: no release carries the cell, and none is named to
   carry it yet; the cell says what it waits for.
 
@@ -208,7 +211,7 @@ contract page governs.
 | Grouping extensions (ROLLUP, CUBE, GROUPING SETS) | all | *no spelling*: `group by rollup(...)` is `PIE-P1000` | [Aggregates and grouping](../language.md#aggregates-and-grouping) |
 | Automatic fan-out repair or reaggregation | all | an aggregate that may read rows a JOIN repeats is refused: `PIE-S2333` in projects, or `PIE-S2381` after `PIE-S2312` in a project relation that mixes an aggregate with another projection without GROUP BY; `PIE-S2381` in single files; `count()`, `min`, `max` and `count_distinct` are never refused | [Aggregates and grouping](../language.md#aggregates-and-grouping), [diagnostics](diagnostics.md#semantic-diagnostics) |
 | A public aggregate state | all | *no spelling*: an aggregate gives its finished value only, and an aggregate inside another is check `PIE-S2311` | [Aggregates and grouping](../language.md#aggregates-and-grouping), [Deferred subjects](../roadmap.md#deferred-subjects) |
-| A `def` or `relationship` item in a PACKAGE_ROOT module | all | `explain --project` `PIE-S2707` at each `def` or `relationship` import or export item (exit 1); `check --project` refuses schema 3 and 4 with `config_schema` | [Inline functions](../language.md#inline-functions-def) |
+| A `def` or `relationship` item in a PACKAGE_ROOT module beyond `explain --project` | all | from 0.2.5: `check --project` and `emit-sql --project` refuse schema 3 and 4 with `config_schema` | [Explaining a package-root project](../project-package.md#explaining-a-package-root-project) |
 | A built-in table function other than `generate_series(Int, Int, Int)`, and a user-written table function | all | check `PIE-S2373` in projects; a single file refuses every table function with `PIE-S2352` | [Relation blocks](../language.md#relation-blocks-and-relation-references) |
 | `generate_series(Int, Int, Int)` | MySQL, DuckDB and SQLite projects | MySQL BLOCKED `PIE-B1003` `table_function_not_admitted_on_target`; DuckDB and SQLite BLOCKED `PIE-B1003` `duckdb_relation_shape_not_admitted` or `sqlite_relation_shape_not_admitted`, beside the details that the statement's shape draws, such as `duckdb_source_count_not_admitted` or `sqlite_source_count_not_admitted` when it is the only input | [Relation blocks](../language.md#relation-blocks-and-relation-references), [DuckDB compile refusals](duckdb-arrow-route-v1.md#compile-refusals), [SQLite compile refusals](sqlite-project-v1.md#compile-refusals) |
 | A PostgreSQL extension function, such as `similarity` | all | check `PIE-S2103` `Unknown function` | [diagnostics](diagnostics.md#semantic-diagnostics) |

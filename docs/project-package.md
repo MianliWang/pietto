@@ -433,8 +433,8 @@ are exported as; a module may re-export an imported declaration, and such
 re-exports chain through any number of modules. Kinds are `type`, `enum`,
 `shape`, `source`, `table`, `query`, `def` and `relationship` in an
 EXPLICIT_MODULES project; `constraint` and `derive` declarations are not
-importable or exportable. A package module refuses each `def` or
-`relationship` item (PIE-S2707).
+importable or exportable. Through `0.2.4` a package module refused each
+`def` or `relationship` item (PIE-S2707).
 A relationship call uses the exact declared shapes and actual row occurrences,
 including identities reached through imported shape/source aliases. A table or
 query row binds by its output columns, as in a single file, also one imported
