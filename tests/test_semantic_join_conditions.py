@@ -420,8 +420,8 @@ def test_package_root_boundary_precedes_condition_analysis(tmp_path: Path) -> No
     result = run("check", "--project", str(tmp_path), "--format", "json")
     assert result.code != 0
     assert (
-        "package-root project is read by check --project and explain --project"
-        in (result.out + result.err).decode()
+        "package-root project is read by check --project, emit-sql --project"
+        " and explain --project" in (result.out + result.err).decode()
     )
     assert "PIE-S23" not in result.text
 

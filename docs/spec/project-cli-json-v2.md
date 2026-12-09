@@ -211,12 +211,12 @@ objects are the ones below. A configuration that does not load, and schema
 versions 1 and 3, get the Project Explain Artifact v1 failure, which reports
 `config_schema` at `pietto.toml` for schema versions 1 and 3. Readers branch
 on `format` first. `check --project` reads schema versions 1, 2 and 4, and
-`emit-sql --project` reads schema version 2; see
+`emit-sql --project` reads schema versions 2 and 4; see
 [Schema compatibility](../project-package.md#schema-compatibility) and
 [Explaining a package-root project](../project-package.md#explaining-a-package-root-project).
 On a `schema_version = 4` package root (from `0.2.5`)
-`check --project` compiles the whole package tree as explicit modules, with
-no new member: `inputs` lists every module of every package once, by its
+both commands compile the whole package tree as explicit modules, with no new
+member: `inputs` lists every module of every package once, by its
 project-relative path (the package directory, `/`, its asset path), in that
 path's code-point order, and every diagnostic and related location uses that
 path. When the package tree cannot be loaded, the check reports the
@@ -1108,7 +1108,7 @@ The planned v2 project kinds are:
 | `output_write` | Atomic project output write or replacement fails, or the output file is read-only or belongs to another user |
 | `emission_contract_read` | Project `emit-sql` only: the `--emission-contract` file cannot be read safely, because its path is not a normalized project-relative path, or it escapes the root, is a symbolic link, is not a regular file, is absent, exceeds 1 MiB, or changes while it is read; `path` is null for a path that is not valid UTF-8 |
 | `emission_contract_schema` | Project `emit-sql` only: the contract is not valid UTF-8 JSON of the contract schema, or its target family differs from `--dialect` |
-| `emission_selector` | Project `emit-sql` only: no declaration or more than one matches `--module`, `--kind` and `--name`; a selector inside the contract has an empty `module` or `name` or a `kind` other than `source` (the path names that key), matches no source or several, or repeats another source description's; a source's field has an ordinal that is not a unique integer from 0 to its last field, or a name other than its shape field's at that ordinal; or a premise's `scope` names no expression site of its source |
+| `emission_selector` | Project `emit-sql` only: no declaration or more than one matches `--module`, `--kind` and `--name`, or, on a `schema_version = 4` package root, `--module` names a module of a dependency package; a selector inside the contract has an empty `module` or `name` or a `kind` other than `source` (the path names that key), matches no source or several, or repeats another source description's; a source's field has an ordinal that is not a unique integer from 0 to its last field, or a name other than its shape field's at that ordinal; or a premise's `scope` names no expression site of its source |
 
 The design retains `output_path` and `output_write` rather than introducing a
 less precise `project_output` umbrella kind.

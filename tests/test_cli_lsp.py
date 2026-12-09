@@ -365,8 +365,9 @@ def test_a_package_root_that_check_compiles_is_still_refused_by_the_server(
                     "source": "pietto",
                     "message": "project error: config_schema: check --project reads"
                     " schema_version 1, 2 or 4 projects and emit-sql --project"
-                    " schema_version 2 ones; this schema_version 4 package-root"
-                    " project is read by check --project and explain --project.",
+                    " schema_version 2 or 4 ones; this schema_version 4 package-root"
+                    " project is read by check --project, emit-sql --project and"
+                    " explain --project.",
                 }
             ],
         }

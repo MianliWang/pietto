@@ -383,7 +383,7 @@ header parameters, typed VALUES, `generate_series`, and the existing `exists`,
 emission selects one table or query, one dialect and an emission contract.
 LEGACY_FLAT and PACKAGE_ROOT `explain --project` keep their existing narrower
 availability; modern spelling does not widen those project modes. A
-package-root project's `check --project` checks
+package-root project's `check --project` and `emit-sql --project` check
 package modules as explicit modules, except `collect` and `unnest`
 (PIE-S2801). Single-file commands refuse the
 project-only forms with an ERROR: PIE-S2334 for DISTINCT and set operations
@@ -2740,13 +2740,13 @@ diagnostics, alongside other files' parse errors.
 Single-file/LEGACY_FLAT/PACKAGE_ROOT retain their existing availability
 boundaries: relation lets, entry-query header parameters, `exists`, `scalar` and
 `in` reads and every later family become available only for EXPLICIT_MODULES,
-which includes the package modules that `check --project` compiles in a
-package-root project.
+which includes the package modules that `check --project` and
+`emit-sql --project` compile in a package-root project.
 PACKAGE_ROOT `explain --project` does not read relation bodies, so a package
 module using these forms can be explained; that does not make its relations
 available. The nested-relation spellings below are the exception: a package
-module that uses them is refused with PIE-S2801, by `explain --project` and
-`check --project` alike.
+module that uses them is refused with PIE-S2801, by `explain --project`,
+`check --project` and `emit-sql --project` alike.
 
 ### Nested relations: `collect` and `unnest`
 
@@ -4465,8 +4465,8 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
   the check before semantic analysis, as a def error does. `def *` and a
   `constraint` or `derive` item are PIE-P1000. A LEGACY_FLAT project check
   refuses every def with PIE-S2379. In a package-root project,
-  `check --project` checks package modules as explicit modules, so a
-  def crosses into another package by these rules
+  `check --project` and `emit-sql --project` check package modules as
+  explicit modules, so a def crosses into another package by these rules
   through a `package:` import target
   ([Modules and relationships](#modules-and-relationships)). PACKAGE_ROOT
   `explain --project` does not check defs, so a package module with a def can
@@ -6974,7 +6974,7 @@ different separator, or without `.pietto`), the message names it. A source
 that `[sources]` excludes is not selected, so no module can import it.
 
 In a package-root project (`schema_version = 4`), compiled by
-`check --project`, a module imports from its own
+`check --project` and `emit-sql --project`, a module imports from its own
 package by the path of a module of that package relative to the package
 directory, as its manifest lists it, and from a package that its package
 declares in `[[dependencies]]` by `package:`, that dependency's namespace and

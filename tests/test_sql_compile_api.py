@@ -25,6 +25,7 @@ import _pietto_sql_emission as probe
 import _pietto_sql_sqlite as sqlite
 from pietto import cli, compiler, execution
 from pietto.compiler import SqlEmission, compile_all_sql, compile_sql
+import _pietto_project_package as package_tree
 
 TARGETS = ("postgres", "mysql")
 POLICIES = {"preserve_literals": "preserve", "bind_safe_literals": "bind-safe"}
@@ -83,6 +84,50 @@ def same(emission: SqlEmission, argv: list[str]) -> dict[str, Any]:
     document = json.loads(emission.document)
     assert emission.status == document["status"] and code == EXITS[emission.status]
     return document
+
+
+@pytest.mark.parametrize("dialect", ("postgres", "mysql", "duckdb", "sqlite"))
+def test_a_package_root_is_compiled_as_the_command_compiles_it(
+    tmp_path: Path, dialect: str
+) -> None:
+    """PC6: a schema-4 root is compiled with its whole package tree. Its
+    package at mount ``.`` keeps each module's path, so each document equals
+    the one of the schema-2 project with the same modules, the dependency's
+    at its K; the dependency emits nothing."""
+    if dialect == "duckdb":
+        root = duckdb.write(
+            tmp_path / dialect, duckdb.filtered(">="), duckdb.contract()
+        )
+    elif dialect == "sqlite":
+        root = sqlite.write(tmp_path / dialect, sqlite.PROJECTION, sqlite.contract())
+    else:
+        root, _ = project(tmp_path, dialect)
+    dependency = package_tree._TreePackage("deps/model", "model")
+    for asset, content in dependency.assets:
+        (root / dependency.path).mkdir(parents=True, exist_ok=True)
+        (root / dependency.path / asset).write_bytes(content)
+    (root / "pietto.toml").write_bytes(
+        b'schema_version = 2\n[sources]\ninclude = ["*.pietto", "deps/model/*.pietto"]\n'
+    )
+    values = single(dialect, kind="query" if dialect == "duckdb" else "table")
+    batch = {"dialect": dialect, "emission_contract": "contract.json"}
+    expected = compile_sql(root, **values), compile_all_sql(root, **batch)
+    assert [emission.status for emission in expected] == ["VERIFIED", "VERIFIED"]
+    package_tree._write_package_tree(
+        root,
+        dependency,
+        package_tree._TreePackage(
+            ".",
+            "shop",
+            assets=(("main.pietto", (root / "main.pietto").read_bytes()),),
+            dependencies=("deps/model",),
+        ),
+    )
+    emission = compile_sql(root, **values)
+    same(emission, space_argv(root, values, batch=False))
+    everything = compile_all_sql(root, **batch)
+    same(everything, space_argv(root, batch, batch=True))
+    assert (emission, everything) == expected
 
 
 @pytest.mark.parametrize("target", TARGETS)

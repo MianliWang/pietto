@@ -200,8 +200,8 @@ const REGISTERED_TEXTS: &[(&str, &str)] = &[
          schema_version 2 ones; this schema_version 3 package-root project is read by explain \
          --project once converted to schema_version 4.",
         "check --project reads schema_version 1, 2 or 4 projects and emit-sql --project \
-         schema_version 2 ones; this schema_version 3 package-root project is read by check \
-         --project and explain --project once converted to schema_version 4.",
+         schema_version 2 or 4 ones; this schema_version 3 package-root project is read by check \
+         --project, emit-sql --project and explain --project once converted to schema_version 4.",
     ),
     (
         "fmt --project needs schema_version = 2 (explicit modules); this project uses \

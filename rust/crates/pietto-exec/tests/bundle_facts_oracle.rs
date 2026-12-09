@@ -91,7 +91,7 @@ fn stages(line: &Value) -> Vec<(&'static str, Value, Value)> {
     let want = |key: &str| get(line, key).cloned().unwrap_or(Value::Null);
     let supported = compatibility_of(line);
     let mut out = Vec::new();
-    let (outcome, main_emits) = emit_live(
+    let (outcome, main_emits, _) = emit_live(
         &pyvalue::PyStr::from(&field("id")),
         &pyvalue::PyStr::from(&field("module")),
         &field("kind"),

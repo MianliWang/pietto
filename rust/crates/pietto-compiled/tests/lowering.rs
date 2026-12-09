@@ -368,7 +368,7 @@ fn a_compiled_inspection_refuses_a_project_plan_scope() {
     .expect("a compiled inspection");
     let directory =
         std::path::PathBuf::from(format!("{manifest}/tests/fixtures/retained/any-postgres"));
-    let (outcome, _) = pietto_emit::_project::project_sql_emission_cli::emit_project_as_main(
+    let (outcome, ..) = pietto_emit::_project::project_sql_emission_cli::emit_project_as_main(
         &pyvalue::os::fsdecode(directory.as_os_str()),
         &"main.pietto".into(),
         "query",

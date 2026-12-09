@@ -93,7 +93,7 @@ Each project command reads only some schema versions:
 | `1` legacy-flat | `[sources]` | yes | no | no | no |
 | `2` explicit modules | `[sources]` | yes | yes | yes: [relation columns](#listing-relation-columns) | yes |
 | `3` package root | `[package]` | no | no | no; convert it to `4` | no |
-| `4` package root | `[package]`, `[capability_environment]` | yes: [every package](#compiling-a-package-root-project) | no | yes: [the package graph](#explaining-a-package-root-project) | no |
+| `4` package root | `[package]`, `[capability_environment]` | yes: [every package](#compiling-a-package-root-project) | yes: the root package's tables and queries | yes: [the package graph](#explaining-a-package-root-project) | no |
 
 A command given another version fails with `config_schema`.
 Schema 3 and 4 select no source files, so `[sources]` is rejected there; they
@@ -155,8 +155,8 @@ nested past 450 levels in any selected file, leaves only the project model's
 diagnostics, without PIE-S2006, as a project is not held to that bound. The
 diagnostics that a check mode selects (PIE-S2303 for a source without a shape,
 and PIE-S2304) are not reported, as project commands take no check mode. `emit-sql --project` and the forms that only explicit modules
-admit need `schema_version = 2`, or for `check --project` also `4`, where a
-package module still refuses `collect` and `unnest` (PIE-S2801,
+admit need `schema_version = 2` or `4`, where a package module still refuses
+`collect` and `unnest` (PIE-S2801,
 [Compiling a package-root project](#compiling-a-package-root-project)).
 
 A legacy-flat project checks no JOIN and no `any(...)` of the current syntax.
@@ -358,11 +358,12 @@ the content does not match the pin, for example because of a stale pin.
 
 ## Compiling a package-root project
 
-`check --project` compiles a `schema_version = 4` project: the root package
-and every package it depends on are checked as one set of explicit modules,
-and a module may import from a package that its own package declares in
-`[[dependencies]]`. Through `0.2.4` it refused schema 4 with `config_schema`;
-`0.2.5`, which opened package compilation, reads it.
+`check --project`, `emit-sql --project`, `pietto.compiler.compile_sql` and
+`compile_all_sql` compile a `schema_version = 4` project: the root package and
+every package it depends on are checked as one set of explicit modules, and a
+module may import from a package that its own package declares in
+`[[dependencies]]`. Through `0.2.4` these commands refused schema 4 with
+`config_schema`; `0.2.5`, which opened package compilation, reads it.
 `explain --project` keeps its own document
 ([Explaining a package-root project](#explaining-a-package-root-project)): it
 reports the package graph and parses the modules without checking them.
@@ -468,13 +469,15 @@ from "package:example/model/shop.pietto" import (
 - The whole tree, all or nothing: every module of every package, imported or
   not, with the forms of an explicit-module project, except `collect` and
   `unnest`, which a package module refuses (PIE-S2801), as explain does. An
-  error in any module fails `check --project`.
+  error in any module fails `check --project` and makes
+  `emit-sql --project` BLOCKED.
 - A module's path is its package's directory, `/` and its path in the
   package, or that path alone in a package at `.`, so the layout above has
   `deps/model/shop.pietto`, `deps/model/types.pietto` and `queries.pietto`, in
-  that order. `inputs[].path` and diagnostic locations use it, and moving a
-  dependency's directory moves them, as moving a file does in a
-  `schema_version = 2` project. A message prints an import target as written and names a module
+  that order. `inputs[].path`, diagnostic locations, `--module` and the
+  `module` values of an emission contract use it, and moving a dependency's
+  directory moves them, as moving a file does in a `schema_version = 2`
+  project. A message prints an import target as written and names a module
   to import from as the importing module spells it, such as
   `package:example/model/shop.pietto` in a hint for `queries.pietto`.
 - Before it parses a module, the check verifies every package against its pin
@@ -514,6 +517,24 @@ from "package:example/model/shop.pietto" import (
 - `[capability_environment]` is read as configuration only: portability stays
   explain's, and an extension function still fails with PIE-S2103.
 
+### What is emitted
+
+- `emit-sql --project` emits the root package's tables and queries
+  ([Project SQL emission](#project-sql-emission)). `--all` covers them in
+  project authority order, `--module` naming a module of a dependency fails
+  as `emission_selector`, and a contract's `sources[].module` names a source's
+  module by its path, such as `deps/model/shop.pietto`. `--output` refuses to
+  write over a package manifest or module. `compile_sql` and
+  `compile_all_sql` return the command's bytes.
+- The SQL is the SQL that the same modules emit in a `schema_version = 2`
+  project at the same root, with each target written as that module's path.
+- `pietto.execution.compile_query` of a VERIFIED query raises
+  `RequestRejected` `PIE-R1004` with the detail `PACKAGE_ROOT_ENTRY` before
+  it builds a template: a query of a package-root project does not become an
+  execution yet, so it has no bundle, saved job or relay. Any other outcome
+  fails as for an explicit-module project, a BLOCKED query with
+  `CompileRejected` and the command's document.
+
 ### What stays refused
 
 - `schema_version = 3` (`config_schema`; convert it to `4`);
@@ -523,10 +544,16 @@ from "package:example/model/shop.pietto" import (
   `pietto fmt FILE`: formatting a module of a package that a manifest pins
   by `sha256` changes its digest, so update that pin after formatting;
 - `collect` and `unnest` in a package module (PIE-S2801);
-- `emit-sql --project`, `compile_sql` and `compile_all_sql` (`config_schema`),
-  so execution, bundles and saved jobs too;
+- emitting a dependency's tables and queries;
+- execution, bundles and saved jobs (`PIE-R1004` `PACKAGE_ROOT_ENTRY`);
 - a command that computes pins, remote packages, version ranges and lockfiles
   ([roadmap](roadmap.md#package-compilation-pc)).
+
+### Usability
+
+| Spelling | Canonical form | Works with | Errors | Discoverability |
+| --- | --- | --- | --- | --- |
+| `from "package:example/model/shop.pietto" import def large, relationship PlacedBy` in a module of a package-root project | As written; `pietto fmt` keeps the string byte for byte | `check --project`, `emit-sql --project`, `compile_sql` and `compile_all_sql` on `schema_version = 4` | A target that names no module of a direct dependency, or that two dependencies spell: PIE-S2701; an export that is missing or of another kind: PIE-S2705; a name bound twice: PIE-S2706 | This section, [Modules](#modules), the PIE-S2701 row of the [diagnostics](spec/diagnostics.md#semantic-diagnostics) and the release notes |
 
 ## Trusted source identity
 
@@ -801,9 +828,24 @@ explicit-module project (`schema_version = 2`) into the `pietto.sql-emission.v1`
 `models/queries.pietto`; when nothing matches, the error lists the project's
 modules, or the declarations of that kind in the module.
 The emission contract is a normalized project-relative JSON file read once through the
-same pinned-root trust rules as project sources; legacy-flat and package-root projects are
-rejected as `config_schema`. See the [README example](../README.md#project-sql-emission)
+same pinned-root trust rules as project sources; legacy-flat projects and
+`schema_version = 3` package roots are rejected as `config_schema`. See the
+[README example](../README.md#project-sql-emission)
 and the [Slice13 contract](spec/phase66-slice13-project-emit-sql-cli-explicit-contract-atomic-output-v1.md).
+
+A package-root project (`schema_version = 4`) is compiled with its whole
+package tree, as `check --project` checks it
+([Compiling a package-root project](#compiling-a-package-root-project)), and
+each module is named by its project-relative path. It is all or nothing: a
+package of the tree that does not load, with the error `check --project`
+reports, makes the emission INPUT_REJECTED, and an error in any module
+BLOCKED. Only the root package's tables and queries are emitted: `--module`
+names a module of the root package, a module of a dependency package is
+refused as `emission_selector`, and `--all` covers the root package's tables
+and queries in project authority order. A contract's `sources[].module` names
+any module by its project-relative path, a dependency's too. `--output` that
+names any package's manifest, the root's included, is refused as `output_path`,
+as one that names the configuration, a source or the contract is.
 
 `--output FILE` writes the JSON artifact in either `--format`: with
 `--format text`, the readable presentation goes to stdout and the file still

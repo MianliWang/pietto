@@ -173,7 +173,7 @@ fn test_mysql_r2_of_a_form_that_0111_compiled_does_not_change() {
         // `main` (pairing closed) emits it byte for byte as compile_query recorded it.
         let root = replay.roots[0].to_str().expect("UTF-8");
         let p = |text: &str| pyvalue::PyStr::from(text);
-        let (outcome, _) = closed(|| {
+        let (outcome, ..) = closed(|| {
             emit_live(
                 &p(root),
                 &p("main.pietto"),

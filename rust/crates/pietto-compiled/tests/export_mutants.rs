@@ -89,7 +89,7 @@ fn export_refusals_match_the_oracle() {
             .find(|(name, _)| *name == policy)
             .expect("policy")
             .1;
-        let (outcome, _) = emit_project_as_main(
+        let (outcome, ..) = emit_project_as_main(
             &pyvalue::PyStr::from(&id),
             &pyvalue::PyStr::from(&text(get(&line, "module"))),
             &text(get(&line, "kind")),

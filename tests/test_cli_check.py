@@ -45,12 +45,19 @@ def test_check_missing_file_returns_file_error(
     ("command", "schema", "other", "arguments"),
     [
         (["check"], 2, 3, ""),
-        # A schema-4 package root is checked as its package tree.
+        # A schema-4 package root is checked and emitted as its package tree.
         (["check"], 4, 3, ""),
         (
             ["emit-sql", "--dialect", "postgres"],
             2,
             1,
+            " --module FILE --kind KIND --name NAME --dialect DIALECT"
+            " --emission-contract FILE",
+        ),
+        (
+            ["emit-sql", "--dialect", "postgres"],
+            4,
+            3,
             " --module FILE --kind KIND --name NAME --dialect DIALECT"
             " --emission-contract FILE",
         ),

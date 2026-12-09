@@ -32,11 +32,16 @@ use pietto_ast::ast_nodes::{Ast, Id, Script};
 use pietto_diag::errors::Diagnostic;
 use pietto_plan::_project::project_sql_plan::build_project_sql_plan;
 use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
-use pietto_project::_project::check::_parse_only;
+use pietto_project::_project::check::{_parse_only_admitted, ProjectAdmission};
 use pietto_project_base::_project::project_verification_scope::entry;
 use pietto_project_core::_project::model::build_empty_project_semantic_result_at;
-use pietto_project_core::_project::module_carrier::{ProjectCompilationMode, ProjectLogicalModule};
+use pietto_project_core::_project::module_carrier::{
+    ProjectCompilationMode, ProjectLogicalModule, ProjectModuleIdentity,
+};
 use pietto_project_core::_project::module_catalog::{ProjectDeclarationOccurrence, occ_def_name};
+use pietto_project_core::_project::module_package_compilation::{
+    ProjectCompiledPackage, ProjectPackageCompilation,
+};
 use pietto_project_core::_project::project_completed_semantics::{
     ProjectCompletedSemanticResult, ProjectConcreteCompletedSemanticResult,
     build_project_completed_semantic_result_at,
@@ -596,7 +601,7 @@ pub fn emit_project(
     policy: ProjectSQLLiteralPolicy,
     read_sources_only: bool,
 ) -> (Outcome, _Protected) {
-    let (outcome, protected, _) = _emit_selected(
+    let (outcome, protected, ..) = _emit_selected(
         project,
         module,
         kind,
@@ -611,7 +616,9 @@ pub fn emit_project(
 }
 
 /// py: `_project/project_sql_emission_cli.py:464`: `emit_project` for the public compile entry,
-/// with whether `main` emits the statement too (None unless a VERIFIED MySQL statement).
+/// with whether `main` emits the statement too (None unless a VERIFIED MySQL statement) and,
+/// native only (PC6), whether the project is a package root (false when it fails before that is
+/// known).
 pub fn emit_project_as_main(
     project: &PyStr,
     module: &PyStr,
@@ -620,11 +627,11 @@ pub fn emit_project_as_main(
     dialect: &str,
     contract: &PyStr,
     policy: ProjectSQLLiteralPolicy,
-) -> (Outcome, Option<bool>) {
-    let (outcome, _, main_emits) = _emit_selected(
+) -> (Outcome, Option<bool>, bool) {
+    let (outcome, _, main_emits, package_root) = _emit_selected(
         project, module, kind, name, dialect, contract, policy, true, true,
     );
-    (outcome, main_emits)
+    (outcome, main_emits, package_root)
 }
 
 /// `modules[owner.module_position].path`.
@@ -640,6 +647,19 @@ fn owner_name<'a>(ast: &'a Ast, owner: &ProjectDeclarationOccurrence) -> &'a str
     occ_def_name(ast, &owner.definition).expect("an owner's definition has a name")
 }
 
+/// Native only (package compilation, PC6): the dependency package `module` (a K) belongs to;
+/// `None` for a root package module, an unknown path and every project without packages.
+pub fn _dependency_package<'a>(
+    compilation: Option<&'a ProjectPackageCompilation>,
+    module: &PyStr,
+) -> Option<&'a ProjectCompiledPackage> {
+    let compilation = compilation?;
+    let key = ProjectModuleIdentity {
+        path: module.clone(),
+    };
+    Some(&compilation.packages[*compilation.module_package.get(&key)?]).filter(|p| !p.root)
+}
+
 /// py: `_project/project_sql_emission_cli.py:484`
 pub fn _emit_selected(
     project: &PyStr,
@@ -651,7 +671,7 @@ pub fn _emit_selected(
     policy: ProjectSQLLiteralPolicy,
     read_sources_only: bool,
     as_main: bool,
-) -> (Outcome, _Protected, Option<bool>) {
+) -> (Outcome, _Protected, Option<bool>, bool) {
     // This Python frame's depth: on `emit-sql --project` the console script, `main`, `_main`,
     // `_run_project_emit_sql`, `run_project_emit_sql`, `call`, `_run_project_emit_sql_single`,
     // `emit_project` and this (9); on the compile entry (`as_main`) called from a script's top
@@ -666,8 +686,9 @@ pub fn _emit_selected(
     let frames = 1000_u32.saturating_sub(at.saturating_add(3));
     let context = match _prepared(project, contract, frames) {
         Ok(context) => context,
-        Err(common) => return (Outcome::EmissionOutcome(common), vec![], None),
+        Err(common) => return (Outcome::EmissionOutcome(common), vec![], None, false),
     };
+    let package_root = context.package_compilation.is_some();
     let owners: Vec<&Arc<ProjectDeclarationOccurrence>> = context
         .owners
         .iter()
@@ -680,15 +701,30 @@ pub fn _emit_selected(
     let rejected = |message: &PyStr| {
         let error = input_error("emission_selector", message);
         let outcome = _emission_failure("INPUT_REJECTED", &context.diagnostics, &[error]);
-        (Outcome::EmissionOutcome(outcome), vec![], None)
+        (
+            Outcome::EmissionOutcome(outcome),
+            vec![],
+            None,
+            package_root,
+        )
     };
     if owners.is_empty() {
+        if let Some(package) = _dependency_package(context.package_compilation.as_deref(), module) {
+            return rejected(&pycat!(
+                module,
+                format!(
+                    " is a module of dependency package {}/{}@{}; emit-sql --project emits only the root package's tables and queries.",
+                    package.namespace, package.name, package.version
+                )
+            ));
+        }
         return rejected(&_absent_owner(
             &context.ast,
             &context.modules,
             module,
             kind,
             &context.owners,
+            context.package_compilation.as_deref(),
         ));
     }
     if owners.len() != 1 {
@@ -704,7 +740,7 @@ pub fn _emit_selected(
         read_sources_only,
     );
     if status(&outcome) != "VERIFIED" {
-        return (outcome, vec![], None);
+        return (outcome, vec![], None, package_root);
     }
     let main_emits = (as_main && dialect == "mysql").then(|| {
         // `except Exception: main_emits = False`: a raised defect is a panic here.
@@ -715,7 +751,7 @@ pub fn _emit_selected(
         }))
         .is_ok_and(|again| status(&again) == "VERIFIED")
     });
-    (outcome, context.protected.clone(), main_emits)
+    (outcome, context.protected.clone(), main_emits, package_root)
 }
 
 /// py: `_project/project_sql_emission_cli.py:549`; `ast` is the project's arena (one per call).
@@ -730,6 +766,9 @@ pub struct _EmissionContext {
     pub protected: _Protected,
     pub diagnostics: Vec<Arc<Diagnostic>>,
     pub unnamed: Vec<PyStr>,
+    /// Native only: the package tree of a schema-4 root (PC6); its root package's tables and
+    /// queries are the owners.
+    pub package_compilation: Option<Arc<ProjectPackageCompilation>>,
 }
 
 /// py: `_project/project_sql_emission_cli.py:560`
@@ -837,12 +876,14 @@ pub fn _prepare_emission_context_at(
     let mut ast = Ast::new();
     // shortcut: check_project_parse_only does not raise (Python's OSError and ValueError, which
     // this maps to project_root "Project root could not be pinned."): no Rust path fails there.
-    let parsed = _parse_only(
+    // Native only: a schema-4 root is admitted and compiles as its package tree (PC6).
+    let parsed = _parse_only_admitted(
         &mut ast,
         &pietto_project::py::StrOrPath::Path(project.to_path_buf()),
         &indexmap::IndexMap::new(),
         &std::collections::BTreeSet::new(),
         frames,
+        ProjectAdmission::PackageRoot,
     );
     let mut diagnostics = parsed.diagnostics.clone();
     let unnamed: Vec<PyStr> = parsed
@@ -909,6 +950,15 @@ pub fn _prepare_emission_context_at(
         let found = &entry.final_target_state.physical_identity;
         (entry.canonical_path.clone(), (found.device, found.inode))
     }));
+    // Native only: every package manifest of a package tree (its modules are index entries).
+    let packages = parsed.package_compilation.iter().flat_map(|c| &c.packages);
+    protected.extend(packages.map(|package| {
+        let found = &package.manifest_state.physical_identity;
+        (
+            package.manifest_canonical_path.clone(),
+            (found.device, found.inode),
+        )
+    }));
     let found = &contract_state.physical_identity;
     protected.push((contract_path, (found.device, found.inode)));
     if !parsed.ok() {
@@ -964,11 +1014,16 @@ pub fn _prepare_emission_context_at(
             .and_then(|verified| build_project_query_block_ir_analysis_bundle(&verified))
     })
     .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?;
+    let package_compilation = parsed.package_compilation.clone();
+    let modules = &completed.semantic_result.modules;
     let owners = ir
         .owners
         .iter()
         .filter(|owner| {
-            !owner.block_local() && KINDS.contains(&owner.identity.declaration_kind.value())
+            !owner.block_local()
+                && KINDS.contains(&owner.identity.declaration_kind.value())
+                && _dependency_package(package_compilation.as_deref(), module_path(modules, owner))
+                    .is_none()
         })
         .cloned()
         .collect();
@@ -982,6 +1037,7 @@ pub fn _prepare_emission_context_at(
         protected,
         diagnostics,
         unnamed,
+        package_compilation,
     }))
 }
 
@@ -1660,14 +1716,20 @@ pub fn _unnamed_path(path: &PyStr) -> Arc<InputError> {
 
 /// py: `_project/project_sql_emission_cli.py:1093`: why --module, --kind and --name select
 /// nothing, naming only project module paths and declarations, never the raw --module argument.
+/// On a package root (`compilation`, native only) the paths are the root package's modules.
 pub fn _absent_owner(
     ast: &Ast,
     modules: &[Arc<ProjectLogicalModule>],
     module: &PyStr,
     kind: &str,
     owners: &[Arc<ProjectDeclarationOccurrence>],
+    compilation: Option<&ProjectPackageCompilation>,
 ) -> PyStr {
-    let paths: Vec<&PyStr> = modules.iter().map(|current| &current.path).collect();
+    let paths: Vec<&PyStr> = modules
+        .iter()
+        .map(|current| &current.path)
+        .filter(|path| _dependency_package(compilation, path).is_none())
+        .collect();
     if !paths.contains(&module) {
         let mut message = pycat!(
             "No project module matches --module; project modules: ",

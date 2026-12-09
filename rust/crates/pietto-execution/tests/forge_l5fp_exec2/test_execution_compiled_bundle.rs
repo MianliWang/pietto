@@ -105,7 +105,7 @@ pub fn compiled(
 /// outcome's project artifact (`outcome.artifact`, an `EmissionArtifact`).
 pub fn emitted(key: &str, main: impl Fn(&str) -> String) -> Option<Arc<dyn EmissionArtifact>> {
     let (root, kind, policy) = project(key, main);
-    let (outcome, _) = emit_live(
+    let (outcome, ..) = emit_live(
         &PyStr::from(root.to_str().expect("UTF-8")),
         &PyStr::from("main.pietto"),
         &kind,

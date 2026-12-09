@@ -82,7 +82,7 @@ fn compatibility(manifest: &Path) -> Vec<Value> {
 /// The Rust payload of one case, or the failure as the oracle names it.
 fn payload(directory: &Path, dialect: &str, compatibility: Vec<Value>) -> Result<String, String> {
     let policy = ProjectSQLLiteralPolicy::PreserveLiterals;
-    let (outcome, _) = emit_project_as_main(
+    let (outcome, ..) = emit_project_as_main(
         &pyvalue::os::fsdecode(directory.as_os_str()),
         &"main.pietto".into(),
         "query",

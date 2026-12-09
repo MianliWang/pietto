@@ -53,6 +53,8 @@ mod laws_oracle;
 mod levels;
 #[path = "order_expressions.rs"]
 mod order_expressions;
+#[path = "package_owners.rs"]
+mod package_owners;
 #[path = "paired_oracle.rs"]
 mod paired_oracle;
 #[path = "premises_oracle.rs"]

@@ -8,8 +8,8 @@ module in that package, each separated by `/`. Every kind crosses (`type`,
 importer sees every export of every module of a direct dependency, re-exports
 included. Inside a package a target stays the path of a module of that
 package, relative to the package directory; it is never read as a
-project-relative path. `check --project` reads these
-targets once it compiles a package-root project; `explain --project` still
+project-relative path. `check --project` and `emit-sql --project` read these
+targets once they compile a package-root project; `explain --project` still
 only parses them. A `package:` target in a `schema_version = 2` project or a
 single file reads as it did.
 

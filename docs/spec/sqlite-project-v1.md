@@ -88,7 +88,7 @@ Each slice edits the rows it lands.
 
 | Admission | Exact limit |
 | --- | --- |
-| Project and source | An explicit-module project (`schema_version = 2`) whose statement reads exactly one source declared `source x: Shape = sqlite.table("name")`, or joins such sources. |
+| Project and source | An explicit-module project (`schema_version = 2`), or from `0.2.5` for emission a package-root project (`schema_version = 4`, [Compiling a package-root project](../project-package.md#compiling-a-package-root-project)), whose statement reads exactly one source declared `source x: Shape = sqlite.table("name")`, or joins such sources. |
 | Relational shape | One source read, or JOINs of source reads below; its `where` filter, a `group by`, a `having`, an `order by`, a `limit`, and the final projection; over one source read without `group by` or an aggregate, also the windows below. No window over grouped or joined rows, `qualify`, relation `let`, read of another table or query, `any(...)` read, `distinct`, set operation, typed VALUES body or table function. |
 | JOINs | `inner join x on ...` and `left join x on ...`, each of a source bound by `let x = source`, a self-join included, one after another. An `on` is one or more equalities `a == b` joined with `and`, each of a field of `x` and a field of an earlier input, the two of one type, `Int`, `Text` or `Bool`. After the JOINs, each rule below that names a field of the source takes a field of any input, and `check` keeps an aggregate over rows that a JOIN may repeat refused (`PIE-S2333`), as on every target. No RIGHT, FULL, CROSS or asof JOIN, JOIN to a table, query or relation `let`, relationship match, or other `on`. |
 | Columns | Source fields are `Int`, `Text`, `Bool` or `Float`, each with its compiled nullability. Results follow the projection. |
@@ -98,7 +98,7 @@ Each slice edits the rows it lands.
 | Grouping and order | A `group by` key is a field of the source. In an aggregated relation a result field is a `group by` key, an admitted aggregate or a literal (`check` refuses a query parameter there with `PIE-S2355`), and an `order by` key is a selected `group by` key or aggregate; elsewhere an `order by` key is a field of the source. A `limit` is an `Int` literal from 0 to 9223372036854775807. |
 | Parameters | Query header parameters of type `Int`, `Text`, `Bool` or `Float`, optional or not, read in `select`, `where` or `having`. |
 | Literal policy | `preserve` only. |
-| Entry points | `pietto check --project`; `pietto emit-sql --project ... --dialect sqlite`, with or without `--all`; `compile_sql` and `compile_all_sql` with `dialect="sqlite"`; `compile_query` with `dialect="sqlite"`, and `execute` on the `sqlite_file` route ([execution](#execution)). |
+| Entry points | `pietto check --project`; `pietto emit-sql --project ... --dialect sqlite`, with or without `--all`; `compile_sql` and `compile_all_sql` with `dialect="sqlite"`; `compile_query` with `dialect="sqlite"`, and `execute` on the `sqlite_file` route ([execution](#execution)). From `0.2.5` a query of a package-root project does not reach the route: once its emission is VERIFIED, `compile_query` raises `RequestRejected` `PIE-R1004` with `detail` `PACKAGE_ROOT_ENTRY` and builds no template. |
 
 `having`, `count_distinct`, `avg` and `sum` are the T2 forms that S10
 landed. A `having` reads selected `group by` keys and aggregates by their

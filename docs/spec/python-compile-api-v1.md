@@ -99,6 +99,9 @@ thread-safety claim.
   arguments (PIE-R1001/R1002) and for a VERIFIED query that cannot become an
   execution (PIE-R1004/R1005), and `CompileRejected` for the other statuses.
   `compile_sql` prepares no execution and returns those documents instead.
+  From `0.2.5` a package-root project (`schema_version = 4`) compiles only
+  to SQL: `compile_query` raises PIE-R1004 `PACKAGE_ROOT_ENTRY` for each of
+  its VERIFIED emissions, which `compile_sql` returns as documents.
 - A single file is compiled with the CLI, `pietto emit-sql FILE --dialect ...`.
 - `pietto.sql.emit_postgres_sql`, which took IR input and had no MySQL
   counterpart, was retired in `0.2.4`

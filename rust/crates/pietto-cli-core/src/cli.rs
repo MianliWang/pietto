@@ -738,10 +738,10 @@ pub fn _selects_json_format(arguments: &[PyStr]) -> bool {
             .all(|value| value == _FORMAT_TEXT || value == _FORMAT_JSON)
 }
 
-/// py: `cli.py:516`; native only: check also reads a schema-4 package root.
+/// py: `cli.py:516`; native only: check and emit-sql also read a schema-4 package root.
 const _PROJECT_HINT_SCHEMAS: &[(&str, &[i64])] = &[
     ("check", &[1, 2, 4]),
-    ("emit-sql", &[2]),
+    ("emit-sql", &[2, 4]),
     ("explain", &[2, 4]),
 ];
 

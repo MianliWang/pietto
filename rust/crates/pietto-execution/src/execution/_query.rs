@@ -315,7 +315,15 @@ pub fn compile_query(
             preparing,
         )))
     };
-    let (outcome, main_emits) = emitted.map_err(|e| refused(&e, false))?;
+    let (outcome, main_emits, package_root) = emitted.map_err(|e| refused(&e, false))?;
+    // Native only (PC6): a package root's verified query cannot become an execution; a refused
+    // one is the command's failure document. Neither builds a template.
+    if package_root {
+        if verified(&outcome) {
+            return Err(refuse("PIE-R1004", "PACKAGE_ROOT_ENTRY").into());
+        }
+        return _compiled(&outcome, None, &dialect, main_emits);
+    }
     // AD78.03: a DuckDB or SQLite query becomes its adapter's live template.
     let template = match (dialect.as_str(), &outcome) {
         ("duckdb", Outcome::DuckDBEmission(emission, ast)) => {

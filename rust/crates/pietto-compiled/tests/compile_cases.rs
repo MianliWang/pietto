@@ -58,7 +58,7 @@ fn compile(dir: &std::path::Path, bundle: &Json) -> Result<(Vec<u8>, Vec<u8>), S
         .find(|(name, _)| *name == policy)
         .expect("policy")
         .1;
-    let (outcome, _) = emit_project_as_main(
+    let (outcome, ..) = emit_project_as_main(
         &pyvalue::os::fsdecode(dir.join("project").as_os_str()),
         &pyvalue::PyStr::from(&word("module").expect("module")),
         &word("kind").expect("kind"),
@@ -184,7 +184,7 @@ fn compile_query_cases_give_the_oracle_payload() {
 #[test]
 fn an_export_without_compatibility_refuses_where_python_reads_it() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cases/3");
-    let (outcome, _) = emit_project_as_main(
+    let (outcome, ..) = emit_project_as_main(
         &pyvalue::os::fsdecode(dir.join("project").as_os_str()),
         &"main.pietto".into(),
         "query",

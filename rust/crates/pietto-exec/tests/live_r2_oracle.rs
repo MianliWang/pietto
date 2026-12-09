@@ -559,7 +559,7 @@ fn live_artifact(line: &Value) -> Artifact {
         .expect("policy")
         .1;
     let id = field("id");
-    let (outcome, _) = emit_project_as_main(
+    let (outcome, ..) = emit_project_as_main(
         &pyvalue::PyStr::from(&id),
         &pyvalue::PyStr::from(&field("module")),
         &field("kind"),

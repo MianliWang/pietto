@@ -7,7 +7,7 @@
 #[path = "common/projects.rs"]
 mod projects;
 
-use pietto_execution::execution::_errors::Failure;
+use pietto_execution::execution::_errors::{Failure, failure};
 use pietto_execution::execution::{_query, _sqlite};
 use pietto_execution::py::{Instance, Value};
 use pietto_project_base::_project::project_compiled_schema::{VERSIONS, Value as CompiledValue};
@@ -443,5 +443,133 @@ fn a_raised_code_identity_refuses_every_bundle_past_the_argument_checks() {
         (&payload, &text("pin"), "PUBLIC_TRUST_INPUT_TYPE"),
     ] {
         assert_eq!(load(payload, pin).detail.as_deref(), Some(detail));
+    }
+}
+
+/// PC6: a schema-4 root's VERIFIED query is PIE-R1004 `PACKAGE_ROOT_ENTRY` on every dialect,
+/// raised before the template (PostgreSQL's build, given no compatibility, is the R1005 above;
+/// DuckDB's and SQLite's would succeed); a refused one, in the back half or the front half (a
+/// wrong root pin), is the command's document. The Python owner (`test_execution_api_errors.py`)
+/// runs on a wheel whose routes take `compile_query` natively (L3).
+#[test]
+fn a_package_root_query_compiles_only_to_sql() {
+    use pietto_emit::_project::project_sql_emission_cli::{emit_project, serialize_emission};
+    use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
+    use std::path::Path;
+    // `_pietto_project_package._write_package`: namespace `example`, version 1.0.0; its digest.
+    let package = |directory: &Path, name: &str, main: &[u8], dependencies: &str| {
+        let manifest = format!(
+            "schema_version = 1\nnamespace = \"example\"\nname = \"{name}\"\nversion = \"1.0.0\"\n\
+             \n[[assets]]\nkind = \"module_source\"\npath = \"main.pietto\"\n{dependencies}"
+        );
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::write(directory.join("pietto-package.toml"), &manifest).unwrap();
+        std::fs::write(directory.join("main.pietto"), main).unwrap();
+        let mut stream = b"pietto-package-content-v1\0".to_vec();
+        for (path, content) in [
+            ("pietto-package.toml", manifest.as_bytes()),
+            ("main.pietto", main),
+        ] {
+            for part in [path.as_bytes(), content] {
+                stream.extend((part.len() as u64).to_be_bytes());
+                stream.extend(part);
+            }
+        }
+        Sha256::digest(&stream)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let bad = b"\nquery bad:\n    from nosuch\n    select:\n        id\n";
+    // Every dialect: the gate comes before AD78.03's DuckDB and SQLite templates too.
+    for (fixture, kind, name, dialect) in [
+        ("postgres-project", "table", "active_items", "postgres"),
+        ("sqlite-project", "query", "joined", "sqlite"),
+        (
+            "projects/fce817b703147e70/project",
+            "query",
+            "result",
+            "duckdb",
+        ),
+    ] {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(fixture);
+        let main = std::fs::read(fixture.join("main.pietto")).unwrap();
+        for (source, status, root_pin) in [
+            (main.clone(), "VERIFIED", None),
+            ([&main, &bad[..]].concat(), "BLOCKED", None),
+            (main.clone(), "INPUT_REJECTED", Some("0".repeat(64))),
+        ] {
+            let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("package-root-{dialect}-{status}"));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::copy(fixture.join("contract.json"), root.join("contract.json")).unwrap();
+            let pin = package(
+                &root.join("deps/model"),
+                "model",
+                b"shape Row:\n    id: Int\n",
+                "",
+            );
+            let pin = package(
+                &root,
+                "demo",
+                &source,
+                &format!(
+                    "\n[[dependencies]]\nnamespace = \"example\"\nname = \"model\"\n\
+                 version = \"1.0.0\"\nsha256 = \"{pin}\"\npath = \"deps/model\"\n"
+                ),
+            );
+            let pin = root_pin.unwrap_or(pin);
+            std::fs::write(
+                root.join("pietto.toml"),
+                format!(
+                    "schema_version = 4\n\n[package]\npath = \".\"\nnamespace = \"example\"\n\
+                 name = \"demo\"\nversion = \"1.0.0\"\nsha256 = \"{pin}\"\n\n\
+                 [capability_environment]\n"
+                ),
+            )
+            .unwrap();
+            let (outcome, _) = emit_project(
+                &pyvalue::os::fsdecode(root.as_os_str()),
+                &"main.pietto".into(),
+                kind,
+                &name.into(),
+                dialect,
+                &"contract.json".into(),
+                ProjectSQLLiteralPolicy::PreserveLiterals,
+                false,
+            );
+            let document = serialize_emission(&outcome);
+            let text = |t: &str| Value::Str(PyStr::from(t));
+            let compiled = _query::compile_query(
+                &text(root.to_str().unwrap()),
+                &text("main.pietto"),
+                &text(kind),
+                &text(name),
+                &text(dialect),
+                &text("contract.json"),
+                &text("preserve"),
+                &[],
+            );
+            match compiled {
+                Err(_query::CompileQueryError::RequestRejected(e)) if status == "VERIFIED" => {
+                    assert!(
+                        String::from_utf8(document)
+                            .unwrap()
+                            .contains(r#""status":"VERIFIED""#)
+                    );
+                    assert_eq!(
+                        *e.failure,
+                        failure("PIE-R1004", Some("PACKAGE_ROOT_ENTRY"), None, None, None)
+                    );
+                }
+                Err(_query::CompileQueryError::CompileRejected(e)) if status != "VERIFIED" => {
+                    assert_eq!((e.status.as_str(), e.emission), (status, document));
+                }
+                _ => panic!("{dialect} {status}: not the expected refusal"),
+            }
+        }
     }
 }

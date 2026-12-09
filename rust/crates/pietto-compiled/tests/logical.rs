@@ -142,7 +142,7 @@ fn owners(line: &Json) -> Option<Vec<(usize, Plan)>> {
     let id = text(get(line, "id")?);
     let policy = text(get(line, "policy")?);
     let policy = POLICIES.iter().find(|(name, _)| *name == policy)?.1;
-    let (outcome, _) = emit_project_as_main(
+    let (outcome, ..) = emit_project_as_main(
         &pyvalue::PyStr::from(&id),
         &pyvalue::PyStr::from(&text(get(line, "module")?)),
         &text(get(line, "kind")?),

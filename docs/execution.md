@@ -690,7 +690,10 @@ and fresh trust, source, value and deployment inputs.
   instead for an argument that is `None` (`PIE-R1001`) or invalid (`PIE-R1002`),
   checked before the project is read (where the command prints its usage
   error), and when a verified query cannot become an execution (`PIE-R1004`,
-  `PIE-R1005`).
+  `PIE-R1005`). From `0.2.5` a query of a package-root project
+  (`schema_version = 4`) compiles only to SQL: once its emission is VERIFIED,
+  `compile_query` raises `PIE-R1004` with `detail` `PACKAGE_ROOT_ENTRY` and
+  builds no template, and a refused emission is `CompileRejected` as above.
 - `compile_query` checks the whole emission contract as the command does, so
   a contract the command refuses is refused in the same way, also for a source
   the query does not read. It then compiles the query with the query's

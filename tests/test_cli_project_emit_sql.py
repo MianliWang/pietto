@@ -29,6 +29,7 @@ import pytest
 import _pietto_sql_duckdb as duckdb
 import _pietto_sql_emission as probe
 from pietto import cli
+import _pietto_project_package as package_tree
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ("postgres", "mysql")
@@ -2424,6 +2425,93 @@ def test_wrong_schema_and_empty_root_name_the_next_step(tmp_path: Path) -> None:
                 "path": None,
             }
         ]
+
+
+def test_a_package_root_emits_only_its_root_package_tables_and_queries(
+    tmp_path: Path,
+) -> None:
+    """PC6: a schema-4 root compiles its whole package tree. The root package
+    (mount ``.``) keeps each module's path, so each root owner emits the
+    document of the schema-2 project with the same modules, the dependency's
+    at its K, and ``--all`` is that project's batch without the dependency's
+    same-named table, which is no owner; every manifest is protected from
+    ``--output``."""
+    root, _ = project(tmp_path, "postgres", "N_imported_chain", "bag")
+    single, batch = argv(root, "postgres", kind="query"), batch_argv(root, "postgres")
+    model = (
+        'shape Row:\n    id: Int\nsource rows: Row = postgres.table("model.rows")\n'
+        "table result:\n    from rows\n    select:\n        id\n"
+    ).encode()
+    assets = tuple(
+        (path.name, path.read_bytes()) for path in sorted(root.glob("*.pietto"))
+    )
+    (root / "deps" / "model").mkdir(parents=True)
+    (root / "deps" / "model" / "model.pietto").write_bytes(model)
+    (root / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto", "deps/model/*.pietto"]\n'
+    )
+    expected = run(single)
+    twin = batch_document(run(batch)[1])
+    # The twin batch is BLOCKED: its contract has no source of the dependency.
+    assert expected[0] == 0 and twin["status"] == "BLOCKED"
+    owners = [
+        i for i in twin["items"] if i["owner"]["module"] != "deps/model/model.pietto"
+    ]
+    assert len(owners) == len(twin["items"]) - 1
+    package_tree._write_package_tree(
+        root,
+        package_tree._TreePackage(
+            "deps/model", "model", assets=(("model.pietto", model),)
+        ),
+        package_tree._TreePackage(
+            ".", "shop", assets=assets, dependencies=("deps/model",)
+        ),
+    )
+    assert run(single) == expected
+    code, out, err = run(batch)
+    assert (code, err) == (0, "") and batch_document(out) == {
+        **twin,
+        "status": "VERIFIED",
+        "items": [
+            {**item, "path": f"artifacts/{index:06d}.json"}
+            for index, item in enumerate(owners)
+        ],
+    }
+    selector = argv(root, "postgres")
+    selector[selector.index("main.pietto")] = "deps/model/model.pietto"
+    code, out, err = run(selector)
+    assert (code, err) == (2, "") and failure(out)["cli_errors"] == [
+        {
+            "kind": "emission_selector",
+            "message": "deps/model/model.pietto is a module of dependency package"
+            " example/model@1.0.0; emit-sql --project emits only the root"
+            " package's tables and queries.",
+            "path": None,
+        }
+    ]
+    # An absent module's listing names only the root package's modules.
+    selector[selector.index("deps/model/model.pietto")] = "nosuch.pietto"
+    code, out, err = run(selector)
+    assert (code, err) == (2, "") and failure(out)["cli_errors"] == [
+        {
+            "kind": "emission_selector",
+            "message": "No project module matches --module; project modules: "
+            + ", ".join(sorted(name for name, _ in assets))
+            + ".",
+            "path": None,
+        }
+    ]
+    for destination in (
+        root / "pietto-package.toml",
+        root / "deps" / "model" / "pietto-package.toml",
+        root / "deps" / "model" / "model.pietto",
+    ):
+        before = destination.read_bytes()
+        code, out, err = run(
+            argv(root, "postgres", kind="query", output=str(destination))
+        )
+        assert (code, err, kinds(out)) == (2, "", [("output_path", None)]), destination
+        assert destination.read_bytes() == before
 
 
 @pytest.mark.parametrize("target", TARGETS)
