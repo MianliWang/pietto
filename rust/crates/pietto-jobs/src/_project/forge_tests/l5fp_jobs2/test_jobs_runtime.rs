@@ -995,7 +995,7 @@ struct SinkLock {
 /// `BEGIN IMMEDIATE`: the sink is busy.
 fn lock_sink(handle: &k::Sink) -> SinkLock {
     let path = format!("{}/sink.sqlite", handle.root);
-    let held = w::admit_database(&path).expect("admit");
+    let held = pietto_drivers::in_process::admit(std::path::Path::new(&path)).expect("admit");
     let connection = rusqlite::Connection::open(&path).expect("open");
     connection
         .busy_timeout(Duration::from_secs(5))

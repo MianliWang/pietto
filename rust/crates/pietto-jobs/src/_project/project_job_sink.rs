@@ -13,7 +13,7 @@ use std::os::fd::{AsFd, OwnedFd};
 #[cfg(unix)]
 use indexmap::IndexMap;
 #[cfg(unix)]
-use pietto_drivers::in_process::Admitted;
+use pietto_drivers::in_process::{self, Admitted};
 use pyvalue::json::{Key, Value};
 #[cfg(unix)]
 use rusqlite::Connection;
@@ -355,7 +355,7 @@ pub fn expected_schema() -> JobResult<Vec<Vec<SqlValue>>> {
 /// Admitted first (lead ruling R-W9-39): not while another SQLite copy of this process may hold it.
 pub fn _connect(root: &str, busy: f64) -> JobResult<Admitted<Connection>> {
     let path = join(root, DATABASE);
-    let held = crate::_project::project_job_workspace::admit_database(&path)
+    let held = in_process::admit(std::path::Path::new(&path))
         .map_err(|_| sink_error("SINK_IN_PROCESS"))?;
     let uri = format!("file:{}?mode=rw", quote(&path));
     let connection = Connection::open_with_flags(

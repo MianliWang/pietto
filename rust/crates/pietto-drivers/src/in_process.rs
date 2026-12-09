@@ -16,6 +16,11 @@
 //! Only Linux is checked: every route that opens a database file (`sqlite_file`, the job store,
 //! the reference sink) runs only there. macOS would list descriptors in `/dev/fd`; Windows locks
 //! belong to the handle, so the hazard does not arise there.
+//!
+//! The scan takes a reference to each open file description it reads, so a description another
+//! thread closes meanwhile is released, with its `flock`, only when the scan's system call
+//! returns. A `flock` claim first waits for scans in flight ([`quiet`]), so a lock this process
+//! released is free again at once, as in 0.2.3, which had no scan.
 
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
@@ -64,6 +69,13 @@ pub fn admit(path: &Path) -> Result<Held, Shared> {
     }
     *count += 1;
     Ok(Held(Some(key)))
+}
+
+/// Wait until no admission's scan is in flight. A scan runs under `OPEN` and drops each reference
+/// it took before its system call returns. `OPEN` is a leaf lock (nothing else is taken or called
+/// while it is held), so a caller may wait here whatever it holds.
+pub fn quiet() {
+    drop(OPEN.lock().unwrap_or_else(PoisonError::into_inner));
 }
 
 #[cfg(unix)]

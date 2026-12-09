@@ -1240,16 +1240,14 @@ pub(crate) mod fault {
     type Hook = dyn Fn(Option<&rusqlite::Connection>) -> Option<JobError> + Send + Sync;
     static HOOKS: Mutex<Vec<(&'static str, String, Arc<Hook>)>> = Mutex::new(Vec::new());
 
-    /// A job lock one test thread releases stays held a moment longer (`flock` belongs to the
-    /// open file description) while another thread spawns a child, which holds a copy of every
-    /// descriptor of this process until it is past `exec`, or scans `/proc/self/fd`
-    /// (`admit_database`), which takes a reference to each description it reads, so the last
-    /// close, the unlock, runs in the scanning thread. Spawns (until the child shows it runs) and scans hold this
-    /// exclusively; each lock acquisition (`locks_fd`) first waits for them.
+    /// A child that a test thread spawns holds a copy of every descriptor of this process until
+    /// it is past `exec`, so a job lock another test thread releases meanwhile stays held
+    /// (`flock` belongs to the open file description). Spawns hold this exclusively until the
+    /// child shows it runs; each lock acquisition (`locks_fd`) first waits for them.
     #[cfg(unix)]
     pub(crate) static HOLDERS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-    /// Wait until no spawned child or scan can still hold a lock this process released.
+    /// Wait until no spawned child can still hold a lock this process released.
     #[cfg(unix)]
     pub(crate) fn quiet() {
         drop(HOLDERS.read().unwrap_or_else(PoisonError::into_inner));
@@ -1491,9 +1489,12 @@ impl Workspace {
     }
 
     /// py: line 824
+    /// Every job lock claim opens its lock file through here, so each first waits for admission
+    /// scans in flight (`in_process::quiet`): one may still hold a lock this process released.
     pub fn locks_fd(&self) -> JobResult<Arc<OwnedFd>> {
         #[cfg(test)]
         fault::quiet();
+        in_process::quiet();
         self.check()?;
         Ok(Arc::clone(
             held(&self._locks_fd, "workspace locks_fd")
@@ -1766,20 +1767,13 @@ pub fn join(a: &str, b: &str) -> String {
     }
 }
 
-/// `in_process::admit` of a job database; under test its `/proc/self/fd` scan holds
-/// `fault::HOLDERS`.
-pub(crate) fn admit_database(path: &str) -> Result<in_process::Held, in_process::Shared> {
-    #[cfg(all(test, unix))]
-    let _scanning = (fault::HOLDERS.write()).unwrap_or_else(std::sync::PoisonError::into_inner);
-    in_process::admit(std::path::Path::new(path))
-}
-
 /// py: `_project/project_job_workspace.py:977`
 /// Admitted first (lead ruling R-W9-39): not while another SQLite copy of this process may hold it.
 pub fn _connect(root: &str, budget: i64, busy: f64) -> JobResult<Admitted<Connection>> {
     let _ = budget;
     let path = join(root, DATABASE);
-    let held = admit_database(&path).map_err(|_| JobError::store("WORKSPACE_IN_PROCESS"))?;
+    let held = in_process::admit(std::path::Path::new(&path))
+        .map_err(|_| JobError::store("WORKSPACE_IN_PROCESS"))?;
     let uri = format!("file:{}?mode=rw", quote(&path));
     let connection = Connection::open_with_flags(
         uri,

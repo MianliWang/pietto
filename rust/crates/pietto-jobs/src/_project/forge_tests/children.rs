@@ -265,15 +265,3 @@ fn test_a_released_lock_is_free_while_children_spawn() {
         spawned(&mut Command::new("true")).0.wait().expect("wait");
     });
 }
-
-/// The scan guard's witness: a lock released while another thread opens a job database is free
-/// again at once. Without `admit_database`'s guard, the admission's `/proc/self/fd` scan holds a
-/// reference to the released description and its last close (the unlock) runs in that thread.
-#[test]
-fn test_a_released_lock_is_free_while_databases_open() {
-    // No connection of this copy holds this (empty) database, so every `_connect` scans.
-    let dir = forge::scratch("scan-guard");
-    std::fs::File::create(dir.join(w::DATABASE)).expect("database");
-    let root = dir.to_str().expect("a UTF-8 scratch dir");
-    takes_are_free(|| drop(w::_connect(root, 0, 0.0).expect("connect")));
-}

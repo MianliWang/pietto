@@ -1215,7 +1215,7 @@ fn test_busy_capacity_cleanup_and_close_failures_keep_state() {
     let root = x.workspace.root.clone();
     {
         let path = format!("{root}/store.sqlite");
-        let held = w::admit_database(&path).expect("admit");
+        let held = pietto_drivers::in_process::admit(Path::new(&path)).expect("admit");
         let blocker = rusqlite::Connection::open(&path).expect("open");
         blocker
             .execute_batch("BEGIN IMMEDIATE")

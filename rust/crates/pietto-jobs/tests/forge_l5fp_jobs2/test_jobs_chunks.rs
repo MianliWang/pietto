@@ -3,7 +3,10 @@
 //! The rows that need the crate's test-only file and configure faults live in
 //! `_project::forge_tests::l5fp_jobs2::test_jobs_chunks`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pyvalue::hashlib::{sha256_digest, sha256_hexdigest};
@@ -166,5 +169,49 @@ fn test_lengths_are_bounded_before_allocation() {
     assert_eq!(
         k::HEADER_SIZE as i64 + k::MAX_DESCRIPTOR_BYTES + k::MAX_FRAME_BYTES,
         k::MAX_FILE_BYTES
+    );
+}
+
+/// Rust only: an exclusive lease released and taken again at once is free while
+/// another thread opens job databases. The admission's `/proc/self/fd` scan takes a reference to
+/// each open file description it reads, so a released lock's last close (the unlock) can run in
+/// the scanning thread; `locks_fd` waits for scans in flight. This binary's library has no
+/// `cfg(test)` seam: the wait is the product's. A failure counts each refusal's error.
+#[test]
+fn test_a_released_lock_is_free_while_databases_open() {
+    let st = forge::store(
+        &forge::scratch("lease-takes").join("workspace"),
+        &forge::small().template,
+        &[PyValue::Int(1.into())],
+        w::FORMAT_V3,
+    );
+    // No connection of this copy holds this (empty) database, so every `_connect` scans.
+    let dir = forge::scratch("scan-guard");
+    std::fs::File::create(dir.join(w::DATABASE)).expect("database");
+    let root = dir.to_str().expect("a UTF-8 scratch dir");
+    let done = AtomicBool::new(false);
+    let (rounds, refused) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                drop(w::_connect(root, 0, 0.0).expect("connect"));
+                std::thread::yield_now();
+            }
+        });
+        let until = Instant::now() + Duration::from_secs(1);
+        let (mut rounds, mut refused) = (0, BTreeMap::new());
+        while Instant::now() < until {
+            match k::Lease::new(&st.workspace, &st.generation, true, 0.0) {
+                Ok(lease) => lease.close(),
+                Err(error) => *refused.entry(format!("{error:?}")).or_default() += 1,
+            }
+            rounds += 1;
+        }
+        done.store(true, Ordering::Relaxed);
+        (rounds, refused)
+    });
+    let n: u64 = refused.values().sum();
+    assert!(
+        rounds > 0 && n == 0,
+        "{n} of {rounds} takes refused: {refused:?}"
     );
 }
