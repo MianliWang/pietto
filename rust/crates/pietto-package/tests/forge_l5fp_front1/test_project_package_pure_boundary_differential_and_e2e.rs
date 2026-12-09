@@ -86,6 +86,7 @@ fn test_slice10_real_products_reproduce_byte_for_byte_through_pure_boundary() {
             errors: vec![error],
             blockers: Vec::new(),
             diagnostics: Vec::new(),
+            failed: None,
         },
         false,
     );
@@ -109,6 +110,7 @@ fn test_slice10_real_products_reproduce_byte_for_byte_through_pure_boundary() {
             errors: Vec::new(),
             blockers: Vec::new(),
             diagnostics: vec![diagnostic],
+            failed: None,
         },
         false,
     );

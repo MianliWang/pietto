@@ -34,6 +34,14 @@ use crate::_project::package_manifest::{
     ValidatedRootPackage,
 };
 
+/// Native only: whether a package load parses its modules (explain) or stops after verifying
+/// its bytes (package compilation, whose check parses each module itself).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PackageContentMode {
+    Parse,
+    VerifyOnly,
+}
+
 /// py: `_project/package_loader.py:44`
 pub const PACKAGE_CONTENT_DOMAIN: &[u8] = b"pietto-package-content-v1\0";
 
@@ -102,7 +110,8 @@ pub struct LoadedRootPackage {
     pub catalog: Arc<TypedRootPackageAssetCatalog>,
     pub asset_snapshots: Vec<Arc<PackageFileSnapshot>>,
     pub content_digest: String,
-    pub modules: Vec<Arc<PackageParsedModule>>,
+    /// `None`: loaded verify-only, so unparsed ([`PackageContentMode::VerifyOnly`]).
+    pub modules: Option<Vec<Arc<PackageParsedModule>>>,
 }
 
 /// py: `_project/package_loader.py:91`: one integrity-verified root package whose modules did not
@@ -159,7 +168,8 @@ pub struct _LoadedPackageContent {
     pub catalog: Arc<TypedRootPackageAssetCatalog>,
     pub asset_snapshots: Vec<Arc<_PackageFileContent>>,
     pub content_digest: String,
-    pub modules: Vec<Arc<_PackageModuleContent>>,
+    /// `None`: verified only, unparsed ([`PackageContentMode::VerifyOnly`]).
+    pub modules: Option<Vec<Arc<_PackageModuleContent>>>,
 }
 
 /// py: `_project/package_loader.py:160`
@@ -209,6 +219,16 @@ pub fn _load_root_package(
     located_root: &Arc<LocatedRootPackage>,
     frames: u32,
 ) -> PackageLoadResult {
+    _load_root_package_with(located_root, PackageContentMode::Parse, frames)
+}
+
+/// Native only: [`_load_root_package`] in either content mode.
+#[must_use]
+pub fn _load_root_package_with(
+    located_root: &Arc<LocatedRootPackage>,
+    mode: PackageContentMode,
+    frames: u32,
+) -> PackageLoadResult {
     // `_load_package_content` calls the lambda, which calls `_validate_root_manifest`.
     let content_result = _load_package_content(
         &located_root.pinned_root,
@@ -218,6 +238,7 @@ pub fn _load_root_package(
             _validate_root_manifest(located_root, manifest_bytes, frames.saturating_sub(3))
         },
         "Package content digest does not match the declared root sha256.",
+        mode,
     );
     let Some(content) = content_result.content else {
         let verified_package = content_result.verified.map(|(catalog, content_digest)| {
@@ -241,22 +262,23 @@ pub fn _load_root_package(
         .iter()
         .map(|snapshot| _root_file_snapshot(located_root, snapshot))
         .collect();
-    let modules = content
-        .modules
-        .iter()
-        .zip(&asset_snapshots)
-        .map(|(module_content, source)| {
-            Arc::new(PackageParsedModule {
-                catalog: Arc::clone(&content.catalog),
-                asset: Arc::clone(&module_content.asset),
-                identity: Arc::clone(&module_content.identity),
-                position: module_content.position,
-                source: Arc::clone(source),
-                script: module_content.script,
-                nodes: module_content.nodes.clone(),
+    let modules = content.modules.as_ref().map(|modules| {
+        modules
+            .iter()
+            .zip(&asset_snapshots)
+            .map(|(module_content, source)| {
+                Arc::new(PackageParsedModule {
+                    catalog: Arc::clone(&content.catalog),
+                    asset: Arc::clone(&module_content.asset),
+                    identity: Arc::clone(&module_content.identity),
+                    position: module_content.position,
+                    source: Arc::clone(source),
+                    script: module_content.script,
+                    nodes: module_content.nodes.clone(),
+                })
             })
-        })
-        .collect();
+            .collect()
+    });
     PackageLoadResult {
         loaded_package: Some(Arc::new(LoadedRootPackage {
             located_root: Arc::clone(located_root),
@@ -317,6 +339,8 @@ fn content_result(
 
 /// py: `_project/package_loader.py:345`: trusted-load one package island for an exact expected
 /// manifest authority; `digest_mismatch` names the pin its content digest is checked against.
+/// Verifies ([`_verify_package_content`]), parses in [`PackageContentMode::Parse`]
+/// ([`_parse_package_content`]), then re-verifies the package root, as Python does.
 #[must_use]
 pub fn _load_package_content(
     pinned_root: &ProjectPinnedRoot,
@@ -324,29 +348,92 @@ pub fn _load_package_content(
     package_root_state: &ProjectFilesystemState,
     validate_manifest: &dyn Fn(&[u8]) -> ManifestValidation,
     digest_mismatch: &str,
+    mode: PackageContentMode,
 ) -> _PackageContentLoadResult {
-    let manifest_snapshot = match _read_trusted_package_file_at(
+    let verified = match _verify_package_content(
         pinned_root,
         package_root_path,
         package_root_state,
-        _PACKAGE_MANIFEST_FILENAME,
-        _PACKAGE_MANIFEST_BYTE_LIMIT,
-        ProjectDiscoveryErrorKind::ConfigRead,
-        "Package manifest",
+        validate_manifest,
+        digest_mismatch,
     ) {
-        Ok(snapshot) => Arc::new(snapshot),
-        Err(error) => return content_result(None, vec![error], Vec::new(), None),
+        Ok(verified) => verified,
+        Err(errors) => return content_result(None, errors, Vec::new(), None),
     };
+
+    let (modules, diagnostics) = match mode {
+        PackageContentMode::VerifyOnly => (None, Vec::new()),
+        PackageContentMode::Parse => {
+            let (modules, parse_errors, diagnostics) =
+                _parse_package_content(&verified.catalog, &verified.asset_snapshots);
+            if !parse_errors.is_empty()
+                || diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.severity == Severity::Error)
+            {
+                return content_result(
+                    None,
+                    parse_errors,
+                    diagnostics,
+                    Some((verified.catalog, verified.content_digest)),
+                );
+            }
+            (Some(modules), diagnostics)
+        }
+    };
+
+    if let Some(root_error) =
+        _verify_package_root(pinned_root, package_root_path, package_root_state)
+    {
+        return content_result(None, vec![root_error], diagnostics, None);
+    }
+
+    content_result(
+        Some(Arc::new(_LoadedPackageContent {
+            modules,
+            ..verified
+        })),
+        Vec::new(),
+        diagnostics,
+        None,
+    )
+}
+
+/// The verify half of `_load_package_content` (py: lines 345-440): the manifest, the typed
+/// assets, every trusted read, the in-package physical alias refusal and the content digest.
+/// The content it returns is unparsed (`modules` is `None`).
+///
+/// # Errors
+/// The errors Python returns before it parses.
+pub fn _verify_package_content(
+    pinned_root: &ProjectPinnedRoot,
+    package_root_path: &Path,
+    package_root_state: &ProjectFilesystemState,
+    validate_manifest: &dyn Fn(&[u8]) -> ManifestValidation,
+    digest_mismatch: &str,
+) -> Result<_LoadedPackageContent, Vec<Error>> {
+    let manifest_snapshot = Arc::new(
+        _read_trusted_package_file_at(
+            pinned_root,
+            package_root_path,
+            package_root_state,
+            _PACKAGE_MANIFEST_FILENAME,
+            _PACKAGE_MANIFEST_BYTE_LIMIT,
+            ProjectDiscoveryErrorKind::ConfigRead,
+            "Package manifest",
+        )
+        .map_err(|error| vec![error])?,
+    );
 
     let (root_package, validation_errors) = validate_manifest(&manifest_snapshot.content);
     if !validation_errors.is_empty() {
-        return content_result(None, validation_errors, Vec::new(), None);
+        return Err(validation_errors);
     }
     let root_package = root_package.expect("a validated package without errors");
 
     let typed = _validate_typed_root_package_assets(&root_package);
     let Some(catalog) = typed.catalog else {
-        return content_result(None, typed.errors, Vec::new(), None);
+        return Err(typed.errors);
     };
 
     let mut asset_snapshots: Vec<Arc<_PackageFileContent>> = Vec::new();
@@ -363,9 +450,7 @@ pub fn _load_package_content(
             "Package asset",
         ) {
             Ok(snapshot) => snapshot,
-            Err(error) if error.path.is_none() => {
-                return content_result(None, vec![error], Vec::new(), None);
-            }
+            Err(error) if error.path.is_none() => return Err(vec![error]),
             Err(error) => {
                 asset_errors.push(error);
                 continue;
@@ -381,7 +466,7 @@ pub fn _load_package_content(
         asset_snapshots.push(Arc::new(snapshot));
     }
     if !asset_errors.is_empty() {
-        return content_result(None, asset_errors, Vec::new(), None);
+        return Err(asset_errors);
     }
 
     let records: Vec<(&str, &[u8])> = catalog
@@ -392,22 +477,36 @@ pub fn _load_package_content(
         .collect();
     let content_digest = _compute_package_content_sha256(&manifest_snapshot.content, &records);
     if content_digest != root_package.content_digest_pin {
-        return content_result(
-            None,
-            vec![_error(
-                ProjectDiscoveryErrorKind::ProjectResource,
-                digest_mismatch,
-                Some(_PACKAGE_MANIFEST_FILENAME),
-            )],
-            Vec::new(),
-            None,
-        );
+        return Err(vec![_error(
+            ProjectDiscoveryErrorKind::ProjectResource,
+            digest_mismatch,
+            Some(_PACKAGE_MANIFEST_FILENAME),
+        )]);
     }
+    Ok(_LoadedPackageContent {
+        manifest_snapshot,
+        catalog,
+        asset_snapshots,
+        content_digest,
+        modules: None,
+    })
+}
 
+/// The parse half of `_load_package_content` (py: lines 441-505): every verified asset parsed
+/// in manifest order, with its errors and diagnostics.
+#[must_use]
+pub fn _parse_package_content(
+    catalog: &TypedRootPackageAssetCatalog,
+    asset_snapshots: &[Arc<_PackageFileContent>],
+) -> (
+    Vec<Arc<_PackageModuleContent>>,
+    Vec<Error>,
+    Vec<Arc<Diagnostic>>,
+) {
     let mut module_contents = Vec::new();
     let mut parse_errors = Vec::new();
     let mut diagnostics: Vec<Arc<Diagnostic>> = Vec::new();
-    for (position, (asset, snapshot)) in catalog.assets.iter().zip(&asset_snapshots).enumerate() {
+    for (position, (asset, snapshot)) in catalog.assets.iter().zip(asset_snapshots).enumerate() {
         let Ok(source_text) = std::str::from_utf8(&snapshot.content) else {
             parse_errors.push(_error(
                 ProjectDiscoveryErrorKind::SourceRead,
@@ -452,38 +551,7 @@ pub fn _load_package_content(
             nodes: ModuleArena(Arc::new(nodes)),
         }));
     }
-
-    if !parse_errors.is_empty()
-        || diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.severity == Severity::Error)
-    {
-        return content_result(
-            None,
-            parse_errors,
-            diagnostics,
-            Some((catalog, content_digest)),
-        );
-    }
-
-    if let Some(root_error) =
-        _verify_package_root(pinned_root, package_root_path, package_root_state)
-    {
-        return content_result(None, vec![root_error], diagnostics, None);
-    }
-
-    content_result(
-        Some(Arc::new(_LoadedPackageContent {
-            manifest_snapshot,
-            catalog,
-            asset_snapshots,
-            content_digest,
-            modules: module_contents,
-        })),
-        Vec::new(),
-        diagnostics,
-        None,
-    )
+    (module_contents, parse_errors, diagnostics)
 }
 
 /// py: `_project/package_loader.py:538`: read one bounded regular non-symlink package file with

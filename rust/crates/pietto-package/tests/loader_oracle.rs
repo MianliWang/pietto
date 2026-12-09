@@ -113,7 +113,7 @@ fn render(result: &PackageLoadResult) -> Json {
             ),
             (
                 "modules",
-                arr(p.modules.iter().map(|m| {
+                arr(p.modules.iter().flatten().map(|m| {
                     arr([
                         text(Some(m.identity.path.as_str().unwrap())),
                         num(m.position),
@@ -319,6 +319,7 @@ fn package_modules_import_and_export_defs_and_relationships() {
     let modules: Vec<(&str, usize)> = loaded
         .modules
         .iter()
+        .flatten()
         .map(|m| {
             let script = m.nodes.0.get(m.script);
             (

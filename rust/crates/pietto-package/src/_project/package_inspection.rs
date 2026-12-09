@@ -458,22 +458,31 @@ pub fn _validate_plan(plan: &PackageLoadPlan) -> Result<(), PyError> {
 /// py: `_project/package_inspection.py:375`: a verified root that did not load never reaches
 /// inspection.
 pub fn _validate_loaded_package(package: &DeclaringPackage) -> Result<(), PyError> {
-    let modules: Vec<(i64, &Arc<PackageModuleSourceAsset>, &pyvalue::PyStr)> = match package {
-        DeclaringPackage::VerifiedRootPackage(_) => {
-            return Err(type_error(
-                "Package inspection requires exact loaded packages.",
-            ));
+    // A package loaded verify-only (native only) is unparsed, so not an exact loaded package.
+    let modules: Option<Vec<(i64, &Arc<PackageModuleSourceAsset>, &pyvalue::PyStr)>> = match package
+    {
+        DeclaringPackage::VerifiedRootPackage(_) => None,
+        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(p)) => {
+            p.modules.as_ref().map(|modules| {
+                modules
+                    .iter()
+                    .map(|m| (m.position, &m.asset, &m.identity.path))
+                    .collect()
+            })
         }
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(p)) => p
-            .modules
-            .iter()
-            .map(|m| (m.position, &m.asset, &m.identity.path))
-            .collect(),
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(p)) => p
-            .modules()
-            .iter()
-            .map(|m| (m.position, &m.asset, &m.identity.path))
-            .collect(),
+        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(p)) => {
+            p.modules().map(|modules| {
+                modules
+                    .iter()
+                    .map(|m| (m.position, &m.asset, &m.identity.path))
+                    .collect()
+            })
+        }
+    };
+    let Some(modules) = modules else {
+        return Err(type_error(
+            "Package inspection requires exact loaded packages.",
+        ));
     };
     let catalog = _package_catalog(package);
     let manifest_assets = &catalog.root_package.manifest.assets;

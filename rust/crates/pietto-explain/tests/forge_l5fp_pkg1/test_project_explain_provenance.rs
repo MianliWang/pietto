@@ -169,6 +169,7 @@ fn test_non_success_package_inspection_fails_before_projection() {
         )],
         blockers: Vec::new(),
         diagnostics: Vec::new(),
+        failed: None,
     });
     let failed = _build_package_inspection_fact_set(&plan_result).unwrap();
     assert_eq!(failed.inspection.outcome, PackageInspectionOutcome::Error);

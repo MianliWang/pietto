@@ -17,7 +17,8 @@ use pietto_project_core::_project::model::{ProjectDiscoveryError, ProjectDiscove
 
 use crate::_project::package_loader::{
     _LoadedPackageContent, _PackageModuleContent, _error, _load_package_content,
-    _verify_package_root, LoadedRootPackage, ManifestValidation, VerifiedRootPackage,
+    _verify_package_root, LoadedRootPackage, ManifestValidation, PackageContentMode,
+    VerifiedRootPackage,
 };
 use crate::_project::package_manifest::{
     _PACKAGE_MANIFEST_FILENAME, _is_strict_semver, _is_valid_content_digest_pin,
@@ -129,10 +130,10 @@ impl LoadedDependencyPackage {
     pub fn content_digest(&self) -> &str {
         &self.content.content_digest
     }
-    /// py: line 120
+    /// py: line 120 (`None`: loaded verify-only, unparsed)
     #[must_use]
-    pub fn modules(&self) -> &[Arc<_PackageModuleContent>] {
-        &self.content.modules
+    pub fn modules(&self) -> Option<&[Arc<_PackageModuleContent>]> {
+        self.content.modules.as_deref()
     }
 }
 
@@ -202,6 +203,11 @@ pub struct PackageLoadPlanResult {
     pub errors: Vec<Error>,
     pub blockers: Vec<Arc<PackageLoadPlanBlocker>>,
     pub diagnostics: Vec<Arc<Diagnostic>>,
+    /// Native only: the located dependency package whose step failed (its load, one of its
+    /// declarations, or locating a package it declares), so the package-relative paths of
+    /// `errors` are relative to its directory; `None` when the root's step failed or none did.
+    /// Explain ignores it.
+    pub failed: Option<Arc<LocatedDependencyPackage>>,
 }
 impl PackageLoadPlanResult {
     /// py: line 179
@@ -408,6 +414,7 @@ pub fn _locate_dependency_package(
 #[must_use]
 pub fn _load_dependency_package(
     location: &Arc<LocatedDependencyPackage>,
+    mode: PackageContentMode,
     frames: u32,
 ) -> (
     Option<Arc<LoadedDependencyPackage>>,
@@ -427,13 +434,11 @@ pub fn _load_dependency_package(
             "Package content digest does not match the sha256 pinned by [[dependencies]] in {}.",
             _coordinate_text(_package_coordinate(&occurrence.declaring_package))
         ),
+        mode,
     );
     // A package-relative location names no package, so each error and diagnostic of a
     // dependency names it.
-    let prefix = format!(
-        "In dependency package {}: ",
-        _coordinate_text(&occurrence.coordinate)
-    );
+    let prefix = _dependency_prefix(&occurrence.coordinate);
     let diagnostics = content_result
         .diagnostics
         .iter()
@@ -460,6 +465,13 @@ pub fn _load_dependency_package(
         content,
     };
     (Some(Arc::new(loaded)), Vec::new(), diagnostics)
+}
+
+/// The prefix of each error and diagnostic of a dependency (py: `_project/package_load_plan.py:363`,
+/// inline there), shared with package compilation so its texts and explain's cannot drift.
+#[must_use]
+pub fn _dependency_prefix(coordinate: &PackageCoordinate) -> String {
+    format!("In dependency package {}: ", _coordinate_text(coordinate))
 }
 
 /// py: `_project/package_load_plan.py:385`
@@ -532,6 +544,29 @@ fn finish(
         errors,
         blockers,
         diagnostics,
+        failed: None,
+    }
+}
+
+/// The dependency location of `package`, `None` for the root.
+fn dependency_location(package: &DeclaringPackage) -> Option<Arc<LocatedDependencyPackage>> {
+    match package {
+        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(p)) => {
+            Some(Arc::clone(&p.location))
+        }
+        _ => None,
+    }
+}
+
+/// `finish(None, errors, (), diagnostics)` whose step `failed` names.
+fn failed(
+    errors: Vec<Error>,
+    diagnostics: Vec<Arc<Diagnostic>>,
+    failed: Option<Arc<LocatedDependencyPackage>>,
+) -> PackageLoadPlanResult {
+    PackageLoadPlanResult {
+        failed,
+        ..finish(None, errors, Vec::new(), diagnostics)
     }
 }
 
@@ -541,6 +576,16 @@ fn finish(
 #[must_use]
 pub fn _build_package_load_plan(
     root_package: &LoadedRootPackageOrVerifiedRootPackage,
+    frames: u32,
+) -> PackageLoadPlanResult {
+    _build_package_load_plan_with(root_package, PackageContentMode::Parse, frames)
+}
+
+/// Native only: [`_build_package_load_plan`] loading each dependency in `mode`.
+#[must_use]
+pub fn _build_package_load_plan_with(
+    root_package: &LoadedRootPackageOrVerifiedRootPackage,
+    mode: PackageContentMode,
     frames: u32,
 ) -> PackageLoadPlanResult {
     let root = match root_package {
@@ -606,7 +651,10 @@ pub fn _build_package_load_plan(
         frame.next_position += 1;
         let location = match _locate_dependency_package(&occurrence) {
             Ok(location) => location,
-            Err(error) => return finish(None, vec![error], Vec::new(), diagnostics),
+            Err(error) => {
+                let declaring = dependency_location(&occurrence.declaring_package);
+                return failed(vec![error], diagnostics, declaring);
+            }
         };
         let key = location.directory_state.physical_identity;
 
@@ -671,15 +719,15 @@ pub fn _build_package_load_plan(
 
         // `_build_package_load_plan` calls `_load_dependency_package`.
         let (loaded, load_errors, load_diagnostics) =
-            _load_dependency_package(&location, frames.saturating_sub(1));
+            _load_dependency_package(&location, mode, frames.saturating_sub(1));
         diagnostics.extend(load_diagnostics);
         let Some(child) = loaded else {
-            return finish(None, load_errors, Vec::new(), diagnostics);
+            return failed(load_errors, diagnostics, Some(location));
         };
         let child = DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(child));
         let child_validation = _validate_dependency_occurrences(&child);
         if !child_validation.ok() {
-            return finish(None, child_validation.errors, Vec::new(), diagnostics);
+            return failed(child_validation.errors, diagnostics, Some(location));
         }
 
         packages_by_key.insert(key, child.clone());
@@ -708,7 +756,7 @@ pub fn _build_package_load_plan(
         .chain(verified_root.then(|| root.clone()));
     for package in checked {
         if let Some(root_error) = _verify_loaded_package(&package) {
-            return finish(None, vec![root_error], Vec::new(), diagnostics);
+            return failed(vec![root_error], diagnostics, dependency_location(&package));
         }
     }
     let DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(root_package)) = root

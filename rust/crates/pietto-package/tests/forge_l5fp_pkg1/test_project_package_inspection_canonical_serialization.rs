@@ -55,6 +55,7 @@ fn error_result(
         errors,
         blockers: Vec::new(),
         diagnostics: Vec::new(),
+        failed: None,
     })
 }
 
@@ -319,6 +320,7 @@ fn test_contradictory_and_grafted_products_fail_closed() {
         errors: vec![forge::error(Kind::ProjectResource, "contradictory", None)],
         blockers: Vec::new(),
         diagnostics: Vec::new(),
+        failed: None,
     });
     assert_py_err!(
         _build_package_inspection_fact_set(&contradictory),

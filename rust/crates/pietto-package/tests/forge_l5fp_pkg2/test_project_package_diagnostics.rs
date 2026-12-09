@@ -41,6 +41,7 @@ fn test_all_blockers_are_diagnosed_in_exact_future_authority_order() {
         errors: Vec::new(),
         blockers: vec![Arc::clone(&blocker), Arc::clone(&blocker)],
         diagnostics: Vec::new(),
+        failed: None,
     });
     let product = _diagnose_package_load_result(&multiple).unwrap();
     assert_eq!(product.diagnostics.len(), 2);

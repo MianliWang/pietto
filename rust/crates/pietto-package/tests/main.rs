@@ -25,6 +25,8 @@ mod locator_oracle;
 mod manifest_capability_keys;
 #[path = "manifest_oracle.rs"]
 mod manifest_oracle;
+#[path = "package_compilation.rs"]
+mod package_compilation;
 #[path = "plan_oracle.rs"]
 mod plan_oracle;
 

@@ -47,9 +47,12 @@ fn test_loader_carriers_are_private_canonical_and_exactly_root_bound() {
         },
     );
     let _ = |result: &PackageLoadResult| result.ok();
-    assert!(Arc::ptr_eq(&loaded.modules[0].catalog, &loaded.catalog));
     assert!(Arc::ptr_eq(
-        &loaded.modules[0].asset,
+        &loaded.modules.as_ref().expect("parsed")[0].catalog,
+        &loaded.catalog
+    ));
+    assert!(Arc::ptr_eq(
+        &loaded.modules.as_ref().expect("parsed")[0].asset,
         &loaded.catalog.assets[0]
     ));
     assert!(Arc::ptr_eq(
