@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
+from _pietto_project_package import _TreePackage, _write_package, _write_package_tree
 import pietto.cli as cli
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1210,6 +1212,499 @@ def test_project_json_v2_cycle_output_shape_and_private_facts(
     }
     assert str(root) not in serialized
     _assert_private_cycle_facts_absent(document)
+
+
+# Package compilation (PC4): `check --project` compiles a schema-4 root as its
+# package tree, every module at its project-relative path K.
+_PACKAGE_MODEL = (
+    "shape Row:\n    id: Int\n\n"
+    'source rows: Row = postgres.table("rows")\n\n'
+    "export (\n    shape Row,\n    source rows,\n)\n"
+)
+_PACKAGE_QUERIES = (
+    'from "package:example/model/model.pietto" import (\n    source rows,\n)\n\n'
+    "query ids:\n    from rows\n    select:\n        id\n"
+)
+_ROW = b"shape Row:\n    id: Int\n"
+# The root reads its own source (a `package:` import opens with the next
+# slice, PC5).
+_OWN_QUERIES = (
+    "shape Row:\n    id: Int\n\n"
+    'source rows: Row = postgres.table("rows")\n\n'
+    "query ids:\n    from rows\n    select:\n        id\n"
+)
+
+
+def _package_check(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> tuple[int, dict[str, Any], int, str, str]:
+    """JSON then text `check --project` of ``root``: (exit, document, exit,
+    stdout, stderr)."""
+
+    json_code = cli.main(["check", "--project", str(root), "--format", "json"])
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    document = json.loads(captured.out)
+    assert str(root) not in captured.out
+    text_code = cli.main(["check", "--project", str(root)])
+    text = capsys.readouterr()
+    return json_code, document, text_code, text.out, text.err
+
+
+def _model_tree(
+    root: Path, model: str = _PACKAGE_MODEL, queries: str = _PACKAGE_QUERIES
+) -> Path:
+    root.mkdir(parents=True)
+    _write_package_tree(
+        root,
+        _TreePackage("deps/model", "model", (("model.pietto", model.encode()),)),
+        _TreePackage(
+            ".", "shop", (("queries.pietto", queries.encode()),), ("deps/model",)
+        ),
+    )
+    return root
+
+
+def test_project_check_compiles_a_package_root_as_its_package_tree(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _model_tree(tmp_path / "project", queries=_OWN_QUERIES)
+
+    json_code, document, text_code, out, err = _package_check(root, capsys)
+
+    assert json_code == text_code == 0
+    assert document == {
+        "schema_version": 2,
+        "command": "check",
+        "mode": "project",
+        "ok": True,
+        "project": {"root": ".", "config_path": "pietto.toml"},
+        "inputs": [
+            {"path": "deps/model/model.pietto", "kind": "source", "status": "parsed"},
+            {"path": "queries.pietto", "kind": "source", "status": "parsed"},
+        ],
+        "diagnostics": [],
+        "cli_errors": [],
+        "result": {"check": {"files_total": 2, "files_ok": 2, "files_with_errors": 0}},
+    }
+    assert (out, err) == ("Project check OK: .\nFiles checked: 2\n", "")
+
+
+def test_project_check_reports_parse_errors_of_every_package_at_their_keys(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Two dependency packages that do not parse: both are reported, each at
+    # its module's project-relative path, with no package prefix.
+    root = tmp_path / "project"
+    root.mkdir()
+    _write_package_tree(
+        root,
+        _TreePackage("deps/a", "a", (("bad.pietto", b"shape A:\n    id Int\n"),)),
+        _TreePackage("deps/b", "b", (("bad.pietto", b"shape B:\n    id Int\n"),)),
+        _TreePackage(".", "shop", (("main.pietto", _ROW),), ("deps/a", "deps/b")),
+    )
+
+    json_code, document, text_code, out, err = _package_check(root, capsys)
+
+    assert json_code == text_code == 1
+    assert (document["ok"], document["cli_errors"]) == (False, [])
+    assert [(i["path"], i["status"]) for i in document["inputs"]] == [
+        ("deps/a/bad.pietto", "error"),
+        ("deps/b/bad.pietto", "error"),
+        ("main.pietto", "parsed"),
+    ]
+    assert [
+        (
+            d["code"],
+            d["location"]["path"],
+            d["location"]["line"],
+            d["location"]["column"],
+        )
+        for d in document["diagnostics"]
+    ] == [
+        ("PIE-P1000", "deps/a/bad.pietto", 2, 8),
+        ("PIE-P1000", "deps/b/bad.pietto", 2, 8),
+    ]
+    assert document["result"] == {
+        "check": {"files_total": 3, "files_ok": 1, "files_with_errors": 2}
+    }
+    assert out == ""
+    assert err == (
+        "deps/a/bad.pietto:2:8 PIE-P1000 error: Missing ':' before 'Int'.\n"
+        "deps/b/bad.pietto:2:8 PIE-P1000 error: Missing ':' before 'Int'.\n"
+    )
+
+
+def test_project_check_never_imports_a_dependency_module_by_its_project_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The graft witness: the root names its dependency's module by that
+    # module's project-relative path, which is no target in its package.
+    root = _model_tree(
+        tmp_path / "project",
+        queries=_PACKAGE_QUERIES.replace(
+            "package:example/model/model.pietto", "deps/model/model.pietto"
+        ),
+    )
+
+    json_code, document, text_code, out, err = _package_check(root, capsys)
+
+    message = 'Unresolved module import target: "deps/model/model.pietto"'
+    assert json_code == text_code == 1
+    assert [
+        (d["code"], d["location"]["path"], d["location"]["line"], d["message"])
+        for d in document["diagnostics"]
+    ] == [("PIE-S2701", "queries.pietto", 1, message)]
+    assert (out, err) == ("", f"queries.pietto:1:6 PIE-S2701 error: {message}\n")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "stale-root-pin",
+        "stale-dependency-pin",
+        "dependency-manifest",
+        "cycle",
+        "conflict",
+        "diamond",
+        "one-path",
+        "one-file",
+        pytest.param(
+            "dependency-path-drive",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="NTFS forbids ':' in names"
+            ),
+        ),
+        "module-not-utf8",
+        "module-oversize",
+    ],
+)
+def test_project_check_reports_a_refused_package_tree_as_cli_errors_only(
+    case: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _refused_tree(tmp_path / "project", case)
+
+    json_code, document, text_code, out, err = _package_check(root, capsys)
+
+    assert json_code == text_code == 2
+    expected = _REFUSED[case]
+    assert document == {
+        "schema_version": 2,
+        "command": "check",
+        "mode": "project",
+        "ok": False,
+        "project": {"root": ".", "config_path": "pietto.toml"},
+        "inputs": [],
+        "diagnostics": [],
+        "cli_errors": [dict(zip(("kind", "message", "path"), expected))],
+        "result": {"check": {"files_total": 0, "files_ok": 0, "files_with_errors": 0}},
+    }
+    kind, message, path = expected
+    assert (out, err) == ("", f"project error: {kind}: {message} (path: {path})\n")
+
+
+def test_project_check_keeps_refusing_a_schema_3_package_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _model_tree(tmp_path / "project")
+    config = (root / "pietto.toml").read_text()
+    (root / "pietto.toml").write_text(
+        config.replace("schema_version = 4", "schema_version = 3").replace(
+            "\n[capability_environment]\n", ""
+        )
+    )
+
+    json_code, document, text_code, out, err = _package_check(root, capsys)
+
+    message = (
+        "check --project reads schema_version 1, 2 or 4 projects and emit-sql"
+        " --project schema_version 2 ones; this schema_version 3"
+        " package-root project is read by check --project and explain --project"
+        " once converted to schema_version 4."
+    )
+    assert json_code == text_code == 2
+    assert (document["inputs"], document["cli_errors"]) == (
+        [],
+        [{"kind": "config_schema", "message": message, "path": "pietto.toml"}],
+    )
+    assert (out, err) == (
+        "",
+        f"project error: config_schema: {message} (path: pietto.toml)\n",
+    )
+
+
+_TRGM_ENVIRONMENT = """
+[[capability_environment.profiles]]
+namespace = "profiles"
+name = "base"
+release = "r1"
+kind = "base"
+database_family = "PostgreSQL"
+database_release = "18"
+
+[[capability_environment.profiles]]
+namespace = "profiles"
+name = "trgm"
+release = "r1"
+kind = "overlay"
+database_family = "PostgreSQL"
+database_release = "18"
+extension_identity = "pg_trgm"
+extension_release = "1.6"
+base_namespace = "profiles"
+base_name = "base"
+base_release = "r1"
+
+[[capability_environment.targets]]
+database_family = "PostgreSQL"
+database_release = "18"
+base_profile_namespace = "profiles"
+base_profile_name = "base"
+base_profile_release = "r1"
+
+[[capability_environment.targets.overlays]]
+namespace = "profiles"
+name = "trgm"
+release = "r1"
+"""
+
+
+def test_project_check_reads_a_package_roots_capability_environment_as_configuration_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A target with a pg_trgm overlay does not make the extension's functions
+    # callable: check reports PIE-S2103, byte-equal to the schema-2 twin.
+    module = (
+        "shape User:\n    id: Int\n    name: Text\n\n"
+        'source users: User = postgres.table("users")\n\n'
+        'query matches:\n    from users\n    select s = similarity(name, "a")\n'
+    )
+    root = tmp_path / "project"
+    root.mkdir()
+    _write_package_tree(
+        root, _TreePackage(".", "shop", (("main.pietto", module.encode()),))
+    )
+    with (root / "pietto.toml").open("a") as config:
+        config.write(_TRGM_ENVIRONMENT)
+    twin = tmp_path / "twin"
+    _write(twin, "main.pietto", module)
+    _write(
+        twin,
+        "pietto.toml",
+        'schema_version = 2\n\n[sources]\ninclude = ["main.pietto"]\n',
+    )
+
+    checked = _package_check(root, capsys)
+
+    assert checked == _package_check(twin, capsys)
+    json_code, document, _, out, err = checked
+    assert json_code == 1
+    assert [(d["code"], d["message"]) for d in document["diagnostics"]] == [
+        ("PIE-S2103", "Unknown function: similarity")
+    ]
+    assert (out, err) == (
+        "",
+        "main.pietto:9:16 PIE-S2103 error: Unknown function: similarity\n",
+    )
+
+
+_EX = "namespace='example', name="
+# Each refused package tree's one CLI error at a project-relative path: the
+# loader's kind and message, as explain --project reports them, except that a
+# dependency cycle, conflict or diamond keeps only explain's message (explain
+# gives it the code cycle, conflict or diamond; check gives project_path), and
+# one-path, one-file and dependency-path-drive are refusals explain --project
+# never reaches.
+_REFUSED = {
+    "stale-root-pin": (
+        "project_resource",
+        "Package content digest does not match the declared root sha256.",
+        "pietto-package.toml",
+    ),
+    "stale-dependency-pin": (
+        "project_resource",
+        "In dependency package example/model@1.0.0: Package content digest does"
+        " not match the sha256 pinned by [[dependencies]] in example/shop@1.0.0.",
+        "deps/model/pietto-package.toml",
+    ),
+    "dependency-manifest": (
+        "config_schema",
+        "In dependency package example/model@1.0.0: Package manifest assets[0]"
+        " contains unsupported key: extra.",
+        "deps/model/pietto-package.toml",
+    ),
+    "cycle": (
+        "project_path",
+        f"Dependency cycle: {_EX}'root', version='1.0.0' --dependency[0]"
+        f" path='deps/geo' resolved='deps/geo'--> {_EX}'geo', version='1.0.0' |"
+        f" {_EX}'geo', version='1.0.0' --dependency[0] path='../..' resolved='.'-->"
+        f" {_EX}'root', version='1.0.0'",
+        "deps/geo/pietto-package.toml",
+    ),
+    "conflict": (
+        "project_path",
+        "Dependency conflict (one identity resolves to incompatible local package"
+        " authorities; incompatible content digest pins):"
+        f" {_EX}'root', version='1.0.0' --dependency[0] path='../one'"
+        f" resolved='one'--> {_EX}'geo', version='1.0.0' |"
+        f" {_EX}'root', version='1.0.0' --dependency[1] path='../two'"
+        f" resolved='two'--> {_EX}'geo', version='1.0.0'. No package winner was"
+        " selected.",
+        "app/pietto-package.toml",
+    ),
+    "diamond": (
+        "project_path",
+        f"Dependency diamond: {_EX}'a', version='1.0.0' --dependency[0]"
+        f" path='../shared' resolved='shared'--> {_EX}'shared', version='1.0.0' |"
+        f" {_EX}'b', version='1.0.0' --dependency[0] path='../shared'"
+        f" resolved='shared'--> {_EX}'shared', version='1.0.0' converge on"
+        f" {_EX}'shared', version='1.0.0'; the no-winner policy rejects"
+        " deduplication.",
+        "b/pietto-package.toml",
+    ),
+    # The three refusals explain --project never reaches.
+    "one-path": (
+        "project_path",
+        "Package modules of two packages share one project path:"
+        f" {_EX}'geo', version='1.0.0' asset='model.pietto' |"
+        f" {_EX}'root', version='1.0.0' asset='deps/geo/model.pietto'. No package"
+        " winner was selected.",
+        "deps/geo/model.pietto",
+    ),
+    "one-file": (
+        "project_path",
+        "Package assets of two packages are one physical file:"
+        f" {_EX}'geo', version='1.0.0' asset='model.pietto' |"
+        f" {_EX}'root', version='1.0.0' asset='main.pietto'. No package winner was"
+        " selected.",
+        "main.pietto",
+    ),
+    "dependency-path-drive": (
+        "project_path",
+        "Package dependency path does not resolve to a valid project path:"
+        f" {_EX}'root', version='1.0.0' --dependency[0] path='../c:dep'"
+        f" resolved='c:dep'--> {_EX}'dep', version='1.0.0'.",
+        "app/../c:dep",
+    ),
+    "module-not-utf8": (
+        "source_read",
+        "In dependency package example/geo@1.0.0: Package module source must be"
+        " valid UTF-8.",
+        "deps/geo/model.pietto",
+    ),
+    "module-oversize": (
+        "source_read",
+        "In dependency package example/geo@1.0.0: Package asset exceeds the"
+        " maximum supported size of 1048576 bytes.",
+        "deps/geo/model.pietto",
+    ),
+}
+
+
+def _activate(root: Path, path: str, name: str, digest: str) -> None:
+    (root / "pietto.toml").write_text(
+        f'schema_version = 4\n\n[package]\npath = "{path}"\nnamespace = "example"\n'
+        f'name = "{name}"\nversion = "1.0.0"\nsha256 = "{digest}"\n\n'
+        "[capability_environment]\n"
+    )
+
+
+def _dependency(name: str, digest: str, path: str) -> tuple[str, str, str, str, str]:
+    return ("example", name, "1.0.0", digest, path)
+
+
+def _refused_tree(root: Path, case: str) -> Path:
+    """A schema-4 root whose package tree the front half refuses as ``case``."""
+
+    if case.startswith("stale") or case == "dependency-manifest":
+        _model_tree(root)
+        edited = {
+            "stale-root-pin": "queries.pietto",
+            "stale-dependency-pin": "deps/model/model.pietto",
+            "dependency-manifest": "deps/model/pietto-package.toml",
+        }[case]
+        with (root / edited).open("a") as file:
+            file.write("\nextra = 1\n" if case == "dependency-manifest" else "\n")
+        return root
+    root.mkdir(parents=True)
+    rows = (("main.pietto", _ROW),)
+    if case == "cycle":
+        geo = _write_package(
+            root,
+            "deps/geo",
+            name="geo",
+            assets=rows,
+            dependencies=(_dependency("root", "0" * 64, "../.."),),
+        )
+        digest = _write_package(
+            root, ".", assets=rows, dependencies=(_dependency("geo", geo, "deps/geo"),)
+        )
+        _activate(root, ".", "root", digest)
+    elif case == "conflict":
+        one = _write_package(root, "one", name="geo", assets=rows)
+        two = _write_package(root, "two", name="geo", assets=(("x.pietto", _ROW),))
+        digest = _write_package(
+            root,
+            "app",
+            assets=rows,
+            dependencies=(
+                _dependency("geo", one, "../one"),
+                _dependency("geo", two, "../two"),
+            ),
+        )
+        _activate(root, "app", "root", digest)
+    elif case == "diamond":
+        shared = _write_package(root, "shared", name="shared", assets=rows)
+        a, b = (
+            _write_package(
+                root,
+                name,
+                name=name,
+                assets=rows,
+                dependencies=(_dependency("shared", shared, "../shared"),),
+            )
+            for name in ("a", "b")
+        )
+        digest = _write_package(
+            root,
+            "app",
+            assets=rows,
+            dependencies=(_dependency("a", a, "../a"), _dependency("b", b, "../b")),
+        )
+        _activate(root, "app", "root", digest)
+    elif case == "dependency-path-drive":
+        dep = _write_package(root, "c:dep", name="dep", assets=rows)
+        digest = _write_package(
+            root,
+            "app",
+            assets=rows,
+            dependencies=(_dependency("dep", dep, "../c:dep"),),
+        )
+        _activate(root, "app", "root", digest)
+    elif case.startswith("module-"):
+        model = b"\xff\xfe" if case == "module-not-utf8" else b" " * 1_048_577
+        geo = _write_package(
+            root, "deps/geo", name="geo", assets=(("model.pietto", model),)
+        )
+        digest = _write_package(
+            root, ".", assets=rows, dependencies=(_dependency("geo", geo, "deps/geo"),)
+        )
+        _activate(root, ".", "root", digest)
+    else:
+        geo = _write_package(
+            root, "deps/geo", name="geo", assets=(("model.pietto", _ROW),)
+        )
+        if case == "one-file":
+            (root / "main.pietto").hardlink_to(root / "deps/geo/model.pietto")
+        asset = "deps/geo/model.pietto" if case == "one-path" else "main.pietto"
+        digest = _write_package(
+            root,
+            ".",
+            assets=((asset, _ROW),),
+            dependencies=(_dependency("geo", geo, "deps/geo"),),
+        )
+        _activate(root, ".", "root", digest)
+    return root
 
 
 def _read_json_document(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:

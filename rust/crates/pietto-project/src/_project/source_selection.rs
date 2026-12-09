@@ -88,11 +88,13 @@ pub fn select_project_sources(
     };
     let selected = _verify_pinned_root(pinned_root).and_then(|()| {
         if config.compilation_mode == ProjectCompilationMode::PackageRoot {
+            // Native only (package compilation): check --project admits a schema-4 root
+            // itself; every other reader still refuses it here.
             let version = config.schema_version;
             return Ok(Err(format!(
-                "check --project reads schema_version 1 or 2 projects and emit-sql --project \
+                "check --project reads schema_version 1, 2 or 4 projects and emit-sql --project \
                  schema_version 2 ones; this schema_version {version} package-root project is read \
-                 by explain --project{}.",
+                 by check --project and explain --project{}.",
                 if version == 4 {
                     ""
                 } else {

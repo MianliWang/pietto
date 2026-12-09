@@ -738,9 +738,12 @@ pub fn _selects_json_format(arguments: &[PyStr]) -> bool {
             .all(|value| value == _FORMAT_TEXT || value == _FORMAT_JSON)
 }
 
-/// py: `cli.py:516`
-const _PROJECT_HINT_SCHEMAS: &[(&str, &[i64])] =
-    &[("check", &[1, 2]), ("emit-sql", &[2]), ("explain", &[2, 4])];
+/// py: `cli.py:516`; native only: check also reads a schema-4 package root.
+const _PROJECT_HINT_SCHEMAS: &[(&str, &[i64])] = &[
+    ("check", &[1, 2, 4]),
+    ("emit-sql", &[2]),
+    ("explain", &[2, 4]),
+];
 
 /// py: `cli.py:521`
 const _PROJECT_HINT_ARGUMENTS: &[(&str, &str)] = &[(
@@ -1056,10 +1059,19 @@ fn _run_check_command(namespace: &Namespace) -> Out<i64> {
 
 /// py: `cli.py:772` — run project check in text or project JSON v2 mode.
 pub fn _run_project_check(root: &PyStr, output_format: &str) -> Out<i64> {
-    use pietto_project::_project::check::{check_project_parse_only, check_project_semantics};
+    use pietto_project::_project::check::{
+        ProjectAdmission, check_project_parse_only_admitted, check_project_semantics,
+    };
     let mut ast = Ast::new();
     let root = pietto_project::py::StrOrPath::Path(os_path(root)?);
-    let parse_result = check_project_parse_only(&mut ast, &root, None, &Default::default());
+    // Native only: a schema-4 root is checked as its package tree (package compilation).
+    let parse_result = check_project_parse_only_admitted(
+        &mut ast,
+        &root,
+        None,
+        &Default::default(),
+        ProjectAdmission::PackageRoot,
+    );
     if output_format == _FORMAT_JSON {
         if parse_result.ok() {
             reached("project-semantic");

@@ -190,6 +190,54 @@ fn render(result: &ProjectDiscoveryResult, root: &Path) -> Json {
     ])
 }
 
+/// Oracle texts the native selection no longer prints, each with the native text in its place
+/// (PC4): the shared package-root refusal names the commands that read a schema-4 root since
+/// package compilation opened them (PC.01), and `fmt --project` points a package root to
+/// `pietto fmt FILE`, not to a schema-2 config that would replace its own.
+const REGISTERED_TEXTS: &[(&str, &str)] = &[
+    (
+        "check --project reads schema_version 1 or 2 projects and emit-sql --project \
+         schema_version 2 ones; this schema_version 3 package-root project is read by explain \
+         --project once converted to schema_version 4.",
+        "check --project reads schema_version 1, 2 or 4 projects and emit-sql --project \
+         schema_version 2 ones; this schema_version 3 package-root project is read by check \
+         --project and explain --project once converted to schema_version 4.",
+    ),
+    (
+        "fmt --project needs schema_version = 2 (explicit modules); this project uses \
+         schema_version 3. Select the package's modules with a schema_version = 2 pietto.toml in \
+         the package directory.",
+        "fmt --project needs schema_version = 2 (explicit modules); this project uses \
+         schema_version 3. Format each package module with pietto fmt FILE.",
+    ),
+];
+
+/// `value` with each registered oracle text replaced, counting the replacements in `hits`.
+fn registered(value: &Json, hits: &mut usize) -> Json {
+    match value {
+        Json::Str(found) => {
+            match REGISTERED_TEXTS
+                .iter()
+                .find(|(oracle, _)| found.as_str() == Some(oracle))
+            {
+                Some((_, native)) => {
+                    *hits += 1;
+                    s(native)
+                }
+                None => value.clone(),
+            }
+        }
+        Json::Array(values) => Json::Array(values.iter().map(|v| registered(v, hits)).collect()),
+        Json::Object(pairs) => Json::Object(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.clone(), registered(v, hits)))
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
 #[test]
 fn source_selection_matches_the_oracle() {
     let data = std::fs::read_to_string(concat!(
@@ -200,7 +248,7 @@ fn source_selection_matches_the_oracle() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("selection-oracle")
         .join("c");
-    let (mut cells, mut failures) = (0, 0);
+    let (mut cells, mut failures, mut hits) = (0, 0, 0);
     for line in data.lines() {
         let line = pyvalue::json_read::loads(
             &PyStr::from(line),
@@ -314,6 +362,7 @@ fn source_selection_matches_the_oracle() {
             }
             (arr(walk), want.clone())
         };
+        let want = registered(&want, &mut hits);
         cells += 1;
         if got != want {
             failures += 1;
@@ -323,6 +372,11 @@ fn source_selection_matches_the_oracle() {
         }
     }
     let _ = std::fs::remove_dir_all(&root);
-    eprintln!("selection: {} / {cells} cells equal", cells - failures);
+    eprintln!(
+        "selection: {} / {cells} cells equal ({hits} registered texts)",
+        cells - failures
+    );
     assert_eq!(failures, 0);
+    // Each registered text is still the oracle's: a registration never goes stale unseen.
+    assert_eq!(hits, REGISTERED_TEXTS.len());
 }

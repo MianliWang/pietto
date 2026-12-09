@@ -210,10 +210,42 @@ For a `schema_version = 2` explicit-module project it writes the
 objects are the ones below. A configuration that does not load, and schema
 versions 1 and 3, get the Project Explain Artifact v1 failure, which reports
 `config_schema` at `pietto.toml` for schema versions 1 and 3. Readers branch
-on `format` first. `check --project` reads schema versions 1 and 2, and
+on `format` first. `check --project` reads schema versions 1, 2 and 4, and
 `emit-sql --project` reads schema version 2; see
 [Schema compatibility](../project-package.md#schema-compatibility) and
 [Explaining a package-root project](../project-package.md#explaining-a-package-root-project).
+On a `schema_version = 4` package root (from `0.2.5`)
+`check --project` compiles the whole package tree as explicit modules, with
+no new member: `inputs` lists every module of every package once, by its
+project-relative path (the package directory, `/`, its asset path), in that
+path's code-point order, and every diagnostic and related location uses that
+path. When the package tree cannot be loaded, the check reports the
+`cli_errors` of that step only, with `inputs: []`, no diagnostics and exit 2.
+A failure that `explain --project` also reports has explain's message: a
+stale pin is `project_resource` and a module over the size limit or not valid
+UTF-8 is `source_read`, explain's kinds too, while a dependency cycle,
+conflict or diamond is `project_path`, where explain reports it under a code
+of its own, such as `diamond`, with exit 1. The messages are explain's, not
+its set or order of errors: once the pin, graph, refusal and collision steps
+pass, the check lists every module that is not valid UTF-8, across packages,
+in path order, where explain stops at the first dependency that fails.
+Three more refusals, which explain never reaches, are `project_path` naming
+the occurrences: two packages' modules at one path, one physical file listed
+by two packages, and a dependency path that resolves to no valid project
+path. Each `path` is project-relative: an error in a `[[dependencies]]` entry
+that the structure check of the declaring manifest reports
+(`Package manifest ...`) lies at that `pietto-package.toml`, or, for a path
+that breaks the path policy, at the declaring package's directory joined to
+the path as written; a malformed version or sha256 (`Package dependency ...`),
+a path that escapes the project root or resolves to no valid project path,
+that last refusal included, and a missing dependency directory lie at the
+declaring package's directory joined to the path as written (such as
+`app/../geo`); a located dependency that does not match its entry or its pin
+at that dependency's `pietto-package.toml`; a cycle, conflict or diamond
+at the declaring package's `pietto-package.toml`; two modules at one path, or
+one physical file, at the later module's path; and a module's bytes failure
+at the module's path; see
+[Compiling a package-root project](../project-package.md#compiling-a-package-root-project).
 
 The source-only `migrate PATH` command is separate from project invocation
 and from JSON v1/v2. It emits a complete migrated source or a refusal with no
@@ -1065,13 +1097,13 @@ The planned v2 project kinds are:
 | `usage` | Recognized project JSON command has invalid or missing arguments |
 | `unsupported_dialect` | Supplied or configured SQL dialect is unsupported |
 | `project_root` | Explicit root is missing, invalid, inaccessible, or not a directory |
-| `config_read` | `pietto.toml` cannot be read |
-| `config_parse` | TOML syntax is invalid, the bytes of `pietto.toml` are not UTF-8, or it starts with a UTF-8 byte-order mark |
-| `config_schema` | Parsed configuration violates the strict schema |
-| `project_path` | A configured or selected path violates project path policy; in project `emit-sql` and project `explain` relation columns, also a selected source or source directory whose name is not valid UTF-8 where a path in the document would name it (its SQL request or a relation's `module`, a diagnostic or blocker located in that file, which the document then leaves out, or another input error about it, whose `path` is then null); a message that names it shows it escaped (`\udcff`) and is kept |
+| `config_read` | `pietto.toml` cannot be read, or, for a `schema_version = 4` package root, the root's or a dependency's `pietto-package.toml` |
+| `config_parse` | TOML syntax is invalid, the bytes of `pietto.toml` are not UTF-8, or it starts with a UTF-8 byte-order mark; for a `schema_version = 4` package root, the same for the root's or a dependency's `pietto-package.toml` |
+| `config_schema` | Parsed configuration violates the strict schema, including, for a `schema_version = 4` package root, the root's or a dependency's `pietto-package.toml` |
+| `project_path` | A configured or selected path violates project path policy, including, for a `schema_version = 4` package root, a dependency cycle, conflict or diamond of its package tree (at the declaring package's `pietto-package.toml`, with the message `explain --project` gives it), two package modules of two packages at one project-relative path or in one physical file (naming both, at the later one), and a dependency path that resolves to no valid project path (naming its occurrence, at the declaring package's directory joined to the path as written); in project `emit-sql` and project `explain` relation columns, also a selected source or source directory whose name is not valid UTF-8 where a path in the document would name it (its SQL request or a relation's `module`, a diagnostic or blocker located in that file, which the document then leaves out, or another input error about it, whose `path` is then null); a message that names it shows it escaped (`\udcff`) and is kept |
 | `project_glob` | A pattern is invalid or source selection fails |
-| `project_resource` | A project discovery, loading, or presentation budget is exceeded, including TOML in `pietto.toml` or a package manifest nested too deeply to load; in project `explain` relation columns, also a column fact that is unavailable (`Project relation columns are unavailable.`) |
-| `source_read` | A selected source cannot be read or decoded |
+| `project_resource` | A project discovery, loading, or presentation budget is exceeded, including TOML in `pietto.toml` or a package manifest nested too deeply to load, and, for a `schema_version = 4` package root, a package directory, root or dependency, that is missing or inaccessible, and a package whose content no longer matches its pinned `sha256`; in project `explain` relation columns, also a column fact that is unavailable (`Project relation columns are unavailable.`) |
+| `source_read` | A selected source cannot be read or decoded, including, for a `schema_version = 4` package root, a package module over the size limit or not valid UTF-8 (with the message `explain --project` gives it, at the module's project-relative path) |
 | `output_path` | Project output path fails safety validation |
 | `output_write` | Atomic project output write or replacement fails, or the output file is read-only or belongs to another user |
 | `emission_contract_read` | Project `emit-sql` only: the `--emission-contract` file cannot be read safely, because its path is not a normalized project-relative path, or it escapes the root, is a symbolic link, is not a regular file, is absent, exceeds 1 MiB, or changes while it is read; `path` is null for a path that is not valid UTF-8 |

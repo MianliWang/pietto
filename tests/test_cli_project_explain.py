@@ -487,3 +487,28 @@ def test_package_root_explain_accepts_def_and_relationship_items(
     document = json.loads(captured.out)
     assert document["ok"] is True and document["diagnostics"] == []
     assert captured.err == ""
+
+
+def test_a_package_root_that_check_compiles_gets_no_relation_columns(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # PC4: check --project compiles a schema-4 root as its package tree;
+    # explain --project still writes the package document for it.
+    _write_package_tree(
+        tmp_path,
+        _TreePackage("deps/model", "model", (("model.pietto", SOURCE),)),
+        _TreePackage(
+            ".",
+            "shop",
+            (("main.pietto", b"shape Item:\n    id: Int\n"),),
+            ("deps/model",),
+        ),
+    )
+    assert cli.main(["check", "--project", str(tmp_path)]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["explain", "--project", str(tmp_path), "--format", "json"]) == 0
+
+    document = json.loads(capsys.readouterr().out)
+    assert document["format"] == "pietto.project-explain.v1"
+    assert "relations" not in document

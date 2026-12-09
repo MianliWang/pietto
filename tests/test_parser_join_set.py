@@ -239,7 +239,8 @@ sha256 = "'''
     document = json.loads(captured.out)
     assert not document["ok"] and document["inputs"] == []
     assert any(
-        "package-root project is read by explain --project" in error["message"]
+        "package-root project is read by check --project and explain --project"
+        in error["message"]
         for error in document["cli_errors"]
     )
 

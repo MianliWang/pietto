@@ -34,8 +34,8 @@ number alone does not convert a project.
 |---|---|---|---|
 | `1` | legacy-flat | `schema_version`, `[sources]` | `check --project` |
 | `2` | explicit modules | `schema_version`, `[sources]` | `check --project`, `emit-sql --project`, `explain --project`, `fmt --project` |
-| `3` | package root | `schema_version`, `[package]` | no command; set `4` and add an empty `[capability_environment]` to explain it |
-| `4` | package root with a capability environment | `schema_version`, `[package]`, `[capability_environment]` | `explain --project` |
+| `3` | package root | `schema_version`, `[package]` | no command; set `4` and add an empty `[capability_environment]` to check or explain it |
+| `4` | package root with a capability environment | `schema_version`, `[package]`, `[capability_environment]` | `check --project`, `explain --project` (`check` from `0.2.5`) |
 
 [Projects and packages](../project-package.md#schema-compatibility) describes
 what each mode checks.

@@ -52,9 +52,10 @@ fn test_schema_v3_package_config_returns_before_candidate_discovery() {
     );
     assert_returns_before_discovery(
         root,
-        "check --project reads schema_version 1 or 2 projects and emit-sql --project \
-         schema_version 2 ones; this schema_version 3 package-root project is read by explain \
-         --project once converted to schema_version 4.",
+        // PC4: the native selection names the readers of a schema-4 root.
+        "check --project reads schema_version 1, 2 or 4 projects and emit-sql --project \
+         schema_version 2 ones; this schema_version 3 package-root project is read by check \
+         --project and explain --project once converted to schema_version 4.",
     );
 }
 
@@ -67,8 +68,9 @@ fn test_schema_v4_capability_environment_returns_before_candidate_discovery() {
     );
     assert_returns_before_discovery(
         root,
-        "check --project reads schema_version 1 or 2 projects and emit-sql --project \
-         schema_version 2 ones; this schema_version 4 package-root project is read by explain \
-         --project.",
+        // PC4: the native selection names the readers of a schema-4 root.
+        "check --project reads schema_version 1, 2 or 4 projects and emit-sql --project \
+         schema_version 2 ones; this schema_version 4 package-root project is read by check \
+         --project and explain --project.",
     );
 }

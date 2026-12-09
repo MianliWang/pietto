@@ -16,6 +16,7 @@ from typing import Any, cast
 
 import pytest
 
+from _pietto_project_package import _TreePackage, _write_package_tree
 from pietto import cli
 
 DEADLINE = 30
@@ -313,6 +314,63 @@ class ProcessClient:
         while self.receive() is not None:
             pass
         return self.process.wait(timeout=DEADLINE)
+
+
+def test_a_package_root_that_check_compiles_is_still_refused_by_the_server(
+    tmp_path: Path,
+) -> None:
+    # PC4: check --project compiles a schema-4 root as its package tree; the
+    # editor keeps refusing it, at its pietto.toml, in its own process.
+    root = tmp_path / "shop"
+    root.mkdir()
+    _write_package_tree(
+        root,
+        _TreePackage(
+            "deps/model",
+            "model",
+            (
+                (
+                    "model.pietto",
+                    b"shape User:\n    id: UUID\n    email: Text | None\n"
+                    b"    deleted_at: Timestamp | None\n\n"
+                    b'source users: User = postgres.table("public.users")\n\n'
+                    b"export (\n    shape User,\n    source users,\n)\n",
+                ),
+            ),
+        ),
+        _TreePackage(
+            ".",
+            "shop",
+            (("main.pietto", b"shape Row:\n    id: Int\n"),),
+            ("deps/model",),
+        ),
+    )
+    assert cli.main(["check", "--project", str(root)]) == 0
+    toml_uri = (root / "pietto.toml").as_uri()
+    client = ProcessClient()
+    client.send(init(root), notify("initialized"))
+    while not publishes(client.received, toml_uri):
+        assert client.receive() is not None
+    assert client.finish() == 0
+    assert publishes(client.received, toml_uri) == [
+        {
+            "uri": toml_uri,
+            "diagnostics": [
+                {
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 0},
+                    },
+                    "severity": 1,
+                    "source": "pietto",
+                    "message": "project error: config_schema: check --project reads"
+                    " schema_version 1, 2 or 4 projects and emit-sql --project"
+                    " schema_version 2 ones; this schema_version 4 package-root"
+                    " project is read by check --project and explain --project.",
+                }
+            ],
+        }
+    ]
 
 
 def test_versions_increase_and_the_last_publish_is_the_last_version(

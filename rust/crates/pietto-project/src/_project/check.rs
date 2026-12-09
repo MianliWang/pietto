@@ -19,20 +19,23 @@ use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::{
     Ast, Definition, FunctionDef, Id, ModuleDeclarationKind, ModuleStatement, Script, Span,
 };
-use pietto_ast::syntax_admission::{source_order, unadmitted_syntax_diagnostics};
+use pietto_ast::syntax_admission::{
+    nested_relation_syntax_diagnostics, source_order, unadmitted_syntax_diagnostics,
+};
 use pietto_diag::errors::{
     Diagnostic, PIPE_HINT, Severity, SourceLocation, StrOrPath as DiagStrOrPath,
     with_unjoined_pipe_hints,
 };
 use pietto_package::_project::config::load_project_config;
+use pietto_package::_project::package_compilation::load_package_compilation;
 use pietto_package::py::StrOrPath as PackageStrOrPath;
 use pietto_project_base::_project::path_trust::{
     _fstat_state, _open_pinned_directory, _supports_directory_relative_open,
     ProjectFilesystemState, ProjectPinnedRoot,
 };
 use pietto_project_core::_project::model::{
-    ProjectConfigPath, ProjectDiscoveryError, ProjectDiscoveryErrorKind, ProjectDiscoveryResult,
-    ProjectInput, ProjectParseCheckResult, ProjectParsedInput, ProjectRoot,
+    ProjectConfigLoadResult, ProjectConfigPath, ProjectDiscoveryError, ProjectDiscoveryErrorKind,
+    ProjectDiscoveryResult, ProjectInput, ProjectParseCheckResult, ProjectParsedInput, ProjectRoot,
 };
 use pietto_project_core::_project::model::{
     ProjectSemanticResult, build_empty_project_semantic_result_at,
@@ -65,7 +68,7 @@ use pietto_project_core::_project::selected_input_index::{
 };
 use pietto_project_core::_project::trusted_source::{
     _load_trusted_source, ProjectOverlaySource, ProjectSource, ProjectTrustedSourceFailure,
-    TrustedSourceLoadError,
+    ProjectTrustedSourceSnapshot, TrustedSourceLoadError,
 };
 use pietto_project_core::py::ProjectTrustedSourceSnapshotOrDiagnostic;
 use pietto_semantic::_asof_join::lower_latest_rows;
@@ -1029,18 +1032,38 @@ fn package_root(root: &crate::py::StrOrPath) -> PackageStrOrPath {
     }
 }
 
-/// py: `_project/check.py:753`; `frames` is `load_project_config`'s. (`_admission` is native
-/// only; the package-root branch, PC4, reads it.)
+/// py: `_project/check.py:753`; `frames` is `load_project_config`'s. Native only: under
+/// `PackageRoot` admission a schema-4 root is checked as its package tree (PC.02 (3) (i)), its
+/// modules at their project-relative paths and read from the bytes the front half verified.
 pub fn _check_project_parse_only(
     ast: &mut Ast,
     root: &crate::py::StrOrPath,
     overlays: &IndexMap<PyStr, String>,
     exclude: &BTreeSet<PyStr>,
     frames: u32,
-    _admission: ProjectAdmission,
+    admission: ProjectAdmission,
 ) -> Arc<ProjectParseCheckResult> {
     let config_result = load_project_config(&package_root(root), frames);
-    let selection = select_project_sources(&config_result, exclude);
+    let package = if admission == ProjectAdmission::PackageRoot
+        && config_result.config.as_ref().is_some_and(|config| {
+            config.compilation_mode == ProjectCompilationMode::PackageRoot
+                && config.schema_version == 4
+        }) {
+        assert!(
+            overlays.is_empty() && exclude.is_empty(),
+            "AssertionError: a package root is checked whole, from its verified bytes"
+        );
+        match load_package_compilation(&config_result, frames) {
+            Ok(found) => Some(found),
+            Err(errors) => return _package_front_half_error(&config_result, errors),
+        }
+    } else {
+        None
+    };
+    let selection = match &package {
+        Some((_, snapshots)) => _package_selection(&config_result, snapshots),
+        None => select_project_sources(&config_result, exclude),
+    };
     if !selection.errors.is_empty() {
         return Arc::new(ProjectParseCheckResult {
             root: selection.root.clone(),
@@ -1067,22 +1090,23 @@ pub fn _check_project_parse_only(
     // Every input is read and admitted first, so imports bind each def to its declaring module
     // before any def call is inlined; each input still reports in selected order.
     let mut read: Vec<_Read> = Vec::new();
-    for entry in &index.entries {
-        let outcome = _read_selected_input(
-            ast,
-            pinned_root,
-            entry,
-            overlays.get(&entry.identity.path).map(String::as_str),
-            explicit_modules,
-        );
+    for (position, entry) in index.entries.iter().enumerate() {
+        let source = match &package {
+            Some((_, snapshots)) => _InputSource::Verified(&snapshots[position]),
+            None => overlays
+                .get(&entry.identity.path)
+                .map_or(_InputSource::Disk, |text| _InputSource::Overlay(text)),
+        };
+        let outcome = _read_selected_input(ast, pinned_root, entry, source, explicit_modules);
         let stop = matches!(&outcome, _Read::Outcome(found) if found.3.first().is_some_and(|error| error.path.is_none()));
         read.push(outcome);
         if stop {
             break;
         }
     }
+    let package_compilation = package.map(|(compilation, _)| compilation);
     let def_imports = if explicit_modules {
-        _def_imports(ast, index, &read, None)
+        _def_imports(ast, index, &read, package_compilation.as_ref())
     } else {
         None
     };
@@ -1207,8 +1231,11 @@ pub fn _check_project_parse_only(
         selected_input_index: Some(Arc::clone(index)),
         trusted_source_snapshots,
         module_diagnostic_facts: None,
-        package_compilation: None,
+        package_compilation,
     });
+    result
+        .__post_init__()
+        .unwrap_or_else(|error| panic!("{error}"));
     if result.compilation_mode == ProjectCompilationMode::ExplicitModules {
         // These occurrences need canonical aliases/LET dependencies. All other header errors stop
         // the check here, after the module errors once every module parsed and passed syntax
@@ -1345,6 +1372,72 @@ pub fn _check_project_parse_only(
         return _resolve_legacy_flat_query_names(ast, &result);
     }
     result
+}
+
+/// Native only: a schema-4 root whose package tree the front half refused: its errors, nothing
+/// selected or read.
+fn _package_front_half_error(
+    config_result: &ProjectConfigLoadResult,
+    errors: Vec<Arc<ProjectDiscoveryError>>,
+) -> Arc<ProjectParseCheckResult> {
+    Arc::new(ProjectParseCheckResult {
+        root: config_result.root.clone(),
+        config_path: config_result.config_path.clone(),
+        inputs: Vec::new(),
+        errors,
+        diagnostics: Vec::new(),
+        parsed_inputs: Vec::new(),
+        compilation_mode: ProjectCompilationMode::PackageRoot,
+        modules: Vec::new(),
+        pinned_root: config_result.pinned_root.clone(),
+        selected_input_index: None,
+        trusted_source_snapshots: Vec::new(),
+        module_diagnostic_facts: None,
+        package_compilation: None,
+    })
+}
+
+/// Native only: the selection of a mounted package tree, every module of every package at its
+/// project-relative path in that order, compiled as explicit modules.
+fn _package_selection(
+    config_result: &ProjectConfigLoadResult,
+    snapshots: &[Arc<ProjectTrustedSourceSnapshot>],
+) -> Arc<ProjectDiscoveryResult> {
+    let pinned_root = config_result
+        .pinned_root
+        .clone()
+        .expect("AssertionError: a mounted package tree has a pinned root");
+    let entries: Vec<Arc<ProjectSelectedInputEntry>> = snapshots
+        .iter()
+        .map(|snapshot| Arc::clone(&snapshot.selected_input))
+        .collect();
+    let inputs: Vec<Arc<ProjectInput>> = entries
+        .iter()
+        .map(|entry| Arc::clone(&entry.project_input))
+        .collect();
+    let mode = ProjectCompilationMode::ExplicitModules;
+    let modules = _build_project_logical_modules(mode, &inputs, &[])
+        .unwrap_or_else(|error| panic!("{error}"));
+    let index = ProjectSelectedInputIndex::new(Arc::clone(&pinned_root), entries)
+        .unwrap_or_else(|error| panic!("{error}"));
+    Arc::new(ProjectDiscoveryResult {
+        root: Some(config_result.root.clone().unwrap_or_else(|| {
+            Arc::new(ProjectRoot {
+                path: PyStr::from(_PROJECT_ROOT_PATH),
+            })
+        })),
+        config_path: Some(config_result.config_path.clone().unwrap_or_else(|| {
+            Arc::new(ProjectConfigPath {
+                path: _PROJECT_CONFIG_PATH.to_owned(),
+            })
+        })),
+        inputs,
+        errors: Vec::new(),
+        compilation_mode: mode,
+        modules,
+        pinned_root: Some(pinned_root),
+        selected_input_index: Some(Arc::new(index)),
+    })
 }
 
 fn source_text(source: &ProjectSource) -> &str {
@@ -2063,7 +2156,13 @@ pub fn _parse_selected_input(
     unadmitted_paths_out: Option<&mut BTreeSet<PyStr>>,
     frames: u32,
 ) -> _InputOutcome {
-    match _read_selected_input(ast, pinned_root, selected_input, None, explicit_modules) {
+    match _read_selected_input(
+        ast,
+        pinned_root,
+        selected_input,
+        _InputSource::Disk,
+        explicit_modules,
+    ) {
         _Read::Outcome(outcome) => outcome,
         _Read::Input(mut read) => {
             let any_trace = read.any_trace.take();
@@ -2086,13 +2185,26 @@ pub fn _parse_selected_input(
     }
 }
 
-/// py: `_project/check.py:1568`: read one selected input (from `overlay` when given) and parse it
-/// into `ast`, up to its syntax admission.
+/// Where [`_read_selected_input`] reads a selected input's text (Python's `overlay` argument,
+/// plus a native-only variant).
+#[derive(Debug, Clone, Copy)]
+pub enum _InputSource<'a> {
+    /// The file, read under its selection's trust checks.
+    Disk,
+    /// Editor text read in place of the file.
+    Overlay(&'a str),
+    /// Native only (package compilation): a package module's bytes, read and verified once under
+    /// its package pin and never read again.
+    Verified(&'a Arc<ProjectTrustedSourceSnapshot>),
+}
+
+/// py: `_project/check.py:1568`: read one selected input from `source` and parse it into `ast`,
+/// up to its syntax admission.
 pub fn _read_selected_input(
     ast: &mut Ast,
     pinned_root: &ProjectPinnedRoot,
     selected_input: &Arc<ProjectSelectedInputEntry>,
-    overlay: Option<&str>,
+    source: _InputSource,
     explicit_modules: bool,
 ) -> _Read {
     let path = &selected_input.identity.path;
@@ -2102,8 +2214,11 @@ pub fn _read_selected_input(
             status: _ERROR_STATUS.to_owned(),
         })
     };
-    let trusted_source = match overlay {
-        None => match _read_selected_source(pinned_root, selected_input) {
+    let trusted_source = match source {
+        _InputSource::Verified(snapshot) => {
+            ProjectSource::ProjectTrustedSourceSnapshot(Arc::clone(snapshot))
+        }
+        _InputSource::Disk => match _read_selected_source(pinned_root, selected_input) {
             Err(error) => return _Read::Outcome((failed(), None, None, vec![error], Vec::new())),
             Ok(ProjectTrustedSourceSnapshotOrDiagnostic::Diagnostic(diagnostic)) => {
                 return _Read::Outcome((failed(), None, None, Vec::new(), vec![diagnostic]));
@@ -2112,7 +2227,7 @@ pub fn _read_selected_input(
                 snapshot,
             )) => ProjectSource::ProjectTrustedSourceSnapshot(snapshot),
         },
-        Some(text) => match _overlay_source(selected_input, text) {
+        _InputSource::Overlay(text) => match _overlay_source(selected_input, text) {
             ProjectOverlaySourceOrDiagnostic::Diagnostic(diagnostic) => {
                 return _Read::Outcome((failed(), None, None, Vec::new(), vec![diagnostic]));
             }
@@ -2169,8 +2284,16 @@ pub fn _read_selected_input(
         );
         any_trace = Some(trace);
     }
-    let gate =
+    let mut gate =
         unadmitted_syntax_diagnostics(ast, script, explicit_modules, false, &SemanticHooksImpl);
+    if let _InputSource::Verified(_) = source {
+        // A package module keeps PIE-S2801 at `collect` and `unnest`, as explain reads it
+        // (PC.02 (3) (v)); first, as outside an EXPLICIT_MODULES project.
+        gate = nested_relation_syntax_diagnostics(ast, script)
+            .into_iter()
+            .chain(gate)
+            .collect();
+    }
     _Read::Input(_ReadInput {
         entry: Arc::clone(selected_input),
         trusted_source,
@@ -2409,8 +2532,7 @@ pub fn read_explicit_module_sources(
             "Set schema_version = 2 and declare the names a file uses from another file with \
              import and export."
         } else {
-            "Select the package's modules with a schema_version = 2 pietto.toml in the package \
-             directory."
+            "Format each package module with pietto fmt FILE."
         };
         let error = ProjectDiscoveryError {
             kind: ProjectDiscoveryErrorKind::ConfigSchema,

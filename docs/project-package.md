@@ -93,11 +93,12 @@ Each project command reads only some schema versions:
 | `1` legacy-flat | `[sources]` | yes | no | no | no |
 | `2` explicit modules | `[sources]` | yes | yes | yes: [relation columns](#listing-relation-columns) | yes |
 | `3` package root | `[package]` | no | no | no; convert it to `4` | no |
-| `4` package root | `[package]`, `[capability_environment]` | no | no | yes | no |
+| `4` package root | `[package]`, `[capability_environment]` | yes: [every package](#compiling-a-package-root-project) | no | yes: [the package graph](#explaining-a-package-root-project) | no |
 
 A command given another version fails with `config_schema`.
 Schema 3 and 4 select no source files, so `[sources]` is rejected there; they
-name one package instead (see
+name one package instead, whose manifest lists its modules (see
+[Compiling a package-root project](#compiling-a-package-root-project) and
 [Explaining a package-root project](#explaining-a-package-root-project)).
 
 The modes are explicit compatibility boundaries. A newer branch does not
@@ -154,7 +155,9 @@ nested past 450 levels in any selected file, leaves only the project model's
 diagnostics, without PIE-S2006, as a project is not held to that bound. The
 diagnostics that a check mode selects (PIE-S2303 for a source without a shape,
 and PIE-S2304) are not reported, as project commands take no check mode. `emit-sql --project` and the forms that only explicit modules
-admit need `schema_version = 2`.
+admit need `schema_version = 2`, or for `check --project` also `4`, where a
+package module still refuses `collect` and `unnest` (PIE-S2801,
+[Compiling a package-root project](#compiling-a-package-root-project)).
 
 A legacy-flat project checks no JOIN and no `any(...)` of the current syntax.
 Each JOIN, of any kind and whatever its target, is one PIE-S2334: at its `on`,
@@ -237,15 +240,15 @@ Explain reports the package graph, each package's content digest, the declared
 capability requirements, and their portability across the targets of
 `[capability_environment]`. It parses the package modules and reports their
 syntax errors, but it does not check their semantics: an unknown import, a
-duplicate declaration or an unknown type still gives `ok: true`. Check the
-same files with `check --project` through a schema 2 configuration next to the
-package, as in this layout, where the package is the README quick-start file:
+duplicate declaration or an unknown type still gives `ok: true`.
+`check --project` on the same root checks them (see
+[Compiling a package-root project](#compiling-a-package-root-project)). In
+this layout the package is the README quick-start file:
 
 ```text
 shop/
 ├── pietto.toml            schema 4: pietto explain --project shop
 └── pkg/
-    ├── pietto.toml        schema 2: pietto check --project shop/pkg
     ├── pietto-package.toml
     └── shop.pietto
 ```
@@ -262,15 +265,6 @@ version = "1.0.0"
 [[assets]]
 kind = "module_source"
 path = "shop.pietto"
-```
-
-`shop/pkg/pietto.toml`:
-
-```toml
-schema_version = 2
-
-[sources]
-include = ["*.pietto"]
 ```
 
 `shop/pietto.toml` names the package directory and repeats its namespace, name
@@ -362,6 +356,83 @@ manifest or typed-asset validation fails, when an asset read fails
 (`source_read` for a module file that is missing or not accessible), or when
 the content does not match the pin, for example because of a stale pin.
 
+## Compiling a package-root project
+
+`check --project` compiles a `schema_version = 4` project: the root package
+and every package it depends on are checked as one set of explicit modules.
+Through `0.2.4` it refused schema 4 with `config_schema`; `0.2.5`, which
+opened package compilation, reads it.
+`explain --project` keeps its own document
+([Explaining a package-root project](#explaining-a-package-root-project)): it
+reports the package graph and parses the modules without checking them.
+
+Inside a package, an import target is the path of a module of that package
+relative to its directory, as its manifest lists it.
+
+### What is checked
+
+- The whole tree, all or nothing: every module of every package, imported or
+  not, with the forms of an explicit-module project, except `collect` and
+  `unnest`, which a package module refuses (PIE-S2801), as explain does. An
+  error in any module fails `check --project`.
+- A module's path is its package's directory, `/` and its path in the
+  package, or that path alone in a package at `.`, such as
+  `deps/model/shop.pietto` for the module `shop.pietto` of a package at
+  `deps/model`. `inputs[].path` and diagnostic locations use it, and moving a
+  dependency's directory moves them, as moving a file does in a
+  `schema_version = 2` project. A message prints an import target as
+  written.
+- Before it parses a module, the check verifies every package against its pin
+  and builds the package graph. A failure there is a project error with no
+  inputs (exit 2) at a project-relative path, and the text of an error in a
+  located dependency's manifest, assets or pin starts with
+  `In dependency package NAMESPACE/NAME@VERSION:`, except the errors in its
+  `[[dependencies]]` entries that the structure check of its manifest does
+  not report (below). A failure that explain
+  also reports has explain's text: a stale pin is `project_resource` and a
+  module over the size limit or not valid UTF-8 is `source_read`, at the
+  module's path, explain's kinds too; a cycle, conflicting declarations or a
+  diamond in the package graph is `project_path`, at the declaring package's
+  `pietto-package.toml`, with explain's message only, where explain reports
+  it under a code of its own, such as `diamond`, with exit 1. The texts are
+  explain's, not its set or order of errors: once the pin, graph, refusal
+  and collision steps pass, the check lists every module that is not valid
+  UTF-8, in path order across packages, where explain stops at the first
+  dependency that fails. Three more refusals, which explain never reaches,
+  are `project_path` naming the occurrences: two modules at one path and one
+  file that two packages list, each at the later module's path, and a
+  dependency path that resolves to no valid project path. An error in a
+  `[[dependencies]]` entry has the prefix and the path of the step that finds
+  it. The structure check of the declaring manifest (`Package manifest ...`)
+  gives the declaring package's prefix, when that package is a located
+  dependency, and lies at its `pietto-package.toml`, or, for a path that
+  breaks the path policy, at its directory joined to the path as written,
+  such as `deps/geo//abs`. A malformed version or sha256
+  (`Package dependency ...`), a path that escapes the project root or
+  resolves to no valid project path, that refusal included, and a missing
+  dependency directory have no prefix and lie at the declaring package's
+  directory joined to the path as written, such as `app/../geo`. A located
+  dependency that does not match the entry's namespace, name or version, or
+  its pin, is that dependency's error: its text starts with the prefix of the
+  coordinate the entry declares, at that dependency's `pietto-package.toml`.
+  An import cycle between modules stays PIE-S2703.
+- `[capability_environment]` is read as configuration only: portability stays
+  explain's, and an extension function still fails with PIE-S2103.
+
+### What stays refused
+
+- `schema_version = 3` (`config_schema`; convert it to `4`);
+- `pietto lsp` on a schema 4 root, `fmt --project`, and relation columns
+  (`explain --project` writes the package explain document instead);
+  `fmt --project`'s hint says to format each package module with
+  `pietto fmt FILE`: formatting a module of a package that a manifest pins
+  by `sha256` changes its digest, so update that pin after formatting;
+- `collect` and `unnest` in a package module (PIE-S2801);
+- `emit-sql --project`, `compile_sql` and `compile_all_sql` (`config_schema`),
+  so execution, bundles and saved jobs too;
+- a command that computes pins, remote packages, version ranges and lockfiles
+  ([roadmap](roadmap.md#package-compilation-pc)).
+
 ## Trusted source identity
 
 The project root, configuration file, and selected sources are opened through
@@ -424,9 +495,9 @@ So with `include = ["models/*.pietto"]`, `models/orders.pietto` imports from
 `"models/types.pietto"`, not from `"types.pietto"`, and a source that
 `[sources]` excludes cannot be imported. An unresolved target is PIE-S2701,
 which names the selected paths it may have meant. Import and export
-statements are read only in a `schema_version = 2` project: a LEGACY_FLAT
-project check refuses each one, and a single-file command warns at each one
-(PIE-S2708).
+statements are read only in a `schema_version = 2` project and in the package
+modules of a `schema_version = 4` one: a LEGACY_FLAT project check refuses
+each one, and a single-file command warns at each one (PIE-S2708).
 
 The target module must export the requested declarations, with the kind they
 are exported as; a module may re-export an imported declaration, and such

@@ -107,7 +107,10 @@ file. Roots are fixed for the session; changing them requires a new server.
 
 For every root, the server uses the same project selection as
 `pietto check --project ROOT`. It publishes diagnostics for selected open and
-closed modules. A selected module with exactly one open `file:` URI uses that
+closed modules. A `schema_version = 4` package root, which `check --project`
+compiles as its package tree from `0.2.5`, is not
+checked by the server: it publishes that root's `config_schema` refusal at
+`pietto.toml`, under the alpha change clause of this page. A selected module with exactly one open `file:` URI uses that
 whole unsaved buffer as a diagnostic overlay. The overlay changes no source
 file and is never a trusted source read, compilation input, emission input,
 package input, or execution input.

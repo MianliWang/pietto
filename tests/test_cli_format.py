@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from pietto import cli
+from _pietto_project_package import _TreePackage, _write_package_tree
 
 MESSY = b"shape A:\r\n  id: Int   \r\n"
 FORMATTED = b"shape A:\r\n    id: Int\r\n"
@@ -576,8 +577,7 @@ PACKAGE_ROOT = (
             (
                 f"schema_version = {version}\n{PACKAGE_ROOT}{tables}",
                 version,
-                "Select the package's modules with a schema_version = 2 "
-                "pietto.toml in the package directory.",
+                "Format each package module with pietto fmt FILE.",
             )
             for version, tables in ((3, ""), (4, "[capability_environment]\n"))
         ),
@@ -605,6 +605,33 @@ def test_fmt_project_refuses_another_schema_version_with_a_hint(
         "(path: pietto.toml)\n",
     )
     assert (root / "a.pietto").read_bytes() == MESSY
+
+
+def test_fmt_project_refuses_a_package_root_that_check_compiles(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # PC4: check --project compiles a schema-4 root as its package tree;
+    # fmt --project still refuses it and writes nothing.
+    root = tmp_path / "project"
+    root.mkdir()
+    _write_package_tree(
+        root,
+        _TreePackage("deps/model", "model", (("model.pietto", MESSY),)),
+        _TreePackage(".", "shop", (("main.pietto", MESSY),), ("deps/model",)),
+    )
+    modules = (root / "main.pietto", root / "deps/model/model.pietto")
+    assert cli.main(["check", "--project", str(root)]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["fmt", "--write", "--project", str(root)]) == 2
+
+    assert capsys.readouterr() == (
+        "",
+        "project error: config_schema: fmt --project needs schema_version = 2"
+        " (explicit modules); this project uses schema_version 4. Format each"
+        " package module with pietto fmt FILE. (path: pietto.toml)\n",
+    )
+    assert [module.read_bytes() for module in modules] == [MESSY, MESSY]
 
 
 @pytest.mark.parametrize(
