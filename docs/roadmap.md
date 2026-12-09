@@ -565,23 +565,35 @@ an owner and a latest point for each item that the switch did not take.
 
 ### Package compilation (PC)
 
-On 2026-12-05 the owner chose to open the `def` and `relationship` import
-and export items of PACKAGE_ROOT modules, which PL.98 (2) kept refused, in
-the release after the switch `0.2.4`, which PL.152 (1) numbers `0.2.5`,
-through the full package compilation, the
-package-compilation work package that PL.98 (2) names, and asked for it
-fast; that release waits for it (PL.143 (8), (9), (13)). The work package
-PC compiles a `schema_version = 4` root's package tree as one project, with
-semantic imports across packages, and reuses the existing checks and SQL
-emission, with no grammar change and no new output member. Its Gate 1
-answers, its rows from PC.01 and its own ledger under PL.15 are recorded
-with its batch. It is built in Rust in the sandbox, on a line of its own
-beside L2–L5 that yields to `0.2.4`'s work, and it reaches `main` as one
-batch, with one Gate 2 and one natural CI, after `0.2.4` is published.
+On 2026-12-05 the owner opened PACKAGE_ROOT `def` and `relationship` items
+in the release after the switch (SW-07), which PL.152 (1) numbers `0.2.5`,
+and chose for it the full package-compilation work package of PL.98 (2),
+semantic imports across packages; that release waits for PC, and the switch
+`0.2.4` carries none of it (PC.01). PC compiles the package tree of a `schema_version = 4` project as
+one set of explicit modules: `check --project`, `emit-sql --project`,
+`compile_sql` and `compile_all_sql` read it, and a module imports every kind
+from a direct dependency with a `package:NS/NAME/PATH` target (PC.02; see
+[Compiling a package-root project](project-package.md#compiling-a-package-root-project)).
+Its slices reach `main` after the `0.2.4` release commit as one batch, with
+one Gate 2 and one natural CI (PC.03).
 The next phase, PC2, package-root completion, follows PC (PL.151 (2)):
 it opens refusals that PC leaves on `schema_version = 4` roots, its
 release is `0.2.6` (PL.152 (1)), and its Gate 1 answers and rows are
 recorded with its batch, which lands after PC's.
+
+PC leaves these to later owners. PC2's Gate 1 chooses which of these rows
+it takes, and the owners and latest points named here stand for the rest:
+
+| Subject | Owner | Latest point |
+| --- | --- | --- |
+| `pietto lsp` on a package-root project | the [editor work package](#editor-work-package) | `0.3.0`'s Gate 1 |
+| `compile_query`, bundles, saved results, saved jobs, relay and R2 on a package-root project, which need package identity in compiled records | the owner | `0.3.0`'s Gate 1 |
+| `fmt --project` and relation columns on a package-root project | the [project-mode follow-up](#project-mode-follow-up) | `0.3.0`'s Gate 1 |
+| `collect` and `unnest` in package modules | PC2 | `0.3.0`'s Gate 1 |
+| Emitting a dependency's tables and queries; a command that computes pins; `check` evaluating `[capability_environment]`; a package-qualified module path in output | the owner | `0.3.0`'s Gate 1 |
+| Diamonds and version solving, which must keep one module per path and one package per `package:` target | Phase85 | Phase85's Gate 1 |
+| Remote packages, under a project-relative directory or a package-qualified path | Phase84 | Phase84's Gate 1 |
+| Persistent cache keys over packages | tentative Phase91 | Phase91's Gate 1 |
 
 ### Tests and maintenance
 
@@ -657,7 +669,7 @@ the lead's plan for Phase81–90, which Phase82's Gate 1 records (PL.99
 | `pietto.interop`: its five adapters (six functions), the D80.03 admission table as the interop relief widened it ([Field admission](interop.md#field-admission): a `UUID` as its 16 bytes in pandas and Polars, `decimal256` in pandas only, one level of nesting in both, a nullable `Float` in `to_numpy` and nullable `Int` and `Float` fields in the plots as NaN, and `Float` values in `to_scipy_csr`), with nested fields beyond its one level refused, the D80.04 exception order, and the five `interop-*` extras with their pins | frozen (`FREEZE_CURRENT`): the six functions, their admission table and exception order as [Python interoperability](interop.md) states them, an extra's pin moving only after requalification (PL.120 (5)); nested fields beyond one level refused (`EXPLICITLY_UNSUPPORTED`) | D80.02–D80.06, D80.08, D80.09, AD80.01, PL.47, PL.53; [Phase80 audit](phases/phase-80/completion-audit.md) |
 | The header rule and its tokens retained by Phase76 | decided (PL.101 (4)): removed under the migration/hint compatibility contract, with `migrate` and the PIE-P1000 hints equal to their bytes just before the removal | D75.06, D76.12, PL.101; [Phase76 audit](phases/phase-76/completion-audit.md) |
 | The nested public format; grouping extensions, automatic fan-out repair and a public aggregate state | the nested Arrow format frozen (`FREEZE_CURRENT`); MySQL nesting, grouping extensions, automatic fan-out repair and a public aggregate state refused (`EXPLICITLY_UNSUPPORTED`), as the [support matrix](spec/support-matrix-v1.md#refusals) lists them | Phase71 route, Phase74 handoff |
-| `def` and `relationship` items in PACKAGE_ROOT modules; a built-in table function | for the `def` and `relationship` items, decided (PL.98 (2)): kept refused, which a later `0.2.x` may open compatibly (PL.100 (v)), and Phase90's Gate 1 reviews it again at the latest; for a built-in table function other than `generate_series(Int, Int, Int)`, kept refused (`EXPLICITLY_UNSUPPORTED`): PIE-S2373 in projects and PIE-S2352 in single files (Phase82 P03 refusal checks) | D74.07, D74.12, PL.98 |
+| `def` and `relationship` items in PACKAGE_ROOT modules; a built-in table function | for the `def` and `relationship` items, decided (PL.98 (2), SW-07): kept refused through the switch `0.2.4` and opened in `0.2.5` (PL.152 (1)) by [package compilation](#package-compilation-pc) (PC), a compatible opening (PL.100 (v)); for a built-in table function other than `generate_series(Int, Int, Int)`, kept refused (`EXPLICITLY_UNSUPPORTED`): PIE-S2373 in projects and PIE-S2352 in single files (Phase82 P03 refusal checks) | D74.07, D74.12, PL.98, SW-07, PC.01 |
 | PostgreSQL extension functions, the function/plugin SPI, user-written table functions, database-native array and JSON columns, the `postgres_adbc` nested route | the Phase82 support matrix lists each one no Gate 1 took as not supported | D76.11, D80.06, PL.51 |
 | Project `matches(...)`; `Decimal` division and `avg`; `round` of a `Float` with digits | refused by target (`EXPLICITLY_UNSUPPORTED`), as the [support matrix](spec/support-matrix-v1.md#refusals) lists them: project `matches(...)` and `Decimal` division BLOCKED, project `Decimal` `avg` grouped or over the whole relation PIE-B1004 on PostgreSQL and MySQL, in a window PIE-B1004 on PostgreSQL and PIE-B1003 on MySQL, and refused on DuckDB and SQLite, and `round` of a `Float` with digits PIE-S2104 at `check`, each refusal checked (Phase82 P03 refusal checks) | D76.03, D76.05, D80.06 |
 | The PostgreSQL TLS profile of `PostgresAccess.ca_file` | a support-matrix row | D76.07 |

@@ -11,7 +11,8 @@ their own ([SQLite single files](#sqlite-single-files),
 other pages claim for each platform.
 It describes `0.2.4`, whose
 [release notes](release-notes.md#the-native-switch-public-alpha-release-notes--024)
-give each change. Each row was recorded by running one
+give each change, and the package compilation on `main` that no release
+has yet. Each row was recorded by running one
 plain example of the family through these commands, with a project emission
 contract that declares every premise
 ([project SQL emission](project-package.md#project-sql-emission)). A cell
@@ -109,7 +110,12 @@ Also observed:
   ([Single files and projects](language.md#single-files-and-projects)).
 - A LEGACY_FLAT project (`schema_version = 1`) checks no JOIN and no
   `any(...)` (PIE-S2334), and `emit-sql --project` reads only
-  `schema_version = 2` ([schema compatibility](project-package.md#schema-compatibility)).
+  `schema_version = 2` and `4` ([schema compatibility](project-package.md#schema-compatibility)).
+- A package-root project (`schema_version = 4`) checks every module of every
+  package and emits the root package's tables and queries as an
+  explicit-module project does, except `collect` and `unnest`, which its
+  check refuses (PIE-S2801)
+  ([Compiling a package-root project](project-package.md#compiling-a-package-root-project)).
 
 ## SQLite single files
 
