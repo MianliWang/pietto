@@ -88,6 +88,11 @@ jobs:
             # Static CRT: DuckDB's C++ would otherwise import MSVCP140.dll, which CPython does not
             # ship (it ships vcruntime140.dll and vcruntime140_1.dll); /Brepro: no PE timestamp.
             RUSTFLAGS+=" -C target-feature=+crt-static -C link-arg=/Brepro"
+            # Without it cl.exe hashes a per-runner-image value into anonymous-namespace names and the
+            # lambdas in them (?A0x..., <lambda_...>), so DuckDB built on two images links in another
+            # order.
+            # Dash form: Git Bash may rewrite an env value that starts with / as a path for cl.exe.
+            export CXXFLAGS=-experimental:deterministic
           else
             for m in $maps; do CFLAGS+=" -ffile-prefix-map=$m"; done
             export CFLAGS CXXFLAGS="$CFLAGS"

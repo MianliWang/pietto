@@ -522,7 +522,10 @@ sha256, maturin by hash, `auditwheel`), the same command that builds Gate 2's
 qualified wheel; macOS arm64 at deployment target 11.0, checked by
 `delocate-listdeps` (delocate by hash, `tools/native/release/requirements-macos-check.txt`)
 and its `LC_BUILD_VERSION`; Windows x86-64 with MSVC and a static CRT, checked
-by its import table. Each wheel passes `tools/native/release/check_wheel.py`
+by its import table, its C++ compiled with `-experimental:deterministic`
+from `0.2.5`, so that the names MSVC gives anonymous namespaces and
+lambdas do not depend on the runner image. Each wheel passes
+`tools/native/release/check_wheel.py`
 (tag, abi3 floor, one extension, RECORD, no build-host path) and, for the
 first replica, `tools/native/release/smoke.py` on CPython 3.13 and 3.14.
 The compare job requires each platform's two wheels byte-equal and keeps one
