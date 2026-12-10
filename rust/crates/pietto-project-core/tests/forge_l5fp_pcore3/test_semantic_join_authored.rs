@@ -784,3 +784,52 @@ fn test_single_file_join_input_rows_are_built_for_the_given_relations() {
         }
     );
 }
+
+/// Native regression, no Python test (a case that fuzzing found; 0.2.3 raised "Aggregate issue
+/// requires exact selected evidence."). A JOIN aggregate `count_distinct(a, b, ...)` with an
+/// argument that reads a shape-typed field is refused at its first refused argument with the
+/// single-file diagnostic: the shape's PIE-S2314, a field written twice, an expression argument,
+/// or a later argument's own unknown field.
+#[test]
+fn a_joined_count_distinct_of_a_shape_typed_field_is_refused_as_in_a_single_file() {
+    let source = |arguments: &str| {
+        format!(
+            "shape Customer:\n    id: Int\n    name: Text\nshape Order:\n    id: Int\n    customer_id: Int\n    status: Order\nsource customers: Customer = postgres.table(\"c\")\nsource orders: Order = postgres.table(\"o\")\nquery q:\n    from orders\n    inner join customers on customers.id == orders.customer_id\n    group by customers.name\n    select n = count_distinct({arguments})\n"
+        )
+    };
+    let wrong_type = "Aggregate function count_distinct expects Bool, Int, Float, Decimal, Text, Date, Timestamp, or UUID field argument, got Order";
+    for (arguments, code, message, column) in [
+        ("orders.status, customers.id", "PIE-S2314", wrong_type, 31),
+        ("customers.id, orders.status", "PIE-S2314", wrong_type, 45),
+        (
+            "orders.status, orders.status",
+            "PIE-S2104",
+            "Invalid arguments for aggregate count_distinct: orders.status is written twice; write `count_distinct(orders.status)`",
+            46,
+        ),
+        (
+            "orders.status, customers.id + 1",
+            "PIE-S2315",
+            "Aggregate function count_distinct of several columns requires a direct field for each argument; expression arguments are not supported",
+            46,
+        ),
+        (
+            "customers.name, orders.status, nope.id",
+            "PIE-S2102",
+            "Unknown field: nope.id",
+            62,
+        ),
+    ] {
+        let project = Project::new(
+            "joined_count_distinct_shape",
+            &[("pietto.toml", CONFIG), ("main.pietto", &source(arguments))],
+        );
+        let (_, completed) = project.completed();
+        assert!(!completed.ok, "{arguments}");
+        assert_eq!(
+            located(&completed.diagnostics),
+            [(code.to_owned(), message.to_owned(), 14, column)],
+            "{arguments}"
+        );
+    }
+}

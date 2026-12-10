@@ -83,11 +83,12 @@ use crate::_project::project_multifact::{
 use crate::_project::project_relationship_uses::ProjectRelationBindingOccurrence;
 use crate::_project::project_row_keys::ProjectRowUniquenessStrength;
 use crate::_project::project_scalar_namespaces::{
-    ProjectConcreteJoinedNamespaceExpression, ProjectJoinedLetReferenceResolution,
-    ProjectJoinedLetValue, ProjectJoinedNamespaceExpressionResult,
-    ProjectJoinedNamespaceReferenceResolution, ProjectJoinedScalarNamespace,
-    ProjectNonConcreteJoinedNamespaceExpression, analyze_project_joined_namespace_expression,
-    joined_read_diagnostic, refused_read, resolve_project_joined_namespace_reference,
+    _shape_value_types, ProjectConcreteJoinedNamespaceExpression,
+    ProjectJoinedLetReferenceResolution, ProjectJoinedLetValue,
+    ProjectJoinedNamespaceExpressionResult, ProjectJoinedNamespaceReferenceResolution,
+    ProjectJoinedScalarNamespace, ProjectNonConcreteJoinedNamespaceExpression,
+    analyze_project_joined_namespace_expression, joined_read_diagnostic, refused_read,
+    resolve_project_joined_namespace_reference,
 };
 use crate::_project::project_scalar_references::{
     _name_expr, ProjectScalarEnvironmentField, ProjectScalarReferenceOccurrence,
@@ -1682,48 +1683,63 @@ pub fn _tuple_aggregate_attempt(
             )
         })
         .collect();
-    let mut concrete = Vec::new();
-    for analysis in analyses {
+    let mut argument_types: Vec<Option<Arc<ValueType>>> = Vec::new();
+    let mut unknown = false;
+    for (argument, analysis) in arguments.iter().zip(&analyses) {
         match analysis {
-            Analysis::ProjectNonConcreteJoinedNamespaceExpression(analysis) => {
-                let diagnostics = _reference_blocker_diagnostics(ast, &analysis);
-                return issue(
-                    ast,
-                    ProjectJoinedAggregateIssueKind::ArgumentNonConcrete,
-                    Some(Analysis::ProjectNonConcreteJoinedNamespaceExpression(
-                        analysis,
-                    )),
-                    diagnostics,
+            Analysis::ProjectNonConcreteJoinedNamespaceExpression(non_concrete) => {
+                let diagnostics = _reference_blocker_diagnostics(ast, non_concrete);
+                if !diagnostics.is_empty() || _reads_refused(ast, Some(analysis)) {
+                    return issue(
+                        ast,
+                        ProjectJoinedAggregateIssueKind::ArgumentNonConcrete,
+                        Some(analysis.clone()),
+                        diagnostics,
+                    );
+                }
+                // Unknown with no error of its own, such as a read of a shape-typed
+                // field, it is typed as written (its shape) and refused below, as in a
+                // single file; 0.2.3 raised ValueError.
+                argument_types.push(
+                    _shape_value_types(analysis.resolutions())
+                        .get(argument)
+                        .cloned(),
                 );
+                unknown = true;
             }
-            Analysis::ProjectConcreteJoinedNamespaceExpression(analysis) => concrete.push(analysis),
+            Analysis::ProjectConcreteJoinedNamespaceExpression(analysis) => {
+                argument_types.push(Some(analysis.value_type.clone()))
+            }
         }
     }
-    let argument_types: Vec<Option<Arc<ValueType>>> = concrete
-        .iter()
-        .map(|analysis| Some(analysis.value_type.clone()))
-        .collect();
     let let_expansions = _let_expansions(ast, input_filter);
+    // An unknown argument that the tuple rule lets through is refused as the
+    // one-argument form refuses it, so that the issue keeps a diagnostic.
     if let Some(refusal) = semantic_aggregates::count_distinct_tuple_diagnostic(
         ast,
         expression,
         &argument_types,
         Some(&let_expansions),
-    ) {
+    )
+    .or_else(|| {
+        unknown.then(|| {
+            semantic_aggregates::deferred_argument_expression_diagnostic(ast, expression, true)
+        })
+    }) {
         let kind = if refusal.code == "PIE-S2314" {
             ProjectJoinedAggregateIssueKind::WrongArgumentType
         } else {
             ProjectJoinedAggregateIssueKind::ArgumentExpressionUnsupported
         };
-        return issue(
-            ast,
-            kind,
-            Some(Analysis::ProjectConcreteJoinedNamespaceExpression(
-                concrete[0].clone(),
-            )),
-            vec![refusal],
-        );
+        return issue(ast, kind, Some(analyses[0].clone()), vec![refusal]);
     }
+    let concrete: Vec<_> = analyses
+        .into_iter()
+        .map(|analysis| match analysis {
+            Analysis::ProjectConcreteJoinedNamespaceExpression(analysis) => analysis,
+            Analysis::ProjectNonConcreteJoinedNamespaceExpression(_) => unreachable!(),
+        })
+        .collect();
     let value_types: IndexMap<Expr, Arc<ValueType>> = concrete
         .iter()
         .flat_map(|analysis| {
