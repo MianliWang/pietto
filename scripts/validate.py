@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -13,7 +14,7 @@ import sys
 import time
 import threading
 from typing import NamedTuple
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -52,12 +53,19 @@ import os
 import sys
 import tempfile
 
-from pietto._project.project_job_workspace import JobStoreError, storage_profile
+from pietto import execution
 
 root = os.environ.get("PYTEST_DEBUG_TEMPROOT") or tempfile.gettempdir()
 try:
-    storage_profile(os.path.realpath(root))
-except JobStoreError as error:
+    # A private parent, so that the root's storage profile decides.
+    with tempfile.TemporaryDirectory(dir=os.path.realpath(root)) as parent:
+        execution.create_workspace(
+            os.path.join(parent, "workspace"), budget_bytes=8 * 1024 * 1024
+        )
+except execution.RequestRejected as error:
+    print(error.detail)
+    sys.exit(1)
+except OSError as error:
     print(error)
     sys.exit(1)
 """
@@ -420,6 +428,26 @@ def _run_guarded_gate(name: str, command: tuple[str, ...], mode: str) -> int:
             _raise_cancellation(cancelled)
 
 
+def install_wheel(wheel: Path, environment: MutableMapping[str, str]) -> str:
+    """Install the candidate's built wheel over this interpreter's locked
+    environment, which every later `uv run` in ``environment`` then uses
+    unsynced; return the wheel's SHA-256."""
+
+    if sys.prefix == sys.base_prefix:
+        raise ValueError("the built wheel installs only into a virtual environment")
+    with wheel.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    environment.update(UV_NO_SYNC="1", UV_PROJECT_ENVIRONMENT=sys.prefix)
+    # `--python` keeps the environment's interpreter: uv would otherwise
+    # rebuild it for `.python-version`'s.
+    python = ("--python", sys.executable)
+    sync = ("uv", "sync", "--locked", "--no-install-project", *python)
+    install = ("uv", "pip", "install", *python, "--no-deps", "--reinstall")
+    for command in (sync, (*install, str(wheel))):
+        subprocess.run(command, cwd=REPO_ROOT, env=environment, check=True)
+    return digest
+
+
 def _positive_int(value: str) -> int:
     try:
         parsed = int(value)
@@ -462,6 +490,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--pytest-maxprocesses",
         type=_positive_int,
         help="positive upper bound for enabled pytest worker modes",
+    )
+    parser.add_argument(
+        "--wheel",
+        type=Path,
+        help="the candidate's built wheel, installed before any gate runs",
     )
     return parser
 
@@ -577,6 +610,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("[validate] OOM guard enabled: Linux owned process groups", flush=True)
     if any(SQLITE_CLASS_DECLARATION in command for _name, command in gates):
         _refuse_conflicting_class(parser, "PIETTO_SQLITE_CLASS", "SQLite")
+    if args.wheel is not None:
+        try:
+            digest = install_wheel(args.wheel, os.environ)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            parser.error(f"the wheel did not install: {error}")
+        print(f"[validate] wheel {args.wheel.name} sha256={digest}", flush=True)
     if any(STORAGE_CLASS_DECLARATION in command for _name, command in gates):
         _storage_precheck(parser)
     total_started = time.perf_counter() if args.timings else 0.0

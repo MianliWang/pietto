@@ -1751,12 +1751,10 @@ def test_qualified_skip_check_refuses_any_other_outcome(tmp_path, capsys, damage
 def test_qualified_precheck_refuses_another_patch_storage_or_sqlite_build(
     monkeypatch, capsys
 ):
-    from pietto.execution import _sqlite as route
-
     observer = ci.validate.STORAGE_PRECHECK
     monkeypatch.setattr(ci.platform, "python_version", lambda: ci.QUALIFIED_PYTHON)
     monkeypatch.setattr(ci.validate, "STORAGE_PRECHECK", "")
-    monkeypatch.setattr(route, "qualified_build", lambda: True)
+    monkeypatch.setattr(ci, "route_build_refused", lambda: False)
     assert _check_qualified() == 0
     output = capsys.readouterr().out
     identity = json.loads(output.split("[ci-validation] qualified runtime ", 1)[1])
@@ -1768,17 +1766,30 @@ def test_qualified_precheck_refuses_another_patch_storage_or_sqlite_build(
         "source_id",
         "compile_options",
     }
-    monkeypatch.setattr(route, "qualified_build", lambda: False)
+    monkeypatch.setattr(ci, "route_build_refused", lambda: True)
     assert _check_qualified() == 1
     assert "qualified SQLite build refused" in capsys.readouterr().err
-    # Gate 2's own storage pre-check, on a temporary root no profile admits.
+    # Gate 2's own storage pre-check, on a temporary root it cannot use.
     monkeypatch.setattr(ci.validate, "STORAGE_PRECHECK", observer)
     monkeypatch.setenv("PYTEST_DEBUG_TEMPROOT", "/proc")
     assert _check_qualified() == 1
-    assert "qualified storage refused: WORKSPACE_PROFILE_" in capsys.readouterr().err
+    assert "qualified storage refused: [Errno " in capsys.readouterr().err
     monkeypatch.setattr(ci.platform, "python_version", lambda: "3.13.12")
     assert _check_qualified() == 1
     assert "runs CPython 3.13.13" in capsys.readouterr().err
+
+
+def test_qualified_sqlite_build_is_the_installed_routes_answer(monkeypatch):
+    from pietto import execution
+
+    # The probe passes every earlier check of execute(), so the route answers
+    # with its build check alone; any other refusal is raised.
+    assert ci.route_build_refused() in (True, False)
+    given = execution.SQLiteFileInput
+    monkeypatch.setattr(execution, "SQLiteFileInput", lambda path: given(""))
+    with pytest.raises(execution.RequestRejected) as refused:
+        ci.route_build_refused()
+    assert refused.value.detail == "EXECUTION_ACCESS"
 
 
 def test_independent_universe_rejects_classifier_created_overlap(monkeypatch):

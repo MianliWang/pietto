@@ -198,16 +198,19 @@ store and retention and are never collected by the workspace.
 
 ## Optional dependency plane
 
-Phase68 [S18](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-18.md) keeps optional imports lazy: the
-compiler, CLI, workspace metadata and saved replay, publication and collection
-never import a source driver, and only the Arrow owner imports PyArrow. A public
-Arrow use goes through that owner's pinned loader (`pyarrow` 26.0.1 by version
-and recorded file origin) before its first I/O; internal Arrow calls stay lazy.
-Each native route module owns its pinned driver closure (`DRIVERS`, `drivers()`);
-`project_execution.pinned_modules` is the single generic bridge and names no
-driver. It and the compiled code identity use
-`project_compiled_loading.owner_versions` to tie an imported module's file to
-the installed distribution that records it. The runtime loads a native unit's
-route drivers before admission and an owner loads them before connecting;
-nothing else consults packaging metadata.
-Extras exist only in `pyproject.toml` and the lock.
+Optional dependencies are declared per route as extras with exact pins.
+Before a route's first I/O it checks that every distribution its extra pins
+is installed at the pinned version and, where it loads code from one, that
+the loaded files are those that distribution records; otherwise it refuses
+with the route's dependency code. The compiler, CLI, workspace metadata,
+saved replay, publication and collection need no extra. `postgres_adbc`
+loads the driver library of the pinned `adbc-driver-postgresql`
+distribution through ADBC's C interface and refuses a library whose bytes
+differ from that distribution's RECORD. Extras exist only in
+`pyproject.toml` and the lock.
+
+This wording holds from `0.2.4` (the owner's T2-a, PL.141 (1), in the
+words of PL.151 (1)), where the native build checks the pins of routes
+whose drivers it no longer imports. Phase68
+[S18](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-18.md)
+stated the same plane in terms of the Python implementation's lazy imports.

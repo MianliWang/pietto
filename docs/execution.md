@@ -114,7 +114,7 @@ on one measured SQLite build (see [SQLite file route](#sqlite-file-route)).
 For the PostgreSQL
 and MySQL routes the only qualified native profile recorded here is CPython
 3.13.13 on Linux x86-64 with the lock's exact artifacts on the qualified
-integration host; `duckdb_arrow` is qualified on CPython 3.13.13 and 3.12.13
+integration host; `duckdb_arrow` is qualified on CPython 3.13.13
 (see the support matrix), and `sqlite_file` runs only on Linux x86-64 with
 the measured SQLite build. Execution is not claimed on Windows: no route,
 saved result, job or extra is qualified there. The `sqlite_file` route
@@ -138,8 +138,8 @@ Linux-only (see [Known limitations](#known-limitations)).
 | `postgres_rows` | PostgreSQL 18.6; `pyarrow==26.0.1`; the client is built into the wheel (`0.2.3` and earlier connect through `psycopg[binary]`: `3.3.9`, and the published `0.1.10` selects `3.3.5` and `26.0.0`, and `0.1.11` to `0.2.2` select `3.3.8`) | One TCP host, `PostgresAccess`, `PostgresDeploymentPremise`, and SCRAM-SHA-256; TLS `require`, or `verify-full` against a caller-supplied `ca_file`. | Linux x86-64, CPython 3.13.13 with 3.3.5/26.0.0; the new pins passed the maintenance runs listed above. | Windows native execution; another PostgreSQL release, libpq closure or TLS profile (client certificates, revocation lists, `verify-ca`, a system CA store). |
 | `mysql_rows` | MySQL 8.4.12; `pyarrow==26.0.1`; the client is built into the wheel (`0.2.3` and earlier connect through `mysql-connector-python==26.10.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | One TCP host, `MySQLAccess`, `MySQLDeploymentPremise`, and caller-supplied CA with certificate and server-identity verification. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another MySQL release, connector version or provider profile. |
 | `postgres_adbc` | PostgreSQL 18.6; `adbc-driver-postgresql==1.13.0`, whose driver library the ADBC driver manager built into the wheel loads; `pyarrow==26.0.1` (`0.2.3` and earlier also select `adbc-driver-manager==1.13.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | PostgreSQL TCP access, deployment premise, SCRAM profile with the same two TLS profiles as `postgres_rows`, and the selected driver closure. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another ADBC/libpq closure, PostgreSQL release, TLS profile or platform. |
-| `duckdb_arrow` | DuckDB `2.0.1` in process, built into the wheel; `pyarrow==26.0.1` (`0.2.3` selects `duckdb==2.0.1` and the published `0.2.2` `duckdb==2.0.0`) | A query compiled with `--dialect duckdb` from one or more `duckdb.arrow` sources, a `DuckDBArrowInput(name, table)` or a tuple of them, one for each key, and `premise=None`. | Linux x86-64, CPython 3.13.13 and 3.12.13 with the locked closure: the in-process native matrices of Phase79 S06 for B1, T06 for B2's first tier and U06 for its second tier, every unit accepted on its first attempt on 2026-11-14 (D79.07), 2026-11-16 (PL.47) and 2026-11-18, on `duckdb` `2.0.0`; preregistration v8's run of that matrix on `2.0.1` (every unit accepted on its first attempt on 2026-11-27); and the `arrow-ready` cell of natural CI on CPython 3.12 and 3.13. | Any form beyond the [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md); another DuckDB release, Windows, macOS and platforms other than Linux x86-64 with glibc 2.28 or later. |
-| `sqlite_file` | SQLite `3.53.1` with the measured source id and compile options, in process through the standard library's `sqlite3`; `pyarrow==26.0.1` | A query compiled with `--dialect sqlite` from one `sqlite.table` source or INNER and LEFT JOINs of them, `SQLiteFileInput(path)` naming a file of `STRICT` tables and `premise=None`. | Linux x86-64 under CPython 3.13.13 and 3.12.13, qualified by the route's native cells ([SQLite project mode](spec/sqlite-project-v1.md#qualification)). | Any other SQLite build or platform, which `execute()` refuses; the library's memory safety on a malformed file; any form beyond [SQLite project mode](spec/sqlite-project-v1.md). |
+| `duckdb_arrow` | DuckDB `2.0.1` in process, built into the wheel; `pyarrow==26.0.1` (`0.2.3` selects `duckdb==2.0.1` and the published `0.2.2` `duckdb==2.0.0`) | A query compiled with `--dialect duckdb` from one or more `duckdb.arrow` sources, a `DuckDBArrowInput(name, table)` or a tuple of them, one for each key, and `premise=None`. | Linux x86-64, CPython 3.13.13 with the locked closure: the in-process native matrices of Phase79 S06 for B1, T06 for B2's first tier and U06 for its second tier, every unit accepted on its first attempt on 2026-11-14 (D79.07), 2026-11-16 (PL.47) and 2026-11-18, on `duckdb` `2.0.0`; preregistration v8's run of that matrix on `2.0.1` (every unit accepted on its first attempt on 2026-11-27), these on CPython 3.13.13 and 3.12.13 with the Python route of `0.2.x`; preregistration v9's run of its public sub-cases on `0.2.4`'s native wheel on CPython 3.13.13 (its one unit accepted on its first attempt on 2026-12-08); and the `arrow-ready` cell of natural CI on CPython 3.13 and 3.14. | Any form beyond the [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md); another DuckDB release, Windows, macOS and platforms other than Linux x86-64 with glibc 2.28 or later. |
+| `sqlite_file` | SQLite `3.53.1` with the measured source id and compile options, in process through the wheel's own SQLite; `pyarrow==26.0.1` | A query compiled with `--dialect sqlite` from one `sqlite.table` source or INNER and LEFT JOINs of them, `SQLiteFileInput(path)` naming a file of `STRICT` tables and `premise=None`. | Linux x86-64 under CPython 3.13.13, qualified by the route's native cells ([SQLite project mode](spec/sqlite-project-v1.md#qualification)). | Any other SQLite build or platform, which `execute()` refuses; the library's memory safety on a malformed file; any form beyond [SQLite project mode](spec/sqlite-project-v1.md). |
 
 The qualified profile is the integration host with the lock's exact artifacts.
 Installing an extra selects no route, grants no execution, opens no source and
@@ -1170,9 +1170,9 @@ and three records of 64 lowercase hexadecimal characters each:
 - `producer`, the identity of the project's source files, of the query's
   emission contract (see `compile_query` in [API](#api)) and of the code that
   built the bytes;
-- `compatibility`, the identity of the Pietto and ANTLR runtime files that were
-  installed when the query was compiled; only installed code with that identity
-  loads and runs the bytes.
+- `compatibility`, the identity of the Pietto code that was installed when
+  the query was compiled; only installed code with that identity loads and
+  runs the bytes.
 
 `load_bundle(payload, *, expected_pin, accepted_producer,
 accepted_compatibility)` returns a `CompiledQuery` with `origin` `"bundle"`
@@ -1301,9 +1301,11 @@ A bundle never vouches for itself. Each entry has its own trust basis:
   ([Repeated calls and invalidation](#repeated-calls-and-invalidation)); a
   process that keeps running can label what it builds afterwards with the
   new identity. How the identity is computed is an
-  implementation detail; this implementation computes it from the bytes of
-  every installed Pietto `.py` file and of the ANTLR runtime, so a change of
-  any of them, which includes every Pietto release, refuses earlier records.
+  implementation detail; this implementation takes the digest that the
+  wheel's build recorded while every installed file keeps the bytes that the
+  wheel's `RECORD` lists, and otherwise a digest of the installed files, so
+  a change of any of them, which includes every Pietto release, refuses
+  earlier records.
   Export the bundle again from the project with the new code, or keep the
   environment that built it to run it; there is no migration and no
   compatibility between versions, and no promise that a version's bundle or
@@ -1325,7 +1327,7 @@ MySQL error `1142`), reported as `PIE-R3003`. A refused call creates nothing
 and changes nothing, and a failed attempt does not affect the next one. Pietto
 caches no binding, request, qualification, accepted bundle or failure.
 
-The code identity is that of the installed Pietto and ANTLR runtime files at
+The code identity is that of the installed Pietto files at
 the moment of each call, not that of the modules a running process has already
 imported. After the installed code changes, for example by an upgrade, restart
 every process that imported Pietto before it compiles, exports, loads or
@@ -1340,7 +1342,7 @@ refused by it.
 | The values | Each call binds its own. | Not applicable. |
 | The access, role, password or premise | Each call uses its own; the server authorizes each attempt. | Not applicable. |
 | Database definitions, privileges or rows | Requalified and authorized in each attempt (`PIE-R2007`, `PIE-R3003`). | Not applicable. |
-| An installed Pietto `.py` file or the ANTLR runtime, including any upgrade | `PIE-R1005` for every query compiled or loaded before; it works again when the code is restored. | The old records: `PIE-R1005`. The old bytes relabeled with the new compatibility: `PIE-R1008`. |
+| An installed Pietto file or its `RECORD`, including any upgrade | `PIE-R1005` for every query compiled or loaded before; it works again when the code is restored. | The old records: `PIE-R1005`. The old bytes relabeled with the new compatibility: `PIE-R1008`. |
 | The bundle bytes | Nothing for a query already loaded; it keeps what it loaded. | Changed bytes under the old pin: `PIE-R1007` (`PIE-R1008` when the change breaks the bracket nesting that is checked before hashing). |
 | The project's source files or contract | Nothing for a query already compiled: it is a snapshot, and the edits take effect with the next `compile_query`. | A new export has another producer and pin; records of two exports mixed together are refused (`PIE-R1007`, `PIE-R1008`). A change only to how the contract describes sources the query does not read, or only to its formatting, keeps the producer and pin, so that query's bundle and saved jobs stay valid. |
 
@@ -1604,15 +1606,16 @@ short:
 ## SQLite file route
 
 `sqlite_file` runs one read-only query of an explicit-module project over
-one SQLite file that your program names, in process, through the standard
-library's `sqlite3` on the measured SQLite `3.53.1` build. The file's content
+one SQLite file that your program names, in process, through the SQLite
+that the wheel carries, the measured `3.53.1` build. The file's content
 is treated as untrusted. [SQLite project mode](spec/sqlite-project-v1.md#execution)
 states every rule; in short:
 
 - **Install.** `pip install "pietto[arrow]"` adds `pyarrow==26.0.1`; the
-  route needs no database driver. It runs only on Linux x86-64 with the
-  measured build: elsewhere, and with any other SQLite library, `execute()`
-  refuses (`PIE-R2002` `SQLITE_BUILD`) before any file opens.
+  route needs no database driver. It runs only on Linux x86-64, whose
+  wheel carries the measured build: elsewhere, and with any other SQLite
+  build, `execute()` refuses (`PIE-R2002` `SQLITE_BUILD`) before any file
+  opens.
 - **Query.** One `sqlite.table("name")` source read, or INNER and LEFT
   JOINs of such sources, by the forms of
   [admission](spec/sqlite-project-v1.md#admission), compiled with
@@ -1668,6 +1671,28 @@ states every rule; in short:
   (`PIE-R2004`). When a sort, a grouping or `count_distinct` outgrows its
   memory, SQLite writes temporary files to its temporary directory, each
   deleted as it is opened. Pietto writes nothing else.
+- **One SQLite per file in a process.** Pietto runs SQLite through its own
+  copy, linked into its extension, not through the standard library's
+  `sqlite3`. SQLite on Linux and macOS locks a database with POSIX advisory
+  locks, which belong to the whole process: two copies of SQLite that open
+  one file in one process do not see each other's locks, and closing the
+  file in either drops the locks of both, which can corrupt the database.
+  Before it opens a `sqlite_file` input, a workspace's `store.sqlite` or a
+  reference sink's `sink.sqlite`, Pietto reads `/proc/self/fd` and refuses
+  when another descriptor of the process has that file open (`PIE-R2004`
+  `SQLITE_FILE_IN_PROCESS` on `sqlite_file`, `PIE-R1009`
+  `WORKSPACE_IN_PROCESS` or `SINK_IN_PROCESS` for a workspace or sink); it
+  refuses any such descriptor, not only another SQLite's, since closing any
+  of them drops the locks just the same. It cannot see a file that your
+  code, or another library, opens while a Pietto call has it open (from
+  another thread, say), nor a second open while another Pietto call of the
+  process holds the file, and where `/proc/self/fd` cannot be read (a
+  sandbox without `/proc`) it opens the file without the check. So do not
+  open these files with `sqlite3`, or any other SQLite library, in a
+  process that runs Pietto calls on them: use another process, whose locks
+  both copies see. Windows locks belong to the handle that takes them, so
+  the hazard does not arise there; today Pietto opens these files on Linux
+  x86-64 only.
 - **Elsewhere.** `export_bundle` refuses a SQLite query (`PIE-R1004`), and
   `save`, `save_recoverable`, `recover`, `relay_live` and the job store do
   not take the route (`PIE-R1003`).
@@ -1834,15 +1859,15 @@ file or certificate supplies a connection setting.
   `pyarrow 26.0.1` distribution's own files: a missing package is `PIE-R2001`,
   and another release or a shadowing copy is `PIE-R2002`, before connecting.
 - **Code identity.** Each compile, bundle load and attempt identifies the
-  installed Pietto and ANTLR runtime code from the installed files at that
-  moment; restart a running process after they change (see [Repeated calls and
-  invalidation](#repeated-calls-and-invalidation)). The ANTLR version comes from
-  the distribution that owns the imported runtime files, so a stray
-  `*.dist-info` in the working directory changes neither the identity, nor the
-  `compatibility` that `export_bundle` returns, nor what `load_bundle` accepts:
-  one whose `RECORD` claims the imported runtime files makes every compile,
-  load and attempt refuse with `PIE-R1005` (`COMPILED_CODE_ORIGIN`). Run scripts
-  with `python -I`.
+  installed Pietto code from the installed files and the `RECORD` of the
+  `pietto` distribution that owns the extension at that moment; restart a
+  running process after they change (see [Repeated calls and
+  invalidation](#repeated-calls-and-invalidation)). Run scripts with
+  `python -I`, so that no `*.dist-info` in the working directory joins the
+  path on which the identity is read: a second `pietto` `*.dist-info`
+  there whose `RECORD` also lists the extension makes the identity that of
+  the installed files instead of the build's, and `load_bundle` refuses the
+  bundles exported before with `PIE-R1005`.
 
 ### Setting up the server
 
@@ -1912,11 +1937,11 @@ the no-state statement below.
 | Call | Database and network | Reads | Threads | Imports |
 | --- | --- | --- | --- | --- |
 | `import pietto.execution` | none | Python modules; reading any name but `PostgresAccess`, `MySQLAccess`, `DuckDBArrowInput`, `SQLiteFileInput`, `PostgresDeploymentPremise`, `MySQLDeploymentPremise` and `ExecutionLimits` first imports its owner and `hashlib`, which lets CPython's OpenSSL read `OPENSSL_CONF` or the system `openssl.cnf` | none | no driver, no PyArrow, no saved-result job module (reading a saved-result name such as `save` or `create_workspace` first imports its owner) |
-| `compile_query(...)` | none; no schema is read | `pietto.toml`, the selected sources and the contract under the project root; the installed Pietto and ANTLR runtime `.py` files; the ANTLR distribution's `METADATA` and `RECORD` | none | none |
+| `compile_query(...)` | none; no schema is read | `pietto.toml`, the selected sources and the contract under the project root; the installed Pietto files and the `pietto` distribution's `RECORD` | none | none |
 | attributes, `repr()` of the value objects, `CompiledQuery`, `QueryBundle` and an unopened handle | none | none | none | none |
 | `export_bundle(...)` | none | none; the bytes are encoded in memory | none | none |
-| `load_bundle(...)` | none | the installed Pietto and ANTLR runtime `.py` files and the `METADATA` and `RECORD` of each ANTLR runtime distribution on `sys.path`, for the code identity; no project file, nothing looked up next to the bytes and no environment variable | none | none |
-| `execute(...)`, with or without `values` | none | the installed code and ANTLR metadata again, to bind afresh | none | none |
+| `load_bundle(...)` | none | the installed Pietto files and the `RECORD` of the `pietto` distribution, for the code identity; no project file, nothing looked up next to the bytes and no environment variable | none | none |
+| `execute(...)`, with or without `values` | none | the installed code and its `RECORD` again, to bind afresh | none | none |
 | `pa.schema(result)` | none | the `METADATA` and `RECORD` of pyarrow | none | PyArrow 26.0.1 if it was not already imported |
 | entering, or the first `next()` | one TCP connection: TLS with channel binding unless `disable`, verified against `ca_file` when you give one, SCRAM-SHA-256; `BEGIN ... READ ONLY`; a settings read; catalog reads that qualify the sources, between two reads of the session context | environment variable names and the value of `PSYCOPG_IMPL`; with it unset, whether a `psycopg_c` module is loaded or can be found on the import path (it is not imported); the `METADATA` and `RECORD` of psycopg, psycopg-binary and pyarrow; the type of `/dev/null`; with `ca_file`, that file (libpq reads it) | one non-daemon `pietto-deadline-<attempt>` timer | psycopg 3.3.9 and PyArrow 26.0.1 |
 | the first `next()` | a read of the session context, the statement timeout (`set_config`), then one prepared statement of at most 10 s; the whole result is read into client memory | none | as above | none |

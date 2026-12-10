@@ -13,9 +13,9 @@ of [the release notes](../release-notes.md) and of their
 its `PIE-` prefix and every `pietto` block is written as `pietto fmt` writes
 it. A later slice that changes the same notes edits the fragment.
 
-Until `0.3.0`, a fragment that describes only the native build goes in
-`native/`, under the same name and rules. A `0.2.x` release commit assembles
-only the fragments of this directory and leaves `native/` for `0.3.0`.
+Until `0.2.4`, a fragment that describes only the native build goes in
+`native/`, under the same name and rules; the release commit of `0.2.4`
+assembles it with the fragments of this directory.
 
 ```bash
 UV_PYTHON=3.13.13 uv run python scripts/release_notes.py check

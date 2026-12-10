@@ -35,29 +35,46 @@ Each cell also says which release carries it:
   carries the cell as this page states it. Until `0.2.3` is published the
   cell describes `main`; an earlier release states its own claims in its
   own pages and [release notes](../release-notes.md).
+- **from 0.2.4**: `0.2.4`, the first release of the native build, is the
+  first release that carries the cell as this page states it; until it is
+  published the cell describes `main`.
 - **no release yet**: no release carries the cell, and none is named to
   carry it yet; the cell says what it waits for.
-- **from 0.3.0**: the switch release `0.3.0`, not yet published, changes
-  the cell as stated; until then `main`'s default install and every
-  `0.2.x` keep the rest of the cell.
 
 A cell that names no release is `from 0.2.3`. The receipts named in the
 cells are listed under [Receipts](#receipts).
 
 ## Interpreters and platforms
 
+From `0.2.4` Pietto ships only native wheels: one `cp313-abi3` wheel for
+each platform below, which installs on CPython 3.13 or later (PL.149 (2)), and
+no sdist (PL.143 (7)). Each wheel builds its native code, its SQLite and its DuckDB
+engine in. From 0.2.4:
+
+| Platform | Wheel | Status |
+| --- | --- | --- |
+| Linux x86-64 with glibc 2.28 or later | `manylinux_2_28_x86_64` | as the tables below state |
+| Windows x86-64 | `win_amd64` | as the tables below state |
+| Linux aarch64 with glibc 2.28 or later | `manylinux_2_28_aarch64` | not verified: it installs, and CI builds and smokes it; nothing else is claimed |
+| macOS arm64, macOS 11.0 or later | `macosx_11_0_arm64` | not verified: it installs, and CI builds and smokes it; nothing else is claimed |
+| Linux with musl or with glibc before 2.28, macOS x86-64, Windows arm64 and other architectures | none | unsupported: no wheel from `0.2.4` on; an installer finds `0.2.3`'s pure wheel or installs nothing; pip 26.1.1 and uv 0.11.19 resolve to that wheel on each, measured offline |
+| Free-threaded CPython, such as `3.14t`, and another Python implementation | none | unsupported: the wheels need CPython's stable ABI with the GIL; an installer finds `0.2.3`'s pure wheel or installs nothing; pip 26.1.1 resolves to it on CPython 3.14t, measured offline, and other implementations were not measured |
+
 | Interpreter | Linux x86-64 | Windows x86-64 | macOS | Linux aarch64 and other architectures |
 | --- | --- | --- | --- | --- |
-| CPython 3.12 | qualified: compiler and CLI (CI, setup-python's 3.12.14); **from 0.3.0** unsupported, see below | compile-only (CI, 3.12.10); **from 0.3.0** unsupported | not verified; **from 0.3.0** unsupported | not verified; **from 0.3.0** unsupported |
+| CPython 3.12 | unsupported, from 0.2.4: the wheels declare `Requires-Python: >=3.13` (PL.149 (2)), so an installer resolves to `0.2.3`, whose cells cover it (qualified: compiler and CLI, CI on 3.12.14) | as on Linux (`0.2.3`: compile-only, CI on 3.12.10) | as on Linux | as on Linux |
 | CPython 3.13 | qualified: compiler and CLI (CI, 3.13.15; Gate 2, 3.13.13) | compile-only (CI, 3.13.15) | not verified | not verified |
-| CPython 3.14 | qualified: compiler and CLI (CI, 3.14.10); its extras, SQLite build, `save` and R2 not verified, stated only as measured (P04) | not verified: Windows is claimed on 3.12 and 3.13 only; CI's `Windows 3.14` job runs the Windows tests on 3.14.10, which qualifies nothing | not verified | not verified |
-| CPython 3.11 and older | unsupported: the distribution declares `requires-python = ">=3.12"`, so an installer refuses it | unsupported, as on Linux | unsupported, as on Linux | unsupported, as on Linux |
-| Another Python implementation | not verified | not verified | not verified | not verified |
+| CPython 3.14 | qualified: compiler and CLI (CI, 3.14.10); its extras, SQLite build, `save` and R2 not verified, stated only as measured (P04) | not verified: Windows is claimed on 3.13 only; CI's `Windows 3.14` job runs the Windows tests on 3.14.10, which qualifies nothing | not verified | not verified |
+| CPython 3.15 and later | not verified, from 0.2.4: the abi3 wheel installs, and nothing is verified there; the command line's usage text is that of CPython 3.14.10 ([Python compile API](python-compile-api-v1.md#equality-law)), and `pietto.toml` and other TOML inputs are read as CPython 3.13's `tomllib` reads them (TOML 1.0) | as on Linux x86-64, not verified | not verified | not verified |
+| CPython 3.11 and older | unsupported: the distribution declares `requires-python = ">=3.13"` (`0.2.3`: `">=3.12"`), so an installer refuses it | unsupported, as on Linux | unsupported, as on Linux | unsupported, as on Linux |
+| Another Python implementation | unsupported, from 0.2.4: no wheel (see above) | as on Linux | as on Linux | as on Linux |
 
-**From 0.3.0**, CPython 3.12 is unsupported on every platform and for
-every surface that this page claims on it: `0.3.0`'s wheels are built for
-CPython 3.13's stable ABI and declare `requires-python = ">=3.13"`, so an
-installer on CPython 3.12 takes a `0.2.x` release instead (PL.149 (2)).
+On every interpreter the native build answers as CPython 3.13.13, the
+reference interpreter, where the pure build followed the interpreter it
+ran on, in the cells that the release notes of `0.2.4` list
+(a `Timestamp` at `24:00:00`, and module import names and R2's `purpose`, read with Unicode 15.1's tables); the command line's usage text still
+follows the interpreter's own `argparse`, as the
+[Python compile API](python-compile-api-v1.md#equality-law) states.
 
 The compiler and CLI are `check`, `emit-sql`, `fmt` and `explain` of
 single files and projects, `migrate` of one file and the diagnostic
@@ -68,20 +85,20 @@ platform is not verified there.
 
 | Surface | Linux x86-64 | Windows x86-64 | macOS and other platforms |
 | --- | --- | --- | --- |
-| `emit-sql --project ROOT --all --output DIR` | qualified on CPython 3.12, 3.13 and 3.14 on supported Linux filesystems (CI) | compile-only on CPython 3.12 from 3.12.4, which the writer needs, and on 3.13 (CI runs 3.12.10 and 3.13.15); with an earlier CPython unsupported: `batch_output_platform` | macOS unsupported: `batch_output_platform`; write to stdout, one `--output FILE` or `compile_all_sql(...)` instead ([project invocation](project-cli-json-v2.md#project-invocation)); Linux aarch64 not verified |
-| `postgres_rows`, `postgres_adbc`, `mysql_rows` | qualified on CPython 3.13.13 with the lock's exact artifacts (DEP, MySQL witness); CPython 3.12 and 3.14 not verified | not verified: not qualified and not refused | not verified |
-| Saved results, relay, jobs and R2 | alpha on CPython 3.13.13 over the PostgreSQL routes (MySQL: [Features by target](#features-by-target)), with the job store's exact SQLite build and ext4 mounted read-write (Gate 2; Qualified 3.13 beside it); CPython 3.12 and 3.14 not verified | unsupported: each workspace and saved-result name raises `ModuleNotFoundError` for `fcntl` ([known limitations](../execution.md#known-limitations)); `create_reference_sink` and `ReferenceSinkDescriptor` import, and a call refuses with `PIE-R1009` (`RequestRejected`) | not verified |
-| `duckdb_arrow` | alpha on CPython 3.13.13 and 3.12.13 with glibc 2.28 or later (DuckDB v8); CPython 3.14 not verified | not verified | not verified |
-| `sqlite_file` | alpha on CPython 3.13.13 and 3.12.13 with the measured SQLite build (SQLite native); any other build unsupported: `PIE-R2002` `SQLITE_BUILD` | unsupported: `PIE-R2002` `SQLITE_BUILD` | unsupported: `PIE-R2002` `SQLITE_BUILD` |
-| SQLite SQL run in process by the native cells | qualified on the measured build under CPython 3.13.13 and 3.12.13 (SQLite native) | not verified | not verified |
-| `pietto.interop` with an `interop-*` extra | qualified on CPython 3.12 and 3.13 with glibc 2.28 or later, only with the pins of its [table](../interop.md#installing), on the batches that its receipts build (CI, DEP); beside a route's extra not verified ([Features by target](#features-by-target)) | not verified: CI runs only the interop tests that need no PyArrow | not verified |
+| `emit-sql --project ROOT --all --output DIR` | qualified on CPython 3.13 and 3.14 on supported Linux filesystems (CI) | compile-only on CPython 3.13 (CI runs 3.13.15) | macOS unsupported: `batch_output_platform`; write to stdout, one `--output FILE` or `compile_all_sql(...)` instead ([project invocation](project-cli-json-v2.md#project-invocation)); Linux aarch64 not verified |
+| `postgres_rows`, `postgres_adbc`, `mysql_rows` | qualified on CPython 3.13.13 with the lock's exact artifacts (DEP, MySQL witness); CPython 3.14 not verified | not verified: not qualified and not refused | not verified |
+| Saved results, relay, jobs and R2 | alpha on CPython 3.13.13 over the PostgreSQL routes (MySQL: [Features by target](#features-by-target)), with the wheel's own SQLite build and ext4 mounted read-write (Gate 2; Qualified 3.13 beside it); CPython 3.14 not verified, although from 0.2.4 the SQLite build check passes on every interpreter | unsupported: reading a workspace or saved-result name from `pietto.execution` raises `ModuleNotFoundError` for `fcntl`, as in `0.2.3` ([known limitations](../execution.md#known-limitations)); `create_reference_sink` and `ReferenceSinkDescriptor` import, and a call refuses with `PIE-R1009` (`RequestRejected`) | unsupported on Linux aarch64, from 0.2.4: the job store refuses its SQLite build (`WORKSPACE_PROFILE_SQLITE`) where `0.2.3` accepted a qualified ext4 mount (L3's rehearsal run `47816895531`; PL.148 (4)), a difference that the release notes of `0.2.4` list; on macOS refused with `WORKSPACE_PROFILE_PLATFORM`, as in `0.2.3`; elsewhere not verified |
+| `duckdb_arrow` | alpha on CPython 3.13.13 with glibc 2.28 or later (DuckDB v9); CPython 3.14 not verified | not verified | not verified |
+| `sqlite_file` | alpha on CPython 3.13.13 with the wheel's own SQLite build, the measured build (SQLite native); any other build unsupported: `PIE-R2002` `SQLITE_BUILD` | unsupported: `PIE-R2002` `SQLITE_BUILD` | unsupported: `PIE-R2002` `SQLITE_BUILD` |
+| SQLite SQL run in process by the native cells | qualified on the measured build under CPython 3.13.13 (SQLite native) | not verified | not verified |
+| `pietto.interop` with an `interop-*` extra | qualified on CPython 3.13 with glibc 2.28 or later, only with the pins of its [table](../interop.md#installing), on the batches that its receipts build (CI, DEP); beside a route's extra not verified ([Features by target](#features-by-target)) | not verified: CI runs only the interop tests that need no PyArrow | not verified |
 
 On Windows, trusted reads treat directory junctions as symbolic links, and
 the fallbacks that reading sources and `fmt --write` use there do not
 detect every directory race
 ([trusted source identity](../project-package.md#trusted-source-identity)).
 The package's classifiers name Linux and Windows and no other operating
-system.
+system; the macOS arm64 wheel adds none, since macOS is not verified.
 
 ## Targets and accepted releases
 
@@ -95,8 +112,8 @@ must then equal, is the [compatibility policy](compatibility-policy-v1.md)'s.
 | --- | --- | --- | --- | --- |
 | PostgreSQL | 18.6 | server 18.6, image `postgres:18.6-bookworm` by the digests in `tests/phase66_target_pins.json` | `{"family": "postgres", "release": "18.6"}` | Targets, DEP, Gate 2 |
 | MySQL | 8.4.12 | server 8.4.12, image `container-registry.oracle.com/mysql/community-server:8.4.12` by the digests in `tests/phase66_target_pins.json` | `{"family": "mysql", "release": "8.4.12"}` | Targets, MC families, MySQL witness |
-| DuckDB | 2.0.1 | the engine built into the wheel, with `pyarrow==26.0.1`; it reports `v2.0.1` with source id `8d78114e90` ([pin facts](duckdb-arrow-route-v1.md#duckdb-201-pin-facts-d7932)) | `{"family": "duckdb", "release": "2.0.1"}` | DuckDB v8 |
-| SQLite | 3.53.1 as its exact build | source id `2026-05-05 10:34:17 c88b22011a54b4f6fbd149e9f8e4de77658ce58143a1af0e3785e4e6475127e9` and the 46 compile options of `QUALIFIED_SQLITE_BUILD` in `src/pietto/sql/sqlite.py` | `{"family": "sqlite", "release": "3.53.1"}` | SQLite native |
+| DuckDB | 2.0.1 | the engine built into the wheel, with `pyarrow==26.0.1`; it reports `v2.0.1` with source id `8d78114e90` ([pin facts](duckdb-arrow-route-v1.md#duckdb-201-pin-facts-d7932)) | `{"family": "duckdb", "release": "2.0.1"}` | DuckDB v9 |
+| SQLite | 3.53.1 as its exact build | source id `2026-05-05 10:34:17 c88b22011a54b4f6fbd149e9f8e4de77658ce58143a1af0e3785e4e6475127e9` and the 46 compile options of `QUALIFIED_SQLITE_BUILD` in `rust/crates/pietto-sql/src/sql/sqlite.rs`, with the release recipe's `COMPILER=gcc-14.2.1 20250110 (Red Hat 14.2.1-11)`; from 0.2.4 the wheel's own SQLite is that build on Linux x86-64 | `{"family": "sqlite", "release": "3.53.1"}` | SQLite native |
 
 Each extra pins exact releases, which the [execution guide](../execution.md#install)
 and the [interop guide](../interop.md#installing) list. An environment with
@@ -113,11 +130,11 @@ When an existing extra's pin may move is the compatibility policy's.
 | --- | --- | --- | --- | --- |
 | `check` | qualified, the same for every target (CI, Gate 2) | as PostgreSQL | as PostgreSQL | as PostgreSQL |
 | Single-file `emit-sql FILE --dialect` | qualified (CI, Gate 2) | qualified (CI, Gate 2), with the refusals of [Refusals](#refusals) and the forms that the [capability page](../capabilities.md) marks refused at the `0.2.3` revision | unsupported: `--dialect` takes `postgres`, `mysql` or `sqlite`, so `--dialect duckdb` is a usage error (exit 2), and a single file refuses `duckdb.arrow` with `PIE-S2306` | qualified for the forms of [SQLite single files](../language.md#sqlite-single-files) on the measured build (SQLite native); CI checks the same SQL text elsewhere, where no build is qualified |
-| Project `emit-sql --project` | qualified (CI, Gate 2, Targets), with the [Refusals](#refusals) and the forms that the [capability page](../capabilities.md) marks BLOCKED at the `0.2.3` revision | qualified (Targets, MC families, PFX E4B count), MC's families and E4B's cells included, the `count`s of an operation that M1-4 opens by PFX E4B count alone, with the [Refusals](#refusals) and the forms that the [capability page](../capabilities.md) marks BLOCKED at the `0.2.3` revision | qualified for the forms of the [DuckDB Arrow route](duckdb-arrow-route-v1.md#admission); every other form BLOCKED (DuckDB v8) | qualified for the forms of [SQLite project mode](sqlite-project-v1.md#admission) (SQLite native); its three forms with no PostgreSQL reference and its JOINs on `Bool` keys rest on native cells alone ([qualification](sqlite-project-v1.md#qualification)) |
-| Execution routes with `compile_query` and `execute` | `postgres_rows`, `postgres_adbc`: qualified ([Execution routes](#execution-routes)) | `mysql_rows`: qualified | `duckdb_arrow`: alpha (DuckDB v8; [status](duckdb-arrow-route-v1.md#status)) | `sqlite_file`: alpha (SQLite native; [status](sqlite-project-v1.md#status)) |
+| Project `emit-sql --project` | qualified (CI, Gate 2, Targets), with the [Refusals](#refusals) and the forms that the [capability page](../capabilities.md) marks BLOCKED at the `0.2.3` revision | qualified (Targets, MC families, PFX E4B count), MC's families and E4B's cells included, the `count`s of an operation that M1-4 opens by PFX E4B count alone, with the [Refusals](#refusals) and the forms that the [capability page](../capabilities.md) marks BLOCKED at the `0.2.3` revision | qualified for the forms of the [DuckDB Arrow route](duckdb-arrow-route-v1.md#admission); every other form BLOCKED (DuckDB v9) | qualified for the forms of [SQLite project mode](sqlite-project-v1.md#admission) (SQLite native); its three forms with no PostgreSQL reference and its JOINs on `Bool` keys rest on native cells alone ([qualification](sqlite-project-v1.md#qualification)) |
+| Execution routes with `compile_query` and `execute` | `postgres_rows`, `postgres_adbc`: qualified ([Execution routes](#execution-routes)) | `mysql_rows`: qualified | `duckdb_arrow`: alpha (DuckDB v9; [status](duckdb-arrow-route-v1.md#status)) | `sqlite_file`: alpha (SQLite native; [status](sqlite-project-v1.md#status)) |
 | Query bundles (`export_bundle`, `load_bundle`) | qualified (Gate 2) | qualified (Gate 2, MySQL witness) | unsupported: `PIE-R1004` `DUCKDB_BUNDLE_ENTRY` | unsupported: `PIE-R1004` `SQLITE_BUNDLE_ENTRY` |
 | `save`, `save_recoverable`, `recover`, `relay_live` and jobs | alpha (Gate 2; Qualified 3.13 beside it; [saved-result API](../execution.md#saved-result-api)) | not verified: no receipt runs them on MySQL; R2 refuses the forms of [Refusals](#refusals), and an R2 attempt whose first page holds a form that R2 does not read ends `FAILED` with no public reason ([known limitations](../execution.md#known-limitations)) until MC2 measures it again: no release yet | unsupported: `PIE-R1003` ([DuckDB Arrow route](../execution.md#duckdb-arrow-route)) | unsupported: `PIE-R1003` ([SQLite file route](../execution.md#sqlite-file-route)) |
-| TLS | qualified: `require` with SCRAM-SHA-256, which without a caller's `ca_file` encrypts but does not verify the server, and with one is libpq's `verify-full` against it (DEP; [TLS](#tls)) | qualified: one profile, a caller's CA with certificate and server-identity verification (MySQL witness; [TLS](#tls)) | —: in process, with no connection | —: in process, with no connection |
+| TLS | qualified: `require` with SCRAM-SHA-256, which without a caller's `ca_file` encrypts but does not verify the server, and with one verifies the server's certificate and host name against it (DEP; [TLS](#tls)) | qualified: one profile, a caller's CA with certificate and server-identity verification (MySQL witness; [TLS](#tls)) | —: in process, with no connection | —: in process, with no connection |
 | `pietto.interop` | the five adapters are qualified on the batches that their receipts build, on the platforms above (CI, DEP; [field admission](../interop.md#field-admission)); a `postgres_rows` or `postgres_adbc` batch, with the route's extra beside an interop extra, is not verified: it is expected to work but not tested on its own ([installing](../interop.md#installing)) | as PostgreSQL, for a `mysql_rows` batch | as PostgreSQL, for a `duckdb_arrow` batch | as PostgreSQL, for a `sqlite_file` batch |
 | `pietto lsp` | qualified: the diagnostic protocol (CI); alpha (CI): partial analysis, the five editor-only messages, formatting of the open buffer, document symbols, workspace symbols, import links, completion, hover and definition ([editor support](../editor-lsp.md)) | as PostgreSQL | as PostgreSQL | as PostgreSQL |
 | The VS Code extension | not verified with `0.2.3`: the [extension](../editor-lsp.md#the-pietto-extension-for-vs-code) `0.4.0` requires Pietto `0.1.10` or later; its unreleased sync after the header rule's removal matches its language lists to this release's grammar, and its CI runs its tests with Pietto `0.1.10` to `0.2.2` | as PostgreSQL | as PostgreSQL | as PostgreSQL |
@@ -129,8 +146,8 @@ When an existing extra's pin may move is the compatibility policy's.
 | `postgres_rows` | PostgreSQL 18.6; `pyarrow==26.0.1`; the client is built into the wheel | qualified on Linux x86-64, CPython 3.13.13 | DEP with `3.3.9`: TLS 18/18, bounded delivery, early close, cancellation and a typed `Timestamp`; nested results and the other column types last ran with the `0.1.10` pins ([support matrix](../execution.md#support-matrix)); Qualified 3.13 beside it |
 | `postgres_adbc` | PostgreSQL 18.6; `adbc-driver-postgresql==1.13.0`; `pyarrow==26.0.1`; the ADBC driver manager is built into the wheel | qualified on Linux x86-64, CPython 3.13.13 | DEP: its TLS cells and the lifetime of an exported Arrow batch; Qualified 3.13 beside it |
 | `mysql_rows` | MySQL 8.4.12; `pyarrow==26.0.1`; the client is built into the wheel | qualified on Linux x86-64, CPython 3.13.13 | MySQL witness |
-| `duckdb_arrow` | DuckDB 2.0.1 in process, built into the wheel; `pyarrow==26.0.1` | alpha on Linux x86-64, CPython 3.13.13 and 3.12.13, glibc 2.28 or later | DuckDB v8; CI's Arrow readiness cell runs seven real queries on CPython 3.12 and 3.13 |
-| `sqlite_file` | SQLite 3.53.1, the measured build, through the standard library's `sqlite3`; `pyarrow==26.0.1` | alpha on Linux x86-64, CPython 3.13.13 and 3.12.13 | SQLite native; Qualified 3.13 beside it |
+| `duckdb_arrow` | DuckDB 2.0.1 in process, built into the wheel; `pyarrow==26.0.1` | alpha on Linux x86-64, CPython 3.13.13, glibc 2.28 or later | DuckDB v9; CI's Arrow readiness cell runs seven real queries on CPython 3.13 and 3.14 |
+| `sqlite_file` | SQLite 3.53.1, the measured build, in process through the wheel's own SQLite; `pyarrow==26.0.1` | alpha on Linux x86-64, CPython 3.13.13 | SQLite native; Qualified 3.13 beside it |
 
 ### TLS
 
@@ -138,20 +155,29 @@ When an existing extra's pin may move is the compatibility policy's.
 SCRAM-SHA-256 ([PostgreSQL rows](../execution.md#postgresql-rows)). By
 default, with no `ca_file`, the connection is encrypted but the server's
 certificate is not checked; with a `ca_file` that the caller supplies in
-`PostgresAccess` it is libpq's `verify-full` against that file. The latest
-receipt is DEP's: the 18 TLS cells of both routes, 4 of them without a CA,
+`PostgresAccess` the server's certificate must chain to that file and name
+the host. `postgres_adbc` checks it as libpq's `verify-full`, which reads
+the certificate's common name when it has no subject alternative name;
+from 0.2.4 `postgres_rows` checks it with its own TLS client, which reads
+only the subject alternative names, so a certificate that names the host
+only in its common name is refused there
+([release notes](../release-notes.md)). The latest
+receipt is <<FILL lead: L3's Gate 2 run of `native-probe-pg.patch`'s 18 CA cells of both routes on the qualified wheel, beside RG-SW-23's reproducer (development evidence: l3probepg2/3 ACCEPTED)>>; before
+it, DEP's 18 TLS cells of both routes, 4 of them without a CA,
 passed with `psycopg[binary]==3.3.9` on PostgreSQL 18.6.
 `sslmode="disable"`, with no TLS, is accepted only for `127.0.0.1` and
 `::1`. Any other `sslmode`, such as `verify-ca` or `verify-full`, and
-`ca_file="system"`, libpq's system CA store, are unsupported: `PIE-R1002` `EXECUTION_ACCESS_PROFILE`
+`ca_file="system"`, a system CA store, are unsupported: `PIE-R1002` `EXECUTION_ACCESS_PROFILE`
 before any connection. Client certificates and revocation lists have
 *no spelling*: `PostgresAccess` has no field for them, and Pietto names
-none to libpq.
+none to either client.
 
 `mysql_rows` takes one profile: the `ca_file` that the caller supplies in
 `MySQLAccess`, with certificate and host-name verification always on,
-loopback included ([MySQL rows](../execution.md#mysql-rows)). The MySQL
-witness's six cases ran through it.
+loopback included ([MySQL rows](../execution.md#mysql-rows)); the
+system's CA store is never trusted beside it. From 0.2.4 the host name is
+read only from the certificate's subject alternative names, never from its
+common name. The MySQL witness's six cases ran through it.
 
 ## Refusals
 
@@ -238,6 +264,15 @@ cite from the repository, and `not bound` where there is none. Natural
 CI's `Qualified 3.13` job is CI evidence of the cells it runs, beside the
 integration host's receipts; alone it qualifies no cell.
 
+From 0.2.4 a receipt that ran the pure build before the switch stays the
+receipt of a cell whose SQL text, plan or records the native build gives
+byte for byte, which the conformance corpus checks against `0.2.3`; the
+execution families whose driver changed, `postgres_rows`, `mysql_rows`,
+`duckdb_arrow`, `sqlite_file` and the job store's SQLite, were qualified
+again on the native build (PL.141 (2); <<FILL lead: U7 = B's B-min run on L3's
+qualified wheel and the probe families' runs before L5 (l3probepg, l3probemy, l3probedd); the `90-PG`
+natural CI and L5's Gate 2 for the CI and Gate 2 rows>>).
+
 | Receipt | Build, interpreter and platform | Corpus | SQL or plan digest | Cells |
 | --- | --- | --- | --- | --- |
 | CI | [natural exact-head CI `46996419168`](https://github.com/MianliWang/pietto/actions/runs/46996419168) on `5233358b`, green: `Compiler / Package 3.12`, the six `Runtime 3.12` partitions and `Python 3.12` on CPython 3.12.14, the same jobs on 3.13.15 and on 3.14.10, all on `ubuntu-latest`; `Windows 3.12`, `Windows 3.13` and `Windows 3.14` on `windows-latest` with 3.12.10, 3.13.15 and 3.14.10 | the test areas of each job in `.github/workflows/ci.yml` at that head; on Windows the parser, semantic, IR, plan, SQL, project, CLI and results tests, the `sqlite_file` route's tests, which there assert its refusal, and the package smoke without an extra | not bound | compiler and CLI, `check`, `emit-sql`, `lsp` and interop on Linux; compile-only on Windows |
@@ -248,6 +283,6 @@ integration host's receipts; alone it qualifies no cell.
 | MySQL witness | the six `mysql_rows` native cases (rows, empty, schema, bundle, cancel and deadline) with `pyarrow==26.0.1`: CPython 3.13.13, Linux x86-64, MySQL 8.4.12; not rerun after `0.2.2`, since no MySQL pin changed ([execution guide](../execution.md)) | those six cases | not bound | `mysql_rows`, MySQL TLS |
 | MC families | MC's and E4B's preregistered two-database matrices on PostgreSQL 18.6 and MySQL 8.4.12 ([MC qualification](../mysql-catchup/completion-audit.md#qualification)) | each family's frozen list | not bound | MySQL project emission of those forms |
 | PFX E4B count | M1-4's native run ([PFX record](../phases/phase-82/route.md#pfx-record)): the statements that `emit-sql --project` writes for its forms byte for byte (checked on CPython 3.13.13, Linux x86-64), run once against the pinned PostgreSQL 18.6 and MySQL 8.4.12 images | 49 `count` forms, 31 of them neighbours, over E4B's chain C table, its nullable-declared `DOUBLE` columns `NOT NULL` and then nullable and holding NULLs, on 16 seeds: each result equal to a float8 oracle in 784 cells, both databases failing with 22003 in the same 191 | not bound | MySQL project emission of the `count`s of an operation that M1-4 opens, and their `CASE` SQL |
-| DuckDB v8 | preregistration v8's run of Phase79's native matrix on `duckdb` `2.0.1`, every unit accepted on its first attempt on 2026-11-27: CPython 3.13.13 and 3.12.13, Linux x86-64 ([DuckDB native qualification](../development.md#duckdb-native-qualification)) | `tests/_pietto_execution_duckdb_native_cases.py` | not bound | `duckdb_arrow`, DuckDB emission |
+| DuckDB v9 | preregistration v9's run of Phase79's native matrix through `pietto.execution`'s public names on the native wheel, DuckDB `2.0.1` in the extension, its one unit accepted on its first attempt on 2026-12-08: every public sub-case passed but C24's `overflow after batches forward` (RD-R-W9-51), cancellation and a deadline, and a Rust probe of the engine's extensions, collations, functions and settings; CPython 3.13.13, Linux x86-64 (v8's run binds `0.2.3`'s Python route; [DuckDB native qualification](../development.md#duckdb-native-qualification)) | `tests/_pietto_execution_duckdb_native_cases.py` | not bound | `duckdb_arrow`, DuckDB emission |
 | SQLite native | the native cells of `tests/test_sql_sqlite_native.py` and `tests/test_execution_api_sqlite_file.py` on the measured build under CPython 3.13.13 and 3.12.13, Linux x86-64 ([qualification](sqlite-project-v1.md#qualification)) | those cells; the PostgreSQL replays R1–R3 of the forms that PostgreSQL also emits | each replayed entry's `postgres_sql_sha256` in `tests/fixtures/sqlite/postgres_replay_r1.json`, `postgres_replay_r2.json` and `postgres_replay_r3.json` | `sqlite_file`, SQLite emission |
 | P04 | Phase81 P04's measurements on CPython 3.14.4 and 3.14.5 ([P04 record](../phases/phase-81/route.md#p04-record)) | its runs | not bound | none: CPython 3.14's extras, SQLite build, `save` and R2 stay not verified |

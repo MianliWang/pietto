@@ -6,7 +6,7 @@
 # Pietto
 
 [![CI](https://github.com/MianliWang/pietto/actions/workflows/ci.yml/badge.svg)](https://github.com/MianliWang/pietto/actions/workflows/ci.yml)
-![Python 3.12, 3.13 and 3.14](https://img.shields.io/badge/Python-3.12%20%7C%203.13%20%7C%203.14-3776AB?logo=python&logoColor=white)
+![Python 3.13 and 3.14](https://img.shields.io/badge/Python-3.13%20%7C%203.14-3776AB?logo=python&logoColor=white)
 ![Package version 0.2.3](https://img.shields.io/badge/package-0.2.3-6f42c1)
 
 Readable, typed SQL authoring with deterministic compilation and fail-closed
@@ -48,7 +48,8 @@ states.
 
 ## Install
 
-Pietto needs Python 3.12 or later. Install it from
+Pietto needs Python 3.13 or later; on Python 3.12 an installer picks
+`0.2.3`, the last release that runs there. Install it from
 [PyPI](https://pypi.org/project/pietto/) into a virtual environment (where
 `python` is not found, the interpreter is usually called `python3`):
 
@@ -63,9 +64,9 @@ On Windows, activate the environment with `.venv\Scripts\activate`. With
 [uv](https://docs.astral.sh/uv/), `uv pip install pietto` installs into the
 active virtual environment, and `uv tool install --python 3.13 pietto` installs
 the `pietto` command in an environment of its own.
-The compiler and CLI are verified with CPython 3.12, 3.13 and 3.14 on Linux
+The compiler and CLI are verified with CPython 3.13 and 3.14 on Linux
 x86-64. On Windows x86-64 the CLI (`check`, `emit-sql`, `fmt`, `explain` and
-`lsp`) and `pietto.compiler` are supported with CPython 3.12 and 3.13, where
+`lsp`) and `pietto.compiler` are supported with CPython 3.13, where
 CI runs their tests and smoke-tests the installed wheel, as it also does on
 3.14; `0.2.3` adds CPython 3.14 and this Windows support. Execution is
 not claimed on Windows: no route, saved result, job or extra is qualified
@@ -317,7 +318,7 @@ results, relay, jobs and R2, which stay alpha, each under its own clause.
   1,048,576 rows, or inputs whose columns named by the sources' fields
   measure more than 256 MiB together (read by the query or not), are
   refused. It is qualified
-  only with CPython 3.12 and 3.13 on Linux x86-64 with glibc 2.28 or later
+  only with CPython 3.13 on Linux x86-64 with glibc 2.28 or later
   ([DuckDB local path](https://github.com/MianliWang/pietto/blob/main/docs/capabilities.md#duckdb-local-path)).
   `0.2.0` and `0.2.1` carry only the projection with one `Int` parameter
   comparison, over at most 65,536 rows and 16 MiB; the rest is Phase79's
@@ -444,7 +445,8 @@ starts; none of it is a promise or a date.
 | --- | --- |
 | `0.2.x` | Real-database, differential, metamorphic, fuzz and performance assurance; a diagnostic review; the CPython and Windows support decisions |
 | later `0.2.x` | A freeze of the public schemas, API, CLI, syntax and support matrix; after it a release only adds compatibly |
-| `0.3.0` | The Rust rewrite at parity; a breaking change waits for it if the switch needs it, otherwise for the next breaking release |
+| `0.2.4` | The Rust rewrite at parity; a breaking change waits for it if the switch needs it, otherwise for `0.3.0` |
+| `0.3.0` | The next breaking release, once the work of Phases 84 to 89 has shipped in `0.2.x` releases |
 
 The editor support ships on its own extension versions; capability facts are
 still ahead.

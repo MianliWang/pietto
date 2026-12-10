@@ -82,9 +82,20 @@ Arrow-free like the validator's, and Gate 2's arrow-ready run of the file
 stays host-owned work.
 
 Teach may run only the five `validate.GATES[:5]` static commands and nonempty
-remote plan subsets through the bounded `ci_validation --nodes-file` path. Its
-receipt names an owner-controlled Teach job and lease, reports an empty
-credential environment, and asserts no canonical-worktree write or push. It
+remote plan subsets through the bounded `ci_validation --nodes-file` path. From
+the `0.3.0` switch, which leaves no Python implementation to test, both sides
+run them on the wheel that the Gate 2 built (PL.143 (11)). The manifest binds
+that wheel's file name and SHA-256 and admits only a `manylinux_2_28` x86-64
+wheel: the digest-pinned image builds that tag, and Teach's glibc 2.34 meets
+its floor. The integration host sends the wheel with the candidate. Before
+its first gate, each producer checks the wheel's name and SHA-256 against the
+manifest, syncs its locked environment from `uv.lock` with
+`--no-install-project`, installs the wheel over it with `--no-deps`, and runs
+every later `uv run` there unsynced, with no `PYTHONPATH` into the checkout.
+The receipt records the wheel's SHA-256, and acceptance refuses one that is
+not the manifest's. The receipt also names an owner-controlled Teach job and
+lease, reports an empty credential environment, and asserts no
+canonical-worktree write or push. It
 has no GitHub write credential, model token or private key. The integration
 host retains independent collection, every local complement, storage positives,
 Docker/native work, generated and golden audits, package/installed-consumer
@@ -96,12 +107,13 @@ it checks the live published main ref against local `origin/main`, the expected
 workflow identity, and the exact attempt-1 run and jobs through the bounded
 read-only Actions helper. The operational remote runner first materializes the
 candidate. `teach-produce` verifies that materialization, checks the fixed host
-plan before execution, runs only the five static commands and nonempty remote
-plan rows, then writes a
+plan before execution, installs the manifest's wheel, runs only the five static
+commands and nonempty remote plan rows, then writes a
 `PRODUCED_NOT_QUALIFIED` receipt. It may be used for development before the
-bootstrap publication; it grants nothing. `host-produce` runs the matching
-local complement. Only `accept`, which recaptures marker provenance and
-rederives the plan on the host before combining those two actual outputs, can
+bootstrap publication; it grants nothing. `host-produce` installs the same
+wheel and runs the matching local complement. Only `accept`, which recaptures
+marker provenance and rederives the plan on the host before combining those
+two actual outputs, can
 produce repository consistency evidence. It remains
 `VERIFIED_PENDING_HOST_ADOPTION`: the owner-controlled operational caller that
 uses the existing Teach submission/return ledger is the only component that
@@ -129,8 +141,9 @@ Gate 2 seal remain separate host-owned work.
   and 0b are the **Gate 2 premises**; rows 1–8 are **domain premises**.
 - **Environment record**: the facts of one runner environment that the
   premises are judged against. VR2 binds the named Teach job/lease, empty
-  credential-environment assertion, candidate materialization, exact static
-  report and partition receipts to the host-side acceptance record. The
+  credential-environment assertion, candidate materialization, the wheel's
+  SHA-256, exact static report and partition receipts to the host-side
+  acceptance record. The
   integration host remains judged by its observed accepted core and host.
 - **Acceptance tool**: a checker that the integration host runs to decide
   whether another runner's environment record and reports count toward a
@@ -144,7 +157,9 @@ Gate 2 seal remain separate host-owned work.
   the integration host produces.
 - **Accepted core**: the integration host's canonical `.venv`, protected as
   Development requires (no environment rebuild, and command-scoped
-  `UV_PYTHON=3.13.13 UV_NO_SYNC=1 UV_LOCKED=1`). A disposable environment that
+  `UV_PYTHON=3.13.13 UV_NO_SYNC=1 UV_LOCKED=1`). Installing the candidate's
+  wheel over it, as the validator's `--wheel` does from the `0.3.0` switch, is
+  not a rebuild. A disposable environment that
   another runner builds for one job is not the accepted core. Building it is
   never a rebuild of the accepted core, and it does not breach Development's
   no-rebuild rule when that runner's environment record binds its identity
@@ -196,7 +211,7 @@ because rows 0 and 0b are not satisfied.
 | 7 | Package, Arrow and installed consumers | The build backend and the locked dependency wheels, the pinned pyarrow included, from the package index or, on a runner without network, from an offline cache or wheelhouse | Satisfied | Not planned | — |
 | 8 | Steps that need GitHub credentials or network | Authorized GitHub credentials and network access | Satisfied | Not satisfied: holds no credentials (R10); compute nodes have no network (observed 2026-10-09T03:29Z) | — |
 | 9 | SQLite native qualification of single-file and project SQL and of the `sqlite_file` route | Linux, and for the route x86-64; the interpreter that runs pytest links the exact SQLite build of D78.03, release `3.53.1` with its source id and compile options together; in process on `:memory:` or on test-owned files under pytest's base temporary directory, with no storage, Docker or network premise | Satisfied: CPython 3.13.13 and 3.12.13 link that build (observed under 3.13.13 on 2026-11-10 by Phase78 Q0 and the S03 cells, and under both on 2026-11-16 by B2 S05, the S09 cells and the route's S12 cells) | Not observed | — |
-| 10 | DuckDB in-process native qualification | Linux x86-64 with glibc 2.28 or later; CPython 3.13.13 or 3.12.13 with the locked `[arrow,execute-duckdb]` closure, `duckdb` `2.0.1` and `pyarrow` `26.0.1` from the hashed allowlist; in process, with no storage, Docker, engine lock or network premise | Satisfied: CPython 3.13.13 and 3.12.13 with the installed wheel and that closure (observed 2026-11-14 by the Phase79 S06 units with `duckdb` `2.0.0`, and with `2.0.1` by preregistration v8's units, every unit accepted on its first attempt on 2026-11-27) | Not observed | — |
+| 10 | DuckDB in-process native qualification | Linux x86-64 with glibc 2.28 or later; CPython 3.13.13 with the locked `[arrow,execute-duckdb]` closure, `duckdb` `2.0.1` and `pyarrow` `26.0.1` from the hashed allowlist; in process, with no storage, Docker, engine lock or network premise | Satisfied: CPython 3.13.13 with the installed wheel and that closure (observed under 3.13.13 and 3.12.13 on 2026-11-14 by the Phase79 S06 units with `duckdb` `2.0.0`, and with `2.0.1` by preregistration v8's units, every unit accepted on its first attempt on 2026-11-27; on CPython 3.13.13 with `0.2.4`'s native wheel by preregistration v9's unit, accepted on its first attempt on 2026-12-08) | Not observed | — |
 
 The observed storage profile decides row 3; a declared storage environment
 class never satisfies it. The authoritative validator declares the `qualified`

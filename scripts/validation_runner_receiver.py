@@ -47,6 +47,9 @@ REMOTE_PARTITIONS = ("shared-acquisition",)
 STATIC_GATES = tuple(name for name, _command in validate.GATES[:5])
 TEACH_RUNNER_CATEGORY = "owner-controlled-teach"
 LOCAL_ACCEPTANCE_FILES = frozenset({"tests/test_harness_validation_runner_receiver.py"})
+# Both sides test the wheel that Gate 2 built in the digest-pinned
+# manylinux_2_28 image (PL.144 (6)), which Teach's glibc 2.34 loads.
+WHEEL_NAME = re.compile(r"pietto-[^-]+-cp3\d+-abi3-manylinux_2_28_x86_64\.whl")
 # The one counted skip the Arrow-free local complement may report, as the
 # validator's pytest gate does; Gate 2's arrow-ready run of this file
 # qualifies those cells (docs/development.md, "SQLite target validation").
@@ -344,6 +347,7 @@ def verify_manifest(value: object) -> dict[str, Any]:
             "source",
             "runner_script_sha256",
             "lock_sha256",
+            "wheel",
         },
         "manifest",
     )
@@ -401,6 +405,10 @@ def verify_manifest(value: object) -> dict[str, Any]:
         raise ValueError("invalid source inventory count")
     sha(manifest["runner_script_sha256"], "runner script SHA-256")
     sha(manifest["lock_sha256"], "uv.lock SHA-256")
+    wheel = exact(manifest["wheel"], {"name", "sha256"}, "wheel")
+    if type(wheel["name"]) is not str or not WHEEL_NAME.fullmatch(wheel["name"]):
+        raise ValueError("the wheel is not a manylinux_2_28 x86-64 Pietto wheel")
+    sha(wheel["sha256"], "wheel SHA-256")
     return manifest
 
 
@@ -413,6 +421,7 @@ def create_manifest(
     attempt: int,
     python_version: str,
     runner_script: Path,
+    wheel: Path,
 ) -> dict[str, Any]:
     if output.exists() or output.is_symlink():
         raise ValueError("output directory must be fresh")
@@ -479,6 +488,10 @@ def create_manifest(
         },
         "runner_script_sha256": digest_bytes(runner_script.read_bytes()),
         "lock_sha256": file_digest(repo / "uv.lock", MAX_SOURCE_BYTES),
+        "wheel": {
+            "name": wheel.name,
+            "sha256": file_digest(wheel, MAX_SOURCE_BYTES),
+        },
     }
     verify_manifest(manifest)
     write_json(output / "manifest.json", manifest)
@@ -1301,9 +1314,24 @@ def verify_execution_tree(
         raise ValueError("producer candidate differs from manifest")
 
 
-def qualified_storage_environment(repo: Path, temp_root: Path) -> dict[str, str]:
-    """Declare the validator's qualified storage and SQLite classes, then run
-    the existing qualified-storage probe with the selected interpreter."""
+def install_wheel(
+    manifest: dict[str, Any], wheel: Path, environment: dict[str, str]
+) -> None:
+    """Install the manifest's wheel, checked by name and SHA-256 first."""
+
+    if (
+        wheel.name != manifest["wheel"]["name"]
+        or file_digest(wheel, MAX_SOURCE_BYTES) != manifest["wheel"]["sha256"]
+    ):
+        raise ValueError("wheel differs from manifest")
+    validate.install_wheel(wheel, environment)
+
+
+def qualified_storage_environment(
+    repo: Path, temp_root: Path, manifest: dict[str, Any], wheel: Path
+) -> dict[str, str]:
+    """Declare the validator's qualified storage and SQLite classes, install
+    the manifest's wheel, then run the validator's storage pre-check on it."""
 
     environment = dict(os.environ)
     for variable, label in (
@@ -1317,10 +1345,11 @@ def qualified_storage_environment(repo: Path, temp_root: Path) -> dict[str, str]
             )
         environment[variable] = "qualified"
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
-    environment["PYTHONPATH"] = str(repo / "src")
+    environment.pop("PYTHONPATH", None)
     if temp_root.is_symlink() or not temp_root.is_dir():
         raise ValueError("host local complement pytest root is not a real directory")
     environment["PYTEST_DEBUG_TEMPROOT"] = str(temp_root.resolve())
+    install_wheel(manifest, wheel, environment)
     completed = subprocess.run(
         (sys.executable, "-c", validate.STORAGE_PRECHECK),
         cwd=repo,
@@ -1363,7 +1392,8 @@ def teach_environment(repo: Path) -> dict[str, str]:
         {
             "PIETTO_STORAGE_CLASS": "report",
             "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONPATH": str(repo / "src"),
+            "UV_NO_SYNC": "1",
+            "UV_PROJECT_ENVIRONMENT": sys.prefix,
         }
     )
     return result
@@ -1381,6 +1411,7 @@ def produce_teach_receipt(
     job_id: str,
     lease_id: str,
     offline_cache_manifest: Path,
+    wheel: Path,
     workers: int,
 ) -> dict[str, Any]:
     """Run the fixed Teach payload over one materialized candidate tree.
@@ -1451,6 +1482,7 @@ def produce_teach_receipt(
         raise ValueError("invalid Teach acceptance plan partitions")
     output.mkdir(mode=0o700)
     environment = teach_environment(repo)
+    install_wheel(manifest, wheel, environment)
     static = run_static(manifest, repo, "on", inventory, materialization, environment)
     verify_execution_tree(repo, manifest, inventory)
     reports: dict[str, object] = {}
@@ -1531,6 +1563,7 @@ def produce_teach_receipt(
             "node_version": node,
             "java_version": "21",
             "uv_lock_sha256": file_digest(repo / "uv.lock", MAX_SOURCE_BYTES),
+            "wheel_sha256": manifest["wheel"]["sha256"],
             "offline_cache_sha256": offline_cache_sha256,
             "runner_script_sha256": file_digest(
                 Path(__file__).resolve(), MAX_SOURCE_BYTES
@@ -1556,6 +1589,7 @@ def produce_local_reports(
     inventory: list[dict[str, str]],
     plan: object,
     output: Path,
+    wheel: Path,
     workers: int,
 ) -> dict[str, Any]:
     """Run the host-owned complement selected by the same frozen plan."""
@@ -1586,7 +1620,7 @@ def produce_local_reports(
         raise ValueError("foreign local acceptance plan")
     verify_execution_tree(repo, manifest, inventory)
     output.mkdir(mode=0o700)
-    environment = qualified_storage_environment(repo, output.parent)
+    environment = qualified_storage_environment(repo, output.parent, manifest, wheel)
     rows = accepted_plan["local"]
     if type(rows) is not list or [
         row.get("partition") for row in rows if type(row) is dict
@@ -1748,6 +1782,7 @@ def verify_acceptance_receipt(
             "node_version",
             "java_version",
             "uv_lock_sha256",
+            "wheel_sha256",
             "offline_cache_sha256",
             "runner_script_sha256",
             "history_complete",
@@ -1766,6 +1801,7 @@ def verify_acceptance_receipt(
         or not environment["node_version"]
         or environment["java_version"] != "21"
         or environment["uv_lock_sha256"] != manifest["lock_sha256"]
+        or environment["wheel_sha256"] != manifest["wheel"]["sha256"]
         or environment["runner_script_sha256"] != manifest["runner_script_sha256"]
         or environment["history_complete"] is not True
         or type(environment["basetemp_roots"]) is not dict
@@ -1983,6 +2019,7 @@ def main(argv: list[str] | None = None) -> int:
     create.add_argument("--attempt", type=int, required=True)
     create.add_argument("--python-version", required=True)
     create.add_argument("--runner-script", type=Path, default=Path(__file__))
+    create.add_argument("--wheel", type=Path, required=True)
     materialize = sub.add_parser("materialize")
     materialize.add_argument("--repo", type=Path, required=True)
     materialize.add_argument("--manifest", type=Path, required=True)
@@ -2016,6 +2053,7 @@ def main(argv: list[str] | None = None) -> int:
     produce.add_argument("--job-id", required=True)
     produce.add_argument("--lease-id", required=True)
     produce.add_argument("--offline-cache-manifest", type=Path, required=True)
+    produce.add_argument("--wheel", type=Path, required=True)
     produce.add_argument("--workers", type=int, required=True)
     local = sub.add_parser("host-produce")
     local.add_argument("--repo", type=Path, required=True)
@@ -2023,6 +2061,7 @@ def main(argv: list[str] | None = None) -> int:
     local.add_argument("--inventory", type=Path, required=True)
     local.add_argument("--plan", type=Path, required=True)
     local.add_argument("--output", type=Path, required=True)
+    local.add_argument("--wheel", type=Path, required=True)
     local.add_argument("--workers", type=int, required=True)
     requirements = sub.add_parser("requirements")
     requirements.add_argument("--repo", type=Path, required=True)
@@ -2068,6 +2107,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.attempt,
                 args.python_version,
                 args.runner_script,
+                args.wheel,
             )
             print(
                 json.dumps(
@@ -2126,6 +2166,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.job_id,
                 args.lease_id,
                 args.offline_cache_manifest,
+                args.wheel,
                 args.workers,
             )
             print(
@@ -2147,6 +2188,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_inventory(read_value(args.inventory, MAX_SOURCE_BYTES)),
                 read_json(args.plan, MAX_ACCEPTANCE_BYTES),
                 args.output,
+                args.wheel,
                 args.workers,
             )
             print(

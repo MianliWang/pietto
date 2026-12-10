@@ -56,8 +56,12 @@ the command's exit code is 0, 1 or 2 for `VERIFIED`, `BLOCKED` and
 Each value is passed as its string value (a `str` subclass included) in one
 `--option=value` argument, so a value that looks like an option, such as
 `-h`, `--` or `--all`, stays a value; the command reads such a value only in
-that spelling. Usage messages come from the running interpreter's `argparse`,
-so their text can differ between Python versions, as the command's does.
+that spelling. Usage messages are the text that the running interpreter's
+`argparse` prints, as Pietto has read it from CPython's sources at the
+micro versions 3.13.12 to 3.13.18 and 3.14.0 to 3.14.10 (`0.2.3` also
+read 3.12.8 to 3.12.16): a later micro version prints the text of the newest one read in
+its minor version, and CPython 3.15 or later that of 3.14.10. So their text
+can differ between Python versions, as the command's does.
 
 ## Returned Outcomes
 
@@ -96,5 +100,6 @@ thread-safety claim.
   execution (PIE-R1004/R1005), and `CompileRejected` for the other statuses.
   `compile_sql` prepares no execution and returns those documents instead.
 - A single file is compiled with the CLI, `pietto emit-sql FILE --dialect ...`.
-- `pietto.sql.emit_postgres_sql` remains, but it takes IR input and has no
-  MySQL counterpart, so it is not recommended.
+- `pietto.sql.emit_postgres_sql`, which took IR input and had no MySQL
+  counterpart, was retired in `0.2.4`
+  ([Python surface](compatibility-policy-v1.md#python-surface-and-module-boundary)).

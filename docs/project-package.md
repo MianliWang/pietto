@@ -1293,9 +1293,9 @@ include the five `interop-*` extras of [Python interoperability](interop.md#inst
 each installed beside `arrow`, as in `pip install "pietto[arrow,interop-pandas]"`,
 and `execute-duckdb` for the [DuckDB Arrow route](execution.md#duckdb-arrow-route),
 which includes the Arrow pin.
-The compiler and CLI are verified with CPython 3.12, 3.13 and 3.14 on Linux
+The compiler and CLI are verified with CPython 3.13 and 3.14 on Linux
 x86-64. On Windows x86-64 the CLI (`check`, `emit-sql`, `fmt`, `explain` and
-`lsp`) and `pietto.compiler` are supported with CPython 3.12 and 3.13, where
+`lsp`) and `pietto.compiler` are supported with CPython 3.13, where
 CI runs their tests and smoke-tests the installed wheel, as it also does on
 3.14; `0.2.3` adds CPython 3.14 and this Windows support. Execution is
 not claimed on Windows: no route, saved result, job or extra is qualified
@@ -1349,16 +1349,18 @@ state, not an effect of recompilation.
 
 ## Optional Arrow dependency
 
-The core distribution depends only on `antlr4-python3-runtime==4.13.2`.
+From `0.2.4` the core distribution depends on no other distribution: its
+native extension holds the parser that `0.2.3` ran on
+`antlr4-python3-runtime==4.13.2`.
 The public selector `pietto[arrow]` adds exactly `pyarrow==26.0.1` (the
 published `0.1.10` adds `26.0.0`); it changes
 available dependencies, not the public Python API or CLI. Phase67 result
 modules remain private under `pietto._project`; Phase69 exposes the three
 execution routes and saved-result APIs under `pietto.execution`, whose
 [guide](execution.md) states which of its names stay alpha. Package/CLI version is `0.2.3` and `requires-python`
-stays `>=3.12`. Its versioned GitHub pre-release and PyPI listing determine
+is `>=3.13` from `0.2.4` (SW-28; `0.2.3`: `>=3.12`). Its versioned GitHub pre-release and PyPI listing determine
 distribution availability once the accepted files are available.
-The extra matrix is CPython3.12/3.13 on Linux x86-64: the published `0.1.10`
+The extra matrix is CPython 3.13 on Linux x86-64: the published `0.1.10`
 was verified with PyArrow26.0.0, and the CI Arrow compatibility jobs check
 this checkout's PyArrow26.0.1.
 See [checkout and local-wheel installation](../README.md#install-from-a-checkout).

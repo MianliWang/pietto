@@ -50,7 +50,7 @@ Each library has its own extra beside `arrow`; there is no combined extra.
 | `pietto[arrow,interop-scipy]` | `scipy==1.18.1` | `to_scipy_csr` |
 | `pietto[arrow,interop-matplotlib]` | `matplotlib==3.11.2` | `plot_line`, `plot_scatter` |
 
-Only these pins, with `pyarrow==26.0.1`, on CPython 3.12 and 3.13 on Linux
+Only these pins, with `pyarrow==26.0.1`, on CPython 3.13 on Linux
 x86-64 with glibc 2.28 or later, are qualified. Pietto checks no library
 version at run time. Another route extra beside an interop extra, such as
 `pietto[execute-postgres,interop-pandas]`, is expected to work because it

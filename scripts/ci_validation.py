@@ -15,6 +15,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 from xml.etree import ElementTree
@@ -43,6 +44,60 @@ MANIFEST_PROPERTIES = frozenset(
 # The `Qualified 3.13` job's patch, the integration host's (PL.108); its
 # managed build links the measured SQLite. `--python 3.13` checks the minor.
 QUALIFIED_PYTHON = "3.13.13"
+# The smallest project the `sqlite_file` route admits (SQLite project mode):
+# one table of one STRICT source with one Int column, and its contract.
+QUALIFIED_PROBE = {
+    "pietto.toml": 'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n',
+    "main.pietto": (
+        'shape Row:\n    id: Int\n\nsource rows: Row = sqlite.table("rows")\n\n'
+        "table probe:\n    from rows\n    select:\n        id\n"
+    ),
+    "contract.json": json.dumps(
+        {
+            "format": "pietto.emission-contract.v1",
+            "target": {"family": "sqlite", "release": "3.53.1"},
+            "sources": [
+                {
+                    "selector": {
+                        "module": "main.pietto",
+                        "kind": "source",
+                        "name": "rows",
+                    },
+                    "relation": {"namespace": "main", "name": "rows"},
+                    "scan": "relation_rows",
+                    "fields": [
+                        {
+                            "ordinal": 0,
+                            "name": "id",
+                            "column": "id",
+                            "representation": {
+                                "storage": {"kind": "sqlite_integer"},
+                                "domain": {
+                                    "kind": "int_range",
+                                    "min": str(-(2**63)),
+                                    "max": str(2**63 - 1),
+                                },
+                                "nullable": False,
+                            },
+                        }
+                    ],
+                    "premises": [
+                        {"key": key, "scope": "source", "value": True}
+                        for key in ("row_domain_matches", "read_only_object")
+                    ],
+                }
+            ],
+            "environment": [
+                {"key": key, "scope": "statement", "value": value}
+                for key, value in (
+                    ("client_encoding", "UTF-8"),
+                    ("operator_environment", "builtin_only"),
+                    ("parameter_protocol", "sqlite_prepared"),
+                )
+            ],
+        }
+    ),
+}
 # The only skips that job admits, each with its reason: its `arrow` extra
 # does not install the pinned duckdb of the engine oracle.
 QUALIFIED_SKIPS = {
@@ -704,12 +759,10 @@ def check_qualified(junit: Path | None) -> None:
     if precheck.returncode:
         refusal = (precheck.stdout.strip() or precheck.stderr.strip())[-200:]
         raise ValueError("qualified storage refused: " + refusal)
+    if route_build_refused():
+        raise ValueError("qualified SQLite build refused")
     import sqlite3
 
-    from pietto.execution import _sqlite
-
-    if not _sqlite.qualified_build():
-        raise ValueError("qualified SQLite build refused")
     with closing(sqlite3.connect(":memory:")) as probe:
         release, source = probe.execute(
             "SELECT sqlite_version(), sqlite_source_id()"
@@ -723,6 +776,36 @@ def check_qualified(junit: Path | None) -> None:
         "compile_options": len(options),
     }
     print("[ci-validation] qualified runtime " + json.dumps(identity, sort_keys=True))
+
+
+def route_build_refused() -> bool:
+    """The `sqlite_file` route's own answer, the installed implementation's:
+    execute() refuses PIE-R2002 SQLITE_BUILD off Linux x86-64 or with another
+    SQLite build, before any file opens; any other refusal is raised."""
+    from pietto import execution
+
+    with tempfile.TemporaryDirectory() as name:
+        root = Path(name)
+        for file, text in QUALIFIED_PROBE.items():
+            (root / file).write_text(text, encoding="utf-8")
+        query = execution.compile_query(
+            root,
+            module="main.pietto",
+            kind="table",
+            name="probe",
+            dialect="sqlite",
+            emission_contract="contract.json",
+        )
+        access = execution.SQLiteFileInput(str(root / "rows.db"))
+        try:
+            execution.execute(
+                query, route="sqlite_file", access=access, premise=None
+            ).close()
+        except execution.RequestRejected as refused:
+            if (refused.code, refused.detail) != ("PIE-R2002", "SQLITE_BUILD"):
+                raise
+            return True
+    return False
 
 
 def qualified_files(workflow: str) -> list[str]:

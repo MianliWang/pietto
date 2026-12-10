@@ -179,8 +179,10 @@ refused alike for every target.
   `3.53.1`, source id `2026-05-05
   10:34:17 c88b22011a54b4f6fbd149e9f8e4de77658ce58143a1af0e3785e4e6475127e9`
   and the 46 compile options that `QUALIFIED_SQLITE_BUILD` in
-  `src/pietto/sql/sqlite.py` records, observed under CPython 3.13.13 and
-  3.12.13 on Linux. A version number alone is not that identity, and every
+  `rust/crates/pietto-sql/src/sql/sqlite.rs` records, with the release
+  recipe's compiler, the SQLite that the Linux x86-64 wheel carries from
+  `0.2.4`, observed under CPython 3.13.13 and 3.12.13 on Linux. A version
+  number alone is not that identity, and every
   other build, the SQLite of setup-python's interpreters in hosted CI,
   Windows and macOS included, is not qualified
   ([SQLite target validation](development.md#sqlite-target-validation)).
@@ -279,6 +281,8 @@ the legend above.
   the several inputs and JOINs, every unit accepted on 2026-11-18, all
   on `duckdb` `2.0.0`, then preregistration v8's on `2.0.1` (every unit
   accepted on its first attempt on 2026-11-27), on CPython 3.13.13 and 3.12.13,
+  and for `0.2.4`'s native engine preregistration v9's public sub-cases on
+  CPython 3.13.13 (its one unit accepted on its first attempt on 2026-12-08),
   Linux x86-64, and the `arrow-ready` cell of natural CI, which runs one B1,
   three B2 and three second-tier queries. Other DuckDB releases and platforms
   are not qualified.
@@ -320,30 +324,17 @@ claims, and this page stays a hand-kept snapshot.
 | Python compile API: `compile_sql`, `compile_all_sql` (alpha) | supported; not in `0.2.2` | supported; not in `0.2.2` | not claimed | [Python compile API](spec/python-compile-api-v1.md), [Install](../README.md#install), the [CI workflow](../.github/workflows/ci.yml) |
 | `pietto lsp` (alpha) | supported; not in `0.2.2` | supported, not in `0.2.2`; the extension's `windows-latest` job runs its integration tests against PyPI's `0.2.2` wheel | not claimed | [Editor support](editor-lsp.md), [Install](../README.md#install), [Phase81 scope](roadmap.md#phase81-scope), the [CI workflow](../.github/workflows/ci.yml) |
 | SQLite SQL text and goldens (`emit-sql FILE --dialect sqlite`) | CI-tested | CI-tested | not claimed | [SQLite single files](#sqlite-single-files) |
-| SQLite SQL text, as qualified by running it in process in the tests | qualified only on release `3.53.1` with the source id and the 46 compile options that `QUALIFIED_SQLITE_BUILD` in `src/pietto/sql/sqlite.py` records, under CPython 3.13.13 and 3.12.13; every other build, the SQLite of setup-python's interpreters in hosted CI included, is not qualified; natural CI's `Qualified 3.13` job also runs the native cells on uv's CPython 3.13.13 | not claimed: not qualified | not claimed: not qualified | [SQLite single files](#sqlite-single-files), [SQLite target validation](development.md#sqlite-target-validation) |
+| SQLite SQL text, as qualified by running it in process in the tests | qualified only on release `3.53.1` with the source id and the 46 compile options that `QUALIFIED_SQLITE_BUILD` in `rust/crates/pietto-sql/src/sql/sqlite.rs` records, under CPython 3.13.13 and 3.12.13; every other build, the SQLite of setup-python's interpreters in hosted CI included, is not qualified; natural CI's `Qualified 3.13` job also runs the native cells on uv's CPython 3.13.13 | not claimed: not qualified | not claimed: not qualified | [SQLite single files](#sqlite-single-files), [SQLite target validation](development.md#sqlite-target-validation) |
 | PostgreSQL and MySQL execution: `postgres_rows`, `postgres_adbc` and `mysql_rows`, with the workspace and saved-result calls (alpha) | qualified: CPython 3.13.13 with the lock's exact artifacts on the qualified integration host, PostgreSQL 18.6 and MySQL 8.4.12; the workspace and saved-result calls also need the job store's exact SQLite build and ext4 mounted read-write | not claimed: not qualified, and not refused; the workspace and saved-result names raise `ModuleNotFoundError` for `fcntl` when read | not claimed: the workspace and saved-result calls are Linux-only | [Support matrix](execution.md#support-matrix), [Known limitations](execution.md#known-limitations), row 3 of [Validation runner acceptance](spec/validation-runner-acceptance-v1.md) |
 | `sqlite_file` route with the `arrow` extra (alpha) | runs only on release `3.53.1` with the measured source id and compile options, on x86-64; qualified in process under CPython 3.13.13 and 3.12.13 | not claimed: refused | not claimed: refused | [SQLite file route](execution.md#sqlite-file-route), [SQLite target validation](development.md#sqlite-target-validation) |
 | DuckDB emission (`--dialect duckdb`) | CI-tested | CI-tested | not claimed | [DuckDB local path](#duckdb-local-path) |
 | `duckdb_arrow` route with the `execute-duckdb` extra (alpha) | qualified: CPython 3.13.13 and 3.12.13 with `duckdb==2.0.1` (the published `0.2.2`: `2.0.0`) and `pyarrow==26.0.1`, glibc 2.28 or later; CI runs the request checks and seven real queries | not claimed: not qualified | not claimed: not qualified | [Support matrix](execution.md#support-matrix), [DuckDB native qualification](development.md#duckdb-native-qualification) |
 | `pietto.interop` with an `interop-*` extra beside `arrow` (alpha) | qualified: only the pins of its table with `pyarrow==26.0.1`, CPython 3.12 and 3.13, glibc 2.28 or later | not claimed: not qualified; CI runs only the interop tests that need no PyArrow | not claimed: not qualified | [Installing](interop.md#installing), the [CI workflow](../.github/workflows/ci.yml) |
 
-- Every row describes the default install, the Python implementation. A
-  native build, which a checkout makes through its second build entry and
-  which no release ships before `0.3.0`, gives the same bytes in `check`,
-  `emit-sql`, `fmt`, `migrate`, `explain`, their command line included,
-  `pietto.compiler` and `pietto lsp`, and in execution: the bundle calls,
-  `execute` on every route, the workspace, job, sink and saved-result
-  calls and `pietto.interop`, but for the differences
-  that `tests/conformance/register.toml` registers, those that its
-  native release-note fragments list, such as over-refusals of deeply
-  nested expressions and command-line texts on a CPython release outside
-  its read table, and the known ones that the
-  [Phase90 route's L4 entry](phases/phase-90/route.md#l4-surfaces)
-  keeps; among the registered ones are that its own SQLite 3.53.1 serves
-  `sqlite_file`, the job store and the sink, that its TLS refuses a
-  certificate that names the host only in its common name, and that it
-  refuses some altered installs that the pure build accepts; this page
-  claims nothing for it
+- From `0.2.4` every row describes the native build, the only
+  implementation that a release ships. It gives the bytes that `0.2.3`'s
+  Python implementation gives, but for the differences that the
+  [release notes](release-notes.md) of `0.2.4` list
   ([Native validation](development.md#native-validation)).
 - CPython 3.14 is claimed only in the compiler and CLI row, and not in
   `0.2.2`; its extras, its

@@ -24,6 +24,8 @@ CANDIDATE_FILES = (
     "docs/spec/validation-runner-acceptance-v1.md",
 )
 NODES = tuple(f"tests/test_runner_{index}.py::test_x" for index in range(8))
+# Each manifest binds this stand-in for Gate 2's wheel, at tmp_path / WHEEL.
+WHEEL = "pietto-0.3.0-cp312-abi3-manylinux_2_28_x86_64.whl"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -148,6 +150,7 @@ def _manifest(tmp_path: Path, monkeypatch):
     collection_path.write_text(json.dumps(collection, sort_keys=True))
     _bind_collection(monkeypatch, collection)
     output = tmp_path / "out"
+    (tmp_path / WHEEL).write_bytes(b"gate 2 wheel")
     manifest = runner.create_manifest(
         source,
         output,
@@ -157,6 +160,7 @@ def _manifest(tmp_path: Path, monkeypatch):
         1,
         "3.13.13",
         source / "scripts/validation_runner_receiver.py",
+        tmp_path / WHEEL,
     )
     return (
         source,
@@ -493,6 +497,7 @@ def _acceptance_environment(manifest, plan):
         "node_version": "v1",
         "java_version": "21",
         "uv_lock_sha256": manifest["lock_sha256"],
+        "wheel_sha256": manifest["wheel"]["sha256"],
         "offline_cache_sha256": "d" * 64,
         "runner_script_sha256": manifest["runner_script_sha256"],
         "history_complete": True,
@@ -656,6 +661,12 @@ def test_acceptance_uses_only_explicit_core_and_requires_bootstrap(
             )
     receipt["remote"]["reports"]["general-runtime-2"]["skips"] = [[0, arrow]]
     with pytest.raises(ValueError, match="remote acceptance report carries"):
+        runner.verify_acceptance_receipt(
+            receipt, manifest, plan, bootstrap, source, inventory
+        )
+
+    receipt["environment"]["wheel_sha256"] = "e" * 64
+    with pytest.raises(ValueError, match="environment premises"):
         runner.verify_acceptance_receipt(
             receipt, manifest, plan, bootstrap, source, inventory
         )
@@ -1020,7 +1031,10 @@ def test_teach_environment_rejects_credentials_before_static(monkeypatch, tmp_pa
     monkeypatch.setenv("UNRELATED_PARENT_VALUE", "must-not-reach-job")
     environment = runner.teach_environment(tmp_path)
     assert environment["PIETTO_STORAGE_CLASS"] == "report"
-    assert environment["PYTHONPATH"] == str(tmp_path / "src")
+    # Pietto is the installed wheel's, in this interpreter's unsynced environment.
+    assert "PYTHONPATH" not in environment
+    assert environment["UV_NO_SYNC"] == "1"
+    assert environment["UV_PROJECT_ENVIRONMENT"] == runner.sys.prefix
     assert "UNRELATED_PARENT_VALUE" not in environment
 
 
@@ -1218,6 +1232,7 @@ def test_teach_producer_rejects_credential_before_static_or_pytest(
             "teach-42",
             "lease-42",
             cache_manifest,
+            tmp_path / WHEEL,
             1,
         )
     assert static_calls == []
@@ -1269,12 +1284,13 @@ def test_teach_producer_rejects_unmarked_remote_plan_before_pytest(
             "teach-42",
             "lease-42",
             cache_manifest,
+            tmp_path / WHEEL,
             1,
         )
     assert commands == []
 
 
-def test_teach_producer_refuses_unmeasured_cache_manifest_before_execution(
+def test_teach_producer_refuses_an_unmeasured_cache_or_a_foreign_wheel_first(
     tmp_path, monkeypatch
 ):
     (
@@ -1286,7 +1302,7 @@ def test_teach_producer_refuses_unmeasured_cache_manifest_before_execution(
         plan,
         inventory,
         proof,
-        _cache_manifest,
+        cache_manifest,
     ) = _teach_inputs(tmp_path, monkeypatch)
     wrong_cache = tmp_path / "wrong-cache-manifest.json"
     wrong_cache.write_text("not the active cache observation\n")
@@ -1303,8 +1319,40 @@ def test_teach_producer_refuses_unmeasured_cache_manifest_before_execution(
             "teach-42",
             "lease-42",
             wrong_cache,
+            tmp_path / WHEEL,
             1,
         )
+
+    # Only the manifest's wheel installs: other bytes are refused before the
+    # install, the static gates and pytest, and so is any name but the
+    # manylinux_2_28 x86-64 tag whose glibc floor Teach meets.
+    _clear_teach_credentials(monkeypatch)
+    monkeypatch.setattr(runner.validate, "install_wheel", lambda *_: pytest.fail())
+    monkeypatch.setattr(runner, "run_static", lambda *_: pytest.fail("static ran"))
+    (tmp_path / WHEEL).write_bytes(b"another wheel")
+    with pytest.raises(ValueError, match="wheel differs from manifest"):
+        runner.produce_teach_receipt(
+            source,
+            manifest,
+            inventory,
+            proof,
+            collection_path,
+            requirements_path,
+            plan,
+            tmp_path / "teach-output",
+            "teach-42",
+            "lease-42",
+            cache_manifest,
+            tmp_path / WHEEL,
+            1,
+        )
+    for tag in ("linux_x86_64", "manylinux_2_17_x86_64", "manylinux_2_28_aarch64"):
+        wheel = {
+            **manifest["wheel"],
+            "name": WHEEL.replace("manylinux_2_28_x86_64", tag),
+        }
+        with pytest.raises(ValueError, match="manylinux_2_28 x86-64"):
+            runner.verify_manifest({**manifest, "wheel": wheel})
 
 
 @pytest.mark.parametrize("acquisition_present", (False, True))
@@ -1335,6 +1383,12 @@ def test_teach_producer_records_actual_pytest_roots(
         return static
 
     monkeypatch.setattr(runner, "run_static", run_static)
+    installed = []
+    monkeypatch.setattr(
+        runner.validate,
+        "install_wheel",
+        lambda wheel, environment: installed.append((wheel, environment)),
+    )
     original_check_output = runner.subprocess.check_output
     original_run = runner.subprocess.run
 
@@ -1385,8 +1439,11 @@ def test_teach_producer_records_actual_pytest_roots(
         "teach-42",
         "lease-42",
         cache_manifest,
+        tmp_path / WHEEL,
         1,
     )
+    assert installed == [(tmp_path / WHEEL, static_environments[0])]
+    assert receipt["environment"]["wheel_sha256"] == manifest["wheel"]["sha256"]
     assert len(static_environments) == 1
     row = next(row for row in plan["remote"] if row["nodes"])
     report_path = (
@@ -1425,21 +1482,27 @@ def test_local_producer_rejects_hosted_refusal_and_tree_drift(tmp_path, monkeypa
         _proof,
         _cache_manifest,
     ) = _teach_inputs(tmp_path, monkeypatch)
+    wheel = tmp_path / WHEEL
     monkeypatch.setenv("PIETTO_STORAGE_CLASS", "hosted-refusal")
     with pytest.raises(ValueError, match="storage class conflicts"):
         runner.produce_local_reports(
-            source, manifest, inventory, plan, tmp_path / "local-refusal", 1
+            source, manifest, inventory, plan, tmp_path / "local-refusal", wheel, 1
         )
 
     monkeypatch.delenv("PIETTO_STORAGE_CLASS")
     monkeypatch.setenv("PIETTO_SQLITE_CLASS", "report")
     with pytest.raises(ValueError, match="SQLite class conflicts"):
         runner.produce_local_reports(
-            source, manifest, inventory, plan, tmp_path / "local-sqlite", 1
+            source, manifest, inventory, plan, tmp_path / "local-sqlite", wheel, 1
         )
 
     monkeypatch.delenv("PIETTO_SQLITE_CLASS")
     calls = []
+    monkeypatch.setattr(
+        runner.validate,
+        "install_wheel",
+        lambda wheel, environment: calls.append((wheel, environment)),
+    )
     original_run = runner.subprocess.run
 
     def run(command, **kwargs):
@@ -1447,7 +1510,7 @@ def test_local_producer_rejects_hosted_refusal_and_tree_drift(tmp_path, monkeypa
             calls.append((command, kwargs))
             assert kwargs["env"]["PIETTO_STORAGE_CLASS"] == "qualified"
             assert kwargs["env"]["PIETTO_SQLITE_CLASS"] == "qualified"
-            assert kwargs["env"]["PYTHONPATH"] == str(source / "src")
+            assert "PYTHONPATH" not in kwargs["env"]
             assert kwargs["env"]["PYTEST_DEBUG_TEMPROOT"] == str(tmp_path.resolve())
             return SimpleNamespace(returncode=0)
         if command[:3] == (
@@ -1463,6 +1526,6 @@ def test_local_producer_rejects_hosted_refusal_and_tree_drift(tmp_path, monkeypa
     monkeypatch.setattr(runner.subprocess, "run", run)
     with pytest.raises(ValueError, match="producer candidate differs"):
         runner.produce_local_reports(
-            source, manifest, inventory, plan, tmp_path / "local-drift", 1
+            source, manifest, inventory, plan, tmp_path / "local-drift", wheel, 1
         )
-    assert len(calls) == 2
+    assert [call[0] for call in calls[:1]] == [wheel] and len(calls) == 3

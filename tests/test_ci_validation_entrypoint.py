@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib.util
 import os
 import subprocess
@@ -99,6 +100,7 @@ def test_validation_script_exists_and_uses_only_standard_library_imports() -> No
     assert imported_modules == {
         "__future__",
         "argparse",
+        "hashlib",
         "json",
         "math",
         "signal",
@@ -167,6 +169,49 @@ def test_validation_runs_from_repo_root_and_keeps_child_output_attached(
     ]
     assert " completed in " not in output
     assert "[validate] total completed in " not in output
+
+
+def test_the_built_wheel_installs_over_the_locked_environment_before_any_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wheel = tmp_path / "pietto-0.3.0-cp312-abi3-manylinux_2_28_x86_64.whl"
+    wheel.write_bytes(b"wheel")
+    calls: list[tuple[tuple[str, ...], object]] = []
+
+    def fake_run(
+        command: tuple[str, ...], *, cwd: Path, check: bool, env: object = None
+    ) -> subprocess.CompletedProcess[str]:
+        assert cwd == REPO_ROOT
+        calls.append((command, env))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(validate.subprocess, "run", fake_run)
+    # The install pins every later `uv run` to this interpreter's environment.
+    monkeypatch.setenv("UV_NO_SYNC", "0")
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "elsewhere")
+
+    assert validate.main(("--wheel", str(wheel))) == 0
+    python = ("--python", sys.executable)
+    assert [command for command, _env in calls] == [
+        ("uv", "sync", "--locked", "--no-install-project", *python),
+        ("uv", "pip", "install", *python, "--no-deps", "--reinstall", str(wheel)),
+        *(command for _, command in DEFAULT_GATES),
+    ]
+    assert calls[0][1] is os.environ and os.environ["UV_NO_SYNC"] == "1"
+    assert os.environ["UV_PROJECT_ENVIRONMENT"] == sys.prefix
+    digest = hashlib.sha256(b"wheel").hexdigest()
+    assert capsys.readouterr().out.splitlines()[0] == (
+        f"[validate] wheel {wheel.name} sha256={digest}"
+    )
+
+    calls.clear()
+    monkeypatch.setattr(validate.sys, "base_prefix", sys.prefix)
+    with pytest.raises(SystemExit) as raised:
+        validate.main(("--wheel", str(wheel)))
+    assert raised.value.code == 2 and calls == []
+    assert "the wheel did not install" in capsys.readouterr().err
 
 
 def test_validation_pytest_workers_off_keeps_serial_pytest_command(
@@ -703,20 +748,27 @@ def test_storage_declaration_and_precheck_match_the_test_side_contract(
     assert validate.STORAGE_CLASS_DECLARATION == QUALIFIED
     pytestconfig.getoption(option)  # registered by tests/conftest.py
     assert value in probe.STORAGE_CLASSES
-    # The real snippet refuses procfs on every host with a profile category.
-    result = subprocess.run(
-        (sys.executable, "-c", validate.STORAGE_PRECHECK),
-        env={**os.environ, "PYTEST_DEBUG_TEMPROOT": "/proc"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 1
-    assert result.stdout.strip() in (
-        "WORKSPACE_PROFILE_PLATFORM",
-        "WORKSPACE_PROFILE_SQLITE",
-        "WORKSPACE_PROFILE_FILESYSTEM",
-    )
+
+    def precheck(root: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            (sys.executable, "-c", validate.STORAGE_PRECHECK),
+            env={**os.environ, "PYTEST_DEBUG_TEMPROOT": root},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # The real snippet refuses procfs on every host, which holds no private
+    # parent, and a tmpfs by the profile category of its public refusal.
+    result = precheck("/proc")
+    assert result.returncode == 1 and result.stdout.startswith("[Errno ")
+    mounts = Path("/proc/mounts")
+    if mounts.is_file() and " /dev/shm tmpfs " in mounts.read_text():
+        result = precheck("/dev/shm")
+        assert (result.returncode, result.stdout) == (
+            1,
+            "WORKSPACE_PROFILE_FILESYSTEM\n",
+        )
 
 
 def test_sqlite_declaration_is_an_option_the_tests_register(

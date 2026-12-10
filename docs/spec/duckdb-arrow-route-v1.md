@@ -25,9 +25,9 @@ input tables ([admission](#admission)); and it reads every result in
 batches. It refuses an input table of more than 1,048,576 rows, or inputs
 whose selected columns measure more than 256 MiB together
 ([capture](#capture)). B1 and both tiers of B2 are qualified only for
-`duckdb` `2.0.1` with `pyarrow` `26.0.1` on CPython 3.12 and 3.13, Linux
-x86-64 with glibc 2.28 or later; every other release and platform is not
-qualified. The published `0.2.2` pins `duckdb` `2.0.0`, on which they were
+`duckdb` `2.0.1` with `pyarrow` `26.0.1` on CPython 3.13 (`0.2.3`: 3.12 and
+3.13), Linux x86-64 with glibc 2.28 or later; every other release and
+platform is not qualified. The published `0.2.2` pins `duckdb` `2.0.0`, on which they were
 qualified first (D79.32).
 
 From the freeze release `0.2.3`, the emission side changes only as the
@@ -108,7 +108,10 @@ remaining shared-page hunks below. The
 records them. The DuckDB `2.0.1` upgrade (D79.32) moved the pin, the
 engine profile, the contract target and one read-back name, and
 preregistration v8 ran the native matrix again on `2.0.1` (every unit accepted
-on its first attempt on 2026-11-27).
+on its first attempt on 2026-11-27). From `0.2.4` the route runs in the native
+extension, and preregistration v9 ran the matrix's public sub-cases there
+through `pietto.execution`'s public names (its one unit accepted on its first
+attempt on 2026-12-08).
 
 ## Admission
 
@@ -1099,7 +1102,9 @@ lock, each probe in its own process with empty `HOME`, `TMPDIR` and working
 directories, the extension and file cells in a network namespace with no
 interface but `lo`; the same probe ran on `2.0.0` beside it. It is not
 qualification evidence; preregistration v8's run is (every unit accepted on its
-first attempt on 2026-11-27). Its raw outputs are owner-held working records
+first attempt on 2026-11-27), and for the native engine of `0.2.4`
+preregistration v9's (its one unit accepted on its first attempt on
+2026-12-08). Its raw outputs are owner-held working records
 outside Git.
 
 - **Identity.** The installed `duckdb` `2.0.1` (`cp312-abi3`,
@@ -1148,6 +1153,20 @@ outside Git.
   spills into `.tmp`; 262,144 positional parameters prepare and bind;
   `Table.nbytes` gives the same measures; and every statement that this page
   marks as observed on `2.0.0` and `2.0.1` gave the same result on both.
+- **The native engine, from `0.2.4`.** The native build compiles DuckDB
+  v2.0.1 (source id `8d78114e90`) into the wheel with the same four
+  extensions, `core_functions`, `icu`, `json` and `parquet`, and the same
+  144 collations as the `duckdb` package. Its `duckdb_functions()` on the
+  route's connection has 1,164 names: it lacks the package's own
+  `pandas_scan`, `python_arrow_scan` and `python_map_function` and adds the
+  route's `pietto_capture`. Its `duckdb_settings()` has 164 rows: it lacks
+  the package's `pandas_analyze_sample`, `python_enable_replacements` and
+  `python_scan_all_frames`. Its other rows read as the package's, but for
+  those that follow the environment, `async_threads` and
+  `http_client_pool_capacity` the cores and `secret_directory` `HOME`, and
+  `duckdb_api`, which reads `rust` where the package reads `python/3.13`.
+  Preregistration v9's Rust probe, `pietto-execution`'s session witness,
+  asserts the extensions, the collations and both counts.
 
 ### B2 pin facts (T00)
 

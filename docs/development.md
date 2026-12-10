@@ -64,11 +64,10 @@ refusals. It has no `#` or `##` heading, every diagnostic code keeps its
 `PIE-` prefix, and every `pietto` block is written as `pietto fmt` writes it;
 `UV_PYTHON=3.13.13 uv run python scripts/release_notes.py check` checks this, and the docs gates
 read the fragments as they read `docs/release-notes.md`. A later slice that
-changes the same notes edits the fragment. Until `0.3.0`, a fragment that
+changes the same notes edits the fragment. Until `0.2.4`, a fragment that
 describes only the native build goes in `docs/release-notes.d/native/` under
-the same name and rules: `check` checks it, and `assemble` and the release
-preflight leave it there, so a `0.2.x` release commit assembles only `0.2.x`
-fragments. The release commit runs
+the same name and rules: `check` checks it, and the release commit of
+`0.2.4` assembles it with the other fragments. The release commit runs
 `UV_PYTHON=3.13.13 uv run python scripts/release_notes.py assemble --version X --title T`, which
 puts `## T — X` above the previous release in `docs/release-notes.md`, follows
 it with the fragments ordered by phase, slice and topic, and deletes them; it
@@ -170,14 +169,15 @@ product identity. Product `sha256` semantics are unchanged.
 Use the layered policy in
 [Workflow Lifecycle Reader And Validation Efficiency v1](spec/workflow-lifecycle-reader-validation-efficiency-v1.md):
 keep dirty-stage checks focused, run one complete review, then run the
-authoritative Python 3.13 validator exactly once. Run generated, golden, and
+authoritative Python 3.13 validator exactly once, on the candidate's wheel
+([native validation](#native-validation)). Run generated, golden, and
 package-smoke audits locally only when their owned risk surfaces change, and
-the [native checks](#native-validation) when their input closure changes.
-Natural CI remains the final independent Python 3.12, 3.13 and 3.14 coverage owner:
+the other [native checks](#native-validation) when their input closure changes.
+Natural CI remains the final independent Python 3.13 and 3.14 coverage owner:
 `.github/workflows/ci.yml` on each push and pull request, and, from CI topology 5
 (PL.140), its nine Windows jobs in `.github/workflows/windows.yml`, which runs
-each day on `main`'s head and on each release commit; from topology 6 (PL.145)
-that workflow also runs the native 3.13 context.
+each day on `main`'s head and on each release commit. From the `0.3.0`
+switch every Python job of both runs a wheel built from the commit.
 The current runtime shards (six per Python) and completion consumers are
 specified by [CI governance](architecture/ci-workload-governance-v1.md); older monolithic
 and no-gain records below retain their historical applicability.
@@ -205,8 +205,13 @@ The local validator chooses its pytest worker count from usable CPUs and memory:
 one GiB per worker after reserving max(1 GiB, total / 5), at most twenty
 (`PYTEST_MAX_RESOURCE_WORKERS`). Hosted runtime jobs stay capped at four
 workers. The usual authoritative entry is
-`UV_PYTHON=3.13.13 UV_NO_SYNC=1 UV_LOCKED=1 .venv/bin/python scripts/validate.py --timings --oom-guard on --pytest-workers 20`;
-an explicit count bypasses the memory estimate, so it needs the owner. On
+`UV_PYTHON=3.13.13 UV_NO_SYNC=1 UV_LOCKED=1 .venv/bin/python scripts/validate.py --wheel <wheel> --timings --oom-guard on --pytest-workers 20`,
+where `<wheel>` is the candidate's wheel. Before any gate, `--wheel` syncs
+the interpreter's environment from `uv.lock` with `--no-install-project`,
+installs the wheel over it with `--no-deps --reinstall`, prints its SHA-256
+and runs every later `uv run` in that environment unsynced, so that the gates
+import Pietto from the wheel; a checkout has no extension and fails at import.
+An explicit count bypasses the memory estimate, so it needs the owner. On
 2026-11-10 the owner asked to try a cap of 20, with 24 at most, and the lead
 adopted twenty as the integration host's standing explicit count after a
 measured 20-worker full run passed in 270 s with MemAvailable at or above
@@ -295,25 +300,36 @@ unmarked or special nodes stay local; only explicitly declared ordinary
 (`LOCAL_ACCEPTANCE_FILES`). The plan keeps
 the seven existing partitions and proves each remote/local complement is complete
 and disjoint. Teach runs only static gates and its nonempty subset using
-`scripts/ci_validation.py run --nodes-file`; the host keeps all local nodes,
-storage positives, native/database, generated, golden, package and installed
-consumer work, and accepts the final receipt. Its local complement declares
-the validator's `qualified` storage and SQLite classes, and acceptance refuses
-any `PIETTO_NOT_RUN` skip in it except the counted
+`scripts/ci_validation.py run --nodes-file`, on the wheel that Gate 2 built
+(PL.143 (11)): `validation_runner_receiver.py create --wheel` binds that
+wheel's name and SHA-256 into the manifest, and refuses any wheel but a
+`manylinux_2_28` x86-64 one, the tag of the digest-pinned image that builds it
+(PL.144 (6)) and the glibc floor that Teach meets; the host sends the wheel
+with the candidate; `teach-produce --wheel` and the host's `host-produce
+--wheel` refuse other bytes or another name, then install it as the
+validator's `--wheel` does, `uv.lock` synced with `--no-install-project` and
+the wheel over it, before their first gate; and the receipt records the
+SHA-256, which `accept` requires to be the manifest's. The host keeps all
+local nodes, storage positives, native/database, generated, golden, package
+and installed consumer work, and accepts the final receipt. Its local
+complement declares the validator's `qualified` storage and SQLite classes,
+and acceptance refuses any `PIETTO_NOT_RUN` skip in it except the counted
 `PIETTO_NOT_RUN sqlite-native ARROW` line of the SQLite file route's cells,
 which Gate 2's arrow-ready run qualifies on this host
 ([SQLite target validation](#sqlite-target-validation)). The accepted
 owner-controlled Teach account/scheduler is an execution trust premise;
 returned JSON and hashes bind bytes but do not independently prove execution.
-Natural CI, with its Windows workflow, still owns final Python 3.12, 3.13 and
-3.14 coverage.
+Natural CI, with its Windows workflow, still owns final Python 3.13 and 3.14
+coverage.
 
 ## Native validation
 
-From Phase90's first landing, `main` holds the Rust workspace `rust/` and a
-second build entry, `[tool.maturin]` in `pyproject.toml` beside the default
-`uv_build`, which builds the native wheel (PL.109 (3) and the
-[Phase90 route](phases/phase-90/route.md)). The native checks are:
+From the `0.3.0` switch, Pietto is the Rust workspace `rust/` under the glue
+package `src/pietto`, and `pyproject.toml` builds its one wheel with maturin,
+its build back end (`[tool.maturin]`; PL.109 (3) and the
+[Phase90 route](phases/phase-90/route.md)). Every Gate 2 validation builds
+that wheel and runs the authoritative validation on it; with the other checks
+below, that is the validation. The native checks are:
 
 - `cargo fmt --manifest-path rust/Cargo.toml --all --check`;
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`, run in
@@ -322,11 +338,13 @@ second build entry, `[tool.maturin]` in `pyproject.toml` beside the default
   after `cargo fetch --locked` in `rust/` and, from L3, after the vendored
   duckdb's check below, which fetches the index entry of the path-taken
   `duckdb` that a cold cargo home lacks;
-- the native wheel, `maturin build --release --locked` with maturin installed
-  by hash from `ci/maturin-requirements.txt`, and from L3 in Gate 2 the
-  qualified wheel below, then installed in a clean environment, where
-  `pietto._dispatch.implementation()` is `native` and `pietto emit-sql`
-  runs;
+- the wheel, `maturin build --release --locked` with maturin installed by
+  hash from `ci/maturin-requirements.txt`, in the digest-pinned
+  `manylinux_2_28` image on the host (PL.144 (6)), then installed by
+  `scripts/validate.py --wheel`, which runs every gate on it, and in a clean
+  environment, where its RECORD lists no `.py` file outside the glue,
+  `pietto._native.code_identity()` answers and every public entry resolves
+  into `pietto._native`;
 - the privacy scan, `python -I scripts/privacy_scan.py --base <rev>`, over the
   lines a candidate adds over `<rev>` and the messages of the commits it adds:
   it fails on a home-directory path, the Rust sandbox's directory name, an
@@ -379,37 +397,35 @@ One more tool lands with L3: `scripts/vendor_duckdb.py` rebuilds
 compares and writes nothing; Gate 2 and natural CI's `Native / Rust checks`
 run it before the crate graph.
 
-Their input closure is `rust/`; the second build entry, with
-`ci/maturin-requirements.txt` and the root `rust-toolchain.toml`;
-`src/pietto/**/*.py`, which the native build hashes into its code identity;
-the root `.gitignore`, which maturin's walk of `src/pietto` honours, and the
-root's `.cargo/`, `rustfmt.toml` and `.rustfmt.toml`, which cargo and
-`rustfmt` would read; the checks' own tools, `scripts/crate_graph.py`,
-`scripts/privacy_scan.py`, `scripts/dump_parse.py`,
-`scripts/gen_parser_tables.py`, `scripts/gen_vocabulary.py` and, from L3,
-`scripts/vendor_duckdb.py`, with the `tools/parser_oracle/` they read; and, from L2, the full-corpus comparison's
-divergence register, `tests/conformance/register.toml`. As the generated,
-golden and package checks do, they join the one authoritative validation on
-the integration host, with the Rust toolchain that `rust-toolchain.toml` pins
-and a C/C++ compiler, whenever a candidate's tree differs in that closure from
-its base, the published `main` it builds on, whether it is a landing, a Python
-repair or a `0.2.x` release batch; a base that does not resolve counts as a
+The wheel and the validation on it run in every Gate 2. The other native
+checks' input closure is `rust/`; the build back end, `[build-system]` and
+`[tool.maturin]` in `pyproject.toml`, with `ci/maturin-requirements.txt` and
+the root `rust-toolchain.toml`; `src/pietto/**/*.py`, the glue that the build
+hashes into its code identity; the root `.gitignore`, which maturin's walk of
+`src/pietto` honours, and the root's `.cargo/`, `rustfmt.toml` and
+`.rustfmt.toml`, which cargo and `rustfmt` would read; the checks' own tools,
+`scripts/crate_graph.py`, `scripts/privacy_scan.py`, `scripts/dump_parse.py`,
+`scripts/gen_parser_tables.py`, `scripts/gen_vocabulary.py` and
+`scripts/vendor_duckdb.py`, with the `tools/parser_oracle/` they read; and the
+full-corpus comparison's divergence register,
+`tests/conformance/register.toml`. As the generated, golden and package checks
+do, they join the one authoritative validation on the integration host, with
+the Rust toolchain that `rust-toolchain.toml` pins and a C/C++ compiler,
+whenever a candidate's tree differs in that closure from its base, the
+published `main` it builds on; a base that does not resolve counts as a
 difference, and a candidate that changes nothing in it runs none of them.
 Natural CI runs every native check but the privacy scan, plus every crate's
-tests on four platforms, built at `opt-level` 1 from L3, with the DuckDB
-feature's two test targets and DuckDB unit tests on Linux, and the 3.13
-partitions on the Linux x86-64 native wheel, the latter in `windows.yml` from
-topology 6, and from L2 the parity harness on those native shards and the
-in-tree comparison on each platform's native wheel, from L3 with its exec
-cells but on Windows.
+tests on four platforms, built at `opt-level` 1, with the DuckDB feature's two
+test targets and DuckDB unit tests on Linux, and the parity harness and the
+in-tree comparison on each platform's wheel, with its exec cells but on
+Windows.
 
-From L2 each Gate 2 that runs the native checks, and no other, also runs the
+Each Gate 2 that runs the native checks, and no other, also runs the
 full-corpus comparison on the host, with the Rust stage's sandbox pools
-paused: the candidate's native wheel, installed in a clean environment of
-CPython 3.13.13 with every call traced to its route key, must give the stored
+paused: the candidate's wheel, installed in a clean environment of CPython
+3.13.13 that passes the wheel's three checks above, must give the stored
 bytes of `0.2.3` on every corpus cell outside the candidate's divergence
-register, `tests/conformance/register.toml`, and each key that the wheel
-claims must have run natively
+register, `tests/conformance/register.toml`
 ([Phase90 route](phases/phase-90/route.md#batches-and-pushes)); an
 unregistered difference fails the Gate 2. The comparison's tool and the stored
 bytes come from the sandbox at a commit that the Gate 2 records, and a local
@@ -457,11 +473,12 @@ qualified wheel; macOS arm64 at deployment target 11.0, checked by
 and its `LC_BUILD_VERSION`; Windows x86-64 with MSVC and a static CRT, checked
 by its import table. Each wheel passes `tools/native/release/check_wheel.py`
 (tag, abi3 floor, one extension, RECORD, no build-host path) and, for the
-first replica, `tools/native/release/smoke.py` on CPython 3.12, 3.13 and 3.14.
+first replica, `tools/native/release/smoke.py` on CPython 3.13 and 3.14.
 The compare job requires each platform's two wheels byte-equal and keeps one
 set with its `SHA256SUMS` as the run's artifact; the installs job resolves
 `pietto` from that set and `0.2.3`'s pure wheel with pip and uv on each
-platform's interpreters (`tools/native/release/install_matrix.py`). Nothing is
+platform's interpreters, where CPython 3.12, below the abi3 floor (SW-28), and
+free-threaded 3.14t must get the pure wheel (`tools/native/release/install_matrix.py`). Nothing is
 cached, signed or uploaded elsewhere, and the token is read-only.
 `tests/test_release_native_wheels.py` owns the two checks' rules and
 `tests/test_ci_workflow.py` the workflow's pins.
@@ -747,17 +764,27 @@ twice, the declared key check and its peak, and refused JOIN forms.
 `_pietto_execution_duckdb_native_oracle.py` writes the expected values
 without DuckDB or PyArrow, evaluating B2's and the second tier's statements
 by Pietto's own laws.
-`_pietto_execution_duckdb_native_probe.py unit` runs one installation unit:
-U0 without the extra, which runs only the refusals and records a skip line
-for every other cell; U1 the tree's code with the pinned `duckdb` and
-`pyarrow`; U2 and U3 the wheel built from the tree, installed with the
-locked `[arrow,execute-duckdb]` closure by `scripts/package_smoke.py
---extra-env`, on CPython 3.13.13 and 3.12.13. A unit records its runtime
-and package identity, checks the frozen copies and the specification
-digest, runs the checker's self-test and regenerates the oracle, then runs
-each cell in a fresh `-I -B` interpreter, each peak cell in its own, the
-no-effect cell in a network namespace with empty `HOME`, `TMPDIR` and
-working directory.
+`_pietto_execution_duckdb_native_probe.py`, which ran each installation
+unit, U0 without the extra, U1 the tree's code with the pinned `duckdb` and
+`pyarrow`, U2 and U3 the installed wheel on CPython 3.13.13 and 3.12.13,
+instrumented the Python implementation's private objects and retired with
+it in `0.2.4`; preregistration v8's results stay its record.
+`_pietto_execution_duckdb_native_public.py run` runs the frozen U2 unit's
+processes through `pietto.execution`'s public names and PyArrow alone,
+without the sub-cells that only the Python implementation had, each in a
+fresh `-I -B` interpreter, the no-effect cell in a network namespace with
+empty `HOME`, `TMPDIR` and working directory, and adds two public cells,
+cancellation from another thread and a deadline; `judge` judges the facts
+of one run, or compares two runs, with the frozen checker's own matchers
+against the regenerated oracle. Preregistration v9 froze the four helpers
+with v8's `expected.json`, unchanged, and ran `run` and `judge` once on
+`0.2.4`'s native wheel on CPython 3.13.13, beside `pietto-execution`'s
+session witness `the_session_reads_back_what_0_2_3_sets`, which reads
+the extensions, settings and catalogs on the route's own connection:
+every public sub-case passed but C24's `overflow after batches forward`
+(RD-R-W9-51), and
+cancellation and the deadline ended as `CANCELLED` and `DEADLINE` (its one
+unit accepted on its first attempt on 2026-12-08).
 `_pietto_execution_duckdb_native_check.py` judges only the saved outputs,
 rows as bags, as tie classes under `order by`, as sub-multisets of the
 boundary class at a `limit` and as sub-multisets of the whole result where
@@ -1189,6 +1216,15 @@ health不足历史可为INSUFFICIENT_EVIDENCE；slow正确结果不失败，不�
 [Slice01](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-01.md) 与 [lessons](references/engineering-lessons.md) 供后续phase消费。
 
 ## Phase67 private result product checks
+
+From `0.2.4` these checks are retired: the installed result product run
+(`_pietto_results_product` and `_pietto_results_consumer`, its steps in the
+three `Package` jobs, completion's `--product` and
+`ci_validation.py check-product`) and the aggregate's replay of the
+Phase67 consumer (Slice14) left with the Python implementation that they
+observed, and the Rust crates' tests and the conformance corpus witness the
+result layer. This section and the Slice sections after it, through
+Slice16, record what the checks did while they ran.
 
 [Slice02](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-02.md) 在普通 Arrow-free tests 中检查 retained contract/producer identity；
 三个 Package jobs 另在 fresh isolated3.12/3.13/3.14 环境安装 locked core dependencies、candidate wheel，

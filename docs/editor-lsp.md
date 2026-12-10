@@ -124,17 +124,17 @@ arguments, or with `sys.argv[1:]` when `argv` is `None`, and returns the exit
 status that the command exits with, so `main(["lsp"])` runs `pietto lsp`. Its
 name, signature and meaning hold from the freeze release `0.2.3`.
 
-### The sync script's tool contract (`0.2.x` only)
+### The sync script's tool contract (`0.2.3` only)
 
 The extension's language sync script, `tests/sync_language.py` in the
 extension repository, depends on the names and files below, and only on
 these; beside them it reads every file of the Pietto tree it is given only to
-hash them into a tree id. The contract is bound to this Python
-implementation and holds only within `0.2.x`, from the freeze release
-`0.2.3`: `0.3.0` retires `pietto.generated`, `pietto.indentation` and the AST
+hash them into a tree id. The contract is bound to the Python
+implementation and holds only in the freeze release `0.2.3`: `0.2.4`
+retires `pietto.generated`, `pietto.indentation` and the AST
 objects of `pietto.parser_api` (see the
 [roadmap](roadmap.md#phase90-scope)), and the script then reads the
-[vocabulary file](#the-vocabulary-file-alpha) instead. Within `0.2.x` the
+[vocabulary file](#the-vocabulary-file-alpha) instead. Until `0.2.4` the
 module paths and names below stay; what they return follows the installed
 release's grammar and vocabulary, so tokens, keywords, rules and built-in
 names may change in any release. Any other name of these modules is
@@ -196,11 +196,11 @@ semantic catalogs. The file is a JSON object:
   `groupTestAggregates` and the `windowFunctions`.
 - `schema` is `pietto.vocabulary.v1`.
 
-From `0.3.0`, which retires the modules of the tool contract above, the sync
+From `0.2.4`, which retires the modules of the tool contract above, the sync
 script reads the names from this file. No data file carries the lexer, the
 indentation or the parse tree: the script generates them from
-`grammar/Pietto.g4` with ANTLR 4.13.2, which gives today's
-`pietto.generated`, and reads diagnostics from
+`grammar/Pietto.g4` with ANTLR 4.13.2, which gives the
+`pietto.generated` of `0.2.3`, and reads diagnostics from
 `pietto check FILE --format json` ([CLI JSON v1](spec/cli-json-v1.md)).
 
 The file is alpha and for the editor extension only: its name, location and

@@ -4,10 +4,13 @@
 
 This policy holds from the freeze release `0.2.3`, which first carries it;
 no earlier release makes these promises. It states what a later `0.2.x`
-release may change after that release and what stays. Its rules come from
+release may change after that release and what stays, and from `0.2.4`, the
+switch to the native build, it governs the releases after `0.2.4` in the same
+way ([The releases after `0.2.4`](#the-releases-after-024)).
+Its rules come from
 the owner's answers that the [decision record](../decisions.md) keeps as
-PL.99–PL.102, PL.105, PL.109, PL.117, PL.120, PL.127, PL.130, PL.134 and
-PL.143, with the readings recorded beside them and the lead's rulings of
+PL.99–PL.102, PL.105, PL.109, PL.117, PL.120, PL.127, PL.130, PL.134,
+PL.143 and PL.152, with the readings recorded beside them and the lead's rulings of
 PL.131; [Before the first stable release](#before-the-first-stable-release)
 comes from PL.150 and governs where another section of this policy, or a
 freeze clause of a contract page that [Scope](#scope) names, differs.
@@ -142,7 +145,7 @@ after a LEFT JOIN or MySQL's two branches of a FULL JOIN
 ([single-file JOINs](../language.md#single-file-joins)), is not a rewrite.
 A compile-time optimizer's
 rewrite comes only behind an option that a caller enables explicitly, and
-no `0.2.x` release has such an option.
+no release through `0.2.4` has such an option.
 
 ## Correctness and fail-open repairs
 
@@ -157,40 +160,38 @@ embargo may delay the listing until the defect is disclosed (PL.134).
 
 ## Python surface and module boundary
 
-From the freeze release `0.2.3`, these Python names are public:
+From `0.2.4`, these Python names are public:
 
 - `pietto.compiler`: `compile_sql`, `compile_all_sql` and `SqlEmission`
   (the [Python compile API](python-compile-api-v1.md)).
-- `pietto.sql`: `emit_postgres_sql`, `SqlArtifact`, `SqlArtifactKind` and
-  `SqlResult`, with the names along the path that builds the input of
-  `emit_postgres_sql`: `pietto.parser_api.parse_source(source)` with the
-  `.ast` and `.diagnostics` of its result, `pietto.semantic.analyze`,
-  `pietto.ir.build_ir`, and the `.script`, `.model`, `.ir` and each
-  `.diagnostics` that the path reads. `build_ir` takes the analyzed
-  `.script` and the `.model` of `analyze`'s result, not the parsed
-  `.ast`; that result always carries `.script`. `ScriptIR`, the parsed
-  script, the analyzed script and the semantic model are values that a
-  caller only passes on; their fields are internal.
+- `pietto.parser_api.parse_source(source)`, with the `.diagnostics` of its
+  result.
+- `pietto.sql`: `SqlArtifact`, `SqlArtifactKind` and `SqlResult`. No public
+  function of `0.2.4` returns them.
 - `pietto.interop`: `to_pandas`, `to_polars`, `to_numpy`, `to_scipy_csr`,
   `plot_line` and `plot_scatter` ([Python interoperability](../interop.md)).
 - `pietto.execution`, with its names in the groups that the
   [execution reference](../execution.md) states.
 - `pietto.cli.main(argv)`, a documented entry point.
-- The limited tool contract of the VS Code extension's sync script, which
-  holds within `0.2.x` only and is bound to this implementation
-  ([editor support](../editor-lsp.md)).
 
-Every other module is internal, `pietto.semantic`, `pietto.ir`,
-`pietto.parser_api`, `pietto.ast_nodes`, `pietto.generated` and
-`pietto.indentation` included, but for the names that the path above and
-the tool contract name. An executable batch `compile_queries(...)` is not
-part of the frozen surface; a later `0.2.x` release may add it as a
-compatible new name.
+No other Python module or name is public. The Python implementation left
+the package in `0.2.4`: the compiler, the CLI, `pietto lsp`, execution and
+`pietto.interop`'s checks run in the extension module `pietto._native`,
+whose names are internal, and `pietto.semantic`, `pietto.ir`,
+`pietto.ast_nodes`, `pietto.generated`, `pietto.indentation` and the other
+modules of that implementation no longer exist. An executable batch
+`compile_queries(...)` is not part of the frozen surface; a later release
+may add it as a compatible new name.
 
-Deprecated, in the documentation only: `0.3.0` retires the AST objects of
-`pietto.parser_api`, `pietto.generated`, `pietto.indentation`, the exports
-of `pietto.semantic` and `pietto.ir`, and `emit_postgres_sql` over IR
-objects.
+`0.2.4` retired, as breaking items of that release (PL.109 (7)), the names
+that `0.2.3` made public on the path that built the input of
+`emit_postgres_sql`: the `.ast` of `parse_source`'s result and the AST
+objects behind it, `pietto.semantic.analyze`, `pietto.ir.build_ir`,
+`ScriptIR` and the `.script`, `.model` and `.ir` that the path read, and
+`pietto.sql.emit_postgres_sql` itself; `pietto.generated` and
+`pietto.indentation`; and the limited tool contract of the VS Code
+extension's sync script, which held through `0.2.3` only. The extension
+reads the vocabulary file instead ([alpha surfaces](#alpha-surfaces)).
 
 ## Schema identifiers
 
@@ -260,18 +261,39 @@ its clause is breaking.
 ## Breaking changes and versions
 
 From the freeze release `0.2.3`, a later `0.2.x` release makes only the
-changes that this policy allows; any other change is breaking. `0.3.0`,
+changes that this policy allows; any other change is breaking. `0.2.4`,
 the switch to the Rust implementation, carries only that switch and the
-breaking items it needs, such as the retirements under
-[Python surface and module boundary](#python-surface-and-module-boundary);
-every other breaking item waits for the next breaking release after
-`0.3.0`. A deprecation is written only in the documentation.
+breaking items it needs (PL.152 (1)), such as the retirements under
+[Python surface and module boundary](#python-surface-and-module-boundary),
+which its release notes list at the top; every other breaking item waits
+for `0.3.0`, the next breaking release
+([The releases after `0.2.4`](#the-releases-after-024)).
+A deprecation is written only in the documentation.
 
 In the owner's words: "现在处于高速迭代状态，在1.0之前不承诺老版本兼容性。"
 (translated: "We are iterating at high speed now; no compatibility of old
 versions is promised before 1.0."). Before `1.0` no compatibility across
 versions is promised beyond this policy, which governs changes inside the
-`0.2.x` line only, and `0.2.x` has no support window after `0.3.0`.
+`0.2.x` line only, and a release before `0.2.4` has no support window
+after `0.2.4`.
+
+## The releases after `0.2.4`
+
+From `0.2.4`, every rule of this policy that names a later `0.2.x`
+release applies in the same way to each release after `0.2.4`, measured
+against `0.2.4`, but for the compatibility that it promises, which
+no release owes before the first stable one
+([Before the first stable release](#before-the-first-stable-release)):
+such a release aims at compatible changes, compatible openings of
+documented refusals and the repairs that
+[correctness and fail-open repairs](#correctness-and-fail-open-repairs)
+allow, and its release notes list each repair at the top and each other
+difference in one line. Every release until the work of Phases 84 to 89
+has shipped is a `0.2.x` release (PL.152 (2)), and that work may first
+ship in one of them, as additions that are off by default. The breaking
+items that PL.117 deferred, such as Nullability v2 and a default for the
+compile-time optimizer, wait for `0.3.0`, the release after that work
+(PL.143 (6), PL.152 (2)).
 
 ## Before the first stable release
 
@@ -302,7 +324,7 @@ their rules on authorizing and listing repairs stay.
 - **Simplification.** A release may drop behaviour kept only for an
   earlier release's sake where that makes it simpler.
 
-So `0.3.0` may differ from `0.2.3` wherever its answer is correct, and the
+So `0.2.4` may differ from `0.2.3` wherever its answer is correct, and the
 [support matrix](support-matrix-v1.md) states what it supports. What stays:
 fail-closed refusals of unsupported input with deterministic diagnostics,
 the trust boundaries, and the [support matrix](support-matrix-v1.md)'s rule
@@ -310,10 +332,11 @@ that a cell claims only what a receipt covers.
 
 ## The reference
 
-This section governs only the `0.2.x` line and the Rust stage's own parity
-target. It promises no compatibility across versions before `1.0`.
+This section governs only the `0.2.x` line and the Rust stage's own
+parity target. It promises no compatibility across versions
+before `1.0`.
 
-- **Release.** The reference is the last `0.2.x` release before `0.3.0`,
+- **Release.** The reference is the last release before `0.2.4`,
   anchored to the freeze release `0.2.3`, with every later repair
   registered. The anchor is the freeze release `0.2.3`'s wheel and sdist as
   published, identified by the SHA-256 values in that release's
@@ -333,9 +356,21 @@ target. It promises no compatibility across versions before `1.0`.
   the daily reference, and the freeze release `0.2.3` is the anchor. Each
   difference between them is a registered repair, a compatible addition or
   a compatible opening.
-- **Clauses in CPython's terms.** A contract clause written in CPython's
-  terms, such as the [Python compile API](python-compile-api-v1.md)'s
-  "Usage messages come from the running interpreter's `argparse`", reads,
+- **After `0.2.4`.** `0.2.3`, the last release before `0.2.4`, stays the
+  regression reference of `0.2.4` and the releases after it until `0.3.0`
+  (PL.143 (6), PL.152 (2)). The implementation in the repository is their
+  daily reference and `0.2.4` their anchor. Each difference of such a
+  release from `0.2.3` on the reference interpreter is a repair, a
+  difference that the release notes of `0.2.4` or of a later release list
+  in one line, with a register
+  row where a conformance corpus cell shows it
+  ([Before the first stable release](#before-the-first-stable-release)), a
+  masked identity field such as the producer version that
+  `pietto --version` and `pietto lsp` print, a compatible addition or a
+  compatible opening.
+- **Clauses in CPython's terms.** A contract clause that names the
+  behaviour of the interpreter, such as the
+  [Python compile API](python-compile-api-v1.md)'s usage messages, reads,
   for this parity target, as byte-identical to the reference release on
   the reference interpreter.
 - **Depths.** The depths at which parsing, semantic analysis or a JSON or
