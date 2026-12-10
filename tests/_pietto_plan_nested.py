@@ -5,19 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from pietto._project.check import check_project_parse_only
-from pietto._project.model import build_empty_project_semantic_result
-from pietto._project.project_completed_semantics import (
-    ProjectConcreteCompletedSemanticResult,
-    build_project_completed_semantic_result,
-)
-from pietto._project.project_query_block_ir import build_project_query_block_ir
-from pietto._project.project_query_block_ir_verification import (
-    build_project_query_block_ir_analysis_bundle,
-    verify_project_query_block_ir,
-)
-from pietto._project.project_sql_plan import ProjectSQLPlan, build_project_sql_plan
-from pietto._project.project_sql_plan_verification import verify_project_sql_plan
 
 HEAD = """shape Row:
     id: Int
@@ -604,6 +591,22 @@ def project(directory: Path, files: dict[str, str]) -> Path:
 
 def nested_roots(directory: Path, files: dict[str, str], owner: str = "result"):
     """The completed result, verified IR bundle and selected owner."""
+    from pietto._project.project_completed_semantics import (
+        ProjectConcreteCompletedSemanticResult,
+    )
+    from pietto._project.model import build_empty_project_semantic_result
+    from pietto._project.project_completed_semantics import (
+        build_project_completed_semantic_result,
+    )
+    from pietto._project.project_query_block_ir import build_project_query_block_ir
+    from pietto._project.project_query_block_ir_verification import (
+        build_project_query_block_ir_analysis_bundle,
+    )
+    from pietto._project.check import check_project_parse_only
+    from pietto._project.project_query_block_ir_verification import (
+        verify_project_query_block_ir,
+    )
+
     parsed = check_project_parse_only(project(directory, files))
     assert parsed.ok, parsed.diagnostics
     completed = build_project_completed_semantic_result(
@@ -626,6 +629,10 @@ def nested_roots(directory: Path, files: dict[str, str], owner: str = "result"):
 
 def nested_plan(directory: Path, files: dict[str, str], owner: str = "result"):
     """The VERIFIED plan verification of one nested project's owner."""
+    from pietto._project.project_sql_plan import ProjectSQLPlan
+    from pietto._project.project_sql_plan import build_project_sql_plan
+    from pietto._project.project_sql_plan_verification import verify_project_sql_plan
+
     roots = nested_roots(directory, files, owner)
     plan = build_project_sql_plan(*roots)
     assert type(plan) is ProjectSQLPlan, getattr(plan, "blockers", ())

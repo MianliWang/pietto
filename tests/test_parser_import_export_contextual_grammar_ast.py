@@ -30,22 +30,6 @@ MODULE_SUFFIX = (
 )
 # Only an EXPLICIT_MODULES project reads module statements: a single file
 # warns at each one (PIE-S2708).
-MODULE_WARNINGS = (
-    (
-        "PIE-S2708",
-        "warning",
-        "Module import is resolved only by check --project ROOT, in a "
-        "schema_version = 2 project",
-        (8, 1, 10, 24),
-    ),
-    (
-        "PIE-S2708",
-        "warning",
-        "Module export is resolved only by check --project ROOT, in a "
-        "schema_version = 2 project",
-        (12, 1, 14, 20),
-    ),
-)
 NEGATIVE_DIAGNOSTICS = {
     "invalid-import-0.pietto": (("PIE-P1000", 1, 18, None, None),),
     "invalid-import-1.pietto": (("PIE-P1000", 1, 6, None, None),),

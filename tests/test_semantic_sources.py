@@ -5,12 +5,6 @@ from pathlib import Path
 import pytest
 
 import _pietto_cli_public as cli
-from pietto.ast_nodes import Script
-from pietto.ast_nodes import SourceDef
-from pietto.parser_api import parse_source
-from pietto.semantic import RowSchema
-from pietto.semantic import SemanticResult
-from pietto.semantic import analyze
 
 
 def _diagnostics(tmp_path: Path, source: str, *options: str) -> list[dict]:
@@ -190,31 +184,3 @@ def test_table_and_query_expressions_keep_existing_semantic_behavior(
 
     assert _diagnostics(tmp_path, source) == []
     assert list(_source_fields(tmp_path, source)) == ["users"]
-
-
-def test_source_schema_mappings_are_readonly() -> None:
-    result = analyze(
-        _parse(
-            'shape User:\n    id: UUID\nsource users: User = postgres.table("users")\n'
-        )
-    )
-    source = _source(result, "users")
-    schema = result.model.source_row_schemas[source]
-
-    with pytest.raises(TypeError):
-        result.model.source_row_schemas[source] = RowSchema()  # type: ignore[index]
-    with pytest.raises(TypeError):
-        schema.fields["other"] = schema.fields["id"]  # type: ignore[index]
-
-
-def _parse(source: str, *, path: Path | None = None) -> Script:
-    result = parse_source(source, path=path)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _source(result: SemanticResult, name: str) -> SourceDef:
-    definition = result.model.relation_symbols[name]
-    assert isinstance(definition, SourceDef)
-    return definition

@@ -22,16 +22,11 @@ from typing import Any
 import _pietto_execution_nested_oracle as oracle
 from _pietto_plan_nested import HEAD, emission_contract, nested_plan
 import _pietto_sql_emission as probe
-from pietto._project import project_sql_emission_nested as nested
-from pietto._project import project_sql_emission_results as resulting
-from pietto._project import project_sql_emission_rows as rows
-from pietto._project.project_sql_emission import emit_project_sql
-from pietto._project.project_sql_emission_ast import RowBody, SQLRowQuery, SQLSymbol
-from pietto._project.project_sql_emission_rendering import (
-    render_join_sql,
-    render_row_sql,
-)
-from pietto._project.project_sql_plan_nested import ProjectSQLCollect
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pietto._project.project_sql_plan_nested import ProjectSQLCollect
+    from pietto._project import project_sql_emission_rows as rows
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -42,6 +37,8 @@ class _CollectRef:
 
 
 def collect_record(**fields) -> ProjectSQLCollect:
+    from pietto._project.project_sql_plan_nested import ProjectSQLCollect
+
     return ProjectSQLCollect(**fields)
 
 
@@ -254,11 +251,16 @@ def emit(directory: Path, body: str):
 
 
 def units(query) -> tuple[Any, ...]:
+    from pietto._project.project_sql_emission_ast import SQLRowQuery
+
     return query.bodies if type(query) is SQLRowQuery else query.units
 
 
 def block_targets(query) -> dict[int, rows.SQLBlockTarget]:
     """Every realized block read target of the flat query, by use position."""
+    from pietto._project.project_sql_emission_ast import RowBody
+    from pietto._project import project_sql_emission_rows as rows
+
     found: dict[int, rows.SQLBlockTarget] = {}
     for unit in units(query):
         if type(unit) is not RowBody:
@@ -275,6 +277,9 @@ def block_targets(query) -> dict[int, rows.SQLBlockTarget]:
 
 def with_ordinal(request, terminal):
     """The terminal rebuilt as a Collect reads it, by its own builder."""
+    from pietto._project.project_sql_emission_ast import SQLSymbol
+    from pietto._project import project_sql_emission_results as resulting
+
     rebuilt, problem = resulting.build_result_body(
         request,
         terminal.definition,
@@ -311,6 +316,10 @@ class Collected:
     limits: tuple[Any, ...]
 
     def render(self):
+        from pietto._project.project_sql_emission_ast import SQLRowQuery
+        from pietto._project.project_sql_emission_rendering import render_join_sql
+        from pietto._project.project_sql_emission_rendering import render_row_sql
+
         render = render_row_sql if type(self.query) is SQLRowQuery else render_join_sql
         return render(self.query)
 
@@ -318,6 +327,12 @@ class Collected:
 def collect(artifact, reads: dict[int, int]) -> Collected:
     """Replace parent column ``position`` by a Collect of the let that block use
     ``reads[position]`` reads, as the realized parent would carry it."""
+    from pietto._project.project_sql_emission_ast import RowBody
+    from pietto._project.project_sql_emission_ast import SQLRowQuery
+    from pietto._project.project_sql_emission_ast import SQLSymbol
+    from pietto._project import project_sql_emission_nested as nested
+    from pietto._project import project_sql_emission_results as resulting
+
     request = artifact.request
     plan = request.plan
     query = artifact.ast
@@ -407,6 +422,8 @@ def collect(artifact, reads: dict[int, int]) -> Collected:
 
 def with_column(collected: Collected, column, changed) -> tuple[Any, Any]:
     """The parent body with one Collect column replaced, laterals in step."""
+    from pietto._project import project_sql_emission_nested as nested
+
     parent = collected.parent
     columns = tuple(changed if c is column else c for c in parent.columns)
     return replace(
@@ -542,6 +559,8 @@ def contract(
 
 def wired_outcome(directory: Path, files: dict[str, str], document: str):
     """The emission outcome of `result` through its real verified plan."""
+    from pietto._project.project_sql_emission import emit_project_sql
+
     return emit_project_sql(nested_plan(directory, files), document.encode())
 
 

@@ -7,24 +7,6 @@ import pytest
 import _pietto_cli_public as cli_public
 import pietto
 import pietto.sql as public_sql
-from pietto.ir.model import (
-    ExpressionIR,
-    FieldRefIR,
-    LiteralIR,
-    NullabilityIR,
-    OrderDirectionIR,
-    SourceSpan,
-    TypeKindIR,
-    TypeRefIR,
-    WindowCallIR,
-    WindowFunctionIdentityIR,
-    WindowFunctionRoleIR,
-    WindowOrderItemIR,
-    WindowNullTreatmentIR,
-    WindowSpecIR,
-)
-from pietto.sql.expressions import render_expression_sql
-from pietto.sql.mysql_expressions import render_mysql_expression
 
 
 IDENTITIES = (
@@ -56,25 +38,6 @@ SOURCE_PREFIX = (
     "    amount: Int | None\n"
     "    score: Float\n"
 )
-SPAN = SourceSpan("slice15.pietto", 1, 1, 1, 2)
-INT_TYPE = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Int",
-    canonical_name="Int",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-UNKNOWN_TYPE = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Unknown",
-    canonical_name="Unknown",
-    kind=TypeKindIR.UNKNOWN,
-    canonical_kind=TypeKindIR.UNKNOWN,
-    nullability=NullabilityIR.UNKNOWN,
-)
 
 
 def _source_connector(dialect: str) -> str:
@@ -102,74 +65,6 @@ def _single_window_source(identity: str, *, dialect: str = "postgresql") -> str:
         "                category\n"
         "            order by\n"
         "                id desc)\n"
-    )
-
-
-def _literal(value: int) -> LiteralIR:
-    return LiteralIR(span=SPAN, value_type=UNKNOWN_TYPE, value=value)
-
-
-def _field(name: str, *, qualifier: tuple[str, ...] = ()) -> FieldRefIR:
-    return FieldRefIR(
-        span=SPAN,
-        value_type=INT_TYPE,
-        name=name,
-        qualifier=qualifier,
-        field=None,
-    )
-
-
-def _identity(name: str = "row_number") -> WindowFunctionIdentityIR:
-    return WindowFunctionIdentityIR(
-        namespace=(),
-        name=name,
-        role=WindowFunctionRoleIR.WINDOW_FUNCTION,
-    )
-
-
-def _order_item(
-    expression: ExpressionIR | None = None,
-    *,
-    direction: OrderDirectionIR = OrderDirectionIR.ASC,
-    explicit: bool = False,
-) -> WindowOrderItemIR:
-    return WindowOrderItemIR(
-        expression=_field("id") if expression is None else expression,
-        direction=direction,
-        direction_is_explicit=explicit,
-        span=SPAN,
-    )
-
-
-def _spec(
-    *,
-    partition_by: tuple[ExpressionIR, ...] = (),
-    order_by: tuple[WindowOrderItemIR, ...] | None = None,
-) -> WindowSpecIR:
-    return WindowSpecIR(
-        partition_by=partition_by,
-        order_by=(_order_item(),) if order_by is None else order_by,
-        span=SPAN,
-    )
-
-
-def _manual_window(
-    name: str = "row_number",
-    *,
-    arguments: tuple[ExpressionIR, ...] | None = None,
-    spec: WindowSpecIR | None = None,
-) -> WindowCallIR:
-    if arguments is None:
-        arguments = () if name in ZERO_ARGUMENT_IDENTITIES else (_literal(1),)
-    return WindowCallIR(
-        span=SPAN,
-        value_type=INT_TYPE,
-        identity=_identity(name),
-        arguments=arguments,
-        spec=_spec() if spec is None else spec,
-        null_treatment=(
-            WindowNullTreatmentIR.RESPECT_NULLS if name in {"lag", "lead"} else None
-        ),
     )
 
 
@@ -212,43 +107,6 @@ def test_postgres_exact_sql_bytes_for_all_identities(
 
 # A window key may name a `let` computed from input fields, also through a
 # `def` call; the inline expression stays refused (PIE-S2103).
-
-
-@pytest.mark.parametrize("_case", range(6))
-def test_backend_identifier_quoting_and_escaping_differences_are_exact(
-    _case: int,
-) -> None:
-    names = (
-        "simple",
-        'double"quote',
-        "back`tick",
-        "select",
-        "with space",
-        "Unicode_λ",
-    )
-    name = names[_case]
-    expression = _manual_window(
-        "row_number",
-        spec=_spec(
-            partition_by=(_field(name),),
-            order_by=(
-                _order_item(
-                    _field(name, qualifier=("owner",)),
-                    direction=OrderDirectionIR.DESC,
-                    explicit=True,
-                ),
-            ),
-        ),
-    )
-    postgres = render_expression_sql(expression)
-    mysql = render_mysql_expression(expression)
-    postgres_name = name.replace('"', '""')
-    mysql_name = name.replace("`", "``")
-    assert f'PARTITION BY "{postgres_name}"' in postgres
-    assert f'ORDER BY "owner"."{postgres_name}" DESC' in postgres
-    assert f"PARTITION BY `{mysql_name}`" in mysql
-    assert f"ORDER BY `owner`.`{mysql_name}` DESC" in mysql
-    assert postgres != mysql
 
 
 def test_public_sql_has_no_mysql_emitter_and_package_has_no_version() -> None:

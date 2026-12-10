@@ -6,7 +6,6 @@ from pathlib import Path
 import struct
 from typing import Any, cast
 
-import _pietto_harness_capability_vectors as vectors
 from pietto._project.capability_availability import (
     CapabilityProfileAvailabilityOccurrence,
     CompilerCapabilityProfileAvailabilityAuthority,
@@ -21,7 +20,6 @@ from pietto._project.capability_matrix import (
     PackageCapabilityCheckingMatrix,
     build_package_capability_checking_matrix,
 )
-import pietto._project.capability_pure_boundary as pure_boundary
 from pietto._project.capability_checking import check_package_capability_requirements  # noqa: F401
 from pietto._project.capability_inspection import (
     CapabilityInspectionFactSet,
@@ -95,29 +93,6 @@ _COUNT_CONFLICT_KEY = next(
     for key, count in Counter(fact.key for fact in _PROVIDER_FACTS).items()
     if count > 1
 )
-
-
-def _corpus_digest() -> str:
-    rows: list[str] = []
-    for vector in vectors.differential_vectors():
-        outcome = pure_boundary.evaluate_capability_document(vector.document)
-        matched = (
-            outcome.status is vector.expected_status
-            and outcome.record_position == vector.expected_record_position
-            and outcome.field_position == vector.expected_field_position
-            and (
-                vector.expected_status is pure_boundary.CapabilityPureStatus.OK
-                and outcome.canonical_bytes == vector.expected_bytes
-                or vector.expected_status is not pure_boundary.CapabilityPureStatus.OK
-                and outcome.canonical_bytes is None
-            )
-        )
-        record = outcome.record_position if outcome.record_position is not None else "-"
-        field = outcome.field_position if outcome.field_position is not None else "-"
-        rows.append(
-            f"{vector.vector_id}:{outcome.status.value}:{record}:{field}:{matched}"
-        )
-    return hashlib.sha256("\n".join(rows).encode()).hexdigest()
 
 
 def _reference(

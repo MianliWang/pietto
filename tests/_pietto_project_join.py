@@ -1,16 +1,15 @@
 """Authored project-join source and completed-semantic fixtures."""
 
-from pathlib import Path
+from __future__ import annotations
 
-from pietto._project.check import check_project_parse_only
-from pietto._project.model import (
-    ProjectParseCheckResult,
-    build_empty_project_semantic_result,
-)
-from pietto._project.project_completed_semantics import (
-    ProjectConcreteCompletedSemanticResult,
-    build_project_completed_semantic_result,
-)
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pietto._project.model import ProjectParseCheckResult
+    from pietto._project.project_completed_semantics import (
+        ProjectConcreteCompletedSemanticResult,
+    )
 
 
 BASE = """shape Row:
@@ -57,6 +56,8 @@ def _prefix_existence_source(predicate: str, kind: str) -> str:
 
 
 def _parsed(root: Path, source: str) -> ProjectParseCheckResult:
+    from pietto._project.check import check_project_parse_only
+
     root.mkdir(parents=True, exist_ok=True)
     (root / "pietto.toml").write_text(
         'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
@@ -66,6 +67,13 @@ def _parsed(root: Path, source: str) -> ProjectParseCheckResult:
 
 
 def _completed(root: Path, source: str) -> ProjectConcreteCompletedSemanticResult:
+    # Private compiler records (pure install only); the source helpers above stay public.
+    from pietto._project.model import build_empty_project_semantic_result
+    from pietto._project.project_completed_semantics import (
+        ProjectConcreteCompletedSemanticResult,
+        build_project_completed_semantic_result,
+    )
+
     parsed = _parsed(root, source)
     assert parsed.ok, parsed.diagnostics
     result = build_project_completed_semantic_result(

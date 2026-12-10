@@ -27,16 +27,22 @@ import pytest
 from _pietto_sql_query_parameters import (
     typed_case,
 )
-from pietto import _batch_output as batch_output
 from pietto import cli
-from pietto._project import project_sql_emission_cli as emission_cli
 from pietto.compiler import compile_all_sql, compile_sql
-from _pietto_cli_python_route import python_route
+
+# The command's exit code for each status (docs/spec/python-compile-api-v1.md).
+EXITS = {"VERIFIED": 0, "BLOCKED": 1, "INPUT_REJECTED": 2}
+# Where batch directory output is published: Linux by descriptor, Windows by
+# path from CPython 3.12.4 (owner-only os.mkdir).
+BATCH_PUBLICATION = sys.platform == "linux" or (
+    sys.platform == "win32" and sys.version_info >= (3, 12, 4)
+)
 
 
 class _Run(NamedTuple):
     """An entry's outcome: its exit code, standard output and standard error,
-    and whether it wrote its --output."""
+    and whether it wrote its --output (the test reads the output's directory
+    before and after the run)."""
 
     code: int
     stdout: bytes
@@ -70,9 +76,8 @@ def _arguments(root: Path, *options: str) -> list[str]:
 
 
 def _emitted_by(root: Path, *options: str) -> _Run:
-    """The run of these arguments through ``run_project_emit_sql``."""
-    result = emission_cli.run_project_emit_sql(_arguments(root, *options))
-    return _Run(result.exit_code, result.stdout, result.stderr, result.written)
+    """The run of these arguments through ``pietto emit-sql``."""
+    return _Run(*_shown(_arguments(root, *options)), False)
 
 
 def _to_file(root: Path, output: Path) -> _Run:
@@ -111,18 +116,11 @@ class _UnencodableStdout:
 
 def _printed_by(stdout: Any, root: Path, output: Path, *options: str) -> _Run:
     """The run of these arguments through ``pietto.cli.main`` with ``stdout``
-    as its standard output, which keeps nothing; whether ``output`` exists
-    stands for whether the run wrote it."""
+    as its standard output, which keeps nothing."""
     error = io.StringIO()
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(error):
         code = cli.main(["emit-sql", *_arguments(root, *options)])
-    return _Run(code, b"", error.getvalue(), output.exists())
-
-
-def _batch_of(root: Path, _: Path) -> _Run:
-    """``compile_all_sql`` of the MySQL project at ``root``, as a run."""
-    emission = compile_all_sql(root, dialect="mysql", emission_contract="contract.json")
-    return _Run(emission_cli.EXITS[emission.status], emission.document, "", False)
+    return _Run(code, b"", error.getvalue(), False)
 
 
 def _refusal(run: _Run) -> tuple[int, str | None]:
@@ -171,35 +169,11 @@ def _unnamed_module(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch) -
     main.write_text(f"{shapes}export source rows\n")
 
 
-def _replaced(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    validate, checks = emission_cli._validate_output, []
-
-    def again(path: Path) -> Any:
-        # The write checks the destination again; since the check before
-        # emission it has become a symbolic link.
-        if path == output:
-            checks.append(path)
-            if len(checks) == 2:
-                output.symlink_to(output.with_name("elsewhere"))
-        return validate(path)
-
-    monkeypatch.setattr(emission_cli, "_validate_output", again)
-
-
 def _read_only(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     output.write_text("kept")
     output.chmod(0o444)
     if os.access(output, os.W_OK):
         pytest.skip("this user may write a read-only file")
-
-
-def _another_users(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    if sys.platform == "win32":
-        pytest.skip("needs POSIX owners")
-    output.write_text("kept")
-    owner = output.stat().st_uid
-    # The command runs as a user who is neither the file's owner nor root.
-    monkeypatch.setattr(os, "geteuid", lambda: owner + 1)
 
 
 def _locked(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -208,23 +182,9 @@ def _locked(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.skip("this user may write a read-only directory")
 
 
-def _uncleaned(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def refuse(*arguments: Any, **keywords: Any) -> None:
-        raise OSError(errno.EPERM, "Operation not permitted")
-
-    # The temporary file can neither replace the output nor be removed.
-    monkeypatch.setattr(emission_cli.os, "replace", refuse)
-    monkeypatch.setattr(Path, "unlink", refuse)
-
-
 def _directory(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    if not batch_output.supported():
+    if not BATCH_PUBLICATION:
         pytest.skip("Linux or Windows publication required")
-
-
-def _drift(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _directory(root, output, monkeypatch)
-    monkeypatch.setattr(emission_cli, "_protected_current", lambda _: False)
 
 
 def _locked_directory(
@@ -234,38 +194,15 @@ def _locked_directory(
     _locked(root, output, monkeypatch)
 
 
-def _no_temporary_files(
-    root: Path, output: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Only the Linux descriptor writer probes for anonymous files; the
-    # Windows writer never raises UnsupportedPlatform.
-    if not batch_output._descriptors_supported():
-        pytest.skip("Linux descriptor publication required")
-
-    def refuse(directory: int) -> int:
-        # A file system without O_TMPFILE, such as some mounted drives.
-        raise batch_output.UnsupportedPlatform("anonymous file publication unavailable")
-
-    monkeypatch.setattr(batch_output, "_anonymous", refuse)
-
-
-def _unreviewed(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    path = root / "contract.json"
-    contract = json.loads(path.read_text())
-    contract["target"]["release"] = "8.4.11"
-    path.write_text(json.dumps(contract))
-
-
 @dataclass(frozen=True)
 class _Emits:
-    """A stage after emission that only a VERIFIED document reaches, or the
-    batch's output limit: the run of an entry for a project root and a fresh
+    """A stage after emission that only a VERIFIED document reaches: the run
+    of an entry for a project root and a fresh
     output path; what the chain gets there as 0.2.1 emitted it, and what it
     gets (``_refusal``); how many Date declarations it has and whether it
     reads an upstream query; a step on each project before the runs (its
-    root, its output path and the test's monkeypatch); the size of the batch
-    as 0.2.1 emitted it, where the batch limit is set midway between it and
-    the size of the chain's batch; and the head of each other item's text
+    root, its output path and the test's monkeypatch); and the head of each
+    other item's text
     rendering that 0.2.1 wrote on standard output after the chain's.
 
     What 0.2.1 emitted is recorded: the chain run with the law of the typed
@@ -278,36 +215,30 @@ class _Emits:
     declarations: int = 1
     upstream: bool = True
     prepare: Callable[[Path, Path, pytest.MonkeyPatch], object] | None = None
-    limit: int | None = None
     others: tuple[bytes, ...] = ()
 
 
 _STDOUT = "standard output could not be written"
-_LIMIT = (
-    "batch_output_limit: Batch JSON exceeds the 64 MiB output limit; narrow the"
-    " exact selectors."
-)
 
 
 # Each stage after emission that only a VERIFIED document reaches, which a
-# chain's typed declarations now keep it from, and the batch's output limit,
-# which the size of each item's document decides, in the order the entries
-# run them. First, the encoding of the document, which names every project
+# chain's typed declarations now keep it from, in the order the entries run
+# them. First, the encoding of the document, which names every project
 # file: another project file whose name is not UTF-8 is refused as
 # project_path. A refused document is checked instead for its own locations:
 # a blocker or diagnostic located in such a file refuses it as project_path,
 # naming that file, so a chain in such a module names its own module where
 # 0.2.1 named the first such file, as the body with a WHERE does.
-# Then the 64 MiB limit: a batch fits it once the declarations replace a
-# longer document, and passes it where their list is the longer one, with 64
-# of them or beside another refusal. Then the write of emit-sql's --output
-# file, a row for each of its refusals (the contract as the file, a
-# destination that has become a symbolic link since the check before
-# emission, a read-only file, a file of another user, a failed write and a
-# temporary file that is not removed) and one for the file written; and the
-# write of the batch's --output directory, for a VERIFIED batch, a row for
-# each of its refusals (project inputs that change, a failed write, a file
-# system without safe directory output) and one for the directory written.
+# Then the write of emit-sql's --output file, a row for each of its
+# refusals that the file system gives (the contract as the file, a read-only
+# file and a failed write) and one for the file written; and the write of
+# the batch's --output directory, for a VERIFIED batch, a row for a failed
+# write and one for the directory written. The batch's 64 MiB limit and the
+# refusals whose fault only a patched private name injects (a destination
+# that has become a symbolic link since the check before emission, a file
+# of another user, a temporary file that is not removed, project inputs that
+# change, a file system without safe directory output) are the rows of the
+# Rust test of this name in pietto-emit (forge_l5orphans_cli.rs).
 # Last, the streams: in --format text, the rendering of a VERIFIED document,
 # alone or in a batch, with an --output file or directory or without, on
 # standard output, which pietto.cli writes only when it is not empty, so
@@ -345,18 +276,6 @@ _ONCE_A_QUERY_EMITS: dict[str, _Emits] = {
         ),
         prepare=_unnamed_module,
     ),
-    "batch_limit_fits": _Emits(_batch_of, (2, _LIMIT), limit=54777),
-    "batch_limit_declarations": _Emits(
-        _batch_of,
-        (0, None),
-        typed=(2, _LIMIT),
-        declarations=64,
-        upstream=False,
-        limit=21102,
-    ),
-    "batch_limit_refused": _Emits(
-        _batch_of, (1, None), typed=(2, _LIMIT), prepare=_unreviewed, limit=1002
-    ),
     "output_path": _Emits(
         lambda root, _: _emitted_by(root, f"--output={root / 'contract.json'}"),
         (
@@ -365,49 +284,19 @@ _ONCE_A_QUERY_EMITS: dict[str, _Emits] = {
             " sources and emission contract.",
         ),
     ),
-    "output_replaced": _Emits(
-        _to_file,
-        (2, "output_path: Output path must not be a symbolic link."),
-        prepare=_replaced,
-    ),
     "output_read_only": _Emits(
         _to_file, (2, "output_write: Output file is read-only."), prepare=_read_only
-    ),
-    "output_another_users": _Emits(
-        _to_file,
-        (2, "output_write: Output file belongs to another user."),
-        prepare=_another_users,
     ),
     "output_failed": _Emits(
         _to_file,
         (2, "output_write: Output file could not be written."),
         prepare=_locked,
     ),
-    "output_uncleaned": _Emits(
-        _to_file,
-        (2, "output_write: Temporary output file could not be removed."),
-        prepare=_uncleaned,
-    ),
     "output_file": _Emits(_to_file, (0, None)),
-    "batch_drift": _Emits(
-        _to_directory,
-        (2, "output_write: Project inputs changed before output was written."),
-        prepare=_drift,
-    ),
     "batch_failed": _Emits(
         _to_directory,
         (2, "output_write: Output directory could not be written."),
         prepare=_locked_directory,
-    ),
-    "batch_platform": _Emits(
-        _to_directory,
-        (
-            2,
-            "batch_output_platform: Safe batch directory output requires Windows"
-            " with CPython 3.12.4 or later or a supported Linux filesystem; use"
-            " stdout instead.",
-        ),
-        prepare=_no_temporary_files,
     ),
     "batch_directory": _Emits(_to_directory, (0, None), prepare=_directory),
     "text": _Emits(lambda root, _: _emitted_by(root, "--format=text"), (0, None)),
@@ -494,10 +383,7 @@ def test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query(
     its own to standard output, so a standard output that fails is no error
     unless another VERIFIED item's rendering goes there, and in JSON the
     error of one says no --output is kept; and it lists PIE-B1003 alone, as
-    the body with a WHERE does. The batch's output limit counts the chain's
-    document: a batch fits that the chain's VERIFIED document took past the
-    limit, and one whose list of these blockers is the longer passes it."""
-    python_route(monkeypatch)
+    the body with a WHERE does."""
     row = _ONCE_A_QUERY_EMITS[entry]
     read = "    from up\n" if row.upstream else "    from rows\n"
     upstream = (
@@ -512,26 +398,22 @@ def test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query(
         ("where", "    where id > 1\n"),
     ):
         body = f"query result({header}):\n{read}{where}    select:\n        id\n"
-        typed_case(tmp_path / name, "mysql", body + upstream)
+        typed_case(tmp_path / name, "mysql", body + upstream, build=False)
         roots[name] = tmp_path / name / "mysql"
         outputs[name] = tmp_path / f"{name}-output" / "artifact"
         outputs[name].parent.mkdir()
-
-    def listed(name: str) -> list[str]:
-        return sorted(os.listdir(outputs[name].parent))
 
     try:
         for name in roots:
             if row.prepare is not None:
                 row.prepare(roots[name], outputs[name], monkeypatch)
-        if row.limit is not None:
-            typed = len(_batch_of(roots["typed"], outputs["typed"]).stdout)
-            monkeypatch.setattr(
-                emission_cli, "MAX_BATCH_BYTES", (typed + row.limit) // 2
+        before = {name: _tree(outputs[name].parent) for name in roots}
+        runs = {
+            name: row.run(roots[name], outputs[name])._replace(
+                written=_tree(outputs[name].parent) != before[name]
             )
-        before = listed("typed")
-        runs = {name: row.run(roots[name], outputs[name]) for name in roots}
-        after = listed("typed")
+            for name in roots
+        }
     finally:
         for output in outputs.values():
             output.parent.chmod(0o700)
@@ -555,7 +437,7 @@ def test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query(
     chain = runs["typed"]
     assert selected(chain) == selected(runs["where"])
     assert _refusal(chain) == row.typed
-    assert not chain.written and after == before
+    assert not chain.written
     if row.typed == (1, None) and chain.stdout.startswith(b"{"):
         document = json.loads(chain.stdout)
         items = document.get("items", [{"document": document}])
@@ -736,7 +618,12 @@ _REFUSED_OUTPUT = {
 def crossed_base(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The configuration, contract and shape of a MySQL typed case."""
     root = tmp_path_factory.mktemp("crossed")
-    typed_case(root, "mysql", "query result:\n    from rows\n    select:\n        id\n")
+    typed_case(
+        root,
+        "mysql",
+        "query result:\n    from rows\n    select:\n        id\n",
+        build=False,
+    )
     return root / "mysql"
 
 
@@ -898,7 +785,7 @@ def test_a_typed_mysql_projection_chain_reports_as_its_where_twin_in_every_cell(
     as the table gives it, and writes nothing; the Python entries report it
     as JSON on standard output does."""
     if cell.route != "single" and cell.output != "stdout":
-        if not batch_output.supported():
+        if not BATCH_PUBLICATION:
             pytest.skip("Linux or Windows publication required")
     runs, modules = {}, {}
     for name, where in (("chain", ""), ("where", "    where id > 1\n")):
@@ -951,7 +838,7 @@ def test_a_typed_mysql_projection_chain_reports_as_its_where_twin_in_every_cell(
             dialect="mysql",
             emission_contract="contract.json",
         )
-        assert (emission_cli.EXITS[emission.status], emission.document) == chain[:2]
+        assert (EXITS[emission.status], emission.document) == chain[:2]
         with pytest.raises(execution.CompileRejected) as rejected:
             execution.compile_query(
                 root,
@@ -978,4 +865,4 @@ def test_a_typed_mysql_projection_chain_reports_as_its_where_twin_in_every_cell(
     emission = compile_all_sql(
         root, dialect="mysql", emission_contract="contract.json", **selectors
     )
-    assert (emission_cli.EXITS[emission.status], emission.document) == chain[:2]
+    assert (EXITS[emission.status], emission.document) == chain[:2]

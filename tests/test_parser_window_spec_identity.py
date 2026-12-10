@@ -6,78 +6,6 @@ import pytest
 from pietto.parser_api import parse_source
 
 
-IDENTITY_CASES = (
-    ("rank", (), "rank"),
-    ("analytics.rank", ("analytics",), "rank"),
-    ("Org.Analytics.Rank", ("Org", "Analytics"), "Rank"),
-    ("Window", (), "Window"),
-    ("WINDOW", (), "WINDOW"),
-    ("vendor.Unrelated", ("vendor",), "Unrelated"),
-)
-CANONICAL_CASES = (
-    ("empty_window", "", 0, ()),
-    ("order_only", "order by observed_at", 0, (None,)),
-    ("partition_only", "partition by account_id", 1, ()),
-    ("combined", "partition by account_id order by observed_at desc", 1, ("desc",)),
-    ("multiple_partition", "partition by account_id, region", 2, ()),
-    ("multiple_order", "order by observed_at, sequence_id asc", 0, (None, "asc")),
-    (
-        "blank_lines",
-        "\n\n    partition by account_id\n\n    order by observed_at\n",
-        1,
-        (None,),
-    ),
-    ("ascending", "order by observed_at asc", 0, ("asc",)),
-    ("descending", "order by observed_at desc", 0, ("desc",)),
-)
-CALL_ARGUMENT_CASES = (
-    ("row_number()", ()),
-    ("lag(value, 1)", ("value", 1)),
-    ("lead(value, 2, fallback,)", ("value", 2, "fallback")),
-)
-CANDIDATE_IDENTITY_CASES = (
-    "row_number",
-    "dense_rank",
-    "percent_rank",
-    "cume_dist",
-    "ntile",
-    "lag",
-    "lead",
-    "custom",
-)
-QUALIFIED_IDENTITY_CASES = (
-    ("analytics.rank", ("analytics",), "rank"),
-    ("Org.Analytics.Rank", ("Org", "Analytics"), "Rank"),
-    ("vendor.extension.lead", ("vendor", "extension"), "lead"),
-)
-SPAN_CASES = (
-    (
-        "order_only",
-        "order by observed_at",
-        (4, 14, 4, 55),
-        (4, 14, 4, 26),
-        (4, 27, 4, 55),
-    ),
-    (
-        "partition_only",
-        "partition by region",
-        (4, 14, 4, 54),
-        (4, 14, 4, 26),
-        (4, 27, 4, 54),
-    ),
-    (
-        "combined",
-        "partition by account_id order by observed_at desc",
-        (4, 14, 4, 84),
-        (4, 14, 4, 26),
-        (4, 27, 4, 84),
-    ),
-)
-DIRECTION_CASES = (
-    ("observed_at", None, (4, 43, 4, 54)),
-    ("observed_at asc", "asc", (4, 43, 4, 58)),
-    ("observed_at desc", "desc", (4, 43, 4, 59)),
-)
 MALFORMED_CASES = (
     ("empty_partition", "partition by", None, None),
     ("empty_order", "order by", None, None),
@@ -88,11 +16,6 @@ MALFORMED_CASES = (
     ("nulls_first", "order by observed_at nulls first", None, None),
     ("malformed_order", "order by observed_at +", None, None),
     ("malformed_partition", "partition by account_id +", None, None),
-)
-SEMANTIC_IDENTITY_CASES = (
-    ("rank", "Unknown function: rank"),
-    ("analytics.rank", "Unknown function: analytics.rank"),
-    ("Org.Analytics.Rank", "Unknown function: Org.Analytics.Rank"),
 )
 
 

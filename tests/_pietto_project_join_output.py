@@ -1,22 +1,6 @@
 """Completed project-join output fixtures."""
 
 from _pietto_project_join import _source
-from pietto._project.project_completed_semantics import (
-    ProjectConcreteCompletedSemanticResult,
-)
-from pietto._project.project_final_outputs import ProjectCompletedEffectiveOutput
-
-
-def _output(
-    completed: ProjectConcreteCompletedSemanticResult, name: str
-) -> ProjectCompletedEffectiveOutput:
-    entries = tuple(
-        entry
-        for entry in completed.effective_outputs.entries
-        if entry.owner.definition.name == name
-    )
-    assert len(entries) == 1 and isinstance(entries[0], ProjectCompletedEffectiveOutput)
-    return entries[0]
 
 
 def _tail_source(tail: str) -> tuple[str, str]:

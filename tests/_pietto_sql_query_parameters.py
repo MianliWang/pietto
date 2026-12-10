@@ -53,10 +53,16 @@ TYPED_BODY = """query result(since: Timestamp, day: Date | None, key: UUID, floo
 
 
 def typed_case(
-    root: Path, target: str, body: str = TYPED_BODY, policy: str = "preserve_literals"
+    root: Path,
+    target: str,
+    body: str = TYPED_BODY,
+    policy: str = "preserve_literals",
+    *,
+    build: bool = True,
 ) -> Any:
     """Build ``body`` over ``TYPED_FIELDS`` with the exact source carriers, the
-    identifier-case premise and the native parameter protocol."""
+    identifier-case premise and the native parameter protocol; without
+    ``build``, only write the project."""
     entry, _, block = body.partition("\n")
     return probe.temporal_case(
         root / target,
@@ -79,6 +85,7 @@ def typed_case(
                 "value": PROTOCOL[target],
             },
         ),
+        build=build,
     )
 
 

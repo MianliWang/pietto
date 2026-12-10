@@ -10,10 +10,6 @@ from _pietto_semantic_check import check, projections
 from pietto import cli
 
 from _pietto_semantic_expressions import expression_facts
-from typing import cast
-from pietto.ast_nodes import Expression, Script, TableDef
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, analyze
 
 SOURCE_64 = """shape Row:
     id: Int
@@ -1774,55 +1770,3 @@ def test_a_single_file_int_literal_is_signed_64_bit(tmp_path: Path) -> None:
     project = cli_public.project(tmp_path, {"main.pietto": source})
     checked = cli_public.run("check", "--project", str(project), "--format", "json")
     assert (checked.code, checked.json["diagnostics"]) == (0, [])
-
-
-def test_expression_value_types_mapping_is_readonly() -> None:
-    result = analyze(
-        _parse(SOURCE + "table projected:\n    from users\n    select:\n        id\n")
-    )
-    expression = _table(result).select_items[0].expression
-
-    mutable_value_types = cast(
-        dict[Expression, object],
-        result.model.expression_value_types,
-    )
-    with pytest.raises(TypeError):
-        mutable_value_types[expression] = result.model.expression_value_types[
-            expression
-        ]
-
-
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _table(result: SemanticResult) -> TableDef:
-    definition = result.model.relation_symbols["projected"]
-    assert isinstance(definition, TableDef)
-    assert definition.where_clause is not None or definition.select_items
-    return definition
-
-
-def test_unknown_expression_is_rejected_before_cached_inference() -> None:
-    from typing import Any
-
-    from pietto import ast_nodes as ast
-    from pietto.semantic.expressions import _infer
-
-    class UnknownExpression(ast.Expression):
-        pass
-
-    expression = UnknownExpression(
-        span=ast.Span(path=None, line=1, column=1, end_line=1, end_column=2)
-    )
-    with pytest.raises(AssertionError, match="Unsupported expression"):
-        _infer(
-            expression,
-            cast(Any, None),
-            cast(Any, {expression: None}),
-            [],
-            report_unknown_name=False,
-        )

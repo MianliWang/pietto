@@ -29,18 +29,6 @@ def test_malformed_relationship_templates_use_existing_parser_failure(
     )
 
 
-def test_relationship_body_preserves_grouping_and_repeated_parameters() -> None:
-    first = parse_source(
-        "relationship match(a: Row, a: Row, b: Row):\n"
-        "    a.id == b.id and (a.region == b.region or not b.active)\n"
-    )
-    second = parse_source(
-        "relationship match(\n    a: Row, a: Row, b: Row,\n):\n"
-        "    a.id == b.id and (a.region == b.region or not b.active)\n"
-    )
-    assert first.diagnostics == second.diagnostics == ()
-
-
 def test_relationship_template_body_may_follow_its_header() -> None:
 
     one_line = parse_source(

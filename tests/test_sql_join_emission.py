@@ -12,11 +12,6 @@ import pytest
 
 import pietto.cli as cli
 from _pietto_semantic_join_asof import KEY, TIME, asof_query
-from pietto.ir import (
-    ExpressionIR,
-    JoinKindIR,
-    TypeRefIR,
-)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GOLDEN_INPUT = "tests/fixtures/postgres/join_mvp.pietto"
@@ -473,25 +468,3 @@ def test_mysql_text_output_emits_a_paired_s25_file(
     code, output = _s25_emit(tmp_path, capsys, _s25_form("between_fulls"))
     assert code == 0
     assert output.count("UNION ALL") == 3 and output.count("LEFT JOIN LATERAL") == 2
-
-
-# The relation each binding reads, and the SQL name of each relation.
-
-
-INNER, LEFT, RIGHT, FULL, CROSS, SEMI, ANTI = (
-    JoinKindIR.INNER,
-    JoinKindIR.LEFT,
-    JoinKindIR.RIGHT,
-    JoinKindIR.FULL,
-    JoinKindIR.CROSS,
-    JoinKindIR.SEMI,
-    JoinKindIR.ANTI,
-)
-
-
-# A relationship equality, source field first; both fields are Int unless the
-# pair names their type.
-Pair = tuple[str, str] | tuple[str, str, TypeRefIR]
-
-
-JoinSpec = tuple[JoinKindIR, str, tuple[Pair, ...], ExpressionIR | None]

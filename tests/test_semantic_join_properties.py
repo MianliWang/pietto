@@ -6,25 +6,248 @@ after it."""
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
 
 from _pietto_cli_public import project, run
-from _pietto_ir_join_differential import PRIMARY_MAIN_SOURCE, _build
-from pietto._project import check as project_check
-from pietto._project import project_joined_row_semantics as joined_semantics
-from pietto._project import project_scalar_namespaces as scalar_namespaces
-from pietto._project.model import (
-    ProjectSemanticResult,
-    build_empty_project_semantic_result,
-)
-from pietto._project.module_attribution import ProjectModuleAttributionFactSet
-from pietto._project.project_completed_semantics import (
-    ProjectConcreteCompletedSemanticResult,
-    build_project_completed_semantic_result,
-)
+
+
+# The join-differential probe's primary project (its helper left with the Python compiler).
+PRIMARY_MAIN_SOURCE = """shape CustomerRow:
+    id: Int
+    customer_key = unique(id)
+shape OrderRow:
+    id: Int
+    customer_id: Int
+    product_id: Int
+    amount: Int | None
+    order_key = unique(id)
+shape ReturnRow:
+    id: Int
+    customer_id: Int
+    reason_id: Int
+    amount: Int | None
+    return_key = unique(id)
+source customers: CustomerRow = postgres.table("customers")
+source orders: OrderRow = postgres.table("orders")
+source returns: ReturnRow = postgres.table("returns")
+query orders_by_customer:
+    from orders
+    group by:
+        customer_id
+    select:
+        customer_id
+        total = sum(amount)
+        order_count = count()
+query orders_by_customer_copy:
+    from orders
+    group by:
+        customer_id
+    select:
+        customer_id
+        total = sum(amount)
+query orders_by_customer_product:
+    from orders
+    group by:
+        customer_id
+        product_id
+    select:
+        customer_id
+        product_id
+        total = sum(amount)
+query returns_by_customer:
+    from returns
+    group by:
+        customer_id
+    select:
+        customer_id
+        total = sum(amount)
+query returns_by_customer_reason:
+    from returns
+    group by:
+        customer_id
+        reason_id
+    select:
+        customer_id
+        reason_id
+        return_count = count()
+query global_orders:
+    from orders
+    select:
+        total = count()
+query global_returns:
+    from returns
+    select:
+        total = count()
+relationship customer_orders_raw(customer: CustomerRow, orders: OrderRow):
+    customer.id == orders.customer_id
+relationship orders_customer_unique_target(orders: OrderRow, customer: CustomerRow):
+    orders.customer_id == customer.id
+relationship nullable_amounts(orders: OrderRow, returns: ReturnRow):
+    orders.amount == returns.amount
+relationship composite_raw(orders: OrderRow, returns: ReturnRow):
+    orders.customer_id == returns.customer_id and orders.product_id == returns.reason_id
+query direct_unique_join:
+    from customers
+    let coarse_orders = orders_by_customer
+    inner join coarse_orders on customers.id == coarse_orders.customer_id
+    select:
+        id
+query explicit_one_join:
+    from customers
+    let coarse_orders = orders_by_customer
+    inner join coarse_orders on customers.id == coarse_orders.customer_id
+    select:
+        id
+query left_one_join:
+    from customers
+    let coarse_orders = orders_by_customer
+    left join coarse_orders on customers.id == coarse_orders.customer_id
+    select:
+        id
+query variant_direct:
+    from customers
+    let coarse_returns = returns_by_customer
+    inner join coarse_returns on customers.id == coarse_returns.customer_id
+    select:
+        id
+query variant_explicit:
+    from customers
+    let coarse_returns = returns_by_customer
+    inner join coarse_returns on customers.id == coarse_returns.customer_id
+    select:
+        id
+query unique_target_inner:
+    from orders
+    let customer = customers
+    inner join customer on orders_customer_unique_target(orders, customer)
+    select:
+        id
+query unique_target_left:
+    from orders
+    let customer = customers
+    left join customer on orders_customer_unique_target(orders, customer)
+    select:
+        id
+query fanout_join:
+    from customers
+    inner join orders on customer_orders_raw(customers, orders)
+    select:
+        id
+query aligned_join:
+    from orders_by_customer
+    let copy = orders_by_customer_copy
+    inner join copy on orders_by_customer.customer_id == copy.customer_id
+    select:
+        customer_id
+query comparable_join:
+    from orders_by_customer
+    let fine = orders_by_customer_product
+    inner join fine on orders_by_customer.customer_id == fine.customer_id
+    select:
+        customer_id
+query chasm_join:
+    from customers
+    let fine_orders = orders_by_customer_product
+    inner join fine_orders on customers.id == fine_orders.customer_id
+    let fine_returns = returns_by_customer_reason
+    inner join fine_returns on customers.id == fine_returns.customer_id
+    select:
+        id
+query incompatible_join:
+    from orders_by_customer_product
+    let fine_returns = returns_by_customer_reason
+    inner join fine_returns on orders_by_customer_product.customer_id == fine_returns.customer_id
+    select:
+        customer_id
+query reused_join:
+    from customers
+    let first_orders = orders_by_customer
+    inner join first_orders on customers.id == first_orders.customer_id
+    let second_orders = orders_by_customer
+    inner join second_orders on customers.id == second_orders.customer_id
+    select:
+        id
+query multihop_join:
+    from customers
+    let coarse_orders = orders_by_customer
+    inner join coarse_orders on customers.id == coarse_orders.customer_id
+    let coarse_returns = returns_by_customer
+    inner join coarse_returns on coarse_orders.customer_id == coarse_returns.customer_id
+    select:
+        id
+query self_fact_join:
+    from orders_by_customer
+    let parent = orders_by_customer
+    left join parent on orders_by_customer.customer_id == parent.customer_id
+    select:
+        customer_id
+query global_join:
+    from global_orders
+    let counted_returns = global_returns
+    inner join counted_returns on global_orders.total == counted_returns.total
+    select:
+        total
+query ambiguous_fact_join:
+    from orders_by_customer
+    let coarse_returns = returns_by_customer
+    inner join coarse_returns on orders_by_customer.customer_id == coarse_returns.customer_id
+    select:
+        customer_id
+query missing_fact_join:
+    from orders_by_customer
+    let fine_returns = returns_by_customer_reason
+    inner join fine_returns
+    select:
+        customer_id
+query bad_relationship_join:
+    from customers
+    let coarse_returns = returns_by_customer
+    inner join coarse_returns on absent_relationship(customers, coarse_returns)
+    select:
+        id
+query bad_role_join:
+    from customers
+    let coarse_returns = returns_by_customer
+    inner join coarse_returns on missing.id == coarse_returns.customer_id
+    select:
+        id
+query nullable_match_join:
+    from orders
+    let returned = returns
+    inner join returned on nullable_amounts(orders, returned)
+    select:
+        order_id = orders.id
+query composite_match_join:
+    from orders
+    let returned = returns
+    inner join returned on composite_raw(orders, returned)
+    select:
+        order_id = orders.id
+query chasm_aggregate_refusal:
+    from customers
+    let fine_orders = orders_by_customer_product
+    inner join fine_orders on customers.id == fine_orders.customer_id
+    let fine_returns = returns_by_customer_reason
+    inner join fine_returns on customers.id == fine_returns.customer_id
+    select:
+        orders_total = sum(fine_orders.total)
+query predicate_key_inner_outputs:
+    from orders
+    let customer = customers
+    inner join customer on orders_customer_unique_target(orders, customer)
+    select:
+        order_id = orders.id
+        matched_customer_id = customer.id
+query predicate_key_left_outputs:
+    from orders
+    let customer = customers
+    left join customer on orders_customer_unique_target(orders, customer)
+    select:
+        order_id = orders.id
+        matched_customer_id = customer.id
+"""
 
 
 BRIDGE_SOURCE = """
@@ -107,58 +330,6 @@ query invalid_let_stage_join:
     select:
         amount
 """
-
-
-@dataclass(frozen=True, slots=True)
-class _Built:
-    semantic: ProjectSemanticResult
-    completed: ProjectConcreteCompletedSemanticResult
-    attribution: ProjectModuleAttributionFactSet
-    results: dict[str, joined_semantics.ProjectJoinedRowSemanticsResult]
-    namespaces: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult]
-
-
-@pytest.fixture(scope="module")
-def built(tmp_path_factory: pytest.TempPathFactory) -> _Built:
-    semantic, completed, _, _ = _build(
-        tmp_path_factory.mktemp("joined-properties") / "project",
-        PRIMARY_MAIN_SOURCE + BRIDGE_SOURCE,
-        reverse_creation=False,
-    )
-    assert isinstance(completed, ProjectConcreteCompletedSemanticResult)
-    attribution = semantic.module_attribution_facts
-    assert attribution is not None
-    results = {
-        region.ledger.owner.definition.name: result
-        for region, result in zip(
-            completed.effective_outputs.current_regions,
-            completed.effective_outputs.current_readiness,
-            strict=True,
-        )
-    }
-    return _Built(
-        semantic=semantic,
-        completed=completed,
-        attribution=attribution,
-        results=results,
-        namespaces={name: result.namespaces for name, result in results.items()},
-    )
-
-
-def _result(
-    built: _Built,
-    name: str,
-) -> joined_semantics.ProjectJoinedRowSemanticsResult:
-    return built.results[name]
-
-
-def _concrete(
-    built: _Built,
-    name: str,
-) -> joined_semantics.ProjectConcreteJoinedRowSemantics:
-    result = _result(built, name)
-    assert type(result) is joined_semantics.ProjectConcreteJoinedRowSemantics
-    return result
 
 
 # Reads after the BRIDGE_SOURCE joins; `inc` takes a non-null Int, so
@@ -687,92 +858,3 @@ def test_a_relation_let_with_an_enum_field_is_a_join_input(
         assert _completed_diagnostics(tmp_path / f"{position}", source) == []
         without_field = source.replace("            status\n", "")
         assert _completed_diagnostics(tmp_path / f"{position}-", without_field) == []
-
-
-def test_current_properties_reject_foreign_roots_and_field_grafts(
-    built: _Built, tmp_path: Path
-) -> None:
-    _, foreign, _, _ = _build(
-        tmp_path / "foreign",
-        PRIMARY_MAIN_SOURCE + BRIDGE_SOURCE,
-        reverse_creation=False,
-    )
-    (other,) = tuple(
-        result
-        for result in foreign.effective_outputs.current_readiness
-        if result.namespaces.binding_environment.ledger.owner.definition.name
-        == "let_attached_join"
-    )
-    assert type(other) is joined_semantics.ProjectConcreteJoinedRowSemantics
-    local = _concrete(built, "let_attached_join")
-    with pytest.raises(ValueError, match="exact"):
-        replace(local.property_bridge, multifact_region=other.multifact_region)
-    with pytest.raises(ValueError, match="exact"):
-        replace(local.fields[0], input_field=other.fields[0].input_field)
-    with pytest.raises(ValueError, match="exact"):
-        replace(local.fields[0], property_field=local.fields[-1].property_field)
-    with pytest.raises(ValueError, match="same project semantic root"):
-        joined_semantics.build_project_joined_row_semantics(
-            namespaces=local.namespaces, attribution=other.attribution
-        )
-
-
-def test_a_layered_join_dag_matches_grain_factors_without_a_quadratic_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Each layer joins the layer below with the one below that. Each JOIN
-    # once matched every input factor against every result factor; it now
-    # indexes the result factors once by value, base and retained source, so
-    # the factor tests it makes grow with the grain's factors and their
-    # source chains, not with their square. The grain itself still grows
-    # exponentially with the layers, a known limitation deferred in the
-    # roadmap, so this pins only the matching, not linear analysis.
-    from pietto._project import project_ir_joins
-
-    depth = 12
-    source = (
-        "shape Item:\n    id: Int\n    price: Int\n\n"
-        'source items: Item = postgres.table("items")\n\n'
-        "table q0:\n    from items\n    select:\n        id\n        price\n"
-    ) + "".join(
-        f"\ntable q{i}:\n    from q{i - 1}\n    let z = q{max(i - 2, 0)}\n"
-        f"    inner join z on z.id == q{i - 1}.id\n    select:\n"
-        f"        id = q{i - 1}.id\n        price = q{i - 1}.price\n"
-        for i in range(1, depth + 1)
-    )
-    root = tmp_path / "dag"
-    root.mkdir()
-    (root / "pietto.toml").write_text(
-        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
-    )
-    (root / "main.pietto").write_text(source)
-    tests = 0
-    is_join_factor = project_ir_joins._is_join_factor
-
-    def counted(factor: object) -> bool:
-        nonlocal tests
-        tests += 1
-        return is_join_factor(factor)
-
-    monkeypatch.setattr(project_ir_joins, "_is_join_factor", counted)
-    parsed = project_check.check_project_parse_only(root)
-    completed = build_project_completed_semantic_result(
-        build_empty_project_semantic_result(parsed)
-    )
-    assert isinstance(completed, ProjectConcreteCompletedSemanticResult)
-    assert completed.ok and completed.diagnostics == ()
-    results = {
-        region.ledger.owner.definition.name: result
-        for region, result in zip(
-            completed.effective_outputs.current_regions,
-            completed.effective_outputs.current_readiness,
-            strict=True,
-        )
-    }
-    sizes = []
-    for layer in range(1, depth + 1):
-        result = results[f"q{layer}"]
-        assert type(result) is joined_semantics.ProjectConcreteJoinedRowSemantics
-        sizes.append(len(result.property_bridge.grain.active))
-    # Matching every factor against every factor made 2,630,440 tests here.
-    assert tests <= 4 * depth * sum(sizes)

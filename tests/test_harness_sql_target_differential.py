@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import replace
 from pathlib import Path
 import time
 from typing import Any
@@ -46,10 +45,6 @@ RELATION_CASES = (
     "S_set_membership",
     "S_set_literals",
 )
-
-
-def _build(root: Path, item: dict[str, Any]) -> tuple[Any, Any]:
-    return probe.build_case(root, item["source"], item["contract"], item["policy"])
 
 
 def _compiled(root: Path, item: dict[str, Any]) -> dict[str, Any]:
@@ -139,50 +134,6 @@ def test_metamorphic_premises_are_real_verified_emissions(
     assert sql["union_filter_outer"] != sql["union_filter_operands"]
 
 
-@pytest.mark.parametrize("target", TARGETS)
-def test_metamorphic_premises_carry_their_observation_and_join_inputs(
-    tmp_path_factory: pytest.TempPathFactory, target: str
-) -> None:
-    # port-crate (l5harness): the internal emission observation and join AST of
-    # real fixtures; a Rust crate test replaces it before the Python modules go.
-    from pietto._project import project_sql_emission_ast as sql_ast
-    from pietto._project import project_sql_emission_joins as joins
-    import _pietto_sql_emission_portable as portable
-    import _pietto_sql_emission_pure_boundary as pure
-
-    root = tmp_path_factory.mktemp("slice15-observation-" + target)
-    for variant in probe.VARIANTS[CASE]:
-        _, outcome = _build(root / variant, probe.fixture(target, CASE, variant))
-        artifact = outcome.artifact
-        assert artifact is not None
-        data = portable.export_emission_observation(
-            artifact, artifact.request
-        ).canonical_bytes
-        assert data is not None
-        assert portable.verify_emission_observation(
-            data, artifact, artifact.request
-        ).corresponds
-        decoded = pure.parse_emission_observation(data)
-        assert decoded.status is pure.Status.OK and decoded.view is not None
-        if variant != "join_chain_accumulated":
-            continue
-        # The RIGHT JOIN unit reads the LEFT JOIN unit as its left input: a
-        # predecessor JOIN input, reachable without any multi-hop path.
-        assert type(artifact.ast) is sql_ast.SQLJoinQuery
-        units = artifact.ast.units
-        assert [type(unit) for unit in units] == [
-            joins.JoinBody,
-            joins.JoinBody,
-            sql_ast.RowBody,
-        ]
-        assert [unit.join.kind.value for unit in units[:2]] == ["left", "right"]
-        assert units[1].inputs[0].producer is units[0]
-        assert any(
-            record.fields["producer"] == pure.Ref("join_body", 0)
-            for record in decoded.view.kind("join_input")
-        )
-
-
 @pytest.mark.parametrize("policy", ("named_preserve", "named_bind"))
 @pytest.mark.parametrize("target", TARGETS)
 def test_alpha_renaming_and_unused_context_emit_identical_sql(
@@ -213,81 +164,6 @@ def test_alpha_renaming_and_unused_context_emit_identical_sql(
     assert renamed["parameter_uses"] == original["parameter_uses"]
     # Renaming onto another column is a different program, never an alias.
     assert other["sql"] != original["sql"]
-
-
-@pytest.mark.parametrize("target", TARGETS)
-def test_coordinated_drift_and_constructor_faults_meet_the_independent_walk(
-    tmp_path_factory: pytest.TempPathFactory,
-    monkeypatch: pytest.MonkeyPatch,
-    target: str,
-) -> None:
-    # port-forge (owner 2026-12-07T05:33Z): drifts the internal AST and the
-    # constructor; a forge-port lane ports it before the Python modules go.
-    from pietto._project import project_sql_emission as emitter
-    from pietto._project import project_sql_emission_ast as sql_ast
-    from pietto._project.project_sql_emission_rendering import render_join_sql
-    from pietto._project.project_sql_emission_verification import (
-        verify_project_sql_emission,
-    )
-
-    root = tmp_path_factory.mktemp("slice15-independence-" + target)
-    item = probe.fixture(target, CASE, "join_chain_accumulated")
-    artifact = _build(root / "base", item)[1].artifact
-    assert artifact is not None and type(artifact.ast) is sql_ast.SQLJoinQuery
-    request, query = artifact.request, artifact.ast
-    for position in (2, 1):
-        units = list(query.units)
-        units[position] = (
-            _swapped_outputs(units[2])
-            if position == 2
-            else replace(units[1], inputs=tuple(reversed(units[1].inputs)))
-        )
-        drifted = replace(query, units=tuple(units))
-        rendered = render_join_sql(drifted)
-        original, generated = sql_ast.build_row_requirements(request, drifted)
-        assert rendered.sql != artifact.rendered.sql
-        # SQL bytes, ranges, both denominators and parameters were rebuilt from
-        # the drifted AST and agree with it; only plan correspondence refuses.
-        checked = verify_project_sql_emission(
-            replace(
-                artifact,
-                ast=drifted,
-                rendered=rendered,
-                original_requirements=original,
-                generated_requirements=generated,
-            ),
-            request,
-        )
-        assert checked.issues == ("plan_ast_correspondence",)
-    # The applicability gate the verifier shares with construction reports no
-    # problem here, so a constructor fault meets only the independent walk.
-    assert sql_ast.emission_blockers(request) == ()
-    constructed = emitter.realize_rows
-
-    def faulty(prepared: Any) -> Any:
-        realization = constructed(prepared)
-        built = realization.query
-        assert type(built) is sql_ast.SQLJoinQuery
-        units = tuple(
-            _swapped_outputs(unit) if type(unit) is sql_ast.RowBody else unit
-            for unit in built.units
-        )
-        return replace(realization, query=replace(built, units=units))
-
-    monkeypatch.setattr(emitter, "realize_rows", faulty)
-    blocked = _build(root / "fault", item)[1]
-    assert blocked.status == "BLOCKED" and blocked.artifact is None
-    assert [(b.code, b.detail) for b in blocked.blockers] == [
-        ("PIE-B1008", "plan_ast_correspondence")
-    ]
-
-
-def _swapped_outputs(body: Any) -> Any:
-    return replace(
-        body,
-        columns=tuple(reversed(body.columns)),
-        terminals=tuple(reversed(body.terminals)),
-    )
 
 
 @pytest.mark.parametrize("target", TARGETS)

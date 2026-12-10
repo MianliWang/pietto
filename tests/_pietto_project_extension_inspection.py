@@ -7,9 +7,9 @@ import _pietto_project_extension_catalog as slice5
 import _pietto_project_extension_availability as slice6
 import _pietto_project_extension_provider as slice8
 from pietto._project.extension_catalog_availability import (
-    ExtensionCatalogAvailabilityOwner,
+    ExtensionCatalogAvailabilityOwner as ExtensionCatalogAvailabilityOwner,
     ExtensionCatalogSelectionResult,
-    select_extension_catalog,
+    select_extension_catalog as select_extension_catalog,
 )
 from pietto._project.extension_catalog_inspection import (
     ExtensionCatalogInspection,
@@ -22,7 +22,7 @@ from pietto._project.extension_signature_provider import (
     ExtensionSignatureProviderSelectionOccurrence,
 )
 from pietto.semantic.capability_facts import (
-    CapabilityDomain,
+    CapabilityDomain as CapabilityDomain,
     CapabilityKey,
 )
 from pietto.semantic.capability_profiles import (
@@ -40,10 +40,7 @@ from pietto.semantic.extension_catalog import (
     PostgreSQLCallableIdentity,
 )
 from pietto.semantic.extension_catalog_pg_trgm import (
-    PG_TRGM_V16_POSTGRESQL18_CATALOG,
-)
-from pietto.semantic.extension_catalog_pgvector import (
-    PGVECTOR_V086_POSTGRESQL18_CATALOG,
+    PG_TRGM_V16_POSTGRESQL18_CATALOG as PG_TRGM_V16_POSTGRESQL18_CATALOG,
 )
 from pietto.semantic.extension_signature_requirements import (
     ExtensionSignatureRequirementSelector,
@@ -77,14 +74,6 @@ def _builtin(name: str) -> ExtensionCatalogTypeReference:
     )
 
 
-def _native(name: str, owner: str) -> ExtensionCatalogTypeReference:
-    return ExtensionCatalogTypeReference(
-        ExtensionCatalogTypeReferenceKind.EXTENSION_NATIVE,
-        physical_name=name,
-        extension_identity=owner,
-    )
-
-
 def _scalar_scope(
     name: str,
     *inputs: ExtensionCatalogTypeReference,
@@ -92,23 +81,6 @@ def _scalar_scope(
     return ExtensionCatalogLookupScope(
         ExtensionCatalogEntryFamily.SCALAR_FUNCTION,
         PostgreSQLCallableIdentity(name, inputs),
-    )
-
-
-def _key(
-    name: str,
-    *,
-    extension: str,
-    operation: str = "exact signature",
-) -> CapabilityKey:
-    return CapabilityKey(
-        CapabilityDomain.EXTENSION_SIGNATURE,
-        subject=name,
-        operation=operation,
-        operands=("semantic", "text", "only"),
-        context="typed selector is separate",
-        dialect="postgresql",
-        extension=extension,
     )
 
 
@@ -150,60 +122,6 @@ def _context(
             for position, _scope, selection in bindings
         ),
     )
-
-
-def _production_context(
-    *,
-    rebuild: bool = False,
-    reverse_allocation: bool = False,
-) -> ExtensionSignatureProviderContext:
-    if rebuild and reverse_allocation:
-        pg_trgm = inspection_module_for_test_pg_trgm()
-        pgvector = inspection_module_for_test_pgvector()
-    elif rebuild:
-        pgvector = inspection_module_for_test_pgvector()
-        pg_trgm = inspection_module_for_test_pg_trgm()
-    else:
-        pgvector = PGVECTOR_V086_POSTGRESQL18_CATALOG
-        pg_trgm = PG_TRGM_V16_POSTGRESQL18_CATALOG
-    availability = slice6._availability(
-        (ExtensionCatalogAvailabilityOwner.COMPILER, pgvector, None),
-        (ExtensionCatalogAvailabilityOwner.COMPILER, pg_trgm, None),
-    )
-    vector_selection = select_extension_catalog(availability, pgvector.metadata.target)
-    trgm_selection = select_extension_catalog(availability, pg_trgm.metadata.target)
-    requirements = _requirements(
-        _key("pgvector direct", extension="vector"),
-        _key("pg_trgm direct", extension="pg_trgm"),
-        _key("pg_trgm unmodeled", extension="pg_trgm"),
-        _key("pg_trgm support", extension="pg_trgm"),
-        name="production-golden",
-    )
-    vector = _native("vector", "vector")
-    text = _builtin("text")
-    return _context(
-        requirements,
-        (
-            0,
-            _scalar_scope("l2_distance", vector, vector),
-            vector_selection,
-        ),
-        (1, _scalar_scope("similarity", text, text), trgm_selection),
-        (2, _scalar_scope("show_trgm", text), trgm_selection),
-        (3, _scalar_scope("similarity_op", text, text), trgm_selection),
-    )
-
-
-def inspection_module_for_test_pgvector() -> ConstructedExtensionCatalog:
-    import pietto.semantic.extension_catalog_pgvector as module
-
-    return module._build_pgvector_catalog()
-
-
-def inspection_module_for_test_pg_trgm() -> ConstructedExtensionCatalog:
-    import pietto.semantic.extension_catalog_pg_trgm as module
-
-    return module._build_pg_trgm_catalog()
 
 
 def _inspection(

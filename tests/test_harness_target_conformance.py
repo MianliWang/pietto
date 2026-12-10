@@ -531,6 +531,16 @@ def _console_record(
     }
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _validated_once() -> Any:
+    """One validation memo for the module: validation is a pure function of
+    an artifact's bytes, so the receipts' unchanged artifacts are validated
+    once, not again in every corruption's verification; a changed artifact is
+    other bytes and is validated afresh."""
+    with emission.public_validation_memo():
+        yield
+
+
 @pytest.fixture(scope="module")
 def valid_receipts(
     tmp_path_factory: pytest.TempPathFactory,
@@ -2166,6 +2176,8 @@ def test_receipt_verification_validates_each_distinct_public_artifact_once(
         return validate(data)
 
     monkeypatch.setattr(emission, "_validated_public", counted)
+    # Outside the module's memo (_validated_once), so every validation counts.
+    monkeypatch.setattr(emission, "_VALIDATED_PUBLIC", None)
     pins, pins_digest, expected, receipts = valid_receipts
     receipt = deepcopy(receipts["mysql"])
     facility._verify_receipt(

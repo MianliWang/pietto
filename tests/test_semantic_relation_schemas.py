@@ -9,14 +9,6 @@ import pytest
 import pietto.cli as cli
 
 from _pietto_semantic_expressions import Analysis, analysis
-from pietto.ast_nodes import QueryDef
-from pietto.ast_nodes import Script
-from pietto.ast_nodes import SourceDef
-from pietto.ast_nodes import TableDef
-from pietto.parser_api import parse_source
-from pietto.semantic import RowSchema
-from pietto.semantic import SemanticResult
-from pietto.semantic import analyze
 
 
 SOURCE = (
@@ -430,30 +422,3 @@ def test_refused_join_has_no_projected_fields_for_downstream_let_shadowing() -> 
         )
         for diagnostic in result.diagnostics
     ] == [("PIE-S2301", "Unknown relation: missing", 7, 5)]
-
-
-def test_relation_row_schema_mapping_is_readonly() -> None:
-    result = analyze(
-        _parse(SOURCE + "table projected:\n    from users\n    select:\n        id\n")
-    )
-    table = _relation(result, "projected", TableDef)
-
-    with pytest.raises(TypeError):
-        result.model.relation_row_schemas[table] = RowSchema()  # type: ignore[index]
-
-
-def _parse(source: str, *, path: Path | None = None) -> Script:
-    result = parse_source(source, path=path)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _relation[RelationT: (SourceDef, TableDef, QueryDef)](
-    result: SemanticResult,
-    name: str,
-    expected_type: type[RelationT],
-) -> RelationT:
-    definition = result.model.relation_symbols[name]
-    assert isinstance(definition, expected_type)
-    return definition

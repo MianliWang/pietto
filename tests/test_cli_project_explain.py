@@ -8,8 +8,6 @@ from typing import Any, cast
 import pytest
 
 import pietto.cli as cli
-import pietto._project_explain.runtime_builder as runtime_builder
-from _pietto_cli_python_route import python_route
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -471,78 +469,3 @@ def test_a_configuration_that_fails_before_dispatch_keeps_the_v1_document(
     assert document["format"] == "pietto.project-explain.v1"
     assert document["payload"] is None
     assert [item["code"] for item in document["diagnostics"]] == ["config_schema"]
-
-
-@pytest.mark.parametrize(
-    ("rewritten", "message"),
-    (
-        (
-            'schema_version = 1\n[sources]\ninclude = ["*.pietto"]\n',
-            "Project configuration changed while explain --project read it.",
-        ),
-        (
-            "schema_version = 4\n",
-            "Project configuration schema-v4 package activation requires an exact"
-            " [package] root table.",
-        ),
-    ),
-    ids=("schema1", "schema4"),
-)
-def test_the_schema_2_decision_and_the_parsed_project_come_from_one_read(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    rewritten: str,
-    message: str,
-) -> None:
-    root = _schema2_project(tmp_path, _SCHEMA2_SOURCE.split("\nquery")[0])
-    load = runtime_builder.load_project_config
-
-    def load_then_rewrite(project_root: Path) -> Any:
-        result = load(project_root)
-        (root / "pietto.toml").write_text(rewritten, encoding="utf-8")
-        return result
-
-    monkeypatch.setattr(runtime_builder, "load_project_config", load_then_rewrite)
-    assert cli.main(["explain", "--project", str(root), "--format", "json"]) == 2
-
-    # The pinned parse reads the configuration again and refuses what it finds.
-    assert json.loads(capsys.readouterr().out) == {
-        "cli_errors": [
-            {"kind": "config_schema", "message": message, "path": "pietto.toml"}
-        ],
-        "diagnostics": [],
-        "format": "pietto.project-relation-columns.v1",
-        "ok": False,
-        "relations": None,
-    }
-
-
-def test_a_configuration_rewritten_to_schema_2_after_routing_is_refused(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    python_route(monkeypatch)
-    root = _schema2_project(tmp_path)
-    (root / "pietto.toml").write_text(
-        _SCHEMA2_CONFIG.replace("schema_version = 2", "schema_version = 1")
-    )
-    load = runtime_builder.load_project_config
-
-    def load_then_rewrite(project_root: Path) -> Any:
-        result = load(project_root)
-        (root / "pietto.toml").write_text(_SCHEMA2_CONFIG, encoding="utf-8")
-        return result
-
-    monkeypatch.setattr(runtime_builder, "load_project_config", load_then_rewrite)
-    assert cli.main(["explain", "--project", str(root), "--format", "json"]) == 2
-
-    document = json.loads(capsys.readouterr().out)
-    assert document["format"] == "pietto.project-explain.v1"
-    assert [(item["code"], item["message"]) for item in document["diagnostics"]] == [
-        (
-            "config_schema",
-            "Project configuration changed while explain --project read it.",
-        )
-    ]

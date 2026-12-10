@@ -4,18 +4,10 @@ diagnostic, and a where predicate must be Bool."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from typing import cast
-
 import pytest
 
 from _pietto_cli_public import project, run
-import _pietto_project_completion_ledger as slice7
 from _pietto_semantic_check import check
-from pietto._project import project_completion as completion
-from pietto._project import project_completed_semantics as completed_semantics
-from pietto._project import project_joined_row_filter as row_filter
-from pietto.semantic.model import EffectiveNullability
 
 
 FILTER_SOURCE = """query where_base_qualified:
@@ -162,67 +154,82 @@ source rows: Row = postgres.table("rows")
 """
 
 
-@dataclass(frozen=True, slots=True)
-class _Built:
-    completion: completion.ProjectCompletion
-    filters: tuple[row_filter.ProjectJoinedRowFilterSet, ...]
-
-
-@pytest.fixture(scope="module")
-def built(tmp_path_factory: pytest.TempPathFactory) -> _Built:
-    files = slice7._project_files()
-    files["c.pietto"] += FILTER_SOURCE
-    semantic = slice7._semantic_project(
-        tmp_path_factory.mktemp("p63s8") / "project",
-        files,
-        reverse_creation=False,
-    )
-    completed = completed_semantics.build_project_completed_semantic_result(semantic)
-    assert type(completed) is completed_semantics.ProjectConcreteCompletedSemanticResult
-    filters = tuple(
-        tail.window_set.aggregation_set.filter_set
-        for tail in completed.effective_outputs.current_tails
-    )
-    assert filters
-    built = _Built(completion=completed.completion, filters=filters)
-    for name in (
-        "joined_a",
-        "where_base_qualified",
-        "where_target_unqualified",
-        "where_binding_qualified",
-        "where_let_chain",
-        "where_nullable_comparison",
-        "where_is_null",
-        "where_is_not_null",
-        "where_builtin_call",
-        "where_ambiguous",
-        "where_unknown_field",
-        "where_projection_alias",
-        "where_relation_name_fallback",
-        "where_known_int",
-        "where_known_text",
-        "where_invalid_operator",
-        "where_unknown_function",
-        "where_invalid_window_call",
-        "where_aggregate",
-        "where_equality_no_refinement",
-    ):
-        _result(built, name)
-    return built
-
-
-def _result(
-    built: _Built,
-    name: str,
-) -> row_filter.ProjectJoinedRowFilterResult:
-    matches = tuple(
-        result
-        for filters in built.filters
-        for result in filters.results
-        if result.entry.owner.identity.declared_name == name
-    )
-    assert len(matches) == 1
-    return matches[0]
+# The completion-ledger probe's three-module project (its helper left with the Python compiler).
+def _project_files() -> dict[str, str]:
+    return {
+        "a.pietto": (
+            'from "b.pietto" import query Public as JoinedInput\n'
+            "shape LocalRow:\n"
+            "    id: Int\n"
+            'source local_rows: LocalRow = postgres.table("local_rows")\n'
+            "query downstream_b:\n"
+            "    from JoinedInput\n"
+            "    select:\n"
+            "        id\n"
+            "query downstream_c:\n"
+            "    from downstream_b\n"
+            "    select:\n"
+            "        id\n"
+            "query unsupported_join:\n"
+            "    from JoinedInput\n"
+            "    let local = local_rows\n"
+            "    inner join local\n"
+            "    select:\n"
+            "        id\n"
+        ),
+        "b.pietto": (
+            'from "c.pietto" import query joined_a as Public\nexport query Public\n'
+        ),
+        "c.pietto": (
+            "shape CustomerRow:\n"
+            "    id: Int\n"
+            "    customer_key = unique(id)\n"
+            "shape OrderRow:\n"
+            "    id: Int\n"
+            "    customer_id: Int\n"
+            "    amount: Int | None\n"
+            "    order_key = unique(id)\n"
+            'source customers: CustomerRow = postgres.table("customers")\n'
+            'source orders: OrderRow = postgres.table("orders")\n'
+            'source opaque = postgres.table("opaque")\n'
+            "query plain:\n"
+            "    from orders\n"
+            "    select:\n"
+            "        id\n"
+            "relationship customer_orders(customer: CustomerRow, orders: OrderRow):\n"
+            "    customer.id == orders.customer_id\n"
+            "query joined_a:\n"
+            "    from customers\n"
+            "    let order_input = orders\n"
+            "    inner join order_input on customer_orders(customers, order_input)\n"
+            "    select:\n"
+            "        id\n"
+            "query repeated_join:\n"
+            "    from customers\n"
+            "    let first_orders = orders\n"
+            "    inner join first_orders on customer_orders(customers, first_orders)\n"
+            "    let second_orders = orders\n"
+            "    inner join second_orders on customer_orders(customers, second_orders)\n"
+            "    select:\n"
+            "        id\n"
+            "query computed_orders:\n"
+            "    from orders\n"
+            "    select:\n"
+            "        customer_id\n"
+            "        adjusted = amount + 1\n"
+            "query lineage_blocked_join:\n"
+            "    from customers\n"
+            "    let computed = computed_orders\n"
+            "    inner join computed on customers.id == computed.customer_id\n"
+            "    select:\n"
+            "        id\n"
+            "query unknown_child:\n"
+            "    from opaque\n"
+            "    select:\n"
+            "        id\n"
+            "export query joined_a\n"
+        ),
+    }
 
 
 @pytest.fixture(scope="module")
@@ -231,7 +238,7 @@ def row_errors(
 ) -> dict[str, tuple[tuple[str, str], ...]]:
     """Each FILTER_SOURCE query's `check --project` diagnostics before its
     `select:` (its from, let, join and where lines), as (code, message)."""
-    files = slice7._project_files()
+    files = _project_files()
     files["c.pietto"] += FILTER_SOURCE
     result = run(
         "check",
@@ -352,73 +359,6 @@ def test_predicate_consumer_accepts_bool_and_rejects_only_known_non_bool(
             "Aggregate sum() is not allowed in where clause; "
             "use it only as a direct aliased select projection",
         ),
-    )
-
-
-def test_three_valued_effect_is_declarative_and_distinct_from_nullability(
-    built: _Built,
-) -> None:
-    result = _result(built, "where_nullable_comparison")
-    assert type(result) is row_filter.ProjectConcreteJoinedRowFilter
-    assert tuple(
-        (effect.truth, effect.retain_row) for effect in result.retention_effects
-    ) == (
-        (row_filter.ProjectSQLPredicateTruth.TRUE, True),
-        (row_filter.ProjectSQLPredicateTruth.FALSE, False),
-        (row_filter.ProjectSQLPredicateTruth.UNKNOWN, False),
-    )
-    assert row_filter.ProjectSQLPredicateTruth.UNKNOWN != (EffectiveNullability.UNKNOWN)
-    with pytest.raises(ValueError, match="Only SQL TRUE"):
-        row_filter.ProjectJoinedRowRetentionEffect(
-            truth=row_filter.ProjectSQLPredicateTruth.UNKNOWN,
-            retain_row=True,
-        )
-
-
-def test_completion_admission_is_exact_canonical_and_ledger_preserving(
-    built: _Built,
-) -> None:
-    entries_before = built.completion.entries
-    for filters in built.filters:
-        assert filters.completion is built.completion
-        current = filters.current_semantics
-        assert current is not None
-        owner = current.namespaces.binding_environment.ledger.owner
-        expected = tuple(
-            entry
-            for entry in entries_before
-            if type(entry) is completion.ProjectEffectiveOutputTerminal
-            and entry.owner is owner
-        )
-        assert expected
-        assert tuple(result.entry for result in filters.results) == expected
-        assert all(
-            result.current_semantics is current and result.joined_semantics is current
-            for result in filters.results
-        )
-        ignored = tuple(
-            entry
-            for entry in entries_before
-            if not any(entry is item for item in expected)
-        )
-        assert ignored
-        assert not any(
-            result.entry is entry for result in filters.results for entry in ignored
-        )
-        eligible = cast(completion.ProjectEffectiveOutputTerminal, expected[0])
-        with pytest.raises(ValueError, match="exact ledger membership"):
-            row_filter.build_project_joined_row_filter(
-                built.completion, replace(eligible), current_semantics=current
-            )
-    assert built.completion.entries is entries_before
-
-    absent = _result(built, "joined_a")
-    assert type(absent) is row_filter.ProjectConcreteJoinedRowFilter
-    assert absent.kind is row_filter.ProjectJoinedRowFilterKind.ABSENT
-    assert absent.where_clause is absent.expression_analysis is None
-    assert absent.retention_effects == ()
-    assert absent.preservation.input_property_bridge is (
-        absent.joined_semantics.property_bridge
     )
 
 

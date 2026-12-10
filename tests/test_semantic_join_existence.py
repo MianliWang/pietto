@@ -18,10 +18,6 @@ from _pietto_semantic_join_facts import located
 from _pietto_semantic_joins import JOIN_PREFIX
 from pietto import cli
 from pietto.parser_api import parse_source
-from dataclasses import replace
-from pietto._project.project_current_joins import ProjectCurrentBinaryJoin
-from pietto._project.project_current_join_inputs import ProjectCurrentPreMatchInputs
-from _pietto_project_join import _completed
 
 
 type Row = tuple[int, int | None]
@@ -1540,70 +1536,3 @@ def test_a_project_any_read_resolves_bare_names_as_a_single_file_does(
         project if single_file is None else single_file
     )
     assert _project(tmp_path, source) == project
-
-
-@pytest.mark.parametrize("kind", ("semi", "anti"))
-def test_foreign_roots_roles_prefix_and_forged_positive_are_rejected(
-    tmp_path: Path, kind: str
-) -> None:
-    source = _existence_source("lhs.id == r.id", kind).replace(
-        "    select:\n",
-        "    let next_right = rhs\n    inner join next_right on lhs.id == next_right.id\n    select:\n",
-    )
-    local = _completed(tmp_path / "local", source)
-    foreign = _completed(tmp_path / "foreign", source)
-    region = local.effective_outputs.current_regions[0]
-    first, second = region.joins
-    other = foreign.effective_outputs.current_regions[0].joins[0]
-    assert isinstance(first, ProjectCurrentBinaryJoin)
-    assert isinstance(second, ProjectCurrentBinaryJoin)
-    assert isinstance(other, ProjectCurrentBinaryJoin)
-    for changes in (
-        {"condition": other.condition},
-        {"right_input": other.right_input},
-        {"left_input": other.left_input},
-        {"starting_allocation": other.starting_allocation},
-        {"left_input": first.right_input},
-    ):
-        with pytest.raises((ValueError, TypeError)):
-            replace(first, **changes)
-    with pytest.raises((TypeError, ValueError), match="init=False"):
-        replace(first.properties, relational=other.properties.relational)
-    with pytest.raises((TypeError, ValueError), match="init=False"):
-        replace(first, field_inputs=other.field_inputs)
-    assert second.prefix is not None
-    with pytest.raises(ValueError, match="prefix"):
-        replace(second, left_fields=tuple(reversed(second.left_fields)))
-    assert region.input_scope is not None
-    with pytest.raises(ValueError, match="prefix"):
-        ProjectCurrentPreMatchInputs(
-            scope=region.input_scope, use=second.use, prefix=(other.condition,)
-        )
-    with pytest.raises(ValueError, match="prefix"):
-        replace(second, starting_allocation=first.starting_allocation)
-
-
-@pytest.mark.parametrize("kind", ("semi", "anti"))
-def test_prefix_cannot_graft_consumed_right_role_with_identical_field_evidence(
-    tmp_path: Path, kind: str
-) -> None:
-    source = _existence_source("lhs.id == r.id", kind).replace(
-        "let r = rhs", "let r = lhs"
-    )
-    source = source.replace(
-        "    select:\n",
-        "    let next_right = rhs\n    inner join next_right on lhs.id == next_right.id\n    select:\n",
-    )
-    completed = _completed(tmp_path, source)
-    assert completed.ok, completed.diagnostics
-    first, second = completed.effective_outputs.current_regions[0].joins
-    assert isinstance(first, ProjectCurrentBinaryJoin)
-    assert isinstance(second, ProjectCurrentBinaryJoin) and second.prefix is not None
-    assert first.left_input is first.right_input
-    with pytest.raises(ValueError, match="field-role"):
-        replace(
-            second.prefix,
-            origins=tuple(
-                (first.use.target_binding, field) for _, field in second.prefix.origins
-            ),
-        )

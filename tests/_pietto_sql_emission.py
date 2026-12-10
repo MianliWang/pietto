@@ -17365,12 +17365,14 @@ def temporal_case(
     entry="table result:",
     environment=(),
     modules=None,
+    build=True,
 ):
     """Build ``entry`` (``body`` is its indented block) over ``fields``
     (default ``TEMPORAL_FIELDS``) with the base fixture's premises and
     ``environment`` after them; ``representations`` replaces named fields'
     contract representations and ``modules`` adds other modules beside
-    main.pietto."""
+    main.pietto. Without ``build`` it only writes the project, for a
+    public compile of it."""
     contract = json.loads(fixture(target, "T_row_direct", "table_preserve")["contract"])
     pg = target == "postgres"
     physical = {
@@ -17425,7 +17427,19 @@ def temporal_case(
     directory.mkdir(parents=True, exist_ok=True)
     # The contract beside the modules, for a public compile of the project.
     (directory / "contract.json").write_bytes(encoded(contract))
+    if not build:
+        return write_case(directory, files)
     return build_case(directory, files, encoded(contract).decode(), policy)
+
+
+def write_case(directory, source):
+    """Write the project configuration and the modules of ``source``."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "pietto.toml").write_text(CONFIG)
+    for name, content in sorted(source_files(source).items()):
+        if Path(name).name != name or not name.endswith(".pietto"):
+            raise ValueError("closed fixture module path required")
+        (directory / name).write_text(content, encoding="utf-8", newline="\n")
 
 
 def build_case(
@@ -17448,12 +17462,7 @@ def build_case(
     from pietto._project.project_sql_plan_literals import ProjectSQLLiteralPolicy
     from pietto._project.project_sql_emission import emit_project_sql
 
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "pietto.toml").write_text(CONFIG)
-    for name, content in sorted(source_files(source).items()):
-        if Path(name).name != name or not name.endswith(".pietto"):
-            raise ValueError("closed fixture module path required")
-        (directory / name).write_text(content, encoding="utf-8", newline="\n")
+    write_case(directory, source)
     parsed = check_project_parse_only(directory)
     if not parsed.ok:
         raise ValueError("probe source failed parsing")

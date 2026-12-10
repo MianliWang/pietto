@@ -24,7 +24,6 @@ MIGRATED_OWNER_PATHS = tuple(
         "tests/test_repo_test_layout.py",
         "tests/test_semantic_aggregate_signature_algebra_facts.py",
         "tests/test_semantic_expression_stage_clause_capability_facts.py",
-        "tests/test_semantic_fail_closed_capability_lookup.py",
         "tests/test_semantic_capability_fact_parity.py",
         "tests/test_semantic_capability_facts.py",
     )
@@ -94,7 +93,6 @@ def test_shared_facts_match_legacy_text_ast_import_and_identifier_acquisition() 
             REPO_ROOT / path
             for path in (
                 "tests/test_repo_test_layout.py",
-                "tests/test_semantic_fail_closed_capability_lookup.py",
                 "tests/test_semantic_capability_facts.py",
             )
         ),

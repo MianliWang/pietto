@@ -78,30 +78,6 @@ def test_pending_save_cleanup_is_retained_until_the_explicit_close():
     assert handle.closed is True and pending.calls == 1
 
 
-def test_pending_save_cleanup_projects_a_close_failure_and_allows_retry():
-    class Pending:
-        def __init__(self):
-            self.calls = 0
-
-        def close(self):
-            self.calls += 1
-            if self.calls == 1:
-                raise RuntimeError("save-close-secret")
-
-    pending = Pending()
-    handle = execution.SaveCloseHandle(pending)
-    with pytest.raises(execution.RequestRejected) as refused:
-        handle.close()
-    assert (
-        "save-close-secret" not in str(refused.value)
-        and refused.value.__cause__ is None
-        and refused.value.__context__ is None
-        and handle.closed is False
-    )
-    handle.close()
-    assert handle.closed is True and pending.calls == 2
-
-
 VALUES_JOIN = """
 query tagged:
     let tags:

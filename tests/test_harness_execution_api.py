@@ -42,16 +42,11 @@ DUCKDB_ORACLE = (
 )
 
 
-def test_the_duckdb_native_checker_accepts_honest_units_and_refuses_each_fabricated_shape(
-    tmp_path,
-):
-    """The Phase79 DuckDB native checker (preregistration v7) before any
-    native output is read: the oracle, in a fresh interpreter with no DuckDB
-    loaded, writes the expected values; each unit's honest literal report is
-    ACCEPTED, with either admitted outcome where a sub-case has two, and
-    every fabricated shape of the preregistration gets its refusal, VOID or
-    DEGRADED instead."""
-    target = tmp_path / "expected.json"
+@pytest.fixture(scope="module")
+def duckdb_expected(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """The oracle's expected values, written once per module by a fresh
+    interpreter with no DuckDB loaded; each test decodes its own copy."""
+    target = tmp_path_factory.mktemp("duckdb-oracle") / "expected.json"
     result = subprocess.run(
         [
             sys.executable,
@@ -67,7 +62,19 @@ def test_the_duckdb_native_checker_accepts_honest_units_and_refuses_each_fabrica
         timeout=300,
     )
     assert result.returncode == 0, result.stderr
-    expected = json.loads(target.read_text(encoding="utf-8"))
+    return target.read_text(encoding="utf-8")
+
+
+def test_the_duckdb_native_checker_accepts_honest_units_and_refuses_each_fabricated_shape(
+    duckdb_expected: str,
+):
+    """The Phase79 DuckDB native checker (preregistration v7) before any
+    native output is read: the oracle, in a fresh interpreter with no DuckDB
+    loaded, writes the expected values; each unit's honest literal report is
+    ACCEPTED, with either admitted outcome where a sub-case has two, and
+    every fabricated shape of the preregistration gets its refusal, VOID or
+    DEGRADED instead."""
+    expected = json.loads(duckdb_expected)
     verdicts = duckdb_native_check.self_test(expected)
     accepted = [name for name, verdict in verdicts if verdict["verdict"] == "ACCEPTED"]
     honest = [f"honest {unit}" for unit in expected["units"]]
@@ -75,7 +82,7 @@ def test_the_duckdb_native_checker_accepts_honest_units_and_refuses_each_fabrica
 
 
 def test_the_duckdb_public_port_judges_public_facts_with_the_frozen_matchers(
-    tmp_path, capsys
+    tmp_path, capsys, duckdb_expected: str
 ):
     """The public-entry port of the DuckDB matrix: each sub-case it leaves to
     the Python route is one of the frozen matrix, the frozen checker's honest
@@ -83,22 +90,8 @@ def test_the_duckdb_public_port_judges_public_facts_with_the_frozen_matchers(
     public fact fails it."""
     run = tmp_path / "run"
     run.mkdir()
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-B",
-            "-c",
-            DUCKDB_ORACLE,
-            str(ROOT / "tests"),
-            str(run / "expected.json"),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    assert result.returncode == 0, result.stderr
-    expected = json.loads((run / "expected.json").read_text(encoding="utf-8"))
+    (run / "expected.json").write_text(duckdb_expected, encoding="utf-8")
+    expected = json.loads(duckdb_expected)
     for cell, *sub in duckdb_public.PYTHON_ONLY_SUBS:
         assert all(name in expected["cells"][cell] for name in sub), (cell, sub)
     report = duckdb_native_check.honest(expected, "U2")

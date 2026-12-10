@@ -9,8 +9,6 @@ from pathlib import Path
 import pytest
 
 from pietto import cli
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
 
 
 def _source(dialect: str, kind: str, predicate: str | None) -> str:
@@ -65,76 +63,6 @@ def _quoted(sql: str, dialect: str) -> str:
         return sql
     # MySQL returns a rank or bucket as BIGINT UNSIGNED; it is cast to SIGNED.
     return _RANK_CALL.sub(r"CAST(\g<0> AS SIGNED)", sql).replace('"', "`")
-
-
-def _grouped_qualify(dialect: str, predicate: str, *, context: str = "grouped") -> str:
-    """Line 19, column 9 holds ``predicate``."""
-
-    body = {
-        "grouped": """    group by cat
-    select:
-        cat
-        total = sum(price)
-        rk = rank() window(order by cat desc)
-""",
-        "rows": """    select:
-        id
-        c = cat
-        n = price
-        rk = rank() window(order by cat desc)
-""",
-        # Aggregates without GROUP BY: one group without keys.
-        "aggregated": """    select:
-        total = sum(price)
-        n = count()
-        low = min(price)
-        high = max(price)
-""",
-    }[context]
-    return f"""shape Row:
-    id: Int
-    cat: Text
-    price: Int
-source items: Row = {dialect}.table("items")
-query g:
-    from items
-    let p = price
-    let pp = price * 2
-    let k = cat
-    let has = any(o.price > items.price for o in items)
-    let hk = any(o.cat == items.cat for o in items)
-{body}    qualify:
-        {predicate}
-"""
-
-
-def test_grouped_qualify_walks_each_shared_let_value_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from pietto.semantic import expressions
-
-    # Each let names the one before it twice: a walk along every path would
-    # take 2**40 steps, a walk of each let value once takes some hundreds.
-    depth = 40
-    lets = "    let a0 = 1\n" + "".join(
-        f"    let a{i} = a{i - 1} + a{i - 1}\n" for i in range(1, depth + 1)
-    )
-    source = _grouped_qualify("postgres", "rk <= 2").replace(
-        "    let p = price\n", lets + "    let p = price\n", 1
-    )
-    parsed = parse_source(source, path="main.pietto")
-    assert parsed.ast is not None and not parsed.diagnostics
-    original = expressions._captured_field_children
-    calls = 0
-
-    def counted(expression):
-        nonlocal calls
-        calls += 1
-        assert calls <= 20 * depth, "QUALIFY walked a shared let value again"
-        return original(expression)
-
-    monkeypatch.setattr(expressions, "_captured_field_children", counted)
-    assert analyze(parsed.ast).diagnostics == ()
 
 
 # Over a source without a shape a QUALIFY or ORDER BY name that is no selected

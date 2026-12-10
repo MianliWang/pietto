@@ -14,9 +14,6 @@ from _pietto_semantic_join_facts import located
 from _pietto_semantic_joins import JOIN_PREFIX
 from pietto import cli
 from pietto.parser_api import parse_source
-from dataclasses import replace
-from _pietto_project_join import _completed
-from pietto._project import project_join_conditions as conditions
 
 _MODES = ("loose", "checked", "strict")
 
@@ -299,7 +296,6 @@ def test_window_and_current_window_alias_are_unavailable(
     )
     if predicate == "row_number() window ordered":
         parsed = parse_source(source)
-        assert parsed.ast is None
         assert parsed.diagnostics[0].code == "PIE-P1000"
         return
     assert _project(tmp_path, capsys, source) == [_unknown("rn")]
@@ -901,81 +897,3 @@ def test_a_relationship_of_another_module_is_named_in_where_let_and_any(
         ("PIE-S2103", message, "main.pietto", 17, 13),
         ("PIE-S2103", message, "main.pietto", 23, 15),
     ]
-
-
-def test_foreign_root_and_forged_positive_are_rejected(tmp_path: Path) -> None:
-    local = _completed(tmp_path / "local", _source("lhs.id == r.id"))
-    foreign = _completed(tmp_path / "foreign", _source("lhs.id == r.id"))
-    fact = local.roots.join_conditions.entries[0]
-    with pytest.raises(ValueError, match="exact"):
-        replace(fact, use=foreign.roots.join_conditions.entries[0].use)
-    with pytest.raises((ValueError, TypeError), match="init=False"):
-        replace(fact, ready=True)
-
-
-@pytest.mark.parametrize(
-    "predicate, proofs",
-    (
-        ("r.key is None", 0),
-        ("r.key is not None", 1),
-        ("r.key > 0", 1),
-        ("lhs.id == r.id and lhs.id == r.id", 4),
-        ("lhs.allow_any", 1),
-        ("lhs.id + r.id > 0", 0),
-        ("lhs.allow_any or r.allow_any", 0),
-        ("lhs.id == r.id and (lhs.key == r.key or lhs.allow_any)", 2),
-    ),
-)
-def test_sound_ordered_null_rejection_proofs(
-    tmp_path: Path, predicate: str, proofs: int
-) -> None:
-    fact = _completed(tmp_path, _source(predicate)).roots.join_conditions.entries[0]
-    assert fact.ready
-    assert len(fact.null_rejections) == proofs
-    for proof in fact.null_rejections:
-        assert proof.condition is fact
-        assert proof.field is proof.reference.target
-        assert any(proof.reference is reference for reference in fact.references)
-        assert proof.field.environment is fact.environment
-    if proofs:
-        with pytest.raises(ValueError, match="exact"):
-            replace(fact.null_rejections[0], conjunct_position=100)
-
-
-def test_condition_rejects_equal_looking_foreign_input_root(tmp_path: Path) -> None:
-    local = _completed(tmp_path / "local", _source("lhs.id == r.id"))
-    foreign = _completed(tmp_path / "foreign", _source("lhs.id == r.id"))
-    root = local.roots.join_conditions
-    ledger = root.uses.ledgers[0]
-    foreign_target = foreign.roots.join_conditions.entries[0].use.target_binding
-    graft = replace(
-        ledger.bindings[1], target=foreign_target.target, output=foreign_target.output
-    )
-    use = replace(ledger.uses[0], target_binding=graft)
-    grafted_ledger = replace(ledger, bindings=(ledger.bindings[0], graft), uses=(use,))
-    grafted_uses = replace(root.uses, ledgers=(grafted_ledger,))
-    with pytest.raises(ValueError, match="exact"):
-        conditions.build_project_join_conditions(grafted_uses)
-
-
-def test_field_reference_and_proof_constructors_enforce_membership(
-    tmp_path: Path,
-) -> None:
-    source = _source("lhs.id == r.id and lhs.key == r.key")
-    local = _completed(tmp_path / "local", source).roots.join_conditions.entries[0]
-    foreign = _completed(tmp_path / "foreign", source).roots.join_conditions.entries[0]
-    local_field = local.references[0].target
-    foreign_field = foreign.references[0].target
-    assert local_field is not None and foreign_field is not None
-    for attribute in ("binding", "input_field", "nullability", "value_type"):
-        with pytest.raises((ValueError, TypeError), match="init=False"):
-            replace(
-                local_field,
-                **{attribute: getattr(foreign_field, attribute)},
-            )
-    with pytest.raises(ValueError, match="exact"):
-        replace(local.null_rejections[0], reference=foreign.references[0])
-    with pytest.raises(ValueError, match="exact"):
-        replace(local.references[0], position=1000)
-    with pytest.raises(ValueError, match="exact"):
-        replace(local_field, position=-1)

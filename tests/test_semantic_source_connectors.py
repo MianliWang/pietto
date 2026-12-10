@@ -583,25 +583,3 @@ def _argument_location(connector_name: str, argument: str) -> dict[str, Any]:
         "end_line": 4,
         "end_column": column + len(argument),
     }
-
-
-def test_completed_source_scan_rejects_missing_module_script(tmp_path: Path) -> None:
-    from pietto._project.project_completed_semantics import (
-        build_project_completed_semantic_result,
-    )
-    from _pietto_project_join import (
-        _completed,
-    )
-
-    completed = _completed(
-        tmp_path, SHAPE + 'source users: UserRow = postgres.table("users")\n'
-    )
-    module = completed.semantic_result.modules[0]
-    parsed = module.parsed_input
-    # Deliberately corrupt one retained root; restore it before the test exits.
-    object.__setattr__(module, "parsed_input", None)
-    try:
-        with pytest.raises(ValueError, match="every module script"):
-            build_project_completed_semantic_result(completed.semantic_result)
-    finally:
-        object.__setattr__(module, "parsed_input", parsed)

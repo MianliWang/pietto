@@ -8,17 +8,6 @@ import pytest
 import _pietto_sql_emission as probe
 import pietto.cli as cli
 from _pietto_semantic_expressions import diagnostics, emitted_sql, run_json
-from dataclasses import replace
-from pietto.errors import Severity
-from pietto.ir import RelationIR
-from pietto.ir import ScriptIR
-from pietto.ir import build_ir
-from pietto.ir.model import LimitIR
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
-from pietto.sql.mysql import emit_mysql_sql
-from typing import cast
-import pietto.sql as sql_api
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MAX_LIMIT = 9_223_372_036_854_775_807
@@ -316,58 +305,3 @@ def _limit_emit_argv(root: Path, target: str) -> list[str]:
         "--emission-contract",
         "contract.json",
     ]
-
-
-def test_both_backends_fail_closed_for_malformed_limit_ir() -> None:
-    postgres_ir = _compile_ir(POSTGRES_PREFIX + _relation_source("", "1"))
-    mysql_ir = _compile_ir(MYSQL_PREFIX + _relation_source("", "1"))
-
-    for script_ir, emitter in (
-        (postgres_ir, sql_api.emit_postgres_sql),
-        (mysql_ir, emit_mysql_sql),
-    ):
-        relation = _relation_ir(script_ir)
-        assert relation.limit is not None
-        malformed = replace(
-            relation,
-            limit=LimitIR(value=cast(int, True), span=relation.limit.span),
-        )
-        replaced = ScriptIR(
-            definitions=tuple(
-                malformed if definition is relation else definition
-                for definition in script_ir.definitions
-            )
-        )
-        result = emitter(replaced)
-
-        assert result.artifacts == ()
-        assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-B1000"]
-
-
-def _parse(source: str, *, path: str = "limit.pietto"):
-    result = parse_source(source, path=path)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _compile_ir(source: str) -> ScriptIR:
-    script = _parse(source)
-    semantic_result = analyze(script)
-    assert not [
-        diagnostic
-        for diagnostic in semantic_result.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    ]
-    result = build_ir(script, semantic_result.model)
-    assert result.diagnostics == ()
-    assert result.ir is not None
-    return result.ir
-
-
-def _relation_ir(script_ir: ScriptIR) -> RelationIR:
-    return next(
-        definition
-        for definition in script_ir.definitions
-        if isinstance(definition, RelationIR)
-    )

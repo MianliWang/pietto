@@ -5,7 +5,6 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
-from _pietto_repo_facts import REPOSITORY_FACTS
 
 from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult
 
@@ -30,13 +29,12 @@ def test_sql_models_are_frozen_and_tuple_backed() -> None:
 
 
 def test_implemented_backend_diagnostics_match_documented_codes() -> None:
+    # The SQL backend and the project emission are the pietto-sql and
+    # pietto-emit crates.
     implemented: set[str] = set()
-    for path in Path("src/pietto/sql").rglob("*.py"):
+    for path in Path("rust/crates/pietto-sql/src").rglob("*.rs"):
         implemented.update(
-            re.findall(
-                r'["\'](PIE-B[0-9]{4})["\']',
-                REPOSITORY_FACTS.python(path.resolve()).text,
-            )
+            re.findall(r'"(PIE-B[0-9]{4})"', path.read_text(encoding="utf-8"))
         )
     documented = set(
         re.findall(
@@ -46,21 +44,9 @@ def test_implemented_backend_diagnostics_match_documented_codes() -> None:
     )
 
     emission = set()
-    for suffix in (
-        "",
-        "_contract",
-        "_ast",
-        "_rendering",
-        "_verification",
-        "_parameters",
-        "_rows",
-    ):
-        path = Path("src/pietto/_project/project_sql_emission" + suffix + ".py")
+    for path in Path("rust/crates/pietto-emit/src").rglob("*.rs"):
         emission.update(
-            re.findall(
-                r'["\'](PIE-B[0-9]{4})["\']',
-                REPOSITORY_FACTS.python(path.resolve()).text,
-            )
+            re.findall(r'"(PIE-B[0-9]{4})"', path.read_text(encoding="utf-8"))
         )
     assert implemented == {"PIE-B1000"}
     assert emission == {
@@ -81,7 +67,7 @@ def test_implemented_backend_diagnostics_match_documented_codes() -> None:
 def test_sql_backend_has_no_forbidden_integration_or_runtime_features() -> None:
     source = "\n".join(
         path.read_text(encoding="utf-8")
-        for path in Path("src/pietto/sql").rglob("*.py")
+        for path in Path("rust/crates/pietto-sql/src").rglob("*.rs")
     )
 
     assert "sqlglot" not in source
@@ -100,6 +86,6 @@ def test_sql_backend_has_no_forbidden_integration_or_runtime_features() -> None:
     assert source.count("UNION") == source.count("UNION ALL")
     assert [
         path.as_posix()
-        for path in Path("src/pietto/sql").rglob("*.py")
+        for path in Path("rust/crates/pietto-sql/src").rglob("*.rs")
         if "UNION" in path.read_text(encoding="utf-8")
-    ] == ["src/pietto/sql/mysql_relations.py"]
+    ] == ["rust/crates/pietto-sql/src/sql/mysql_relations.rs"]

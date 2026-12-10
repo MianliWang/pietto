@@ -9,11 +9,6 @@ import pytest
 import pietto.cli as cli
 
 from _pietto_semantic_public import Checked, check, checked, output_types, relation, run
-from pietto.ast_nodes import Script
-from pietto.parser_api import parse_source
-from pietto.semantic import (
-    analyze,
-)
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -865,78 +860,3 @@ def test_unknown_row_float_remainder_leaves_a_possible_count_argument_type():
         'source items = postgres.table("items")\nquery q:\n    from items\n    select c = count(x % 2.5)\n'
     )
     assert not [item for item in result.diagnostics if item.severity == "error"]
-
-
-# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
-
-
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def test_unknown_aggregate_let_expression_fails_closed() -> None:
-    from pietto import ast_nodes as ast
-    from pietto.semantic.aggregates import _expand_let_references
-
-    class UnknownExpression(ast.Expression):
-        pass
-
-    with pytest.raises(AssertionError, match="Unsupported aggregate expression"):
-        _expand_let_references(
-            UnknownExpression(
-                span=ast.Span(path=None, line=1, column=1, end_line=1, end_column=2)
-            ),
-            let_expansions={},
-            let_stack=frozenset(),
-        )
-
-
-@pytest.mark.parametrize(
-    ("aggregate", "codes"),
-    (
-        ("count(a40)", ["PIE-S2315", "PIE-S2328"]),
-        ('string_agg(a40, ",", order by id)', ["PIE-S2328"]),
-    ),
-)
-def test_aggregate_let_argument_expands_each_shared_let_value_once_forge(
-    monkeypatch: pytest.MonkeyPatch, aggregate: str, codes: list[str]
-) -> None:
-    from pietto.semantic import aggregates
-
-    # Each let names the one before it twice: an expansion along every path
-    # takes 2**40 steps (before: check never finished); one per let, some tens.
-    lets = "    let a0 = cat\n" + "".join(
-        f"    let a{i} = coalesce(a{i - 1}, a{i - 1})\n" for i in range(1, 41)
-    )
-    source = (
-        "shape Row:\n    id: Int\n    cat: Text\n    price: Int\n"
-        'source items: Row = postgres.table("items")\n'
-        f"table q:\n    from items\n{lets}    group by price\n"
-        f"    select:\n        price\n        s = {aggregate}\n"
-    )
-    original = aggregates._expand_let_references
-    calls = 0
-
-    def counted(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        assert calls <= 10_000, "an aggregate argument expanded a let value again"
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(aggregates, "_expand_let_references", counted)
-    result = analyze(_parse(source))
-
-    messages = {
-        "PIE-S2315": "Aggregate function count requires a direct field argument; "
-        "expression arguments are not supported yet",
-        "PIE-S2328": "Expression exceeds the single-file let inline expansion limit "
-        "of 100000 expression nodes after inlining the let bindings it reads "
-        "(first at let binding a16)",
-    }
-    assert [
-        (item.code, item.location.line, item.location.column, item.message)
-        for item in result.diagnostics
-    ] == [(code, 52, 13, messages[code]) for code in codes]

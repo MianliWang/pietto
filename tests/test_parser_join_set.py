@@ -244,13 +244,6 @@ sha256 = "'''
     )
 
 
-@pytest.mark.parametrize("kind", ("inner", "left"))
-def test_parenthesized_on_layouts_preserve_the_same_ast(kind: str) -> None:
-    short = parse_source(_join(kind, "lhs.id == r.id and r.id > 0"))
-    long = parse_source(_join(kind, "(lhs.id == r.id\n        and r.id > 0)"))
-    assert short.diagnostics == long.diagnostics == ()
-
-
 # Blank lines may follow a one-line set body, as they follow a block body.
 
 

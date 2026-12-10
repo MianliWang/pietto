@@ -10,24 +10,14 @@ witnesses are tests/_pietto_execution_api_probe.py.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import shutil
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 import _pietto_execution_api as api
 import pietto.execution as execution
-from pietto._project import project_compiled_loading as loading
-from pietto._project.project_compiled_schema import (
-    FIELDS,
-    Record,
-    decode,
-    encode,
-)
-from _pietto_cli_python_route import on_python
 
 PASSWORD = "pw-8c41d2-never-shown"
 PREMISE = execution.PostgresDeploymentPremise(schemas=("fixture", "pg_catalog"))
@@ -159,26 +149,6 @@ def literals(query, text):
     return found
 
 
-def rewritten(payload, kind, field, value):
-    """The bundle with `field` of every `kind` record replaced, encoded
-    again: a sender who pins changed bytes himself."""
-    description = decode(payload)
-    at = FIELDS[kind].index(field)
-    members = tuple(
-        (
-            name,
-            tuple(
-                Record(r.address, (*r.values[:at], value, *r.values[at + 1 :]))
-                if r.address.kind == kind
-                else r
-                for r in records
-            ),
-        )
-        for name, records in description.members
-    )
-    return encode(dataclasses.replace(description, members=members))
-
-
 def access(user="reader", password=PASSWORD, port=5432):
     return execution.PostgresAccess("127.0.0.1", port, "app", user, password, "disable")
 
@@ -232,28 +202,6 @@ def live(example):
 @pytest.fixture(scope="module")
 def bundle(live):
     return execution.export_bundle(live)
-
-
-@pytest.fixture(scope="module")
-def other(tmp_path_factory):
-    """The export of another project: same layout, another condition."""
-    project = variant(tmp_path_factory.mktemp("other-export"), "id > 2")
-    return on_python(lambda: execution.export_bundle(compiled(project)))
-
-
-@pytest.fixture
-def code(monkeypatch):
-    """The installed code identity, changed or restored as a code change and
-    its reversal would change it."""
-    real = loading.semantic_build_identity
-
-    def change(identity=CHANGED):
-        monkeypatch.setattr(loading, "semantic_build_identity", lambda: identity)
-
-    def restore():
-        monkeypatch.setattr(loading, "semantic_build_identity", real)
-
-    return SimpleNamespace(change=change, restore=restore)
 
 
 def test_compiling_the_same_project_gives_the_same_bundle_anywhere(

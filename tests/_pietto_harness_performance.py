@@ -34,7 +34,10 @@ Two workloads, kept apart because they measure different things:
   product function from a frame of a file under the profiled checkout's
   ``tests`` directory; a callback from the standard library or a
   third-party package, such as ANTLR's runtime or a ``json`` hook, is not
-  one.
+  one. A function of the compiled extension ``pietto._native``, which
+  cProfile records as a built-in without a file, is a product function: its
+  calls per top-level call show how often the work behind an entry runs,
+  and its self time is the extension's work, which cProfile cannot divide.
 
 Timings are observations, never assertions: no command here passes or fails
 on a number. ``compare`` refuses two reports that are not the same
@@ -320,6 +323,13 @@ class _Inside:
         return self.known[filename]
 
 
+def _native(key: tuple[str, int, str]) -> bool:
+    """Whether a profiled entry is a function or method of the compiled
+    extension: cProfile names it ``<built-in method pietto._native.NAME>`` or
+    ``<method 'NAME' of 'pietto._native.TYPE' objects>``, with no file."""
+    return key[0] == "~" and "pietto._native." in key[2]
+
+
 def _where(key: tuple[str, int, str], root: Path) -> str:
     filename, line, name = key
     if filename.startswith(("~", "<")):
@@ -348,13 +358,14 @@ def summarize(
     A call from a standard-library or third-party frame, such as ANTLR's
     runtime or a ``json`` hook, from a built-in or from a frame without a
     file is not one, and neither is a call whose caller cProfile did not
-    record."""
+    record. A function of the compiled extension is a product function
+    (``_native``)."""
     entries: dict[tuple[str, int, str], Any] = stats.stats  # type: ignore[attr-defined]
     inside = _Inside(product)
     tests = _Inside(root / "tests")
     top_level = 0
-    for (filename, _, _), (_, _, _, _, callers) in entries.items():
-        if inside(filename):
+    for key, (_, _, _, _, callers) in entries.items():
+        if inside(key[0]) or _native(key):
             top_level += sum(
                 counts[0]
                 for caller, counts in callers.items()
@@ -364,7 +375,7 @@ def summarize(
         (
             (calls, key)
             for key, (_, calls, _, _, _) in entries.items()
-            if inside(key[0])
+            if inside(key[0]) or _native(key)
         ),
         key=lambda item: (-item[0], item[1]),
     )[:top]

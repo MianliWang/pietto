@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections import defaultdict
 import json
 import re
-from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -11,25 +10,7 @@ from typing import Any
 import pytest
 
 from _pietto_cli_public import emit_sql, project, run
-import _pietto_project_completion_ledger as slice7
 from _pietto_semantic_check import check
-from pietto._project import project_completion as completion
-from pietto._project import project_joined_aggregation as aggregation
-from pietto._project import project_joined_row_filter as row_filter
-from pietto._project.check import check_project_parse_only
-from pietto._project.project_current_join_inputs import ProjectCurrentPreMatchInputs
-from pietto._project.model import (
-    ProjectSemanticResult,
-    build_empty_project_semantic_result,
-)
-from pietto._project.project_completed_semantics import (
-    ProjectConcreteCompletedSemanticResult,
-    build_project_completed_semantic_result,
-)
-from pietto.ast_nodes import QueryDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic.model import EffectiveNullability
 
 
 PROJECT_SOURCE = """shape AccountRow:
@@ -482,74 +463,6 @@ source rows: Row = postgres.table("rows")
 """
 
 
-@dataclass(frozen=True, slots=True)
-class _Built:
-    semantic: ProjectSemanticResult
-    completion: completion.ProjectCompletion
-    filters: tuple[row_filter.ProjectJoinedRowFilterSet, ...]
-    aggregations: tuple[aggregation.ProjectJoinedAggregationSet, ...]
-
-
-@pytest.fixture(scope="module")
-def built(tmp_path_factory: pytest.TempPathFactory) -> _Built:
-    semantic = slice7._semantic_project(
-        tmp_path_factory.mktemp("joined-grouping") / "project",
-        {"main.pietto": PROJECT_SOURCE},
-        reverse_creation=False,
-    )
-    completed = build_project_completed_semantic_result(semantic)
-    assert type(completed) is ProjectConcreteCompletedSemanticResult
-    aggregations = tuple(
-        tail.window_set.aggregation_set
-        for tail in completed.effective_outputs.current_tails
-    )
-    assert aggregations
-    expected = tuple(
-        owner
-        for owner in completed.completion.schedule
-        if type(owner.definition) is QueryDef and owner.definition.join_clauses
-    )
-    actual = tuple(
-        result.input_filter.entry.owner
-        for values in aggregations
-        for result in values.results
-    )
-    assert len(actual) == len(expected) and expected
-    assert all(
-        owner is retained for owner, retained in zip(actual, expected, strict=True)
-    )
-    return _Built(
-        semantic=completed.semantic_result,
-        completion=completed.completion,
-        filters=tuple(values.filter_set for values in aggregations),
-        aggregations=aggregations,
-    )
-
-
-def _result(
-    built: _Built,
-    name: str,
-) -> aggregation.ProjectJoinedAggregationResult:
-    matches = tuple(
-        result
-        for values in built.aggregations
-        for result in values.results
-        if result.input_filter.entry.owner.identity.declared_name == name
-    )
-    assert len(matches) == 1
-    return matches[0]
-
-
-def _error_codes(
-    result: aggregation.ProjectJoinedAggregationResult,
-) -> tuple[str, ...]:
-    return tuple(
-        diagnostic.code
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    )
-
-
 @pytest.fixture(scope="module")
 def by_query(
     tmp_path_factory: pytest.TempPathFactory,
@@ -653,17 +566,6 @@ def test_unknown_ambiguous_and_computed_group_keys_fail_closed(
     assert by_query[name] == [expected]
 
 
-def _field_key(key: object) -> aggregation.ProjectJoinedGroupKeyOccurrence:
-    assert type(key) is aggregation.ProjectJoinedGroupKeyOccurrence
-    return key
-
-
-def _protection_root(
-    protection: aggregation.ProjectJoinedGroupProtection,
-) -> tuple[object, object]:
-    return protection.input_properties, protection.introduction_use
-
-
 def test_computed_key_records_both_join_sides_and_seeds_no_protection(
     by_query: dict[str, list[tuple[str, str]]], tmp_path: Path
 ) -> None:
@@ -710,33 +612,6 @@ def test_repeated_computed_key_is_one_duplicate_without_a_winner(
     ]
 
 
-def test_computed_key_evidence_rejects_forged_sides(built: _Built) -> None:
-    result = _result(built, "computed_both_sides_key")
-    assert type(result) is aggregation.ProjectConcreteJoinedAggregation
-    band = result.group_keys[0]
-    assert type(band) is aggregation.ProjectJoinedComputedGroupKeyOccurrence
-    with pytest.raises(ValueError, match="exact LET authority"):
-        replace(band, field_dependencies=band.field_dependencies[:1])
-    with pytest.raises(ValueError, match="complete exact key evidence"):
-        replace(result.group_protections[1], computed_keys=())
-    (linkage,) = result.grain_linkages
-    with pytest.raises(ValueError, match="exact source order"):
-        replace(result, grain_linkages=(replace(linkage, computed_key_factors=()),))
-    # The concrete stage re-derives every side's record from the keys: a
-    # dropped, reordered or re-membered record is refused, and so is a dropped
-    # proving record whose factors the linkage still seeds.
-    accounts_side, events_side = result.group_protections
-    for forged in (
-        (accounts_side,),
-        (events_side, accounts_side),
-        (replace(accounts_side, computed_keys=()), events_side),
-    ):
-        with pytest.raises(ValueError, match="cover every group key"):
-            replace(result, group_protections=forged)
-    with pytest.raises(ValueError, match="exact source order"):
-        replace(result, group_protections=(events_side,))
-
-
 def test_extrema_over_a_joined_let_value_read_its_exact_join_sides(
     by_query: dict[str, list[tuple[str, str]]], tmp_path: Path
 ) -> None:
@@ -762,15 +637,6 @@ def test_extrema_over_a_joined_let_value_need_no_fanout_proof(
         "extremum_fanout_constant",
     ):
         assert by_query[name] == [], name
-
-
-def _source_position(text: str) -> tuple[int, int]:
-    (line,) = (
-        number
-        for number, value in enumerate(PROJECT_SOURCE.splitlines(), start=1)
-        if text in value
-    )
-    return line, PROJECT_SOURCE.splitlines()[line - 1].index(text) + 1
 
 
 def test_extrema_over_a_field_free_joined_let_value_link_no_side(
@@ -1383,8 +1249,6 @@ relationship payment_order(payments: Payment, orders: Order):
 _RIGHT_C = "    from orders\n    let c = customers\n    right join c on order_customer(orders, c)\n"
 _CROSS_R = "    let r = regions\n    cross join r\n"
 _BY_ORDER = "    group by orders.id\n    select:\n        oid = orders.id\n"
-_BY_PAYMENT = "    group by payments.id\n    select:\n        pid = payments.id\n"
-_RIGHT_O = "    from payments\n    let o = orders\n    right join o on payment_order(payments, o)\n"
 
 
 # Refused shapes (0.1.4 accepted them) with the JOINs and the group-key binding
@@ -2797,56 +2661,6 @@ def test_a_let_renaming_a_field_selects_that_field_group_key(tmp_path: Path) -> 
     ]
 
 
-def test_collection_preserves_exact_current_tail_order_and_base_ledger(
-    built: _Built,
-) -> None:
-    entries_before = built.completion.entries
-    assert len(built.aggregations) == len(built.filters) and built.aggregations
-    for aggregations, filters in zip(built.aggregations, built.filters, strict=True):
-        assert aggregations.filter_set is filters
-        assert filters.completion is built.completion
-        current = filters.current_semantics
-        assert current is not None
-        owner = current.namespaces.binding_environment.ledger.owner
-        expected = tuple(entry for entry in entries_before if entry.owner is owner)
-        assert len(expected) == 1
-        assert tuple(result.entry for result in filters.results) == expected
-        assert len(aggregations.results) == len(filters.results) and filters.results
-        assert all(
-            result.input_filter is input_filter
-            for result, input_filter in zip(
-                aggregations.results, filters.results, strict=True
-            )
-        )
-        assert all(
-            input_filter.current_semantics is current
-            and input_filter.joined_semantics is current
-            for input_filter in filters.results
-        )
-        with pytest.raises(ValueError, match="exact Slice-8 membership"):
-            aggregation.build_project_joined_aggregation(
-                filters, replace(filters.results[0])
-            )
-    assert built.completion.entries is entries_before
-
-
-def test_evidence_carriers_reject_forged_protection_grain_pair_and_output(
-    built: _Built,
-) -> None:
-    absorbed = _result(built, "fanout_absorbed")
-    chasm = _result(built, "ambiguous_chasm")
-    assert type(absorbed) is aggregation.ProjectConcreteJoinedAggregation
-    assert type(chasm) is aggregation.ProjectNonConcreteJoinedAggregation
-    with pytest.raises(ValueError, match="proven STRICT key"):
-        replace(absorbed.group_protections[0], protected_factors=())
-    with pytest.raises(ValueError, match="exact Phase-62 roots"):
-        replace(absorbed.grain_linkages[0], argument_factors=())
-    with pytest.raises(ValueError, match="replay exact grain evidence"):
-        replace(chasm.pair_linkages[0], chasm_candidates=())
-    with pytest.raises(ValueError, match="selected occurrence"):
-        replace(absorbed.stage_outputs[0], output_name="forged")
-
-
 def _single_input_errors(body: str) -> tuple[str, ...]:
     return tuple(
         diagnostic.code
@@ -2951,27 +2765,29 @@ def test_join_free_semantic_decisions_and_diagnostics_remain_compatible(
 def test_unknown_join_grain_with_an_aggregate_issue_reports_the_issue(
     tmp_path: Path,
 ) -> None:
-    from _pietto_project_join import _completed
-
-    result = _completed(
-        tmp_path,
-        "shape Customer:\n"
-        "    id: Int\n"
-        "    score: Int\n"
-        'source customers: Customer = postgres.table("customers")\n'
-        "query scores:\n"
-        "    from customers\n"
-        "    select:\n"
-        "        score\n"
-        "query q:\n"
-        "    from generate_series(1, 5, 1) as gs\n"
-        "    let j0 = scores\n"
-        "    cross join j0\n"
-        "    group by:\n"
-        "        j0.score\n"
-        "    select:\n"
-        "        a1 = min(j0.score)\n"
-        "        a2 = max(j0.id)\n",
+    result = _project_check(
+        project(
+            tmp_path,
+            {
+                "main.pietto": "shape Customer:\n"
+                "    id: Int\n"
+                "    score: Int\n"
+                'source customers: Customer = postgres.table("customers")\n'
+                "query scores:\n"
+                "    from customers\n"
+                "    select:\n"
+                "        score\n"
+                "query q:\n"
+                "    from generate_series(1, 5, 1) as gs\n"
+                "    let j0 = scores\n"
+                "    cross join j0\n"
+                "    group by:\n"
+                "        j0.score\n"
+                "    select:\n"
+                "        a1 = min(j0.score)\n"
+                "        a2 = max(j0.id)\n"
+            },
+        )
     )
 
     assert [
@@ -3059,25 +2875,6 @@ def test_composed_where_and_let_depth_does_not_stack(
     )
 
 
-def test_null_proof_visits_only_demanded_operands_in_order() -> None:
-    source = "query q:\n    from input\n    where (a is None) and (b in ()) and (c or c)\n    select x\n"
-    program = parse_source(source)
-    assert program.ast is not None and not program.diagnostics
-    query = next(item for item in program.ast.definitions if isinstance(item, QueryDef))
-    assert query.where_clause is not None
-    visits = []
-
-    def leaf(expression):
-        visits.append(expression.name)
-        return frozenset(("null", "value")), None
-
-    values = aggregation.written_values(query.where_clause.expression, leaf)
-    # `a is None` reads whether `a` may be None; an empty list never reads
-    # its value, and `in ()` is FALSE, so the whole condition is never TRUE.
-    assert aggregation.never_true(values)
-    assert visits == ["a", "c", "c"]
-
-
 @pytest.mark.parametrize("filtered", (False, True))
 def test_inverse_relationship_requires_the_same_unfiltered_source_domain(
     tmp_path: Path, filtered: bool
@@ -3129,31 +2926,6 @@ def test_later_outer_join_invalidates_equality_non_null_group_key(
             + "result (an aggregate may read rows repeated by JOIN c; read no row that JOIN c3 keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)",
         )
     ]
-
-
-def test_null_argument_does_not_visit_a_where_let(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    original = aggregation._namespace_leaf
-    visits = []
-
-    def namespace(*args, **kwargs):
-        answer = original(*args, **kwargs)
-
-        def leaf(expression):
-            if getattr(expression, "name", None) == "w":
-                visits.append(expression)
-            return answer(expression)
-
-        return leaf
-
-    monkeypatch.setattr(aggregation, "_namespace_leaf", namespace)
-    repeated = " and ".join(["orders.amount > 0"] * 300)
-    source = _NULLING_HEADER + "query result:\n" + _RIGHT_C
-    source += f"    let w = {repeated}\n    where w\n"
-    source += "    select:\n        n = count(orders.id)\n"
-    assert _fanout_check(tmp_path, "skipped", source) == []
-    assert visits == []
 
 
 _COMPOSITE_REVERSE_SOURCE = """shape Payment:
@@ -3281,58 +3053,6 @@ def test_nullable_holder_key_never_seeds_an_unrelated_unbounded_join(
             + "scope_unbounded_right (an aggregate may read rows repeated by JOIN p; match a unique key of c in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)",
         )
     ]
-
-
-def test_modern_predicate_reverse_proof_uses_whole_accumulated_left_key(
-    tmp_path: Path,
-) -> None:
-    from _pietto_project_join import _completed
-    from pietto._project.project_current_joins import (
-        ProjectCurrentBinaryJoin,
-        current_forward_at_most_one,
-    )
-
-    source = """shape Row:
-    id: Int
-    tenant: Int
-    row_key = unique(id, tenant)
-shape Many:
-    id: Int
-source lhs: Row = postgres.table("lhs")
-source rhs: Row = postgres.table("rhs")
-source events: Many = postgres.table("events")
-relationship SameId(a: Row, b: Row):
-    a.id == b.id
-relationship SameTenant(a: Row, b: Row):
-    a.tenant == b.tenant
-query result:
-    from lhs
-    let e = events
-    left join e on lhs.id == e.id
-    let r = rhs
-    left join r on SameId(lhs, r) and SameTenant(lhs, r)
-    select:
-        id = lhs.id
-        matched = r.id
-"""
-    completed = _completed(tmp_path, source)
-    assert completed.ok, completed.diagnostics
-    regions = tuple(
-        region
-        for region in completed.effective_outputs.current_regions
-        if region.ledger.owner.identity.declared_name == "result"
-    )
-    assert len(regions) == 1
-    first, second = regions[0].joins
-    assert isinstance(first, ProjectCurrentBinaryJoin)
-    assert isinstance(second, ProjectCurrentBinaryJoin)
-    assert current_forward_at_most_one(second.condition)
-    assert any(
-        match.binding is second.condition.ledger.bindings[0]
-        for match in second.condition.key_matches
-    )
-    assert first.properties.relational.keys == ()
-    assert second.properties.relational.keys == ()
 
 
 @pytest.mark.parametrize("prior_join", (False, True))
@@ -3935,49 +3655,6 @@ def test_an_on_equality_proves_only_the_keys_a_project_can_match(
             )
         ]
     )
-
-
-def test_an_on_matches_the_key_of_the_materialized_input(tmp_path: Path) -> None:
-    """An `on` matches the key of a query that its region materializes, read
-    from the very properties the region holds (PL.61 (1)); pre-match inputs
-    refuse materialized properties that are not their bindings'."""
-
-    root = tmp_path / "materialized"
-    root.mkdir()
-    (root / "pietto.toml").write_text(
-        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
-    )
-    (root / "main.pietto").write_text(
-        _PRODUCED_KEY.format(
-            producer="    from orders\n    let z = id\n    select:\n        k = z\n"
-        ),
-        encoding="utf-8",
-    )
-    completed = build_project_completed_semantic_result(
-        build_empty_project_semantic_result(check_project_parse_only(root))
-    )
-    assert type(completed) is ProjectConcreteCompletedSemanticResult
-    (region,) = (
-        region
-        for region in completed.effective_outputs.current_regions
-        if region.ledger.owner.identity.declared_name == "p"
-    )
-    (condition,) = region.operative
-    scope = region.input_scope
-    assert scope is not None
-    # `m.k == customers.id` matches the key of each input.
-    assert [(match.binding, match.properties) for match in condition.key_matches] == [
-        (item.binding, properties)
-        for item, properties in zip(scope.bindings, region.input_properties)
-    ]
-    for materialized in (
-        tuple(reversed(region.input_properties)),
-        region.input_properties[:1],
-    ):
-        with pytest.raises(ValueError, match="(foreign|every scope binding)"):
-            ProjectCurrentPreMatchInputs(
-                scope=scope, use=condition.use, materialized=materialized
-            )
 
 
 _FANOUT_PARITY = """shape Order:
@@ -6564,156 +6241,6 @@ def test_a_full_join_match_already_in_on_names_only_the_other_remedies(
             f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause})",
         )
     ]
-
-
-@pytest.mark.parametrize("kind", ("inner", "left", "right", "full"))
-@pytest.mark.parametrize("empty", (False, True))
-def test_joined_composition_preserves_every_real_leaf_and_outer_type(
-    tmp_path: Path,
-    kind: str,
-    empty: bool,
-) -> None:
-    where = "    where False\n" if empty else ""
-    source = (
-        PROJECT_SOURCE.split("query absent_stage:")[0]
-        + f"""query composed:
-    from accounts
-    let event = events
-    {kind} join event on account_events(accounts, event)
-    let bucket = abs(accounts.id)
-{where}    group by:
-        accounts.id
-        event.id
-        bucket
-    select:
-        shifted = bucket + 1
-        total = coalesce(sum(event.metric), 0)
-        repeated = coalesce(sum(event.metric), 0) + coalesce(sum(event.metric), 0)
-        ratio = sum(event.metric) * 100 / count()
-        literal = 7
-        direct = count()
-        both = coalesce(sum(accounts.metric), 0) + coalesce(sum(event.metric), 0)
-    having:
-        total >= 0
-    order by total
-"""
-    )
-    semantic = slice7._semantic_project(
-        tmp_path / "project", {"main.pietto": source}, reverse_creation=False
-    )
-    completed = build_project_completed_semantic_result(semantic)
-    assert type(completed) is ProjectConcreteCompletedSemanticResult
-    result = next(
-        result
-        for tail in completed.effective_outputs.current_tails
-        for result in tail.window_set.aggregation_set.results
-    )
-    assert type(result) is aggregation.ProjectConcreteJoinedAggregation, (
-        result.diagnostics
-    )
-    assert len(result.aggregates) == 8
-    assert len(result.grain_linkages) == 8
-    assert len(result.pair_linkages) == 28
-    assert tuple(link.aggregate for link in result.grain_linkages) == result.aggregates
-    assert (
-        tuple(
-            leaf
-            for output in result.stage_outputs
-            for leaf in (
-                (output.aggregate,)
-                if output.aggregate is not None
-                else output.composition_aggregates
-            )
-        )
-        == result.aggregates
-    )
-    total = result.stage_outputs[1]
-    assert total.value_type.nullability is EffectiveNullability.NON_NULL
-    assert (
-        total.composition_aggregates[0].result_value_type.nullability
-        is EffectiveNullability.NULLABLE
-    )
-    repeated = result.stage_outputs[2]
-    assert len(repeated.composition_aggregates) == 2
-    left, right = repeated.composition_aggregates
-    assert left.call is not right.call and left.item is right.item
-    assert (
-        left.field_dependencies[0].field_semantics
-        is right.field_dependencies[0].field_semantics
-    )
-    assert len(result.stage_outputs[0].composition_group_keys) == 1
-    assert result.stage_outputs[4].composition_aggregates == ()
-    assert result.satisfying is not None
-    reference = result.satisfying.references[0]
-    assert type(reference) is aggregation.ProjectJoinedSatisfyingOutputReference
-    assert reference.output is total
-    with pytest.raises(ValueError, match="complete exact"):
-        replace(repeated, composition_aggregates=repeated.composition_aggregates[:1])
-    with pytest.raises(ValueError, match="exact source order"):
-        replace(result, aggregates=result.aggregates[:-1])
-    with pytest.raises(ValueError, match="exact source order"):
-        replace(result, stage_outputs=result.stage_outputs[:-2])
-
-    for omitted in (0, 4):
-        outputs = tuple(
-            output
-            for index, output in enumerate(result.stage_outputs)
-            if index != omitted
-        )
-        with pytest.raises(ValueError, match="exact source order"):
-            replace(
-                result,
-                stage_outputs=outputs,
-                post_aggregate=replace(result.post_aggregate, outputs=outputs),
-            )
-    assert total.composition is not None
-    leaf = total.composition.leaves[0]
-    original_arguments = dict(leaf.argument_value_types)
-    argument = leaf.call.arguments[0]
-    forged_argument_maps = (
-        {**original_arguments, argument: replace(original_arguments[argument])},
-        {**original_arguments, total.item.expression: total.value_type},
-    )
-    for arguments in forged_argument_maps:
-        forged_leaf = replace(leaf, argument_value_types=arguments)
-        with pytest.raises(ValueError, match="complete exact"):
-            replace(
-                total, composition=replace(total.composition, leaves=(forged_leaf,))
-            )
-    for output in (total, result.stage_outputs[0], result.stage_outputs[4]):
-        assert output.composition is not None
-        values = dict(output.composition.expression_value_types)
-        false_type = replace(
-            output.value_type, nullability=EffectiveNullability.NULLABLE
-        )
-        with pytest.raises(ValueError, match="independently inferred"):
-            replace(
-                output,
-                value_type=false_type,
-                composition=replace(
-                    output.composition,
-                    expression_value_types={
-                        **values,
-                        output.item.expression: false_type,
-                    },
-                ),
-            )
-        with pytest.raises(ValueError, match="independently inferred"):
-            replace(
-                output,
-                composition=replace(
-                    output.composition,
-                    expression_value_types={
-                        **values,
-                        leaf.call.arguments[0]: leaf.result_value_type,
-                    },
-                ),
-            )
-    both = result.stage_outputs[6].composition_aggregates
-    assert (
-        both[0].field_dependencies[0].field_semantics
-        is not both[1].field_dependencies[0].field_semantics
-    )
 
 
 @pytest.mark.parametrize(

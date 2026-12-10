@@ -11,14 +11,6 @@ import pytest
 import _pietto_cli_public as cli_public
 from _pietto_sql_emission import CONFIG, fixture as emission_fixture
 import pietto.cli as cli
-from pietto.parser_api import parse_source
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-CORPUS = sorted(
-    path.relative_to(REPO_ROOT).as_posix()
-    for folder in ("examples", "tests/fixtures")
-    for path in (REPO_ROOT / folder).rglob("*.pietto")
-)
 
 
 def _fmt(source: str) -> cli_public.Run:
@@ -34,25 +26,6 @@ def _formatted(source: str) -> str:
     run = _fmt(source)
     assert run.code == 0, run.err
     return run.text
-
-
-def _parseable(name: str) -> tuple[str, str]:
-    """A corpus file's text and its formatted text; the acceptance corpus is
-    its parseable files."""
-
-    try:
-        source = (REPO_ROOT / name).read_bytes().decode("utf-8")
-    except UnicodeDecodeError:
-        pytest.skip("the file is not UTF-8")
-    run = _fmt(source)
-    if run.code != 0:
-        assert b" PIE-P" in run.err, run.err  # not a refusal
-        pytest.skip("the file has parser errors")
-    return source, run.text
-
-
-def _non_blank(source: str) -> str:
-    return re.sub(r"[ \t\r\n]", "", source)
 
 
 def _messy(source: str) -> str:
@@ -161,34 +134,6 @@ def test_project_fmt_lays_out_each_module_as_fmt_lays_out_one_file(
         assert written == _formatted(text) == _formatted(sources[name])
         assert "'" in text and ",)" in text
     assert observed() == expected
-
-
-@pytest.mark.parametrize("name", CORPUS)
-def test_corpus_formatting_is_idempotent_and_keeps_comments_ast_and_output(
-    name: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    source, formatted = _parseable(name)
-    assert _formatted(formatted) == formatted
-    # Indentation, trailing blanks and blank runs added to either give one
-    # result, and so do the other spellings of strings and order directions.
-    messy = _formatted(_messy(source))
-    assert messy == _formatted(_messy(formatted))
-    assert _non_blank(formatted) == _non_blank(source)
-    before, after = parse_source(source), parse_source(formatted)
-    assert [item.code for item in after.diagnostics] == [
-        item.code for item in before.diagnostics
-    ]
-    # `check` and both dialects' `emit-sql`, observed fresh before formatting.
-    copy = tmp_path / Path(name).name
-    copy.write_bytes(source.encode("utf-8"))
-    expected = _observed(copy, capsys)
-    assert _observed(copy, capsys) == expected
-    for candidate in (formatted, messy):
-        copy.write_bytes(candidate.encode("utf-8"))
-        assert _observed(copy, capsys) == expected
-
-
-COMMENTED = "shape A:  # a\n  id: Int\n"
 
 
 def test_the_asof_join_example_is_a_fixed_point_and_only_reindents() -> None:

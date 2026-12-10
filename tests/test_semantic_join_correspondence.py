@@ -11,17 +11,6 @@ from _pietto_semantic_check import check
 from _pietto_sql_emission import _declared_source, fixture as emission_fixture
 from pietto import cli
 from pietto.parser_api import parse_source
-from dataclasses import replace
-from _pietto_project_join import _parsed
-from pietto._project.model import build_empty_project_semantic_result
-from pietto._project.project_row_keys import (
-    ProjectExactRowOutputConstraintScope,
-    ProjectRelationshipConstraintScopeKind,
-)
-from pietto._project.project_row_keys import (
-    ProjectRowUniquenessEvidence,
-    build_project_row_keys,
-)
 
 _INVALID_EQUALITY = "Invalid operands for operator ==: expected comparable operands"
 
@@ -675,26 +664,3 @@ def test_bounded_predicate_checks_the_final_comparison_and_every_match_occurrenc
         # The declaration's error first, in a project as in a single file.
         expected = (tail, _failed_call(source)) if used else (tail,)
     assert _checked_both_ways(tmp_path, source) == (expected, expected)
-
-
-def test_source_unique_scope_rejects_nonunconditional_kind(tmp_path: Path) -> None:
-    parsed = _parsed(
-        tmp_path,
-        """shape Row:
-    id: Int
-    row_key = unique(id)
-source rows: Row = postgres.table("rows")
-""",
-    )
-    assert parsed.ok, parsed.diagnostics
-    semantic = build_empty_project_semantic_result(parsed)
-    keys = build_project_row_keys(semantic)
-    (evidence,) = keys.subjects
-    assert type(evidence) is ProjectRowUniquenessEvidence
-    assert len(evidence.determinants) == 1
-    scope = evidence.scope
-    assert type(scope) is ProjectExactRowOutputConstraintScope
-    assert scope.owner == evidence.identity.source
-    assert scope.relation is evidence.source_semantic
-    with pytest.raises(ValueError, match="only exact-row-output"):
-        replace(scope, kind=ProjectRelationshipConstraintScopeKind.UNDER_PREDICATE)

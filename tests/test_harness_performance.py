@@ -399,7 +399,21 @@ def test_a_profiled_node_runs_alone_and_measures_its_own_work(tmp_path: Path) ->
 
     # The child ran the installed package, the one this process imports.
     assert Path(result["product"]) == Path(pietto.__file__).resolve().parent
-    assert result["top_level_calls"] == 2  # the extension's own work is not counted
+    # The two parses are the top-level calls; the extension's parse that each
+    # runs is called by the glue, so it is product work, not another input.
+    assert result["top_level_calls"] == 2
+    native = [
+        entry
+        for entry in result["most_called"]
+        if entry["function"] == "<built-in method pietto._native.parse_source>"
+    ]
+    assert native == [
+        {
+            "function": "<built-in method pietto._native.parse_source>",
+            "calls": 2,
+            "per_top_level_call": 1.0,
+        }
+    ]
     entries = pstats.Stats(str(stats)).stats  # type: ignore[attr-defined]
     parses = [
         values[1]
