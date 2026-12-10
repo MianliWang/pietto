@@ -50,19 +50,6 @@ CASES = (
 )
 
 
-def build(directory, target, case, variant):
-    item = emission.fixture(target, case, variant)
-    checked, outcome = emission.build_case(
-        directory,
-        item["source"],
-        item["contract"],
-        item.get("policy", "preserve_literals"),
-    )
-    assert checked.verified
-    assert outcome.status == emission.expected_status(case, variant, target)
-    return outcome
-
-
 def expected(target, case, variant):
     """Read independent fixture semantics, never proposed output facts or PASS."""
     import _pietto_target_conformance_cases as oracle
@@ -111,63 +98,8 @@ def seven_rows(target, precision=39) -> tuple[tuple[Any, ...], ...]:
     return (*map(tuple, rows), tuple(rows[0]), (None,) * 9)
 
 
-def seven_artifact(directory, target, *, precision=39, state="values"):
-    import json
-    import _pietto_results_product as product
-    from pietto._project.project_scalar_meaning import acquire_scalar_meaning
-    from pietto._project.project_sql_emission import emit_project_sql
-
-    source = product.temporal_source(target, mixed=True, all_nullable=True)
-    contract = json.loads(product.temporal_input(target, mixed=True, all_nullable=True))
-    contract["sources"][0]["relation"]["name"] = (
-        "p68seven" + str(precision) + "_" + state
-    )
-    contract["environment"].append(
-        dict(
-            key="identifier_case",
-            scope="statement",
-            value="quoted_exact"
-            if target == "postgres"
-            else "lower_case_table_names=0",
-        )
-    )
-    if precision == 65:
-        source = source.replace("Decimal(39, 4)", "Decimal(65, 30)")
-        for part in ("storage", "domain"):
-            contract["sources"][0]["fields"][8]["representation"][part].update(
-                precision=65, scale=30
-            )
-    checked = product.build_neutral(directory, {"main.pietto": source})
-    meaning = acquire_scalar_meaning(checked)
-    outcome = emit_project_sql(
-        checked, json.dumps(contract).encode(), scalar_meaning=meaning
-    )
-    assert outcome.status == "VERIFIED", (outcome.cli_errors, outcome.blockers)
-    return outcome.artifact
-
-
 # -- S10 nested rows (D71.11): pg_column_arrays_v1 from a real PostgreSQL Collect
 
-LOW, HIGH = -(2**63), 2**63 - 1
-QUOTED = ',{}"\\'
-# The `rows` table above is read by `id` only: 0, 2, 5, 5 and -1.
-KIDS_TABLE = (
-    'CREATE TABLE "kids"(parent BIGINT NOT NULL,seq BIGINT NOT NULL,'
-    "i BIGINT NOT NULL,b BOOLEAN,t TEXT,w4 INTEGER NOT NULL,w2 SMALLINT)"
-)
-# (parent, seq, i, b, t, w4, w2): a duplicate child row; an all-NULL nullable
-# child; Int64 and Int32/Int16 limits; quoting characters, the empty and the
-# 'NULL' string, a multibyte one; a tie on seq 2; a kid without a parent row.
-KIDS = (
-    (0, 1, 7, True, "a", 7, 7),
-    (0, 2, 7, True, "a", 7, 7),
-    (2, 1, 5, None, None, 5, None),
-    (5, 1, LOW, False, QUOTED, -(2**31), -(2**15)),
-    (5, 2, HIGH, True, "", 2**31 - 1, 2**15 - 1),
-    (5, 2, 0, False, "NULL", 0, None),
-    (5, 3, 4, False, "é", 4, 4),
-    (99, 1, 1, True, "x", 1, 1),
-)
 IBT = (("i", "Int8", False), ("b", "Bool", True), ("t", "Text", True))
 WIDTHS = (("w4", "Int4", False), ("w2", "Int2", True))
 # name: (children, collected options, physical description, Arrow fields).
@@ -199,40 +131,6 @@ NESTED_FIELDS = {
 }
 
 
-def nested_expected(name):
-    """Independent literal oracle: each parent row's children as tie groups
-    (in seq order; the order inside one seq is not promised), parent rows as
-    a multiset, plus the parent order a parent ORDER BY fixes."""
-    labels = ("w4", "w2") if name == "widths" else ("i", "b", "t")
-    columns = (5, 6) if name == "widths" else (2, 3, 4)
-
-    def groups(kids):
-        result: list[list[dict[str, Any]]] = []
-        for seq in sorted({kid[1] for kid in kids}):
-            result.append(
-                [
-                    dict(zip(labels, (kid[c] for c in columns), strict=True))
-                    for kid in kids
-                    if kid[1] == seq
-                ]
-            )
-        return result
-
-    parents = (5, 5, 2, 0) if name == "ordered" else (0, 2, 5, 5, -1)
-    kids = KIDS
-    if name == "no_parents":
-        parents = tuple(parent for parent in parents if parent > 100)
-    elif name == "all_empty":
-        kids = tuple(kid for kid in KIDS if kid[1] > 9)
-    return [
-        [
-            parent,
-            groups(kids if name == "closed" else [k for k in kids if k[0] == parent]),
-        ]
-        for parent in parents
-    ]
-
-
 # -- S11 (D71.11): real zero parent rows and an all-[] result; the S11 steps
 # run on the C exports of each nested result (`_pietto_results_nested_interop`).
 
@@ -241,13 +139,3 @@ NESTED_SHAPES["all_empty"] = (IBT, {"kid_where": "kids.seq > 9"})
 for _name in ("no_parents", "all_empty"):
     NESTED_DESCRIPTIONS[_name] = IBT_DESCRIPTION
     NESTED_FIELDS[_name] = IBT_FIELDS
-
-
-def nested_interop_expected(name, batch_rows):
-    """The S11 facts of a nested result, with child rows from the literal oracle."""
-    import _pietto_results_nested_interop as interop
-
-    return interop.steps(
-        batch_rows,
-        sum(len(group) for _, groups in nested_expected(name) for group in groups),
-    )

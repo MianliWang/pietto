@@ -86,11 +86,9 @@ ADD_MONTHS_BODY = """    from rows
 """
 
 
-def test_mysql_project_sql_refuses_add_months(tmp_path, monkeypatch):
+def test_mysql_project_sql_refuses_add_months(tmp_path):
     """MySQL project SQL refuses `add_months` until a run of its own SQL
     admits it (D77.07); single-file MySQL SQL renders DATE_ADD."""
-    # shortcut: the world builder compiles through build_case; swap in its public twin until the helper's internal route goes.
-    monkeypatch.setattr(probe, "build_case", probe.compile_case)
     _, dated = probe.temporal_case(tmp_path, "mysql", ADD_MONTHS_BODY)
     assert public_blockers(dated) == [
         ("PIE-B1003", "scalar_call_signature_not_admitted", line, 9)
@@ -336,13 +334,12 @@ _LPAD_NOW_BLOCKERS = {
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("name", LPAD_NOW_REFUSALS)
 def test_mysql_project_lpad_and_now_outside_their_cells_stay_refused(
-    tmp_path, monkeypatch, name, target
+    tmp_path, name, target
 ):
     """Every other MySQL project `lpad` and `now()` keeps main's refusal,
     object for object, and so does a query that holds a cell beside another
     refused form (rule two, D77.37). PostgreSQL keeps main's outcome."""
     world, policy, body = LPAD_NOW_REFUSALS[name]
-    monkeypatch.setattr(probe, "build_case", probe.compile_case)
     _, data = probe.lpad_now_world(tmp_path, world, target, body, policy)
     document = json.loads(data)
     assert [

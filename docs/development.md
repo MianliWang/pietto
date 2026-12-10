@@ -513,9 +513,8 @@ through Gate 2 and natural CI.
 
 Reuse observations and compatible preparation under explicit input/lifetime
 boundaries; rerun independent assertions. Existing owners come first:
-`tests/_pietto_repo_facts.py` for process-local immutable source observations,
-and the existing differential acquisition owner for compatible run-owned process
-cells. Session scope is per worker; it does not establish cross-worker sharing.
+`tests/_pietto_repo_facts.py` for process-local immutable source observations.
+Session scope is per worker; it does not establish cross-worker sharing.
 
 1. During a Slice, reuse an existing owner when it fits. Briefly record each new
    exceptional acquisition's actual input, assurance purpose, freshness/isolation,
@@ -966,6 +965,8 @@ origins under `phase66_module_import_origins`: the schema from the cell's source
 helpers from beside the cell's batch child. Six
 requests are added per available interpreter and no cells; the target denominator is
 unchanged and no private document enters a receipt.
+Both helpers and the registry's `phase66` family retired with the compiler-differential
+family at the native switch (`0.2.4`).
 
 The [Slice15 conformance contract](spec/phase66-slice15-expanded-target-differential-metamorphic-conformance-v1.md)
 adds the target case `M_metamorphic_composition` and `cases.check_relations`, which checks
@@ -1204,7 +1205,8 @@ general-runtime-1/2/3/4/5/loadfile（general-runtime/default 拆成五份，拆�
 新ordinary自动纳入实际U。添加测试时说明扩展的assurance、预计资源影响及正负检查，不要求精确秒数。
 
 coverage v2保存resolved descriptor table/indices与policy身份，独立于health v1；旧coverage v1只属历史。
-managed canonical store的真实production与preparation被被动观察，synthetic stores与memo reads不算重复。
+managed canonical store与它的passive observer随compiler-differential族在`0.2.4`退役，现在没有测试产生managed
+production；owner shard至多一个独立cell manifest且production等于它，synthetic stores与memo reads不算重复。
 health通过required报告与GitHub Job Summary进入正常CI；最终aggregate只读获取current runtime summaries
 和bounded main history，artifact字节按ID/size/digest/context验证。只有此job有actions:read，无写权限。
 health不足历史可为INSUFFICIENT_EVIDENCE；slow正确结果不失败，不自动调参、改配置、retry或省略测试。

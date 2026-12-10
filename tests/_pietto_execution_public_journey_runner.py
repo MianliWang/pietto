@@ -109,33 +109,6 @@ def _failure_label(value: Any) -> str | None:
     return name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) else None
 
 
-def _observe_r2_bridges(jobs: Any, observed: list[dict[str, Any]]) -> dict[str, Any]:
-    originals = {}
-    for name in ("capture_recoverable", "recover_recoverable"):
-        original = getattr(jobs, name)
-        originals[name] = original
-
-        def wrapped(*arguments, _name=name, _original=original, **keywords):
-            state, pending = _original(*arguments, **keywords)
-            observed.append(
-                {
-                    "bridge": _name,
-                    "terminal": state.terminal,
-                    "settlement": state.settlement,
-                    "failure": _failure_label(state.failure),
-                }
-            )
-            return state, pending
-
-        setattr(jobs, name, wrapped)
-    return originals
-
-
-def _restore_r2_bridges(jobs: Any, originals: dict[str, Any]) -> None:
-    for name, original in originals.items():
-        setattr(jobs, name, original)
-
-
 def _postgres_inputs(
     execution: Any,
     journey: Any,
@@ -389,85 +362,6 @@ def main(snapshot: str, evidence: str) -> int:
             return 1
 
 
-def diagnostic_main(snapshot: str, evidence: str) -> int:
-    """Observe one PostgreSQL R2 capture bridge without qualifying a candidate."""
-    snapshot_root, evidence_root = Path(snapshot), Path(evidence)
-    evidence_root.mkdir(mode=0o700, parents=True, exist_ok=False)
-    sys.path.insert(0, str(snapshot_root / "tests"))
-    import _pietto_execution_jobs_probe as workspace_probe
-    import _pietto_target_conformance_resources as resources_module
-    import pietto.execution as execution
-    from pietto._project import project_public_jobs as jobs
-
-    report: dict[str, Any] = {
-        "format": "pietto.s18-public-journey-diagnostic.v1",
-        "snapshot": str(snapshot_root),
-        "status": "STARTED",
-        "bridges": [],
-    }
-    postgres = None
-    originals = None
-    try:
-        if not workspace_probe.qualified(evidence_root):
-            report["status"] = "UNQUALIFIED_STORAGE"
-            return 2
-        pins = json.loads(
-            (snapshot_root / "tests/phase66_target_pins.json").read_text()
-        )
-        resource_root = evidence_root / "resources"
-        resource_root.mkdir(mode=0o700)
-        postgres = resources_module.Resources(
-            "postgres", pins["targets"]["postgres"], resource_root
-        )
-        postgres.acquire()
-        from _pietto_execution_recovery_cases import (
-            live_r2,
-            prefix_limits,
-            setup_target,
-            target_inputs,
-        )
-
-        fixture = live_r2(
-            evidence_root / "r2-project", setup_target(postgres), target="postgres"
-        )
-        access, premise = target_inputs(postgres)
-        workspace = _workspace(execution, evidence_root / "r2-workspace")
-        originals = _observe_r2_bridges(jobs, report["bridges"])
-        reply = execution.save_recoverable(
-            workspace,
-            fixture.query,
-            source_requirements=fixture.source_requirements,
-            operation=execution.new_operation(),
-            route="postgres_rows",
-            access=access,
-            premise=premise,
-            limits=prefix_limits(),
-            values=fixture.values,
-        )
-        report.update(
-            status="OBSERVED",
-            reply={
-                "terminal": reply.terminal,
-                "settlement": reply.settlement,
-                "has_cleanup": reply.cleanup is not None,
-            },
-        )
-        return 0
-    except Exception as error:
-        report.update(
-            status="FAILED",
-            error={"type": type(error).__name__, "reason": _failure_label(str(error))},
-        )
-        return 1
-    finally:
-        if originals is not None:
-            _restore_r2_bridges(jobs, originals)
-        report["cleanup"] = (
-            "not_started" if postgres is None else postgres.cleanup()["status"]
-        )
-        _write(evidence_root / "report.json", report)
-
-
 def _measurement_status(sample: dict[str, Any]) -> str:
     required = (
         "container_cpu_percent",
@@ -567,8 +461,6 @@ def measurement_main(snapshot: str, evidence: str) -> int:
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "diagnostic":
-        raise SystemExit(diagnostic_main(sys.argv[2], sys.argv[3]))
     if sys.argv[1] == "measure":
         raise SystemExit(measurement_main(sys.argv[2], sys.argv[3]))
     raise SystemExit(main(sys.argv[1], sys.argv[2]))

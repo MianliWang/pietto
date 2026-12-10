@@ -26,7 +26,7 @@ v1只作历史，不允许宽松fallback。coverage仍≤8MiB，所有旧semanti
 
 | shard | requirement | scheduler |
 | --- | --- | --- |
-| shared-acquisition | compiler-differential cohort／named group | loadfile |
+| shared-acquisition | conformance family／named group | loadfile |
 | general-runtime-1 | general-runtime / default 的一份（拆法见下段） | loadfile |
 | general-runtime-2 | general-runtime / default 的一份（拆法见下段） | loadfile |
 | general-runtime-3 | general-runtime / default 的一份（拆法见下段） | loadfile |
@@ -132,9 +132,12 @@ L3起拓扑仍为6，job数不变：重的差分测试随L3进入，四个`Nativ
 
 同primary/runtime-domain、assurance purpose、group、child interpreter/seed/mode、input identity只允许
 一次canonical managed-store production，并且在approved shard。memo/重复读取不重复计数；另一个primary
-runtime及明确standalone/forward/reverse/native目的不是重复。只有acquisition()创建的run-owned store启用
-可选passive observer；synthetic unit stores不计数。原locks、rotation、返回值、exception与semantic bytes保留。
-所有worker必须提交完整observer状态；未观测是unknown，不是零。wheel/relocation可在jobs间重复并单独记成本。
+runtime及明确standalone/forward/reverse/native目的不是重复；synthetic unit stores不计数。owner shard
+至多有一个独立cell manifest，production必须等于它的cells，没有manifest就不得有production。所有worker
+必须提交完整observer状态；未观测是unknown，不是零。唯一的managed store（差分helper以`acquisition()`
+创建的run-owned store）与它的passive observer已随compiler-differential族在`0.2.4`退役：现在没有测试
+产生managed cell，observer事件恒为空，owner shard既无manifest也无production；上面的规则仍由
+`scripts/ci_workloads.py`执行，留给以后接入observer的族。
 
 ## advisory health、历史与信任
 
@@ -165,7 +168,7 @@ job elapsed、test elapsed、依赖关键路径、queue与job sum分开；当前
 新测试清单：ordinary或special；family/profile/group；估算成本/资源影响；扩展的既有assurance；可执行正反例。
 依赖runner能力（如合格存储）的测试要声明该能力并让分支可观察；提前返回或skip不能充当正例见证。
 应用存储类或SQLite类的测试文件都进入`Qualified 3.13`的清单：`tests/test_ci_workflow.py`从测试源推导这一集合
-（经`_pietto_jobs_public_cases`间接应用的文件在内）并要求job清单与之相等。该job在其runner上观察
+并要求job清单与之相等。该job在其runner上观察
 [validation runner acceptance](../spec/validation-runner-acceptance-v1.md)第3、9行的前提，但不是该表的runner：
 第0行不满足，托管CI不执行Gate 2的任何部分，其结果只是Gate 3证据。
 不要求精确时间目标。phase start消费eligible health与适用lesson，midpoint/closeout评价alerts。

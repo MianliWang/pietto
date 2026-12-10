@@ -13,7 +13,13 @@ GitHub or PyPI token (PRIVATE); and when it holds CJK in
 code, outside the string literals of a code file under rust/, src/, scripts/ or
 tests/ that is not a fixture, never in documentation, which may quote the owner
 in Chinese. A modified file's added lines are those its REV version lacks; a tar
-archive's members are added whole. The files of ALLOWED are not scanned. Prints
+archive's members are added whole. A compressed file, archive or member (.gz, .xz,
+.bz2, .zst and the short tar suffixes, in any case) is read as its decompressed
+text, never its compressed bytes: zstd through Python 3.14's compression.zstd or
+else the zstd command. The scan cannot run with neither, or when a compressed file
+or an archive is damaged, is not in the format its suffix names, or data follows
+the archive's end. A symbolic link is read as its target's text. The files of
+ALLOWED are not scanned. Prints
 ``where:line: kinds`` for each failing line, never the matched text, and exits 1
 when there is one, 2 when the scan cannot run.
 """
@@ -21,12 +27,16 @@ when there is one, 2 when the scan cannot run.
 from __future__ import annotations
 
 import argparse
+import bz2
+import gzip
 import io
+import lzma
 import os
 import re
 import subprocess
 import sys
 import tarfile
+import zlib
 from pathlib import Path
 
 # The commit identity (scripts/publish_release.py), the one address a line may hold.
@@ -39,8 +49,9 @@ PRIVATE = re.compile(
             r"|\b[A-Za-z]:\\{1,2}Users\\{1,2}[\w.-]+)",
             r"(?P<sandbox>rust[_]migrations)",
             r"(?P<agent>[.]claude/)",
-            # Tried at word starts only, which keeps a large archive's scan linear.
-            r"(?P<email>(?<![\w.%+-])[\w.%+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b)",
+            # Tried at word starts only, which keeps a large archive's scan linear. Domain
+            # labels start with a word character, unlike a Pietto identity key's "-" labels.
+            r"(?P<email>(?<![\w.%+-])[\w.%+-]+@\w[\w-]*(?:\.\w[\w-]*)*\.[A-Za-z]{2,}\b)",
             r"(?P<token>\b(?:gh[oprsu]_|github_pat_|pypi-AgE)[\w-]{16,})",
         )
     )
@@ -52,9 +63,11 @@ CJK = re.compile(
 STRING = re.compile(r""""(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'""")
 CODE_ROOTS = ("rust", "src", "scripts", "tests")
 CODE = tuple(".py .pyi .rs .toml .sh .js .c .h .cpp .yml .yaml".split())
-ARCHIVES = (".tar", ".tar.gz", ".tgz", ".tar.xz")
+ARCHIVES = tuple(
+    ".tar .tar.gz .tgz .tar.xz .txz .tar.bz2 .tbz .tbz2 .tar.zst .tzst".split()
+)
 # Files allowed by name: those that held such lines (local evidence paths) before this
-# scan existed, and Rust oracle fixtures whose Pietto identity keys read as addresses.
+# scan existed, and a Rust oracle fixture whose Pietto identity keys read as addresses.
 ALLOWED = frozenset(
     {
         "docs/spec/phase64-slice8-row-equivalence-distinct-quotient-grain-origin-v1.md",
@@ -68,14 +81,83 @@ ALLOWED = frozenset(
         "LICENSES/DuckDB-2.0.1/yyjson-LICENSE",
         "LICENSES/Rust-1.100.0-COPYRIGHT-library.html",
         "LICENSES/Rust-crates.txt",
-        "rust/crates/pietto-project-core/tests/fixtures/module_facts.jsonl",
         "rust/crates/pietto-project-core/tests/fixtures/relation_graph.jsonl",
         # Upstream crates.io bytes that name the crate's authors. The entry exempts every
         # later line too, so scripts/vendor_duckdb.py --check fails on any edit to the file.
         "rust/vendor/duckdb/Cargo.toml",
-        "tests/test_project_module_identity_selected_input_index_trusted_local_loader.py",
     }
 )
+
+
+def unzstd(data: bytes) -> bytes:
+    """``data`` decompressed by Python 3.14's compression.zstd, else by the zstd command."""
+    if sys.version_info >= (3, 14):
+        try:
+            from compression import zstd
+        except ImportError:  # a CPython built without libzstd
+            pass
+        else:
+            try:
+                return zstd.decompress(data)
+            except zstd.ZstdError as error:
+                raise ValueError(error) from error
+    return subprocess.run(
+        ("zstd", "-dcq"), input=data, stdout=subprocess.PIPE, check=True
+    ).stdout
+
+
+# A compressed file's suffix, in lower case, and how to read its text, never its
+# compressed bytes.
+DECOMPRESS = {
+    ".gz": gzip.decompress,
+    ".tgz": gzip.decompress,
+    ".xz": lzma.decompress,
+    ".txz": lzma.decompress,
+    ".bz2": bz2.decompress,
+    ".tbz": bz2.decompress,
+    ".tbz2": bz2.decompress,
+    ".zst": unzstd,
+    ".tzst": unzstd,
+}
+
+
+def plain(path: str, data: bytes) -> bytes:
+    """``data`` decompressed when ``path`` names a compressed file; ValueError when it
+    cannot be (the scan cannot run)."""
+    unpack = DECOMPRESS.get(os.path.splitext(path)[1].lower())
+    if unpack is None or not data:
+        return data
+    try:
+        return unpack(data)
+    except (
+        EOFError,
+        OSError,
+        zlib.error,
+        lzma.LZMAError,
+        ValueError,
+        subprocess.CalledProcessError,
+    ) as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
+def members(path: str, data: bytes) -> list[str]:
+    """The failing lines of the regular members of the tar archive ``data``, read
+    whole; ValueError when it is damaged or data follows its end."""
+    found = []
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
+            for member in tar:
+                content = tar.extractfile(member) if member.isfile() else None
+                if content is not None:
+                    name = f"{path}/{member.name}"
+                    text = plain(name, content.read()).decode(errors="replace")
+                    found += lines(name, text, is_code(name))
+            end = tar.offset
+    except tarfile.TarError as error:
+        raise ValueError(f"{path}: {error}") from error
+    if data[end:].strip(b"\0"):
+        raise ValueError(f"{path}: data after the archive's end")
+    return found
 
 
 def lines(
@@ -114,27 +196,29 @@ def git(root: Path, *args: str) -> bytes:
 def scan(root: Path, base: str) -> list[str]:
     """The failing lines that the working tree of ``root`` and the commits
     ``base..HEAD`` add over ``base``."""
-    status = git(root, "diff", "--name-status", "--no-renames", "-z", base)
+    # Each change is ":<REV mode> <mode> <REV blob> <blob> <kind>" and its path.
+    status = git(root, "diff", "--raw", "--no-renames", "-z", base).decode().split("\0")
     untracked = git(root, "ls-files", "-z", "--others", "--exclude-standard")
-    names = status.decode().split("\0")
-    changed = [*zip(names[::2], names[1::2])]
-    changed += [("A", path) for path in untracked.decode().split("\0") if path]
+    changed = [
+        (meta.split()[-1], meta.startswith(":120000"), path)
+        for meta, path in zip(status[::2], status[1::2])
+    ]
+    changed += [("A", False, path) for path in untracked.decode().split("\0") if path]
     found = []
-    for kind, path in changed:
+    for kind, old_link, path in changed:
         if kind == "D" or path in ALLOWED:
             continue
         file = root / path
-        data = os.readlink(file).encode() if file.is_symlink() else file.read_bytes()
-        if path.endswith(ARCHIVES):
-            with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-                for member in tar:
-                    content = tar.extractfile(member) if member.isfile() else None
-                    if content is not None:
-                        name = f"{path}/{member.name}"
-                        text = content.read().decode(errors="replace")
-                        found += lines(name, text, is_code(name))
-            continue
+        # A symbolic link's blob is its target's text, never compressed.
+        if file.is_symlink():
+            data = os.readlink(file).encode()
+        else:
+            data = plain(path, file.read_bytes())
+            if path.lower().endswith(ARCHIVES):
+                found += members(path, data)
+                continue
         old = b"" if kind == "A" else git(root, "cat-file", "blob", f"{base}:{path}")
+        old = old if old_link else plain(path, old)
         seen = frozenset(old.decode(errors="replace").split("\n"))
         found += lines(path, data.decode(errors="replace"), is_code(path), seen)
     log = git(root, "log", "-z", "--format=%H%n%B", f"{base}..HEAD").decode()
@@ -157,12 +241,7 @@ def main(argv: list[str] | None = None) -> int:
             git(Path.cwd(), "rev-parse", "--show-toplevel").decode().rstrip("\n")
         )
         found = scan(root, base)
-    except (
-        OSError,
-        ValueError,
-        subprocess.CalledProcessError,
-        tarfile.TarError,
-    ) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"privacy_scan: {error}", file=sys.stderr)
         return 2
     for line in found:

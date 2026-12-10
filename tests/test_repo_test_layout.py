@@ -34,10 +34,6 @@ HISTORY_WORD = re.compile(
 )
 # Recorded exceptions to the naming law, by name.
 NAMING_EXCEPTIONS = {
-    "_pietto_differential_harness.py": "differential helper family",
-    "_pietto_differential_probe_batch.py": "differential helper family",
-    "_pietto_differential_process_acquisition.py": "differential helper family",
-    "_pietto_differential_vectors.py": "differential helper family",
     "_pietto_target_conformance.py": "CI-invoked target conformance entry point",
     "_pietto_target_conformance_cases.py": "target conformance family",
     "_pietto_target_conformance_facility.py": "target conformance family",

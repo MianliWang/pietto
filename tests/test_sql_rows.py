@@ -1,11 +1,5 @@
 """Admitted row scalars, ordered LET stages, TRUE-only filters and ON context."""
 
-from copy import copy
-
-import pytest
-
-import _pietto_sql_emission as probe
-
 # The only truth tables this file uses. Never Python `and`/`or` or truthiness.
 AND = {
     ("T", "T"): "T",
@@ -29,33 +23,6 @@ OR = {
     ("N", "F"): "N",
     ("N", "N"): "N",
 }
-
-
-def graft(value, **changes):
-    result = copy(value)
-    for name, changed in changes.items():
-        object.__setattr__(result, name, changed)
-    return result
-
-
-@pytest.fixture(scope="module")
-def built(tmp_path_factory):
-    cache = {}
-
-    def build(target="postgres", case="T_row_direct", variant="table_preserve"):
-        key = target, case, variant
-        if key not in cache:
-            item = probe.fixture(*key)
-            checked, outcome = probe.build_case(
-                tmp_path_factory.mktemp("row-emission"),
-                item["source"],
-                item["contract"],
-                item["policy"],
-            )
-            cache[key] = item, checked, outcome
-        return cache[key]
-
-    return build
 
 
 # --------------------------------------------------------------------------

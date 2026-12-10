@@ -5,7 +5,6 @@ import json
 import pytest
 
 import _pietto_sql_emission as probe
-from copy import copy
 
 
 @pytest.fixture(scope="module")
@@ -85,10 +84,3 @@ def test_statement_premise_in_source_description_is_consumed(built, target, tmp_
         for r in public["requirements"]
         if r["denominator"] == "generated" and r["rule"] == "R03"
     )
-
-
-def graft(value, **changes):
-    changed = copy(value)
-    for key, item in changes.items():
-        object.__setattr__(changed, key, item)
-    return changed

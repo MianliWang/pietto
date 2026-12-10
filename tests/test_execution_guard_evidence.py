@@ -7,7 +7,7 @@ import pytest
 def test_native_close_waits_for_actual_session_terminal(monkeypatch, remaining):
     from types import SimpleNamespace
     import _pietto_execution_source_assurance_probe as prior
-    from _pietto_execution_guard_probe import session_gone
+    from _pietto_execution_source_assurance_probe import session_gone
 
     observations = iter(remaining)
     monkeypatch.setattr(prior, "manager", lambda *args: [(next(observations),)])

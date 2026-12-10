@@ -1361,16 +1361,12 @@ def test_hosted_verify_refuses_not_run_capability_positives(
 
 
 # The `Qualified 3.13` job (PL.108) runs every test file that applies the
-# storage gate (the jobs probe's `qualified`, or the saved-result cases of
-# `_pietto_jobs_public_cases`, which call it) or the SQLite class.
+# storage gate (the jobs probe's `qualified`) or the SQLite class.
 STORAGE_GATE = ("_pietto_execution_jobs_probe", "qualified")
 SQLITE_GATE = ("_pietto_sql_sqlite", "sqlite_class")
-PUBLIC_CASES = "_pietto_jobs_public_cases"
-# The helpers that apply a gate: the saved-result cases, which run through the
-# test files that import them, and two explicit campaign entries that pytest
+# The helpers that apply a gate: two explicit campaign entries that pytest
 # never collects. No helper applies the SQLite class.
 GATE_HELPERS = {
-    PUBLIC_CASES,
     "_pietto_execution_public_journey_runner",
     "_pietto_execution_joint_acceptance",
 }
@@ -1379,9 +1375,7 @@ GATE_HELPERS = {
 def _gates(path: Path) -> set[tuple[str, str]]:
     """The gates a module applies, with import aliases resolved."""
     text = path.read_text(encoding="utf-8")
-    if not any(
-        name in text for name in (STORAGE_GATE[0], SQLITE_GATE[0], PUBLIC_CASES)
-    ):
+    if not any(name in text for name in (STORAGE_GATE[0], SQLITE_GATE[0])):
         return set()
     tree = ast.parse(text)
     modules: dict[str, str] = {}
@@ -1392,8 +1386,7 @@ def _gates(path: Path) -> set[tuple[str, str]]:
         elif isinstance(node, ast.ImportFrom) and node.module:
             for alias in node.names:
                 if alias.name == "*":
-                    # A star import binds a gate of its module by its name;
-                    # one from the saved-result cases selects nothing.
+                    # A star import binds a gate of its module by its name.
                     names.update(
                         (gate[1], gate)
                         for gate in (STORAGE_GATE, SQLITE_GATE)
@@ -1402,8 +1395,6 @@ def _gates(path: Path) -> set[tuple[str, str]]:
                 else:
                     names[alias.asname or alias.name] = (node.module, alias.name)
     gates = set()
-    if PUBLIC_CASES in {*modules.values(), *(module for module, _ in names.values())}:
-        gates.add(STORAGE_GATE)
     # Any reference counts, not only a call, so a gate bound to a local name
     # first is found too.
     for node in ast.walk(tree):
@@ -1627,7 +1618,6 @@ def test_qualified_selection_resolves_import_aliases(tmp_path):
     for name, text in {
         "test_alias.py": "import _pietto_execution_jobs_probe as p\np.qualified(1)\n",
         "test_named.py": "from _pietto_execution_jobs_probe import qualified as q\nq(1)\n",
-        "test_cases.py": "from _pietto_jobs_public_cases import completed_saved_result\n",
         "test_sqlite.py": "from _pietto_sql_sqlite import sqlite_class as c\nc({}, None)\n",
         "test_bound.py": "import _pietto_execution_jobs_probe as p\ngate = p.qualified\ngate(1)\n",
         "test_star.py": "from _pietto_execution_jobs_probe import *\nqualified(1)\n",
@@ -1638,7 +1628,6 @@ def test_qualified_selection_resolves_import_aliases(tmp_path):
     assert _class_files(tmp_path) == [
         "tests/test_alias.py",
         "tests/test_bound.py",
-        "tests/test_cases.py",
         "tests/test_named.py",
         "tests/test_sqlite.py",
         "tests/test_star.py",

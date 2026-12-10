@@ -11,12 +11,6 @@ import pytest
 import _pietto_sql_emission as probe
 
 
-@pytest.fixture(autouse=True)
-def _public_route(monkeypatch):
-    """Each world builds through `pietto.compiler.compile_sql` (compile_case)."""
-    monkeypatch.setattr(probe, "build_case", probe.compile_case)
-
-
 @pytest.mark.parametrize("form", sorted(probe.G7_FORMS))
 def test_mysql_g7_test_literals_stay_under_bind_safe_literals(tmp_path, form):
     """BB: a test literal is an aggregate argument's, which

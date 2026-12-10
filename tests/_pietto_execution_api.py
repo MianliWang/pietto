@@ -164,8 +164,13 @@ def write_nested_collect(directory, *, closed=False, temporal=False):
     project = Path(directory) / ("nested-closed" if closed else "nested-captured")
     project.parent.mkdir(parents=True, exist_ok=True)
     children = nested.IBT + ((("stamp", "Timestamp", False),) if temporal else ())
-    output = nested.collected(product, project, children, closed=closed)
-    (project / "contract.json").write_bytes(output.artifact.request.accepted_bytes)
+    text, contract = nested.collected_input(product, children, closed=closed)
+    project.mkdir()
+    (project / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
+    )
+    (project / "main.pietto").write_text(text, encoding="utf-8")
+    (project / "contract.json").write_bytes(contract)
     return project
 
 

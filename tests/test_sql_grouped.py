@@ -16,12 +16,6 @@ import _pietto_sql_emission as probe
 TARGETS = ("postgres", "mysql")
 
 
-@pytest.fixture(autouse=True)
-def _public_route(monkeypatch):
-    """Each world builds through `pietto.compiler.compile_sql` (compile_case)."""
-    monkeypatch.setattr(probe, "build_case", probe.compile_case)
-
-
 def emit_source(tmp_path, target, body, *, policy="preserve_literals"):
     """One ad-hoc aggregation body over the fixed aggregation source shape."""
     item = probe.aggregate_fixture(target, "X_aggregate_grouped", "hidden")
@@ -496,45 +490,3 @@ def test_mysql_s03n_forms_emit_the_guarded_sum(tmp_path, form, target, policy):
     }
     texts = [probe.S03N_FORM_SQL[name, target] for name in probe.S03N_FORMS]
     assert len(set(texts)) == len(texts)
-
-
-def emit_source_forge(tmp_path, target, body, *, policy="preserve_literals"):
-    """One ad-hoc aggregation body over the fixed aggregation source shape."""
-    item = probe.aggregate_fixture(target, "X_aggregate_grouped", "hidden")
-    contract = json.loads(item["contract"])
-    if policy == "bind_safe_literals":
-        contract["environment"].append(
-            {
-                "key": "parameter_protocol",
-                "scope": "statement",
-                "value": "postgres_extended"
-                if target == "postgres"
-                else "mysql_prepared",
-            }
-        )
-    header = probe.AGGREGATE_HEADER.format(target=target)
-    _, outcome = probe.build_case(
-        tmp_path, header + body, probe.encoded(contract).decode(), policy
-    )
-    return outcome
-
-
-# Each shape beside or around that cell, with its refusal as measured on
-# main `e0116e41`.
-
-
-def emit_nullable(tmp_path, target, body, policy="preserve_literals"):
-    item = probe.nullable_ratio_fixture(target, body, policy)
-    _, outcome = probe.build_case(
-        tmp_path, item["source"], item["contract"], item["policy"]
-    )
-    return outcome
-
-
-# Each forged shape, with the pure reader's and the public decoder's details.
-# An observation document does not record an unread header parameter, so the
-# pure reader accepts that one forgery; every other reader refuses it, the
-# public decoder from the v2 document that a header parameter makes.
-
-
-# Phase77 S03: MySQL conditional, JOIN and two-level sums in their forms.

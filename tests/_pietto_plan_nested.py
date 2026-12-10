@@ -1,4 +1,4 @@
-"""Nested-relation project sources and their verified SQL-plan roots."""
+"""Nested-relation project sources and their emission contracts."""
 
 from __future__ import annotations
 
@@ -536,25 +536,6 @@ def retained_outer_sources(target: str = "postgres") -> dict[str, str]:
     return files
 
 
-def retained_alias_sources() -> dict[str, str]:
-    files = retained_unnest_sources()
-    files["main.pietto"] = (
-        files["main.pietto"].split("shape Tag:", 1)[0]
-        + """query result:
-    let a = parent
-    let b = parent
-    from a
-    cross join b
-    select:
-        left_id = a.id
-        right_id = b.id
-        first = a.sibling
-        second = b.sibling
-"""
-    )
-    return files
-
-
 def retained_unnest_contract(target: str = "postgres") -> dict:
     """The same exact three-source contract for retained-group consumers."""
     document = json.loads(emission_contract(target, "parent.pietto"))
@@ -587,58 +568,6 @@ def project(directory: Path, files: dict[str, str]) -> Path:
     for name, text in files.items():
         (directory / name).write_text(text, encoding="utf-8")
     return directory
-
-
-def nested_roots(directory: Path, files: dict[str, str], owner: str = "result"):
-    """The completed result, verified IR bundle and selected owner."""
-    from pietto._project.project_completed_semantics import (
-        ProjectConcreteCompletedSemanticResult,
-    )
-    from pietto._project.model import build_empty_project_semantic_result
-    from pietto._project.project_completed_semantics import (
-        build_project_completed_semantic_result,
-    )
-    from pietto._project.project_query_block_ir import build_project_query_block_ir
-    from pietto._project.project_query_block_ir_verification import (
-        build_project_query_block_ir_analysis_bundle,
-    )
-    from pietto._project.check import check_project_parse_only
-    from pietto._project.project_query_block_ir_verification import (
-        verify_project_query_block_ir,
-    )
-
-    parsed = check_project_parse_only(project(directory, files))
-    assert parsed.ok, parsed.diagnostics
-    completed = build_project_completed_semantic_result(
-        build_empty_project_semantic_result(parsed)
-    )
-    assert completed.ok, completed.diagnostics
-    assert type(completed) is ProjectConcreteCompletedSemanticResult
-    checked = verify_project_query_block_ir(build_project_query_block_ir(completed))
-    assert checked.verified, checked.issues
-    bundle = build_project_query_block_ir_analysis_bundle(checked)
-    (selected,) = (
-        o
-        for o in bundle.root.owners
-        if o.definition.name == owner
-        and o.let_position is None
-        and o.identity.module_path == "main.pietto"
-    )
-    return completed, bundle, selected
-
-
-def nested_plan(directory: Path, files: dict[str, str], owner: str = "result"):
-    """The VERIFIED plan verification of one nested project's owner."""
-    from pietto._project.project_sql_plan import ProjectSQLPlan
-    from pietto._project.project_sql_plan import build_project_sql_plan
-    from pietto._project.project_sql_plan_verification import verify_project_sql_plan
-
-    roots = nested_roots(directory, files, owner)
-    plan = build_project_sql_plan(*roots)
-    assert type(plan) is ProjectSQLPlan, getattr(plan, "blockers", ())
-    verification = verify_project_sql_plan(plan, *roots)
-    assert verification.verified, verification.issues
-    return verification
 
 
 def emission_contract(target: str, module: str = "main.pietto") -> str:

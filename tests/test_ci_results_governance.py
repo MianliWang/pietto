@@ -205,10 +205,22 @@ def test_managed_repetition_is_namespaced_and_memo_reads_are_not_productions():
 
 @pytest.mark.parametrize(
     "damage",
-    ["duplicate", "foreign_shard", "missing_observation", "missing_cell", "failed"],
+    [
+        "duplicate",
+        "foreign_shard",
+        "missing_observation",
+        "missing_cell",
+        "missing_manifest",
+        "duplicate_manifest",
+        "failed",
+    ],
 )
 def test_illegal_or_unknown_managed_production_is_hard_failure(damage):
     context, workers, properties = observation(duplicate=damage == "duplicate")
+    if damage == "missing_manifest":
+        properties = []
+    if damage == "duplicate_manifest":
+        properties = properties + [[1, "cell_manifest", properties[0][2]]]
     if damage == "missing_observation":
         workers["gw0"]["enabled"] = False
     if damage == "missing_cell":
@@ -225,6 +237,32 @@ def test_illegal_or_unknown_managed_production_is_hard_failure(damage):
             workers,
             properties,
         )
+
+
+def test_an_owner_partition_that_produces_no_cell_needs_no_manifest():
+    context, workers, _ = observation()
+    workers["gw0"]["events"] = []
+    managed = w.managed_observations(
+        ci.POLICY, "shared-acquisition", context, [[3, 13]], "a" * 64, workers, []
+    )
+    assert managed["productions"] == []
+
+
+@pytest.mark.parametrize("decodable", [True, False])
+def test_the_domain_holds_each_supported_python_on_path(
+    tmp_path, monkeypatch, decodable
+):
+    for minor in (12, 13, 14, 15):
+        # Each reports its version; an undecodable reply is no interpreter.
+        reply = f"3 {minor}" if decodable else "\\377"
+        script = tmp_path / f"python3.{minor}"
+        script.write_text(f"#!/bin/sh\nprintf '{reply}\\n'\n")
+        script.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    supported = [[int(part) for part in python.split(".")] for python in w.PYTHONS]
+    current = [*sys.version_info[:2]]
+    assert ci.interpreter_domain() == (supported if decodable else [current])
 
 
 def shard(
@@ -442,7 +480,15 @@ def test_pr_and_unavailable_history_do_not_fetch_or_invent_cost(monkeypatch):
 def test_coverage_v1_and_policy_descriptor_context_forgery_are_rejected():
     from _pietto_ci_coverage import _reports, _verify
 
-    for damage in ("v1", "policy", "bool_policy", "descriptor", "domain", "inputs"):
+    for damage in (
+        "v1",
+        "policy",
+        "bool_policy",
+        "descriptor",
+        "domain",
+        "retired_manifest",
+        "inputs",
+    ):
         collection, reports = _reports()
         if damage == "v1":
             reports[0]["format"] = "pietto.ci-coverage.v1"
@@ -454,6 +500,8 @@ def test_coverage_v1_and_policy_descriptor_context_forgery_are_rejected():
             reports[0]["requirements"]["indices"][0] = True
         elif damage == "domain":
             reports[0]["domain"] = [[3, 12]]
+        elif damage == "retired_manifest":
+            reports[0]["properties"] = [[0, "request_manifest", "[]"]]
         else:
             reports[0]["inputs"] = "f" * 64
         with pytest.raises(ValueError):

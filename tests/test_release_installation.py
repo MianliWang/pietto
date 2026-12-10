@@ -4,9 +4,7 @@ Core (no Arrow, no database, no network): exact extras, lock and per-selection
 closures, artifact METADATA with requirement extras, the pinned-driver decision
 table (CONTROLLED: the distribution/version, module and recorded-owner lookups
 are replaced per case), the runtime refusing an unavailable selected route before any admission
-or worker, a direct owner refusing before it connects, and lazy imports. Real
-clean resolver installations, installed origins, archived runtimes and the
-native handoff come from scripts/phase68_slice18_probe.py.
+or worker, a direct owner refusing before it connects, and lazy imports.
 """
 
 from __future__ import annotations

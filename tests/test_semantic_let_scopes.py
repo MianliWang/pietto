@@ -21,8 +21,7 @@ from _pietto_semantic_expressions import analysis, diagnostics, error_codes
 import pietto.cli as cli
 
 
-# The relations of _pietto_ir_join_differential.PRIMARY_MAIN_SOURCE that the
-# joined-let queries read.
+# The relations that the joined-let queries read.
 BASE = """shape CustomerRow:
     id: Int
     customer_key = unique(id)

@@ -4,49 +4,9 @@ product run they fed retired with the private modules (lane l5ci)."""
 from __future__ import annotations
 
 import hashlib
-import importlib
-import importlib.metadata
-import importlib.util
 import json
-from pathlib import Path
-import sys
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any
 
-if TYPE_CHECKING:
-    pass
-
-
-def _helper(name):
-    path = Path(__file__).with_name(name + ".py").resolve()
-    if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, path)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-    filename = sys.modules[name].__file__
-    if filename is None or Path(filename).resolve() != path:
-        raise ValueError("foreign integration helper")
-    return cast(Any, sys.modules[name])
-
-
-def _whole():
-    return _helper("_pietto_results_conformance")
-
-
-def _nested():
-    return _helper("_pietto_results_nested")
-
-
-def _nested_interop():
-    return _helper("_pietto_results_nested_interop")
-
-
-def _nested_ipc():
-    return _helper("_pietto_results_nested_ipc")
-
-
-FORMAT = "pietto.result-product.v1"
 BIG = 9007199254740993
 LOW, HIGH = -(2**63), 2**63 - 1
 PRODUCTS = (
@@ -164,10 +124,32 @@ CASES = (
     "ipc_lifecycle",
     "ipc_uuid_representation",
     "ipc_correspondence",
-)
-
-CASES += (
-    _whole().GROUPS + _nested().GROUPS + _nested_interop().GROUPS + _nested_ipc().GROUPS
+    "whole_routes_values",
+    "whole_rechunk_bag_order",
+    "whole_fields_adaptation",
+    "whole_live_authority",
+    "whole_finite_completion",
+    "whole_lifetime_delivery",
+    "whole_ipc_integrity",
+    "whole_resource_boundaries",
+    "whole_historical_contracts",
+    "whole_oracle_discrimination",
+    "nested_arrow_type",
+    "nested_binding_equality",
+    "nested_owned_values",
+    "nested_construction_refusals",
+    "nested_accounting",
+    "nested_verification",
+    "nested_guards",
+    "nested_extended_scalar_leaves",
+    "nested_copy",
+    "nested_copy_refusals",
+    "nested_c_array",
+    "nested_streams",
+    "nested_zero_rows",
+    "nested_ipc_closed",
+    "nested_ipc_admission",
+    "nested_ipc_oracle",
 )
 
 
@@ -242,79 +224,6 @@ def emission_input(target, *, lower=LOW, upper=HIGH):
             ],
         }
     ).encode()
-
-
-def build_neutral(directory, sources):
-    from pietto._project.check import check_project_parse_only
-    from pietto._project.model import build_empty_project_semantic_result
-    from pietto._project.project_completed_semantics import (
-        build_project_completed_semantic_result,
-        ProjectConcreteCompletedSemanticResult,
-    )
-    from pietto._project.project_query_block_ir import build_project_query_block_ir
-    from pietto._project.project_query_block_ir_verification import (
-        verify_project_query_block_ir,
-        build_project_query_block_ir_analysis_bundle,
-    )
-    from pietto._project.project_sql_plan import build_project_sql_plan
-    from pietto._project.project_sql_plan_verification import verify_project_sql_plan
-
-    directory.mkdir()
-    (directory / "pietto.toml").write_text(
-        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
-    )
-    for name, text in sources.items():
-        (directory / name).write_text(text, encoding="utf-8")
-    parsed = check_project_parse_only(directory)
-    assert parsed.ok
-    completed = build_project_completed_semantic_result(
-        build_empty_project_semantic_result(parsed)
-    )
-    assert isinstance(completed, ProjectConcreteCompletedSemanticResult)
-    ir = build_project_query_block_ir(completed)
-    bundle = build_project_query_block_ir_analysis_bundle(
-        verify_project_query_block_ir(ir)
-    )
-    (owner,) = tuple(o for o in ir.owners if o.definition.name == "result")
-    plan = build_project_sql_plan(completed, bundle, owner)
-    checked = verify_project_sql_plan(plan, completed, bundle, owner)
-    assert checked.verified
-    return checked
-
-
-def build_source(directory, target):
-    from pietto._project.project_sql_emission import emit_project_sql
-
-    checked = build_neutral(directory, {"main.pietto": source(target)})
-    outcome = emit_project_sql(checked, emission_input(target))
-    assert outcome.status == "VERIFIED" and outcome.artifact is not None
-    return checked, outcome.artifact
-
-
-def observations(target, *, lower=LOW, upper=HIGH):
-    from pietto._project.project_result_binding import ProducerObservation
-
-    return tuple(
-        ProducerObservation(
-            i,
-            name,
-            target,
-            "pg_int8" if target == "postgres" else "my_bigint",
-            lower,
-            upper,
-        )
-        for i, name in enumerate(("renamed", "other"))
-    )
-
-
-def refused(action):
-    from pietto._project.project_result_contract import ResultError
-
-    try:
-        action()
-    except ResultError as exc:
-        return exc.category
-    raise AssertionError("negative witness unexpectedly accepted")
 
 
 def width_storage(target, bits):

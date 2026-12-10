@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ast
 import importlib
 import os
 from pathlib import Path
@@ -12,7 +11,6 @@ import pietto
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-VECTOR_REL = "tests/_pietto_harness_package_vectors.py"
 # The Python modules that ship around the extension (R-L5-2's glue list).
 GLUE = (
     "pietto",
@@ -60,20 +58,3 @@ def test_importing_the_package_opens_no_socket_and_starts_no_process(
         check=True,
     )
     assert completed.stdout == "[]\n"
-
-
-def test_expected_accepted_bytes_are_frozen_literals() -> None:
-    source = (REPO_ROOT / VECTOR_REL).read_text(encoding="utf-8")
-    assert "evaluate_package_document" not in source
-    tree = ast.parse(source)
-    assignment = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.AnnAssign)
-        and isinstance(node.target, ast.Name)
-        and node.target.id == "_EXPECTED_CANONICAL_BYTES_LITERAL"
-    )
-    assert isinstance(assignment.value, ast.Dict)
-    assert len(assignment.value.keys) == 14
-    assert all(isinstance(key, ast.Constant) for key in assignment.value.keys)
-    assert all(isinstance(value, ast.Constant) for value in assignment.value.values)

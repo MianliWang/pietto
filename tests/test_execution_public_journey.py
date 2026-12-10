@@ -14,49 +14,6 @@ def test_publication_report_uses_its_public_fields():
     ) == {"terminal": "PUBLISHED", "checkpoint": "ckp-1", "extent": 3}
 
 
-def test_r2_bridge_observer_calls_each_original_once_and_redacts_failure():
-    calls, observed = [], []
-
-    class Jobs:
-        @staticmethod
-        def capture_recoverable():
-            calls.append("capture")
-            return SimpleNamespace(
-                terminal="FAILED",
-                settlement="RELEASED",
-                failure="ExecutionError:GENERATION_NOT_COMPLETE",
-            ), None
-
-        @staticmethod
-        def recover_recoverable():
-            calls.append("recover")
-            return SimpleNamespace(
-                terminal="FAILED",
-                settlement="UNKNOWN",
-                failure="ValueError:unstructured detail",
-            ), None
-
-    originals = runner._observe_r2_bridges(Jobs, observed)
-    Jobs.capture_recoverable()
-    Jobs.recover_recoverable()
-    runner._restore_r2_bridges(Jobs, originals)
-    assert calls == ["capture", "recover"]
-    assert observed == [
-        {
-            "bridge": "capture_recoverable",
-            "terminal": "FAILED",
-            "settlement": "RELEASED",
-            "failure": "ExecutionError:GENERATION_NOT_COMPLETE",
-        },
-        {
-            "bridge": "recover_recoverable",
-            "terminal": "FAILED",
-            "settlement": "UNKNOWN",
-            "failure": "ValueError",
-        },
-    ]
-
-
 def test_r2_target_inputs_remain_explicit_route_callers():
     import _pietto_execution_recovery_cases as recovery
     import pietto.execution as execution

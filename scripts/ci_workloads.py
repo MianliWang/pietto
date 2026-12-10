@@ -6,7 +6,6 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 import hashlib
 import html
-import importlib
 import json
 import math
 from pathlib import Path
@@ -399,15 +398,8 @@ def place(
 
 
 def input_identity(root: Path = ROOT) -> str:
-    support = importlib.import_module(
-        "_pietto_differential_process_acquisition"
-    ).RELOCATION_SUPPORT_MANIFEST
-
-    source = root / "tests/_pietto_differential_process_acquisition.py"
     paths = [
         *sorted((root / "src/pietto").rglob("*.py")),
-        source,
-        *(root / "tests" / n for n in support),
         root / "pyproject.toml",
         root / "uv.lock",
         root / "rust/Cargo.lock",
@@ -529,8 +521,10 @@ def managed_observations(
         json.loads(value) for _, name, value in properties if name == "cell_manifest"
     ]
     if partition == owner:
-        require(len(manifests) == 1, "missing independent cell manifest")
-        expected = {canonical(row[:3]) for row in manifests[0]}
+        # The retired differential families recorded the manifest; with no manifest
+        # nothing is managed, so no cell may be produced either.
+        require(len(manifests) <= 1, "duplicate independent cell manifest")
+        expected = {canonical(row[:3]) for row in (manifests[0] if manifests else [])}
         require(
             {canonical(p["key"]) for p in productions} == expected,
             "managed production differs from complete cell manifest",

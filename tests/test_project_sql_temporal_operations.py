@@ -7,12 +7,6 @@ import _pietto_sql_emission as probe
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def _public_compile(monkeypatch):
-    # shortcut: temporal_case compiles through build_case; swap in its public twin until the helper's internal route goes.
-    monkeypatch.setattr(probe, "build_case", probe.compile_case)
-
-
 def _emitted(tmp_path, target, body, entry="table result:"):
     """The public emission document of `pietto.compiler.compile_sql`."""
     _, data = probe.temporal_case(tmp_path, target, body, entry=entry)

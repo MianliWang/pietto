@@ -100,11 +100,6 @@ def child(config, directory, *, dispatch_hook=None, seconds=180) -> dict[str, An
             )
 
 
-def control(event, **data):
-    print(json.dumps(dict(event=event, **data)), flush=True)
-    return json.loads(sys.stdin.readline())
-
-
 def view_sql(target, mode="full"):
     first = "SELECT 10 AS part,lid,version_id,k,v,visible,hidden,f FROM p68s3_left WHERE version_id=1"
     other = "10" if mode == "token_mismatch" else "20"
@@ -291,8 +286,6 @@ def frame_query(target, case, *, recipe="scalar_frame_subquery"):
 
 
 def worker(config):
-    if config["op"] == "product":
-        return product_worker(config)
     if config["op"] == "echo":
         return dict(value=config["value"])
     if config["op"] == "stall":
@@ -396,7 +389,7 @@ def worker(config):
         d.close()
 
 
-def run_target(target, directory, ledger, *, stage="qualify"):
+def run_target(target, directory, ledger):
     directory.mkdir(mode=0o700)
     pins = json.loads((ROOT / "tests/phase66_target_pins.json").read_text())
     resources = s01.helper("_pietto_target_conformance_resources").Resources(
@@ -418,9 +411,6 @@ def run_target(target, directory, ledger, *, stage="qualify"):
             provider=provider,
             op="p1",
         )
-        if stage == "product":
-            result["product"] = product_family(resources, config, directory)
-            return result
         first = child(config, directory)
         result["p1"]["initial"] = first
         definition_cell = first["data"]["definition"]["actual"][0][0]
@@ -459,8 +449,6 @@ def run_target(target, directory, ledger, *, stage="qualify"):
         ):
             result["p2"][route] = child(dict(config, op="p2", route=route), directory)
             save(directory / (PREFIX + route + ".json"), result["p2"][route])
-        if stage == "all" and target == "postgres":
-            result["product"] = product_family(resources, config, directory)
     finally:
         result["cleanup"] = resources.cleanup()
         result["resource_events"] = resources.events
@@ -476,7 +464,7 @@ def main():
         print(json.dumps(dict(event="result", data=value)), flush=True)
         return
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("qualify", "metadata", "product", "all"))
+    parser.add_argument("action", choices=("qualify", "metadata", "all"))
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--ledger", type=Path)
     parser.add_argument("--tree", required=True)
@@ -506,7 +494,7 @@ def main():
             "nullable": metadata.nullable,
         }
         json.dumps(report)
-        if a.action in ("qualify", "product", "all"):
+        if a.action in ("qualify", "all"):
             assert a.ledger
             for target in ("postgres", "mysql"):
                 if a.target in ("all", target):
@@ -517,7 +505,6 @@ def main():
                             target,
                             a.directory / (PREFIX + target),
                             a.ledger,
-                            stage=a.action,
                         )
         report["complete"] = True
     finally:
@@ -525,401 +512,3 @@ def main():
     print(
         json.dumps({"complete": report["complete"], "targets": list(report["targets"])})
     )
-
-
-def product_artifact(directory, relation):
-    product = s01.helper("_pietto_results_product")
-    from pietto._project.project_sql_emission import emit_project_sql
-
-    checked = product.build_neutral(
-        directory, {"main.pietto": product.source("postgres")}
-    )
-    contract = json.loads(product.emission_input("postgres"))
-    source = contract["sources"][0]
-    source["relation"]["name"] = relation
-    source["fields"][0]["column"] = "hidden"
-    source["fields"][1]["column"] = "v"
-    source["fields"][1]["representation"]["storage"] = {"kind": "pg_int2"}
-    source["fields"][1]["representation"]["domain"] = {
-        "kind": "int_range",
-        "min": "-32768",
-        "max": "32767",
-    }
-    outcome = emit_project_sql(checked, json.dumps(contract).encode())
-    if outcome.status != "VERIFIED" or outcome.artifact is None:
-        raise ValueError("product compile/emission failed")
-    return checked, outcome.artifact
-
-
-def product_worker(config):
-    if config.get("origin", "source") == "source":
-        sys.path.insert(0, str(ROOT / "src"))
-    import importlib
-    from dataclasses import asdict
-    import threading
-    from pietto._project import project_execution as execution
-    from pietto._project import project_execution_postgres as pg
-    from pietto._project.project_execution_source import RetainedSourceRequirement
-    from pietto._project import project_execution_reader as reading
-    from pietto._project.project_result_contract import ResultError
-
-    pa = importlib.import_module("pyarrow")
-    case = config["case"]
-    directory = Path(config["directory"])
-    directory.mkdir(mode=0o700)
-    relation = (
-        "p68s3_empty"
-        if case == "empty"
-        else "p68s3_fault"
-        if case in ("source_error", "source_error_cleanup")
-        else "p68s3_input"
-    )
-    checked, artifact = product_artifact(directory / "compiled", relation)
-    access = execution.PostgresAccess(
-        "127.0.0.1",
-        config["port"],
-        "phase66",
-        "pietto_query",
-        config["password"],
-        "disable",
-    )
-    limits = execution.ExecutionLimits(
-        batch_rows=2,
-        max_rows=2 if case == "row_limit" else 1024,
-        seconds=2 if case == "deadline" else 20,
-    )
-    requirement = None
-    if case in (
-        "normal",
-        "installed_normal",
-        "serializable",
-        "cap_expired",
-        "cap_token",
-    ):
-        requirement = RetainedSourceRequirement(
-            artifact.request.sources[0],
-            config["provider"],
-            "v1",
-            "view-v1",
-            "public",
-            "p68s3_version",
-            config["definition"],
-            ("part", "lid"),
-            "pietto_query",
-            "isolated provider retains this immutable complete component domain until explicit expiry",
-        )
-    request = execution.prepare_execution(
-        artifact,
-        access,
-        limits=limits,
-        isolation="serializable" if case == "serializable" else "stable",
-        source_requirement=requirement,
-    )
-    stream = pg.PostgresExecution(request)
-    rows = []
-    consumer_schemas = []
-    submitted = []
-    callbacks = []
-    late = None
-    caught = None
-    thread = None
-    old_profile = sys.getprofile()
-
-    def observe(frame, event, value):
-        if old_profile:
-            old_profile(frame, event, value)
-        if (
-            event == "call"
-            and frame.f_code.co_name == "execute"
-            and frame.f_locals.get("self") is stream._cursor
-        ):
-            submitted.append(
-                {
-                    "sql": frame.f_locals.get("query"),
-                    "arguments": [
-                        s01.scalar(x) for x in (frame.f_locals.get("params") or ())
-                    ],
-                    "prepare": frame.f_locals.get("prepare"),
-                }
-            )
-
-    if case == "late_check":
-        original = reading.ExecutionPayloads.accept
-        count = [0]
-
-        def injected(self, rows):
-            count[0] += 1
-            if count[0] == 2:
-                raise ResultError("INJECTED_LATE_CHECK")
-            return original(self, rows)
-
-        reading.ExecutionPayloads.accept = injected
-    if case in ("cleanup", "source_error_cleanup"):
-        original_connect = pg._connect
-
-        class ClosingProxy:
-            def __init__(self, connection):
-                self.connection = connection
-
-            def __getattr__(self, name):
-                return getattr(self.connection, name)
-
-            def close(self):
-                self.connection.close()
-                raise OSError("injected after actual connection close")
-
-        pg._connect = lambda request: ClosingProxy(original_connect(request))
-    if case == "pre_cancel":
-        callbacks.append(stream.cancel())
-    try:
-        sys.setprofile(observe)
-        with stream:
-            if case in ("source_error", "source_error_cleanup"):
-                control("remove_fault", session=stream.session_id)
-            if case in ("blocked_cancel", "deadline"):
-                control(
-                    "blocking_ready",
-                    session=stream.session_id,
-                    sql=artifact.rendered.sql.decode(),
-                    cancel=case == "blocked_cancel",
-                )
-                if case == "blocked_cancel":
-
-                    def cancel():
-                        message = json.loads(sys.stdin.readline())
-                        if message.get("cancel") is not True:
-                            raise ValueError("unregistered cancellation")
-                        callbacks.append(stream.cancel())
-
-                    thread = threading.Thread(
-                        target=cancel, name="pietto-s03-owned-cancel"
-                    )
-                    callbacks.append({"thread_registered": thread.name})
-                    thread.start()
-            for batch in stream:
-                with batch:
-                    actual = pa.record_batch(batch)
-                    consumer_schemas.append(
-                        [[f.name, str(f.type), f.nullable] for f in actual.schema]
-                    )
-                    rows.extend(
-                        [
-                            [
-                                s01.scalar(actual.column(i)[j].as_py())
-                                for i in range(actual.num_columns)
-                            ]
-                            for j in range(actual.num_rows)
-                        ]
-                    )
-                if case == "early_close":
-                    break
-                if case == "consumer_error":
-                    raise ValueError("injected consumer failure after checked delivery")
-    except BaseException as error:
-        caught = {
-            "kind": type(error).__name__,
-            "sqlstate": getattr(error, "sqlstate", None),
-        }
-        if (
-            type(error) in (execution.ExecutionError, ResultError)
-            or type(error).__name__ == "SourceAdmissionError"
-        ):
-            caught["category"] = str(error)
-    finally:
-        sys.setprofile(old_profile)
-        if thread is not None:
-            thread.join(6)
-            if thread.is_alive():
-                raise RuntimeError("owned product control thread not reaped")
-        stream.close()
-    if case == "late_cancel":
-        late = stream.cancel()
-    admission = stream.source_admission
-    result = {
-        "case": case,
-        "compiled_verified": checked.verified,
-        "sql": artifact.rendered.sql.decode(),
-        "native_uses": len(artifact.parameter_uses),
-        "submissions": submitted,
-        "actual": rows,
-        "metadata": stream.actual_metadata,
-        "outcome": asdict(stream.outcome),
-        "session_id": stream.session_id,
-        "context": stream.context,
-        "native_buffered_rows": stream.native_buffered_rows,
-        "consumer_schemas": consumer_schemas,
-        "bound_schema": None
-        if stream._payloads is None
-        else [
-            [f.name, str(f.type), f.nullable] for f in stream._payloads.binding.schema
-        ],
-        "deadline_expired": stream.deadline_expired,
-        "control_joined": stream.control_joined
-        and (thread is None or not thread.is_alive()),
-        "control_events": stream.control_events,
-        "cancel_calls": callbacks,
-        "late_cancel": late,
-        "caught": caught,
-        "source_admission": None
-        if admission is None
-        else {
-            "provider": admission.requirement.provider,
-            "version": admission.requirement.version,
-            "token_type_oids": admission.token_type_oids,
-            "session": admission.session_id,
-        },
-        "origins": {
-            "execution": execution.__file__,
-            "postgres": pg.__file__,
-            "reader": reading.__file__,
-        },
-        "injection": case
-        if case in ("late_check", "cleanup", "source_error_cleanup", "consumer_error")
-        else None,
-    }
-    return result
-
-
-def product_definition(resources):
-    # Same explicit deparse context as production admission, with fixture context restored.
-    manager(resources, "SET search_path=pg_catalog")
-    try:
-        return manager(
-            resources, "SELECT pg_get_viewdef('public.p68s3_input'::regclass,true)"
-        )[0][0]
-    finally:
-        manager(resources, "SET search_path=public")
-
-
-def product_family(resources, config, directory):
-    result = {}
-    for name in ("p68s3_empty", "p68s3_fault"):
-        manager(
-            resources,
-            "CREATE VIEW "
-            + name
-            + " AS SELECT * FROM p68s3_input"
-            + (" WHERE FALSE" if name.endswith("empty") else ""),
-        )
-        manager(resources, "GRANT SELECT ON " + name + " TO pietto_query")
-    definition = product_definition(resources)
-    config = dict(config, op="product", definition=definition)
-    cases = (
-        "normal",
-        "empty",
-        "serializable",
-        "early_close",
-        "row_limit",
-        "late_check",
-        "consumer_error",
-        "pre_cancel",
-        "blocked_cancel",
-        "deadline",
-        "late_cancel",
-        "cleanup",
-        "source_error",
-        "source_error_cleanup",
-        "cap_expired",
-        "cap_token",
-        "installed_normal",
-    )
-    for case in cases:
-        if case == "cap_expired":
-            manager(resources, "UPDATE p68s3_version SET active=0")
-        if case == "cap_token":
-            manager(
-                resources,
-                "CREATE OR REPLACE VIEW p68s3_input AS "
-                + view_sql("postgres", "token_mismatch"),
-            )
-            config["definition"] = product_definition(resources)
-        if case == "source_error_cleanup":
-            manager(resources, "CREATE VIEW p68s3_fault AS SELECT * FROM p68s3_input")
-            manager(resources, "GRANT SELECT ON p68s3_fault TO pietto_query")
-        observed_control = []
-
-        def dispatch(message, p):
-            if message["event"] == "remove_fault":
-                manager(resources, "DROP VIEW p68s3_fault")
-                s01._send_control(p, {"removed": True})
-                observed_control.append(
-                    {"event": "owned_fault_view_removed", "session": message["session"]}
-                )
-            elif message["event"] == "blocking_ready":
-                manager(resources, "BEGIN")
-                manager(resources, "LOCK TABLE p68s3_left IN ACCESS EXCLUSIVE MODE")
-                s01._send_control(p, {"lock_held": True})
-                until = time.monotonic() + 10
-                seen = []
-                while time.monotonic() < until:
-                    manager(resources, "SELECT pg_catalog.pg_stat_clear_snapshot()")
-                    seen = manager(
-                        resources,
-                        f"SELECT pid,state,wait_event_type,query FROM pg_stat_activity WHERE pid={int(message['session'])}",
-                    )
-                    if (
-                        seen
-                        and seen[0][1:3] == ["active", "Lock"]
-                        and seen[0][3] == message["sql"]
-                    ):
-                        break
-                    time.sleep(0.01)
-                else:
-                    save(
-                        directory / (PREFIX + "blocked-observation-" + case + ".json"),
-                        {
-                            "session": message["session"],
-                            "sql": message["sql"],
-                            "last_observation": seen,
-                            "observed": False,
-                        },
-                    )
-                    raise TimeoutError("owned blocked query not observed")
-                observed_control.append(
-                    {
-                        "event": "native_execute_lock_observed",
-                        "session": message["session"],
-                        "observation": seen,
-                    }
-                )
-                if message["cancel"]:
-                    s01._send_control(p, {"cancel": True})
-            else:
-                raise ValueError("unknown product control")
-
-        try:
-            observed = child(
-                dict(
-                    config,
-                    case=case,
-                    origin="installed" if case == "installed_normal" else "source",
-                    directory=str(directory / (PREFIX + "product-" + case)),
-                ),
-                directory,
-                dispatch_hook=dispatch,
-            )
-            result[case] = observed
-            result[case]["manager_control"] = observed_control
-            session = observed["data"]["session_id"]
-            manager(resources, "SELECT pg_catalog.pg_stat_clear_snapshot()")
-            result[case]["remaining_session"] = (
-                []
-                if session is None
-                else manager(
-                    resources,
-                    f"SELECT pid FROM pg_stat_activity WHERE pid={int(session)}",
-                )
-            )
-        finally:
-            if case in ("blocked_cancel", "deadline"):
-                manager(resources, "ROLLBACK")
-            if case == "cap_expired":
-                manager(resources, "UPDATE p68s3_version SET active=1")
-            if case == "cap_token":
-                manager(
-                    resources,
-                    "CREATE OR REPLACE VIEW p68s3_input AS " + view_sql("postgres"),
-                )
-                config["definition"] = definition
-        save(directory / (PREFIX + "product-" + case + ".json"), result[case])
-    return result

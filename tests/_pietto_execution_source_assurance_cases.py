@@ -3,7 +3,7 @@
 import json
 
 import _pietto_sql_emission as emission
-from _pietto_execution_rows_cases import CASES as ORIGINAL_CASES, build, seven_artifact
+from _pietto_execution_rows_cases import CASES as ORIGINAL_CASES
 
 CASES = (
     ORIGINAL_CASES
@@ -150,58 +150,3 @@ def fixture(target, case, variant):
         "contract": emission.encoded(contract).decode(),
         "policy": "bind_safe_literals" if case == "R2_bound" else "preserve_literals",
     }
-
-
-def original(directory, target, case, variant):
-    if case == "R2_seven":
-        precision, state = variant.split("_", 1)
-        return seven_artifact(directory, target, precision=int(precision), state=state)
-    if case in ("R2_mixed", "R2_repeated", "R2_bound"):
-        item = fixture(target, case, variant)
-        checked, result = emission.build_case(
-            directory, item["source"], item["contract"], item["policy"]
-        )
-        if not checked.verified or result.status != "VERIFIED":
-            raise ValueError(
-                (
-                    case,
-                    result.status,
-                    tuple((b.code, b.detail) for b in result.blockers),
-                    tuple((d.code, d.message) for d in result.diagnostics),
-                )
-            )
-        return result.artifact
-    result = build(directory, target, case, variant)
-    if result.status == "BLOCKED":
-        return None
-    return result.artifact
-
-
-def source_requirements(artifact, providers, role):
-    from pietto._project.project_execution_source import RetainedSourceRequirement
-
-    requirements = []
-    for source in artifact.request.sources:
-        matching = tuple(
-            p
-            for p in providers
-            if (p["namespace"], p["name"]) == (source.namespace, source.name)
-        )
-        if len(matching) != 1:
-            raise ValueError("provider fixture correspondence")
-        p = matching[0]
-        requirements.append(
-            RetainedSourceRequirement(
-                source,
-                p["provider"],
-                p["version"],
-                p["revision"],
-                p["namespace"],
-                p["registry"],
-                p["definition"],
-                tuple(p["tokens"]),
-                role,
-                "Owned fixture: immutable token/payload and complete visible domain; version retained until explicit target cleanup.",
-            )
-        )
-    return tuple(requirements)

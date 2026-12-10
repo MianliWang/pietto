@@ -105,7 +105,7 @@ def _collection(repo: Path) -> dict[str, object]:
             "requirements_sha256": "b" * 64,
         },
         "domain": [[3, 13]],
-        "requirements": {"indices": [0, 2, 2, 1, 0, 0, 0, 0]},
+        "requirements": {"indices": [0, 1, 1, 1, 0, 0, 0, 0]},
     }
 
 
@@ -212,7 +212,6 @@ def _environment(manifest: dict[str, object]) -> dict[str, object]:
         "interpreter": {
             "implementation": "CPython",
             "python_version": "3.13.13",
-            "path_python312": "3.12.13",
         },
         "tooling": {
             "node_version": "v1",
@@ -493,7 +492,6 @@ def _acceptance_environment(manifest, plan):
     return {
         "implementation": "CPython",
         "python_version": manifest["context"]["python_version"],
-        "path_python312": "3.12.13",
         "node_version": "v1",
         "java_version": "21",
         "uv_lock_sha256": manifest["lock_sha256"],
@@ -504,7 +502,6 @@ def _acceptance_environment(manifest, plan):
         "basetemp_roots": {
             partition: "/tmp/teach-" + partition for partition in active
         },
-        "acquisition_roots": {},
         "workers": 1,
         "allocation_cpus": 1,
     }
@@ -832,10 +829,7 @@ def test_bootstrap_refuses_a_candidate_that_changes_adopted_rule_bytes(
 _CAPTURED_MARKERS = {
     1: '@pytest.mark.ci_workload("shared-acquisition", family="conformance")\n',
     2: '@pytest.mark.ci_workload("shared-acquisition", family="conformance")\n',
-    3: (
-        '@pytest.mark.ci_workload("shared-acquisition", '
-        'family="compiler-differential")\n'
-    ),
+    3: '@pytest.mark.ci_workload("shared-acquisition", family="conformance")\n',
     4: '@pytest.mark.ci_workload("general-runtime")\n',
 }
 
@@ -1355,10 +1349,7 @@ def test_teach_producer_refuses_an_unmeasured_cache_or_a_foreign_wheel_first(
             runner.verify_manifest({**manifest, "wheel": wheel})
 
 
-@pytest.mark.parametrize("acquisition_present", (False, True))
-def test_teach_producer_records_actual_pytest_roots(
-    tmp_path, monkeypatch, acquisition_present
-):
+def test_teach_producer_records_actual_pytest_roots(tmp_path, monkeypatch):
     (
         source,
         _output,
@@ -1396,13 +1387,13 @@ def test_teach_producer_records_actual_pytest_roots(
         if command[0] == "git":
             return original_check_output(command, **kwargs)
         values = {
-            "python3.12": "Python 3.12.13\n",
             "node": "v20.0.0\n",
             "java": 'openjdk version "21.0.1"\n',
         }
         if command[0] in values:
             return values[command[0]]
-        return original_check_output(command, **kwargs)
+        # The runner has no other tool: no python3.12, which no domain holds.
+        raise FileNotFoundError(command[0])
 
     def run(command, **kwargs):
         if command[:3] != (
@@ -1420,8 +1411,6 @@ def test_teach_producer_records_actual_pytest_roots(
         )
         basetemp = report_path.parent.parent / (report_path.stem + "-pytest")
         basetemp.mkdir(parents=True)
-        if acquisition_present:
-            (basetemp / "pietto-differential-acquisition").mkdir()
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(runner.subprocess, "check_output", check_output)
@@ -1454,20 +1443,8 @@ def test_teach_producer_records_actual_pytest_roots(
     assert receipt["environment"]["basetemp_roots"] == {
         row["partition"]: str((output / (report_path.stem + "-pytest")).resolve())
     }
-    expected_acquisition = (
-        {
-            row["partition"]: str(
-                (
-                    output
-                    / (report_path.stem + "-pytest")
-                    / "pietto-differential-acquisition"
-                ).resolve()
-            )
-        }
-        if acquisition_present
-        else {}
-    )
-    assert receipt["environment"]["acquisition_roots"] == expected_acquisition
+    # The producer writes exactly the record the receipt verifier accepts.
+    assert set(receipt["environment"]) == set(_acceptance_environment(manifest, plan))
 
 
 def test_local_producer_rejects_hosted_refusal_and_tree_drift(tmp_path, monkeypatch):

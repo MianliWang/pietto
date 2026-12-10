@@ -18,12 +18,6 @@ family = "default"
 acquisition_group = ""
 dependency_profile = "core"
 
-[[requirements]]
-kind = "shared-acquisition"
-family = "compiler-differential"
-acquisition_group = "compiler-differential"
-dependency_profile = "core"
-
 # The parity harness (tests/test_harness_conformance.py) materializes its pack once per
 # module and runs its cells serially; it joins the one managed group's shard, since the
 # registry has one managed observer (scripts/ci_workloads.py).
@@ -54,11 +48,6 @@ whole_files = [
     "tests/test_harness_execution_api.py",
     "tests/test_sql_fixed_values.py",
 ]
-
-[[placements]]
-kind = "shared-acquisition"
-family = "compiler-differential"
-shards = ["shared-acquisition"]
 
 [[placements]]
 kind = "shared-acquisition"

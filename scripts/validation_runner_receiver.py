@@ -268,15 +268,7 @@ def verify_inventory(value: object) -> list[dict[str, str]]:
 
 
 def candidate_input_identity(repo: Path) -> str:
-    saved = sys.modules.pop("_pietto_differential_process_acquisition", None)
-    sys.path.insert(0, str(repo / "tests"))
-    try:
-        return workloads.input_identity(repo)
-    finally:
-        sys.path.pop(0)
-        sys.modules.pop("_pietto_differential_process_acquisition", None)
-        if saved is not None:
-            sys.modules["_pietto_differential_process_acquisition"] = saved
+    return workloads.input_identity(repo)
 
 
 def verify_collection_identity(value: object) -> dict[str, Any]:
@@ -830,7 +822,7 @@ def verify_environment(value: object, manifest: dict[str, Any]) -> dict[str, Any
         raise ValueError("foreign environment observation")
     interpreter = exact(
         record["interpreter"],
-        {"implementation", "python_version", "path_python312"},
+        {"implementation", "python_version"},
         "interpreter",
     )
     tooling = exact(
@@ -847,7 +839,6 @@ def verify_environment(value: object, manifest: dict[str, Any]) -> dict[str, Any
     if (
         interpreter["implementation"] != "CPython"
         or interpreter["python_version"] != manifest["context"]["python_version"]
-        or interpreter["path_python312"] != "3.12.13"
         or type(tooling["node_version"]) is not str
         or not tooling["node_version"]
         or tooling["java_version"] != "21"
@@ -1487,7 +1478,6 @@ def produce_teach_receipt(
     verify_execution_tree(repo, manifest, inventory)
     reports: dict[str, object] = {}
     basetemp_roots: dict[str, str] = {}
-    acquisition_roots: dict[str, str] = {}
     report_root = output / "reports"
     for row in remote_rows:
         item = exact(row, {"partition", "nodes", "indices"}, "Teach plan partition")
@@ -1528,18 +1518,10 @@ def produce_teach_receipt(
         subprocess.run(command, cwd=repo, env=environment, check=True)
         verify_execution_tree(repo, manifest, inventory)
         basetemp = output / (report_path.stem + "-pytest")
-        matches = list(basetemp.rglob("pietto-differential-acquisition"))
-        if (
-            not basetemp.is_dir()
-            or len(matches) > 1
-            or any(not match.is_dir() for match in matches)
-        ):
+        if not basetemp.is_dir():
             raise ValueError("Teach pytest temporary roots were not observed")
         basetemp_roots[item["partition"]] = str(basetemp.resolve())
-        if matches:
-            acquisition_roots[item["partition"]] = str(matches[0].resolve())
         reports[item["partition"]] = ci_validation.read_report(report_path)
-    path312 = subprocess.check_output(("python3.12", "--version"), text=True).strip()
     node = subprocess.check_output(("node", "--version"), text=True).strip()
     java = subprocess.check_output(
         ("java", "-version"), stderr=subprocess.STDOUT, text=True
@@ -1559,7 +1541,6 @@ def produce_teach_receipt(
         "environment": {
             "implementation": platform.python_implementation(),
             "python_version": platform.python_version(),
-            "path_python312": path312.removeprefix("Python "),
             "node_version": node,
             "java_version": "21",
             "uv_lock_sha256": file_digest(repo / "uv.lock", MAX_SOURCE_BYTES),
@@ -1571,7 +1552,6 @@ def produce_teach_receipt(
             "history_complete": git(repo, "rev-parse", "--is-shallow-repository")
             == "false",
             "basetemp_roots": basetemp_roots,
-            "acquisition_roots": acquisition_roots,
             "workers": workers,
             "allocation_cpus": int(allocation),
         },
@@ -1778,7 +1758,6 @@ def verify_acceptance_receipt(
         {
             "implementation",
             "python_version",
-            "path_python312",
             "node_version",
             "java_version",
             "uv_lock_sha256",
@@ -1787,7 +1766,6 @@ def verify_acceptance_receipt(
             "runner_script_sha256",
             "history_complete",
             "basetemp_roots",
-            "acquisition_roots",
             "workers",
             "allocation_cpus",
         },
@@ -1796,7 +1774,6 @@ def verify_acceptance_receipt(
     if (
         environment["implementation"] != "CPython"
         or environment["python_version"] != manifest["context"]["python_version"]
-        or environment["path_python312"] != "3.12.13"
         or type(environment["node_version"]) is not str
         or not environment["node_version"]
         or environment["java_version"] != "21"
@@ -1805,7 +1782,6 @@ def verify_acceptance_receipt(
         or environment["runner_script_sha256"] != manifest["runner_script_sha256"]
         or environment["history_complete"] is not True
         or type(environment["basetemp_roots"]) is not dict
-        or type(environment["acquisition_roots"]) is not dict
         or type(environment["workers"]) is not int
         or not 1 <= environment["workers"] <= 4
         or type(environment["allocation_cpus"]) is not int
@@ -1814,14 +1790,9 @@ def verify_acceptance_receipt(
         raise ValueError("Teach environment premises are not satisfied")
     active = {row["partition"] for row in plan["remote"] if row["nodes"]}
     basetemps = environment["basetemp_roots"]
-    acquisitions = environment["acquisition_roots"]
-    if (
-        set(basetemps) != active
-        or not set(acquisitions).issubset(active)
-        or any(
-            type(value) is not str or not value.startswith("/") or "\x00" in value
-            for value in (*basetemps.values(), *acquisitions.values())
-        )
+    if set(basetemps) != active or any(
+        type(value) is not str or not value.startswith("/") or "\x00" in value
+        for value in basetemps.values()
     ):
         raise ValueError(
             "Teach temporary root observations differ from executed partitions"

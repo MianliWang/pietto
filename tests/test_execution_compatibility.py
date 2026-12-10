@@ -5,8 +5,7 @@ recognized-schema programs run in a fresh registered core interpreter on the
 qualified local profile (elsewhere the profile refusal is the observation);
 the checker's artifact, compatibility-identity, origin, cell, saved-tail and
 inventory laws run on constructed evidence (MODEL), each coordinated damage
-rejected by its designated law. Installed and archived observations come from
-scripts/phase68_slice18_probe.py.
+rejected by its designated law.
 """
 
 from __future__ import annotations

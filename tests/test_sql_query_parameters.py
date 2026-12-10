@@ -398,7 +398,7 @@ def test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query(
         ("where", "    where id > 1\n"),
     ):
         body = f"query result({header}):\n{read}{where}    select:\n        id\n"
-        typed_case(tmp_path / name, "mysql", body + upstream, build=False)
+        typed_case(tmp_path / name, "mysql", body + upstream)
         roots[name] = tmp_path / name / "mysql"
         outputs[name] = tmp_path / f"{name}-output" / "artifact"
         outputs[name].parent.mkdir()
@@ -622,7 +622,6 @@ def crossed_base(tmp_path_factory: pytest.TempPathFactory) -> Path:
         root,
         "mysql",
         "query result:\n    from rows\n    select:\n        id\n",
-        build=False,
     )
     return root / "mysql"
 

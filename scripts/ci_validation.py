@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,8 +30,10 @@ from scripts import validate
 from scripts import ci_workloads as workloads
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tests"))
-acquisition: Any = importlib.import_module("_pietto_differential_process_acquisition")
+# The coverage domain's interpreters (interpreter_domain): the runtimes of PYTHONS.
+SUPPORTED_INTERPRETERS = tuple(
+    tuple(map(int, python.split("."))) for python in workloads.PYTHONS
+)
 
 FORMAT = "pietto.ci-coverage.v2"
 MAX_REPORT_BYTES = 8 * 1024 * 1024
@@ -38,9 +41,8 @@ POLICY = workloads.load_policy(ROOT / "ci/workloads.toml")
 POLICY_ID = workloads.policy_identity(POLICY)
 INPUT_ID = workloads.input_identity(ROOT)
 PARTITIONS = tuple(row["id"] for row in POLICY["shards"])
-MANIFEST_PROPERTIES = frozenset(
-    {"request_manifest", "cell_manifest", "phase66_request_manifest"}
-)
+# The managed group's independent cell manifest (workloads.managed_observations).
+MANIFEST_PROPERTIES = frozenset({"cell_manifest"})
 # The `Qualified 3.13` job's patch, the integration host's (PL.108); its
 # managed build links the measured SQLite. `--python 3.13` checks the minor.
 QUALIFIED_PYTHON = "3.13.13"
@@ -110,6 +112,30 @@ QUALIFIED_SKIPS = {
         "test_left_join_case_on_duckdb",
     )
 }
+
+
+def interpreter_domain() -> list[list[int]]:
+    """This interpreter and each other supported one whose ``pythonX.Y`` on PATH
+    reports that version, sorted."""
+    current = sys.version_info[:2]
+    assert current in SUPPORTED_INTERPRETERS
+    domain = [list(current)]
+    for version in SUPPORTED_INTERPRETERS:
+        executable = shutil.which("python%d.%d" % version)
+        if version == current or executable is None:
+            continue
+        try:
+            completed = subprocess.run(
+                (executable, "-c", "import sys; print(*sys.version_info[:2])"),
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            continue  # ValueError: a reply the locale cannot decode
+        if completed.stdout.split() == [str(part) for part in version]:
+            domain.append(list(version))
+    return sorted(domain)
 
 
 def canonical(value: object) -> bytes:
@@ -448,16 +474,7 @@ class Coverage:
         self.observations: list[dict[str, object]] = []
 
     def pytest_sessionstart(self, session):
-        self.domain = [
-            list(v) for v in sorted(acquisition.available_supported_interpreters())
-        ]
-        if self.partition is not None and (
-            self.worker or not self.config.getoption("numprocesses", default=0)
-        ):
-            base = self.config._tmp_path_factory.getbasetemp()
-            root = base.parent if self.worker else base
-            acquisition._OBSERVER_ROOT = root / "pietto-differential-acquisition"
-            acquisition._OBSERVER_EVENTS = self.observations
+        self.domain = interpreter_domain()
 
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, session, config, items):
