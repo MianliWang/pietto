@@ -125,10 +125,11 @@ the anchor of the Rust stage's reference. The release
 ledger REL covers every `0.2.x` release after the freeze release and
 before `0.2.4` (PL.98 (4), PL.127).
 Phase82 and Phase83 also used `0.2.x`, and no release is called `1.0`:
-Phase90, the Rust rewrite, releases as `0.3.0` (PL.51), which PL.152 (1)
-renumbers `0.2.4`, and every release until the work of Phases 84–89 has
-shipped is a `0.2.x`, `0.3.0` being the release after it (PL.152 (2)). The
-extension follows its own version line.
+Phase90, the Rust rewrite, planned to release as `0.3.0` (PL.51), released
+as `0.2.4`, which PL.152 (1) numbers so, on 2026-12-10 under PL.153 (1)
+(PL.155), and every release until the work of Phases 84–89 has shipped is
+a `0.2.x`, `0.3.0` being the release after it (PL.152 (2)). The extension
+follows its own version line.
 
 `0.2.0` requires PostgreSQL and MySQL within the MySQL cadence below, one
 local analysis path (the limited DuckDB path of Phase79, not a complete third

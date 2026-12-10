@@ -1305,16 +1305,19 @@ routes are not refused.
 Other platforms and Python versions are not covered by this evidence
 ([platforms and qualification](capabilities.md#platforms-and-qualification)).
 
-The published `0.2.3` wheel and sdist on PyPI are byte-identical to the files
+The published `0.2.4` wheels on PyPI are byte-identical to the files
 attached to the
-[v0.2.3 GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.3),
-together with `SHA256SUMS`, which lists the SHA-256 of the wheel
-`pietto-0.2.3-py3-none-any.whl` and the sdist `pietto-0.2.3.tar.gz`.
+[v0.2.4 GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.4),
+together with `SHA256SUMS`, which lists the SHA-256 of the four wheels
+`pietto-0.2.4-cp313-abi3-macosx_11_0_arm64.whl`,
+`pietto-0.2.4-cp313-abi3-manylinux_2_28_aarch64.whl`,
+`pietto-0.2.4-cp313-abi3-manylinux_2_28_x86_64.whl` and
+`pietto-0.2.4-cp313-abi3-win_amd64.whl`; `0.2.4` has no sdist.
 To check files downloaded from that release, keep their names and run
 `sha256sum --ignore-missing -c SHA256SUMS` in the download directory. GitHub
-also offers an automatic source archive under the same name as the sdist,
-`pietto-0.2.3.tar.gz`; it is a snapshot of the v0.2.3 repository tag, not the
-sdist, and it is not listed in `SHA256SUMS`. Earlier releases keep their own
+also offers an automatic source archive of the v0.2.4 repository tag,
+`pietto-0.2.4.tar.gz`; it is not an sdist, and it is not listed in
+`SHA256SUMS`. Earlier releases keep their own
 files and `SHA256SUMS` on their GitHub pre-releases.
 
 Version `0.2.4` rejects bundles and saved jobs produced by `0.2.3` or earlier
