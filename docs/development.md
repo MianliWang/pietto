@@ -487,9 +487,10 @@ PostgreSQL and MySQL under PL.14's slot locks; the tests of
 the host's qualified ext4, their two qualified-storage tests first; from
 L5 the probes cell, which joins the engine cells in the drivers'
 requalification (PL.141 (2)); and the server cells, the PostgreSQL and
-MySQL routes' owner tests of `pietto-exec` in release builds, one
-container per engine, whose records and server logs must equal the
-`0.2.3` oracle's. The probes cell runs the tree's execution probes on the
+MySQL routes' owner tests of `pietto-exec` in release builds, whose
+records and server logs must equal the `0.2.3` oracle's, run by up to
+three PostgreSQL and two MySQL workers, each a campaign of its own that
+holds one of its engine's slot locks. The probes cell runs the tree's execution probes on the
 wheel, in fresh prefixes made from the lock's exact wheels under CPython
 3.13.13, those that need a server against the pinned PostgreSQL 18.6 and
 MySQL 8.4.12 images under PL.14's slot locks, each family judged by its
