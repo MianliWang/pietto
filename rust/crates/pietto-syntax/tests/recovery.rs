@@ -692,6 +692,145 @@ fn errors_after_an_error_on_one_line_are_linear() {
 }
 
 #[test]
+fn set_operands_after_an_error_are_linear() {
+    // Each operand of `union all:` after a missing NEWLINE parsed the block again.
+    let union = |operands: &str| {
+        format!(
+            "shape Row:\n    id: Int\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    union all:\n{operands}"
+        )
+    };
+    let from = |n| {
+        union(&format!(
+            "        from rows\n        {}rows\n",
+            "from ".repeat(n)
+        ))
+    };
+    let plus = |n| union(&format!("        {}from rows\n", "from + ".repeat(n)));
+    grows(from, 1000, 2.2);
+    grows(plus, 1000, 2.2);
+    // The oracle's diagnostics (0.2.3, CPython 3.13.13) at n = 20,000.
+    assert_eq!(
+        first(&from(20_000)),
+        (1, p1000("Unexpected 'from'; expected a name.", 7, 14))
+    );
+    assert_eq!(
+        first(&plus(20_000)),
+        (1, p1000("Unexpected '+'; expected a name.", 6, 14))
+    );
+}
+
+#[test]
+fn bad_lines_in_a_body_are_linear() {
+    // A token the body's sync deletes after each NEWLINE: each line parsed the body again
+    // from its start.
+    let head = "shape Row:\n    id: Int\nsource rows: Row = postgres.table(\"rows\")\n";
+    let query = |n: usize| {
+        format!(
+            "{head}query q:\n    from rows\n{}    x\n",
+            "    :\n".repeat(n)
+        )
+    };
+    let relationship =
+        |n: usize| format!("{head}relationship r:\n{}    x\n", "    where\n".repeat(n));
+    let bodies: [&dyn Fn(usize) -> String; 6] = [
+        &query,
+        &relationship,
+        &|n| {
+            format!(
+                "{head}query q:\n    from rows\n    group by x\n{}    select:\n        id\n",
+                "    where\n".repeat(n)
+            )
+        },
+        &|n| {
+            format!(
+                "{head}query q:\n    from rows\n    inner join rows as r:\n{}        x\n    select:\n        id\n",
+                "        a b\n".repeat(n)
+            )
+        },
+        &|n| {
+            format!(
+                "{head}query q:\n    union all:\n        from rows\n{}        rows\n",
+                "        :\n".repeat(n)
+            )
+        },
+        &|n| {
+            format!(
+                "{head}query q:\n    from rows\n    select:\n        id\n    window w:\n{}        x\n",
+                "        :\n".repeat(n)
+            )
+        },
+    ];
+    for body in bodies {
+        grows(body, 300, 2.2);
+    }
+    // The oracle's diagnostics (0.2.3, CPython 3.13.13) at n = 20,000.
+    assert_eq!(
+        first(&query(20_000)),
+        (
+            1,
+            p1000(
+                "Unknown clause ':'; a relation body lists from, joins, let, where, group by, select, having, qualify, order by and limit in that order.",
+                6,
+                5
+            )
+        )
+    );
+    assert_eq!(
+        first(&relationship(20_000)),
+        (
+            1,
+            p1000(
+                "Unexpected 'where'; expected 'endpoint' or end of line.",
+                5,
+                5
+            )
+        )
+    );
+}
+
+#[test]
+fn list_body_lines_after_a_missing_newline_are_linear() {
+    // Each line took the missing NEWLINE on trust and only the DEDENT after the body
+    // disproved it: each line parsed the body again from its start.
+    let head = "shape Row:\n    id: Int\nsource rows: Row = postgres.table(\"rows\")\n";
+    let check = |n: usize| {
+        format!(
+            "shape Row:\n    id: Int\n    check c:\n        {}x\n",
+            "x, ".repeat(n)
+        )
+    };
+    let bodies: [&dyn Fn(usize) -> String; 4] = [
+        &check,
+        &|n| {
+            format!(
+                "{head}query q:\n    from rows\n    where x\n        {}x\n    select:\n        id\n",
+                "x ) ".repeat(n)
+            )
+        },
+        &|n| {
+            format!(
+                "{head}query q:\n    from rows\n    select:\n        id\n    qualify:\n        {}x\n",
+                "x [ ".repeat(n)
+            )
+        },
+        &|n| {
+            format!(
+                "{head}query q:\n    from rows\n    group by x\n    select:\n        id\n    having:\n        x\n        {}x\n",
+                "x = ".repeat(n)
+            )
+        },
+    ];
+    for body in bodies {
+        grows(body, 1000, 2.2);
+    }
+    // The oracle's diagnostics (0.2.3, CPython 3.13.13) at n = 20,000.
+    assert_eq!(
+        first(&check(20_000)),
+        (1, p1000("Unexpected ','; expected end of line.", 4, 10))
+    );
+}
+
+#[test]
 fn nested_decisions_are_read_once() {
     // A decision nested in another's alternatives: at most quadratic in the depth.
     for form in [

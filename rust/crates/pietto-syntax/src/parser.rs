@@ -120,7 +120,10 @@ pub struct P<'a> {
     /// rule, expected set), learnt by restarts and applied when the parse reaches the
     /// position in that rule again, as the sync before the decision does.
     pub del: Vec<(usize, u16, usize, TS)>,
+    /// The deletions this pass has applied, in order, and as a set (each lookup was a scan:
+    /// a body of n deleted lines replayed was cubic).
     del_done: Vec<usize>,
+    del_applied: std::collections::HashSet<usize>,
     /// Indexes of `ins` and `del` by what they are looked up by.
     ins_at: HashMap<(usize, u16), bool>,
     del_at: HashMap<(usize, u16, usize), usize>,
@@ -248,6 +251,7 @@ impl<'a> P<'a> {
             abort: false,
             del: Vec::new(),
             del_done: Vec::new(),
+            del_applied: Default::default(),
             ins_at: HashMap::new(),
             del_at: HashMap::new(),
             resume_at: Vec::new(),
@@ -357,13 +361,7 @@ impl<'a> P<'a> {
             None => return r,
         };
         let frame = self.stack[d] as usize;
-        let la2 = self.la(2);
-        if !f.matched
-            && !self.err_mode
-            && f.at == self.pos
-            && (f.expected.has(la2) || self.at_loop_back(f.ctx))
-            && self.la(1) != EOF
-        {
+        if self.deletes(&f) {
             if self.nodes[frame].start as usize == self.pos {
                 // sync at the decision that starts this rule: singleTokenDeletion, then
                 // the decision again with the next token.
@@ -406,6 +404,15 @@ impl<'a> P<'a> {
             self.exit();
         }
         Ok(())
+    }
+    /// The sync at the token where `f` failed deletes it (ANTLR's singleTokenDeletion, or
+    /// a report and a resync at a loop back).
+    fn deletes(&self, f: &Fail) -> bool {
+        !f.matched
+            && !self.err_mode
+            && f.at == self.pos
+            && (f.expected.has(self.la(2)) || self.at_loop_back(f.ctx))
+            && self.la(1) != EOF
     }
     /// `(COMMA item)* COMMA? end`, `first` starting an item: ANTLR predicts the loop on
     /// two tokens, so a COMMA before neither is NoViable at the second; in error-recovery
@@ -522,21 +529,26 @@ impl<'a> P<'a> {
         }
     }
     /// Every decision learnt since `r` applies past its position (no earlier one is ever
-    /// consulted again), and the frames below it stand.
+    /// consulted again), and the frames below it stand.  A viable insertion is the proof
+    /// of one taken on trust, which a pass that knows it takes alike: it never changes
+    /// the path (else each operand of `union all:` after a missing NEWLINE parsed the
+    /// block again from its start, quadratic).
     fn resumable(&self, r: &Resume) -> bool {
         self.deep.is_none()
             && self.spec == 0
             && self.budget > 0
             && self.stack.len() >= r.mark.stack
             && self.stack[r.mark.stack - 1] == r.top
-            && self.ins[r.ins..].iter().all(|e| e.0 > r.mark.pos)
+            && self.ins[r.ins..].iter().all(|e| e.0 > r.mark.pos || e.2)
             && self.del[r.del..].iter().all(|e| e.0 > r.mark.pos)
     }
     fn resume(&mut self, at: usize) {
         let r = &self.resume_at[at];
         let mark = r.mark;
         self.errors.truncate(r.errors);
-        self.del_done.truncate(r.del_done);
+        for i in self.del_done.drain(r.del_done..) {
+            self.del_applied.remove(&i);
+        }
         self.err_mode = r.err_mode;
         self.last_err_index = r.last_err_index;
         self.last_err_states.clone_from(&r.last_err_states);
@@ -707,10 +719,11 @@ impl<'a> P<'a> {
             let (top, kids) = (node.rule, node.kids.len());
             let pos = self.pos;
             let i = match self.del_at.get(&(pos, top, kids)).copied() {
-                Some(i) if !self.del_done.contains(&i) => i,
+                Some(i) if !self.del_applied.contains(&i) => i,
                 _ => return,
             };
             self.del_done.push(i);
+            self.del_applied.insert(i);
             if self.err_mode {
                 // sync does nothing in error-recovery mode
                 return;
@@ -891,6 +904,48 @@ impl<'a> P<'a> {
     fn newlines(&mut self) {
         while self.is(NEWLINE) {
             self.tok();
+        }
+    }
+    /// `newlines` and then `next`, in a rule whose own frame is on top, with a place the H1
+    /// pass resumes at before each NEWLINE that holds `next`: a token after the run that
+    /// the rule's sync deletes (learnt, as the rule has passed the decision) parses again
+    /// from that NEWLINE, not from the rule's start (n bad lines in a body were quadratic).
+    /// Loops call it once per clause.
+    fn newlines_then<T: Copy>(
+        &mut self,
+        next: impl Fn(&mut P<'a>) -> Result<T, ()>,
+    ) -> Result<T, ()> {
+        let out = std::cell::Cell::new(None);
+        loop {
+            self.resuming(|p| {
+                out.set(None);
+                if p.is(NEWLINE) {
+                    p.tok();
+                    if p.is(NEWLINE) {
+                        return Ok(());
+                    }
+                }
+                let (depth, top) = (p.stack.len(), *p.stack.last().unwrap());
+                let Err(()) = next(p).map(|v| out.set(Some(v))) else {
+                    return Ok(());
+                };
+                // What the rule's catch does with a failure in its own frame past its start.
+                if p.live()
+                    && !p.abort
+                    && p.stack.len() == depth
+                    && p.stack[depth - 1] == top
+                    && p.nodes[top as usize].start as usize != p.pos
+                    && let Some(f) = &p.fail
+                    && p.deletes(f)
+                    && p.learn_deletion(f.ctx, f.expected)
+                {
+                    p.fail = None;
+                }
+                Err(())
+            })?;
+            if let Some(v) = out.get() {
+                return Ok(v);
+            }
         }
     }
 
@@ -1348,16 +1403,14 @@ impl<'a> P<'a> {
     }
     fn relationship_body_hb(&mut self) -> R {
         self.enter(RULE_relationshipBody);
-        self.newlines();
-        if !self.is(ENDPOINT) {
-            return self.mismatch();
-        }
-        self.relationship_endpoint()?;
-        self.newlines();
-        if !self.is(ENDPOINT) {
-            return self.mismatch();
-        }
-        self.relationship_endpoint()?;
+        let endpoint = |p: &mut P<'a>| {
+            if !p.is(ENDPOINT) {
+                return p.mismatch();
+            }
+            p.relationship_endpoint()
+        };
+        self.newlines_then(endpoint)?;
+        self.newlines_then(endpoint)?;
         self.newlines();
         if self.is(ON) {
             self.enter(RULE_relationshipMatchClause);
@@ -2277,16 +2330,15 @@ impl<'a> P<'a> {
                 p.expect(COLON)?;
                 p.block_open()?;
                 p.set_operand()?;
-                loop {
-                    if p.is(NEWLINE) {
-                        p.tok();
-                    } else if p.is(FROM) {
+                // `(setOperand | NEWLINE)* DEDENT`; `true`: an operand.
+                while p.newlines_then(|p| {
+                    if p.is(FROM) {
                         p.set_operand()?;
-                    } else {
-                        break;
+                        return Ok(true);
                     }
-                }
-                p.expect(DEDENT)
+                    p.expect(DEDENT).map(|()| false)
+                })? {}
+                Ok(())
             } else {
                 p.identifier()?;
                 if !p.is(COMMA) && !p.err_mode && p.la(2) != COMMA {
@@ -2324,43 +2376,42 @@ impl<'a> P<'a> {
     }
     fn table_body_hb(&mut self) -> R {
         self.enter(RULE_tableBody);
-        while self.is(LET) {
-            self.query_let_declaration()?;
-            self.newlines();
+        // `(queryLetDeclaration NEWLINE*)* fromClause`; `true`: a declaration.
+        let lets = |p: &mut P<'a>| {
+            if p.is(LET) {
+                p.query_let_declaration()?;
+                return Ok(true);
+            }
+            if !p.is(FROM) && !p.err_mode {
+                return p.mismatch().map(|()| false);
+            }
+            // In error-recovery mode the sync does nothing: fromClause's match recovers.
+            p.from_clause().map(|()| false)
+        };
+        if lets(self)? {
+            while self.newlines_then(lets)? {}
         }
-        if !self.is(FROM) && !self.err_mode {
-            return self.mismatch();
-        }
-        // In error-recovery mode the sync does nothing: fromClause's match recovers.
-        self.from_clause()?;
-        self.newlines();
-        loop {
-            let a = self.la(1);
-            self.note(TS::of(&[LET, WINDOW, WHERE, ASOF]).union(JOIN_KINDS));
+        // `NEWLINE* (relationStep NEWLINE*)*` and the rest; `true`: a step.
+        while self.newlines_then(|p| {
+            let a = p.la(1);
+            p.note(TS::of(&[LET, WINDOW, WHERE, ASOF]).union(JOIN_KINDS));
             if a == LET {
                 // (relationStep NEWLINE*)* or the `let:` clause after the steps.
-                let k = self.choose(2, |p, k| {
+                let k = p.choose(2, |p, k| {
                     if k == 0 {
                         p.relation_step()
                     } else {
                         p.table_body_rest()
                     }
                 })?;
-                if k == 1 {
-                    self.exit();
-                    return Ok(());
-                }
-                self.newlines();
-                continue;
+                return Ok(k == 0);
             }
-            let step = matches!(a, WINDOW | WHERE | ASOF) || JOIN_KINDS.has(a);
-            if !step {
-                break;
+            if matches!(a, WINDOW | WHERE | ASOF) || JOIN_KINDS.has(a) {
+                p.relation_step()?;
+                return Ok(true);
             }
-            self.relation_step()?;
-            self.newlines();
-        }
-        self.table_body_rest()?;
+            p.table_body_rest().map(|()| false)
+        })? {}
         self.exit();
         Ok(())
     }
@@ -2369,48 +2420,60 @@ impl<'a> P<'a> {
         self.rule(move |p: &mut P<'a>| p.table_body_rest_hb())
     }
     fn table_body_rest_hb(&mut self) -> R {
-        if self.is(LET) {
+        let mut at = self.table_body_clause(0)?;
+        while let Some(stage) = at {
+            at = self.newlines_then(|p| p.table_body_clause(stage))?;
+        }
+        Ok(())
+    }
+    /// The rest's first clause at or after `stage` (0 let, 1 where after the let, 2 group
+    /// by, 3 select, 4 a named window, 5 satisfying, 6 qualify, 7 order by, 8 limit) and
+    /// the stage after it; `None`: no clause follows.
+    fn table_body_clause(&mut self, stage: u8) -> Result<Option<u8>, ()> {
+        if stage == 0 && self.is(LET) {
             self.let_clause()?;
-            self.newlines();
-            if self.is(WHERE) {
-                self.where_clause()?;
-                self.newlines();
-            }
+            return Ok(Some(1));
         }
-        if self.is(GROUP) {
+        if stage == 1 && self.is(WHERE) {
+            self.where_clause()?;
+            return Ok(Some(2));
+        }
+        if stage <= 2 && self.is(GROUP) {
             self.group_by_clause()?;
-            self.newlines();
+            return Ok(Some(3));
         }
-        if !self.is(SELECT) {
-            return self.mismatch();
+        if stage <= 3 {
+            if !self.is(SELECT) {
+                return self.mismatch().map(|()| None);
+            }
+            self.select_clause()?;
+            return Ok(Some(4));
         }
-        self.select_clause()?;
-        self.newlines();
-        while self.is_in(TS::of(&[WINDOW, LET])) {
+        if stage == 4 && self.is_in(TS::of(&[WINDOW, LET])) {
             self.named_window_declaration()?;
-            self.newlines();
+            return Ok(Some(4));
         }
-        if self.is_in(TS::of(&[SATISFYING, HAVING])) {
+        if stage <= 5 && self.is_in(TS::of(&[SATISFYING, HAVING])) {
             self.satisfying_clause()?;
-            self.newlines();
+            return Ok(Some(6));
         }
-        if self.is(QUALIFY) {
+        if stage <= 6 && self.is(QUALIFY) {
             self.qualify_clause()?;
-            self.newlines();
+            return Ok(Some(7));
         }
-        if self.is(ORDER) {
+        if stage <= 7 && self.is(ORDER) {
             self.order_by_clause()?;
-            self.newlines();
+            return Ok(Some(8));
         }
-        if self.is(LIMIT) {
+        if stage <= 8 && self.is(LIMIT) {
             self.enter(RULE_limitClause);
             self.tok();
             self.expression()?;
             self.expect(NEWLINE)?;
             self.exit();
-            self.newlines();
+            return Ok(Some(9));
         }
-        Ok(())
+        Ok(None)
     }
     fn relation_step(&mut self) -> R {
         self.rule(move |p: &mut P<'a>| p.relation_step_hb())
@@ -2701,18 +2764,38 @@ impl<'a> P<'a> {
     fn list_body_hb(&mut self, body_rule: u16, line: fn(&mut P<'a>) -> R, line_first: TS) -> R {
         self.enter(body_rule);
         self.body_newlines(line_first)?;
-        line(self)?;
+        self.list_line(line, line_first)?;
         loop {
             if self.is(NEWLINE) {
                 self.tok();
             } else if self.is_in(line_first) {
-                line(self)?;
+                self.list_line(line, line_first)?;
             } else {
                 break;
             }
         }
         self.exit();
         Ok(())
+    }
+    /// `line` of a list body, as a place the H1 pass resumes at.  An insertion taken on trust
+    /// at its end that neither another line nor the DEDENT every caller expects after the
+    /// body can follow is disproved here, as the caller's DEDENT would (each line of a body
+    /// after a missing NEWLINE parsed the body again from its start, quadratic).
+    fn list_line(&mut self, line: fn(&mut P<'a>) -> R, line_first: TS) -> R {
+        self.resuming(|p| {
+            line(p)?;
+            if p.live()
+                && !p.abort
+                && p.pending_ins.is_some_and(|(at, _)| at == p.pos)
+                && !p.is(NEWLINE)
+                && !p.is_in(line_first)
+                && p.la(1) != DEDENT
+                && p.pending_error()
+            {
+                return Err(());
+            }
+            Ok(())
+        })
     }
     fn let_clause(&mut self) -> R {
         self.rule(move |p: &mut P<'a>| p.let_clause_hb())
@@ -3273,31 +3356,33 @@ impl<'a> P<'a> {
     }
     fn window_spec_body_hb(&mut self) -> R {
         self.enter(RULE_windowSpecBody);
-        self.newlines();
-        if self.is(PARTITION) {
-            self.partition_by_clause()?;
-            self.newlines();
-            if self.is(ORDER) {
-                self.order_by_clause()?;
-                self.newlines();
+        self.newlines_then(|p| {
+            if p.is(PARTITION) {
+                p.partition_by_clause()?;
+                p.newlines();
+                if p.is(ORDER) {
+                    p.order_by_clause()?;
+                    p.newlines();
+                }
+                if p.is_in(TS::of(&[ROWS, RANGE, GROUPS])) {
+                    p.window_frame(RULE_windowFrameClause, true)?;
+                    p.newlines();
+                }
+            } else if p.is(ORDER) {
+                p.order_by_clause()?;
+                p.newlines();
+                if p.is_in(TS::of(&[ROWS, RANGE, GROUPS])) {
+                    p.window_frame(RULE_windowFrameClause, true)?;
+                    p.newlines();
+                }
+            } else if p.is_in(TS::of(&[ROWS, RANGE, GROUPS])) {
+                p.window_frame(RULE_windowFrameClause, true)?;
+                p.newlines();
+            } else {
+                return p.no_viable_here(TS::of(&[PARTITION, ORDER, ROWS, RANGE, GROUPS]));
             }
-            if self.is_in(TS::of(&[ROWS, RANGE, GROUPS])) {
-                self.window_frame(RULE_windowFrameClause, true)?;
-                self.newlines();
-            }
-        } else if self.is(ORDER) {
-            self.order_by_clause()?;
-            self.newlines();
-            if self.is_in(TS::of(&[ROWS, RANGE, GROUPS])) {
-                self.window_frame(RULE_windowFrameClause, true)?;
-                self.newlines();
-            }
-        } else if self.is_in(TS::of(&[ROWS, RANGE, GROUPS])) {
-            self.window_frame(RULE_windowFrameClause, true)?;
-            self.newlines();
-        } else {
-            return self.no_viable_here(TS::of(&[PARTITION, ORDER, ROWS, RANGE, GROUPS]));
-        }
+            Ok(())
+        })?;
         self.exit();
         Ok(())
     }
