@@ -1,21 +1,12 @@
 from __future__ import annotations
 
 import json
-from dataclasses import fields
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 import pietto.cli as cli
-from pietto._metadata.builder import build_semantic_metadata_artifact
-from pietto._metadata.model import SemanticMetadataType
-from pietto._metadata.serializer import semantic_metadata_artifact_to_json_dict
-from pietto.ast_nodes import Script, ShapeDef, TypeExpr
-from pietto.ir import build_ir
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, analyze
-from pietto.semantic.model import DecimalPrecisionScale
 
 VALID_SOURCE = (
     "type Money = Decimal(12, 2)\n"
@@ -202,34 +193,6 @@ def test_explain_json_keeps_artifact_v1_logical_decimal_schema(
     _assert_metadata_type_shapes_are_logical_decimal(metadata)
 
 
-def test_semantic_metadata_artifact_json_does_not_serialize_internal_carrier() -> None:
-    script, semantic_result, document = _metadata_json_from_source()
-
-    amount_type = _shape_field_type_expr(script, "amount")
-    money_type = _shape_field_type_expr(script, "money")
-    price_type = _shape_field_type_expr(script, "price")
-    assert semantic_result.model.decimal_precision_scale_for(
-        amount_type
-    ) == DecimalPrecisionScale(12, 2)
-    assert semantic_result.model.decimal_precision_scale_for(
-        money_type
-    ) == DecimalPrecisionScale(12, 2)
-    assert semantic_result.model.decimal_precision_scale_for(
-        price_type
-    ) == DecimalPrecisionScale(12, 2)
-    assert semantic_result.model.decimal_precision_scales
-
-    assert {"precision", "scale"}.isdisjoint(
-        {field.name for field in fields(SemanticMetadataType)}
-    )
-    _assert_no_precision_scale_keys(document)
-    serialized = json.dumps(document)
-    _assert_no_carrier_tokens(serialized)
-    _assert_metadata_type_shapes_are_logical_decimal(
-        cast(dict[str, object], document["metadata"])
-    )
-
-
 def test_project_json_v2_remains_discovery_only_for_decimal_sources(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -328,42 +291,6 @@ def _read_json_document(
     assert captured.out.endswith("}\n")
     assert not captured.out.endswith("\n\n")
     return cast(dict[str, object], json.loads(captured.out))
-
-
-def _metadata_json_from_source() -> tuple[Script, SemanticResult, dict[str, object]]:
-    parse_result = parse_source(VALID_SOURCE, path="slice6_valid.pietto")
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic_result = analyze(parse_result.ast)
-    assert semantic_result.diagnostics == ()
-
-    ir_result = build_ir(parse_result.ast, semantic_result.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-
-    artifact = build_semantic_metadata_artifact(
-        path="slice6_valid.pietto",
-        script=parse_result.ast,
-        semantic_result=semantic_result,
-        ir=ir_result.ir,
-        diagnostics=(),
-    )
-    return (
-        parse_result.ast,
-        semantic_result,
-        semantic_metadata_artifact_to_json_dict(artifact),
-    )
-
-
-def _shape_field_type_expr(script: Script, field_name: str) -> TypeExpr:
-    shape = next(
-        definition
-        for definition in script.definitions
-        if isinstance(definition, ShapeDef)
-    )
-    field = next(field for field in shape.fields if field.name == field_name)
-    return field.type_expr
 
 
 def _assert_metadata_type_shapes_are_logical_decimal(

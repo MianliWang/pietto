@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 from typing import Any, cast
 
 
 import pytest
 
+from _pietto_cli_public import check, run
 import pietto.semantic.window_analysis as window_analysis
 from pietto._project.model import (
     ProjectResolvedType,
@@ -33,7 +35,6 @@ from pietto.ast_nodes import (
     GroupByItem,
     LetBinding,
     LetClause,
-    LiteralExpr,
     NameExpr,
     QueryDef,
     Script,
@@ -139,6 +140,34 @@ def _parsed_relation(
     relation = parsed.ast.definitions[-1]
     assert isinstance(relation, (TableDef, QueryDef))
     return parsed.ast, relation
+
+
+def _checked(directory: Path, source: str) -> list[tuple[Any, ...]]:
+    """`pietto check --format json`: code, message, line, column, end line and
+    end column of each diagnostic (exit 1 with diagnostics, 0 without)."""
+    result = check(directory, source)
+    diagnostics = result.json["diagnostics"]
+    assert result.code == (1 if diagnostics else 0)
+    return [
+        (
+            item["code"],
+            item["message"],
+            *(
+                item["location"][key]
+                for key in ("line", "column", "end_line", "end_column")
+            ),
+        )
+        for item in diagnostics
+    ]
+
+
+def _codes(directory: Path, source: str) -> list[str]:
+    return [item[0] for item in _checked(directory, source)]
+
+
+def _call_diagnostic(code: str, message: str, call: str) -> tuple[Any, ...]:
+    """A diagnostic on the window call of the `ranking_value` line."""
+    return (code, message, 9, 25, 9, 25 + len(call))
 
 
 def _distribution_call(function_name: str, bucket_count: int = 4) -> str:
@@ -270,20 +299,6 @@ def _distribution_project_fact(
     )
     assert isinstance(result, WindowResultProjectFact)
     return result
-
-
-def _assert_unsupported(
-    source: str,
-    *,
-    code: str,
-    message: str | None = None,
-) -> tuple[WindowExpressionUnsupported, Diagnostic, TableDef | QueryDef]:
-    result, diagnostics, _, relation = _direct_distribution_analysis(source)
-    assert isinstance(result, WindowExpressionUnsupported)
-    assert [item.code for item in diagnostics] == [code]
-    if message is not None:
-        assert diagnostics[0].message == message
-    return result, diagnostics[0], relation
 
 
 def test_distribution_window_semantic_fact_shape_is_frozen_and_exact() -> None:
@@ -541,26 +556,6 @@ def test_distribution_non_null_formulas_evaluate_exactly(case: int) -> None:
     assert isinstance(formula.nullability, NonNullFormula)
 
 
-def test_percent_rank_abstract_structural_semantics_are_exact() -> None:
-    fact, _ = _canonical_distribution_fact(function_name="percent_rank")
-    assert fact.distribution_policy is DistributionWindowPolicy.PERCENT_RANK
-    assert isinstance(fact.ranking_fact, RankingWindowSemanticFact)
-    assert fact.ranking_fact.advance_policy is RankingAdvancePolicy.GAPPED_PEER_RANK
-    assert fact.ranking_fact.semantic_fact is fact.semantic_fact
-    assert fact.bucket_count is None
-    assert fact.peer_sensitive and fact.peer_key == fact.structural_order_key
-
-
-def test_cume_dist_abstract_structural_semantics_are_exact() -> None:
-    fact, _ = _canonical_distribution_fact(function_name="cume_dist")
-    assert fact.distribution_policy is DistributionWindowPolicy.CUMULATIVE_DISTRIBUTION
-    assert fact.identity.name == "cume_dist"
-    assert fact.ranking_fact is None
-    assert fact.bucket_count is None
-    assert fact.peer_sensitive
-    assert fact.peer_key == fact.structural_order_key
-
-
 @pytest.mark.parametrize("case", range(8))
 def test_ntile_balanced_bucket_semantics_and_bucket_count_are_exact(case: int) -> None:
     bucket_count = (1, 2, 3, 4, 7, 8, 16, 31)[case]
@@ -578,7 +573,7 @@ def test_ntile_balanced_bucket_semantics_and_bucket_count_are_exact(case: int) -
 
 @pytest.mark.parametrize("case", (*range(9), 14))
 def test_exact_distribution_identity_legality_case_namespace_and_later_functions(
-    case: int,
+    tmp_path: Path, case: int
 ) -> None:
     calls = {
         0: "percent_rank()",
@@ -592,31 +587,14 @@ def test_exact_distribution_identity_legality_case_namespace_and_later_functions
         8: "pkg.ntile(4)",
         14: "percent_rank_extra()",
     }
-    source = _program(call=calls[case])
-    result, diagnostics, _, _ = _direct_distribution_analysis(source)
-    if case < 3:
-        assert isinstance(result, DistributionWindowSemanticFact)
-        assert diagnostics == []
-    else:
-        assert isinstance(result, WindowExpressionUnsupported)
-        assert [item.code for item in diagnostics] == ["PIE-S2103"]
+    codes = _codes(tmp_path, _program(call=calls[case]))
+    assert codes == ([] if case < 3 else ["PIE-S2103"])
 
 
 @pytest.mark.parametrize("case", range(3))
-def test_ntile_literal_ast_shape_and_argument_classification_are_exact(
-    case: int,
-) -> None:
+def test_ntile_positive_integer_literal_is_accepted(tmp_path: Path, case: int) -> None:
     arguments = ("1", "4", "32")
-    result, diagnostics, _, relation = _direct_distribution_analysis(
-        _program(call=f"ntile({arguments[case]})")
-    )
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    assert len(expression.call.arguments) == 1
-    argument = expression.call.arguments[0]
-    assert type(argument) is LiteralExpr
-    assert type(argument.value) is int and argument.value > 0
-    assert isinstance(result, DistributionWindowSemanticFact)
-    assert diagnostics == []
+    assert _codes(tmp_path, _program(call=f"ntile({arguments[case]})")) == []
 
 
 @pytest.mark.parametrize("case", range(12))
@@ -694,7 +672,7 @@ def test_distribution_analysis_is_structurally_repeatable(case: int) -> None:
 
 
 @pytest.mark.parametrize("case", range(8))
-def test_wrong_distribution_arity_uses_pie_s2104(case: int) -> None:
+def test_wrong_distribution_arity_uses_pie_s2104(tmp_path: Path, case: int) -> None:
     calls = (
         "percent_rank(id)",
         "percent_rank(1, 2)",
@@ -708,26 +686,17 @@ def test_wrong_distribution_arity_uses_pie_s2104(case: int) -> None:
     expected_name = calls[case].split("(", 1)[0]
     expected_count = calls[case].count(",") + (0 if calls[case].endswith("()") else 1)
     expected_arity = 1 if expected_name == "ntile" else 0
-    _, diagnostic, relation = _assert_unsupported(
-        _program(call=calls[case]),
-        code="PIE-S2104",
-        message=(
-            f"Invalid arguments for function {expected_name}: expected "
-            f"{expected_arity}, got {expected_count}"
-        ),
+    message = (
+        f"Invalid arguments for function {expected_name}: expected "
+        f"{expected_arity}, got {expected_count}"
     )
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    assert diagnostic.location == SourceLocation(
-        path=expression.call.span.path,
-        line=expression.call.span.line,
-        column=expression.call.span.column,
-        end_line=expression.call.span.end_line,
-        end_column=expression.call.span.end_column,
-    )
+    assert _checked(tmp_path, _program(call=calls[case])) == [
+        _call_diagnostic("PIE-S2104", message, calls[case])
+    ]
 
 
 @pytest.mark.parametrize("case", range(12))
-def test_invalid_ntile_argument_uses_pie_s2104(case: int) -> None:
+def test_invalid_ntile_argument_uses_pie_s2104(tmp_path: Path, case: int) -> None:
     arguments = (
         "0",
         "-1",
@@ -742,22 +711,13 @@ def test_invalid_ntile_argument_uses_pie_s2104(case: int) -> None:
         "id + 1",
         "lower(label)",
     )
-    _, diagnostic, relation = _assert_unsupported(
-        _program(call=f"ntile({arguments[case]})"),
-        code="PIE-S2104",
-        message=(
-            "Invalid arguments for function ntile: expected one positive integer "
-            "literal"
-        ),
+    call = f"ntile({arguments[case]})"
+    message = (
+        "Invalid arguments for function ntile: expected one positive integer literal"
     )
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    assert diagnostic.location == SourceLocation(
-        path=expression.call.span.path,
-        line=expression.call.span.line,
-        column=expression.call.span.column,
-        end_line=expression.call.span.end_line,
-        end_column=expression.call.span.end_column,
-    )
+    assert _checked(tmp_path, _program(call=call)) == [
+        _call_diagnostic("PIE-S2104", message, call)
+    ]
 
 
 def _analyze_distribution_relation_override(
@@ -834,7 +794,9 @@ def test_unsupported_distribution_clause_and_shape_uses_pie_s2103(case: int) -> 
 
 
 @pytest.mark.parametrize("case", range(12))
-def test_distribution_partition_shapes_remain_unsupported(case: int) -> None:
+def test_distribution_partition_shapes_remain_unsupported(
+    tmp_path: Path, case: int
+) -> None:
     function_name = ("percent_rank", "cume_dist", "ntile")[case % 3]
     partitions = (
         ("id",),
@@ -842,23 +804,15 @@ def test_distribution_partition_shapes_remain_unsupported(case: int) -> None:
         ("id + 1",),
         ("id", "label"),
     )
-    result, diagnostics, _, _ = _direct_distribution_analysis(
-        _program(
-            call=_distribution_call(function_name),
-            partition=partitions[case // 3],
-        )
+    source = _program(
+        call=_distribution_call(function_name), partition=partitions[case // 3]
     )
-    if case // 3 == 2:
-        assert isinstance(result, WindowExpressionUnsupported)
-        assert [item.code for item in diagnostics] == ["PIE-S2103"]
-    else:
-        assert isinstance(result, DistributionWindowSemanticFact)
-        assert diagnostics == []
+    assert _codes(tmp_path, source) == (["PIE-S2103"] if case // 3 == 2 else [])
 
 
 @pytest.mark.parametrize("case", (*range(12), *range(15, 18)))
 def test_distribution_order_cardinality_and_direction_remain_unsupported(
-    case: int,
+    tmp_path: Path, case: int
 ) -> None:
     function_name = ("percent_rank", "cume_dist", "ntile")[case % 3]
     scenario = case // 3
@@ -869,25 +823,18 @@ def test_distribution_order_cardinality_and_direction_remain_unsupported(
         3: (("observed_at",), "desc"),
         5: (("1",), None),
     }[scenario]
-    result, diagnostics, _, _ = _direct_distribution_analysis(
-        _program(
-            call=_distribution_call(function_name),
-            order=order,
-            partition=("id",) if not order else (),
-            direction=direction,
-        )
+    source = _program(
+        call=_distribution_call(function_name),
+        order=order,
+        partition=("id",) if not order else (),
+        direction=direction,
     )
-    if scenario in {1, 2, 3}:
-        assert isinstance(result, DistributionWindowSemanticFact)
-        assert diagnostics == []
-    else:
-        assert isinstance(result, WindowExpressionUnsupported)
-        assert [item.code for item in diagnostics] == ["PIE-S2103"]
+    assert _codes(tmp_path, source) == ([] if scenario in {1, 2, 3} else ["PIE-S2103"])
 
 
 @pytest.mark.parametrize("case", (0, 1, 2, *range(6, 18)))
 def test_distribution_computed_unknown_and_invalid_qualified_order_fields_fail_closed(
-    case: int,
+    tmp_path: Path, case: int
 ) -> None:
     function_name = ("percent_rank", "cume_dist", "ntile")[case % 3]
     scenario = case // 3
@@ -899,29 +846,23 @@ def test_distribution_computed_unknown_and_invalid_qualified_order_fields_fail_c
         5: "lower(label)",
     }[scenario]
     expected_code = "PIE-S2103" if scenario in {0, 5} else "PIE-S2102"
-    result, diagnostics, _, _ = _direct_distribution_analysis(
-        _program(call=_distribution_call(function_name), order=(order,))
-    )
-    assert isinstance(result, WindowExpressionUnsupported)
-    assert [item.code for item in diagnostics] == [expected_code]
+    source = _program(call=_distribution_call(function_name), order=(order,))
+    assert _codes(tmp_path, source) == [expected_code]
 
 
 @pytest.mark.parametrize("case", range(6))
 def test_distribution_original_source_qualifier_does_not_cross_upstream(
-    case: int,
+    tmp_path: Path, case: int
 ) -> None:
     function_name = ("percent_rank", "cume_dist", "ntile")[case % 3]
     kind = "table" if case >= 3 else "query"
-    result, diagnostics, _, _ = _direct_distribution_analysis(
-        _program(
-            kind=kind,
-            call=_distribution_call(function_name),
-            upstream=True,
-            order=("rows.observed_at",),
-        )
+    source = _program(
+        kind=kind,
+        call=_distribution_call(function_name),
+        upstream=True,
+        order=("rows.observed_at",),
     )
-    assert isinstance(result, WindowExpressionUnsupported)
-    assert [item.code for item in diagnostics] == ["PIE-S2102"]
+    assert _codes(tmp_path, source) == ["PIE-S2102"]
 
 
 @pytest.mark.parametrize("case", range(12))
@@ -1025,7 +966,7 @@ def test_distribution_multiple_nested_and_same_select_windows_fail_closed(
 
 @pytest.mark.parametrize("case", range(12))
 def test_distribution_where_final_order_and_limit_coexist_without_alias_visibility(
-    case: int,
+    tmp_path: Path, case: int
 ) -> None:
     function_name = ("percent_rank", "cume_dist", "ntile")[case % 3]
     scenario = case // 3
@@ -1036,20 +977,19 @@ def test_distribution_where_final_order_and_limit_coexist_without_alias_visibili
         (True, True, True),
     )
     where, final_order, limit = combinations[scenario]
-    script, relation = _parsed_relation(
-        _program(
-            call=_distribution_call(function_name),
-            where=where,
-            final_order=final_order,
-            limit=limit,
-        ),
-        path="slice9.pietto",
+    source = _program(
+        call=_distribution_call(function_name),
+        where=where,
+        final_order=final_order,
+        limit=limit,
     )
-    semantic = analyze(script)
-    assert not any(item.code == "PIE-S2103" for item in semantic.diagnostics)
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    assert expression in semantic.model.expression_value_types
-    assert "ranking_value" in semantic.model.relation_row_schemas[relation].fields
+    assert _codes(tmp_path, source) == []
+    explained = run("explain", "main.pietto", "--format", "json", cwd=tmp_path)
+    assert [
+        [item["name"] for item in relation["projections"]]
+        for relation in explained.json["metadata"]["relations"]
+        if relation["name"] == "ranked"
+    ] == [["ranking_value"]]
 
 
 @pytest.mark.parametrize("case", range(21))
@@ -1117,25 +1057,9 @@ def test_project_ntile_literal_has_no_window_argument_dependency(case: int) -> N
     )
 
 
-@pytest.mark.parametrize("case", range(3))
-def test_distribution_alias_is_not_row_schema_downstream_or_final_order_visible(
-    case: int,
-) -> None:
-    function_name = ("percent_rank", "cume_dist", "ntile")[case % 3]
-    script, relation = _parsed_relation(
-        _program(call=_distribution_call(function_name)),
-        path="slice9.pietto",
-    )
-    semantic = analyze(script)
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    assert expression in semantic.model.expression_value_types
-    field = semantic.model.relation_row_schemas[relation].fields["ranking_value"]
-    assert field.resolved_type.name == ("Float" if function_name != "ntile" else "Int")
-
-
 @pytest.mark.parametrize("case", (3, 4, 6, 7, 8, 12, 13, 14))
 def test_distribution_diagnostic_code_message_location_and_order_are_exact(
-    case: int,
+    tmp_path: Path, case: int
 ) -> None:
     function_name = ("percent_rank", "cume_dist", "ntile")[case % 3]
     scenario = case // 3
@@ -1154,19 +1078,9 @@ def test_distribution_diagnostic_code_message_location_and_order_are_exact(
         source = _program(call=f"X{_distribution_call(function_name)}")
         expected_code = "PIE-S2103"
         location_kind = "call"
-    result, diagnostics, _, relation = _direct_distribution_analysis(source)
-    assert isinstance(result, WindowExpressionUnsupported)
-    assert [item.code for item in diagnostics] == [expected_code]
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    span = (
-        expression.spec.order_by[0].expression.span
-        if location_kind == "order"
-        else expression.call.span
-    )
-    assert diagnostics[0].location == SourceLocation(
-        path=span.path,
-        line=span.line,
-        column=span.column,
-        end_line=span.end_line,
-        end_column=span.end_column,
+    ((code, _, *location),) = _checked(tmp_path, source)
+    assert code == expected_code
+    call = source.splitlines()[8].split(" = ", 1)[1].split(" window(", 1)[0]
+    assert location == (
+        [11, 17, 11, 24] if location_kind == "order" else [9, 25, 9, 25 + len(call)]
     )

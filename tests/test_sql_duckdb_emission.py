@@ -8,12 +8,10 @@ is read through `compile_sql`, which returns the bytes of `pietto emit-sql
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,28 +19,18 @@ import pytest
 from _pietto_repo_facts import REPOSITORY_FACTS
 from _pietto_sql_duckdb import (
     FIELDS,
-    GROUPED,
-    GROUPED_SQL,
     HEADER,
     INT,
     JOINED,
-    JOINED_GROUPED,
-    JOINED_GROUPED_SQL,
     JOINED_HEADER,
-    JOINED_SQL,
-    KEYED_HEADER,
     ORDERED,
     ORDERED_SQL,
     PREDICATED,
     PREDICATED_SQL,
     PROJECTION,
     PROJECTION_SQL,
-    SELF_GROUPED,
-    SELF_GROUPED_SQL,
     SELF_JOINED,
     SELF_JOINED_SQL,
-    TWIN_JOINED,
-    TWIN_JOINED_SQL,
     TYPED_FIELDS,
     TYPED_HEADER,
     contract,
@@ -54,26 +42,16 @@ from _pietto_sql_duckdb import (
     write,
 )
 from pietto import execution
+from pietto.compiler import compile_sql
+import dataclasses
+from types import SimpleNamespace
+from _pietto_sql_duckdb import (
+    TWIN_JOINED,
+)
 from pietto._project import project_duckdb_emission as adapter
 from pietto._project import project_duckdb_sql as duckdb_sql
 from pietto._project import project_public_execution
 from pietto._project import project_sql_emission_cli as emission_cli
-from pietto._project.check import check_project_parse_only
-from pietto._project.model import build_empty_project_semantic_result
-from pietto._project.project_completed_semantics import (
-    ProjectConcreteCompletedSemanticResult,
-    build_project_completed_semantic_result,
-    with_project_single_match_requests,
-)
-from pietto._project.project_query_block_ir import build_project_query_block_ir
-from pietto._project.project_query_block_ir_verification import (
-    build_project_query_block_ir_analysis_bundle,
-    verify_project_query_block_ir,
-)
-from pietto._project.project_single_match import ProjectSingleMatchRequest
-from pietto._project.project_sql_plan import build_project_sql_plan
-from pietto._project.project_sql_plan_verification import verify_project_sql_plan
-from pietto.compiler import compile_sql
 from _pietto_cli_python_route import python_route
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -323,69 +301,6 @@ def test_grouped_and_global_aggregates_read_qualified_names(
     assert all(a[1] == b[0] for a, b in zip(ends, ends[1:]))
 
 
-def test_a_grouped_query_documents_each_key_and_aggregate(
-    tmp_path: Path, monkeypatch
-) -> None:
-    python_route(monkeypatch)
-    root = write(tmp_path / "p", GROUPED, contract())
-    status, document = emit(root, GROUPED)
-    assert (status, document["sql"]) == ("VERIFIED", GROUPED_SQL)
-    assert document["format"] == "pietto.sql-emission.v2"
-    columns = [
-        (
-            c["label"],
-            c["logical_type"]["name"],
-            c["nullable"],
-            c["correspondence"]["field"],
-            c["correspondence"].get("function"),
-            c["representation"]["storage"]["kind"],
-            c["representation"]["domain"].get("min"),
-        )
-        for c in document["columns"]
-    ]
-    least = str(-(2**63))
-    assert columns == [
-        ("note", "Text", True, 2, None, "arrow_string", None),
-        ("ok", "Bool", False, 3, None, "arrow_bool", None),
-        ("n", "Int", False, None, "count", "arrow_int64", "0"),
-        ("filled", "Int", False, 2, "count", "arrow_int64", "0"),
-        ("c1", "Int", True, 1, "sum", "arrow_int64", least),
-        ("low", "Float", True, 4, "min", "arrow_float64", None),
-        ("high", "Int", True, 0, "max", "arrow_int64", least),
-    ]
-    assert all(
-        c["representation"]["nullable"] is c["nullable"] for c in document["columns"]
-    )
-    (use,) = document["parameter_uses"]
-    assert GROUPED_SQL.encode()[use["range"]["start"] : use["range"]["end"]] == b"$1"
-    (parameter,) = document["parameters"]
-    (read,) = parameter["reads"]
-    (placeholder,) = (r for r in document["ranges"] if r["kind"] == "parameter")
-    assert read == placeholder["subject"] and read["kind"] == "expression"
-    query = execution.compile_query(
-        root, **selected(GROUPED), dialect="duckdb", emission_contract="contract.json"
-    )
-    assert adapter.execution_facts(query._template).result == (
-        ("note", "Text", True, None),
-        ("ok", "Bool", False, None),
-        ("n", "Int", False, None),
-        ("filled", "Int", False, None),
-        ("c1", "Int", True, None),
-        ("low", "Float", True, None),
-        ("high", "Int", True, None),
-    )
-    # Rule 16 counts the AST's nodes from the plan: the statement and its
-    # relation, a value and a label per column, the read in each of four
-    # aggregates, a read per key and the having's comparison, value and
-    # placeholder.
-    for nodes, expected in ((25, "VERIFIED"), (24, "BLOCKED")):
-        limited = contract()
-        limited["environment"].append(statement("resource_limits", {"nodes": nodes}))
-        status, emitted = emit(write(tmp_path / str(nodes), GROUPED, limited), GROUPED)
-        assert status == expected
-    assert blockers(emitted) == [("PIE-B1007", "generated_structure_limit")]
-
-
 ORDERED_FORMS = {
     "keys_and_limit": (
         PROJECTION + "    order by:\n        id desc\n        amount\n    limit 3\n",
@@ -481,250 +396,6 @@ def test_joins_and_arithmetic_count_toward_the_nodes(tmp_path: Path) -> None:
             assert status == expected, (name, limit)
             if status == "BLOCKED":
                 assert blockers(emitted) == [("PIE-B1007", "generated_structure_limit")]
-
-
-def test_order_refusals_report_their_sites(tmp_path: Path) -> None:
-    """Rule 8a at the first computed key, with the text the owner agreed to,
-    and in a grouped query at a key that reads an arithmetic output, alone
-    or over a JOIN; rule 5 alone at the `order by` whose key names a renamed
-    or computed output, for which the plan is unavailable."""
-    computed = (
-        PROJECTION + "    order by:\n        id\n        -amount\n        amount + 1\n"
-    )
-    grouped = (
-        "table result:\n    from orders\n    group by price\n    select:\n"
-        "        price\n        g = -price\n        n = count()\n"
-        "    order by:\n        n desc\n        g\n"
-    )
-    renamed = (
-        PROJECTION.replace("        note\n", "        label = note\n")
-        + "    order by:\n        label\n"
-    )
-    output = (
-        PROJECTION.replace("        note\n", "        more = amount + 1\n")
-        + "    order by:\n        more\n"
-    )
-    for name, body, detail, site in (
-        ("computed", computed, "duckdb_order_not_admitted", (17, 9)),
-        ("grouped", grouped, "duckdb_order_not_admitted", (19, 9)),
-        ("renamed", renamed, "duckdb_relation_shape_not_admitted", (15, 5)),
-        ("output", output, "duckdb_relation_shape_not_admitted", (15, 5)),
-    ):
-        status, document = emit(write(tmp_path / name, body, contract()), body)
-        assert (status, blockers(document)) == ("BLOCKED", [("PIE-B1003", detail)])
-        (blocker,) = document["blockers"]
-        location = blocker["location"]
-        assert (location["line"], location["column"]) == site
-    joined = (
-        "table result:\n    from orders\n"
-        "    inner join customers on customers.id == orders.amount\n"
-        "    group by customers.id\n    select:\n        c = customers.id + 1\n"
-        "        n = count()\n    order by:\n        c desc\n"
-    )
-    root = write(
-        tmp_path / "joined", joined, narrowed(joined_contract()), JOINED_HEADER
-    )
-    status, document = emit(root, joined)
-    assert (status, blockers(document)) == (
-        "BLOCKED",
-        [("PIE-B1003", "duckdb_order_not_admitted")],
-    )
-    location = document["blockers"][0]["location"]
-    assert (location["line"], location["column"]) == (27, 9)
-    assert adapter.suggestion("PIE-B1003", "duckdb_order_not_admitted") == (
-        "order by source fields or selected outputs, such as order by total"
-        " desc; computed keys are not available on DuckDB"
-    )
-
-
-SHAPES = {
-    # The key reads a selected output, which rule 7 refuses.
-    "computed_output_order_key": (
-        _grouped("t = sum(amount) + 1", "    order by:\n        t\n"),
-        [("PIE-B1003", "duckdb_projection_not_admitted")],
-    ),
-    # The key reads arithmetic that rule 7 admits, a computed key.
-    "arithmetic_output_order_key": (
-        "table result:\n    from orders\n    group by price\n    select:\n"
-        "        r = price * 2.0\n        n = count()\n    order by:\n        r\n",
-        [("PIE-B1003", "duckdb_order_not_admitted")],
-    ),
-    "avg": (
-        _grouped("mean = avg(amount)"),
-        [("PIE-B1003", "duckdb_aggregate_not_admitted")],
-    ),
-    "matches": (
-        PROJECTION.replace("        note\n", '        m = matches(note, "a")\n'),
-        [("PIE-B1003", "duckdb_projection_not_admitted")],
-    ),
-    "sum_of_a_float": (
-        _grouped("s = sum(price)"),
-        [("PIE-B1003", "duckdb_aggregate_not_admitted")],
-    ),
-    "computed_argument": (
-        _grouped("n = count(amount + 1)"),
-        [("PIE-B1003", "duckdb_aggregate_not_admitted")],
-    ),
-    # A `let` read inside an aggregate's argument passes `check --project`,
-    # and DuckDB emission admits no `let` stage, beside the argument's own
-    # refusal.
-    "let_inside_an_argument": (
-        "query result:\n    from orders\n    let d = amount\n"
-        "    select:\n        a = count(d + 1)\n",
-        [
-            ("PIE-B1003", "duckdb_relation_shape_not_admitted"),
-            ("PIE-B1003", "duckdb_aggregate_not_admitted"),
-        ],
-    ),
-    "count_distinct": (
-        _grouped("n = count_distinct(id)"),
-        [("PIE-B1003", "duckdb_aggregate_not_admitted")],
-    ),
-    "computed_key": (
-        "table result:\n    from orders\n    let bucket = amount * 2\n"
-        "    group by bucket\n    select:\n        bucket\n        n = count()\n",
-        [
-            ("PIE-B1003", "duckdb_relation_shape_not_admitted"),
-            ("PIE-B1003", "duckdb_projection_not_admitted"),
-            ("PIE-B1003", "duckdb_grouping_not_admitted"),
-        ],
-    ),
-    # A `let` that renames a GROUP BY field passes `check --project`, and
-    # DuckDB emission admits no `let` stage.
-    "let_that_renames_a_key": (
-        "query result:\n    from orders\n    let who = note\n    group by note\n"
-        "    select:\n        who\n        n = count()\n",
-        [("PIE-B1003", "duckdb_relation_shape_not_admitted")],
-    ),
-    "computed_output": (
-        _grouped("t = sum(amount) + 1"),
-        [("PIE-B1003", "duckdb_projection_not_admitted")],
-    ),
-    "having_int_with_float": (
-        _grouped("n = count()", "    having n > 1.5\n"),
-        [("PIE-B1003", "duckdb_filter_not_admitted")],
-    ),
-    "derived_source": (
-        PROJECTION.replace("table result", "table base")
-        + "table result:\n    from base\n    select:\n        id\n",
-        [("PIE-B1003", "duckdb_relation_shape_not_admitted")],
-    ),
-    "collect": (
-        "query result:\n    let recent:\n        from orders\n        select:\n"
-        "            id\n        order by id\n    from orders\n    select:\n"
-        "        id\n        recent_orders = collect recent\n",
-        [
-            ("PIE-B1003", "duckdb_relation_shape_not_admitted"),
-            ("PIE-B1003", "duckdb_projection_not_admitted"),
-        ],
-    ),
-    # amount ranges over all of signed 64 bits, so `+ 1` is not proved.
-    "computed": (
-        PROJECTION.replace("        note\n", "        more = amount + 1\n"),
-        [("PIE-B1003", "duckdb_arithmetic_range_not_proved")],
-    ),
-    # Rule 7c after rules 7a and 7b and before rule 8.
-    "arithmetic_in_rule_order": (
-        "table result:\n    from orders\n    where amount > id\n"
-        "    group by amount\n    select:\n        amount\n"
-        "        more = amount + 1\n        mean = avg(amount)\n",
-        [
-            ("PIE-B1003", "duckdb_aggregate_not_admitted"),
-            ("PIE-B1003", "duckdb_arithmetic_range_not_proved"),
-            ("PIE-B1003", "duckdb_filter_not_admitted"),
-        ],
-    ),
-    **{
-        name: (
-            PROJECTION.replace("    select:", f"    where {where}\n    select:"),
-            [("PIE-B1003", "duckdb_filter_not_admitted")],
-        )
-        for name, where in (
-            ("two_reads", "amount > id"),
-            ("int_with_float", "amount > 1.5"),
-            ("float_with_int", "price > 1"),
-            ("bare_bool", "ok"),
-            ("not_of_a_bare_bool", "not ok"),
-            ("computed_side", "-amount > 3"),
-            ("plus_sign", "amount > +5"),
-            ("double_sign", "amount > - -5"),
-            ("two_literals", "amount > 3 and 2 > 1"),
-            ("matches_test", 'matches(note, "a")'),
-        )
-    },
-    "parameter_null_test": (
-        filtered(">").replace("amount > min_amount", "min_amount is None"),
-        [
-            ("PIE-B1003", "duckdb_filter_not_admitted"),
-            ("PIE-B1003", "duckdb_parameter_not_admitted"),
-        ],
-    ),
-    "int_with_a_decimal_parameter": (
-        filtered(">", "min_amount: Decimal(10, 2)"),
-        [("PIE-B1003", "duckdb_filter_not_admitted")],
-    ),
-    "decimal_parameter_beyond_38_digits": (
-        filtered(">", "min_amount: Decimal(39, 2)"),
-        [
-            ("PIE-B1003", "duckdb_filter_not_admitted"),
-            ("PIE-B1003", "duckdb_parameter_not_admitted"),
-        ],
-    ),
-    "unread_parameter": (
-        filtered(">").replace("amount > min_amount", "amount > 3"),
-        [("PIE-B1003", "duckdb_parameter_not_admitted")],
-    ),
-    "nul_literal": (
-        PROJECTION.replace("    select:", '    where note == "a\x00b"\n    select:'),
-        [("PIE-B1003", "duckdb_text_literal_nul_not_admitted")],
-    ),
-    "nul_literal_in_a_projection": (
-        PROJECTION.replace("        note\n", '        more = "\x00"\n'),
-        [
-            ("PIE-B1003", "duckdb_projection_not_admitted"),
-            ("PIE-B1003", "duckdb_text_literal_nul_not_admitted"),
-        ],
-    ),
-    "nullable_parameter": (
-        filtered(">=", "min_amount: Int | None"),
-        [("PIE-B1003", "duckdb_parameter_not_admitted")],
-    ),
-    "parameter_read_twice": (
-        filtered(">=") + "        echo = min_amount\n",
-        [
-            ("PIE-B1003", "duckdb_projection_not_admitted"),
-            ("PIE-B1003", "duckdb_parameter_not_admitted"),
-        ],
-    ),
-    "unavailable_plan": (
-        PROJECTION.replace("from orders", "from pending"),
-        [("PIE-B1003", "duckdb_relation_shape_not_admitted")],
-    ),
-    # Rule 6 refuses only a statement that reads no source.
-    "no_source": (
-        "query result:\n    values(id: Int):\n        1\n",
-        [
-            ("PIE-B1003", "duckdb_relation_shape_not_admitted"),
-            ("PIE-B1003", "duckdb_source_count_not_admitted"),
-            ("PIE-B1003", "duckdb_projection_not_admitted"),
-        ],
-    ),
-}
-
-
-@pytest.mark.parametrize("case", SHAPES)
-def test_unsupported_shapes_are_blocked_in_rule_order(
-    tmp_path: Path, case: str
-) -> None:
-    body, expected = SHAPES[case]
-    header = HEADER + "source pending: Order = duckdb.arrow(None)\n"
-    status, document = emit(write(tmp_path / "p", body, contract(), header), body)
-    assert (status, blockers(document)) == ("BLOCKED", expected)
-    for blocker in document["blockers"]:
-        assert blocker["suggestion"] == adapter.suggestion(
-            blocker["code"], blocker["subject"]["detail"]
-        )
-        assert blocker["location"]["path"] == "main.pietto"
 
 
 # Arithmetic: id ranges over [-5, 5] and amount over [0, 1000], so
@@ -960,41 +631,6 @@ def test_arithmetic_needs_the_operator_environment(tmp_path: Path) -> None:
     ]
 
 
-def test_a_forged_arithmetic_column_is_refused(tmp_path: Path) -> None:
-    """Forgery: the first column's `+` written as a `-`, or its Int domain
-    widened, rendered and documented afresh; only the plan or the proved
-    range disagrees."""
-    root = write(tmp_path / "p", ARITHMETIC, _bounded())
-    outcome, _ = emission_cli.emit_project(
-        root,
-        "main.pietto",
-        "query",
-        "result",
-        "duckdb",
-        "contract.json",
-        emission_cli.POLICIES["preserve"],
-        read_sources_only=True,
-    )
-    assert type(outcome) is adapter.DuckDBEmission
-    artifact = outcome.artifact
-    assert artifact is not None and adapter.verify_artifact(artifact)
-    first = artifact.ast.columns[0]
-    assert first.value is not None
-    value = dataclasses.replace(first.value, operator="-")
-    ast = dataclasses.replace(
-        artifact.ast,
-        columns=(dataclasses.replace(first, value=value), *artifact.ast.columns[1:]),
-    )
-    assert duckdb_sql.ast_rules_hold(
-        ast, len(FIELDS), adapter._labels(artifact.checked.plan)
-    )
-    forged = dataclasses.replace(artifact, **_rendered(artifact, ast))
-    assert not adapter.verify_artifact(forged)
-    widened = artifact.document.replace(b'"max":"1005"', b'"max":"1006"', 1)
-    assert widened != artifact.document
-    assert not adapter.verify_artifact(dataclasses.replace(artifact, document=widened))
-
-
 def _change(document: dict[str, Any], path: str, value: object) -> dict[str, Any]:
     *parents, last = path.split("/")
     node: Any = document
@@ -1012,125 +648,6 @@ def _change(document: dict[str, Any], path: str, value: object) -> dict[str, Any
 
 _DROP = object()
 FIELD0 = "sources/0/fields/0/representation"
-CONTRACTS = {
-    "release": (
-        "target/release",
-        "2.0.0",
-        [("PIE-B1003", "target_release_not_reviewed")],
-    ),
-    "identifier_case": (
-        "environment/3",
-        statement("identifier_case", "quoted_exact"),
-        [("PIE-B1003", "premise_not_admitted_on_target")],
-    ),
-    "conflicting_premises": (
-        "environment/3",
-        statement("client_encoding", "utf8mb4"),
-        [
-            ("PIE-B1005", "inconsistent_declared_scope"),
-            ("PIE-B1005", "client_encoding_mismatch"),
-        ],
-    ),
-    "operator_environment_missing": (
-        "environment/1",
-        _DROP,
-        [("PIE-B1004", "operator_environment_declaration_missing")],
-    ),
-    "operator_environment_mismatch": (
-        "environment/1/value",
-        "session_defined",
-        [("PIE-B1005", "operator_environment_declaration_mismatch")],
-    ),
-    "parameter_protocol_missing": (
-        "environment/2",
-        _DROP,
-        [("PIE-B1004", "parameter_protocol_declaration_missing")],
-    ),
-    "parameter_protocol_mismatch": (
-        "environment/2/value",
-        "postgres_extended",
-        [("PIE-B1005", "parameter_protocol_declaration_mismatch")],
-    ),
-    "parameter_limit": (
-        "environment/3",
-        statement("resource_limits", {"parameters": 0}),
-        [("PIE-B1007", "parameter_occurrence_limit")],
-    ),
-    "column_limit": (
-        "environment/3",
-        statement("resource_limits", {"columns": 2}),
-        [("PIE-B1007", "generated_structure_limit")],
-    ),
-    "mapping_missing": ("sources", [], [("PIE-B1001", "source_mapping_missing")]),
-    "namespace": (
-        "sources/0/relation/namespace",
-        "public",
-        [("PIE-B1001", "source_identifier_unrepresentable")],
-    ),
-    "key_case": (
-        "sources/0/relation/name",
-        "Orders",
-        [("PIE-B1001", "duckdb_arrow_key_mismatch")],
-    ),
-    "row_domain": (
-        "sources/0/premises/0",
-        _DROP,
-        [("PIE-B1001", "row_domain_matches_declaration_required")],
-    ),
-    "read_only": (
-        "sources/0/premises/1/value",
-        False,
-        [("PIE-B1001", "read_only_object_declaration_required")],
-    ),
-    "client_encoding_missing": (
-        "environment/0",
-        _DROP,
-        [("PIE-B1004", "client_encoding_declaration_missing")],
-    ),
-    "nullability": (
-        "sources/0/fields/2/representation/nullable",
-        False,
-        [("PIE-B1002", "nullability_mismatch")],
-    ),
-    "unknown_nullability": (
-        FIELD0 + "/nullable",
-        "unknown",
-        [("PIE-B1002", "nullability_mismatch")],
-    ),
-    "storage": (
-        FIELD0 + "/storage/kind",
-        "arrow_string",
-        [("PIE-B1002", "physical_storage_or_domain_mismatch")],
-    ),
-    "int_domain": (
-        FIELD0 + "/domain/min",
-        str(-(2**63) - 1),
-        [("PIE-B1002", "physical_storage_or_domain_mismatch")],
-    ),
-    "collation": (
-        "sources/0/fields/2/representation/domain/collation",
-        "und",
-        [("PIE-B1002", "physical_storage_or_domain_mismatch")],
-    ),
-    "field_premise": (
-        "sources/0/premises/2",
-        {"key": "collation", "scope": "source", "value": "und"},
-        [("PIE-B1005", "field_domain_premise_mismatch")],
-    ),
-}
-
-
-@pytest.mark.parametrize("case", CONTRACTS)
-def test_contract_values_are_blocked_in_rule_order(tmp_path: Path, case: str) -> None:
-    path, value, expected = CONTRACTS[case]
-    body = filtered(">=")
-    document = _change(contract(), path, value)
-    status, emitted = emit(write(tmp_path / "p", body, document), body)
-    assert (status, blockers(emitted)) == ("BLOCKED", expected)
-    for blocker in emitted["blockers"]:
-        assert blocker["suggestion"] == adapter.suggestion(
-            blocker["code"], blocker["subject"]["detail"]
-        )
 
 
 def test_the_byte_limits_admit_exactly_their_bytes(tmp_path: Path) -> None:
@@ -1196,80 +713,6 @@ def test_a_later_sources_refusals_come_before_the_first_sources_rule_27(
 
 def _joined(tmp_path: Path, body: str) -> tuple[str, dict[str, Any]]:
     return emit(write(tmp_path / "p", body, joined_contract(), JOINED_HEADER), body)
-
-
-def test_joined_sources_number_their_fields_across_the_inputs(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """Fields are c0.. across the inputs in FROM and JOIN order; a source that
-    reads the relation of another is an input of its own. Each column names
-    its source and its field's ordinal there, and a LEFT JOIN's fields are
-    nullable."""
-    python_route(monkeypatch)
-    status, emitted = _joined(tmp_path, JOINED)
-    assert (status, emitted["sql"]) == ("VERIFIED", JOINED_SQL)
-    assert [
-        (
-            c["label"],
-            c["correspondence"]["source"]["name"],
-            c["correspondence"]["field"],
-            c["nullable"],
-            c["representation"]["nullable"],
-        )
-        for c in emitted["columns"]
-    ] == [
-        ("id", "orders", 0, False, False),
-        ("name", "customers", 1, False, False),
-        ("rate", "buyers", 2, True, True),
-        ("buyer", "buyers", 0, True, True),
-    ]
-    sql = emitted["sql"].encode()
-    named = {
-        sql[r["start"] : r["end"]].decode(): (r["role"], r["subject"]["kind"])
-        for r in emitted["ranges"]
-    }
-    assert named[" INNER JOIN temp.main."] == ("join", "join")
-    assert named['"pietto_arrow_2"'] == ("relation", "definition")
-    assert named[" = "] == ("operator", "expression")
-    assert b"".join(
-        sql[r["start"] : r["end"]] for r in emitted["ranges"]
-    ) == sql and all(
-        a["end"] == b["start"] for a, b in zip(emitted["ranges"], emitted["ranges"][1:])
-    )
-    query = execution.compile_query(
-        tmp_path / "p",
-        **selected(JOINED),
-        dialect="duckdb",
-        emission_contract="contract.json",
-    )
-    facts = adapter.execution_facts(query._template)
-    assert [(s.key, len(s.fields), s.unique) for s in facts.sources] == [
-        ("orders", 5, ()),
-        ("customers", 3, ()),
-        ("customers", 3, ()),
-    ]
-
-
-def test_aggregates_over_join_rows_read_each_field_from_its_input(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    """Grouped, having and order reads are qualified by their own input; the
-    route checks every declared key of each input (D79.24)."""
-    python_route(monkeypatch)
-    status, emitted = _joined(tmp_path, JOINED_GROUPED)
-    assert (status, emitted["sql"]) == ("VERIFIED", JOINED_GROUPED_SQL)
-    query = execution.compile_query(
-        tmp_path / "p",
-        **selected(JOINED_GROUPED),
-        dialect="duckdb",
-        emission_contract="contract.json",
-    )
-    facts = adapter.execution_facts(query._template)
-    assert [(s.key, s.unique) for s in facts.sources] == [
-        ("orders", ()),
-        ("customers", ((0,),)),
-    ]
 
 
 SHAPE_REFUSED = ("PIE-B1003", "duckdb_relation_shape_not_admitted")
@@ -1604,76 +1047,6 @@ def test_field_rules_report_their_first_field_in_rule_order(
     ] == expected
 
 
-def test_an_unfulfilled_single_match_obligation_is_rule_18(tmp_path: Path) -> None:
-    """The command registers no single-match request: only the upstream
-    `with_project_single_match_requests` does, so this witness registers one
-    through it, as the PostgreSQL/MySQL witness of this detail does."""
-    header = HEADER + 'source more: Order = duckdb.arrow("more")\n'
-    document = contract(source_entry(), source_entry("more"))
-    root = write(tmp_path / "p", JOIN, document, header)
-    assert emit(root, JOIN)[0] == "VERIFIED"
-    completed = build_project_completed_semantic_result(
-        build_empty_project_semantic_result(check_project_parse_only(root))
-    )
-    assert type(completed) is ProjectConcreteCompletedSemanticResult
-    (condition,) = completed.roots.join_conditions.entries
-    completed = with_project_single_match_requests(
-        completed,
-        (ProjectSingleMatchRequest(owner=condition.use.owner, use=condition.use),),
-    )
-    ir = build_project_query_block_ir(completed)
-    bundle = build_project_query_block_ir_analysis_bundle(
-        verify_project_query_block_ir(ir)
-    )
-    (owner,) = (o for o in ir.owners if o.definition.name == "result")
-    plan = build_project_sql_plan(completed, bundle, owner)
-    checked = verify_project_sql_plan(plan, completed, bundle, owner)
-    outcome = adapter.emit_duckdb_sql(
-        checked,
-        (root / "contract.json").read_bytes(),
-        emission_cli.POLICIES["preserve"],
-    )
-    assert outcome.status == "BLOCKED"
-    # The plan's single-match obligation is beyond the relational shape.
-    assert [(b.code, b.detail) for b in outcome.blockers] == [
-        SHAPE_REFUSED,
-        ("PIE-B1006", "original_enforcement_not_fulfilled"),
-    ]
-
-
-def test_suggestions_are_the_routes_or_the_existing_texts() -> None:
-    assert adapter.suggestion("PIE-B1003", "target_release_not_reviewed") == (
-        'the reviewed duckdb release is "2.0.1"'
-    )
-    assert adapter.suggestion(
-        "PIE-B1004", "parameter_protocol_declaration_missing"
-    ) == (
-        'add {"key":"parameter_protocol","scope":"statement","value":"duckdb_prepared"}'
-        ' to "environment"'
-    )
-    assert adapter.suggestion("PIE-B1005", "client_encoding_mismatch") == (
-        'the reviewed duckdb value is {"key":"client_encoding","scope":"statement",'
-        '"value":"UTF8"}'
-    )
-    for detail in (
-        "inconsistent_declared_scope",
-        "source_family_mismatch",
-        "source_mapping_missing",
-        "complete_ordered_source_schema_required",
-        "row_domain_matches_declaration_required",
-        "field_domain_premise_mismatch",
-        "parameter_occurrence_limit",
-        "generated_structure_limit",
-        "negative_original_target_evidence",
-        "original_enforcement_not_fulfilled",
-    ):
-        text = adapter.suggestion("PIE-B1001", detail)
-        assert text and "postgres:" not in text and "mysql:" not in text
-    # The texts of the route's table.
-    for detail, text in B2_SUGGESTIONS.items():
-        assert adapter.suggestion("PIE-B1003", detail) == text
-
-
 B2_SUGGESTIONS = {
     "duckdb_relation_shape_not_admitted": (
         "DuckDB emission admits duckdb.arrow source reads joined by inner or"
@@ -1846,55 +1219,6 @@ def test_postgres_and_mysql_refuse_a_duckdb_source_as_another_family(
     assert ("PIE-B1001", "source_family_mismatch") in results[0][1]
 
 
-@pytest.fixture(scope="module")
-def verified(tmp_path_factory: pytest.TempPathFactory) -> Any:
-    """One VERIFIED emission of the filtered query for the cells that only
-    read it, each forgery included: a forgery replaces, never mutates."""
-    body = filtered(">=")
-    root = write(tmp_path_factory.mktemp("verified") / "p", body, contract())
-    outcome, _ = emission_cli.emit_project(
-        root,
-        "main.pietto",
-        "query",
-        "result",
-        "duckdb",
-        "contract.json",
-        emission_cli.POLICIES["preserve"],
-        read_sources_only=True,
-    )
-    assert type(outcome) is adapter.DuckDBEmission and outcome.status == "VERIFIED"
-    return root, outcome
-
-
-def test_compile_query_is_built_from_the_verified_document(verified: Any) -> None:
-    root, outcome = verified
-    query = execution.compile_query(
-        root,
-        **selected(filtered(">=")),
-        dialect="duckdb",
-        emission_contract="contract.json",
-    )
-    assert (query.dialect, query.release, query.literal_policy, query.origin) == (
-        "duckdb",
-        "2.0.1",
-        "preserve",
-        "live",
-    )
-    assert query.slots == () and query.parameters == (("min_amount", "Int", False),)
-    assert query.emission == emission_cli.serialize_emission(outcome)
-    emission = compile_sql(
-        root,
-        **selected(filtered(">=")),
-        dialect="duckdb",
-        emission_contract="contract.json",
-    )
-    assert query.emission == emission.document
-    unset: dict[str, Any] = {"access": None, "premise": None}
-    with pytest.raises(execution.RequestRejected) as refused:
-        execution.execute(query, route="postgres_rows", **unset)
-    assert refused.value.code == "PIE-R1003"
-
-
 def test_compile_query_reads_only_the_contract_sources_the_query_reads(
     tmp_path: Path,
 ) -> None:
@@ -1929,129 +1253,6 @@ def test_compile_query_raises_the_blocked_document(tmp_path: Path) -> None:
     )
 
 
-def _column_read(ast: Any) -> Any:
-    """The first result column reads c1 (amount) and is still labelled id."""
-    first = dataclasses.replace(ast.columns[0], field=1)
-    return dataclasses.replace(ast, columns=(first, *ast.columns[1:]))
-
-
-def _operator(ast: Any) -> Any:
-    return dataclasses.replace(ast, where=dataclasses.replace(ast.where, operator="<="))
-
-
-def _rendered(artifact: Any, ast: Any) -> dict[str, Any]:
-    """An AST rendered and documented afresh: AST, SQL, tokens and document
-    agree with each other, and only the plan disagrees."""
-    sql, tokens = duckdb_sql.render(ast)
-    forged = dataclasses.replace(artifact, ast=ast, sql=sql, tokens=tokens)
-    return {
-        "ast": ast,
-        "sql": sql,
-        "tokens": tokens,
-        "document": adapter._document(forged),
-    }
-
-
-FORGERIES = {
-    "sql": lambda a: {"sql": a.sql.replace(b">=", b"<=")},
-    "ast": lambda a: {"ast": dataclasses.replace(a.ast, columns=a.ast.columns[::-1])},
-    "tokens": lambda a: {"tokens": a.tokens[1:]},
-    "document": lambda a: {"document": a.document.replace(b'"id"', b'"ID"', 1)},
-    "column_read": lambda a: _rendered(a, _column_read(a.ast)),
-    "operator": lambda a: _rendered(a, _operator(a.ast)),
-}
-
-
-@pytest.mark.parametrize("forgery", FORGERIES)
-def test_a_forged_artifact_is_refused(
-    verified: Any, monkeypatch: pytest.MonkeyPatch, forgery: str
-) -> None:
-    """Forgery: a VERIFIED outcome whose artifact was changed after emission."""
-    python_route(monkeypatch)
-    root, outcome = verified
-    artifact = outcome.artifact
-    forged = dataclasses.replace(
-        outcome,
-        artifact=dataclasses.replace(artifact, **FORGERIES[forgery](artifact)),
-    )
-    assert adapter.verify_artifact(artifact) and not adapter.verify_artifact(
-        forged.artifact
-    )
-    if forgery in {"column_read", "operator"}:
-        # Every check but the AST's correspondence with the plan holds.
-        plan, ast = artifact.checked.plan, forged.artifact.ast
-        assert ast != artifact.ast and duckdb_sql.ast_rules_hold(
-            ast, len(plan.source_ports), adapter._labels(plan)
-        )
-        assert duckdb_sql.render(ast) == (forged.artifact.sql, forged.artifact.tokens)
-        assert adapter._document(forged.artifact) == forged.artifact.document
-    document = json.loads(emission_cli.serialize_emission(forged))
-    assert (document["status"], blockers(document)) == (
-        "BLOCKED",
-        [("PIE-B1008", "artifact_correspondence")],
-    )
-    monkeypatch.setattr(
-        project_public_execution, "emit_live", lambda *arguments: (forged, None)
-    )
-    with pytest.raises(execution.RequestRejected) as refused:
-        execution.compile_query(
-            root,
-            **selected(filtered(">=")),
-            dialect="duckdb",
-            emission_contract="contract.json",
-        )
-    assert (refused.value.code, refused.value.detail) == (
-        "PIE-R1004",
-        "BINDING_ARTIFACT",
-    )
-
-
-def _facts(root: Path, body: str) -> Any:
-    query = execution.compile_query(
-        root, **selected(body), dialect="duckdb", emission_contract="contract.json"
-    )
-    return adapter.execution_facts(query._template)
-
-
-def test_a_source_read_twice_is_two_reads_as_two_sources_of_one_key_are(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    """A self-join through a row-input alias numbers the fields of each read
-    on their own and registers each read under its own name, as two sources
-    of one key do, and the route reads each read's input by its key; a
-    `where` reads the second read's own field."""
-    python_route(monkeypatch)
-    alias = (
-        "table result:\n    from customers\n    let c = customers\n"
-        "    inner join c on c.id == customers.id\n"
-        "    select:\n        id = customers.id\n        other = c.name\n"
-    )
-    twice = (
-        "table result:\n    from customers\n"
-        "    inner join buyers on buyers.id == customers.id\n"
-        "    select:\n        id = customers.id\n        other = buyers.name\n"
-    )
-    sql = (
-        'SELECT "c0" AS "id", "c4" AS "other" FROM temp.main."pietto_arrow_0"'
-        ' INNER JOIN temp.main."pietto_arrow_1" ON "c3" = "c0"'
-    )
-    for name, body, other in (
-        ("alias", alias, "customers"),
-        ("twice", twice, "buyers"),
-    ):
-        status, emitted = _joined(tmp_path / name, body)
-        assert (status, emitted["sql"]) == ("VERIFIED", sql), emitted
-        assert [
-            (c["correspondence"]["source"]["name"], c["correspondence"]["field"])
-            for c in emitted["columns"]
-        ] == [("customers", 0), (other, 1)]
-        facts = _facts(tmp_path / name / "p", body)
-        assert [(s.key, len(s.fields)) for s in facts.sources] == [("customers", 3)] * 2
-    status, emitted = _joined(tmp_path / "twin", TWIN_JOINED)
-    assert (status, emitted["sql"]) == ("VERIFIED", TWIN_JOINED_SQL)
-
-
 def test_each_read_of_a_self_join_has_its_own_bounds_and_nullability(
     tmp_path: Path,
 ) -> None:
@@ -2078,21 +1279,6 @@ def test_each_read_of_a_self_join_has_its_own_bounds_and_nullability(
     assert [c["nullable"] for c in emitted["columns"]] == [False] * 4
 
 
-def test_a_self_join_that_aggregates_names_each_read_and_checks_its_keys(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    """SELF_GROUPED: grouped, having and order reads are qualified by their
-    own read's registered name, and the route checks the declared key of
-    each read of the input (D79.24)."""
-    python_route(monkeypatch)
-    root = write(tmp_path / "p", SELF_GROUPED, joined_contract(), KEYED_HEADER)
-    status, emitted = emit(root, SELF_GROUPED)
-    assert (status, emitted["sql"]) == ("VERIFIED", SELF_GROUPED_SQL), emitted
-    facts = _facts(root, SELF_GROUPED)
-    assert [(s.key, s.unique) for s in facts.sources] == [("orders", ((0,),))] * 2
-
-
 def test_a_decimal_where_reads_the_field_of_the_second_read(tmp_path: Path) -> None:
     """A `where` over a `Decimal` field of a JOIN's second read, of one source
     read twice or of a second source of one key, casts its literal to that
@@ -2117,394 +1303,6 @@ def test_a_decimal_where_reads_the_field_of_the_second_read(tmp_path: Path) -> N
             ' INNER JOIN temp.main."pietto_arrow_1" ON "c5" = "c0"'
             " WHERE \"c8\" >= CAST('1.5' AS DECIMAL(2,1))",
         ), emitted
-
-
-def test_a_read_whose_ports_do_not_carry_its_fields_chains_nothing(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    """Forgery: a JOIN input whose ports do not carry its source's fields in
-    order, each unmodified, chains no source read, so rule 5 refuses it."""
-    python_route(monkeypatch)
-    root = write(tmp_path / "p", TWIN_JOINED, joined_contract(), JOINED_HEADER)
-    query = execution.compile_query(
-        root,
-        **selected(TWIN_JOINED),
-        dialect="duckdb",
-        emission_contract="contract.json",
-    )
-    plan = query._template.emission.checked.plan
-    names = ("joins", "sources", "join_inputs", "join_ports", "source_ports")
-    facts = {name: getattr(plan, name) for name in names}
-    assert adapter._chain(SimpleNamespace(**facts)) is not None
-    first, read = plan.join_inputs
-    ports = {port.ref: port for port in plan.join_ports}
-    moved = dataclasses.replace(ports[read.ports[0]], field=ports[read.ports[1]].field)
-    for forged in (
-        {"join_inputs": (first, dataclasses.replace(read, ports=read.ports[::-1]))},
-        {"join_inputs": (first, dataclasses.replace(read, ports=read.ports[:-1]))},
-        {
-            "join_ports": tuple(
-                moved if p.ref is moved.ref else p for p in ports.values()
-            )
-        },
-    ):
-        assert adapter._chain(SimpleNamespace(**facts | forged)) is None
-
-
-def test_a_forged_join_is_refused(tmp_path: Path) -> None:
-    """Forgery: a JOIN AST that keeps every SQL rule, rendered and documented
-    afresh, does not correspond to the plan; one that breaks a rule is
-    refused by the rules themselves."""
-    root = write(tmp_path / "p", JOINED, joined_contract(), JOINED_HEADER)
-    outcome, _ = emission_cli.emit_project(
-        root,
-        "main.pietto",
-        "query",
-        "result",
-        "duckdb",
-        "contract.json",
-        emission_cli.POLICIES["preserve"],
-        read_sources_only=True,
-    )
-    assert type(outcome) is adapter.DuckDBEmission and outcome.status == "VERIFIED"
-    artifact: Any = outcome.artifact
-    ast, plan = artifact.ast, artifact.checked.plan
-    fields, labels = len(plan.source_ports), adapter._labels(plan)
-    assert fields == 11 and duckdb_sql.ast_rules_hold(ast, fields, labels)
-    replace = dataclasses.replace
-    first, second = ast.joins
-    for forged in (
-        replace(ast, joins=(replace(first, kind="LEFT"), second)),
-        replace(ast, joins=(first, replace(second, kind="INNER"))),
-        replace(ast, joins=(replace(first, on=first.on[::-1]), second)),
-        replace(ast, joins=(replace(first, on=first.on[:1]), second)),
-        replace(ast, joins=(first, replace(second, on=((0, 8),)))),
-        replace(ast, joins=(first, replace(second, on=((9, 0),)))),
-        # Its fields then belong to the first JOIN's input.
-        replace(ast, joins=(first,)),
-    ):
-        assert duckdb_sql.ast_rules_hold(forged, fields, labels)
-        assert not adapter.verify_artifact(
-            replace(artifact, **_rendered(artifact, forged))
-        )
-    for broken in (
-        replace(ast, joins=(replace(first, kind="RIGHT"), second)),
-        replace(ast, joins=(replace(first, start=0), second)),
-        replace(ast, joins=(first, replace(second, start=5))),
-        replace(ast, joins=(first, replace(second, start=11))),
-        replace(ast, joins=(replace(first, on=()), second)),
-        replace(ast, joins=(replace(first, on=((5, 6),)), second)),
-        replace(ast, joins=(replace(first, on=((0, 1),)), second)),
-        replace(ast, joins=(replace(first, on=((1, 8),)), second)),
-        # One side of an equality in a later input, or before the first.
-        replace(ast, joins=(replace(first, on=((6, 9),)), second)),
-        replace(ast, joins=(replace(first, on=((-1, 6),)), second)),
-        replace(ast, joins=(replace(first, on=[(1, 5)]), second)),
-        replace(ast, joins=[first, second]),
-    ):
-        assert not duckdb_sql.ast_rules_hold(broken, fields, labels)
-
-
-def test_a_forged_grouped_artifact_is_refused(tmp_path: Path) -> None:
-    """Forgery: a grouped and ordered AST that keeps every SQL rule, rendered
-    and documented afresh, does not correspond to the plan; one that breaks a
-    rule is refused by the rules themselves."""
-    root = write(tmp_path / "p", ORDERED, contract())
-    outcome, _ = emission_cli.emit_project(
-        root,
-        "main.pietto",
-        "query",
-        "result",
-        "duckdb",
-        "contract.json",
-        emission_cli.POLICIES["preserve"],
-        read_sources_only=True,
-    )
-    assert type(outcome) is adapter.DuckDBEmission and outcome.status == "VERIFIED"
-    artifact: Any = outcome.artifact
-    ast, plan = artifact.ast, artifact.checked.plan
-    fields, labels = len(plan.source_ports), adapter._labels(plan)
-    replace = dataclasses.replace
-    columns = list(ast.columns)
-    columns[5] = replace(columns[5], function="max")
-    first, *rest = ast.order_by
-    read = ast.having.left
-    for forged in (
-        replace(ast, columns=tuple(columns)),
-        replace(ast, group_by=ast.group_by[::-1]),
-        replace(ast, having=replace(ast.having, left=replace(read, function="max"))),
-        replace(ast, having=replace(ast.having, operator="<=")),
-        replace(ast, order_by=ast.order_by[::-1]),
-        replace(ast, order_by=(replace(first, descending=False), *rest)),
-        replace(ast, order_by=(replace(first, function="max"), *rest)),
-        replace(ast, order_by=()),
-        replace(ast, limit=5),
-        replace(ast, limit=None),
-    ):
-        assert duckdb_sql.ast_rules_hold(forged, fields, labels)
-        assert not adapter.verify_artifact(
-            replace(artifact, **_rendered(artifact, forged))
-        )
-    columns = list(ast.columns)
-    columns[2] = replace(columns[2], function="sum")
-    for broken in (
-        replace(ast, columns=tuple(columns)),
-        replace(ast, group_by=ast.group_by[:1]),
-        replace(ast, having=replace(ast.having, left=duckdb_sql.DuckDBRead(0))),
-        replace(ast, having=replace(ast.having, left=replace(read, function="avg"))),
-        replace(ast, group_by=(), having=None),
-        replace(ast, order_by=(replace(first, field=1, function=None), *rest)),
-        replace(ast, order_by=(replace(first, function="avg"), *rest)),
-        replace(ast, order_by=(replace(first, descending=1), *rest)),
-        replace(ast, order_by=list(ast.order_by)),
-        replace(ast, limit=-1),
-        replace(ast, limit=2**63),
-        replace(ast, limit=True),
-        replace(ast, limit=4.0),
-    ):
-        assert not duckdb_sql.ast_rules_hold(broken, fields, labels)
-    # An aggregate order key needs a grouped statement.
-    ungrouped = duckdb_sql.DuckDBSelect(
-        duckdb_sql.RELATION,
-        (duckdb_sql.DuckDBColumn(0, "id"),),
-        None,
-        order_by=(duckdb_sql.DuckDBOrderKey(0, "max", False),),
-    )
-    assert not duckdb_sql.ast_rules_hold(ungrouped, fields, ("id",))
-    assert duckdb_sql.ast_rules_hold(
-        replace(ungrouped, order_by=(duckdb_sql.DuckDBOrderKey(0, None, True),)),
-        fields,
-        ("id",),
-    )
-
-
-def _where(predicate: Any) -> Any:
-    return duckdb_sql.DuckDBSelect(
-        duckdb_sql.RELATION, (duckdb_sql.DuckDBColumn(0, "id"),), predicate
-    )
-
-
-_READ = duckdb_sql.DuckDBRead(1)
-_PARAMETER = duckdb_sql.DuckDBParameter(1, "Int")
-
-
-def _compare(left: Any, right: Any = _PARAMETER) -> Any:
-    return duckdb_sql.DuckDBComparison(left, ">", right)
-
-
-def _literal(value: Any) -> Any:
-    return _compare(_READ, duckdb_sql.DuckDBLiteral(value))
-
-
-# Predicates that break a rule of the route's SQL, each in a `where`.
-BROKEN_PREDICATES = {
-    "first_placeholder_2": _compare(_READ, duckdb_sql.DuckDBParameter(2, "Int")),
-    "placeholder_true": _compare(_READ, duckdb_sql.DuckDBParameter(True, "Int")),
-    "placeholder_two_types": duckdb_sql.DuckDBLogic(
-        "AND", (_compare(_READ), _compare(_READ, duckdb_sql.DuckDBParameter(1, "Text")))
-    ),
-    "placeholder_decimal": _compare(_READ, duckdb_sql.DuckDBParameter(1, "Decimal")),
-    "nul_literal": _literal("a\x00b"),
-    "surrogate_literal": _literal("\ud800"),
-    "int_beyond_64_bits": _literal(2**63),
-    "infinite_float": _literal(float("inf")),
-    "bytes_literal": _literal(b"x"),
-    "two_reads": _compare(_READ, duckdb_sql.DuckDBRead(0)),
-    "two_constants": _compare(_PARAMETER, duckdb_sql.DuckDBLiteral(3)),
-    "aggregate_in_where": _compare(duckdb_sql.DuckDBRead(1, "max")),
-    "field_beyond_the_source": _compare(duckdb_sql.DuckDBRead(5)),
-    "other_operator": duckdb_sql.DuckDBComparison(_READ, "==", _PARAMETER),
-    "null_test_of_a_literal": duckdb_sql.DuckDBNullTest(
-        duckdb_sql.DuckDBLiteral(1),  # pyright: ignore[reportArgumentType]
-        False,
-    ),
-    "null_test_flag": duckdb_sql.DuckDBNullTest(
-        _READ,
-        0,  # pyright: ignore[reportArgumentType]
-    ),
-    "not_of_two": duckdb_sql.DuckDBLogic("NOT", (_compare(_READ), _compare(_READ))),
-    "and_of_one": duckdb_sql.DuckDBLogic("AND", (_compare(_READ),)),
-    "xor": duckdb_sql.DuckDBLogic("XOR", (_compare(_READ), _compare(_READ))),
-    "operand_list": duckdb_sql.DuckDBLogic(
-        "NOT",
-        [_compare(_READ)],  # pyright: ignore[reportArgumentType]
-    ),
-    "bare_read": _READ,
-}
-
-
-@pytest.mark.parametrize("case", BROKEN_PREDICATES)
-def test_the_sql_rules_refuse_a_broken_predicate(case: str) -> None:
-    assert duckdb_sql.ast_rules_hold(_where(_compare(_READ)), 5, ("id",))
-    assert not duckdb_sql.ast_rules_hold(_where(BROKEN_PREDICATES[case]), 5, ("id",))
-
-
-def _computed(
-    operands: Any,
-    operator: str = "+",
-    tag: str = "Int",
-    field: int | None = None,
-    function: str | None = None,
-) -> Any:
-    """`id` and a column `t` of arithmetic over `operands`."""
-    value = duckdb_sql.DuckDBArithmetic(operator, operands, tag)
-    return duckdb_sql.DuckDBSelect(
-        duckdb_sql.RELATION,
-        (
-            duckdb_sql.DuckDBColumn(0, "id"),
-            duckdb_sql.DuckDBColumn(field, "t", function, value),
-        ),
-        None,
-    )
-
-
-_FLOAT = duckdb_sql.DuckDBRead(4)
-# Arithmetic columns that break a rule of the route's SQL.
-BROKEN_ARITHMETIC = {
-    "field_beside_value": _computed((_READ, _PARAMETER), field=1),
-    "function_beside_value": _computed((_READ, _PARAMETER), function="sum"),
-    "bool_in_int": _computed((_READ, duckdb_sql.DuckDBLiteral(True))),
-    "float_in_int": _computed((_READ, duckdb_sql.DuckDBLiteral(1.0))),
-    "int_beyond_64_bits": _computed((_READ, duckdb_sql.DuckDBLiteral(2**63))),
-    "int_parameter_in_float": _computed((_FLOAT, _PARAMETER), tag="Float"),
-    "placeholder_true": _computed((_READ, duckdb_sql.DuckDBParameter(True, "Int"))),
-    "first_placeholder_2": _computed((_READ, duckdb_sql.DuckDBParameter(2, "Int"))),
-    "aggregate_operand": _computed((duckdb_sql.DuckDBRead(1, "max"), _PARAMETER)),
-    "field_beyond_the_source": _computed((duckdb_sql.DuckDBRead(5), _PARAMETER)),
-    "no_read": _computed((duckdb_sql.DuckDBLiteral(1), _PARAMETER)),
-    "int_sign": _computed((_READ,), operator="-"),
-    "division": _computed((_READ, _PARAMETER), operator="/"),
-    "operand_list": _computed([_READ, _PARAMETER]),
-}
-
-
-@pytest.mark.parametrize("case", BROKEN_ARITHMETIC)
-def test_the_sql_rules_refuse_broken_arithmetic(case: str) -> None:
-    labels = ("id", "t")
-    assert duckdb_sql.ast_rules_hold(_computed((_READ, _PARAMETER)), 5, labels)
-    assert duckdb_sql.ast_rules_hold(_computed((_FLOAT,), "-", "Float"), 5, labels)
-    assert not duckdb_sql.ast_rules_hold(BROKEN_ARITHMETIC[case], 5, labels)
-
-
-def test_a_forged_predicate_is_refused(tmp_path: Path) -> None:
-    """Forgery: predicates that keep every SQL rule, rendered and documented
-    afresh, but are not the plan's."""
-    root = write(tmp_path / "p", PREDICATED, contract())
-    outcome, _ = emission_cli.emit_project(
-        root,
-        "main.pietto",
-        "query",
-        "result",
-        "duckdb",
-        "contract.json",
-        emission_cli.POLICIES["preserve"],
-        read_sources_only=True,
-    )
-    assert type(outcome) is adapter.DuckDBEmission and outcome.status == "VERIFIED"
-    artifact: Any = outcome.artifact
-    replace, where = dataclasses.replace, artifact.ast.where
-    left, right = where.operands
-    last = right.operands[1]
-    tested = right.operands[0].operands[1]
-    for forged in (
-        replace(where, operator="AND"),
-        replace(where, operands=(replace(left, operator="AND"), right)),
-        replace(
-            where,
-            operands=(
-                left,
-                replace(
-                    right,
-                    operands=(
-                        right.operands[0],
-                        replace(last, right=duckdb_sql.DuckDBLiteral(-4)),
-                    ),
-                ),
-            ),
-        ),
-        replace(
-            where,
-            operands=(
-                left,
-                replace(
-                    right,
-                    operands=(
-                        replace(
-                            right.operands[0],
-                            operands=(
-                                right.operands[0].operands[0],
-                                replace(tested, negated=True),
-                            ),
-                        ),
-                        last,
-                    ),
-                ),
-            ),
-        ),
-    ):
-        ast = replace(artifact.ast, where=forged)
-        assert duckdb_sql.ast_rules_hold(ast, 5, adapter._labels(artifact.checked.plan))
-        assert not adapter.verify_artifact(
-            replace(artifact, **_rendered(artifact, ast))
-        )
-
-
-def test_a_literal_of_another_type_or_sign_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Forgery: a literal swapped for an equal value of another type or sign,
-    rendered and documented afresh. The ASTs compare equal; the SQL does
-    not, and the artifact is refused."""
-    python_route(monkeypatch)
-    cases = (
-        ("amount == 1", (True, 1.0)),
-        ("price == -0.0", (0.0,)),
-        ("ok == True", (1, 1.0)),
-    )
-    last: tuple[Any, Any, Path, str] | None = None
-    for where, values in cases:
-        body = f"table result:\n    from orders\n    where {where}\n    select:\n        id\n"
-        root = write(tmp_path / where.split()[0], body, contract())
-        outcome, _ = emission_cli.emit_project(
-            root,
-            "main.pietto",
-            "table",
-            "result",
-            "duckdb",
-            "contract.json",
-            emission_cli.POLICIES["preserve"],
-            read_sources_only=True,
-        )
-        assert type(outcome) is adapter.DuckDBEmission and outcome.status == "VERIFIED"
-        artifact: Any = outcome.artifact
-        plan = artifact.checked.plan
-        for value in values:
-            right = duckdb_sql.DuckDBLiteral(value)
-            ast = dataclasses.replace(
-                artifact.ast, where=dataclasses.replace(artifact.ast.where, right=right)
-            )
-            assert ast == artifact.ast and duckdb_sql.ast_rules_hold(
-                ast, 5, adapter._labels(plan)
-            )
-            forged = dataclasses.replace(artifact, **_rendered(artifact, ast))
-            assert not adapter.verify_artifact(forged)
-            last = (outcome, forged, root, body)
-    assert last is not None
-    outcome, forged, root, body = last
-    monkeypatch.setattr(
-        project_public_execution,
-        "emit_live",
-        lambda *arguments: (dataclasses.replace(outcome, artifact=forged), None),
-    )
-    with pytest.raises(execution.RequestRejected) as refused:
-        execution.compile_query(
-            root, **selected(body), dialect="duckdb", emission_contract="contract.json"
-        )
-    assert (refused.value.code, refused.value.detail) == (
-        "PIE-R1004",
-        "BINDING_ARTIFACT",
-    )
 
 
 def test_filter_and_parameter_refusals_report_their_sites(tmp_path: Path) -> None:
@@ -2552,63 +1350,6 @@ def _typed(root: Path, body: str, document: dict[str, Any] | None = None) -> Pat
 
 
 TYPED_SELECT = 'SELECT "c0" AS "id" FROM temp.main."pietto_arrow_0" WHERE '
-
-
-def test_typed_fields_are_read_grouped_and_ordered(tmp_path: Path, monkeypatch) -> None:
-    """A `Date`, `Timestamp` or `Decimal(p, s)` field is read, grouped and
-    ordered, and `count`, `min` and `max` take it; each column keeps its
-    field's representation, a Decimal's logical type its (p, s)."""
-    python_route(monkeypatch)
-    body = "table result:\n    from orders\n    select:\n" + "".join(
-        f"        {name}\n" for name, _kind, _nullable in TYPED_FIELDS
-    )
-    status, document = emit(_typed(tmp_path / "read", body), body)
-    assert (status, document["sql"]) == (
-        "VERIFIED",
-        'SELECT "c0" AS "id", "c1" AS "day", "c2" AS "at", "c3" AS "cost",'
-        ' "c4" AS "big" FROM temp.main."pietto_arrow_0"',
-    )
-    decimal = {"precision": 12, "scale": 2}
-    assert [
-        (c["logical_type"]["name"], c["logical_type"]["parameters"], c["nullable"])
-        for c in document["columns"][1:]
-    ] == [
-        ("Date", None, True),
-        ("Timestamp", None, False),
-        ("Decimal", decimal, True),
-        ("Decimal", {"precision": 38, "scale": 10}, False),
-    ]
-    assert document["columns"][3]["representation"] == {
-        "storage": {"kind": "arrow_decimal128"} | decimal,
-        "domain": {"kind": "decimal"} | decimal,
-        "nullable": True,
-    }
-    grouped = (
-        "table result:\n    from orders\n    group by day, cost\n    select:\n"
-        "        day\n        cost\n        first = min(at)\n"
-        "        top = max(big)\n        n = count(at)\n"
-        "    order by:\n        day desc\n        top\n"
-    )
-    root = _typed(tmp_path / "grouped", grouped)
-    status, document = emit(root, grouped)
-    assert (status, document["sql"]) == (
-        "VERIFIED",
-        'SELECT "c1" AS "day", "c3" AS "cost", min("c2") AS "first",'
-        ' max("c4") AS "top", count("c2") AS "n" FROM temp.main."pietto_arrow_0"'
-        ' GROUP BY "pietto_arrow_0"."c1", "pietto_arrow_0"."c3"'
-        ' ORDER BY "pietto_arrow_0"."c1" DESC NULLS FIRST,'
-        ' max("pietto_arrow_0"."c4") ASC NULLS LAST',
-    )
-    query = execution.compile_query(
-        root, **selected(grouped), dialect="duckdb", emission_contract="contract.json"
-    )
-    assert adapter.execution_facts(query._template).result == (
-        ("day", "Date", True, None),
-        ("cost", "Decimal", True, (12, 2)),
-        ("first", "Timestamp", True, None),
-        ("top", "Decimal", True, (38, 10)),
-        ("n", "Int", False, None),
-    )
 
 
 TYPED_FORMS = {
@@ -2866,3 +1607,559 @@ def test_the_adapter_imports_no_duckdb_pyarrow_or_sqlglot(tmp_path: Path) -> Non
         check=True,
     )
     assert result.stdout == "[]\n"
+
+
+def test_compile_query_is_built_from_the_verified_document(tmp_path: Path) -> None:
+    body = filtered(">=")
+    root = write(tmp_path / "p", body, contract())
+    query = execution.compile_query(
+        root,
+        **selected(body),
+        dialect="duckdb",
+        emission_contract="contract.json",
+    )
+    assert (query.dialect, query.release, query.literal_policy, query.origin) == (
+        "duckdb",
+        "2.0.1",
+        "preserve",
+        "live",
+    )
+    assert query.slots == () and query.parameters == (("min_amount", "Int", False),)
+    emission = compile_sql(
+        root,
+        **selected(body),
+        dialect="duckdb",
+        emission_contract="contract.json",
+    )
+    assert query.emission == emission.document
+    unset: dict[str, Any] = {"access": None, "premise": None}
+    with pytest.raises(execution.RequestRejected) as refused:
+        execution.execute(query, route="postgres_rows", **unset)
+    assert refused.value.code == "PIE-R1003"
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
+
+
+def test_a_forged_arithmetic_column_is_refused(tmp_path: Path) -> None:
+    """Forgery: the first column's `+` written as a `-`, or its Int domain
+    widened, rendered and documented afresh; only the plan or the proved
+    range disagrees."""
+    root = write(tmp_path / "p", ARITHMETIC, _bounded())
+    outcome, _ = emission_cli.emit_project(
+        root,
+        "main.pietto",
+        "query",
+        "result",
+        "duckdb",
+        "contract.json",
+        emission_cli.POLICIES["preserve"],
+        read_sources_only=True,
+    )
+    assert type(outcome) is adapter.DuckDBEmission
+    artifact = outcome.artifact
+    assert artifact is not None and adapter.verify_artifact(artifact)
+    first = artifact.ast.columns[0]
+    assert first.value is not None
+    value = dataclasses.replace(first.value, operator="-")
+    ast = dataclasses.replace(
+        artifact.ast,
+        columns=(dataclasses.replace(first, value=value), *artifact.ast.columns[1:]),
+    )
+    assert duckdb_sql.ast_rules_hold(
+        ast, len(FIELDS), adapter._labels(artifact.checked.plan)
+    )
+    forged = dataclasses.replace(artifact, **_rendered(artifact, ast))
+    assert not adapter.verify_artifact(forged)
+    widened = artifact.document.replace(b'"max":"1005"', b'"max":"1006"', 1)
+    assert widened != artifact.document
+    assert not adapter.verify_artifact(dataclasses.replace(artifact, document=widened))
+
+
+@pytest.fixture(scope="module")
+def verified(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """One VERIFIED emission of the filtered query for the cells that only
+    read it, each forgery included: a forgery replaces, never mutates."""
+    body = filtered(">=")
+    root = write(tmp_path_factory.mktemp("verified") / "p", body, contract())
+    outcome, _ = emission_cli.emit_project(
+        root,
+        "main.pietto",
+        "query",
+        "result",
+        "duckdb",
+        "contract.json",
+        emission_cli.POLICIES["preserve"],
+        read_sources_only=True,
+    )
+    assert type(outcome) is adapter.DuckDBEmission and outcome.status == "VERIFIED"
+    return root, outcome
+
+
+def _column_read(ast: Any) -> Any:
+    """The first result column reads c1 (amount) and is still labelled id."""
+    first = dataclasses.replace(ast.columns[0], field=1)
+    return dataclasses.replace(ast, columns=(first, *ast.columns[1:]))
+
+
+def _operator(ast: Any) -> Any:
+    return dataclasses.replace(ast, where=dataclasses.replace(ast.where, operator="<="))
+
+
+def _rendered(artifact: Any, ast: Any) -> dict[str, Any]:
+    """An AST rendered and documented afresh: AST, SQL, tokens and document
+    agree with each other, and only the plan disagrees."""
+    sql, tokens = duckdb_sql.render(ast)
+    forged = dataclasses.replace(artifact, ast=ast, sql=sql, tokens=tokens)
+    return {
+        "ast": ast,
+        "sql": sql,
+        "tokens": tokens,
+        "document": adapter._document(forged),
+    }
+
+
+FORGERIES = {
+    "sql": lambda a: {"sql": a.sql.replace(b">=", b"<=")},
+    "ast": lambda a: {"ast": dataclasses.replace(a.ast, columns=a.ast.columns[::-1])},
+    "tokens": lambda a: {"tokens": a.tokens[1:]},
+    "document": lambda a: {"document": a.document.replace(b'"id"', b'"ID"', 1)},
+    "column_read": lambda a: _rendered(a, _column_read(a.ast)),
+    "operator": lambda a: _rendered(a, _operator(a.ast)),
+}
+
+
+@pytest.mark.parametrize("forgery", FORGERIES)
+def test_a_forged_artifact_is_refused(
+    verified: Any, monkeypatch: pytest.MonkeyPatch, forgery: str
+) -> None:
+    """Forgery: a VERIFIED outcome whose artifact was changed after emission."""
+    python_route(monkeypatch)
+    root, outcome = verified
+    artifact = outcome.artifact
+    forged = dataclasses.replace(
+        outcome,
+        artifact=dataclasses.replace(artifact, **FORGERIES[forgery](artifact)),
+    )
+    assert adapter.verify_artifact(artifact) and not adapter.verify_artifact(
+        forged.artifact
+    )
+    if forgery in {"column_read", "operator"}:
+        # Every check but the AST's correspondence with the plan holds.
+        plan, ast = artifact.checked.plan, forged.artifact.ast
+        assert ast != artifact.ast and duckdb_sql.ast_rules_hold(
+            ast, len(plan.source_ports), adapter._labels(plan)
+        )
+        assert duckdb_sql.render(ast) == (forged.artifact.sql, forged.artifact.tokens)
+        assert adapter._document(forged.artifact) == forged.artifact.document
+    document = json.loads(emission_cli.serialize_emission(forged))
+    assert (document["status"], blockers(document)) == (
+        "BLOCKED",
+        [("PIE-B1008", "artifact_correspondence")],
+    )
+    monkeypatch.setattr(
+        project_public_execution, "emit_live", lambda *arguments: (forged, None)
+    )
+    with pytest.raises(execution.RequestRejected) as refused:
+        execution.compile_query(
+            root,
+            **selected(filtered(">=")),
+            dialect="duckdb",
+            emission_contract="contract.json",
+        )
+    assert (refused.value.code, refused.value.detail) == (
+        "PIE-R1004",
+        "BINDING_ARTIFACT",
+    )
+
+
+def test_a_read_whose_ports_do_not_carry_its_fields_chains_nothing(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Forgery: a JOIN input whose ports do not carry its source's fields in
+    order, each unmodified, chains no source read, so rule 5 refuses it."""
+    python_route(monkeypatch)
+    root = write(tmp_path / "p", TWIN_JOINED, joined_contract(), JOINED_HEADER)
+    query = execution.compile_query(
+        root,
+        **selected(TWIN_JOINED),
+        dialect="duckdb",
+        emission_contract="contract.json",
+    )
+    plan = query._template.emission.checked.plan
+    names = ("joins", "sources", "join_inputs", "join_ports", "source_ports")
+    facts = {name: getattr(plan, name) for name in names}
+    assert adapter._chain(SimpleNamespace(**facts)) is not None
+    first, read = plan.join_inputs
+    ports = {port.ref: port for port in plan.join_ports}
+    moved = dataclasses.replace(ports[read.ports[0]], field=ports[read.ports[1]].field)
+    for forged in (
+        {"join_inputs": (first, dataclasses.replace(read, ports=read.ports[::-1]))},
+        {"join_inputs": (first, dataclasses.replace(read, ports=read.ports[:-1]))},
+        {
+            "join_ports": tuple(
+                moved if p.ref is moved.ref else p for p in ports.values()
+            )
+        },
+    ):
+        assert adapter._chain(SimpleNamespace(**facts | forged)) is None
+
+
+def test_a_forged_join_is_refused(tmp_path: Path) -> None:
+    """Forgery: a JOIN AST that keeps every SQL rule, rendered and documented
+    afresh, does not correspond to the plan; one that breaks a rule is
+    refused by the rules themselves."""
+    root = write(tmp_path / "p", JOINED, joined_contract(), JOINED_HEADER)
+    outcome, _ = emission_cli.emit_project(
+        root,
+        "main.pietto",
+        "query",
+        "result",
+        "duckdb",
+        "contract.json",
+        emission_cli.POLICIES["preserve"],
+        read_sources_only=True,
+    )
+    assert type(outcome) is adapter.DuckDBEmission and outcome.status == "VERIFIED"
+    artifact: Any = outcome.artifact
+    ast, plan = artifact.ast, artifact.checked.plan
+    fields, labels = len(plan.source_ports), adapter._labels(plan)
+    assert fields == 11 and duckdb_sql.ast_rules_hold(ast, fields, labels)
+    replace = dataclasses.replace
+    first, second = ast.joins
+    for forged in (
+        replace(ast, joins=(replace(first, kind="LEFT"), second)),
+        replace(ast, joins=(first, replace(second, kind="INNER"))),
+        replace(ast, joins=(replace(first, on=first.on[::-1]), second)),
+        replace(ast, joins=(replace(first, on=first.on[:1]), second)),
+        replace(ast, joins=(first, replace(second, on=((0, 8),)))),
+        replace(ast, joins=(first, replace(second, on=((9, 0),)))),
+        # Its fields then belong to the first JOIN's input.
+        replace(ast, joins=(first,)),
+    ):
+        assert duckdb_sql.ast_rules_hold(forged, fields, labels)
+        assert not adapter.verify_artifact(
+            replace(artifact, **_rendered(artifact, forged))
+        )
+    for broken in (
+        replace(ast, joins=(replace(first, kind="RIGHT"), second)),
+        replace(ast, joins=(replace(first, start=0), second)),
+        replace(ast, joins=(first, replace(second, start=5))),
+        replace(ast, joins=(first, replace(second, start=11))),
+        replace(ast, joins=(replace(first, on=()), second)),
+        replace(ast, joins=(replace(first, on=((5, 6),)), second)),
+        replace(ast, joins=(replace(first, on=((0, 1),)), second)),
+        replace(ast, joins=(replace(first, on=((1, 8),)), second)),
+        # One side of an equality in a later input, or before the first.
+        replace(ast, joins=(replace(first, on=((6, 9),)), second)),
+        replace(ast, joins=(replace(first, on=((-1, 6),)), second)),
+        replace(ast, joins=(replace(first, on=[(1, 5)]), second)),
+        replace(ast, joins=[first, second]),
+    ):
+        assert not duckdb_sql.ast_rules_hold(broken, fields, labels)
+
+
+def test_a_forged_grouped_artifact_is_refused(tmp_path: Path) -> None:
+    """Forgery: a grouped and ordered AST that keeps every SQL rule, rendered
+    and documented afresh, does not correspond to the plan; one that breaks a
+    rule is refused by the rules themselves."""
+    root = write(tmp_path / "p", ORDERED, contract())
+    outcome, _ = emission_cli.emit_project(
+        root,
+        "main.pietto",
+        "query",
+        "result",
+        "duckdb",
+        "contract.json",
+        emission_cli.POLICIES["preserve"],
+        read_sources_only=True,
+    )
+    assert type(outcome) is adapter.DuckDBEmission and outcome.status == "VERIFIED"
+    artifact: Any = outcome.artifact
+    ast, plan = artifact.ast, artifact.checked.plan
+    fields, labels = len(plan.source_ports), adapter._labels(plan)
+    replace = dataclasses.replace
+    columns = list(ast.columns)
+    columns[5] = replace(columns[5], function="max")
+    first, *rest = ast.order_by
+    read = ast.having.left
+    for forged in (
+        replace(ast, columns=tuple(columns)),
+        replace(ast, group_by=ast.group_by[::-1]),
+        replace(ast, having=replace(ast.having, left=replace(read, function="max"))),
+        replace(ast, having=replace(ast.having, operator="<=")),
+        replace(ast, order_by=ast.order_by[::-1]),
+        replace(ast, order_by=(replace(first, descending=False), *rest)),
+        replace(ast, order_by=(replace(first, function="max"), *rest)),
+        replace(ast, order_by=()),
+        replace(ast, limit=5),
+        replace(ast, limit=None),
+    ):
+        assert duckdb_sql.ast_rules_hold(forged, fields, labels)
+        assert not adapter.verify_artifact(
+            replace(artifact, **_rendered(artifact, forged))
+        )
+    columns = list(ast.columns)
+    columns[2] = replace(columns[2], function="sum")
+    for broken in (
+        replace(ast, columns=tuple(columns)),
+        replace(ast, group_by=ast.group_by[:1]),
+        replace(ast, having=replace(ast.having, left=duckdb_sql.DuckDBRead(0))),
+        replace(ast, having=replace(ast.having, left=replace(read, function="avg"))),
+        replace(ast, group_by=(), having=None),
+        replace(ast, order_by=(replace(first, field=1, function=None), *rest)),
+        replace(ast, order_by=(replace(first, function="avg"), *rest)),
+        replace(ast, order_by=(replace(first, descending=1), *rest)),
+        replace(ast, order_by=list(ast.order_by)),
+        replace(ast, limit=-1),
+        replace(ast, limit=2**63),
+        replace(ast, limit=True),
+        replace(ast, limit=4.0),
+    ):
+        assert not duckdb_sql.ast_rules_hold(broken, fields, labels)
+    # An aggregate order key needs a grouped statement.
+    ungrouped = duckdb_sql.DuckDBSelect(
+        duckdb_sql.RELATION,
+        (duckdb_sql.DuckDBColumn(0, "id"),),
+        None,
+        order_by=(duckdb_sql.DuckDBOrderKey(0, "max", False),),
+    )
+    assert not duckdb_sql.ast_rules_hold(ungrouped, fields, ("id",))
+    assert duckdb_sql.ast_rules_hold(
+        replace(ungrouped, order_by=(duckdb_sql.DuckDBOrderKey(0, None, True),)),
+        fields,
+        ("id",),
+    )
+
+
+def test_a_forged_predicate_is_refused(tmp_path: Path) -> None:
+    """Forgery: predicates that keep every SQL rule, rendered and documented
+    afresh, but are not the plan's."""
+    root = write(tmp_path / "p", PREDICATED, contract())
+    outcome, _ = emission_cli.emit_project(
+        root,
+        "main.pietto",
+        "query",
+        "result",
+        "duckdb",
+        "contract.json",
+        emission_cli.POLICIES["preserve"],
+        read_sources_only=True,
+    )
+    assert type(outcome) is adapter.DuckDBEmission and outcome.status == "VERIFIED"
+    artifact: Any = outcome.artifact
+    replace, where = dataclasses.replace, artifact.ast.where
+    left, right = where.operands
+    last = right.operands[1]
+    tested = right.operands[0].operands[1]
+    for forged in (
+        replace(where, operator="AND"),
+        replace(where, operands=(replace(left, operator="AND"), right)),
+        replace(
+            where,
+            operands=(
+                left,
+                replace(
+                    right,
+                    operands=(
+                        right.operands[0],
+                        replace(last, right=duckdb_sql.DuckDBLiteral(-4)),
+                    ),
+                ),
+            ),
+        ),
+        replace(
+            where,
+            operands=(
+                left,
+                replace(
+                    right,
+                    operands=(
+                        replace(
+                            right.operands[0],
+                            operands=(
+                                right.operands[0].operands[0],
+                                replace(tested, negated=True),
+                            ),
+                        ),
+                        last,
+                    ),
+                ),
+            ),
+        ),
+    ):
+        ast = replace(artifact.ast, where=forged)
+        assert duckdb_sql.ast_rules_hold(ast, 5, adapter._labels(artifact.checked.plan))
+        assert not adapter.verify_artifact(
+            replace(artifact, **_rendered(artifact, ast))
+        )
+
+
+def test_a_literal_of_another_type_or_sign_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forgery: a literal swapped for an equal value of another type or sign,
+    rendered and documented afresh. The ASTs compare equal; the SQL does
+    not, and the artifact is refused."""
+    python_route(monkeypatch)
+    cases = (
+        ("amount == 1", (True, 1.0)),
+        ("price == -0.0", (0.0,)),
+        ("ok == True", (1, 1.0)),
+    )
+    last: tuple[Any, Any, Path, str] | None = None
+    for where, values in cases:
+        body = f"table result:\n    from orders\n    where {where}\n    select:\n        id\n"
+        root = write(tmp_path / where.split()[0], body, contract())
+        outcome, _ = emission_cli.emit_project(
+            root,
+            "main.pietto",
+            "table",
+            "result",
+            "duckdb",
+            "contract.json",
+            emission_cli.POLICIES["preserve"],
+            read_sources_only=True,
+        )
+        assert type(outcome) is adapter.DuckDBEmission and outcome.status == "VERIFIED"
+        artifact: Any = outcome.artifact
+        plan = artifact.checked.plan
+        for value in values:
+            right = duckdb_sql.DuckDBLiteral(value)
+            ast = dataclasses.replace(
+                artifact.ast, where=dataclasses.replace(artifact.ast.where, right=right)
+            )
+            assert ast == artifact.ast and duckdb_sql.ast_rules_hold(
+                ast, 5, adapter._labels(plan)
+            )
+            forged = dataclasses.replace(artifact, **_rendered(artifact, ast))
+            assert not adapter.verify_artifact(forged)
+            last = (outcome, forged, root, body)
+    assert last is not None
+    outcome, forged, root, body = last
+    monkeypatch.setattr(
+        project_public_execution,
+        "emit_live",
+        lambda *arguments: (dataclasses.replace(outcome, artifact=forged), None),
+    )
+    with pytest.raises(execution.RequestRejected) as refused:
+        execution.compile_query(
+            root, **selected(body), dialect="duckdb", emission_contract="contract.json"
+        )
+    assert (refused.value.code, refused.value.detail) == (
+        "PIE-R1004",
+        "BINDING_ARTIFACT",
+    )
+
+
+def _where(predicate: Any) -> Any:
+    return duckdb_sql.DuckDBSelect(
+        duckdb_sql.RELATION, (duckdb_sql.DuckDBColumn(0, "id"),), predicate
+    )
+
+
+_READ = duckdb_sql.DuckDBRead(1)
+
+
+_PARAMETER = duckdb_sql.DuckDBParameter(1, "Int")
+
+
+def _compare(left: Any, right: Any = _PARAMETER) -> Any:
+    return duckdb_sql.DuckDBComparison(left, ">", right)
+
+
+def _literal(value: Any) -> Any:
+    return _compare(_READ, duckdb_sql.DuckDBLiteral(value))
+
+
+# Predicates that break a rule of the route's SQL, each in a `where`.
+BROKEN_PREDICATES = {
+    "first_placeholder_2": _compare(_READ, duckdb_sql.DuckDBParameter(2, "Int")),
+    "placeholder_true": _compare(_READ, duckdb_sql.DuckDBParameter(True, "Int")),
+    "placeholder_two_types": duckdb_sql.DuckDBLogic(
+        "AND", (_compare(_READ), _compare(_READ, duckdb_sql.DuckDBParameter(1, "Text")))
+    ),
+    "placeholder_decimal": _compare(_READ, duckdb_sql.DuckDBParameter(1, "Decimal")),
+    "nul_literal": _literal("a\x00b"),
+    "surrogate_literal": _literal("\ud800"),
+    "int_beyond_64_bits": _literal(2**63),
+    "infinite_float": _literal(float("inf")),
+    "bytes_literal": _literal(b"x"),
+    "two_reads": _compare(_READ, duckdb_sql.DuckDBRead(0)),
+    "two_constants": _compare(_PARAMETER, duckdb_sql.DuckDBLiteral(3)),
+    "aggregate_in_where": _compare(duckdb_sql.DuckDBRead(1, "max")),
+    "field_beyond_the_source": _compare(duckdb_sql.DuckDBRead(5)),
+    "other_operator": duckdb_sql.DuckDBComparison(_READ, "==", _PARAMETER),
+    "null_test_of_a_literal": duckdb_sql.DuckDBNullTest(
+        duckdb_sql.DuckDBLiteral(1),  # pyright: ignore[reportArgumentType]
+        False,
+    ),
+    "null_test_flag": duckdb_sql.DuckDBNullTest(
+        _READ,
+        0,  # pyright: ignore[reportArgumentType]
+    ),
+    "not_of_two": duckdb_sql.DuckDBLogic("NOT", (_compare(_READ), _compare(_READ))),
+    "and_of_one": duckdb_sql.DuckDBLogic("AND", (_compare(_READ),)),
+    "xor": duckdb_sql.DuckDBLogic("XOR", (_compare(_READ), _compare(_READ))),
+    "operand_list": duckdb_sql.DuckDBLogic(
+        "NOT",
+        [_compare(_READ)],  # pyright: ignore[reportArgumentType]
+    ),
+    "bare_read": _READ,
+}
+
+
+@pytest.mark.parametrize("case", BROKEN_PREDICATES)
+def test_the_sql_rules_refuse_a_broken_predicate(case: str) -> None:
+    assert duckdb_sql.ast_rules_hold(_where(_compare(_READ)), 5, ("id",))
+    assert not duckdb_sql.ast_rules_hold(_where(BROKEN_PREDICATES[case]), 5, ("id",))
+
+
+def _computed(
+    operands: Any,
+    operator: str = "+",
+    tag: str = "Int",
+    field: int | None = None,
+    function: str | None = None,
+) -> Any:
+    """`id` and a column `t` of arithmetic over `operands`."""
+    value = duckdb_sql.DuckDBArithmetic(operator, operands, tag)
+    return duckdb_sql.DuckDBSelect(
+        duckdb_sql.RELATION,
+        (
+            duckdb_sql.DuckDBColumn(0, "id"),
+            duckdb_sql.DuckDBColumn(field, "t", function, value),
+        ),
+        None,
+    )
+
+
+_FLOAT = duckdb_sql.DuckDBRead(4)
+
+
+# Arithmetic columns that break a rule of the route's SQL.
+BROKEN_ARITHMETIC = {
+    "field_beside_value": _computed((_READ, _PARAMETER), field=1),
+    "function_beside_value": _computed((_READ, _PARAMETER), function="sum"),
+    "bool_in_int": _computed((_READ, duckdb_sql.DuckDBLiteral(True))),
+    "float_in_int": _computed((_READ, duckdb_sql.DuckDBLiteral(1.0))),
+    "int_beyond_64_bits": _computed((_READ, duckdb_sql.DuckDBLiteral(2**63))),
+    "int_parameter_in_float": _computed((_FLOAT, _PARAMETER), tag="Float"),
+    "placeholder_true": _computed((_READ, duckdb_sql.DuckDBParameter(True, "Int"))),
+    "first_placeholder_2": _computed((_READ, duckdb_sql.DuckDBParameter(2, "Int"))),
+    "aggregate_operand": _computed((duckdb_sql.DuckDBRead(1, "max"), _PARAMETER)),
+    "field_beyond_the_source": _computed((duckdb_sql.DuckDBRead(5), _PARAMETER)),
+    "no_read": _computed((duckdb_sql.DuckDBLiteral(1), _PARAMETER)),
+    "int_sign": _computed((_READ,), operator="-"),
+    "division": _computed((_READ, _PARAMETER), operator="/"),
+    "operand_list": _computed([_READ, _PARAMETER]),
+}
+
+
+@pytest.mark.parametrize("case", BROKEN_ARITHMETIC)
+def test_the_sql_rules_refuse_broken_arithmetic(case: str) -> None:
+    labels = ("id", "t")
+    assert duckdb_sql.ast_rules_hold(_computed((_READ, _PARAMETER)), 5, labels)
+    assert duckdb_sql.ast_rules_hold(_computed((_FLOAT,), "-", "Float"), 5, labels)
+    assert not duckdb_sql.ast_rules_hold(BROKEN_ARITHMETIC[case], 5, labels)

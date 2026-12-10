@@ -6,10 +6,7 @@ from __future__ import annotations
 
 import pytest
 
-from pietto.errors import Diagnostic, Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
-from pietto.semantic.model import CheckMode
+from _pietto_semantic_expressions import Diagnostic, diagnostics
 
 _SHAPES = """shape Order:
     id: Int
@@ -90,16 +87,15 @@ def _located(source: str, diagnostics: tuple[Diagnostic, ...]) -> list[tuple]:
     return found
 
 
-def _check(body: str, mode: CheckMode | None = None) -> list[tuple]:
+def _check(body: str, mode: str | None = None) -> list[tuple]:
     source = _SHAPES + body
-    parsed = parse_source(source, path="input.pietto")
-    assert parsed.ast is not None, parsed.diagnostics
-    return _located(source, analyze(parsed.ast, mode_override=mode).diagnostics)
+    options = () if mode is None else ("--check-mode", mode)
+    return _located(source, diagnostics(source, *options))
 
 
-@pytest.mark.parametrize("mode", [None, *CheckMode])
+@pytest.mark.parametrize("mode", [None, "loose", "checked", "strict"])
 def test_a_where_test_on_the_null_extended_side_warns_in_every_check_mode(
-    mode: CheckMode | None,
+    mode: str | None,
 ) -> None:
     body = _query(
         "paid",
@@ -108,7 +104,7 @@ def test_a_where_test_on_the_null_extended_side_warns_in_every_check_mode(
     )
 
     assert _check(body, mode) == [
-        ("PIE-S2383", Severity.WARNING, 'o.status == "paid"', _left_join("o.status"))
+        ("PIE-S2383", "warning", 'o.status == "paid"', _left_join("o.status"))
     ]
 
 
@@ -126,8 +122,8 @@ def test_each_left_join_target_is_reported_once_at_its_first_rejecting_test() ->
     )
 
     assert _check(body) == [
-        ("PIE-S2383", Severity.WARNING, "r.name == o.status", _left_join("r.name")),
-        ("PIE-S2383", Severity.WARNING, "r.name == o.status", _left_join("o.status")),
+        ("PIE-S2383", "warning", "r.name == o.status", _left_join("r.name")),
+        ("PIE-S2383", "warning", "r.name == o.status", _left_join("o.status")),
     ]
 
 
@@ -222,26 +218,26 @@ def test_not_in_over_a_value_declared_none_able_warns_in_each_clause() -> None:
     assert _check(body) == [
         (
             "PIE-S2384",
-            Severity.WARNING,
+            "warning",
             'status not in ("closed", "banned")',
             _not_in("status"),
         ),
         (
             "PIE-S2384",
-            Severity.WARNING,
+            "warning",
             "region_id + 1 not in (3, 4)",
             _not_in("region_id"),
         ),
-        ("PIE-S2384", Severity.WARNING, 's not in ("closed",)', _not_in("s")),
+        ("PIE-S2384", "warning", 's not in ("closed",)', _not_in("s")),
         (
             "PIE-S2384",
-            Severity.WARNING,
+            "warning",
             "region_id - credit not in (1,)",
             _not_in("region_id", "credit"),
         ),
-        ("PIE-S2384", Severity.WARNING, 'o.note not in ("x",)', _not_in("o.note")),
-        ("PIE-S2384", Severity.WARNING, 'o.note not in ("x",)', _not_in("o.note")),
-        ("PIE-S2384", Severity.WARNING, "is_open(status)", _not_in("status")),
+        ("PIE-S2384", "warning", 'o.note not in ("x",)', _not_in("o.note")),
+        ("PIE-S2384", "warning", 'o.note not in ("x",)', _not_in("o.note")),
+        ("PIE-S2384", "warning", "is_open(status)", _not_in("status")),
     ]
 
 
@@ -253,8 +249,8 @@ def test_a_not_in_where_test_on_the_null_extended_side_gets_both_warnings() -> N
     )
 
     assert _check(body) == [
-        ("PIE-S2383", Severity.WARNING, 'o.note not in ("x",)', _left_join("o.note")),
-        ("PIE-S2384", Severity.WARNING, 'o.note not in ("x",)', _not_in("o.note")),
+        ("PIE-S2383", "warning", 'o.note not in ("x",)', _left_join("o.note")),
+        ("PIE-S2384", "warning", 'o.note not in ("x",)', _not_in("o.note")),
     ]
 
 
@@ -273,7 +269,7 @@ def test_a_not_in_where_test_on_the_null_extended_side_gets_both_warnings() -> N
             [
                 (
                     "PIE-S2107",
-                    Severity.WARNING,
+                    "warning",
                     'status not in ("closed", None)',
                     "A `None` option makes `not in` never true: SQL tests "
                     "`x != None`, which is never true; write "
@@ -346,7 +342,7 @@ def test_a_where_that_keeps_none_rows_does_not_silence_not_in_elsewhere(
     )
 
     assert _check(body) == [
-        ("PIE-S2384", Severity.WARNING, 'status not in ("closed",)', _not_in("status"))
+        ("PIE-S2384", "warning", 'status not in ("closed",)', _not_in("status"))
     ]
 
 
@@ -357,7 +353,7 @@ def test_a_test_that_already_has_an_error_gets_no_null_warning() -> None:
     )
 
     assert [item[:3] for item in _check(body)] == [
-        ("PIE-S2105", Severity.ERROR, "o.note == None")
+        ("PIE-S2105", "error", "o.note == None")
     ]
 
 
@@ -381,10 +377,7 @@ def test_not_in_over_a_field_of_unknown_nullability_is_silent() -> None:
         '    where status not in ("closed",)\n'
         "    select id\n"
     )
-    parsed = parse_source(source, path="input.pietto")
-    assert parsed.ast is not None
-
-    codes = {item.code for item in analyze(parsed.ast).diagnostics}
+    codes = {item.code for item in diagnostics(source)}
 
     assert not codes & {"PIE-S2383", "PIE-S2384"}
 
@@ -427,15 +420,12 @@ def test_a_where_test_of_an_asof_left_join_target_names_the_asof_remedies() -> N
         f"asof left join price on {KEY} and {TIME}",
         after="    where price.amount_cents > 3\n",
     )
-    parsed = parse_source(source, path="asof.pietto")
-    assert parsed.ast is not None
     assert [
-        (item.code, item.severity, item.message)
-        for item in analyze(parsed.ast).diagnostics
+        (item.code, item.severity, item.message) for item in diagnostics(source)
     ] == [
         (
             "PIE-S2383",
-            Severity.WARNING,
+            "warning",
             "`price.amount_cents` is None where `asof left join price` finds no "
             "match, so this WHERE test is never True on those rows and drops "
             "them, as `asof inner join price` would; to keep them, write "

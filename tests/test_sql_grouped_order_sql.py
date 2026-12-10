@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import replace
-from typing import cast
+from pathlib import Path
 
 import pytest
 
-import pietto.sql as sql_api
+import _pietto_cli_public as cli_public
+from collections.abc import Callable
+from dataclasses import replace
+from typing import cast
 from pietto.errors import Severity
 from pietto.ir import (
     FieldId,
@@ -33,46 +34,46 @@ SOURCE_SHAPE = (
 
 
 @pytest.mark.parametrize(
-    ("connector", "emitter", "expected_order", "forbidden_order_sql"),
+    ("connector", "dialect", "expected_order", "forbidden_order_sql"),
     [
-        ("postgres.table", emit_postgres_sql, '    "region" ASC', '"total"'),
-        ("mysql.table", emit_mysql_sql, "    `region` ASC", "`total`"),
+        ("postgres.table", "postgres", '    "region" ASC', '"total"'),
+        ("mysql.table", "mysql", "    `region` ASC", "`total`"),
     ],
 )
 def test_grouped_order_by_bare_group_key_output_renders_field_expression(
     connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
     expected_order: str,
     forbidden_order_sql: str,
+    tmp_path: Path,
 ) -> None:
-    result = emitter(
-        _compile(
-            _grouped_source(
-                connector,
-                projections=("region", "total = count()"),
-                order_items=("region asc",),
-            )
-        )
+    sql = _emit(
+        tmp_path,
+        _grouped_source(
+            connector,
+            projections=("region", "total = count()"),
+            order_items=("region asc",),
+        ),
+        dialect,
     )
 
-    assert result.diagnostics == ()
-    order_by = _order_by_clause(result.artifacts[0].sql)
+    order_by = _order_by_clause(sql)
     assert order_by == expected_order
     assert forbidden_order_sql not in order_by
 
 
 @pytest.mark.parametrize(
-    ("connector", "emitter", "expected_order", "forbidden_order_sql"),
+    ("connector", "dialect", "expected_order", "forbidden_order_sql"),
     [
         (
             "postgres.table",
-            emit_postgres_sql,
+            "postgres",
             '    "orders"."region" DESC',
             '"r"',
         ),
         (
             "mysql.table",
-            emit_mysql_sql,
+            "mysql",
             "    `orders`.`region` DESC",
             "`r`",
         ),
@@ -80,23 +81,23 @@ def test_grouped_order_by_bare_group_key_output_renders_field_expression(
 )
 def test_grouped_order_by_aliased_group_key_renders_underlying_field(
     connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
     expected_order: str,
     forbidden_order_sql: str,
+    tmp_path: Path,
 ) -> None:
-    result = emitter(
-        _compile(
-            _grouped_source(
-                connector,
-                group_keys=("orders.region",),
-                projections=("r = orders.region", "total = count()"),
-                order_items=("r desc",),
-            )
-        )
+    sql = _emit(
+        tmp_path,
+        _grouped_source(
+            connector,
+            group_keys=("orders.region",),
+            projections=("r = orders.region", "total = count()"),
+            order_items=("r desc",),
+        ),
+        dialect,
     )
 
-    assert result.diagnostics == ()
-    order_by = _order_by_clause(result.artifacts[0].sql)
+    order_by = _order_by_clause(sql)
     assert order_by == expected_order
     assert forbidden_order_sql not in order_by
 
@@ -147,33 +148,33 @@ def test_grouped_order_by_aggregate_outputs_render_underlying_expressions(
     expected_postgres: str,
     expected_mysql: str,
     forbidden_alias: str,
+    tmp_path: Path,
 ) -> None:
-    for connector, emitter, expected_order, quote in (
-        ("postgres.table", emit_postgres_sql, expected_postgres, '"'),
-        ("mysql.table", emit_mysql_sql, expected_mysql, "`"),
+    for dialect, expected_order, quote in (
+        ("postgres", expected_postgres, '"'),
+        ("mysql", expected_mysql, "`"),
     ):
-        result = emitter(
-            _compile(
-                _grouped_source(
-                    connector,
-                    projections=("region", projection),
-                    order_items=(order_item,),
-                )
-            )
+        sql = _emit(
+            tmp_path,
+            _grouped_source(
+                f"{dialect}.table",
+                projections=("region", projection),
+                order_items=(order_item,),
+            ),
+            dialect,
         )
 
-        assert result.diagnostics == ()
-        order_by = _order_by_clause(result.artifacts[0].sql)
+        order_by = _order_by_clause(sql)
         assert order_by == f"    {expected_order}"
         assert f"{quote}{forbidden_alias}{quote}" not in order_by
 
 
 @pytest.mark.parametrize(
-    ("connector", "emitter", "expected_sql"),
+    ("connector", "dialect", "expected_sql"),
     [
         (
             "postgres.table",
-            emit_postgres_sql,
+            "postgres",
             "SELECT\n"
             '    "region" AS "region",\n'
             '    CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total"\n'
@@ -189,7 +190,7 @@ def test_grouped_order_by_aggregate_outputs_render_underlying_expressions(
         ),
         (
             "mysql.table",
-            emit_mysql_sql,
+            "mysql",
             "SELECT\n"
             "    `region` AS `region`,\n"
             "    SUM((`amount` + `tax`)) AS `total`\n"
@@ -207,90 +208,91 @@ def test_grouped_order_by_aggregate_outputs_render_underlying_expressions(
 )
 def test_grouped_satisfying_order_by_and_limit_render_in_clause_order(
     connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
     expected_sql: str,
+    tmp_path: Path,
 ) -> None:
-    result = emitter(
-        _compile(
-            _grouped_source(
-                connector,
-                projections=("region", "total = sum(amount + tax)"),
-                satisfying="total > 1000",
-                order_items=("total desc", "region asc"),
-                limit="10",
-            )
-        )
+    sql = _emit(
+        tmp_path,
+        _grouped_source(
+            connector,
+            projections=("region", "total = sum(amount + tax)"),
+            satisfying="total > 1000",
+            order_items=("total desc", "region asc"),
+            limit="10",
+        ),
+        dialect,
     )
 
-    assert result.diagnostics == ()
-    sql = result.artifacts[0].sql
     assert sql == expected_sql
     assert sql.index("GROUP BY") < sql.index("HAVING") < sql.index("ORDER BY")
     assert sql.index("ORDER BY") < sql.index("LIMIT")
 
 
 @pytest.mark.parametrize(
-    ("connector", "emitter", "expected_order"),
+    ("connector", "dialect", "expected_order"),
     [
         (
             "postgres.table",
-            emit_postgres_sql,
+            "postgres",
             '    COUNT(*) DESC,\n    "region" ASC,\n    COUNT(*) ASC',
         ),
         (
             "mysql.table",
-            emit_mysql_sql,
+            "mysql",
             "    COUNT(*) DESC,\n    `region` ASC,\n    COUNT(*) ASC",
         ),
     ],
 )
 def test_grouped_order_preserves_duplicate_items_and_source_order(
     connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
     expected_order: str,
+    tmp_path: Path,
 ) -> None:
-    result = emitter(
-        _compile(
-            _grouped_source(
-                connector,
-                projections=("region", "total = count()"),
-                order_items=("total desc", "region", "total asc"),
-            )
-        )
+    sql = _emit(
+        tmp_path,
+        _grouped_source(
+            connector,
+            projections=("region", "total = count()"),
+            order_items=("total desc", "region", "total asc"),
+        ),
+        dialect,
     )
 
-    assert result.diagnostics == ()
-    assert _order_by_clause(result.artifacts[0].sql) == expected_order
+    assert _order_by_clause(sql) == expected_order
 
 
 @pytest.mark.parametrize(
-    ("connector", "emitter", "expected_order"),
+    ("connector", "dialect", "expected_order"),
     [
-        ("postgres.table", emit_postgres_sql, '    "amount" DESC'),
-        ("mysql.table", emit_mysql_sql, "    `amount` DESC"),
+        ("postgres.table", "postgres", '    "amount" DESC'),
+        ("mysql.table", "mysql", "    `amount` DESC"),
     ],
 )
 def test_no_group_sql_order_by_still_uses_input_scope(
     connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
     expected_order: str,
+    tmp_path: Path,
 ) -> None:
-    result = emitter(
-        _compile(
-            _source_prefix(connector) + "table sorted_orders:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        amount_alias = amount\n"
-            "    order by:\n"
-            "        amount desc\n"
-        )
+    sql = _emit(
+        tmp_path,
+        _source_prefix(connector) + "table sorted_orders:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        amount_alias = amount\n"
+        "    order by:\n"
+        "        amount desc\n",
+        dialect,
     )
 
-    assert result.diagnostics == ()
-    assert _order_by_clause(result.artifacts[0].sql) == expected_order
+    assert _order_by_clause(sql) == expected_order
 
 
-def test_no_group_projection_alias_order_restates_the_output_expression() -> None:
+def test_no_group_projection_alias_order_restates_the_output_expression(
+    tmp_path: Path,
+) -> None:
     source = (
         "table sorted_orders:\n"
         "    from orders\n"
@@ -300,42 +302,89 @@ def test_no_group_projection_alias_order_restates_the_output_expression() -> Non
         "        sort_key\n"
     )
 
-    postgres = emit_postgres_sql(_compile(_source_prefix("postgres.table") + source))
-    mysql = emit_mysql_sql(_compile(_source_prefix("mysql.table") + source))
+    postgres = _emit(tmp_path, _source_prefix("postgres.table") + source, "postgres")
+    mysql = _emit(tmp_path, _source_prefix("mysql.table") + source, "mysql")
 
     # Before: PIE-S2102 said an ORDER BY key outside a grouped query cannot
     # name a SELECT output. The key now reads the output, and the SQL
     # restates its expression instead of naming the alias.
-    assert postgres.diagnostics == ()
-    assert mysql.diagnostics == ()
-    assert _order_by_clause(postgres.artifacts[0].sql) == '    lower("status") ASC'
-    assert _order_by_clause(mysql.artifacts[0].sql) == "    LOWER(`status`) ASC"
+    assert _order_by_clause(postgres) == '    lower("status") ASC'
+    assert _order_by_clause(mysql) == "    LOWER(`status`) ASC"
 
 
-def test_unsupported_grouped_order_source_fails_semantically_before_sql() -> None:
-    parse_result = parse_source(
+def test_unsupported_grouped_order_source_fails_semantically_before_sql(
+    tmp_path: Path,
+) -> None:
+    run = cli_public.check(
+        tmp_path,
         _grouped_source(
             "postgres.table",
             projections=("region", "total = count()"),
             order_items=("sum(amount)",),
         ),
-        path="phase27-grouped-order-sql.pietto",
     )
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
 
-    result = analyze(parse_result.ast)
-
+    assert run.code == 1
     assert [
-        (diagnostic.code, diagnostic.message)
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        (diagnostic["code"], diagnostic["message"])
+        for diagnostic in run.json["diagnostics"]
+        if diagnostic["severity"] == "error"
     ] == [
         (
             "PIE-S2321",
             "Unsupported grouped ORDER BY item; expected a supported select output name",
         )
     ]
+
+
+def _grouped_source(
+    connector: str,
+    *,
+    projections: tuple[str, ...],
+    order_items: tuple[str, ...],
+    group_keys: tuple[str, ...] = ("region",),
+    satisfying: str | None = None,
+    limit: str | None = None,
+) -> str:
+    group_block = "".join(f"        {key}\n" for key in group_keys)
+    projection_block = "".join(f"        {projection}\n" for projection in projections)
+    satisfying_block = (
+        "" if satisfying is None else f"    having:\n        {satisfying}\n"
+    )
+    order_block = "".join(f"        {item}\n" for item in order_items)
+    limit_block = "" if limit is None else f"    limit {limit}\n"
+    return (
+        _source_prefix(connector) + "table grouped_orders:\n"
+        "    from orders\n"
+        "    group by:\n"
+        f"{group_block}"
+        "    select:\n"
+        f"{projection_block}"
+        f"{satisfying_block}"
+        "    order by:\n"
+        f"{order_block}"
+        f"{limit_block}"
+    )
+
+
+def _source_prefix(connector: str) -> str:
+    return SOURCE_SHAPE + f'source orders: Order = {connector}("orders")\n'
+
+
+def _emit(tmp_path: Path, source: str, dialect: str) -> str:
+    """The SQL of the source's one relation; the run must succeed."""
+    run = cli_public.emit_sql(tmp_path, source, dialect, "--format", "json")
+    assert (run.code, run.err) == (0, b""), run.out
+    (artifact,) = run.json["artifacts"]
+    return artifact["sql"]
+
+
+def _order_by_clause(sql: str) -> str:
+    _before, order_by = sql.split("ORDER BY\n", maxsplit=1)
+    return order_by.split("\nLIMIT", maxsplit=1)[0]
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
 
 
 @pytest.mark.parametrize(
@@ -416,50 +465,6 @@ def test_malformed_grouped_order_direction_still_fails_closed_with_pie_b1000(
     assert result.diagnostics[0].code == "PIE-B1000"
 
 
-def test_private_mysql_api_remains_unexported() -> None:
-    assert sql_api.__all__ == [
-        "SqlArtifact",
-        "SqlArtifactKind",
-        "SqlResult",
-        "emit_postgres_sql",
-    ]
-    assert not hasattr(sql_api, "emit_mysql_sql")
-
-
-def _grouped_source(
-    connector: str,
-    *,
-    projections: tuple[str, ...],
-    order_items: tuple[str, ...],
-    group_keys: tuple[str, ...] = ("region",),
-    satisfying: str | None = None,
-    limit: str | None = None,
-) -> str:
-    group_block = "".join(f"        {key}\n" for key in group_keys)
-    projection_block = "".join(f"        {projection}\n" for projection in projections)
-    satisfying_block = (
-        "" if satisfying is None else f"    having:\n        {satisfying}\n"
-    )
-    order_block = "".join(f"        {item}\n" for item in order_items)
-    limit_block = "" if limit is None else f"    limit {limit}\n"
-    return (
-        _source_prefix(connector) + "table grouped_orders:\n"
-        "    from orders\n"
-        "    group by:\n"
-        f"{group_block}"
-        "    select:\n"
-        f"{projection_block}"
-        f"{satisfying_block}"
-        "    order by:\n"
-        f"{order_block}"
-        f"{limit_block}"
-    )
-
-
-def _source_prefix(connector: str) -> str:
-    return SOURCE_SHAPE + f'source orders: Order = {connector}("orders")\n'
-
-
 def _compile(source: str) -> ScriptIR:
     parse_result = parse_source(source, path="phase27-grouped-order-sql.pietto")
     assert parse_result.diagnostics == ()
@@ -499,8 +504,3 @@ def _replace_relation(
             for definition in script_ir.definitions
         )
     )
-
-
-def _order_by_clause(sql: str) -> str:
-    _before, order_by = sql.split("ORDER BY\n", maxsplit=1)
-    return order_by.split("\nLIMIT", maxsplit=1)[0]

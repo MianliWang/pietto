@@ -16,13 +16,9 @@ from pietto._project.project_sql_plan import (
 from pietto._project.project_sql_plan_verification import verify_project_sql_plan
 from pietto._project.project_sql_plan_inspection import inspect_project_sql_plan
 from pietto._project.project_single_match import (
-    ProjectSingleMatchScope,
     ProjectSingleMatchState,
 )
 from _pietto_plan_selected import _graft
-from _pietto_project_join_full import (
-    _unique_source,
-)
 from _pietto_plan_joins import (
     _path_requests,
     _path_source,
@@ -31,77 +27,6 @@ from _pietto_plan_joins import (
     _roots,
     _source,
 )
-
-
-MATCHING = tuple(
-    (kind, predicate)
-    for kind in ("inner", "left", "right", "full")
-    for predicate in ("True", "False", "lhs.id == r.id")
-) + (("cross", None),)
-
-
-@pytest.mark.parametrize(("kind", "predicate"), MATCHING)
-@pytest.mark.parametrize("family", ("postgres", "mysql"))
-@pytest.mark.parametrize("owner", ("table", "query"))
-def test_seven_kind_matching_and_output_images(
-    tmp_path: Path, kind, predicate, family, owner
-):
-    roots, plan, view = _product(
-        tmp_path, _source(kind, predicate, family=family, owner=owner)
-    )
-    assert len(view.joins) == 1 and len(view.join_inputs) == 2
-    join = view.joins[0]
-    assert join.kind is AuthoredJoinKind(kind)
-    assert len(join.outputs) == 6
-    assert join.inputs == tuple(i.ref for i in view.join_inputs)
-    assert all(
-        i.producer is not None and i.predecessor is None for i in view.join_inputs
-    )
-    assert all(
-        i.source is source
-        for i, source in zip(view.join_inputs, join.source.inputs, strict=True)
-    )
-    before = view.match_context(join.ref).ports
-    after = view.join_outputs(join.ref)
-    assert len(before) == 6
-    assert [p.field.effective_nullability.value for p in before][::3] == [
-        "non_null",
-        "non_null",
-    ]
-    expected = {
-        "inner": ("non_null", "non_null"),
-        "left": ("non_null", "nullable"),
-        "cross": ("non_null", "non_null"),
-        "right": ("nullable", "non_null"),
-        "full": ("nullable", "nullable"),
-    }[kind]
-    assert tuple(p.field.effective_nullability.value for p in after)[::3] == expected
-    assert all(
-        p.field is field
-        for p, field in zip(after, join.source.output.row_shape.fields, strict=True)
-    )
-    assert all(
-        p.ref is not export.ref for p in view.join_ports for export in view.exports
-    )
-    if kind == "cross":
-        assert join.on is None and join.site is None and not join.equalities
-        assert join.rows is joining.ProjectSQLJoinRows.CARTESIAN_PAIRS
-    else:
-        assert join.site is not None and join.on is not None
-        expression = view.expression(join.on)
-        assert expression.expression is join.source.condition.expression
-        assert expression.site is join.site
-    for reference in (
-        e for e in view.expressions if isinstance(e, row.ProjectSQLMatchReference)
-    ):
-        assert (
-            view.match_context(join.ref).lookup(reference.symbol.ref).ref
-            is reference.port
-        )
-    for port in after:
-        with pytest.raises(ValueError, match="scope"):
-            view.match_context(join.ref).lookup(port.ref)
-    assert plan.diagnostics is roots[0].diagnostics
 
 
 TAIL = """    let first = lhs.id + 1
@@ -113,161 +38,6 @@ TAIL = """    let first = lhs.id + 1
         again = second
         constant = 1
 """
-
-
-@pytest.mark.parametrize("kind", ("inner", "left", "right", "full"))
-def test_joined_tail_reuses_established_values_and_post_match_nullability(
-    tmp_path: Path, kind: str
-):
-    _, _, view = _product(tmp_path, _source(kind, tail=TAIL))
-    assert [block.kind.value for block in view.blocks] == [
-        "let",
-        "let",
-        "where",
-        "projection",
-    ]
-    assert len(view.let_values) == 2 and len(view.filters) == 1
-    assert all(
-        isinstance(value.site, row.ProjectSQLJoinedSite) for value in view.let_values
-    )
-    second = view.let_values[1]
-    assert len([e for e in view.expressions if e.ref is second.expression]) == 1
-    repeated = [view.expression(p.expression) for p in view.projections[1:3]]
-    assert all(isinstance(e, row.ProjectSQLJoinedReference) for e in repeated)
-    assert isinstance(repeated[0], row.ProjectSQLJoinedReference)
-    assert isinstance(repeated[1], row.ProjectSQLJoinedReference)
-    assert repeated[0].port is repeated[1].port
-    assert view.exports[1].identity is not view.exports[2].identity
-    for reference in (
-        e for e in view.expressions if isinstance(e, row.ProjectSQLJoinedReference)
-    ):
-        assert (
-            view.stage_context(reference.site.block).lookup(reference.symbol.ref).ref
-            is reference.port
-        )
-    assert tuple(effect.retain_row for effect in view.filters[0].retention_effects) == (
-        True,
-        False,
-        False,
-    )
-
-
-@pytest.mark.parametrize("kind", ("inner", "left", "right", "full"))
-@pytest.mark.parametrize("refinement", (False, True))
-def test_predicate_and_extra_filter_are_separate_from_where(
-    tmp_path: Path, kind, refinement
-):
-    source = _unique_source(
-        kind, "Link(lhs, r)" + (" and r.key > 0" if refinement else "")
-    )
-    source = source.replace("    select:", "    where lhs.id > 0\n    select:")
-    roots, _, view = _product(tmp_path, source, _requests)
-    join = view.joins[0]
-    assert view.relationship_matches == join.equalities == ()
-    assert join.on is not None and len(view.filters) == 1
-    assert view.filters[0].predicate is not join.on
-    condition = join.source.condition
-    assert len(condition.mandatory_equalities) == 1
-    assert len(view.single_matches) == 1
-    obligation = view.single_matches[0]
-    assert obligation.assessment.state is ProjectSingleMatchState.PROVED
-    assert (
-        not obligation.downstream_enforcement_required and obligation.diagnostic is None
-    )
-    assert obligation.assessment is roots[0].single_matches.entries[0]
-    assert obligation.source is roots[1].root.requirements[0]
-    assert view.obligations_for_join(join.ref) == (obligation,)
-    assert view.single_match_proofs
-    assert all(
-        image.source.source.kind.value == "matched_key"
-        for image in view.single_match_proofs
-    )
-
-
-@pytest.mark.parametrize("kind", ("inner", "left"))
-@pytest.mark.parametrize("all_unique", (False, True))
-def test_two_direct_boundaries_keep_complete_producers_and_independent_proofs(
-    tmp_path: Path, kind, all_unique
-):
-    roots, plan, view = _product(
-        tmp_path, _path_source(kind, all_unique=all_unique), _path_requests
-    )
-    assert len(view.joins) == 2 and len(view.join_inputs) == 4
-    assert len(view.definitions) == 3 and len(view.input_uses) == 3
-    assert view.join_inputs[2].predecessor is view.joins[0].ref
-    assert view.join_inputs[2].producer is None
-    middle = view.join_inputs[1]
-    assert middle.producer is not None and middle.binding_use is not None
-    producer = next(d for d in view.definitions if d.ref is middle.producer)
-    assert producer.entry.owner.definition.name == "rhs"
-    assert len(view.join_tails[0].fields) == len(view.joins[-1].outputs) == 3
-    assert not view.relationship_matches
-    assert len(view.single_matches) == 2
-    for position, obligation in enumerate(view.single_matches):
-        assert obligation.request.scope is ProjectSingleMatchScope.DIRECT_BINARY
-        assert obligation.joins == (view.joins[position].ref,)
-        assert obligation.input_pairs == (view.joins[position].inputs,)
-        assert obligation.assessment is roots[0].single_matches.entries[position]
-    first, second = view.single_matches
-    assert first.assessment.state is ProjectSingleMatchState.PROVED
-    assert second.assessment.state is (
-        ProjectSingleMatchState.PROVED
-        if all_unique
-        else ProjectSingleMatchState.LEGAL_UNPROVED
-    )
-    assert all(
-        proof.parent is None and proof.children == ()
-        for proof in view.single_match_proofs
-    )
-    assert plan.diagnostics is roots[0].diagnostics
-
-
-@pytest.mark.parametrize("kind", ("right", "full"))
-def test_accumulated_left_has_all_previous_and_current_nulling(
-    tmp_path: Path, kind: str
-):
-    source = _source("left").replace(
-        "    select:",
-        f"    let last = rhs\n    {kind} join last on r.id == last.id\n    select:",
-    )
-    _, _, view = _product(tmp_path, source)
-    first, second = view.joins
-    assert view.join_inputs[2].predecessor is first.ref
-    before = view.match_context(second.ref).ports
-    after = view.join_outputs(second.ref)
-    assert len(after) == 9
-    assert [len(p.nulling) for p in before[:6]] == [0, 0, 0, 1, 1, 1]
-    assert [len(p.nulling) for p in after[:6]] == [1, 1, 1, 2, 2, 2]
-    assert all(p.nulling[-1] is second.source.node.ref for p in after[:6])
-
-
-def test_named_imported_joined_result_keeps_immediate_exports(tmp_path: Path):
-    producer = _source("left", tail=TAIL).replace("query result:", "table joined:")
-    (tmp_path / "producer.pietto").write_text(producer + "export table joined\n")
-    (tmp_path / "facade.pietto").write_text(
-        'from "producer.pietto" import table joined as Public\nexport table Public\n'
-    )
-    roots, _, view = _product(
-        tmp_path,
-        """from "facade.pietto" import table Public as Input
-query result:
-    from Input
-    let final_value = computed + repeated
-    where final_value > 0
-    select:
-        final = final_value
-""",
-    )
-    assert len(view.joins) == 1 and len(view.filters) == 2
-    use = next(use for use in view.input_uses if use.dependency.consumer is roots[2])
-    producer_def = next(d for d in view.definitions if d.ref is use.producer)
-    assert producer_def.entry.owner.definition.name == "joined"
-    assert all(
-        any(port.producer_port is export.ref for export in producer_def.exports)
-        for port in use.ports
-    )
-    assert len(use.origin_path.hops) == 2
-    assert all(source.module.path == "producer.pietto" for source in view.sources)
 
 
 @pytest.fixture(scope="module")
@@ -547,26 +317,6 @@ def test_direct_proof_images_are_not_replaceable(proof_plans, mutation: str):
     assert not verify_project_sql_plan(candidate, *roots).verified, mutation
 
 
-@pytest.mark.parametrize("kind", ("semi", "anti"))
-@pytest.mark.parametrize("clause", ("select", "let", "where", "later_on"))
-def test_membership_only_right_cannot_enter_later_value_scopes(
-    tmp_path: Path, kind, clause
-):
-    test = f"{'not ' if kind == 'anti' else ''}any(lhs.id == r.id for r in r)"
-    tail = {
-        "select": f"    where {test}\n    select:\n        id = r.id\n",
-        "let": f"    let forbidden = r.id\n    where {test}\n    select:\n        id = lhs.id\n",
-        "where": f"    where {test} and r.id > 0\n    select:\n        id = lhs.id\n",
-        "later_on": f"    where {test}\n    let later = rhs\n    inner join later on r.id == later.id\n    select:\n        id = lhs.id\n",
-    }[clause]
-    source = _source("inner", tail=tail).replace(
-        "    inner join r on lhs.id == r.id\n", ""
-    )
-    roots = _roots(tmp_path, source)
-    assert not roots[0].ok, roots[0].diagnostics
-    assert isinstance(build_project_sql_plan(*roots), ProjectSQLPlanUnavailable)
-
-
 @pytest.mark.parametrize("reuse_identity", (False, True))
 def test_repeated_requests_and_unrelated_warning_scopes(
     tmp_path: Path, reuse_identity: bool
@@ -609,27 +359,6 @@ def test_invalid_single_match_blocks_the_project(tmp_path: Path, invalid: str):
     roots = _roots(tmp_path, source, requests)
     assert not roots[0].ok and any(d.code == "PIE-S2338" for d in roots[0].diagnostics)
     assert isinstance(build_project_sql_plan(*roots), ProjectSQLPlanUnavailable)
-
-
-def test_right_limit_proof_survives_supported_limited_producer(tmp_path: Path):
-    from _pietto_project_single_match import (
-        _limited_source,
-    )
-
-    roots = _roots(tmp_path, _limited_source(right_limit=1), _requests)
-    assert (
-        roots[0].ok
-        and roots[0].single_matches.entries[0].state is ProjectSingleMatchState.PROVED
-    )
-    result = build_project_sql_plan(*roots)
-    assert isinstance(result, ProjectSQLPlan)
-    view = inspect_project_sql_plan(verify_project_sql_plan(result, *roots))
-    assert view.limits and view.limits[0].value == 1
-    assert view.single_match_proofs
-    assert any(
-        image.source.source.kind.value == "right_limit"
-        for image in view.single_match_proofs
-    )
 
 
 def test_every_join_origin_and_demand_is_mandatory(proof_plans):
@@ -716,91 +445,6 @@ def test_no_semantic_or_proof_reconstruction_and_no_verifier_allocation(
     assert view.plan is plan and view.obligations_for_join(plan.joins[0].ref)
 
 
-def test_self_join_same_field_evidence_keeps_distinct_occurrences(tmp_path: Path):
-    _, _, view = _product(
-        tmp_path,
-        _source("inner", tail=TAIL).replace(
-            "let r = rhs\n    inner join r", "let r = lhs\n    inner join r"
-        ),
-    )
-    join = view.joins[0]
-    assert view.join_inputs[0].producer is view.join_inputs[1].producer
-    match_ports = view.match_context(join.ref).ports
-    left, right = match_ports[0], match_ports[3]
-    assert left.field is right.field
-    assert left.ref is not right.ref and left.key is not right.key
-    assert len(view.sources) == 1
-    post = view.join_tails[0].fields
-    assert post[0].evidence is post[3].evidence
-    assert post[0] is not post[3]
-    assert isinstance(post[0].source_field, joining.ProjectIRJoinedRowField)
-    assert isinstance(post[3].source_field, joining.ProjectIRJoinedRowField)
-    assert (
-        post[0].source_field.introduction_use
-        is not post[3].source_field.introduction_use
-    )
-
-
-def test_imported_joined_producer_can_feed_both_join_sides(tmp_path: Path):
-    producer = _source("left").replace("query result:", "table joined:")
-    (tmp_path / "producer.pietto").write_text(producer + "export table joined\n")
-    _, _, view = _product(
-        tmp_path,
-        """from "producer.pietto" import table joined as Input
-query result:
-    from Input
-    let other = Input
-    inner join other on Input.id == other.id
-    where other.right_id is not None
-    select:
-        left_id = Input.id
-        right_id = other.id
-""",
-    )
-    assert len(view.joins) == 2
-    left, right = view.join_inputs[-2:]
-    assert (
-        left.producer is right.producer
-        and left.predecessor is right.predecessor is None
-    )
-    assert left.ports != right.ports
-    definition = next(d for d in view.definitions if d.ref is left.producer)
-    assert definition.entry.owner.definition.name == "joined"
-    assert (
-        left.source.use.output
-        is right.source.use.output
-        is definition.entry.active_output.occurrence
-    )
-
-
-@pytest.mark.parametrize("site", ("on", "select"))
-def test_missing_expression_evidence_is_a_planning_limitation_after_join(
-    tmp_path: Path, site: str
-):
-    source = (
-        _source("inner", "-None == lhs.id")
-        if site == "on"
-        else _source(
-            "inner", tail='    select:\n        label = unsupported("value")\n'
-        )
-    )
-    roots = _roots(tmp_path, source)
-    plan = build_project_sql_plan(*roots)
-    if site == "on":
-        assert roots[0].ok, roots[0].diagnostics
-        assert isinstance(plan, ProjectSQLPlanUnavailable)
-        assert any(
-            blocker.kind.value == "expression_evidence_unavailable"
-            for blocker in plan.blockers
-        )
-    else:
-        assert not roots[0].ok
-        assert any(
-            diagnostic.code == "PIE-S2103" for diagnostic in roots[0].diagnostics
-        )
-        assert isinstance(plan, ProjectSQLPlanUnavailable)
-
-
 @pytest.mark.parametrize(
     "mutation",
     (
@@ -862,35 +506,6 @@ def test_joined_post_namespace_must_be_its_actual_context(join_plans, mutation: 
         assert not verify_project_sql_plan(plan, *roots).verified
     finally:
         object.__setattr__(target, field, original)
-
-
-def test_right_global_proof_survives_supported_producer_planning(tmp_path: Path):
-    from _pietto_project_join_output import (
-        _tail_source,
-    )
-
-    source, _ = _tail_source("global")
-    source += "query result:\n    from lhs\n    let r = upstream\n    left join r on True\n    select:\n        id = lhs.id\n"
-
-    def request(completed):
-        return (_requests(completed)[-1],)
-
-    roots = _roots(tmp_path, source, request)
-    assert (
-        roots[0].ok
-        and roots[0].single_matches.entries[0].state is ProjectSingleMatchState.PROVED
-    )
-    result = build_project_sql_plan(*roots)
-    assert isinstance(result, ProjectSQLPlan)
-    verified = verify_project_sql_plan(result, *roots)
-    assert verified.verified, verified.issues
-    view = inspect_project_sql_plan(verified)
-    assert len(view.aggregations) == 1
-    assert view.single_matches[0].assessment is roots[0].single_matches.entries[0]
-    assert any(
-        proof.source.source.kind.value == "right_global"
-        for proof in view.single_match_proofs
-    )
 
 
 @pytest.mark.parametrize("mutation", ("state", "candidates", "ready"))

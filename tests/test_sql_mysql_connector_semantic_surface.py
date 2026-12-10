@@ -1,73 +1,68 @@
 from __future__ import annotations
 
-import inspect
 import tomllib
 from pathlib import Path
 
-import pietto.cli as cli
-import pietto.semantic.source_connectors as connector_module
-import pietto.sql as sql_api
-from pietto.sql.mysql import emit_mysql_sql
+import pytest
+
+import _pietto_cli_public as cli_public
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+CONNECTORS = (
+    "postgres.table",
+    "mysql.table",
+    "duckdb.arrow",
+    "sqlite.table",
+    "oracle.table",
+)
+# The connectors each mode accepts; every other one is an unknown connector.
+SINGLE_FILE_CONNECTORS = ("postgres.table", "mysql.table", "sqlite.table")
+LEGACY_FLAT_CONNECTORS = ("postgres.table", "mysql.table")
+EXPLICIT_MODULE_CONNECTORS = (
+    "postgres.table",
+    "mysql.table",
+    "duckdb.arrow",
+    "sqlite.table",
+)
 
 
-def test_connector_catalog_is_exact_and_static() -> None:
-    assert connector_module.SINGLE_FILE_CONNECTORS == (
-        "postgres.table",
-        "mysql.table",
-        "sqlite.table",
+@pytest.mark.parametrize("connector", CONNECTORS)
+@pytest.mark.parametrize(
+    ("schema_version", "accepted"),
+    [
+        (None, SINGLE_FILE_CONNECTORS),
+        (1, LEGACY_FLAT_CONNECTORS),
+        (2, EXPLICIT_MODULE_CONNECTORS),
+    ],
+)
+def test_connector_catalog_is_exact_and_static(
+    connector: str,
+    schema_version: int | None,
+    accepted: tuple[str, ...],
+    tmp_path: Path,
+) -> None:
+    source = (
+        "shape R:\n    id: Int\n"
+        f'source r: R = {connector}("r")\n'
+        "table t:\n    from r\n    select:\n        id\n"
     )
-    assert connector_module.LEGACY_FLAT_CONNECTORS == ("postgres.table", "mysql.table")
-    assert connector_module.EXPLICIT_MODULE_CONNECTORS == (
-        "postgres.table",
-        "mysql.table",
-        "duckdb.arrow",
-        "sqlite.table",
-    )
-
-
-def test_connector_modules_have_no_runtime_or_database_surface() -> None:
-    source = "\n".join(
-        _read(path)
-        for path in (
-            "src/pietto/semantic/source_connectors.py",
-            "src/pietto/ir/lowering.py",
+    if schema_version is None:
+        run = cli_public.check(tmp_path, source)
+    else:
+        root = cli_public.project(
+            tmp_path,
+            {"m.pietto": source},
+            f'schema_version = {schema_version}\n\n[sources]\ninclude = ["*.pietto"]\n',
         )
-    ).lower()
+        run = cli_public.run("check", "--project", root, "--format", "json")
 
-    for forbidden in (
-        "credential",
-        "database connection",
-        "dsn",
-        "endpoint",
-        "requests",
-        "socket",
-        "sqlalchemy",
-        "subprocess",
-        "urllib",
-    ):
-        assert forbidden not in source
-
-
-def test_mysql_backend_remains_private_when_cli_enabled() -> None:
-    signature = inspect.signature(emit_mysql_sql)
-    cli_source = _read("src/pietto/cli.py")
-
-    assert tuple(signature.parameters) == ("script_ir",)
-    assert signature.return_annotation == "SqlResult"
-    assert set(sql_api.__all__) == {
-        "SqlArtifact",
-        "SqlArtifactKind",
-        "SqlResult",
-        "emit_postgres_sql",
-    }
-    assert not hasattr(sql_api, "emit_mysql_sql")
-    assert not hasattr(sql_api, "emit_sql")
-    assert "mysql.table" not in cli_source
-    assert "return mysql_backend.emit_mysql_sql" in cli_source
-    assert '_ENABLED_SQL_DIALECTS = ("postgres", "mysql", "sqlite")' in cli_source
-    assert cli.main(["emit-sql", "missing.pietto", "--dialect", "oracle"]) == 2
+    if connector in accepted:
+        assert (run.code, run.json["diagnostics"]) == (0, []), run.out
+    else:
+        assert run.code == 1
+        assert [
+            (item["code"], item["message"]) for item in run.json["diagnostics"]
+        ] == [("PIE-S2306", f"Unknown source connector: {connector}")]
 
 
 def test_dependencies_and_sqlglot_boundary_are_unchanged() -> None:

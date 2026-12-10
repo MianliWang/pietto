@@ -15,8 +15,10 @@ from pathlib import Path
 
 import pytest
 
-import _pietto_sql_emission as probe
 from pietto import cli
+
+
+CONFIG = 'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
 
 HEAD = """shape Row:
     id: Int
@@ -166,7 +168,7 @@ ADMITTED = {
 }
 
 
-def _check(tmp_path: Path, body: str, config: str = probe.CONFIG):
+def _check(tmp_path: Path, body: str, config: str = CONFIG):
     (tmp_path / "pietto.toml").write_text(config)
     (tmp_path / "main.pietto").write_text(HEAD + body)
     out = io.StringIO()
@@ -210,7 +212,7 @@ def test_a_legacy_flat_project_keeps_the_pre_admission_diagnostic(
     code, diagnostics = _check(
         tmp_path,
         ADMITTED["grouped_where"],
-        probe.CONFIG.replace("schema_version = 2", "schema_version = 1"),
+        CONFIG.replace("schema_version = 2", "schema_version = 1"),
     )
     assert code == 1
     assert [

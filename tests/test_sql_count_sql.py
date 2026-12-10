@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 import pietto.cli as cli
-from pietto.errors import Severity
 from pietto.ir import (
     AggregateCallIR,
     ExpressionIR,
@@ -16,20 +14,14 @@ from pietto.ir import (
     FieldRefIR,
     LiteralIR,
     NullabilityIR,
-    ScriptIR,
     SourceSpan,
     SymbolId,
     SymbolNamespace,
     TypeKindIR,
     TypeRefIR,
-    build_ir,
 )
 from pietto.ir.model import StaticValue
-from pietto.parser_api import parse_file
-from pietto.semantic import analyze
-from pietto.sql import SqlResult, emit_postgres_sql
 from pietto.sql.expressions import render_expression_sql
-from pietto.sql.mysql import emit_mysql_sql
 from pietto.sql.mysql_expressions import render_mysql_expression
 from pietto.sql.mysql_render import MySqlRenderError
 
@@ -39,80 +31,6 @@ POSTGRES_INPUT = Path("tests/fixtures/phase19/postgres_count_aggregate.pietto")
 MYSQL_INPUT = Path("tests/fixtures/phase19/mysql_count_aggregate.pietto")
 POSTGRES_GOLDEN = "emit_sql_count_aggregate.sql"
 MYSQL_GOLDEN = "emit_mysql_count_aggregate.sql"
-
-SPAN = SourceSpan(
-    path="aggregate.pietto",
-    line=1,
-    column=1,
-    end_line=1,
-    end_column=2,
-)
-UNKNOWN_TYPE = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="<unknown>",
-    canonical_name="<unknown>",
-    kind=TypeKindIR.UNKNOWN,
-    canonical_kind=TypeKindIR.UNKNOWN,
-    nullability=NullabilityIR.UNKNOWN,
-)
-INT_NON_NULL = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Int",
-    canonical_name="Int",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-INT_NULLABLE = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Int",
-    canonical_name="Int",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NULLABLE,
-)
-FLOAT_NULLABLE = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Float",
-    canonical_name="Float",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NULLABLE,
-)
-DECIMAL_NON_NULL = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Decimal",
-    canonical_name="Decimal",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-OWNER = SymbolId(SymbolNamespace.RELATION, "orders")
-
-
-@pytest.mark.parametrize(
-    ("input_path", "golden_name", "emitter"),
-    [
-        (POSTGRES_INPUT, POSTGRES_GOLDEN, emit_postgres_sql),
-        (MYSQL_INPUT, MYSQL_GOLDEN, emit_mysql_sql),
-    ],
-)
-def test_direct_backend_count_sql_matches_reviewed_golden(
-    input_path: Path,
-    golden_name: str,
-    emitter: Callable[[ScriptIR], SqlResult],
-) -> None:
-    result = emitter(_compile(input_path))
-
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].name == "paid_order_stats"
-    assert _render_artifacts(result) == _golden_bytes(golden_name)
 
 
 @pytest.mark.parametrize(
@@ -274,33 +192,94 @@ def test_invalid_count_shape_stops_before_sql_without_artifacts(
     assert result["artifacts"] == []
 
 
-def test_supported_aggregate_ir_shapes_render_without_changing_count_sql() -> None:
-    assert render_expression_sql(_aggregate("count", INT_NON_NULL)) == "COUNT(*)"
-    assert render_mysql_expression(_aggregate("count", INT_NON_NULL)) == "COUNT(*)"
-    assert (
-        render_expression_sql(
-            _aggregate("sum", INT_NULLABLE, _field("amount", INT_NON_NULL))
-        )
-        == 'CAST(SUM(CAST("amount" AS pg_catalog.int8)) AS pg_catalog.int8)'
-    )
-    assert (
-        render_mysql_expression(
-            _aggregate("sum", INT_NULLABLE, _field("amount", INT_NON_NULL))
-        )
-        == "SUM(`amount`)"
-    )
-    assert (
-        render_expression_sql(
-            _aggregate("avg", FLOAT_NULLABLE, _field("amount", INT_NON_NULL))
-        )
-        == 'AVG(CAST("amount" AS double precision))'
-    )
-    assert (
-        render_mysql_expression(
-            _aggregate("avg", FLOAT_NULLABLE, _field("amount", INT_NON_NULL))
-        )
-        == "AVG(CAST(`amount` AS DOUBLE))"
-    )
+def _golden_text(name: str) -> str:
+    return (GOLDEN_ROOT / name).read_text(encoding="utf-8")
+
+
+def _golden_sql(name: str) -> str:
+    """The SQL of a one-artifact golden, without its `--` name line and `;`."""
+
+    return _golden_text(name).split("\n", 1)[1].removesuffix(";\n")
+
+
+def _golden_bytes(name: str) -> bytes:
+    return (GOLDEN_ROOT / name).read_bytes()
+
+
+def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    return cast(dict[str, object], json.loads(captured.out))
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
+
+
+SPAN = SourceSpan(
+    path="aggregate.pietto",
+    line=1,
+    column=1,
+    end_line=1,
+    end_column=2,
+)
+
+
+UNKNOWN_TYPE = TypeRefIR(
+    symbol=None,
+    canonical_symbol=None,
+    declared_name="<unknown>",
+    canonical_name="<unknown>",
+    kind=TypeKindIR.UNKNOWN,
+    canonical_kind=TypeKindIR.UNKNOWN,
+    nullability=NullabilityIR.UNKNOWN,
+)
+
+
+INT_NON_NULL = TypeRefIR(
+    symbol=None,
+    canonical_symbol=None,
+    declared_name="Int",
+    canonical_name="Int",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+INT_NULLABLE = TypeRefIR(
+    symbol=None,
+    canonical_symbol=None,
+    declared_name="Int",
+    canonical_name="Int",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NULLABLE,
+)
+
+
+FLOAT_NULLABLE = TypeRefIR(
+    symbol=None,
+    canonical_symbol=None,
+    declared_name="Float",
+    canonical_name="Float",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NULLABLE,
+)
+
+
+DECIMAL_NON_NULL = TypeRefIR(
+    symbol=None,
+    canonical_symbol=None,
+    declared_name="Decimal",
+    canonical_name="Decimal",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+OWNER = SymbolId(SymbolNamespace.RELATION, "orders")
 
 
 def test_malformed_aggregate_ir_shapes_still_fail_closed() -> None:
@@ -374,23 +353,6 @@ def test_malformed_aggregate_ir_shapes_still_fail_closed() -> None:
         render_mysql_expression(sum_bad_result_type)
 
 
-def _compile(path: Path) -> ScriptIR:
-    parse_result = parse_file(REPO_ROOT / path)
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic_result = analyze(parse_result.ast)
-    assert all(
-        diagnostic.severity is not Severity.ERROR
-        for diagnostic in semantic_result.diagnostics
-    )
-
-    ir_result = build_ir(parse_result.ast, semantic_result.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir
-
-
 def _aggregate(
     function: str,
     value_type: TypeRefIR,
@@ -416,31 +378,3 @@ def _field(name: str, value_type: TypeRefIR) -> FieldRefIR:
 
 def _literal(value: StaticValue) -> LiteralIR:
     return LiteralIR(span=SPAN, value_type=INT_NON_NULL, value=value)
-
-
-def _golden_text(name: str) -> str:
-    return (GOLDEN_ROOT / name).read_text(encoding="utf-8")
-
-
-def _golden_sql(name: str) -> str:
-    """The SQL of a one-artifact golden, without its `--` name line and `;`."""
-
-    return _golden_text(name).split("\n", 1)[1].removesuffix(";\n")
-
-
-def _golden_bytes(name: str) -> bytes:
-    return (GOLDEN_ROOT / name).read_bytes()
-
-
-def _render_artifacts(result: SqlResult) -> bytes:
-    """The artifacts as `emit-sql` text prints them: named, `;`-terminated."""
-
-    return (
-        "\n\n".join(f"-- {item.name}\n{item.sql};" for item in result.artifacts) + "\n"
-    ).encode("utf-8")
-
-
-def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
-    captured = capsys.readouterr()
-    assert captured.err == ""
-    return cast(dict[str, object], json.loads(captured.out))

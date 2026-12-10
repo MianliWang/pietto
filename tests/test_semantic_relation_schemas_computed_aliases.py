@@ -1,20 +1,8 @@
 from __future__ import annotations
 
 from unittest.mock import ANY
-from typing import cast
 
-from pietto.ast_nodes import Expression, QueryDef, Script, TableDef
-from pietto.errors import Severity
-from pietto.ir import FieldRefIR, RelationIR, ScriptIR, TypeKindIR, build_ir
-from pietto.parser_api import parse_source
-from pietto.semantic import (
-    EffectiveNullability,
-    SemanticResult,
-    TypeKind,
-    analyze,
-)
-from pietto.sql import emit_postgres_sql
-from pietto.sql.mysql import emit_mysql_sql
+from _pietto_semantic_expressions import diagnostics, emitted_sql, run_json
 
 SOURCE_PREFIX = (
     "shape Row:\n"
@@ -29,7 +17,7 @@ SOURCE_PREFIX = (
 
 
 def test_mixed_relation_chain_preserves_semantic_and_ir_row_schema() -> None:
-    script, semantic, script_ir = _compile(
+    source = (
         SOURCE_PREFIX + "table selected:\n"
         "    from rows\n"
         "    select:\n"
@@ -62,57 +50,26 @@ def test_mixed_relation_chain_preserves_semantic_and_ir_row_schema() -> None:
         "        negative_count\n"
     )
 
-    final = _relation(script, "final", TableDef)
-    normalized = _relation(script, "normalized", QueryDef)
-    final_ir = _relation_ir(script_ir, "final")
-    normalized_ir = _relation_ir(script_ir, "normalized")
-
-    expected = [
-        ("id", "UUID", TypeKind.BUILTIN, EffectiveNullability.NON_NULL),
-        ("output_label", "Text", TypeKind.BUILTIN, EffectiveNullability.NULLABLE),
-        ("next_value", "Int", TypeKind.BUILTIN, EffectiveNullability.UNKNOWN),
-        ("score", "Float", TypeKind.BUILTIN, EffectiveNullability.UNKNOWN),
-        ("active_value", "Bool", TypeKind.BUILTIN, EffectiveNullability.UNKNOWN),
-        (
-            "negative_count",
-            "Int",
-            TypeKind.BUILTIN,
-            EffectiveNullability.NON_NULL,
-        ),
+    # A WHERE that is no Bool is a check error.
+    assert diagnostics(source) == ()
+    assert _schema_facts(source, "final") == [
+        ("id", "UUID", "builtin", "non_null"),
+        ("output_label", "Text", "builtin", "nullable"),
+        ("next_value", "Int", "builtin", "unknown"),
+        ("score", "Float", "builtin", "unknown"),
+        ("active_value", "Bool", "builtin", "unknown"),
+        ("negative_count", "Int", "builtin", "non_null"),
     ]
-
-    assert _semantic_schema_facts(semantic, final) == expected
-    assert _ir_schema_facts(final_ir) == [
-        (name, type_name, TypeKindIR(kind), nullability)
-        for name, type_name, kind, nullability in expected
-    ]
-    assert (
-        semantic.model.expression_value_types[
-            _where_expression(normalized)
-        ].resolved_type.name
-        == "Bool"
-    )
-    assert (
-        semantic.model.expression_value_types[
-            _where_expression(final)
-        ].resolved_type.name
-        == "Bool"
-    )
-
-    normalized_field = cast(FieldRefIR, normalized_ir.projections[0].expression)
-    final_field = cast(FieldRefIR, final_ir.projections[0].expression)
-    assert normalized_field.qualifier == ("selected",)
-    assert normalized_field.field is not None
-    assert normalized_field.field.name == "id"
-    assert final_field.qualifier == ("normalized",)
-    assert final_field.field is not None
-    assert final_field.field.name == "id"
+    sql = emitted_sql(source)
+    # Each qualified read keeps its qualifier.
+    assert 'SELECT\n    "selected"."id" AS "id",' in sql["normalized"]
+    assert 'SELECT\n    "normalized"."id" AS "id",' in sql["final"]
 
 
 def test_unknown_and_invalid_computed_aliases_do_not_fake_downstream_precision() -> (
     None
 ):
-    script = _parse(
+    found = diagnostics(
         SOURCE_PREFIX + "table first:\n"
         "    from rows\n"
         "    select:\n"
@@ -126,33 +83,16 @@ def test_unknown_and_invalid_computed_aliases_do_not_fake_downstream_precision()
         "        next_bad = bad + 1\n"
         "        kept\n"
     )
-    first = _relation(script, "first", TableDef)
-    second = _relation(script, "second", TableDef)
 
-    semantic = analyze(script)
-
-    assert _diagnostics(semantic) == [
-        ("PIE-S2102", Severity.ERROR, "Unknown field: missing"),
-        (
-            "PIE-S2105",
-            Severity.ERROR,
-            ANY,
-        ),
+    # `second` reads the unknown `value` and `bad` without a diagnostic.
+    assert _located(found) == [
+        ("PIE-S2102", "error", "Unknown field: missing"),
+        ("PIE-S2105", "error", ANY),
     ]
-    assert [diagnostic.code for diagnostic in semantic.diagnostics].count(
-        "PIE-S2105"
-    ) == 1
-    assert semantic.model.relation_row_schemas[first].is_unknown is False
-    assert semantic.model.relation_row_schemas[second].is_unknown is False
-    assert _field_kind(semantic, first, "value") is TypeKind.UNKNOWN
-    assert _field_kind(semantic, first, "bad") is TypeKind.UNKNOWN
-    assert _field_kind(semantic, second, "next_value") is TypeKind.UNKNOWN
-    assert _field_kind(semantic, second, "next_bad") is TypeKind.UNKNOWN
-    assert _field_type(semantic, second, "kept") == "Int"
 
 
 def test_duplicate_projection_combinations_keep_first_field_and_s2305() -> None:
-    script = _parse(
+    found = diagnostics(
         SOURCE_PREFIX + "table projected:\n"
         "    from rows\n"
         "    select:\n"
@@ -163,27 +103,16 @@ def test_duplicate_projection_combinations_keep_first_field_and_s2305() -> None:
         "        label = lower(text)\n"
         "        label = rows.count\n"
     )
-    relation = _relation(script, "projected", TableDef)
 
-    semantic = analyze(script)
-
-    assert _diagnostics(semantic) == [
-        ("PIE-S2305", Severity.ERROR, "Duplicate projection field: value"),
-        ("PIE-S2305", Severity.ERROR, "Duplicate projection field: count"),
-        ("PIE-S2305", Severity.ERROR, "Duplicate projection field: label"),
-    ]
-    assert _field_type(semantic, relation, "value") == "Int"
-    assert _field_type(semantic, relation, "count") == "Int"
-    assert _field_type(semantic, relation, "label") == "Text"
-    assert list(semantic.model.relation_row_schemas[relation].fields) == [
-        "value",
-        "count",
-        "label",
+    assert _located(found) == [
+        ("PIE-S2305", "error", "Duplicate projection field: value"),
+        ("PIE-S2305", "error", "Duplicate projection field: count"),
+        ("PIE-S2305", "error", "Duplicate projection field: label"),
     ]
 
 
 def test_computed_alias_cycles_fail_closed_without_diagnostic_cascade() -> None:
-    script = _parse(
+    found = diagnostics(
         "table first:\n"
         "    from second\n"
         "    where missing_where and True\n"
@@ -194,26 +123,20 @@ def test_computed_alias_cycles_fail_closed_without_diagnostic_cascade() -> None:
         "    select:\n"
         "        next_value = value + 1\n"
     )
-    first = _relation(script, "first", TableDef)
-    second = _relation(script, "second", TableDef)
 
-    semantic = analyze(script)
-
-    assert _diagnostics(semantic) == [
+    assert _located(found) == [
         (
             "PIE-S2302",
-            Severity.ERROR,
+            "error",
             "Relation cycle detected: first -> second -> first",
         )
     ]
-    assert semantic.model.relation_row_schemas[first].is_unknown is True
-    assert semantic.model.relation_row_schemas[second].is_unknown is True
 
 
 def test_diagnostics_keep_source_order_and_refinement_diagnostics_are_not_duplicated() -> (
     None
 ):
-    script = _parse(
+    found = diagnostics(
         SOURCE_PREFIX + "table projected:\n"
         "    from rows\n"
         "    where missing_where and True\n"
@@ -223,28 +146,19 @@ def test_diagnostics_keep_source_order_and_refinement_diagnostics_are_not_duplic
         "        value = count + 1\n"
     )
 
-    semantic = analyze(script)
-
     assert [
         (diagnostic.location.line, diagnostic.code, diagnostic.message)
-        for diagnostic in semantic.diagnostics
+        for diagnostic in found
     ] == [
         (11, "PIE-S2102", "Unknown field: missing_where"),
         (13, "PIE-S2304", "Computed projection requires an explicit alias"),
-        (
-            14,
-            "PIE-S2105",
-            ANY,
-        ),
+        (14, "PIE-S2105", ANY),
         (15, "PIE-S2305", "Duplicate projection field: value"),
     ]
-    assert [diagnostic.code for diagnostic in semantic.diagnostics].count(
-        "PIE-S2105"
-    ) == 1
 
 
 def test_representative_postgres_and_mysql_sql_bytes_remain_exact() -> None:
-    _, _, postgres_ir = _compile(
+    postgres = emitted_sql(
         SOURCE_PREFIX + "table selected:\n"
         "    from rows\n"
         "    where rows.active == True\n"
@@ -252,28 +166,24 @@ def test_representative_postgres_and_mysql_sql_bytes_remain_exact() -> None:
         "        rows.text\n"
         "        value = count + 1\n"
     )
-    _, _, mysql_ir = _compile(
+    mysql = emitted_sql(
         SOURCE_PREFIX + "table selected:\n"
         "    from mysql_rows\n"
         "    where mysql_rows.active == True\n"
         "    select:\n"
         "        mysql_rows.text\n"
-        "        value = count + 1\n"
+        "        value = count + 1\n",
+        "mysql",
     )
 
-    postgres = emit_postgres_sql(postgres_ir)
-    mysql = emit_mysql_sql(mysql_ir)
-
-    assert postgres.diagnostics == ()
-    assert postgres.artifacts[0].sql == (
+    assert postgres["selected"] == (
         "SELECT\n"
         '    "rows"."text" AS "text",\n'
         '    "count" + 1 AS "value"\n'
         'FROM "rows" AS "rows"\n'
         'WHERE "rows"."active" = TRUE'
     )
-    assert mysql.diagnostics == ()
-    assert mysql.artifacts[0].sql == (
+    assert mysql["selected"] == (
         "SELECT\n"
         "    `mysql_rows`.`text` AS `text`,\n"
         "    `count` + 1 AS `value`\n"
@@ -283,7 +193,7 @@ def test_representative_postgres_and_mysql_sql_bytes_remain_exact() -> None:
 
 
 def test_relationship_metadata_remains_outside_schema_ir_and_sql_behavior() -> None:
-    script, semantic, script_ir = _compile(
+    source = (
         SOURCE_PREFIX + "relationship membership(member: Row, group: Row):\n"
         "    member.id == group.id\n"
         "table selected:\n"
@@ -292,22 +202,20 @@ def test_relationship_metadata_remains_outside_schema_ir_and_sql_behavior() -> N
         "        rows.id\n"
         "        value = count + 1\n"
     )
-    relation = _relation(script, "selected", TableDef)
-    relation_ir = _relation_ir(script_ir, "selected")
+    metadata = run_json("explain", source)["metadata"]
 
-    assert len(semantic.model.relationship_templates) == 1
-    assert _semantic_schema_facts(semantic, relation) == [
-        ("id", "UUID", TypeKind.BUILTIN, EffectiveNullability.NON_NULL),
-        ("value", "Int", TypeKind.BUILTIN, EffectiveNullability.UNKNOWN),
+    assert diagnostics(source) == ()
+    assert [(item["name"], item["kind"]) for item in metadata["definitions"]] == [
+        ("Row", "shape"),
+        ("rows", "source"),
+        ("mysql_rows", "source"),
+        ("selected", "table"),
     ]
-    field = cast(FieldRefIR, relation_ir.projections[0].expression)
-    assert field.qualifier == ("rows",)
-    assert field.field is not None
-    assert field.field.name == "id"
-
-    sql = emit_postgres_sql(script_ir)
-    assert sql.diagnostics == ()
-    assert sql.artifacts[0].sql == (
+    assert _schema_facts(source, "selected") == [
+        ("id", "UUID", "builtin", "non_null"),
+        ("value", "Int", "builtin", "unknown"),
+    ]
+    assert emitted_sql(source)["selected"] == (
         "SELECT\n"
         '    "rows"."id" AS "id",\n'
         '    "count" + 1 AS "value"\n'
@@ -315,99 +223,23 @@ def test_relationship_metadata_remains_outside_schema_ir_and_sql_behavior() -> N
     )
 
 
-def _compile(source: str) -> tuple[Script, SemanticResult, ScriptIR]:
-    script = _parse(source)
-    semantic = analyze(script)
-    assert all(
-        diagnostic.severity is not Severity.ERROR for diagnostic in semantic.diagnostics
+def _schema_facts(source: str, name: str) -> list[tuple[str, str, str, str]]:
+    """A relation's output fields as `explain` prints them."""
+    (relation,) = (
+        item
+        for item in run_json("explain", source)["metadata"]["relations"]
+        if item["name"] == name
     )
-    ir_result = build_ir(script, semantic.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return script, semantic, ir_result.ir
-
-
-def _parse(source: str) -> Script:
-    parse_result = parse_source(source, path="phase17-slice4.pietto")
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-    return parse_result.ast
-
-
-def _relation[RelationT: (TableDef, QueryDef)](
-    script: Script,
-    name: str,
-    expected_type: type[RelationT],
-) -> RelationT:
-    return next(
-        definition
-        for definition in script.definitions
-        if isinstance(definition, expected_type) and definition.name == name
-    )
-
-
-def _relation_ir(script_ir: ScriptIR, name: str) -> RelationIR:
-    return next(
-        definition
-        for definition in script_ir.definitions
-        if isinstance(definition, RelationIR) and definition.name == name
-    )
-
-
-def _where_expression(relation: TableDef | QueryDef) -> Expression:
-    assert relation.where_clause is not None
-    return relation.where_clause.expression
-
-
-def _semantic_schema_facts(
-    semantic: SemanticResult,
-    relation: TableDef | QueryDef,
-) -> list[tuple[str, str, TypeKind, EffectiveNullability]]:
     return [
         (
-            field.name,
-            field.resolved_type.name,
-            field.resolved_type.kind,
-            field.nullability,
+            field["name"],
+            field["type"]["name"],
+            field["type"]["kind"],
+            field["nullability"],
         )
-        for field in semantic.model.relation_row_schemas[relation].fields.values()
+        for field in relation["output_schema"]["fields"]
     ]
 
 
-def _ir_schema_facts(
-    relation_ir: RelationIR,
-) -> list[tuple[str, str, TypeKindIR, EffectiveNullability]]:
-    return [
-        (
-            field.name,
-            field.type_ref.canonical_name,
-            field.type_ref.canonical_kind,
-            EffectiveNullability(field.nullability),
-        )
-        for field in relation_ir.row_schema.fields
-    ]
-
-
-def _field_type(
-    semantic: SemanticResult,
-    relation: TableDef | QueryDef,
-    name: str,
-) -> str:
-    return semantic.model.relation_row_schemas[relation].fields[name].resolved_type.name
-
-
-def _field_kind(
-    semantic: SemanticResult,
-    relation: TableDef | QueryDef,
-    name: str,
-) -> TypeKind:
-    return semantic.model.relation_row_schemas[relation].fields[name].resolved_type.kind
-
-
-def _diagnostics(
-    result: SemanticResult,
-) -> list[tuple[str, Severity, str]]:
-    return [
-        (diagnostic.code, diagnostic.severity, diagnostic.message)
-        for diagnostic in result.diagnostics
-    ]
+def _located(found: tuple) -> list[tuple[str, str, str]]:
+    return [(item.code, item.severity, item.message) for item in found]

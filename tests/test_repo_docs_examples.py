@@ -23,11 +23,6 @@ import shlex
 import pytest
 
 from pietto.cli import main
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import CheckMode, analyze
-from pietto.source_format import format_source
-from _pietto_cli_python_route import python_route
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DOCUMENTS = ("README.md", "docs/language.md", "docs/style.md", "docs/worked-example.md")
@@ -57,22 +52,31 @@ def _examples(names: tuple[str, ...]) -> list[object]:
 
 @pytest.mark.parametrize(("source", "codes"), _examples(DOCUMENTS))
 def test_documented_example_reports_exactly_its_marked_codes(
-    source: str, codes: list[str]
+    source: str,
+    codes: list[str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    parsed = parse_source(source)
-    diagnostics = list(parsed.diagnostics)
-    errors = [d for d in diagnostics if d.severity is Severity.ERROR]
-    if parsed.ast is not None and not errors:
-        result = analyze(parsed.ast, mode_override=CheckMode.STRICT)
-        diagnostics += result.diagnostics
-    assert [d.code for d in diagnostics] == codes, [d.message for d in diagnostics]
+    path = tmp_path / "example.pietto"
+    path.write_text(source, encoding="utf-8")
+    main(["check", str(path), "--check-mode", "strict", "--format", "json"])
+    diagnostics = json.loads(capsys.readouterr().out)["diagnostics"]
+    assert [d["code"] for d in diagnostics] == codes, [
+        d["message"] for d in diagnostics
+    ]
 
 
 @pytest.mark.parametrize(("source", "codes"), _examples(FORMATTED))
-def test_documented_example_is_already_formatted(source: str, codes: list[str]) -> None:
+def test_documented_example_is_already_formatted(
+    source: str,
+    codes: list[str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     del codes  # the shared parametrization; the codes are checked above
-    result = format_source(source)
-    assert result.source == source, [d.message for d in result.diagnostics]
+    path = tmp_path / "example.pietto"
+    path.write_text(source, encoding="utf-8")
+    assert main(["fmt", "--check", str(path)]) == 0, capsys.readouterr()
 
 
 BIKES_TABLES = {
@@ -210,16 +214,14 @@ def test_worked_example_commands_run_as_the_page_shows(
 
 @pytest.mark.parametrize("family", ("postgres", "mysql"))
 def test_the_two_module_example_has_the_sql_of_one_module(
-    tmp_path: Path, family: str, monkeypatch
+    tmp_path: Path, family: str
 ) -> None:
     """Each query of the page's two modules compiles to the SQL of the same
     declarations in one module (the def and the relationship moved, the
     imports and exports dropped), on PostgreSQL and, with `mysql.table`
     sources, on MySQL; the live template and a bundle that export_bundle wrote
     and load_bundle read bind to that SQL."""
-    python_route(monkeypatch)
     from pietto import execution
-    from pietto._project.project_execution_template import bind_values
 
     text = (REPO_ROOT / "docs/worked-example.md").read_text(encoding="utf-8")
     *_, models, report = (block.group(2) for block in BLOCK.finditer(text))
@@ -264,6 +266,11 @@ def test_the_two_module_example_has_the_sql_of_one_module(
             accepted_producer=bundle.producer,
             accepted_compatibility=bundle.compatibility,
         )
-        for query in (two, loaded):
-            bound = bind_values(query._template, ())
-            assert bound.artifact.rendered.sql == sql.encode()
+        # The loaded query is the exported one (binding it is the exec corpus's
+        # bundle/load cells).
+        assert (loaded.module, loaded.kind, loaded.name, loaded.dialect) == (
+            two.module,
+            two.kind,
+            two.name,
+            two.dialect,
+        )

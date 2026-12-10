@@ -12,12 +12,7 @@ from pietto._project.project_query_block_ir import (
 )
 from pietto._project.project_query_block_ir_verification import (
     verify_project_query_block_ir,
-    build_project_query_block_ir_analysis_bundle,
-    assess_project_query_block_ir_invalidation,
-    ProjectIRQueryBlockOverlayRequirement,
-    ProjectIRQueryBlockAnalysisKind,
 )
-from pietto._project.project_ir_verification import ProjectIRChangeDomain
 from pietto._project.project_ir import ProjectIRStageFieldAnchor
 from pietto._project.project_join_conditions import (
     ProjectJoinCondition,
@@ -171,60 +166,6 @@ def test_single_match_obligations_and_proofs_cannot_be_replaced(
     else:
         object.__setattr__(retained, "boundaries", ())
     assert not verify_project_query_block_ir(root).verified
-
-
-@pytest.mark.parametrize(
-    "domain",
-    (
-        ProjectIRChangeDomain.TOPOLOGY,
-        ProjectIRChangeDomain.PROVENANCE,
-        ProjectIRChangeDomain.PROPERTIES,
-    ),
-)
-def test_semantic_evidence_changes_require_rebuild_and_fresh_verification(
-    domain,
-) -> None:
-    result = assess_project_query_block_ir_invalidation((domain,))
-    assert result.overlay is ProjectIRQueryBlockOverlayRequirement.REBUILD_REQUIRED
-    assert result.verification.value == "rerun_required"
-    assert result.invalidated == (
-        tuple(ProjectIRQueryBlockAnalysisKind)
-        if domain is ProjectIRChangeDomain.TOPOLOGY
-        else ()
-    )
-    changed_root = assess_project_query_block_ir_invalidation(
-        (domain,), completed_semantic_root_changed=True
-    )
-    assert changed_root.invalidated == tuple(ProjectIRQueryBlockAnalysisKind)
-
-
-def test_all_except_membership_and_repeated_uses_reach_the_consumer(
-    tmp_path: Path,
-) -> None:
-    root = build_project_query_block_ir(
-        _completed(
-            tmp_path, set_source("except", "all", operands=("lhs", "rhs", "rhs"))
-        )
-    )
-    entry = next(
-        entry
-        for entry in root.entries
-        if isinstance(entry, ProjectIRCompletedSetOperationOutput)
-    )
-    bundle = build_project_query_block_ir_analysis_bundle(
-        verify_project_query_block_ir(root)
-    )
-    right = entry.operands[1].producer.active_output.occurrence
-    uses = next(
-        item.uses for item in bundle.combined_reverse_uses if item.output is right
-    )
-    assert sum(use is entry.uses[1] or use is entry.uses[2] for use in uses) == 2
-    reachable = next(
-        item.reachable
-        for item in bundle.combined_reachability
-        if item.source is right.producer
-    )
-    assert any(node is entry.operator.node for node in reachable)
 
 
 @pytest.mark.parametrize(

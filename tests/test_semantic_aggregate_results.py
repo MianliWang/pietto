@@ -1,41 +1,21 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
-from dataclasses import fields
-
 import pytest
 
-from _pietto_sql_aggregate_results import MATRIX_SHAPE, _compile
-
-from pietto.ast_nodes import QueryDef, Script, ShapeDef, TableDef, TypeExpr
-from pietto.errors import Severity
-from pietto.ir import (
-    AggregateCallIR,
-    BinaryIR,
-    CallIR,
-    ExpressionIR,
-    FieldRefIR,
-    NullabilityIR,
-    RelationIR,
-    ScriptIR,
-    TypeRefIR,
-    build_ir,
+from _pietto_semantic_public import (
+    Checked,
+    check,
+    checked,
+    output_types,
+    relation,
+    run,
+    sql,
 )
-from pietto.parser_api import parse_source
-from pietto.semantic import (
-    EffectiveNullability,
-    ResolvedType,
-    SemanticResult,
-    TypeKind,
-    ValueType,
-    ValueTypeKind,
-    analyze,
-)
-from pietto.semantic.aggregates import semantic_aggregate_result_value_type
-from pietto.semantic.model import DecimalPrecisionScale
-from pietto.sql import SqlResult, emit_postgres_sql
-from pietto.sql.mysql import emit_mysql_sql
 
+from _pietto_sql_aggregate_results import MATRIX_SHAPE
+
+NON_NULL = "non_null"
+NULLABLE = "nullable"
 
 NO_GROUP_PROJECTIONS = (
     "        total = count()\n"
@@ -77,42 +57,42 @@ NO_GROUP_PROJECTIONS = (
 )
 
 NO_GROUP_ROW_SCHEMA = (
-    ("total", "Int", EffectiveNullability.NON_NULL),
-    ("count_status", "Int", EffectiveNullability.NON_NULL),
-    ("count_raw", "Int", EffectiveNullability.NON_NULL),
-    ("count_payload", "Int", EffectiveNullability.NON_NULL),
-    ("count_customer", "Int", EffectiveNullability.NON_NULL),
-    ("known_amount_expr", "Int", EffectiveNullability.NON_NULL),
-    ("known_amount_literal_expr", "Int", EffectiveNullability.NON_NULL),
-    ("known_decimal_int_expr", "Int", EffectiveNullability.NON_NULL),
-    ("known_status_expr", "Int", EffectiveNullability.NON_NULL),
-    ("unique_status", "Int", EffectiveNullability.NON_NULL),
-    ("unique_customer", "Int", EffectiveNullability.NON_NULL),
-    ("unique_normalized", "Int", EffectiveNullability.NON_NULL),
-    ("total_amount", "Int", EffectiveNullability.NULLABLE),
-    ("total_score", "Float", EffectiveNullability.NULLABLE),
-    ("total_price", "Decimal", EffectiveNullability.NULLABLE),
-    ("average_amount", "Float", EffectiveNullability.NULLABLE),
-    ("average_score", "Float", EffectiveNullability.NULLABLE),
-    ("average_price", "Decimal", EffectiveNullability.NULLABLE),
-    ("total_expr", "Int", EffectiveNullability.NULLABLE),
-    ("total_literal_expr", "Int", EffectiveNullability.NULLABLE),
-    ("average_expr", "Float", EffectiveNullability.NULLABLE),
-    ("average_literal_expr", "Float", EffectiveNullability.NULLABLE),
-    ("decimal_total_expr", "Decimal", EffectiveNullability.NULLABLE),
-    ("decimal_average_expr", "Decimal", EffectiveNullability.NULLABLE),
-    ("decimal_int_total_expr", "Decimal", EffectiveNullability.NULLABLE),
-    ("decimal_int_average_expr", "Decimal", EffectiveNullability.NULLABLE),
-    ("smallest_amount", "Int", EffectiveNullability.NULLABLE),
-    ("smallest_score", "Float", EffectiveNullability.NULLABLE),
-    ("smallest_price", "Decimal", EffectiveNullability.NULLABLE),
-    ("first_order_date", "Date", EffectiveNullability.NULLABLE),
-    ("first_created_at", "Timestamp", EffectiveNullability.NULLABLE),
-    ("largest_amount", "Int", EffectiveNullability.NULLABLE),
-    ("largest_score", "Float", EffectiveNullability.NULLABLE),
-    ("largest_price", "Decimal", EffectiveNullability.NULLABLE),
-    ("latest_order_date", "Date", EffectiveNullability.NULLABLE),
-    ("latest_created_at", "Timestamp", EffectiveNullability.NULLABLE),
+    ("total", "Int", NON_NULL),
+    ("count_status", "Int", NON_NULL),
+    ("count_raw", "Int", NON_NULL),
+    ("count_payload", "Int", NON_NULL),
+    ("count_customer", "Int", NON_NULL),
+    ("known_amount_expr", "Int", NON_NULL),
+    ("known_amount_literal_expr", "Int", NON_NULL),
+    ("known_decimal_int_expr", "Int", NON_NULL),
+    ("known_status_expr", "Int", NON_NULL),
+    ("unique_status", "Int", NON_NULL),
+    ("unique_customer", "Int", NON_NULL),
+    ("unique_normalized", "Int", NON_NULL),
+    ("total_amount", "Int", NULLABLE),
+    ("total_score", "Float", NULLABLE),
+    ("total_price", "Decimal", NULLABLE),
+    ("average_amount", "Float", NULLABLE),
+    ("average_score", "Float", NULLABLE),
+    ("average_price", "Decimal", NULLABLE),
+    ("total_expr", "Int", NULLABLE),
+    ("total_literal_expr", "Int", NULLABLE),
+    ("average_expr", "Float", NULLABLE),
+    ("average_literal_expr", "Float", NULLABLE),
+    ("decimal_total_expr", "Decimal", NULLABLE),
+    ("decimal_average_expr", "Decimal", NULLABLE),
+    ("decimal_int_total_expr", "Decimal", NULLABLE),
+    ("decimal_int_average_expr", "Decimal", NULLABLE),
+    ("smallest_amount", "Int", NULLABLE),
+    ("smallest_score", "Float", NULLABLE),
+    ("smallest_price", "Decimal", NULLABLE),
+    ("first_order_date", "Date", NULLABLE),
+    ("first_created_at", "Timestamp", NULLABLE),
+    ("largest_amount", "Int", NULLABLE),
+    ("largest_score", "Float", NULLABLE),
+    ("largest_price", "Decimal", NULLABLE),
+    ("latest_order_date", "Date", NULLABLE),
+    ("latest_created_at", "Timestamp", NULLABLE),
 )
 
 GROUPED_PROJECTIONS = (
@@ -132,135 +112,199 @@ GROUPED_PROJECTIONS = (
 )
 
 GROUPED_ROW_SCHEMA = (
-    ("status", "Text", EffectiveNullability.NON_NULL),
-    ("total", "Int", EffectiveNullability.NON_NULL),
-    ("count_customer", "Int", EffectiveNullability.NON_NULL),
-    ("known_amount_expr", "Int", EffectiveNullability.NON_NULL),
-    ("known_decimal_int_expr", "Int", EffectiveNullability.NON_NULL),
-    ("unique_normalized", "Int", EffectiveNullability.NON_NULL),
-    ("total_amount", "Int", EffectiveNullability.NULLABLE),
-    ("total_literal_expr", "Int", EffectiveNullability.NULLABLE),
-    ("average_expr", "Float", EffectiveNullability.NULLABLE),
-    ("decimal_average_expr", "Decimal", EffectiveNullability.NULLABLE),
-    ("decimal_int_total_expr", "Decimal", EffectiveNullability.NULLABLE),
-    ("smallest_price", "Decimal", EffectiveNullability.NULLABLE),
-    ("latest_created_at", "Timestamp", EffectiveNullability.NULLABLE),
+    ("status", "Text", NON_NULL),
+    ("total", "Int", NON_NULL),
+    ("count_customer", "Int", NON_NULL),
+    ("known_amount_expr", "Int", NON_NULL),
+    ("known_decimal_int_expr", "Int", NON_NULL),
+    ("unique_normalized", "Int", NON_NULL),
+    ("total_amount", "Int", NULLABLE),
+    ("total_literal_expr", "Int", NULLABLE),
+    ("average_expr", "Float", NULLABLE),
+    ("decimal_average_expr", "Decimal", NULLABLE),
+    ("decimal_int_total_expr", "Decimal", NULLABLE),
+    ("smallest_price", "Decimal", NULLABLE),
+    ("latest_created_at", "Timestamp", NULLABLE),
 )
+
+# Each aggregate output: its function, argument count and field leaves in order.
+AGGREGATES = {
+    "total": ("count", 0, ()),
+    "count_status": ("count", 1, ("status",)),
+    "count_raw": ("count", 1, ("raw",)),
+    "count_payload": ("count", 1, ("payload",)),
+    "count_customer": ("count", 1, ("customer_id",)),
+    "known_amount_expr": ("count", 1, ("amount", "tax")),
+    "known_amount_literal_expr": ("count", 1, ("amount",)),
+    "known_decimal_int_expr": ("count", 1, ("price", "amount")),
+    "known_status_expr": ("count", 1, ("status",)),
+    "unique_status": ("count_distinct", 1, ("status",)),
+    "unique_customer": ("count_distinct", 1, ("customer_id",)),
+    "unique_normalized": ("count_distinct", 1, ("status",)),
+    "total_amount": ("sum", 1, ("amount",)),
+    "total_score": ("sum", 1, ("score",)),
+    "total_price": ("sum", 1, ("price",)),
+    "average_amount": ("avg", 1, ("amount",)),
+    "average_score": ("avg", 1, ("score",)),
+    "average_price": ("avg", 1, ("price",)),
+    "total_expr": ("sum", 1, ("amount", "tax")),
+    "total_literal_expr": ("sum", 1, ("amount",)),
+    "average_expr": ("avg", 1, ("score", "weight")),
+    "average_literal_expr": ("avg", 1, ("score",)),
+    "decimal_total_expr": ("sum", 1, ("price", "discount")),
+    "decimal_average_expr": ("avg", 1, ("price", "discount")),
+    "decimal_int_total_expr": ("sum", 1, ("price", "amount")),
+    "decimal_int_average_expr": ("avg", 1, ("price", "amount")),
+    "smallest_amount": ("min", 1, ("amount",)),
+    "smallest_score": ("min", 1, ("score",)),
+    "smallest_price": ("min", 1, ("price",)),
+    "first_order_date": ("min", 1, ("order_date",)),
+    "first_created_at": ("min", 1, ("created_at",)),
+    "largest_amount": ("max", 1, ("amount",)),
+    "largest_score": ("max", 1, ("score",)),
+    "largest_price": ("max", 1, ("price",)),
+    "latest_order_date": ("max", 1, ("order_date",)),
+    "latest_created_at": ("max", 1, ("created_at",)),
+}
+
+# One field per argument type of the aggregate result matrix.
+TYPE_FIELDS = {
+    "Bool": "flag",
+    "Int": "whole",
+    "Float": "ratio",
+    "Decimal": "money",
+    "Text": "label",
+    "Date": "day",
+    "Timestamp": "moment",
+    "Bytes": "blob",
+    "Json": "doc",
+    "UUID": "ident",
+    "Any": "anything",
+    "Status": "state",
+}
+TYPE_SHAPE = (
+    "enum Status:\n"
+    "    active\n"
+    "    paused\n"
+    "shape Typed:\n"
+    + "".join(
+        f"    {field}: {'Any | None' if name == 'Any' else name}\n"
+        for name, field in TYPE_FIELDS.items()
+    )
+    + 'source typed: Typed = postgres.table("typed")\n'
+)
+
+
+def _typed_source(*projections: str) -> str:
+    return (
+        TYPE_SHAPE
+        + "table typed_stats:\n"
+        + "    from typed\n"
+        + "    select:\n"
+        + "".join(f"        {projection}\n" for projection in projections)
+    )
+
+
+def _call(function: str, argument: str | None) -> str:
+    return f"{function}({'' if argument is None else TYPE_FIELDS[argument]})"
 
 
 def test_semantic_aggregate_result_typeclass_adjacent_matrix_is_locked() -> None:
     accepted = (
-        ("count", None, "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Bool"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Int"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Float"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Decimal"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Text"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Date"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Timestamp"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Bytes"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Json"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("UUID"), "Int", EffectiveNullability.NON_NULL),
-        ("count_distinct", _builtin("Bool"), "Int", EffectiveNullability.NON_NULL),
-        ("count_distinct", _builtin("Int"), "Int", EffectiveNullability.NON_NULL),
-        ("count_distinct", _builtin("Float"), "Int", EffectiveNullability.NON_NULL),
-        (
-            "count_distinct",
-            _builtin("Decimal"),
-            "Int",
-            EffectiveNullability.NON_NULL,
-        ),
-        ("count_distinct", _builtin("Text"), "Int", EffectiveNullability.NON_NULL),
-        ("count_distinct", _builtin("Date"), "Int", EffectiveNullability.NON_NULL),
-        (
-            "count_distinct",
-            _builtin("Timestamp"),
-            "Int",
-            EffectiveNullability.NON_NULL,
-        ),
-        ("count_distinct", _builtin("UUID"), "Int", EffectiveNullability.NON_NULL),
-        ("sum", _builtin("Int"), "Int", EffectiveNullability.NULLABLE),
-        ("sum", _builtin("Float"), "Float", EffectiveNullability.NULLABLE),
-        ("sum", _builtin("Decimal"), "Decimal", EffectiveNullability.NULLABLE),
-        ("avg", _builtin("Int"), "Float", EffectiveNullability.NULLABLE),
-        ("avg", _builtin("Float"), "Float", EffectiveNullability.NULLABLE),
-        ("avg", _builtin("Decimal"), "Decimal", EffectiveNullability.NULLABLE),
-        ("min", _builtin("Int"), "Int", EffectiveNullability.NULLABLE),
-        ("min", _builtin("Float"), "Float", EffectiveNullability.NULLABLE),
-        ("min", _builtin("Decimal"), "Decimal", EffectiveNullability.NULLABLE),
-        ("min", _builtin("Date"), "Date", EffectiveNullability.NULLABLE),
-        ("min", _builtin("Timestamp"), "Timestamp", EffectiveNullability.NULLABLE),
-        ("max", _builtin("Int"), "Int", EffectiveNullability.NULLABLE),
-        ("max", _builtin("Float"), "Float", EffectiveNullability.NULLABLE),
-        ("max", _builtin("Decimal"), "Decimal", EffectiveNullability.NULLABLE),
-        ("max", _builtin("Date"), "Date", EffectiveNullability.NULLABLE),
-        ("max", _builtin("Timestamp"), "Timestamp", EffectiveNullability.NULLABLE),
+        ("count", None, "Int", NON_NULL),
+        ("count", "Bool", "Int", NON_NULL),
+        ("count", "Int", "Int", NON_NULL),
+        ("count", "Float", "Int", NON_NULL),
+        ("count", "Decimal", "Int", NON_NULL),
+        ("count", "Text", "Int", NON_NULL),
+        ("count", "Date", "Int", NON_NULL),
+        ("count", "Timestamp", "Int", NON_NULL),
+        ("count", "Bytes", "Int", NON_NULL),
+        ("count", "Json", "Int", NON_NULL),
+        ("count", "UUID", "Int", NON_NULL),
+        ("count_distinct", "Bool", "Int", NON_NULL),
+        ("count_distinct", "Int", "Int", NON_NULL),
+        ("count_distinct", "Float", "Int", NON_NULL),
+        ("count_distinct", "Decimal", "Int", NON_NULL),
+        ("count_distinct", "Text", "Int", NON_NULL),
+        ("count_distinct", "Date", "Int", NON_NULL),
+        ("count_distinct", "Timestamp", "Int", NON_NULL),
+        ("count_distinct", "UUID", "Int", NON_NULL),
+        ("sum", "Int", "Int", NULLABLE),
+        ("sum", "Float", "Float", NULLABLE),
+        ("sum", "Decimal", "Decimal", NULLABLE),
+        ("avg", "Int", "Float", NULLABLE),
+        ("avg", "Float", "Float", NULLABLE),
+        ("avg", "Decimal", "Decimal", NULLABLE),
+        ("min", "Int", "Int", NULLABLE),
+        ("min", "Float", "Float", NULLABLE),
+        ("min", "Decimal", "Decimal", NULLABLE),
+        ("min", "Date", "Date", NULLABLE),
+        ("min", "Timestamp", "Timestamp", NULLABLE),
+        ("max", "Int", "Int", NULLABLE),
+        ("max", "Float", "Float", NULLABLE),
+        ("max", "Decimal", "Decimal", NULLABLE),
+        ("max", "Date", "Date", NULLABLE),
+        ("max", "Timestamp", "Timestamp", NULLABLE),
     )
+    source = _typed_source(
+        *(
+            f"v{index} = {_call(function, argument)}"
+            for index, (function, argument, _, _) in enumerate(accepted)
+        )
+    )
+    # count of a Bool warns that False counts too.
+    assert [item.code for item in check(source)] == ["PIE-S2388"]
+    assert output_types(source) == {
+        f"v{index}": (name, nullability)
+        for index, (_, _, name, nullability) in enumerate(accepted)
+    }
 
-    for function, argument, expected_name, expected_nullability in accepted:
-        result = semantic_aggregate_result_value_type(function, argument)
-        assert result is not None, function
-        _assert_value_type(result, expected_name, expected_nullability)
-
-    for function, argument in (
-        ("count", _builtin("Any")),
-        ("count", _enum("Status")),
-        ("count", _unknown()),
-        ("count_distinct", None),
-        ("count_distinct", _builtin("Bytes")),
-        ("count_distinct", _builtin("Json")),
-        ("count_distinct", _builtin("Any")),
-        ("count_distinct", _enum("Status")),
-        ("count_distinct", _unknown()),
-        ("sum", None),
-        ("sum", _builtin("Text")),
-        ("sum", _builtin("Date")),
-        ("sum", _builtin("UUID")),
-        ("sum", _unknown()),
-        ("avg", None),
-        ("avg", _builtin("Bool")),
-        ("avg", _builtin("Timestamp")),
-        ("avg", _unknown()),
-        ("min", None),
-        ("min", _builtin("Text")),
-        ("min", _builtin("Bool")),
-        ("min", _builtin("UUID")),
-        ("min", _unknown()),
-        ("max", None),
-        ("max", _builtin("Json")),
-        ("max", _builtin("Any")),
-        ("max", _unknown()),
-        ("median", _builtin("Decimal")),
-        ("quantile", _builtin("Date")),
-        ("variance", _builtin("Decimal")),
+    for function, argument, code in (
+        ("count", "Any", "PIE-S2314"),
+        ("count", "Status", "PIE-S2314"),
+        ("count_distinct", None, "PIE-S2309"),
+        ("count_distinct", "Bytes", "PIE-S2314"),
+        ("count_distinct", "Json", "PIE-S2314"),
+        ("count_distinct", "Any", "PIE-S2314"),
+        ("count_distinct", "Status", "PIE-S2314"),
+        ("sum", None, "PIE-S2309"),
+        ("sum", "Text", "PIE-S2314"),
+        ("sum", "Date", "PIE-S2314"),
+        ("sum", "UUID", "PIE-S2314"),
+        ("avg", None, "PIE-S2309"),
+        ("avg", "Bool", "PIE-S2314"),
+        ("avg", "Timestamp", "PIE-S2314"),
+        ("min", None, "PIE-S2309"),
+        ("min", "Text", "PIE-S2314"),
+        ("min", "Bool", "PIE-S2314"),
+        ("min", "UUID", "PIE-S2314"),
+        ("max", None, "PIE-S2309"),
+        ("max", "Json", "PIE-S2314"),
+        ("max", "Any", "PIE-S2314"),
+        ("median", "Decimal", "PIE-S2314"),
+        ("variance", "Decimal", "PIE-S2314"),
     ):
-        assert semantic_aggregate_result_value_type(function, argument) is None
+        source = _typed_source(f"value = {_call(function, argument)}")
+        assert _error_codes(checked(source)) == [code], (function, argument)
+
+    # An argument of unknown type adds no aggregate refusal to its own.
+    for function in ("count", "count_distinct", "sum", "avg", "min", "max"):
+        source = _typed_source(f"value = {function}(missing)")
+        assert _error_codes(checked(source)) == ["PIE-S2102"], function
+    source = _typed_source("value = quantile(day, 0.5)")
+    assert _error_codes(checked(source)) == ["PIE-S2314"]
 
 
 def test_no_group_aggregate_typeclass_matrix_semantic_ir_and_sql_are_locked() -> None:
-    script, semantic, script_ir = _compile(
-        _matrix_source("postgres.table", grouped=False)
+    _assert_aggregate_matrix(
+        _matrix_source("postgres.table", grouped=False), NO_GROUP_ROW_SCHEMA
     )
-    relation = _relation_ast(script)
-    schema = semantic.model.relation_row_schemas[relation]
 
-    assert tuple(schema.fields) == tuple(name for name, _, _ in NO_GROUP_ROW_SCHEMA)
-    for name, expected_type, expected_nullability in NO_GROUP_ROW_SCHEMA:
-        field = schema.fields[name]
-        _assert_value_type(field, expected_type, expected_nullability)
-        select_item = next(item for item in relation.select_items if item.alias == name)
-        _assert_value_type(
-            semantic.model.expression_value_types[select_item.expression],
-            expected_type,
-            expected_nullability,
-        )
-
-    _assert_aggregate_ir_matrix(script_ir, NO_GROUP_ROW_SCHEMA)
-
-    for connector, emitter, expected_fragments in (
+    for connector, dialect, expected_fragments in (
         (
             "postgres.table",
-            emit_postgres_sql,
+            "postgres",
             (
                 'COUNT(*) AS "total"',
                 'COUNT("raw") AS "count_raw"',
@@ -279,7 +323,7 @@ def test_no_group_aggregate_typeclass_matrix_semantic_ir_and_sql_are_locked() ->
         ),
         (
             "mysql.table",
-            emit_mysql_sql,
+            "mysql",
             (
                 "COUNT(*) AS `total`",
                 "COUNT(`raw`) AS `count_raw`",
@@ -297,30 +341,16 @@ def test_no_group_aggregate_typeclass_matrix_semantic_ir_and_sql_are_locked() ->
             ),
         ),
     ):
-        sql_result = emitter(_compile(_matrix_source(connector, grouped=False))[2])
-        assert sql_result.diagnostics == ()
-        assert len(sql_result.artifacts) == 1
-        sql = sql_result.artifacts[0].sql
+        (text,) = sql(_matrix_source(connector, grouped=False), dialect).values()
         for fragment in expected_fragments:
-            assert fragment in sql
+            assert fragment in text
 
 
 def test_grouped_aggregate_typeclass_matrix_semantic_and_ir_are_locked() -> None:
-    script, semantic, script_ir = _compile(
-        _matrix_source("postgres.table", grouped=True)
-    )
-    relation = _relation_ast(script)
-    schema = semantic.model.relation_row_schemas[relation]
-
-    assert tuple(schema.fields) == tuple(name for name, _, _ in GROUPED_ROW_SCHEMA)
-    for name, expected_type, expected_nullability in GROUPED_ROW_SCHEMA:
-        _assert_value_type(schema.fields[name], expected_type, expected_nullability)
-
-    relation_ir = _relation_ir(script_ir)
-    (key,) = relation_ir.group_keys
-    assert isinstance(key, FieldRefIR)
-    assert key.name == "status"
-    _assert_aggregate_ir_matrix(script_ir, GROUPED_ROW_SCHEMA)
+    source = _matrix_source("postgres.table", grouped=True)
+    _assert_aggregate_matrix(source, GROUPED_ROW_SCHEMA)
+    (text,) = sql(source).values()
+    assert text.endswith('GROUP BY\n    "status"')
 
 
 @pytest.mark.parametrize(
@@ -348,25 +378,23 @@ def test_fail_closed_aggregate_typeclass_boundaries_are_locked(
     projection: str,
     expected_code: str,
 ) -> None:
-    semantic = analyze(
-        _parse(
-            MATRIX_SHAPE
-            + 'source orders: Order = postgres.table("orders")\n'
-            + "table aggregate_stats:\n"
-            + "    from orders\n"
-            + "    select:\n"
-            + f"        {projection}\n"
-        )
+    result = checked(
+        MATRIX_SHAPE
+        + 'source orders: Order = postgres.table("orders")\n'
+        + "table aggregate_stats:\n"
+        + "    from orders\n"
+        + "    select:\n"
+        + f"        {projection}\n"
     )
 
-    assert expected_code in _error_codes(semantic)
+    assert expected_code in _error_codes(result)
 
 
 @pytest.mark.parametrize("function", ("sum", "avg"))
 def test_decimal_product_aggregate_arguments_are_semantically_admitted(
     function: str,
 ) -> None:
-    script = _parse(
+    source = (
         MATRIX_SHAPE
         + 'source orders: Order = postgres.table("orders")\n'
         + "table aggregate_stats:\n"
@@ -374,33 +402,24 @@ def test_decimal_product_aggregate_arguments_are_semantically_admitted(
         + "    select:\n"
         + f"        value = {function}(price * discount)\n"
     )
-    semantic = analyze(script)
-    relation = _relation_ast(script)
-    expression = relation.select_items[0].expression
 
-    assert _error_codes(semantic) == []
-    _assert_value_type(
-        semantic.model.expression_value_types[expression],
-        "Decimal",
-        EffectiveNullability.NULLABLE,
-    )
+    assert _error_codes(checked(source)) == []
+    assert output_types(source) == {"value": ("Decimal", NULLABLE)}
 
 
 def test_projection_alias_type_alias_and_row_let_boundaries() -> None:
-    projection_alias = analyze(
-        _parse(
-            MATRIX_SHAPE
-            + 'source orders: Order = postgres.table("orders")\n'
-            + "table aggregate_stats:\n"
-            + "    from orders\n"
-            + "    select:\n"
-            + "        subtotal = amount + tax\n"
-            + "        value = sum(subtotal)\n"
-        )
+    projection_alias = checked(
+        MATRIX_SHAPE
+        + 'source orders: Order = postgres.table("orders")\n'
+        + "table aggregate_stats:\n"
+        + "    from orders\n"
+        + "    select:\n"
+        + "        subtotal = amount + tax\n"
+        + "        value = sum(subtotal)\n"
     )
     assert "PIE-S2102" in _error_codes(projection_alias)
 
-    let_script = _parse(
+    let_source = (
         MATRIX_SHAPE
         + 'source orders: Order = postgres.table("orders")\n'
         + "query aggregate_stats:\n"
@@ -409,18 +428,10 @@ def test_projection_alias_type_alias_and_row_let_boundaries() -> None:
         + "    select:\n"
         + "        value = sum(gross)\n"
     )
-    let_name = analyze(let_script)
-    assert let_name.script is not None
-    relation = _relation_ast(let_name.script)
+    assert _error_codes(checked(let_source)) == []
+    assert output_types(let_source) == {"value": ("Int", NULLABLE)}
 
-    assert _error_codes(let_name) == []
-    _assert_value_type(
-        let_name.model.relation_row_schemas[relation].fields["value"],
-        "Int",
-        EffectiveNullability.NULLABLE,
-    )
-
-    type_alias_script = _parse(
+    type_alias_source = (
         "type Money = Decimal(12, 2)\n"
         "shape Order:\n"
         "    money: Money\n"
@@ -430,17 +441,10 @@ def test_projection_alias_type_alias_and_row_let_boundaries() -> None:
         "    select:\n"
         "        value = sum(money)\n"
     )
-    type_alias = analyze(type_alias_script)
 
     # A type alias argument aggregates as the type it expands to.
-    assert type_alias.diagnostics == ()
-    _assert_value_type(
-        type_alias.model.relation_row_schemas[_relation_ast(type_alias_script)].fields[
-            "value"
-        ],
-        "Decimal",
-        EffectiveNullability.NULLABLE,
-    )
+    assert check(type_alias_source) == ()
+    assert output_types(type_alias_source) == {"value": ("Decimal", NULLABLE)}
 
 
 # Every aliased field below, alias chain included, aggregates exactly as its base
@@ -483,37 +487,26 @@ def _aliased(source: str) -> str:
 )
 def test_type_alias_aggregate_arguments_read_as_their_base_type(
     grouped: bool,
-    expected_schema: tuple[tuple[str, str, EffectiveNullability], ...],
+    expected_schema: tuple[tuple[str, str, str], ...],
 ) -> None:
-    script, semantic, script_ir = _compile(
-        _aliased(_matrix_source("postgres.table", grouped=grouped))
+    # min/max of an alias give the base type, not the alias.
+    _assert_aggregate_matrix(
+        _aliased(_matrix_source("postgres.table", grouped=grouped)), expected_schema
     )
-    schema = semantic.model.relation_row_schemas[_relation_ast(script)]
 
-    assert tuple(schema.fields) == tuple(name for name, _, _ in expected_schema)
-    for name, expected_type, expected_nullability in expected_schema:
-        # min/max of an alias give the base type, not the alias.
-        _assert_value_type(schema.fields[name], expected_type, expected_nullability)
-    _assert_aggregate_ir_matrix(script_ir, expected_schema)
-
-    for connector, emitter in (
-        ("postgres.table", emit_postgres_sql),
-        ("mysql.table", emit_mysql_sql),
+    for connector, dialect in (
+        ("postgres.table", "postgres"),
+        ("mysql.table", "mysql"),
     ):
-        base = emitter(_compile(_matrix_source(connector, grouped=grouped))[2])
-        aliased = emitter(
-            _compile(_aliased(_matrix_source(connector, grouped=grouped)))[2]
-        )
-        assert base.diagnostics == aliased.diagnostics == ()
-        assert [artifact.sql for artifact in aliased.artifacts] == [
-            artifact.sql for artifact in base.artifacts
-        ]
+        base = sql(_matrix_source(connector, grouped=grouped), dialect)
+        aliased = sql(_aliased(_matrix_source(connector, grouped=grouped)), dialect)
+        assert aliased == base
 
 
 def test_aggregate_alias_arguments_keep_their_base_type_boundaries() -> None:
     # An alias of Any counts as Any, which count refuses; an alias of Json or
     # Bytes counts as before, and refusals name the alias as written.
-    script = _parse(
+    diagnostics = check(
         "type Whatever = Any\n"
         "type Doc = Json\n"
         "type Blob = Bytes\n"
@@ -531,8 +524,6 @@ def test_aggregate_alias_arguments_keep_their_base_type_boundaries() -> None:
         "        unique_raw = count_distinct(raw)\n"
         "        top_payload = max(payload)\n"
     )
-    semantic = analyze(script)
-    schema = semantic.model.relation_row_schemas[_relation_ast(script)]
 
     assert [
         (
@@ -541,7 +532,7 @@ def test_aggregate_alias_arguments_keep_their_base_type_boundaries() -> None:
             diagnostic.location.line,
             diagnostic.location.column,
         )
-        for diagnostic in semantic.diagnostics
+        for diagnostic in diagnostics
     ] == [
         (
             "PIE-S2314",
@@ -565,12 +556,10 @@ def test_aggregate_alias_arguments_keep_their_base_type_boundaries() -> None:
             23,
         ),
     ]
-    for name in ("payload_count", "raw_count"):
-        _assert_value_type(schema.fields[name], "Int", EffectiveNullability.NON_NULL)
 
 
 def test_decimal_precision_scale_aggregates_remain_logical_non_public_decimal() -> None:
-    script, semantic, script_ir = _compile(
+    source = (
         "shape Order:\n"
         "    amount: Decimal(12, 2)\n"
         "    tax: Decimal(12, 2)\n"
@@ -585,32 +574,17 @@ def test_decimal_precision_scale_aggregates_remain_logical_non_public_decimal() 
         "        known_values = count(amount + tax)\n"
         "        unique_values = count_distinct(amount)\n"
     )
-    amount_type_expr = _shape_field_type_expr(script, "amount")
-    assert semantic.model.decimal_precision_scale_for(
-        amount_type_expr
-    ) == DecimalPrecisionScale(12, 2)
+    assert check(source) == ()
+    assert output_types(source) == {
+        "total": ("Decimal", NULLABLE),
+        "average": ("Decimal", NULLABLE),
+        "smallest": ("Decimal", NULLABLE),
+        "largest": ("Decimal", NULLABLE),
+        "known_values": ("Int", NON_NULL),
+        "unique_values": ("Int", NON_NULL),
+    }
 
-    semantic_fields = semantic.model.relation_row_schemas[_relation_ast(script)].fields
-    for field_name in ("total", "average", "smallest", "largest"):
-        _assert_value_type(
-            semantic_fields[field_name],
-            "Decimal",
-            EffectiveNullability.NULLABLE,
-        )
-    for field_name in ("known_values", "unique_values"):
-        _assert_value_type(
-            semantic_fields[field_name], "Int", EffectiveNullability.NON_NULL
-        )
-
-    for type_surface in (ResolvedType, ValueType, TypeRefIR):
-        assert {"precision", "scale"}.isdisjoint(
-            {field.name for field in fields(type_surface)}
-        )
-
-    sql_result = emit_postgres_sql(script_ir)
-    assert sql_result.diagnostics == ()
-    assert sql_result.artifacts
-    lowered_sql = "\n".join(artifact.sql for artifact in sql_result.artifacts)
+    lowered_sql = "\n".join(sql(source).values())
     for forbidden in ("DECIMAL(", "NUMERIC(", "precision", "scale"):
         assert forbidden not in lowered_sql
 
@@ -668,34 +642,34 @@ RESULT_NO_GROUP_PROJECTIONS = (
 
 
 RESULT_NO_GROUP_ROW_SCHEMA = (
-    ("total", "Int", EffectiveNullability.NON_NULL),
-    ("count_status", "Int", EffectiveNullability.NON_NULL),
-    ("count_raw", "Int", EffectiveNullability.NON_NULL),
-    ("count_payload", "Int", EffectiveNullability.NON_NULL),
-    ("count_customer", "Int", EffectiveNullability.NON_NULL),
-    ("unique_status", "Int", EffectiveNullability.NON_NULL),
-    ("unique_customer", "Int", EffectiveNullability.NON_NULL),
-    ("unique_normalized", "Int", EffectiveNullability.NON_NULL),
-    ("total_amount", "Int", EffectiveNullability.NULLABLE),
-    ("total_score", "Float", EffectiveNullability.NULLABLE),
-    ("total_price", "Decimal", EffectiveNullability.NULLABLE),
-    ("average_amount", "Float", EffectiveNullability.NULLABLE),
-    ("average_score", "Float", EffectiveNullability.NULLABLE),
-    ("average_price", "Decimal", EffectiveNullability.NULLABLE),
-    ("smallest_amount", "Int", EffectiveNullability.NULLABLE),
-    ("smallest_score", "Float", EffectiveNullability.NULLABLE),
-    ("smallest_price", "Decimal", EffectiveNullability.NULLABLE),
-    ("first_order_date", "Date", EffectiveNullability.NULLABLE),
-    ("first_created_at", "Timestamp", EffectiveNullability.NULLABLE),
-    ("largest_amount", "Int", EffectiveNullability.NULLABLE),
-    ("largest_score", "Float", EffectiveNullability.NULLABLE),
-    ("largest_price", "Decimal", EffectiveNullability.NULLABLE),
-    ("latest_order_date", "Date", EffectiveNullability.NULLABLE),
-    ("latest_created_at", "Timestamp", EffectiveNullability.NULLABLE),
-    ("total_expr", "Int", EffectiveNullability.NULLABLE),
-    ("average_expr", "Float", EffectiveNullability.NULLABLE),
-    ("decimal_total_expr", "Decimal", EffectiveNullability.NULLABLE),
-    ("decimal_average_expr", "Decimal", EffectiveNullability.NULLABLE),
+    ("total", "Int", NON_NULL),
+    ("count_status", "Int", NON_NULL),
+    ("count_raw", "Int", NON_NULL),
+    ("count_payload", "Int", NON_NULL),
+    ("count_customer", "Int", NON_NULL),
+    ("unique_status", "Int", NON_NULL),
+    ("unique_customer", "Int", NON_NULL),
+    ("unique_normalized", "Int", NON_NULL),
+    ("total_amount", "Int", NULLABLE),
+    ("total_score", "Float", NULLABLE),
+    ("total_price", "Decimal", NULLABLE),
+    ("average_amount", "Float", NULLABLE),
+    ("average_score", "Float", NULLABLE),
+    ("average_price", "Decimal", NULLABLE),
+    ("smallest_amount", "Int", NULLABLE),
+    ("smallest_score", "Float", NULLABLE),
+    ("smallest_price", "Decimal", NULLABLE),
+    ("first_order_date", "Date", NULLABLE),
+    ("first_created_at", "Timestamp", NULLABLE),
+    ("largest_amount", "Int", NULLABLE),
+    ("largest_score", "Float", NULLABLE),
+    ("largest_price", "Decimal", NULLABLE),
+    ("latest_order_date", "Date", NULLABLE),
+    ("latest_created_at", "Timestamp", NULLABLE),
+    ("total_expr", "Int", NULLABLE),
+    ("average_expr", "Float", NULLABLE),
+    ("decimal_total_expr", "Decimal", NULLABLE),
+    ("decimal_average_expr", "Decimal", NULLABLE),
 )
 
 
@@ -714,148 +688,37 @@ RESULT_GROUPED_PROJECTIONS = (
 
 
 RESULT_GROUPED_ROW_SCHEMA = (
-    ("status", "Text", EffectiveNullability.NON_NULL),
-    ("total", "Int", EffectiveNullability.NON_NULL),
-    ("count_customer", "Int", EffectiveNullability.NON_NULL),
-    ("unique_customer", "Int", EffectiveNullability.NON_NULL),
-    ("total_amount", "Int", EffectiveNullability.NULLABLE),
-    ("average_score", "Float", EffectiveNullability.NULLABLE),
-    ("smallest_price", "Decimal", EffectiveNullability.NULLABLE),
-    ("latest_created_at", "Timestamp", EffectiveNullability.NULLABLE),
-    ("total_expr", "Int", EffectiveNullability.NULLABLE),
-    ("decimal_average_expr", "Decimal", EffectiveNullability.NULLABLE),
+    ("status", "Text", NON_NULL),
+    ("total", "Int", NON_NULL),
+    ("count_customer", "Int", NON_NULL),
+    ("unique_customer", "Int", NON_NULL),
+    ("total_amount", "Int", NULLABLE),
+    ("average_score", "Float", NULLABLE),
+    ("smallest_price", "Decimal", NULLABLE),
+    ("latest_created_at", "Timestamp", NULLABLE),
+    ("total_expr", "Int", NULLABLE),
+    ("decimal_average_expr", "Decimal", NULLABLE),
 )
 
 
-def test_semantic_aggregate_result_helper_matrix_is_locked() -> None:
-    accepted = (
-        ("count", None, "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Bool"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Int"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Float"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Decimal"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Text"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Date"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Timestamp"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Bytes"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("Json"), "Int", EffectiveNullability.NON_NULL),
-        ("count", _builtin("UUID"), "Int", EffectiveNullability.NON_NULL),
-        ("count_distinct", _builtin("Bool"), "Int", EffectiveNullability.NON_NULL),
-        ("count_distinct", _builtin("Int"), "Int", EffectiveNullability.NON_NULL),
-        ("count_distinct", _builtin("Float"), "Int", EffectiveNullability.NON_NULL),
-        (
-            "count_distinct",
-            _builtin("Decimal"),
-            "Int",
-            EffectiveNullability.NON_NULL,
-        ),
-        ("count_distinct", _builtin("Text"), "Int", EffectiveNullability.NON_NULL),
-        ("count_distinct", _builtin("Date"), "Int", EffectiveNullability.NON_NULL),
-        (
-            "count_distinct",
-            _builtin("Timestamp"),
-            "Int",
-            EffectiveNullability.NON_NULL,
-        ),
-        ("count_distinct", _builtin("UUID"), "Int", EffectiveNullability.NON_NULL),
-        ("sum", _builtin("Int"), "Int", EffectiveNullability.NULLABLE),
-        ("sum", _builtin("Float"), "Float", EffectiveNullability.NULLABLE),
-        ("sum", _builtin("Decimal"), "Decimal", EffectiveNullability.NULLABLE),
-        ("avg", _builtin("Int"), "Float", EffectiveNullability.NULLABLE),
-        ("avg", _builtin("Float"), "Float", EffectiveNullability.NULLABLE),
-        ("avg", _builtin("Decimal"), "Decimal", EffectiveNullability.NULLABLE),
-    )
-    extrema = (
-        ("min", _builtin("Int"), "Int", EffectiveNullability.NULLABLE),
-        ("min", _builtin("Float"), "Float", EffectiveNullability.NULLABLE),
-        ("min", _builtin("Decimal"), "Decimal", EffectiveNullability.NULLABLE),
-        ("min", _builtin("Date"), "Date", EffectiveNullability.NULLABLE),
-        ("min", _builtin("Timestamp"), "Timestamp", EffectiveNullability.NULLABLE),
-        ("max", _builtin("Int"), "Int", EffectiveNullability.NULLABLE),
-        ("max", _builtin("Float"), "Float", EffectiveNullability.NULLABLE),
-        ("max", _builtin("Decimal"), "Decimal", EffectiveNullability.NULLABLE),
-        ("max", _builtin("Date"), "Date", EffectiveNullability.NULLABLE),
-        ("max", _builtin("Timestamp"), "Timestamp", EffectiveNullability.NULLABLE),
-    )
-
-    for function, argument, expected_name, expected_nullability in (
-        *accepted,
-        *extrema,
-    ):
-        result = semantic_aggregate_result_value_type(function, argument)
-        assert result is not None, function
-        _assert_value_type(result, expected_name, expected_nullability)
-
-    for function, argument in (
-        ("count", _builtin("Any")),
-        ("count", _enum("Status")),
-        ("count", _unknown()),
-        ("count_distinct", None),
-        ("count_distinct", _builtin("Bytes")),
-        ("count_distinct", _builtin("Json")),
-        ("count_distinct", _enum("Status")),
-        ("count_distinct", _builtin("Any")),
-        ("count_distinct", _unknown()),
-        ("sum", None),
-        ("sum", _builtin("Text")),
-        ("sum", _builtin("Date")),
-        ("sum", _builtin("UUID")),
-        ("sum", _unknown()),
-        ("avg", None),
-        ("avg", _builtin("Bool")),
-        ("avg", _builtin("Timestamp")),
-        ("avg", _unknown()),
-        ("min", None),
-        ("min", _builtin("Text")),
-        ("min", _builtin("Bool")),
-        ("min", _builtin("UUID")),
-        ("min", _unknown()),
-        ("max", None),
-        ("max", _builtin("Json")),
-        ("max", _builtin("Any")),
-        ("max", _unknown()),
-        ("median", _builtin("Decimal")),
-        ("quantile", _builtin("Date")),
-        ("variance", _builtin("Decimal")),
-    ):
-        assert semantic_aggregate_result_value_type(function, argument) is None
-
-
 def test_no_group_semantic_row_schema_matrix_is_locked() -> None:
-    script = _parse(_result_matrix_source("postgres.table", grouped=False))
-    relation = _relation_ast(script)
+    source = _result_matrix_source("postgres.table", grouped=False)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
-
-    assert _error_codes(result) == []
-    assert tuple(schema.fields) == tuple(
-        name for name, _, _ in RESULT_NO_GROUP_ROW_SCHEMA
-    )
-    for name, expected_type, expected_nullability in RESULT_NO_GROUP_ROW_SCHEMA:
-        field = schema.fields[name]
-        _assert_value_type(field, expected_type, expected_nullability)
-        select_item = next(item for item in relation.select_items if item.alias == name)
-        _assert_value_type(
-            result.model.expression_value_types[select_item.expression],
-            expected_type,
-            expected_nullability,
-        )
+    assert _error_codes(checked(source)) == []
+    assert list(output_types(source).items()) == [
+        (name, (type_name, nullability))
+        for name, type_name, nullability in RESULT_NO_GROUP_ROW_SCHEMA
+    ]
 
 
 def test_grouped_semantic_row_schema_matrix_is_locked() -> None:
-    script = _parse(_result_matrix_source("postgres.table", grouped=True))
-    relation = _relation_ast(script)
+    source = _result_matrix_source("postgres.table", grouped=True)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
-
-    assert _error_codes(result) == []
-    assert tuple(schema.fields) == tuple(
-        name for name, _, _ in RESULT_GROUPED_ROW_SCHEMA
-    )
-    for name, expected_type, expected_nullability in RESULT_GROUPED_ROW_SCHEMA:
-        _assert_value_type(schema.fields[name], expected_type, expected_nullability)
+    assert _error_codes(checked(source)) == []
+    assert list(output_types(source).items()) == [
+        (name, (type_name, nullability))
+        for name, type_name, nullability in RESULT_GROUPED_ROW_SCHEMA
+    ]
 
 
 def test_ir_aggregate_call_matrix_matches_semantic_results() -> None:
@@ -863,84 +726,16 @@ def test_ir_aggregate_call_matrix_matches_semantic_results() -> None:
         (False, RESULT_NO_GROUP_ROW_SCHEMA),
         (True, RESULT_GROUPED_ROW_SCHEMA),
     ):
-        script_ir = _compile(_result_matrix_source("postgres.table", grouped=grouped))[
-            2
-        ]
-        relation = _relation_ir(script_ir)
-        projections = {
-            projection.name: projection for projection in relation.projections
-        }
-
-        if grouped:
-            (key,) = relation.group_keys
-            assert isinstance(key, FieldRefIR)
-            assert key.name == "status"
-
-        for name, expected_type, expected_nullability in expected_schema:
-            projection = projections[name]
-            row_field = next(
-                field for field in relation.row_schema.fields if field.name == name
-            )
-            assert row_field.type_ref.canonical_name == expected_type
-            assert row_field.nullability is _ir_nullability(expected_nullability)
-            if name == "status":
-                assert isinstance(projection.expression, FieldRefIR)
-                continue
-            assert isinstance(projection.expression, AggregateCallIR), name
-            assert projection.expression.value_type.canonical_name == expected_type
-            assert projection.expression.value_type.nullability is _ir_nullability(
-                expected_nullability
-            )
-
-        aggregate_expectations = {
-            "total": ("count", 0, ()),
-            "count_status": ("count", 1, ("status",)),
-            "count_raw": ("count", 1, ("raw",)),
-            "count_payload": ("count", 1, ("payload",)),
-            "count_customer": ("count", 1, ("customer_id",)),
-            "unique_status": ("count_distinct", 1, ("status",)),
-            "unique_customer": ("count_distinct", 1, ("customer_id",)),
-            "unique_normalized": ("count_distinct", 1, ("status",)),
-            "total_amount": ("sum", 1, ("amount",)),
-            "total_score": ("sum", 1, ("score",)),
-            "total_price": ("sum", 1, ("price",)),
-            "average_amount": ("avg", 1, ("amount",)),
-            "average_score": ("avg", 1, ("score",)),
-            "average_price": ("avg", 1, ("price",)),
-            "smallest_amount": ("min", 1, ("amount",)),
-            "smallest_score": ("min", 1, ("score",)),
-            "smallest_price": ("min", 1, ("price",)),
-            "first_order_date": ("min", 1, ("order_date",)),
-            "first_created_at": ("min", 1, ("created_at",)),
-            "largest_amount": ("max", 1, ("amount",)),
-            "largest_score": ("max", 1, ("score",)),
-            "largest_price": ("max", 1, ("price",)),
-            "latest_order_date": ("max", 1, ("order_date",)),
-            "latest_created_at": ("max", 1, ("created_at",)),
-            "total_expr": ("sum", 1, ("amount", "tax")),
-            "average_expr": ("avg", 1, ("score", "weight")),
-            "decimal_total_expr": ("sum", 1, ("price", "discount")),
-            "decimal_average_expr": ("avg", 1, ("price", "discount")),
-        }
-        for name, (
-            function,
-            argument_count,
-            field_names,
-        ) in aggregate_expectations.items():
-            if name not in projections:
-                continue
-            aggregate = projections[name].expression
-            assert isinstance(aggregate, AggregateCallIR), name
-            assert aggregate.function == function
-            assert len(aggregate.arguments) == argument_count
-            assert _qualified_field_names(aggregate) == field_names
+        _assert_aggregate_matrix(
+            _result_matrix_source("postgres.table", grouped=grouped), expected_schema
+        )
 
 
 def test_postgres_and_private_mysql_sql_matrix_is_stable() -> None:
-    cases: tuple[tuple[str, Callable[[ScriptIR], SqlResult], tuple[str, ...]], ...] = (
+    cases = (
         (
             "postgres.table",
-            emit_postgres_sql,
+            "postgres",
             (
                 'COUNT(*) AS "total"',
                 'COUNT("raw") AS "count_raw"',
@@ -958,7 +753,7 @@ def test_postgres_and_private_mysql_sql_matrix_is_stable() -> None:
         ),
         (
             "mysql.table",
-            emit_mysql_sql,
+            "mysql",
             (
                 "COUNT(*) AS `total`",
                 "COUNT(`raw`) AS `count_raw`",
@@ -976,14 +771,10 @@ def test_postgres_and_private_mysql_sql_matrix_is_stable() -> None:
         ),
     )
 
-    for connector, emitter, expected_fragments in cases:
-        result = emitter(_compile(_result_matrix_source(connector, grouped=False))[2])
-
-        assert result.diagnostics == ()
-        assert len(result.artifacts) == 1
-        sql = result.artifacts[0].sql
+    for connector, dialect, expected_fragments in cases:
+        (text,) = sql(_result_matrix_source(connector, grouped=False), dialect).values()
         for fragment in expected_fragments:
-            assert fragment in sql
+            assert fragment in text
 
 
 def test_count_field_boundary_types_are_locked_with_enum_fail_closed() -> None:
@@ -996,28 +787,16 @@ def test_count_field_boundary_types_are_locked_with_enum_fail_closed() -> None:
         source = _count_field_source(field_type, field_name, "postgres.table")
         mysql_source = _count_field_source(field_type, field_name, "mysql.table")
 
-        postgres_result = emit_postgres_sql(_compile(source)[2])
-        mysql_result = emit_mysql_sql(_compile(mysql_source)[2])
+        (postgres_sql,) = sql(source).values()
+        (mysql_sql,) = sql(mysql_source, "mysql").values()
+        assert postgres_fragment in postgres_sql
+        assert mysql_fragment in mysql_sql
 
-        assert postgres_result.diagnostics == ()
-        assert mysql_result.diagnostics == ()
-        assert postgres_fragment in postgres_result.artifacts[0].sql
-        assert mysql_fragment in mysql_result.artifacts[0].sql
-
-    any_result = analyze(
-        _parse(_count_field_source("Any", "anything", "postgres.table"))
-    )
+    any_result = checked(_count_field_source("Any", "anything", "postgres.table"))
     assert _error_codes(any_result) == ["PIE-S2314"]
 
     for connector in ("postgres.table", "mysql.table"):
-        script = _parse(_enum_count_source(connector))
-        semantic_result = analyze(script)
-        ir_result = build_ir(script, semantic_result.model)
-
-        assert _error_codes(semantic_result) == ["PIE-S2314"]
-        assert ir_result.ir is not None
-        projection = _relation_ir(ir_result.ir).projections[0]
-        assert not isinstance(projection.expression, AggregateCallIR)
+        assert _error_codes(checked(_enum_count_source(connector))) == ["PIE-S2314"]
 
 
 @pytest.mark.parametrize(
@@ -1038,7 +817,7 @@ def test_count_field_boundary_types_are_locked_with_enum_fail_closed() -> None:
 def test_unsupported_aggregate_expansion_boundaries_fail_closed(
     projection: str,
 ) -> None:
-    script = _parse(
+    source = (
         RESULT_MATRIX_SHAPE
         + 'source orders: Order = postgres.table("orders")\n'
         + "table aggregate_stats:\n"
@@ -1047,13 +826,8 @@ def test_unsupported_aggregate_expansion_boundaries_fail_closed(
         + f"        {projection}\n"
     )
 
-    semantic_result = analyze(script)
-
-    assert _error_codes(semantic_result) != []
-    ir_result = build_ir(script, semantic_result.model)
-    if ir_result.ir is not None:
-        sql_result = emit_postgres_sql(ir_result.ir)
-        assert sql_result.artifacts == ()
+    assert _error_codes(checked(source)) != []
+    assert run("emit-sql", source, "--dialect", "postgres")[1]["artifacts"] == []
 
 
 def _result_matrix_source(connector: str, *, grouped: bool) -> str:
@@ -1104,27 +878,6 @@ def _enum_count_source(connector: str) -> str:
     )
 
 
-def _qualified_field_names(expression: AggregateCallIR) -> tuple[str, ...]:
-    names: list[str] = []
-    for argument in expression.arguments:
-        names.extend(_walk_field_names(argument))
-    return tuple(names)
-
-
-def _walk_field_names(expression: ExpressionIR) -> Iterable[str]:
-    if isinstance(expression, FieldRefIR):
-        yield ".".join((*expression.qualifier, expression.name))
-        return
-    if isinstance(expression, BinaryIR):
-        yield from _walk_field_names(expression.left)
-        yield from _walk_field_names(expression.right)
-        return
-    if isinstance(expression, CallIR):
-        for argument in expression.arguments:
-            yield from _walk_field_names(argument)
-        return
-
-
 def _matrix_source(connector: str, *, grouped: bool) -> str:
     relation = (
         "table aggregate_stats_by_status:\n"
@@ -1142,175 +895,56 @@ def _matrix_source(connector: str, *, grouped: bool) -> str:
     return MATRIX_SHAPE + f'source orders: Order = {connector}("orders")\n' + relation
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source, path="aggregate-results.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
+def _type_of(item: dict) -> tuple[str, str]:
+    return item["canonical_name"], item["nullability"]
 
 
-def _relation_ast(script: Script) -> TableDef | QueryDef:
-    relation = script.definitions[-1]
-    assert isinstance(relation, (TableDef, QueryDef))
-    return relation
-
-
-def _relation_ir(script_ir: ScriptIR) -> RelationIR:
-    relations = [
-        definition
-        for definition in script_ir.definitions
-        if isinstance(definition, RelationIR)
-    ]
-    assert len(relations) == 1
-    return relations[0]
-
-
-def _assert_aggregate_ir_matrix(
-    script_ir: ScriptIR,
-    expected_schema: tuple[tuple[str, str, EffectiveNullability], ...],
+def _assert_aggregate_matrix(
+    source: str,
+    expected_schema: tuple[tuple[str, str, str], ...],
 ) -> None:
-    relation = _relation_ir(script_ir)
-    projections = {projection.name: projection for projection in relation.projections}
-    fields_by_name = {field.name: field for field in relation.row_schema.fields}
+    """``explain``'s outputs, projections and aggregate calls of the last relation."""
+
+    found = relation(source)
+    assert [
+        (field["name"], _type_of(field["type"])[0], field["nullability"])
+        for field in found["output_schema"]["fields"]
+    ] == list(expected_schema)
+    projections = {item["name"]: item for item in found["projections"]}
+    aggregates = {item["projection_name"]: item for item in found["aggregates"]}
 
     for name, expected_type, expected_nullability in expected_schema:
         projection = projections[name]
-        row_field = fields_by_name[name]
-        assert row_field.type_ref.canonical_name == expected_type
-        assert row_field.nullability is _ir_nullability(expected_nullability)
         if name == "status":
-            assert isinstance(projection.expression, FieldRefIR)
+            assert projection["expression_kind"] == "field_ref"
+            assert name not in aggregates
             continue
-        assert isinstance(projection.expression, AggregateCallIR), name
-        assert projection.expression.value_type.canonical_name == expected_type
-        assert projection.expression.value_type.nullability is _ir_nullability(
-            expected_nullability
+        assert projection["expression_kind"] == "aggregate_call", name
+        assert _type_of(projection["type"]) == (expected_type, expected_nullability)
+        aggregate = aggregates[name]
+        assert _type_of(aggregate["result_type"]) == (
+            expected_type,
+            expected_nullability,
+        )
+        function, argument_count, field_names = AGGREGATES[name]
+        assert aggregate["function"] == function
+        assert len(aggregate["arguments"]) == argument_count
+        assert (
+            tuple(
+                leaf["field"]
+                for argument in aggregate["arguments"]
+                for leaf in argument["field_leaves"]
+            )
+            == field_names
         )
 
-    aggregate_expectations = {
-        "total": ("count", 0, ()),
-        "count_status": ("count", 1, ("status",)),
-        "count_raw": ("count", 1, ("raw",)),
-        "count_payload": ("count", 1, ("payload",)),
-        "count_customer": ("count", 1, ("customer_id",)),
-        "known_amount_expr": ("count", 1, ("amount", "tax")),
-        "known_amount_literal_expr": ("count", 1, ("amount",)),
-        "known_decimal_int_expr": ("count", 1, ("price", "amount")),
-        "known_status_expr": ("count", 1, ("status",)),
-        "unique_status": ("count_distinct", 1, ("status",)),
-        "unique_customer": ("count_distinct", 1, ("customer_id",)),
-        "unique_normalized": ("count_distinct", 1, ("status",)),
-        "total_amount": ("sum", 1, ("amount",)),
-        "total_score": ("sum", 1, ("score",)),
-        "total_price": ("sum", 1, ("price",)),
-        "average_amount": ("avg", 1, ("amount",)),
-        "average_score": ("avg", 1, ("score",)),
-        "average_price": ("avg", 1, ("price",)),
-        "total_expr": ("sum", 1, ("amount", "tax")),
-        "total_literal_expr": ("sum", 1, ("amount",)),
-        "average_expr": ("avg", 1, ("score", "weight")),
-        "average_literal_expr": ("avg", 1, ("score",)),
-        "decimal_total_expr": ("sum", 1, ("price", "discount")),
-        "decimal_average_expr": ("avg", 1, ("price", "discount")),
-        "decimal_int_total_expr": ("sum", 1, ("price", "amount")),
-        "decimal_int_average_expr": ("avg", 1, ("price", "amount")),
-        "smallest_amount": ("min", 1, ("amount",)),
-        "smallest_score": ("min", 1, ("score",)),
-        "smallest_price": ("min", 1, ("price",)),
-        "first_order_date": ("min", 1, ("order_date",)),
-        "first_created_at": ("min", 1, ("created_at",)),
-        "largest_amount": ("max", 1, ("amount",)),
-        "largest_score": ("max", 1, ("score",)),
-        "largest_price": ("max", 1, ("price",)),
-        "latest_order_date": ("max", 1, ("order_date",)),
-        "latest_created_at": ("max", 1, ("created_at",)),
-    }
-    for name, (function, argument_count, field_names) in aggregate_expectations.items():
-        if name not in projections:
-            continue
-        aggregate = projections[name].expression
-        assert isinstance(aggregate, AggregateCallIR), name
-        assert aggregate.function == function
-        assert len(aggregate.arguments) == argument_count
-        assert _field_names(aggregate) == field_names
 
-
-def _field_names(expression: ExpressionIR) -> tuple[str, ...]:
-    if isinstance(expression, FieldRefIR):
-        return (expression.name,) if expression.field is not None else ()
-    if isinstance(expression, AggregateCallIR):
-        return tuple(
-            name for argument in expression.arguments for name in _field_names(argument)
-        )
-    if isinstance(expression, BinaryIR):
-        return (*_field_names(expression.left), *_field_names(expression.right))
-    arguments = getattr(expression, "arguments", ())
-    operand = getattr(expression, "operand", None)
-    return (
-        tuple(name for argument in arguments for name in _field_names(argument))
-        if arguments
-        else (() if operand is None else _field_names(operand))
-    )
-
-
-def _error_codes(result: SemanticResult) -> list[str]:
+def _error_codes(result: Checked) -> list[str]:
     return [
         diagnostic.code
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
-
-
-def _assert_value_type(
-    value_type: object,
-    expected_name: str,
-    expected_nullability: EffectiveNullability,
-) -> None:
-    assert getattr(value_type, "resolved_type").name == expected_name
-    assert getattr(value_type, "nullability") is expected_nullability
-
-
-def _shape_field_type_expr(script: Script, field_name: str) -> TypeExpr:
-    shape = next(
-        definition
-        for definition in script.definitions
-        if isinstance(definition, ShapeDef)
-    )
-    field = next(field for field in shape.fields if field.name == field_name)
-    return field.type_expr
-
-
-def _builtin(
-    name: str,
-    nullability: EffectiveNullability = EffectiveNullability.NON_NULL,
-) -> ValueType:
-    return ValueType(
-        resolved_type=ResolvedType(name=name, kind=TypeKind.BUILTIN),
-        nullability=nullability,
-    )
-
-
-def _enum(name: str) -> ValueType:
-    return ValueType(
-        resolved_type=ResolvedType(name=name, kind=TypeKind.ENUM),
-        nullability=EffectiveNullability.NON_NULL,
-    )
-
-
-def _unknown() -> ValueType:
-    return ValueType(
-        resolved_type=ResolvedType(name="<unknown>", kind=TypeKind.UNKNOWN),
-        nullability=EffectiveNullability.UNKNOWN,
-        kind=ValueTypeKind.UNKNOWN,
-    )
-
-
-def _ir_nullability(nullability: EffectiveNullability) -> NullabilityIR:
-    if nullability is EffectiveNullability.NON_NULL:
-        return NullabilityIR.NON_NULL
-    if nullability is EffectiveNullability.NULLABLE:
-        return NullabilityIR.NULLABLE
-    return NullabilityIR.UNKNOWN
 
 
 @pytest.mark.parametrize(
@@ -1326,19 +960,19 @@ def _ir_nullability(nullability: EffectiveNullability) -> NullabilityIR:
 def test_scalar_aggregate_results_keep_their_remaining_boundaries(expression, code):
     source = MATRIX_SHAPE + 'source orders: Order = postgres.table("orders")\n'
     source += f"query q:\n    from orders\n    select value = {expression}\n"
-    assert code in _error_codes(analyze(_parse(source)))
+    assert code in _error_codes(checked(source))
 
 
 def test_aggregate_composition_rejects_a_sibling_computed_let_with_the_same_value():
     source = MATRIX_SHAPE + 'source orders: Order = postgres.table("orders")\n'
     source += "query q:\n    from orders\n    let bucket = amount + tax\n    let other = amount + tax\n    group by bucket\n    select value = other + sum(amount)\n"
-    assert "PIE-S2310" in _error_codes(analyze(_parse(source)))
+    assert "PIE-S2310" in _error_codes(checked(source))
 
 
 def test_composed_ordered_aggregate_keeps_its_unique_order_requirement():
     source = MATRIX_SHAPE + 'source orders: Order = postgres.table("orders")\n'
     source += "query q:\n    from orders\n    select value = coalesce(first(amount, order by tax), 0)\n"
-    result = analyze(_parse(source))
+    result = checked(source)
     assert _error_codes(result) == ["PIE-S2104"]
     assert "unique key" in result.diagnostics[0].message
 
@@ -1356,24 +990,20 @@ def test_composed_ordered_aggregate_keeps_its_unique_order_requirement():
 def test_grouped_zero_leaf_outputs_keep_raw_self_forward_and_no_aggregate_refusals(
     projection: str, code: str
 ) -> None:
-    parsed = parse_source(
+    result = checked(
         "shape Order:\n    region: Text\n    amount: Int\n"
         'source orders: Order = postgres.table("orders")\n'
         + f"query q:\n    from orders\n    group by region\n    select {projection}\n"
     )
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    semantic = analyze(parsed.ast)
-    assert any(d.code == code for d in semantic.diagnostics)
+    assert any(d.code == code for d in result.diagnostics)
 
 
 def test_global_standalone_literal_beside_aggregate_keeps_mixed_projection_refusal() -> (
     None
 ):
-    parsed = parse_source(
+    result = checked(
         "shape Order:\n    region: Text\n    amount: Int\n"
         'source orders: Order = postgres.table("orders")\n'
         + "query q:\n    from orders\n    select fixed = 7, n = count()\n"
     )
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    semantic = analyze(parsed.ast)
-    assert any(d.code == "PIE-S2312" for d in semantic.diagnostics)
+    assert any(d.code == "PIE-S2312" for d in result.diagnostics)

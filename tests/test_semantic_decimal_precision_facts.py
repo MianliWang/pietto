@@ -1,15 +1,17 @@
+"""Decimal precision and scale are accepted, types stay logical, and no public output carries them."""
+
 from __future__ import annotations
 
 import json
-from dataclasses import fields
-from types import MappingProxyType
 
 import pytest
 
+from _pietto_semantic_public import check, codes, output_types, run
+from dataclasses import fields
+from types import MappingProxyType
 import pietto.semantic as semantic_api
 from pietto import cli_json
 from pietto._metadata.builder import build_semantic_metadata_artifact
-from pietto._metadata.model import SemanticMetadataType
 from pietto._metadata.serializer import semantic_metadata_artifact_to_json_dict
 from pietto._project.json_v2 import project_check_result_to_json_dict
 from pietto._project.model import ProjectConfigPath, ProjectDiscoveryResult, ProjectRoot
@@ -34,23 +36,287 @@ from pietto.ir import (
     NullabilityIR,
     RelationIR,
     ScriptIR,
-    SourceIR,
-    TypeRefIR,
     build_ir,
 )
 from pietto.parser_api import parse_source
 from pietto.semantic import (
     EffectiveNullability,
-    ResolvedType,
     SemanticResult,
     TypeKind,
-    ValueType,
-    ValueTypeKind,
     analyze,
 )
 from pietto.semantic.model import DecimalPrecisionScale, SemanticModel
 from pietto.sql import SqlResult, emit_postgres_sql
 from pietto.sql.mysql import emit_mysql_sql
+
+BASE_SOURCE = (
+    "type Money = Decimal(12, 2)\n"
+    "shape Order:\n"
+    "    price: Decimal(12, 2)\n"
+    "    tax: Decimal(10, 4)\n"
+    "    amount: Int\n"
+    "    score: Float\n"
+    "    money: Money\n"
+    "    status: Text\n"
+    'source orders: Order = postgres.table("orders")\n'
+)
+
+
+def _table(relation: str, connector: str = "postgres.table") -> str:
+    return BASE_SOURCE.replace("postgres.table", connector) + relation
+
+
+def _select(*projections: str, name: str = "projected") -> str:
+    return f"table {name}:\n    from orders\n    select:\n" + "".join(
+        f"        {projection}\n" for projection in projections
+    )
+
+
+def _assert_public_documents_carry_no_precision_or_scale(
+    source: str, dialect: str = "postgres"
+) -> None:
+    for command, flags in (
+        ("check", ()),
+        ("explain", ()),
+        ("emit-sql", ("--dialect", dialect)),
+    ):
+        code, document = run(command, source, *flags)
+        assert (code, document["diagnostics"]) == (0, [])
+        text = json.dumps(document, ensure_ascii=True)
+        for forbidden in ("DECIMAL(", "NUMERIC(", "precision", "scale"):
+            assert forbidden not in text
+
+
+def test_decimal_precision_and_scale_are_accepted_at_every_type_site() -> None:
+    assert (
+        check(
+            "type Money = Decimal(12, 2)\n"
+            "constraint valid(amount: Decimal(38, 38)) -> Bool:\n"
+            "    return True\n"
+            "derive keep(amount: Decimal(1, 0) | None) -> Decimal(10, 2) | None:\n"
+            "    return amount\n"
+            "shape Product:\n"
+            "    price: Decimal(12, 2)\n"
+            "    plain: Decimal\n"
+            "    empty: Decimal()\n"
+        )
+        == ()
+    )
+
+
+def test_decimal_alias_chains_are_accepted() -> None:
+    assert (
+        check(
+            "type Money = Decimal(12, 2)\n"
+            "type Price = Money\n"
+            "type OptionalPrice = Price\n"
+            "type Label = Text(max = 255)\n"
+            "shape Product:\n"
+            "    direct: Decimal(12, 2) | None\n"
+            "    money: Money\n"
+            "    price: Price\n"
+            "    optional: OptionalPrice | None\n"
+            "    label: Label\n"
+        )
+        == ()
+    )
+
+
+def test_invalid_decimal_precision_is_the_only_diagnostic() -> None:
+    assert codes(
+        "type Label = Text(max = 32)\n"
+        "shape Product:\n"
+        "    invalid: Decimal(0, 0)\n"
+        "    plain: Decimal\n"
+        "    empty: Decimal()\n"
+        "    label: Label\n",
+        None,
+    ) == ["PIE-S2004"]
+
+
+def test_unknown_and_cyclic_aliases_report_their_diagnostics() -> None:
+    assert set(
+        codes(
+            "type Label = Text(max = 32)\n"
+            "type Loop = Loop\n"
+            "shape Product:\n"
+            "    label: Label\n"
+            "    missing: Missing\n"
+            "    looped: Loop\n",
+            None,
+        )
+    ) == {"PIE-S2002", "PIE-S2003"}
+
+
+def test_decimal_precision_scale_carrier_does_not_expand_public_output_surfaces() -> (
+    None
+):
+    source = (
+        "shape Product:\n"
+        "    price: Decimal(12, 2)\n"
+        'source products: Product = postgres.table("products")\n'
+        "table projected:\n"
+        "    from products\n"
+        "    select:\n"
+        "        price\n"
+    )
+
+    assert output_types(source) == {"price": ("Decimal", "non_null")}
+    _assert_public_documents_carry_no_precision_or_scale(source)
+
+
+@pytest.mark.parametrize("precision,scale", ((39, 4), (65, 30), (65, 65)))
+def test_extended_precision_is_accepted_at_every_site_and_alias(precision, scale):
+    decimal = f"Decimal({precision}, {scale})"
+    assert (
+        check(
+            f"type Money = {decimal}\n"
+            "type Price = Money\n"
+            "type OptionalPrice = Price\n"
+            f"constraint valid(amount: {decimal}) -> Bool:\n    return True\n"
+            f"derive keep(amount: {decimal} | None) -> {decimal} | None:\n"
+            "    return amount\n"
+            f"shape Product:\n    direct: {decimal} | None\n"
+            "    price: OptionalPrice | None\n    plain: Decimal\n    empty: Decimal()\n"
+        )
+        == ()
+    )
+
+
+def test_direct_decimal_field_refs_keep_the_decimal_type_downstream() -> None:
+    source = _table(
+        _select("price", "qualified_tax = orders.tax") + "query downstream:\n"
+        "    from projected\n"
+        "    select:\n"
+        "        price\n"
+        "        qualified_tax\n"
+    )
+    expected = {
+        "price": ("Decimal", "non_null"),
+        "qualified_tax": ("Decimal", "non_null"),
+    }
+
+    assert output_types(source, "projected") == expected
+    assert output_types(source, "downstream") == expected
+
+
+def test_computed_let_and_alias_refs_keep_their_logical_types() -> None:
+    source = _table(
+        "query computed:\n"
+        "    from orders\n"
+        "    let gross = price\n"
+        "    select:\n"
+        "        let_value = gross\n"
+        "        decimal_total = price + tax\n"
+        "        decimal_int = price + amount\n"
+        "        alias_money = money\n"
+    )
+
+    assert output_types(source) == {
+        "let_value": ("Decimal", "non_null"),
+        "decimal_total": ("Decimal", "unknown"),
+        "decimal_int": ("Decimal", "unknown"),
+        "alias_money": ("Money", "non_null"),
+    }
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+def test_aggregate_outputs_and_public_surfaces_remain_precision_scale_free(
+    dialect: str,
+) -> None:
+    source = _table(
+        _select(
+            "total = sum(price)",
+            "average = avg(price - tax)",
+            "decimal_int_total = sum(price + amount)",
+            "known = count(price + tax)",
+            name="stats",
+        ),
+        f"{dialect}.table",
+    )
+
+    assert output_types(source) == {
+        "total": ("Decimal", "nullable"),
+        "average": ("Decimal", "nullable"),
+        "decimal_int_total": ("Decimal", "nullable"),
+        "known": ("Int", "non_null"),
+    }
+    _assert_public_documents_carry_no_precision_or_scale(source, dialect)
+
+
+def test_direct_and_computed_decimal_outputs_keep_the_decimal_type() -> None:
+    assert output_types(
+        _table(
+            _select(
+                "price", "decimal_total = price + tax", "decimal_int = price + amount"
+            )
+        )
+    ) == {
+        "price": ("Decimal", "non_null"),
+        "decimal_total": ("Decimal", "unknown"),
+        "decimal_int": ("Decimal", "unknown"),
+    }
+
+
+def test_decimal_int_and_decimal_decimal_expressions_stay_logical() -> None:
+    assert output_types(
+        _table(
+            _select(
+                "decimal_total = price + tax",
+                "decimal_int = price + amount",
+                "int_decimal = amount + price",
+                "decimal_minus_int = price - amount",
+            )
+        )
+    ) == dict.fromkeys(
+        ("decimal_total", "decimal_int", "int_decimal", "decimal_minus_int"),
+        ("Decimal", "unknown"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("projection", "expected_codes"),
+    [
+        ("value = price * score", ["PIE-S2105"]),
+        ("value = price % amount", ["PIE-S2105"]),
+        ("value = price + score", ["PIE-S2105"]),
+        ("value = score + price", ["PIE-S2105"]),
+    ],
+)
+def test_deferred_decimal_operator_boundaries_stay_fail_closed(
+    projection: str,
+    expected_codes: list[str],
+) -> None:
+    assert codes(_table(_select(projection))) == expected_codes
+
+
+def test_decimal_division_remains_unknown_without_precision_fact() -> None:
+    source = _table(_select("value = price / amount"))
+
+    assert check(source) == ()
+    assert output_types(source) == {"value": (None, "unknown")}
+
+
+@pytest.mark.parametrize("connector", ["postgres.table", "mysql.table"])
+def test_decimal_int_products_and_signs_keep_logical_types(connector: str) -> None:
+    source = _table(
+        "query projected:\n    from orders\n    select:\n"
+        "        product = price * amount\n"
+        "        reverse = amount * price\n"
+        "        positive = +price\n"
+        "        negative = -price\n",
+        connector,
+    )
+
+    assert output_types(source) == {
+        "product": ("Decimal", "unknown"),
+        "reverse": ("Decimal", "unknown"),
+        "positive": ("Decimal", "non_null"),
+        "negative": ("Decimal", "non_null"),
+    }
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
 
 
 def test_decimal_precision_scale_facts_are_stored_for_supported_type_sites() -> None:
@@ -94,149 +360,6 @@ def test_decimal_precision_scale_facts_are_stored_for_supported_type_sites() -> 
     assert result.model.decimal_precision_scale_for(fields["empty"].type_expr) is None
 
 
-def test_decimal_precision_scale_facts_propagate_through_safe_alias_chains() -> None:
-    script = _parse_script(
-        "type Money = Decimal(12, 2)\n"
-        "type Price = Money\n"
-        "type OptionalPrice = Price\n"
-        "type Label = Text(max = 255)\n"
-        "shape Product:\n"
-        "    direct: Decimal(12, 2) | None\n"
-        "    money: Money\n"
-        "    price: Price\n"
-        "    optional: OptionalPrice | None\n"
-        "    label: Label\n"
-    )
-
-    result = analyze(script)
-
-    assert result.diagnostics == ()
-    money = _type_def(script, "Money")
-    price = _type_def(script, "Price")
-    optional_price = _type_def(script, "OptionalPrice")
-    label = _type_def(script, "Label")
-    fields = _shape_fields(script, "Product")
-    fact = DecimalPrecisionScale(12, 2)
-
-    for type_expr in (
-        money.base,
-        price.base,
-        optional_price.base,
-        fields["direct"].type_expr,
-        fields["money"].type_expr,
-        fields["price"].type_expr,
-        fields["optional"].type_expr,
-    ):
-        assert result.model.decimal_precision_scale_for(type_expr) == fact
-
-    assert result.model.decimal_precision_scale_for(label.base) is None
-    assert result.model.decimal_precision_scale_for(fields["label"].type_expr) is None
-
-
-def test_decimal_precision_scale_facts_skip_invalid_plain_empty_and_non_decimal() -> (
-    None
-):
-    script = _parse_script(
-        "type Label = Text(max = 32)\n"
-        "shape Product:\n"
-        "    invalid: Decimal(0, 0)\n"
-        "    plain: Decimal\n"
-        "    empty: Decimal()\n"
-        "    label: Label\n"
-    )
-
-    result = analyze(script)
-
-    assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2004"]
-    label = _type_def(script, "Label")
-    fields = _shape_fields(script, "Product")
-    for type_expr in (
-        fields["invalid"].type_expr,
-        fields["plain"].type_expr,
-        fields["empty"].type_expr,
-        fields["label"].type_expr,
-        label.base,
-    ):
-        assert result.model.decimal_precision_scale_for(type_expr) is None
-
-
-def test_unknown_non_decimal_and_cyclic_aliases_do_not_create_decimal_facts() -> None:
-    script = _parse_script(
-        "type Label = Text(max = 32)\n"
-        "type Loop = Loop\n"
-        "shape Product:\n"
-        "    label: Label\n"
-        "    missing: Missing\n"
-        "    looped: Loop\n"
-    )
-
-    result = analyze(script)
-
-    assert {diagnostic.code for diagnostic in result.diagnostics} == {
-        "PIE-S2002",
-        "PIE-S2003",
-    }
-    label = _type_def(script, "Label")
-    loop = _type_def(script, "Loop")
-    fields = _shape_fields(script, "Product")
-    for type_expr in (
-        label.base,
-        loop.base,
-        fields["label"].type_expr,
-        fields["missing"].type_expr,
-        fields["looped"].type_expr,
-    ):
-        assert result.model.decimal_precision_scale_for(type_expr) is None
-
-
-def test_decimal_precision_scale_carrier_does_not_expand_public_output_surfaces() -> (
-    None
-):
-    source = (
-        "shape Product:\n"
-        "    price: Decimal(12, 2)\n"
-        'source products: Product = postgres.table("products")\n'
-        "table projected:\n"
-        "    from products\n"
-        "    select:\n"
-        "        price\n"
-    )
-    script = _parse_script(source)
-    field_type = _shape_fields(script, "Product")["price"].type_expr
-    semantic_result = analyze(script)
-
-    assert semantic_result.diagnostics == ()
-    assert semantic_result.model.decimal_precision_scale_for(field_type) == (
-        DecimalPrecisionScale(12, 2)
-    )
-
-    script_ir = build_ir(script, semantic_result.model)
-
-    assert script_ir.diagnostics == ()
-    assert script_ir.ir is not None
-    source_ir = next(
-        definition
-        for definition in script_ir.ir.definitions
-        if isinstance(definition, SourceIR)
-    )
-    ir_field = source_ir.row_schema.fields[0]
-    assert ir_field.type_ref.canonical_name == "Decimal"
-    assert not hasattr(ir_field.type_ref, "precision")
-    assert not hasattr(ir_field.type_ref, "scale")
-    sql_result = emit_postgres_sql(script_ir.ir)
-    combined_sql = "\n".join(artifact.sql for artifact in sql_result.artifacts)
-
-    assert sql_result.diagnostics == ()
-    assert "DECIMAL(" not in combined_sql
-    assert "NUMERIC(" not in combined_sql
-    assert "precision" not in combined_sql
-    assert "scale" not in combined_sql
-
-
-def test_decimal_precision_scale_carrier_is_not_exported_from_semantic_api() -> None:
-    assert not hasattr(semantic_api, "DecimalPrecisionScale")
-
-
 def _parse_script(source: str) -> Script:
     result = parse_source(source)
     assert result.diagnostics == ()
@@ -276,49 +399,6 @@ def _shape_fields(script: Script, name: str) -> dict[str, FieldDef]:
     )
     return {field.name: field for field in shape.fields}
 
-
-@pytest.mark.parametrize("precision,scale", ((39, 4), (65, 30), (65, 65)))
-def test_extended_facts_at_existing_sites_and_safe_aliases(precision, scale):
-    script = _parse_script(
-        f"type Money = Decimal({precision}, {scale})\n"
-        "type Price = Money\n"
-        "type OptionalPrice = Price\n"
-        f"constraint valid(amount: Decimal({precision}, {scale})) -> Bool:\n    return True\n"
-        f"derive keep(amount: Decimal({precision}, {scale}) | None) -> Decimal({precision}, {scale}) | None:\n    return amount\n"
-        f"shape Product:\n    direct: Decimal({precision}, {scale}) | None\n    price: OptionalPrice | None\n    plain: Decimal\n    empty: Decimal()\n"
-    )
-    result = analyze(script)
-    assert result.diagnostics == ()
-    fields = _shape_fields(script, "Product")
-    constraint, derive = _constraint(script, "valid"), _derive(script, "keep")
-    fact = DecimalPrecisionScale(precision, scale)
-    sites = (
-        _type_def(script, "Money").base,
-        _type_def(script, "Price").base,
-        _type_def(script, "OptionalPrice").base,
-        constraint.parameters[0].type,
-        derive.parameters[0].type,
-        derive.return_type,
-        fields["direct"].type_expr,
-        fields["price"].type_expr,
-    )
-    for site in sites:
-        assert result.model.decimal_precision_scale_for(site) == fact
-    assert result.model.decimal_precision_scale_for(fields["plain"].type_expr) is None
-    assert result.model.decimal_precision_scale_for(fields["empty"].type_expr) is None
-
-
-BASE_SOURCE = (
-    "type Money = Decimal(12, 2)\n"
-    "shape Order:\n"
-    "    price: Decimal(12, 2)\n"
-    "    tax: Decimal(10, 4)\n"
-    "    amount: Int\n"
-    "    score: Float\n"
-    "    money: Money\n"
-    "    status: Text\n"
-    'source orders: Order = postgres.table("orders")\n'
-)
 
 RelationAst = TableDef | QueryDef
 
@@ -363,33 +443,9 @@ def test_private_expression_fact_carrier_records_direct_decimal_field_refs() -> 
         )
 
 
-def test_expression_facts_do_not_cover_computed_let_alias_or_type_alias_refs() -> None:
-    script, semantic, _ = _compile(
-        BASE_SOURCE + "query computed:\n"
-        "    from orders\n"
-        "    let gross = price\n"
-        "    select:\n"
-        "        let_value = gross\n"
-        "        decimal_total = price + tax\n"
-        "        decimal_int = price + amount\n"
-        "        alias_money = money\n"
-    )
-    relation = _relation_ast(script, "computed")
-    let_value = _select_expression(relation, "let_value")
-    decimal_total = _select_expression(relation, "decimal_total")
-    decimal_int = _select_expression(relation, "decimal_int")
-    alias_money = _select_expression(relation, "alias_money")
-
-    assert isinstance(let_value, NameExpr)
-    assert isinstance(decimal_total, BinaryExpr)
-    assert isinstance(decimal_int, BinaryExpr)
-    assert isinstance(alias_money, NameExpr)
-
-    for expression in (let_value, decimal_total, decimal_int, alias_money):
-        assert semantic.model.decimal_expression_precision_scale_for(expression) is None
-
-
-def test_aggregate_outputs_and_public_surfaces_remain_precision_scale_free() -> None:
+def test_aggregate_outputs_and_public_surfaces_remain_precision_scale_free_forge() -> (
+    None
+):
     for connector, emitter in (
         ("postgres.table", emit_postgres_sql),
         ("mysql.table", emit_mysql_sql),
@@ -479,45 +535,6 @@ def test_aggregate_outputs_and_public_surfaces_remain_precision_scale_free() -> 
         ]
         for document in public_json_documents:
             _assert_public_text_has_no_precision_scale(json.dumps(document))
-
-
-def test_operator_boundaries_remain_deferred_without_expression_fusion() -> None:
-    for projection, expected_codes in (
-        ("value = price * score", ["PIE-S2105"]),
-        ("value = price % amount", ["PIE-S2105"]),
-        ("value = price + score", ["PIE-S2105"]),
-        ("value = score + price", ["PIE-S2105"]),
-    ):
-        result = analyze(
-            _parse(
-                BASE_SOURCE + "table projected:\n"
-                "    from orders\n"
-                "    select:\n"
-                f"        {projection}\n"
-            )
-        )
-        assert _error_codes(result) == expected_codes
-
-    script = _parse(
-        BASE_SOURCE + "table projected:\n"
-        "    from orders\n"
-        "    select:\n"
-        "        value = price / amount\n"
-    )
-    result = analyze(script)
-    relation = _relation_ast(script, "projected")
-    expression = _select_expression(relation, "value")
-
-    assert result.diagnostics == ()
-    assert result.model.expression_value_types[expression].kind is ValueTypeKind.UNKNOWN
-    assert result.model.decimal_expression_precision_scale_for(expression) is None
-
-
-def test_public_type_surfaces_still_have_no_precision_scale_fields() -> None:
-    for type_surface in (ResolvedType, ValueType, TypeRefIR, SemanticMetadataType):
-        assert {"precision", "scale"}.isdisjoint(
-            {field.name for field in fields(type_surface)}
-        )
 
 
 def _source(connector: str, relation: str) -> str:
@@ -642,131 +659,6 @@ def test_decimal_precision_carriers_remain_private_and_non_public() -> None:
     assert "decimal_expression_precision_scale_for" in dir(SemanticModel)
 
 
-def test_direct_field_type_expr_facts_are_recoverable_but_computed_outputs_are_not() -> (
-    None
-):
-    script, semantic, _ = _fusion_compile(
-        _shape_source(
-            "postgres.table",
-            "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        price\n"
-            "        decimal_total = price + tax\n"
-            "        decimal_int = price + amount\n",
-        )
-    )
-    source_schema = next(iter(semantic.model.source_row_schemas.values()))
-    source_price = source_schema.fields["price"]
-    assert source_price.definition is not None
-    assert semantic.model.decimal_precision_scale_for(
-        source_price.definition.type_expr
-    ) == DecimalPrecisionScale(12, 2)
-
-    relation = _only_relation_ast(script)
-    relation_fields = semantic.model.relation_row_schemas[relation].fields
-    projected_price = relation_fields["price"]
-    assert projected_price.definition is not None
-    assert semantic.model.decimal_precision_scale_for(
-        projected_price.definition.type_expr
-    ) == DecimalPrecisionScale(12, 2)
-
-    for output_name in ("decimal_total", "decimal_int"):
-        computed = relation_fields[output_name]
-        assert computed.definition is None
-        assert computed.resolved_type.name == "Decimal"
-        assert not hasattr(computed, "precision")
-        assert not hasattr(computed, "scale")
-
-
-def test_decimal_int_and_decimal_decimal_expressions_stay_logical_without_precision_fact() -> (
-    None
-):
-    script, semantic, _ = _fusion_compile(
-        _shape_source(
-            "postgres.table",
-            "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        decimal_total = price + tax\n"
-            "        decimal_int = price + amount\n"
-            "        int_decimal = amount + price\n"
-            "        decimal_minus_int = price - amount\n",
-        )
-    )
-    relation = _only_relation_ast(script)
-
-    for alias in (
-        "decimal_total",
-        "decimal_int",
-        "int_decimal",
-        "decimal_minus_int",
-    ):
-        expression = _binary_select_expression(relation, alias)
-        value_type = semantic.model.expression_value_types[expression]
-        _assert_value_type(value_type, "Decimal", EffectiveNullability.UNKNOWN)
-        assert not hasattr(value_type, "precision")
-        assert not hasattr(value_type, "scale")
-
-    for alias in (
-        "decimal_total",
-        "decimal_int",
-        "int_decimal",
-        "decimal_minus_int",
-    ):
-        expression = _binary_select_expression(relation, alias)
-        assert semantic.model.decimal_expression_precision_scale_for(expression) is None
-
-
-@pytest.mark.parametrize(
-    ("projection", "expected_codes"),
-    [
-        ("value = price * score", ["PIE-S2105"]),
-        ("value = price % amount", ["PIE-S2105"]),
-        ("value = price + score", ["PIE-S2105"]),
-        ("value = score + price", ["PIE-S2105"]),
-    ],
-)
-def test_deferred_decimal_operator_boundaries_stay_fail_closed(
-    projection: str,
-    expected_codes: list[str],
-) -> None:
-    semantic = analyze(
-        _fusion_parse(
-            _shape_source(
-                "postgres.table",
-                "table projected:\n"
-                "    from orders\n"
-                "    select:\n"
-                f"        {projection}\n",
-            )
-        )
-    )
-
-    assert _error_codes(semantic) == expected_codes
-
-
-def test_decimal_division_remains_unknown_without_precision_fact() -> None:
-    script = _fusion_parse(
-        _shape_source(
-            "postgres.table",
-            "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        value = price / amount\n",
-        )
-    )
-    semantic = analyze(script)
-    relation = _only_relation_ast(script)
-    expression = _binary_select_expression(relation, "value")
-
-    assert semantic.diagnostics == ()
-    value_type = semantic.model.expression_value_types[expression]
-    assert value_type.kind is ValueTypeKind.UNKNOWN
-    assert not hasattr(value_type, "precision")
-    assert not hasattr(value_type, "scale")
-
-
 def test_decimal_aggregate_results_and_public_outputs_remain_precision_scale_free() -> (
     None
 ):
@@ -856,13 +748,6 @@ def test_decimal_aggregate_results_and_public_outputs_remain_precision_scale_fre
             )
 
 
-def test_public_type_surfaces_have_no_precision_scale_fields() -> None:
-    for type_surface in (ResolvedType, ValueType, TypeRefIR, SemanticMetadataType):
-        assert {"precision", "scale"}.isdisjoint(
-            {field.name for field in fields(type_surface)}
-        )
-
-
 def _shape_source(connector: str, relation: str) -> str:
     return BASE_SHAPE + f'source orders: Order = {connector}("orders")\n' + relation
 
@@ -898,47 +783,3 @@ def _only_relation_ir(script_ir: ScriptIR) -> RelationIR:
     ]
     assert len(relations) == 1
     return relations[0]
-
-
-def _binary_select_expression(relation: TableDef, alias: str) -> BinaryExpr:
-    for item in relation.select_items:
-        if item.alias == alias:
-            expression = item.expression
-            assert isinstance(expression, BinaryExpr)
-            return expression
-    raise AssertionError(f"Missing select alias: {alias}")
-
-
-@pytest.mark.parametrize("connector", ["postgres.table", "mysql.table"])
-def test_decimal_int_products_and_signs_keep_logical_types_and_precision(
-    connector: str,
-) -> None:
-    source = BASE_SOURCE.replace("postgres.table", connector) + (
-        "query projected:\n    from orders\n    select:\n"
-        "        product = price * amount\n"
-        "        reverse = amount * price\n"
-        "        positive = +price\n"
-        "        negative = -price\n"
-    )
-    parsed = _parse(source)
-    semantic = analyze(parsed)
-    assert _error_codes(semantic) == []
-    assert semantic.script is not None
-    script = semantic.script or parsed
-    relation = _relation_ast(script, "projected")
-    fields = semantic.model.relation_row_schemas[relation].fields
-    assert semantic.model.decimal_precision_scale_for(
-        _shape_fields(script, "Order")["price"].type_expr
-    ) == DecimalPrecisionScale(12, 2)
-    for name in ("product", "reverse", "positive", "negative"):
-        expected_nullability = (
-            EffectiveNullability.UNKNOWN
-            if name in {"product", "reverse"}
-            else EffectiveNullability.NON_NULL
-        )
-        _assert_value_type(fields[name], "Decimal", expected_nullability)
-        _assert_value_type(
-            semantic.model.expression_value_types[_select_expression(relation, name)],
-            "Decimal",
-            expected_nullability,
-        )

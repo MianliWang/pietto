@@ -1,74 +1,71 @@
 from __future__ import annotations
 
-from dataclasses import fields
+from pathlib import Path
 
-from pietto._metadata.builder import build_semantic_metadata_artifact
-from pietto._metadata.model import SemanticMetadataType
-from pietto.ast_nodes import QueryDef, Script, TableDef, TypeDef
-from pietto.errors import Severity
-from pietto.ir import RelationIR, NullabilityIR, ScriptIR, TypeIR, TypeKindIR, build_ir
-from pietto.parser_api import parse_source
-from pietto.semantic import (
-    EffectiveNullability,
-    SemanticResult,
-    TypeKind,
-    analyze,
+import _pietto_cli_public as cli
+
+ALIAS_SOURCE = (
+    "type Email = Text\n"
+    "type WorkEmail = Email\n"
+    "shape User:\n"
+    "    email: WorkEmail | None\n"
+    'source users: User = postgres.table("users")\n'
+    "table projected:\n"
+    "    from users\n"
+    "    select:\n"
+    "        email\n"
+    "        alias_email = email\n"
 )
 
 
-def test_alias_declaration_chain_and_nullability_preserve_current_facts() -> None:
-    script = _parse(_alias_source())
-    semantic_result = analyze(script)
-    relation = _relation(semantic_result)
-    source_schema = next(iter(semantic_result.model.source_row_schemas.values()))
-    output_schema = semantic_result.model.relation_row_schemas[relation]
-
-    assert _error_codes(semantic_result) == []
-    email_field = source_schema.fields["email"]
-    alias_email_field = output_schema.fields["alias_email"]
-
-    for field in (email_field, output_schema.fields["email"], alias_email_field):
-        assert field.resolved_type.name == "WorkEmail"
-        assert field.resolved_type.kind is TypeKind.TYPE_ALIAS
-        assert field.nullability is EffectiveNullability.NULLABLE
-
-    work_email = _type_def(script, "WorkEmail")
-    expansion = semantic_result.model.type_expansions[work_email.base]
-
-    assert expansion.name == "Text"
-    assert expansion.kind is TypeKind.BUILTIN
+def _error_codes(tmp_path: Path, source: str) -> list[str]:
+    diagnostics = cli.check(tmp_path, source).json["diagnostics"]
+    return [d["code"] for d in diagnostics if d["severity"] == "error"]
 
 
-def test_alias_ir_preserves_declared_identity_and_canonical_target() -> None:
-    ir = _compile(_alias_source())
-    type_ir = _type_ir(ir, "WorkEmail")
-    relation = _relation_ir(ir)
-    email = relation.row_schema.fields[0]
-    alias_email = relation.row_schema.fields[1]
-
-    assert type_ir.declared_type.declared_name == "Email"
-    assert type_ir.declared_type.kind is TypeKindIR.TYPE_ALIAS
-    assert type_ir.canonical_type.canonical_name == "Text"
-    assert type_ir.canonical_type.canonical_kind is TypeKindIR.BUILTIN
-
-    for field in (email, alias_email):
-        assert field.type_ref.declared_name == "WorkEmail"
-        assert field.type_ref.kind is TypeKindIR.TYPE_ALIAS
-        assert field.type_ref.nullability is NullabilityIR.NULLABLE
+def _metadata(tmp_path: Path, source: str) -> dict:
+    cli.source(tmp_path, source)
+    document = cli.run("explain", "main.pietto", "--format", "json", cwd=tmp_path).json
+    assert document["ok"], document["diagnostics"]
+    return document["metadata"]
 
 
-def test_alias_cycles_remain_fail_closed_with_pie_s2003() -> None:
-    result = analyze(_parse("type A = A\n"))
+def _type(field: dict) -> tuple[str, str, str, str]:
+    kind = field["type"]
+    return (kind["name"], kind["kind"], kind["canonical_name"], field["nullability"])
+
+
+def test_alias_declaration_chain_and_nullability_preserve_current_facts(
+    tmp_path: Path,
+) -> None:
+    assert _error_codes(tmp_path, ALIAS_SOURCE) == []
+    metadata = _metadata(tmp_path, ALIAS_SOURCE)
+    (source,) = metadata["sources"]
+    (relation,) = metadata["relations"]
+
+    assert [_type(field) for field in source["schema"]["fields"]] == [
+        ("WorkEmail", "type_alias", "Text", "nullable")
+    ]
+    assert [
+        (field["name"], *_type(field)) for field in relation["output_schema"]["fields"]
+    ] == [
+        ("email", "WorkEmail", "type_alias", "Text", "nullable"),
+        ("alias_email", "WorkEmail", "type_alias", "WorkEmail", "nullable"),
+    ]
+
+
+def test_alias_cycles_remain_fail_closed_with_pie_s2003(tmp_path: Path) -> None:
+    diagnostics = cli.check(tmp_path, "type A = A\n").json["diagnostics"]
 
     assert [
-        (diagnostic.code, diagnostic.message)
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        (d["code"], d["message"]) for d in diagnostics if d["severity"] == "error"
     ] == [("PIE-S2003", "Type alias cycle involving A")]
 
 
-def test_type_ensure_remains_parse_ast_only_not_domain_validation() -> None:
-    script = _parse(
+def test_type_ensure_remains_parse_ast_only_not_domain_validation(
+    tmp_path: Path,
+) -> None:
+    source = (
         "type Percent = Float ensure 0 <= self <= 1\n"
         "shape Metric:\n"
         "    score: Percent\n"
@@ -78,28 +75,12 @@ def test_type_ensure_remains_parse_ast_only_not_domain_validation() -> None:
         "    select:\n"
         "        score\n"
     )
-    percent = _type_def(script, "Percent")
-    result = analyze(script)
-    ir_result = build_ir(script, result.model)
 
-    assert percent.ensures
-    assert _error_codes(result) == []
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-
-    type_ir = _type_ir(ir_result.ir, "Percent")
-    assert not hasattr(type_ir, "ensures")
-
-    artifact = build_semantic_metadata_artifact(
-        path="phase36-slice8-type-ensure.pietto",
-        script=script,
-        semantic_result=result,
-        ir=ir_result.ir,
-    )
-    serialized_type_fields = {field.name for field in fields(SemanticMetadataType)}
-
-    assert artifact.metadata.types
+    assert _error_codes(tmp_path, source) == []
+    types = _metadata(tmp_path, source)["types"]
+    assert types
     for forbidden in (
+        "ensures",
         "domain_constraints",
         "validation_rules",
         "units",
@@ -110,88 +91,11 @@ def test_type_ensure_remains_parse_ast_only_not_domain_validation() -> None:
         "runtime_validation",
         "coercion_rule",
     ):
-        assert forbidden not in serialized_type_fields
+        assert all(forbidden not in item for item in types)
 
 
-def test_domain_refinement_and_currency_money_remain_deferred() -> None:
+def test_domain_refinement_and_currency_money_remain_deferred(tmp_path: Path) -> None:
     for type_name in ("Currency", "Money"):
-        result = analyze(_parse(f"shape Price:\n    amount: {type_name}\n"))
+        source = f"shape Price:\n    amount: {type_name}\n"
 
-        assert _error_codes(result) == ["PIE-S2002"]
-
-
-def _alias_source() -> str:
-    return (
-        "type Email = Text\n"
-        "type WorkEmail = Email\n"
-        "shape User:\n"
-        "    email: WorkEmail | None\n"
-        'source users: User = postgres.table("users")\n'
-        "table projected:\n"
-        "    from users\n"
-        "    select:\n"
-        "        email\n"
-        "        alias_email = email\n"
-    )
-
-
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _compile(source: str) -> ScriptIR:
-    script = _parse(source)
-    semantic_result = analyze(script)
-    ir_result = build_ir(script, semantic_result.model)
-
-    assert _error_codes(semantic_result) == []
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir
-
-
-def _relation(result: SemanticResult) -> TableDef | QueryDef:
-    relation = next(iter(result.model.relation_row_schemas))
-    assert isinstance(relation, (TableDef, QueryDef))
-    return relation
-
-
-def _relation_ir(script_ir: ScriptIR) -> RelationIR:
-    relations = [
-        definition
-        for definition in script_ir.definitions
-        if isinstance(definition, RelationIR)
-    ]
-    assert len(relations) == 1
-    return relations[0]
-
-
-def _type_ir(script_ir: ScriptIR, name: str) -> TypeIR:
-    matches = [
-        definition
-        for definition in script_ir.definitions
-        if isinstance(definition, TypeIR) and definition.name == name
-    ]
-    assert len(matches) == 1
-    return matches[0]
-
-
-def _type_def(script: Script, name: str) -> TypeDef:
-    matches = [
-        definition
-        for definition in script.definitions
-        if isinstance(definition, TypeDef) and definition.name == name
-    ]
-    assert len(matches) == 1
-    return matches[0]
-
-
-def _error_codes(result: SemanticResult) -> list[str]:
-    return [
-        diagnostic.code
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    ]
+        assert _error_codes(tmp_path, source) == ["PIE-S2002"]

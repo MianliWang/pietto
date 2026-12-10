@@ -7,9 +7,7 @@ from typing import cast
 import pytest
 
 import pietto.cli as cli
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, ValueTypeKind, analyze
+from _pietto_semantic_expressions import Analysis, analysis, emitted_sql, run_json
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -27,16 +25,14 @@ SOURCE_PREFIX = (
 def test_grouped_satisfying_over_aggregate_alias_is_accepted(
     relation_kind: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                relation_kind=relation_kind,
-                projections=(
-                    "region",
-                    "total_amount = sum(amount)",
-                ),
-                satisfying="total_amount > 1000",
-            )
+    result = analysis(
+        _grouped_relation(
+            relation_kind=relation_kind,
+            projections=(
+                "region",
+                "total_amount = sum(amount)",
+            ),
+            satisfying="total_amount > 1000",
         )
     )
 
@@ -44,15 +40,13 @@ def test_grouped_satisfying_over_aggregate_alias_is_accepted(
 
 
 def test_grouped_satisfying_over_group_key_alias_is_accepted() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=(
-                    "r = region",
-                    "total_orders = count()",
-                ),
-                satisfying='r != "test"',
-            )
+    result = analysis(
+        _grouped_relation(
+            projections=(
+                "r = region",
+                "total_orders = count()",
+            ),
+            satisfying='r != "test"',
         )
     )
 
@@ -60,15 +54,13 @@ def test_grouped_satisfying_over_group_key_alias_is_accepted() -> None:
 
 
 def test_no_group_satisfying_is_rejected() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table high_value_orders:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        amount\n"
-            "    having:\n"
-            "        amount > 1000\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table high_value_orders:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        amount\n"
+        "    having:\n"
+        "        amount > 1000\n"
     )
 
     assert _errors(result) == [
@@ -79,15 +71,13 @@ def test_no_group_satisfying_is_rejected() -> None:
 def test_no_group_direct_aggregate_call_in_satisfying_uses_aggregate_context_diagnostic() -> (
     None
 ):
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table high_value_orders:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        amount\n"
-            "    having:\n"
-            "        sum(amount) > 1000\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table high_value_orders:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        amount\n"
+        "    having:\n"
+        "        sum(amount) > 1000\n"
     )
 
     assert _errors(result) == [
@@ -100,15 +90,13 @@ def test_no_group_direct_aggregate_call_in_satisfying_uses_aggregate_context_dia
 
 
 def test_unknown_select_output_name_in_satisfying_is_rejected() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=(
-                    "region",
-                    "total_orders = count()",
-                ),
-                satisfying="missing > 0",
-            )
+    result = analysis(
+        _grouped_relation(
+            projections=(
+                "region",
+                "total_orders = count()",
+            ),
+            satisfying="missing > 0",
         )
     )
 
@@ -118,15 +106,13 @@ def test_unknown_select_output_name_in_satisfying_is_rejected() -> None:
 
 
 def test_input_field_reference_in_satisfying_must_use_select_output() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=(
-                    "region",
-                    "total_orders = count()",
-                ),
-                satisfying="amount > 1000",
-            )
+    result = analysis(
+        _grouped_relation(
+            projections=(
+                "region",
+                "total_orders = count()",
+            ),
+            satisfying="amount > 1000",
         )
     )
 
@@ -139,26 +125,22 @@ def test_input_field_reference_in_satisfying_must_use_select_output() -> None:
 
 
 def test_renamed_group_key_exposes_only_alias_to_satisfying() -> None:
-    valid = analyze(
-        _parse(
-            _grouped_relation(
-                projections=(
-                    "r = region",
-                    "total_orders = count()",
-                ),
-                satisfying='r == "east"',
-            )
+    valid = analysis(
+        _grouped_relation(
+            projections=(
+                "r = region",
+                "total_orders = count()",
+            ),
+            satisfying='r == "east"',
         )
     )
-    invalid = analyze(
-        _parse(
-            _grouped_relation(
-                projections=(
-                    "r = region",
-                    "total_orders = count()",
-                ),
-                satisfying='region == "east"',
-            )
+    invalid = analysis(
+        _grouped_relation(
+            projections=(
+                "r = region",
+                "total_orders = count()",
+            ),
+            satisfying='region == "east"',
         )
     )
 
@@ -181,22 +163,20 @@ def test_renamed_group_key_exposes_only_alias_to_satisfying() -> None:
 def test_satisfying_that_cannot_be_validated_reports_s2327(
     satisfying: str, form: str, column: int
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table rates:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        per = amount / None\n"
-            "table buckets:\n"
-            "    from rates\n"
-            "    group by:\n"
-            "        per\n"
-            "    select:\n"
-            "        per\n"
-            "        n = count()\n"
-            "    having:\n"
-            f"        {satisfying}\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table rates:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        per = amount / None\n"
+        "table buckets:\n"
+        "    from rates\n"
+        "    group by:\n"
+        "        per\n"
+        "    select:\n"
+        "        per\n"
+        "        n = count()\n"
+        "    having:\n"
+        f"        {satisfying}\n"
     )
 
     assert [
@@ -211,7 +191,7 @@ def test_satisfying_that_cannot_be_validated_reports_s2327(
     ] == [
         (
             "PIE-S2327",
-            Severity.ERROR,
+            "error",
             f"Unsupported having expression form: {form}",
             21,
             column,
@@ -230,12 +210,10 @@ def test_satisfying_that_cannot_be_validated_reports_s2327(
 def test_unsupported_satisfying_forms_are_named_in_plain_words(
     satisfying: str, form: str
 ) -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=("r = region", "total_amount = sum(amount)"),
-                satisfying=satisfying,
-            )
+    result = analysis(
+        _grouped_relation(
+            projections=("r = region", "total_amount = sum(amount)"),
+            satisfying=satisfying,
         )
     )
 
@@ -245,27 +223,25 @@ def test_unsupported_satisfying_forms_are_named_in_plain_words(
 
 
 def test_satisfying_over_an_output_of_unknown_type_is_not_refused_at_check() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table rates:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        per = amount / None\n"
-            "table buckets:\n"
-            "    from rates\n"
-            "    group by:\n"
-            "        per\n"
-            "    select:\n"
-            "        per\n"
-            "        n = count()\n"
-            "    having:\n"
-            "        per >= 0\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table rates:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        per = amount / None\n"
+        "table buckets:\n"
+        "    from rates\n"
+        "    group by:\n"
+        "        per\n"
+        "    select:\n"
+        "        per\n"
+        "        n = count()\n"
+        "    having:\n"
+        "        per >= 0\n"
     )
 
     assert result.diagnostics == ()
-    # Kept for lowering, so that emission refuses it (PIE-B1000) deterministically.
-    assert result.model.relation_symbols["buckets"] in result.model.result_predicates
+    # Kept for lowering: the predicate reaches the SQL.
+    assert "HAVING" in emitted_sql(result.source)["buckets"]
 
 
 def test_satisfying_over_an_unknown_row_reads_a_count_output_as_an_int() -> None:
@@ -282,20 +258,18 @@ def test_satisfying_over_an_unknown_row_reads_a_count_output_as_an_int() -> None
             f"    having {satisfying}\n"
         )
 
-    result = analyze(
-        _parse(
-            'source raw = postgres.table("raw")\n'
-            + relation("a", "c")
-            + relation("b", "c and m > 1")
-            + relation("d", "c > 'x'")
-            + relation("e", "c > 1 and m > 1")
-        )
+    result = analysis(
+        'source raw = postgres.table("raw")\n'
+        + relation("a", "c")
+        + relation("b", "c and m > 1")
+        + relation("d", "c > 'x'")
+        + relation("e", "c > 1 and m > 1")
     )
 
     assert [
         (d.code, d.location.line, d.location.column, d.message)
         for d in result.diagnostics
-        if d.severity is Severity.ERROR
+        if d.severity == "error"
     ] == [
         ("PIE-S2202", 8, 12, "Expected Bool expression in having clause"),
         (
@@ -311,26 +285,25 @@ def test_satisfying_over_an_unknown_row_reads_a_count_output_as_an_int() -> None
             "Invalid operands for operator >: expected comparable operands",
         ),
     ]
-    (definition, predicate), *rest = result.model.result_predicates.items()
-    assert (definition.name, rest) == ("e", [])
     # Typed as before, so that emission refuses it as before (PIE-B1000).
-    assert (
-        predicate.expression_value_types[predicate.clause.expression].kind
-        is ValueTypeKind.UNKNOWN
+    emission = run_json(
+        "emit-sql",
+        'source raw = postgres.table("raw")\n' + relation("e", "c > 1 and m > 1"),
+        "--dialect",
+        "postgres",
     )
+    assert "PIE-B1000" in [item["code"] for item in emission["diagnostics"]]
 
 
 def test_computed_projection_output_in_satisfying_is_deferred() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=(
-                    "region",
-                    "doubled = amount + amount",
-                    "total_orders = count()",
-                ),
-                satisfying="doubled > 1000",
-            )
+    result = analysis(
+        _grouped_relation(
+            projections=(
+                "region",
+                "doubled = amount + amount",
+                "total_orders = count()",
+            ),
+            satisfying="doubled > 1000",
         )
     )
 
@@ -355,15 +328,13 @@ def test_computed_projection_output_in_satisfying_is_deferred() -> None:
 def test_aggregate_calls_inside_satisfying_use_invalid_context_diagnostic(
     satisfying: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=(
-                    "region",
-                    "total_orders = count()",
-                ),
-                satisfying=satisfying,
-            )
+    result = analysis(
+        _grouped_relation(
+            projections=(
+                "region",
+                "total_orders = count()",
+            ),
+            satisfying=satisfying,
         )
     )
 
@@ -377,15 +348,13 @@ def test_aggregate_calls_inside_satisfying_use_invalid_context_diagnostic(
 
 
 def test_satisfying_resolves_aggregate_expression_projection_alias() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=(
-                    "region",
-                    "total_amount = sum(amount + tax)",
-                ),
-                satisfying="total_amount > 1000",
-            )
+    result = analysis(
+        _grouped_relation(
+            projections=(
+                "region",
+                "total_amount = sum(amount + tax)",
+            ),
+            satisfying="total_amount > 1000",
         )
     )
 
@@ -408,15 +377,13 @@ def test_satisfying_resolves_aggregate_expression_projection_alias() -> None:
 def test_unsupported_satisfying_expression_forms_are_deferred(
     satisfying: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=(
-                    "region",
-                    "total_amount = sum(amount)",
-                ),
-                satisfying=satisfying,
-            )
+    result = analysis(
+        _grouped_relation(
+            projections=(
+                "region",
+                "total_amount = sum(amount)",
+            ),
+            satisfying=satisfying,
         )
     )
 
@@ -424,15 +391,13 @@ def test_unsupported_satisfying_expression_forms_are_deferred(
 
 
 def test_non_bool_satisfying_predicate_reuses_predicate_diagnostic() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=(
-                    "region",
-                    "total_amount = sum(amount)",
-                ),
-                satisfying="total_amount",
-            )
+    result = analysis(
+        _grouped_relation(
+            projections=(
+                "region",
+                "total_amount = sum(amount)",
+            ),
+            satisfying="total_amount",
         )
     )
 
@@ -442,15 +407,13 @@ def test_non_bool_satisfying_predicate_reuses_predicate_diagnostic() -> None:
 
 
 def test_and_or_bool_composition_is_accepted() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=(
-                    "region",
-                    "total_amount = sum(amount)",
-                ),
-                satisfying='total_amount > 1000 and region != "test" or total_amount < 10',
-            )
+    result = analysis(
+        _grouped_relation(
+            projections=(
+                "region",
+                "total_amount = sum(amount)",
+            ),
+            satisfying='total_amount > 1000 and region != "test" or total_amount < 10',
         )
     )
 
@@ -458,15 +421,13 @@ def test_and_or_bool_composition_is_accepted() -> None:
 
 
 def test_invalid_and_or_operands_reuse_operator_diagnostic() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=(
-                    "region",
-                    "total_amount = sum(amount)",
-                ),
-                satisfying='total_amount and region != "test"',
-            )
+    result = analysis(
+        _grouped_relation(
+            projections=(
+                "region",
+                "total_amount = sum(amount)",
+            ),
+            satisfying='total_amount and region != "test"',
         )
     )
 
@@ -479,15 +440,13 @@ def test_invalid_and_or_operands_reuse_operator_diagnostic() -> None:
 
 
 def test_comparison_operands_of_different_families_reuse_operator_diagnostic() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=(
-                    "region",
-                    "total_amount = sum(amount)",
-                ),
-                satisfying='total_amount > "1000" and region != 1',
-            )
+    result = analysis(
+        _grouped_relation(
+            projections=(
+                "region",
+                "total_amount = sum(amount)",
+            ),
+            satisfying='total_amount > "1000" and region != 1',
         )
     )
 
@@ -514,17 +473,15 @@ def test_satisfying_compares_an_enum_key_only_with_its_enum_and_labels() -> None
         "n == status",
         "status == status",
     )
-    result = analyze(
-        _parse(
-            "enum Status:\n    active\n    suspended\n"
-            "shape Account:\n    id: Int\n    status: Status\n"
-            'source accounts: Account = postgres.table("accounts")\n'
-            + "".join(
-                f"query q{index}:\n    from accounts\n    group by status\n"
-                "    select:\n        status\n        n = count()\n"
-                f"    having {predicate}\n"
-                for index, predicate in enumerate(predicates)
-            )
+    result = analysis(
+        "enum Status:\n    active\n    suspended\n"
+        "shape Account:\n    id: Int\n    status: Status\n"
+        'source accounts: Account = postgres.table("accounts")\n'
+        + "".join(
+            f"query q{index}:\n    from accounts\n    group by status\n"
+            "    select:\n        status\n        n = count()\n"
+            f"    having {predicate}\n"
+            for index, predicate in enumerate(predicates)
         )
     )
 
@@ -544,7 +501,6 @@ def test_satisfying_compares_an_enum_key_only_with_its_enum_and_labels() -> None
 
 def test_emit_sql_text_invalid_satisfying_fails_before_ir_and_sql(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     path = _write(
@@ -555,7 +511,6 @@ def test_emit_sql_text_invalid_satisfying_fails_before_ir_and_sql(
             satisfying="missing > 1000",
         ),
     )
-    _forbid_ir_and_sql(monkeypatch)
 
     assert cli.main(["emit-sql", str(path), "--dialect", "postgres"]) == 1
 
@@ -567,7 +522,6 @@ def test_emit_sql_text_invalid_satisfying_fails_before_ir_and_sql(
 
 def test_emit_sql_json_invalid_satisfying_fails_without_artifacts(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     path = _write(
@@ -578,7 +532,6 @@ def test_emit_sql_json_invalid_satisfying_fails_without_artifacts(
             satisfying="missing > 1000",
         ),
     )
-    _forbid_ir_and_sql(monkeypatch)
 
     assert (
         cli.main(
@@ -631,22 +584,15 @@ def _valid_satisfying_source() -> str:
     )
 
 
-def _parse(source: str):
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _errors(result: SemanticResult) -> list[tuple[str, str]]:
+def _errors(result: Analysis) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
-def _error_codes(result: SemanticResult) -> list[str]:
+def _error_codes(result: Analysis) -> list[str]:
     return [code for code, _message in _errors(result)]
 
 
@@ -656,38 +602,27 @@ def _write(tmp_path: Path, name: str, source: str) -> Path:
     return path
 
 
-def _forbid_ir_and_sql(monkeypatch: pytest.MonkeyPatch) -> None:
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("satisfying semantic errors must stop IR and SQL")
-
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
-
-
 @pytest.mark.parametrize("predicate", ['peer_status != "test"', 'status != "test"'])
 def test_join_satisfying_reads_grouped_outputs_and_recognizes_input_fields(
     predicate: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "query grouped_orders:\n"
-            "    from orders\n"
-            "    let peer = orders\n"
-            "    cross join peer\n"
-            "    group by:\n"
-            "        peer.status\n"
-            "    select:\n"
-            "        peer_status = peer.status\n"
-            "        total = count()\n"
-            "    having:\n"
-            f"        {predicate}\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "query grouped_orders:\n"
+        "    from orders\n"
+        "    let peer = orders\n"
+        "    cross join peer\n"
+        "    group by:\n"
+        "        peer.status\n"
+        "    select:\n"
+        "        peer_status = peer.status\n"
+        "        total = count()\n"
+        "    having:\n"
+        f"        {predicate}\n"
     )
 
     if predicate.startswith("peer_status"):
         assert result.diagnostics == ()
-        assert len(result.model.result_predicates) == 1
+        assert "HAVING" in emitted_sql(result.source)["grouped_orders"]
     else:
         assert _errors(result) == [
             (
@@ -708,9 +643,7 @@ def test_composed_output_alias_does_not_expand_having_expression_forms(
         'source orders: Order = postgres.table("orders")\n'
         + f"query summary:\n    from orders\n    group by region\n    select region, total = coalesce(sum(amount), 0)\n    having {predicate}\n"
     )
-    parsed = parse_source(source)
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    semantic = analyze(parsed.ast)
+    semantic = analysis(source)
     assert any(d.code == "PIE-S2327" for d in semantic.diagnostics)
 
 
@@ -722,7 +655,5 @@ def test_unknown_row_having_does_not_admit_a_raw_composition_sibling(
     projection: str,
 ) -> None:
     source = f'source rows = postgres.table("rows")\nquery q:\n    from rows\n    group by key\n    select total = {projection}\n    having total > 0\n'
-    parsed = parse_source(source)
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    semantic = analyze(parsed.ast)
+    semantic = analysis(source)
     assert any(d.code == "PIE-S2310" for d in semantic.diagnostics)

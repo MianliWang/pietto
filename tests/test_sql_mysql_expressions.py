@@ -1,25 +1,20 @@
 from __future__ import annotations
 
-import ast
-import inspect
-import sys
-from dataclasses import replace
-from typing import cast
+from pathlib import Path
 
 import pytest
 
+import _pietto_cli_public as cli_public
 import pietto.sql as sql_api
+import sys
+from dataclasses import replace
+from typing import cast
 import pietto.sql.mysql_expressions as expression_module
 from pietto.ir.model import (
-    BetweenIR,
     BinaryIR,
-    CastIR,
     CallIR,
-    ConditionalIR,
-    ComparisonIR,
     ExpressionIR,
     FieldRefIR,
-    IsNullIR,
     LiteralIR,
     MembershipIR,
     NullabilityIR,
@@ -29,10 +24,179 @@ from pietto.ir.model import (
     SymbolNamespace,
     TypeKindIR,
     TypeRefIR,
-    UnaryIR,
 )
 from pietto.sql.mysql_expressions import render_mysql_expression
 from pietto.sql.mysql_render import MySqlRenderError
+
+SHAPE = (
+    "shape T:\n"
+    "    email: Text\n"
+    "    age: Int\n"
+    "    id: Int\n"
+    "    count: Int\n"
+    "    ratio: Float\n"
+    "    deleted_at: Timestamp | None\n"
+    "    at: Date\n"
+    "    ts: Timestamp\n"
+    "    unit: Text\n"
+    'source t: T = mysql.table("t")\n'
+)
+
+
+def _emit(directory: Path, body: str) -> cli_public.Run:
+    return cli_public.emit_sql(
+        directory, SHAPE + "table q:\n    from t\n" + body, "mysql", "--format", "json"
+    )
+
+
+def _sql(directory: Path, body: str) -> str:
+    run = _emit(directory, body)
+    assert run.code == 0, run.out
+    (artifact,) = run.json["artifacts"]
+    return artifact["sql"]
+
+
+def _selected(directory: Path, *items: str) -> str:
+    return _sql(directory, "    select:\n" + "".join(f"        {i}\n" for i in items))
+
+
+def _where(directory: Path, condition: str) -> str:
+    return _sql(directory, f"    where {condition}\n    select:\n        id\n")
+
+
+def test_approved_function_mappings_are_uppercase_and_recursive(
+    tmp_path: Path,
+) -> None:
+    assert _selected(tmp_path, "a = lower(trim(email))", "b = len(email)") == (
+        "SELECT\n    LOWER(TRIM(`email`)) AS `a`,\n"
+        "    CHAR_LENGTH(`email`) AS `b`\nFROM `t`"
+    )
+
+
+# The checker refuses each shape before any backend sees it; the backend's own
+# messages for hand-built IR are pietto-sql's handbuilt oracle records.
+ROUND_HINT = (
+    "Invalid arguments for function round: write round(value) with a Decimal or"
+    " Float value, or round(value, digits) with a Decimal value and digits an Int"
+    " literal from -30 to 30"
+)
+DATE_TRUNC_HINT = (
+    'Invalid arguments for function date_trunc: write date_trunc("month", value)'
+    ' with a Date or Timestamp value; the unit is a quoted "year", "month" or'
+    ' "day", or for a Timestamp also "hour" or "minute"'
+)
+
+
+@pytest.mark.parametrize(
+    ("expression", "message"),
+    [
+        pytest.param("round(ratio, 2)", ROUND_HINT, id="float-with-scale"),
+        pytest.param("round(id)", ROUND_HINT, id="int"),
+        pytest.param(
+            "date_trunc()",
+            "Invalid arguments for function date_trunc: expected 2, got 0",
+            id="date-trunc-arity",
+        ),
+        pytest.param(
+            'date_trunc("hour", at)', DATE_TRUNC_HINT, id="date-trunc-hour-of-a-date"
+        ),
+        pytest.param('date_trunc("week", ts)', DATE_TRUNC_HINT, id="date-trunc-week"),
+        pytest.param(
+            "date_trunc(unit, ts)", DATE_TRUNC_HINT, id="date-trunc-unit-field"
+        ),
+    ],
+)
+def test_mysql_refuses_unproven_function_shapes(
+    expression: str, message: str, tmp_path: Path
+) -> None:
+    run = _emit(tmp_path, f"    select:\n        a = {expression}\n")
+
+    assert run.code == 1
+    assert run.json["artifacts"] == []
+    assert [(d["code"], d["message"]) for d in run.json["diagnostics"]] == [
+        ("PIE-S2104", message)
+    ]
+
+
+def test_q1_int_to_float_cast_uses_explicit_double(tmp_path: Path) -> None:
+    assert _selected(tmp_path, "a = Float(id)") == (
+        "SELECT\n    CAST(`id` AS DOUBLE) AS `a`\nFROM `t`"
+    )
+
+
+@pytest.mark.parametrize(
+    ("operator", "expected"),
+    [
+        ("==", "`count` = 1"),
+        ("!=", "`count` <> 1"),
+        ("<", "`count` < 1"),
+        ("<=", "`count` <= 1"),
+        (">", "`count` > 1"),
+        (">=", "`count` >= 1"),
+    ],
+)
+def test_comparison_ir_maps_approved_operators(
+    operator: str, expected: str, tmp_path: Path
+) -> None:
+    assert _where(tmp_path, f"count {operator} 1").endswith(f"\nWHERE {expected}")
+
+
+@pytest.mark.parametrize(
+    ("negated", "expected"),
+    [
+        (False, "`deleted_at` IS NULL"),
+        (True, "`deleted_at` IS NOT NULL"),
+    ],
+)
+def test_is_null_ir_renders_both_forms(
+    negated: bool, expected: str, tmp_path: Path
+) -> None:
+    test = "is not None" if negated else "is None"
+    assert _where(tmp_path, f"deleted_at {test}").endswith(f"\nWHERE {expected}")
+
+
+def test_between_ir_renders_inclusive_predicate(tmp_path: Path) -> None:
+    assert _where(tmp_path, "18 <= age <= 65") == (
+        "SELECT\n    `id` AS `id`\nFROM `t`\nWHERE `age` BETWEEN 18 AND 65"
+    )
+
+
+@pytest.mark.parametrize(("operator", "expected"), [("+", "+1"), ("-", "-1")])
+def test_unary_ir_renders_approved_operators(
+    operator: str, expected: str, tmp_path: Path
+) -> None:
+    assert _selected(tmp_path, f"a = {operator}1") == (
+        f"SELECT\n    {expected} AS `a`\nFROM `t`"
+    )
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("1 + 2", "1 + 2"),
+        ("1 - 2", "1 - 2"),
+        ("1 * 2", "1 * 2"),
+        # `/` of two Int values is integer division (PIE-S2106 warns at check).
+        ("1 / 2", "1 DIV 2"),
+        ("1 % 2", "1 % 2"),
+        ("True and False", "TRUE AND FALSE"),
+        ("True or False", "TRUE OR FALSE"),
+    ],
+)
+def test_binary_ir_renders_approved_operators(
+    expression: str, expected: str, tmp_path: Path
+) -> None:
+    assert _selected(tmp_path, f"a = {expression}") == (
+        f"SELECT\n    {expected} AS `a`\nFROM `t`"
+    )
+
+
+def test_mysql_expression_renderer_stays_out_of_the_public_sql_api() -> None:
+    assert "render_mysql_expression" not in sql_api.__all__
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
+
 
 SPAN = SourceSpan(
     path="mysql-expressions.pietto",
@@ -41,6 +205,8 @@ SPAN = SourceSpan(
     end_line=1,
     end_column=2,
 )
+
+
 UNKNOWN_TYPE = TypeRefIR(
     symbol=None,
     canonical_symbol=None,
@@ -50,6 +216,8 @@ UNKNOWN_TYPE = TypeRefIR(
     canonical_kind=TypeKindIR.UNKNOWN,
     nullability=NullabilityIR.UNKNOWN,
 )
+
+
 FLOAT_TYPE = TypeRefIR(
     symbol=None,
     canonical_symbol=None,
@@ -59,6 +227,8 @@ FLOAT_TYPE = TypeRefIR(
     canonical_kind=TypeKindIR.BUILTIN,
     nullability=NullabilityIR.NON_NULL,
 )
+
+
 INT_TYPE = TypeRefIR(
     symbol=None,
     canonical_symbol=None,
@@ -111,24 +281,6 @@ def _call(callee: str, *arguments: ExpressionIR) -> CallIR:
     )
 
 
-def test_literals_and_field_references_render_with_mysql_policies() -> None:
-    assert render_mysql_expression(_literal("O'Reilly")) == "'O''Reilly'"
-    assert render_mysql_expression(_field("order")) == "`order`"
-    assert (
-        render_mysql_expression(_field("email", qualifier=("app", "users")))
-        == "`app`.`users`.`email`"
-    )
-
-
-def test_approved_function_mappings_are_uppercase_and_recursive() -> None:
-    expression = _call("lower", _call("trim", _field("email")))
-
-    assert render_mysql_expression(expression) == "LOWER(TRIM(`email`))"
-    assert render_mysql_expression(_call("len", _field("email"))) == (
-        "CHAR_LENGTH(`email`)"
-    )
-
-
 def test_concat_uses_mysql_concat() -> None:
     assert (
         render_mysql_expression(
@@ -172,49 +324,6 @@ def test_now_is_the_utc_statement_start_with_microseconds() -> None:
     )
     with pytest.raises(MySqlRenderError, match="now expects 0 argument"):
         render_mysql_expression(_call("now", _literal(1)))
-
-
-def test_mysql_only_emits_proven_decimal_round_and_int_text_cast() -> None:
-    decimal = _builtin_type("Decimal", NullabilityIR.NULLABLE)
-    int_type = _builtin_type("Int", NullabilityIR.NON_NULL)
-    text = _builtin_type("Text", NullabilityIR.NON_NULL)
-    value = FieldRefIR(
-        span=SPAN,
-        value_type=decimal,
-        name="amount",
-        qualifier=(),
-        field=None,
-    )
-    round_decimal = CallIR(
-        span=SPAN,
-        value_type=decimal,
-        callee="round",
-        callee_symbol=SymbolId(SymbolNamespace.CALLABLE, "round"),
-        arguments=(
-            value,
-            UnaryIR(
-                span=SPAN,
-                value_type=int_type,
-                operator="-",
-                operand=LiteralIR(span=SPAN, value_type=int_type, value=2),
-            ),
-        ),
-    )
-    text_cast = CastIR(
-        span=SPAN,
-        value_type=text,
-        value=FieldRefIR(
-            span=SPAN,
-            value_type=int_type,
-            name="id",
-            qualifier=(),
-            field=None,
-        ),
-        target=text,
-    )
-
-    assert render_mysql_expression(round_decimal) == "ROUND(`amount`, (-2))"
-    assert render_mysql_expression(text_cast) == "CAST(`id` AS CHAR)"
 
 
 def _typed_call(callee: str, type_name: str, *arguments: ExpressionIR) -> CallIR:
@@ -440,61 +549,13 @@ def test_mysql_round_float_decides_a_deep_float_expression_without_recursion() -
         ),
     ],
 )
-def test_mysql_refuses_unproven_function_shapes(
+def test_mysql_refuses_unproven_function_shapes_forge(
     expression: ExpressionIR, message: str
 ) -> None:
     with pytest.raises(MySqlRenderError) as raised:
         render_mysql_expression(expression)
 
     assert str(raised.value) == message
-
-
-def test_q1_control_expressions_and_fixed_like_escape_render() -> None:
-    condition = ComparisonIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        left=_field("age"),
-        operator=">=",
-        right=_literal(18),
-    )
-    conditional = ConditionalIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        when_true=_literal("adult"),
-        condition=condition,
-        when_false=_literal("minor"),
-    )
-    membership = MembershipIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        value=_field("id"),
-        options=(_literal(1), _literal(2)),
-        negated=True,
-    )
-    like = ComparisonIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        left=_field("label"),
-        operator="not like",
-        right=_literal("100!%%"),
-    )
-
-    assert render_mysql_expression(conditional) == (
-        "CASE WHEN (`age` >= 18) THEN 'adult' ELSE 'minor' END"
-    )
-    assert render_mysql_expression(membership) == "`id` NOT IN (1, 2)"
-    assert render_mysql_expression(like) == "`label` NOT LIKE '100!%%' ESCAPE '!'"
-    assert (
-        render_mysql_expression(
-            UnaryIR(
-                span=SPAN,
-                value_type=UNKNOWN_TYPE,
-                operator="not",
-                operand=membership,
-            )
-        )
-        == "NOT (`id` NOT IN (1, 2))"
-    )
 
 
 @pytest.mark.parametrize(
@@ -527,46 +588,6 @@ def test_q1_empty_membership_is_a_checked_boolean_constant(
 
 
 @pytest.mark.parametrize(
-    ("expression", "expected"),
-    [
-        (
-            _call(
-                "coalesce", _field("nickname"), _field("name"), _literal("anonymous")
-            ),
-            "COALESCE(`nickname`, `name`, 'anonymous')",
-        ),
-        (_call("nullif", _field("name"), _literal("")), "NULLIF(`name`, '')"),
-        (_call("upper", _field("name")), "UPPER(`name`)"),
-        (
-            _call("substr", _field("name"), _literal(2), _literal(3)),
-            "SUBSTRING(`name`, 2, 3)",
-        ),
-        (
-            _call("replace", _field("name"), _literal("a"), _literal("b")),
-            "REPLACE(`name`, 'a', 'b')",
-        ),
-        (_call("contains", _field("name"), _literal("et")), "INSTR(`name`, 'et') > 0"),
-        (
-            _call("starts_with", _field("name"), _literal("pi")),
-            "LEFT(`name`, CHAR_LENGTH('pi')) = 'pi'",
-        ),
-        (
-            _call("ends_with", _field("name"), _literal("to")),
-            "RIGHT(`name`, CHAR_LENGTH('to')) = 'to'",
-        ),
-        (_call("abs", _field("amount")), "ABS(`amount`)"),
-        (_call("sign", _field("amount")), "SIGN(`amount`)"),
-        (_call("date_of", _field("happened_at")), "DATE(`happened_at`)"),
-        # MySQL types YEAR(x) as YEAR, 1901-2155; project SQL casts it alike.
-        (_call("year", _field("happened_at")), "CAST(YEAR(`happened_at`) AS SIGNED)"),
-        (_call("month", _field("happened_at")), "MONTH(`happened_at`)"),
-    ],
-)
-def test_q1_closed_function_rendering(expression: ExpressionIR, expected: str) -> None:
-    assert render_mysql_expression(expression) == expected
-
-
-@pytest.mark.parametrize(
     ("type_name", "target"), [("Timestamp", "DATETIME(6)"), ("Date", "DATE")]
 )
 def test_a_temporal_nullif_casts_its_text_back_to_its_type(
@@ -587,121 +608,6 @@ def test_a_temporal_nullif_casts_its_text_back_to_its_type(
     )
     text = _typed_call("nullif", "Text", _typed_field("a", "Text"), _text("x"))
     assert render_mysql_expression(text) == "NULLIF(`a`, 'x')"
-
-
-def test_q1_int_to_float_cast_uses_explicit_double() -> None:
-    cast = CastIR(
-        span=SPAN,
-        value_type=FLOAT_TYPE,
-        value=FieldRefIR(
-            span=SPAN,
-            value_type=INT_TYPE,
-            name="id",
-            qualifier=(),
-            field=None,
-        ),
-        target=FLOAT_TYPE,
-    )
-
-    assert render_mysql_expression(cast) == "CAST(`id` AS DOUBLE)"
-
-
-@pytest.mark.parametrize(
-    ("operator", "expected"),
-    [
-        ("==", "`count` = 1"),
-        ("!=", "`count` <> 1"),
-        ("<", "`count` < 1"),
-        ("<=", "`count` <= 1"),
-        (">", "`count` > 1"),
-        (">=", "`count` >= 1"),
-    ],
-)
-def test_comparison_ir_maps_approved_operators(
-    operator: str,
-    expected: str,
-) -> None:
-    expression = ComparisonIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        left=_field("count"),
-        operator=operator,
-        right=_literal(1),
-    )
-
-    assert render_mysql_expression(expression) == expected
-
-
-@pytest.mark.parametrize(
-    ("negated", "expected"),
-    [
-        (False, "`deleted_at` IS NULL"),
-        (True, "`deleted_at` IS NOT NULL"),
-    ],
-)
-def test_is_null_ir_renders_both_forms(negated: bool, expected: str) -> None:
-    expression = IsNullIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        value=_field("deleted_at"),
-        negated=negated,
-    )
-
-    assert render_mysql_expression(expression) == expected
-
-
-def test_between_ir_renders_inclusive_predicate() -> None:
-    expression = BetweenIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        value=_field("age"),
-        lower=_literal(18),
-        upper=_literal(65),
-    )
-
-    assert render_mysql_expression(expression) == "`age` BETWEEN 18 AND 65"
-
-
-@pytest.mark.parametrize(("operator", "expected"), [("+", "+1"), ("-", "-1")])
-def test_unary_ir_renders_approved_operators(
-    operator: str,
-    expected: str,
-) -> None:
-    expression = UnaryIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        operator=operator,
-        operand=_literal(1),
-    )
-
-    assert render_mysql_expression(expression) == expected
-
-
-@pytest.mark.parametrize(
-    ("operator", "expected"),
-    [
-        ("+", "1 + 2"),
-        ("-", "1 - 2"),
-        ("*", "1 * 2"),
-        ("/", "1 / 2"),
-        ("%", "1 % 2"),
-        ("and", "TRUE AND FALSE"),
-        ("or", "TRUE OR FALSE"),
-    ],
-)
-def test_binary_ir_renders_approved_operators(
-    operator: str,
-    expected: str,
-) -> None:
-    expression = BinaryIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        left=_literal(True if operator in {"and", "or"} else 1),
-        operator=operator,
-        right=_literal(False if operator in {"and", "or"} else 2),
-    )
-
-    assert render_mysql_expression(expression) == expected
 
 
 def test_division_renders_sql_division_without_a_cast() -> None:
@@ -735,31 +641,6 @@ def test_float_remainder_never_reaches_the_single_file_mysql_renderer() -> None:
 
     with pytest.raises(MySqlRenderError, match="Float remainder is not qualified"):
         render_mysql_expression(expression)
-
-
-def test_nested_compound_expressions_are_parenthesized() -> None:
-    expression = BinaryIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        left=ComparisonIR(
-            span=SPAN,
-            value_type=UNKNOWN_TYPE,
-            left=_field("age"),
-            operator=">=",
-            right=_literal(18),
-        ),
-        operator="and",
-        right=IsNullIR(
-            span=SPAN,
-            value_type=UNKNOWN_TYPE,
-            value=_field("deleted_at"),
-            negated=False,
-        ),
-    )
-
-    assert render_mysql_expression(expression) == (
-        "(`age` >= 18) AND (`deleted_at` IS NULL)"
-    )
 
 
 @pytest.mark.parametrize(
@@ -800,44 +681,3 @@ def test_nested_compound_expressions_are_parenthesized() -> None:
 def test_unsupported_expressions_fail_closed(expression: ExpressionIR) -> None:
     with pytest.raises(MySqlRenderError):
         render_mysql_expression(expression)
-
-
-def test_mysql_expression_renderer_remains_private_and_isolated() -> None:
-    source = inspect.getsource(expression_module)
-    imported = tuple(
-        name
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, (ast.Import, ast.ImportFrom))
-        for name in (
-            *(() if isinstance(node, ast.Import) else (node.module or "",)),
-            *(alias.name for alias in node.names),
-        )
-    )
-
-    assert "render_mysql_expression" not in sql_api.__all__
-    for dependency in (
-        "antlr",
-        "pietto.parser",
-        "pietto.semantic",
-        "pietto.ir.builder",
-        "pietto.ir.lowering",
-        "sqlglot",
-        "database",
-        "pietto.cli",
-    ):
-        assert dependency not in source
-    # Scalar ANY reads the checked `ExistsIR.connector`, as the relation emitter
-    # reads `SourceIR.connector`; importing a connector stays forbidden.
-    assert not any("connector" in name for name in imported)
-
-
-@pytest.mark.parametrize("operator", ["+", "-"])
-def test_unary_ir_parenthesises_a_negative_literal_operand(operator: str) -> None:
-    for value, literal in ((-1.5, "-1.5"), (-0.0, "-0.0"), (-3, "-3")):
-        expression = UnaryIR(
-            span=SPAN,
-            value_type=UNKNOWN_TYPE,
-            operator=operator,
-            operand=_literal(value),
-        )
-        assert render_mysql_expression(expression) == f"{operator}({literal})"

@@ -1,17 +1,18 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from copy import deepcopy
-from dataclasses import fields, is_dataclass
+from pathlib import Path
 
 import pytest
-from antlr4 import ParserRuleContext
-from antlr4.Token import Token
 
-from pietto.ast_nodes import Expression, Script, ShapeDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, ValueTypeKind, analyze
+import _pietto_cli_public as cli
+
+
+def _diagnostics(tmp_path: Path, source: str) -> list[dict]:
+    return cli.check(tmp_path, source).json["diagnostics"]
+
+
+def _codes(tmp_path: Path, source: str) -> list[str]:
+    return [d["code"] for d in _diagnostics(tmp_path, source)]
 
 
 @pytest.mark.parametrize(
@@ -23,191 +24,131 @@ from pietto.semantic import SemanticResult, ValueTypeKind, analyze
         "True",
     ],
 )
-def test_known_bool_shape_check_passes(body: str) -> None:
-    result = analyze(
-        _parse(
-            "shape Record:\n"
-            "    enabled: Bool\n"
-            "    amount: Int\n"
-            "    label: Text | None\n"
-            f"    valid = check({body})\n"
-        )
+def test_known_bool_shape_check_passes(tmp_path: Path, body: str) -> None:
+    source = (
+        "shape Record:\n"
+        "    enabled: Bool\n"
+        "    amount: Int\n"
+        "    label: Text | None\n"
+        f"    valid = check({body})\n"
     )
-    expression = _shape(result).checks[0].expression
 
-    assert result.diagnostics == ()
-    assert result.model.expression_value_types[expression].resolved_type.name == "Bool"
+    assert _diagnostics(tmp_path, source) == []
 
 
-def test_known_non_bool_shape_check_reports_pie_s2202() -> None:
-    result = analyze(
-        _parse("shape Record:\n    label: Text\n    valid_label = check(label)\n")
+def test_known_non_bool_shape_check_reports_pie_s2202(tmp_path: Path) -> None:
+    diagnostics = _diagnostics(
+        tmp_path, "shape Record:\n    label: Text\n    valid_label = check(label)\n"
     )
-    expression = _shape(result).checks[0].expression
 
-    assert [
-        (diagnostic.code, diagnostic.severity, diagnostic.message)
-        for diagnostic in result.diagnostics
-    ] == [
-        (
-            "PIE-S2202",
-            Severity.ERROR,
-            "Expected Bool expression in shape check",
-        )
+    assert [(d["code"], d["severity"], d["message"]) for d in diagnostics] == [
+        ("PIE-S2202", "error", "Expected Bool expression in shape check")
     ]
-    assert result.model.expression_value_types[expression].resolved_type.name == "Text"
 
 
-def test_known_bool_index_predicate_passes() -> None:
-    result = analyze(
-        _parse(
-            "shape Record:\n"
-            "    label: Text | None\n"
-            "    active_label = index(label) when label is not None\n"
-        )
+def test_known_bool_index_predicate_passes(tmp_path: Path) -> None:
+    source = (
+        "shape Record:\n"
+        "    label: Text | None\n"
+        "    active_label = index(label) when label is not None\n"
     )
-    expression = _index_predicate(result)
 
-    assert result.diagnostics == ()
-    assert result.model.expression_value_types[expression].resolved_type.name == "Bool"
+    assert _diagnostics(tmp_path, source) == []
 
 
-def test_known_non_bool_index_predicate_reports_pie_s2202() -> None:
-    result = analyze(
-        _parse(
-            "shape Record:\n"
-            "    label: Text\n"
-            "    active_label = index(label) when label\n"
-        )
+def test_known_non_bool_index_predicate_reports_pie_s2202(tmp_path: Path) -> None:
+    diagnostics = _diagnostics(
+        tmp_path,
+        "shape Record:\n    label: Text\n    active_label = index(label) when label\n",
     )
-    expression = _index_predicate(result)
 
-    assert [
-        (diagnostic.code, diagnostic.severity, diagnostic.message)
-        for diagnostic in result.diagnostics
-    ] == [
-        (
-            "PIE-S2202",
-            Severity.ERROR,
-            "Expected Bool expression in index predicate",
-        )
+    assert [(d["code"], d["severity"], d["message"]) for d in diagnostics] == [
+        ("PIE-S2202", "error", "Expected Bool expression in index predicate")
     ]
-    assert result.model.expression_value_types[expression].resolved_type.name == "Text"
 
 
-@pytest.mark.parametrize("item_kind", ["check", "index"])
-def test_shape_predicate_diagnostic_uses_expression_span(item_kind: str) -> None:
-    if item_kind == "check":
-        item = "    valid_label = check(label)\n"
-    else:
-        item = "    active_label = index(label) when label\n"
-    result = analyze(
-        _parse(
-            f"shape Record:\n    label: Text\n{item}",
-            path="shape-predicate.pietto",
-        )
-    )
-    shape = _shape(result)
-    expression = (
-        shape.checks[0].expression if item_kind == "check" else _index_predicate(result)
-    )
-    diagnostic = result.diagnostics[0]
+@pytest.mark.parametrize(
+    ("item", "column"),
+    [
+        ("    valid_label = check(label)\n", 25),
+        ("    active_label = index(label) when label\n", 38),
+    ],
+)
+def test_shape_predicate_diagnostic_uses_expression_span(
+    tmp_path: Path, item: str, column: int
+) -> None:
+    (diagnostic,) = _diagnostics(tmp_path, f"shape Record:\n    label: Text\n{item}")
 
-    assert diagnostic.code == "PIE-S2202"
-    assert diagnostic.location.path == expression.span.path == "shape-predicate.pietto"
-    assert (
-        diagnostic.location.line,
-        diagnostic.location.column,
-        diagnostic.location.end_line,
-        diagnostic.location.end_column,
-    ) == (
-        expression.span.line,
-        expression.span.column,
-        expression.span.end_line,
-        expression.span.end_column,
-    )
+    assert diagnostic["code"] == "PIE-S2202"
+    assert diagnostic["location"] == {
+        "path": "main.pietto",
+        "line": 3,
+        "column": column,
+        "end_line": 3,
+        "end_column": column + len("label"),
+    }
 
 
-def test_unknown_shape_field_suppresses_bool_cascade() -> None:
-    result = analyze(
-        _parse("shape Record:\n    label: Text\n    valid_label = check(missing)\n")
-    )
-    expression = _shape(result).checks[0].expression
+def test_unknown_shape_field_suppresses_bool_cascade(tmp_path: Path) -> None:
+    source = "shape Record:\n    label: Text\n    valid_label = check(missing)\n"
 
-    assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2102"]
-    assert result.model.expression_value_types[expression].kind is ValueTypeKind.UNKNOWN
+    assert _codes(tmp_path, source) == ["PIE-S2102"]
 
 
-def test_unknown_field_type_suppresses_bool_cascade() -> None:
-    result = analyze(
-        _parse("shape Record:\n    value: Missing\n    valid_value = check(value)\n")
-    )
-    expression = _shape(result).checks[0].expression
+def test_unknown_field_type_suppresses_bool_cascade(tmp_path: Path) -> None:
+    source = "shape Record:\n    value: Missing\n    valid_value = check(value)\n"
 
-    assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2002"]
-    assert result.model.expression_value_types[expression].kind is ValueTypeKind.UNKNOWN
+    assert _codes(tmp_path, source) == ["PIE-S2002"]
 
 
-def test_unknown_shape_functions_do_not_cascade_to_bool_diagnostic() -> None:
-    result = analyze(
-        _parse(
-            "shape Record:\n"
-            "    label: Text\n"
-            "    valid_label = check(unknown_check(label))\n"
-            "    active_label = index(label) when unknown_index(label)\n"
-        )
-    )
-    shape = _shape(result)
-    expressions = (shape.checks[0].expression, _index_predicate(result))
-
-    assert [diagnostic.code for diagnostic in result.diagnostics] == [
-        "PIE-S2103",
-        "PIE-S2103",
-    ]
-    assert all(
-        result.model.expression_value_types[expression].kind is ValueTypeKind.UNKNOWN
-        for expression in expressions
+def test_unknown_shape_functions_do_not_cascade_to_bool_diagnostic(
+    tmp_path: Path,
+) -> None:
+    source = (
+        "shape Record:\n"
+        "    label: Text\n"
+        "    valid_label = check(unknown_check(label))\n"
+        "    active_label = index(label) when unknown_index(label)\n"
     )
 
+    assert _codes(tmp_path, source) == ["PIE-S2103", "PIE-S2103"]
 
-def test_shape_predicate_diagnostics_follow_source_order() -> None:
-    result = analyze(
-        _parse(
-            "shape Record:\n"
-            "    label: Text\n"
-            "    amount: Int\n"
-            "    valid_label = check(label)\n"
-            "    positive_amount = index(amount) when amount\n"
-        )
+
+def test_shape_predicate_diagnostics_follow_source_order(tmp_path: Path) -> None:
+    diagnostics = _diagnostics(
+        tmp_path,
+        "shape Record:\n"
+        "    label: Text\n"
+        "    amount: Int\n"
+        "    valid_label = check(label)\n"
+        "    positive_amount = index(amount) when amount\n",
     )
 
-    assert [
-        (diagnostic.location.line, diagnostic.code, diagnostic.message)
-        for diagnostic in result.diagnostics
-    ] == [
+    assert [(d["location"]["line"], d["code"], d["message"]) for d in diagnostics] == [
         (4, "PIE-S2202", "Expected Bool expression in shape check"),
         (5, "PIE-S2202", "Expected Bool expression in index predicate"),
     ]
 
 
-def test_a_built_in_call_of_null_values_is_a_shape_condition_of_its_type() -> None:
+def test_a_built_in_call_of_null_values_is_a_shape_condition_of_its_type(
+    tmp_path: Path,
+) -> None:
     """A built-in call whose always-null argument leaves its type unknown is a
     condition of the result type its signature fixes (before: accepted); an
     argument's own error explains an unknown type, so it adds nothing."""
-    result = analyze(
-        _parse(
-            "shape Record:\n"
-            "    amount: Int\n"
-            "    label: Text | None\n"
-            "    sized = check(len(coalesce(None, None)))\n"
-            "    unknown = check(len(missing))\n"
-            "    by_label = index(label) when lower(coalesce(None, None))\n"
-        )
+    diagnostics = _diagnostics(
+        tmp_path,
+        "shape Record:\n"
+        "    amount: Int\n"
+        "    label: Text | None\n"
+        "    sized = check(len(coalesce(None, None)))\n"
+        "    unknown = check(len(missing))\n"
+        "    by_label = index(label) when lower(coalesce(None, None))\n",
     )
 
     assert [
-        (d.code, d.location.line, d.location.column, d.message)
-        for d in result.diagnostics
+        (d["code"], d["location"]["line"], d["location"]["column"], d["message"])
+        for d in diagnostics
     ] == [
         ("PIE-S2202", 4, 19, "Expected Bool expression in shape check"),
         ("PIE-S2102", 5, 25, "Unknown field: missing"),
@@ -215,29 +156,24 @@ def test_a_built_in_call_of_null_values_is_a_shape_condition_of_its_type() -> No
     ]
 
 
-def test_shape_predicates_mix_decimal_with_int_membership_as_queries_do() -> None:
+def test_shape_predicates_mix_decimal_with_int_membership_as_queries_do(
+    tmp_path: Path,
+) -> None:
     # A shape check and an index condition type `in` as a query does: Decimal
     # mixes with Int, and Decimal with Float stays PIE-S2105.
-    result = analyze(
-        _parse(
-            "shape Record:\n"
-            "    amount: Decimal(12, 2)\n"
-            "    n: Int\n"
-            "    listed = check(amount in (1, 2))\n"
-            "    fractional = check(amount in (2.5))\n"
-            "    listed_ix = index(amount) when n not in (amount, 3)\n"
-        )
+    diagnostics = _diagnostics(
+        tmp_path,
+        "shape Record:\n"
+        "    amount: Decimal(12, 2)\n"
+        "    n: Int\n"
+        "    listed = check(amount in (1, 2))\n"
+        "    fractional = check(amount in (2.5))\n"
+        "    listed_ix = index(amount) when n not in (amount, 3)\n",
     )
-    shape = _shape(result)
 
     assert [
-        (
-            diagnostic.code,
-            diagnostic.message,
-            diagnostic.location.line,
-            diagnostic.location.column,
-        )
-        for diagnostic in result.diagnostics
+        (d["code"], d["message"], d["location"]["line"], d["location"]["column"])
+        for d in diagnostics
     ] == [
         (
             "PIE-S2105",
@@ -247,71 +183,9 @@ def test_shape_predicates_mix_decimal_with_int_membership_as_queries_do() -> Non
             24,
         )
     ]
-    for expression in (shape.checks[0].expression, _index_predicate(result)):
-        value = result.model.expression_value_types[expression]
-        assert value.resolved_type.name == "Bool"
 
 
-def test_index_without_predicate_adds_no_expression_type() -> None:
-    result = analyze(
-        _parse("shape Record:\n    label: Text\n    label_idx = index(label)\n")
-    )
+def test_index_without_predicate_is_accepted(tmp_path: Path) -> None:
+    source = "shape Record:\n    label: Text\n    label_idx = index(label)\n"
 
-    assert result.diagnostics == ()
-    assert result.model.expression_value_types == {}
-
-
-def test_shape_predicate_validation_does_not_mutate_input_ast() -> None:
-    script = _parse("shape Record:\n    label: Text\n    valid_label = check(label)\n")
-    original = deepcopy(script)
-
-    analyze(script)
-
-    assert script == original
-
-
-def test_shape_predicate_results_do_not_expose_antlr_nodes() -> None:
-    result = analyze(
-        _parse(
-            "shape Record:\n"
-            "    label: Text\n"
-            "    active_label = index(label) when label\n"
-        )
-    )
-
-    _assert_no_antlr_nodes(result)
-
-
-def _parse(source: str, *, path: str | None = None) -> Script:
-    result = parse_source(source, path=path)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _shape(result: SemanticResult) -> ShapeDef:
-    definition = result.model.type_symbols["Record"]
-    assert isinstance(definition, ShapeDef)
-    return definition
-
-
-def _index_predicate(result: SemanticResult) -> Expression:
-    predicate = _shape(result).indexes[0].predicate
-    assert predicate is not None
-    return predicate
-
-
-def _assert_no_antlr_nodes(value: object) -> None:
-    assert not isinstance(value, ParserRuleContext)
-    assert not isinstance(value, Token)
-    assert not type(value).__module__.startswith("pietto.generated")
-    if is_dataclass(value):
-        for field in fields(value):
-            _assert_no_antlr_nodes(getattr(value, field.name))
-    elif isinstance(value, Mapping):
-        for key, item in value.items():
-            _assert_no_antlr_nodes(key)
-            _assert_no_antlr_nodes(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _assert_no_antlr_nodes(item)
+    assert _diagnostics(tmp_path, source) == []

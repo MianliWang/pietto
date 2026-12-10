@@ -1,28 +1,18 @@
 from __future__ import annotations
 
 import json
-from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 import pietto.cli as cli
-from pietto.ast_nodes import QueryDef, TableDef
-from pietto.errors import Severity
-from pietto.ir import (
-    AggregateCallIR,
-    BinaryIR,
-    CallIR,
-    FieldRefIR,
-    RelationIR,
-    ScriptIR,
-    build_ir,
+from _pietto_semantic_expressions import (
+    Analysis,
+    ValueFacts,
+    analysis,
+    emitted_sql,
 )
-from pietto.parser_api import parse_source
-from pietto.semantic import EffectiveNullability, RowField, SemanticResult, analyze
-from pietto.sql import SqlArtifactKind, emit_postgres_sql
-from pietto.sql.mysql import emit_mysql_sql
 
 SOURCE_PREFIX = (
     "enum Status:\n"
@@ -59,18 +49,17 @@ def test_count_row_let_arguments_are_semantically_accepted() -> None:
         "        known_net = count(net)\n"
         "        known_normalized = count(normalized)\n"
     )
-    relation = _relation_ast(semantic)
-    schema = semantic.model.relation_row_schemas[relation]
+    schema = semantic.schema()
 
     assert _errors(semantic) == []
-    assert list(schema.fields) == [
+    assert list(schema) == [
         "known_amounts",
         "known_gross",
         "known_net",
         "known_normalized",
     ]
-    for field_name in schema.fields:
-        _assert_field(schema.fields[field_name], "Int", EffectiveNullability.NON_NULL)
+    for field_name in schema:
+        _assert_field(schema[field_name], "Int", "non_null")
 
 
 def test_count_distinct_row_let_arguments_are_semantically_accepted() -> None:
@@ -85,17 +74,16 @@ def test_count_distinct_row_let_arguments_are_semantically_accepted() -> None:
         "        unique_labels = count_distinct(label)\n"
         "        unique_normalized = count_distinct(normalized)\n"
     )
-    relation = _relation_ast(semantic)
-    schema = semantic.model.relation_row_schemas[relation]
+    schema = semantic.schema()
 
     assert _errors(semantic) == []
-    assert list(schema.fields) == [
+    assert list(schema) == [
         "unique_amounts",
         "unique_labels",
         "unique_normalized",
     ]
-    for field_name in schema.fields:
-        _assert_field(schema.fields[field_name], "Int", EffectiveNullability.NON_NULL)
+    for field_name in schema:
+        _assert_field(schema[field_name], "Int", "non_null")
 
 
 def test_grouped_count_family_row_let_arguments_are_semantically_accepted() -> None:
@@ -111,17 +99,16 @@ def test_grouped_count_family_row_let_arguments_are_semantically_accepted() -> N
         "        known_gross = count(gross)\n"
         "        unique_normalized = count_distinct(normalized)\n"
     )
-    relation = _relation_ast(semantic)
-    schema = semantic.model.relation_row_schemas[relation]
+    schema = semantic.schema()
 
     assert _errors(semantic) == []
-    assert list(schema.fields) == ["status", "known_gross", "unique_normalized"]
-    _assert_field(schema.fields["status"], "Text", EffectiveNullability.NON_NULL)
-    _assert_field(schema.fields["known_gross"], "Int", EffectiveNullability.NON_NULL)
+    assert list(schema) == ["status", "known_gross", "unique_normalized"]
+    _assert_field(schema["status"], "Text", "non_null")
+    _assert_field(schema["known_gross"], "Int", "non_null")
     _assert_field(
-        schema.fields["unique_normalized"],
+        schema["unique_normalized"],
         "Int",
-        EffectiveNullability.NON_NULL,
+        "non_null",
     )
 
 
@@ -174,26 +161,6 @@ def test_sql_inlines_count_family_row_let_arguments_without_hidden_layers(
             assert fragment not in sql.upper()
         else:
             assert fragment not in sql
-
-
-def test_ir_count_family_aggregate_arguments_inline_expand_row_let_names() -> None:
-    relation = _relation_ir(
-        "query aggregate_orders:\n"
-        "    from orders\n"
-        "    let gross = amount + tax\n"
-        "    let net = gross - discount\n"
-        "    let normalized = lower(trim(status))\n"
-        "    select:\n"
-        "        known_net = count(net)\n"
-        "        unique_normalized = count_distinct(normalized)\n"
-    )
-
-    known_net = _aggregate_projection(relation, "known_net")
-    unique_normalized = _aggregate_projection(relation, "unique_normalized")
-
-    assert isinstance(known_net.arguments[0], BinaryIR)
-    assert isinstance(unique_normalized.arguments[0], CallIR)
-    assert not _field_refs_named(relation, {"gross", "net", "normalized"})
 
 
 def test_cli_json_and_explain_shapes_remain_compatible(
@@ -349,84 +316,37 @@ def test_non_slice3_let_consumers_remain_rejected(
     assert expected_code in _error_codes(semantic)
 
 
-def _semantic_for(source: str) -> SemanticResult:
-    result = parse_source(SOURCE_PREFIX + source, path="phase43-slice3.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return analyze(result.ast)
-
-
-def _relation_ast(semantic: SemanticResult) -> TableDef | QueryDef:
-    for definition in semantic.model.relation_row_schemas:
-        if definition.name == "aggregate_orders":
-            return definition
-    raise AssertionError("aggregate_orders relation not found")
-
-
-def _relation_ir(source: str, *, prefix: str = SOURCE_PREFIX) -> RelationIR:
-    script_ir = _script_ir(source, prefix=prefix)
-    relation = script_ir.definitions[-1]
-    assert isinstance(relation, RelationIR)
-    return relation
-
-
-def _script_ir(source: str, *, prefix: str = SOURCE_PREFIX) -> ScriptIR:
-    result = parse_source(prefix + source, path="phase43-slice3.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    semantic = analyze(result.ast)
-    assert semantic.diagnostics == ()
-    assert semantic.script is not None
-    ir_result = build_ir(semantic.script, semantic.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir
+def _semantic_for(source: str) -> Analysis:
+    return analysis(SOURCE_PREFIX + source)
 
 
 def _sql_for(source: str, *, prefix: str, dialect: str) -> str:
-    script_ir = _script_ir(source, prefix=prefix)
-    result = (
-        emit_mysql_sql(script_ir)
-        if dialect == "mysql"
-        else emit_postgres_sql(script_ir)
-    )
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].kind is SqlArtifactKind.RELATION
-    return result.artifacts[0].sql
-
-
-def _aggregate_projection(relation: RelationIR, name: str) -> AggregateCallIR:
-    for projection in relation.projections:
-        if projection.name != name:
-            continue
-        assert isinstance(projection.expression, AggregateCallIR)
-        return projection.expression
-    raise AssertionError(f"projection not found: {name}")
+    (sql,) = emitted_sql(prefix + source, dialect).values()
+    return sql
 
 
 def _assert_field(
-    field: RowField,
+    field: ValueFacts,
     expected_type: str,
-    expected_nullability: EffectiveNullability,
+    expected_nullability: str,
 ) -> None:
     assert field.resolved_type.name == expected_type
-    assert field.nullability is expected_nullability
+    assert field.nullability == expected_nullability
 
 
-def _error_codes(semantic: SemanticResult) -> list[str]:
+def _error_codes(semantic: Analysis) -> list[str]:
     return [
         diagnostic.code
         for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
-def _errors(semantic: SemanticResult) -> list[tuple[str, str]]:
+def _errors(semantic: Analysis) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
@@ -441,20 +361,3 @@ def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
     assert captured.err == ""
     assert captured.out.endswith("\n")
     return cast(dict[str, object], json.loads(captured.out))
-
-
-def _field_refs_named(relation: RelationIR, names: set[str]) -> bool:
-    return any(ref.name in names for ref in _field_refs(relation))
-
-
-def _field_refs(value: object) -> tuple[FieldRefIR, ...]:
-    refs: list[FieldRefIR] = []
-    if isinstance(value, FieldRefIR):
-        refs.append(value)
-    if isinstance(value, tuple):
-        for item in value:
-            refs.extend(_field_refs(item))
-    elif is_dataclass(value) and not isinstance(value, type):
-        for field in fields(value):
-            refs.extend(_field_refs(getattr(value, field.name)))
-    return tuple(refs)

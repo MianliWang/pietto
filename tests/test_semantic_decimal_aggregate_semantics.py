@@ -2,18 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from pietto.ast_nodes import QueryDef, Script, TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import (
-    EffectiveNullability,
-    ResolvedType,
-    SemanticResult,
-    TypeKind,
-    ValueType,
-    analyze,
-)
-from pietto.semantic.aggregates import semantic_aggregate_result_value_type
+from _pietto_semantic_public import Checked, checked, output_types, relation
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -32,15 +21,9 @@ SOURCE_PREFIX = (
 )
 
 
-DECIMAL_VALUE_TYPE = ValueType(
-    resolved_type=ResolvedType(name="Decimal", kind=TypeKind.BUILTIN),
-    nullability=EffectiveNullability.NON_NULL,
-)
-
-
 @pytest.mark.parametrize("relation_kind", ["table", "query"])
 def test_no_group_decimal_aggregates_are_accepted(relation_kind: str) -> None:
-    script = _parse(
+    result = checked(
         SOURCE_PREFIX + f"{relation_kind} decimal_order_stats:\n"
         "    from orders\n"
         "    select:\n"
@@ -49,31 +32,21 @@ def test_no_group_decimal_aggregates_are_accepted(relation_kind: str) -> None:
         "        smallest_amount = min(amount)\n"
         "        largest_amount = max(amount)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    schema = _schema(result)
 
     assert _errors(result) == []
-    assert list(schema.fields) == [
+    assert list(schema) == [
         "total_amount",
         "average_amount",
         "smallest_amount",
         "largest_amount",
     ]
-    for item in relation.select_items:
-        assert item.alias is not None
-        _assert_field(
-            schema.fields[item.alias], "Decimal", EffectiveNullability.NULLABLE
-        )
-        _assert_field_like_value(
-            schema.fields[item.alias],
-            result.model.expression_value_types[item.expression],
-        )
+    for field in schema.values():
+        _assert_field(field, "Decimal", "nullable")
 
 
 def test_qualified_decimal_aggregate_arguments_are_accepted() -> None:
-    script = _parse(
+    result = checked(
         SOURCE_PREFIX + "table decimal_order_stats:\n"
         "    from orders\n"
         "    select:\n"
@@ -82,18 +55,15 @@ def test_qualified_decimal_aggregate_arguments_are_accepted() -> None:
         "        smallest_amount = min(orders.amount)\n"
         "        largest_amount = max(orders.amount)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    schema = _schema(result)
 
     assert _errors(result) == []
-    for field in schema.fields.values():
-        _assert_field(field, "Decimal", EffectiveNullability.NULLABLE)
+    for field in schema.values():
+        _assert_field(field, "Decimal", "nullable")
 
 
 def test_grouped_decimal_aggregate_projections_are_accepted() -> None:
-    script = _parse(
+    result = checked(
         SOURCE_PREFIX + "table decimal_order_stats_by_status:\n"
         "    from orders\n"
         "    group by:\n"
@@ -105,27 +75,24 @@ def test_grouped_decimal_aggregate_projections_are_accepted() -> None:
         "        smallest_amount = min(amount)\n"
         "        largest_amount = max(orders.amount)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    schema = _schema(result)
 
     assert _errors(result) == []
-    assert list(schema.fields) == [
+    assert list(schema) == [
         "status",
         "total_amount",
         "average_amount",
         "smallest_amount",
         "largest_amount",
     ]
-    _assert_field(schema.fields["status"], "Text", EffectiveNullability.NON_NULL)
+    _assert_field(schema["status"], "Text", "non_null")
     for name in (
         "total_amount",
         "average_amount",
         "smallest_amount",
         "largest_amount",
     ):
-        _assert_field(schema.fields[name], "Decimal", EffectiveNullability.NULLABLE)
+        _assert_field(schema[name], "Decimal", "nullable")
 
 
 @pytest.mark.parametrize(
@@ -139,13 +106,11 @@ def test_grouped_decimal_aggregate_projections_are_accepted() -> None:
 def test_decimal_aggregate_expression_arguments_remain_deferred(
     projection: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table decimal_order_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table decimal_order_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
 
     function_name = projection.split("(", maxsplit=1)[0].removeprefix("value = ")
@@ -159,19 +124,16 @@ def test_decimal_aggregate_expression_arguments_remain_deferred(
 
 
 def test_decimal_multiplication_preserves_the_decimal_scalar_type() -> None:
-    script = _parse(
+    result = checked(
         SOURCE_PREFIX + "table decimal_order_stats:\n"
         "    from orders\n"
         "    select:\n"
         "        value = amount * amount\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    field = result.model.relation_row_schemas[relation].fields["value"]
+    field = _schema(result)["value"]
 
     assert _errors(result) == []
-    _assert_field(field, "Decimal", EffectiveNullability.UNKNOWN)
+    _assert_field(field, "Decimal", "unknown")
 
 
 @pytest.mark.parametrize(
@@ -188,13 +150,11 @@ def test_existing_aggregate_expression_argument_diagnostics_remain_deferred(
     projection: str,
     function_name: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table aggregate_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
 
     assert _errors(result) == [
@@ -231,13 +191,11 @@ def test_decimal_aggregate_slice_preserves_unsupported_direct_field_types(
     actual_type: str,
     expected: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table decimal_order_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        value = {function_name}({field_name})\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table decimal_order_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        value = {function_name}({field_name})\n"
     )
 
     # A sum of a Bool field names the conditional count, a min of one the
@@ -288,27 +246,23 @@ def test_existing_decimal_aggregate_invalid_shapes_keep_existing_diagnostics(
     projection: str,
     expected: tuple[str, str],
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table decimal_order_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table decimal_order_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
 
     assert _errors(result) == [expected]
 
 
 def test_decimal_aggregate_in_invalid_context_remains_rejected() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table decimal_order_stats:\n"
-            "    from orders\n"
-            "    where sum(amount) > 0\n"
-            "    select:\n"
-            "        amount\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table decimal_order_stats:\n"
+        "    from orders\n"
+        "    where sum(amount) > 0\n"
+        "    select:\n"
+        "        amount\n"
     )
 
     assert _errors(result) == [
@@ -323,115 +277,77 @@ def test_decimal_aggregate_in_invalid_context_remains_rejected() -> None:
 def test_decimal_aggregate_missing_field_uses_unresolved_field_diagnostic_only() -> (
     None
 ):
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table decimal_order_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        value = sum(missing)\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table decimal_order_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        value = sum(missing)\n"
     )
 
     assert _errors(result) == [("PIE-S2102", "Unknown field: missing")]
 
 
 def test_projection_alias_is_not_a_decimal_aggregate_argument() -> None:
-    script = _parse(
+    result = checked(
         SOURCE_PREFIX + "table decimal_order_stats:\n"
         "    from orders\n"
         "    select:\n"
         "        subtotal = quantity + quantity\n"
         "        value = sum(subtotal)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    field = result.model.relation_row_schemas[relation].fields["value"]
 
     assert _errors(result) == [("PIE-S2102", "Unknown field: subtotal")]
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
 
 
-def test_decimal_aggregate_result_helper_returns_decimal_nullable() -> None:
-    script = _parse(
+def test_decimal_aggregate_results_read_the_decimal_argument() -> None:
+    source = (
         SOURCE_PREFIX + "table decimal_order_stats:\n"
         "    from orders\n"
         "    select:\n"
-        "        value = sum(amount)\n"
+        "        total = sum(amount)\n"
+        "        average = avg(amount)\n"
+        "        smallest = min(amount)\n"
+        "        largest = max(amount)\n"
+        "        distinct_amounts = count_distinct(amount)\n"
     )
-    relation = _relation(script)
-    result = analyze(script)
-    expression = relation.select_items[0].expression
-    argument = getattr(expression, "arguments")[0]
-    argument_type = result.model.expression_value_types[argument]
 
-    assert _errors(result) == []
-    for function_name in ("sum", "avg", "min", "max"):
-        value_type = semantic_aggregate_result_value_type(function_name, argument_type)
-        assert value_type is not None
-        _assert_field(value_type, "Decimal", EffectiveNullability.NULLABLE)
-
-
-def test_decimal_sum_avg_min_max_results_are_nullable_decimal() -> None:
-    for function_name in ("sum", "avg", "min", "max"):
-        value_type = semantic_aggregate_result_value_type(
-            function_name,
-            DECIMAL_VALUE_TYPE,
+    # Each aggregate reads the non-null Decimal field; count_distinct counts it.
+    assert [
+        (
+            aggregate["function"],
+            [_type(argument["type"]) for argument in aggregate["arguments"]],
+            _type(aggregate["result_type"]),
         )
-
-        assert value_type is not None
-        assert value_type.resolved_type.name == "Decimal"
-        assert value_type.resolved_type.kind is TypeKind.BUILTIN
-        assert value_type.nullability is EffectiveNullability.NULLABLE
-
-
-def test_count_distinct_decimal_argument_remains_authorized() -> None:
-    value_type = semantic_aggregate_result_value_type(
-        "count_distinct",
-        DECIMAL_VALUE_TYPE,
-    )
-
-    assert value_type is not None
-    assert value_type.resolved_type.name == "Int"
-    assert value_type.resolved_type.kind is TypeKind.BUILTIN
-    assert value_type.nullability is EffectiveNullability.NON_NULL
+        for aggregate in relation(source)["aggregates"]
+    ] == [
+        (function, [("Decimal", "non_null")], result)
+        for function, result in (
+            ("sum", ("Decimal", "nullable")),
+            ("avg", ("Decimal", "nullable")),
+            ("min", ("Decimal", "nullable")),
+            ("max", ("Decimal", "nullable")),
+            ("count_distinct", ("Int", "non_null")),
+        )
+    ]
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
+def _type(type_ref: dict) -> tuple[str | None, str]:
+    return type_ref["canonical_name"], type_ref["nullability"]
 
 
-def _relation(script: Script) -> TableDef | QueryDef:
-    relation = script.definitions[-1]
-    assert isinstance(relation, (TableDef, QueryDef))
-    return relation
+def _schema(result: Checked) -> dict[str, tuple[str | None, str]]:
+    return output_types(result.source)
 
 
-def _errors(result: SemanticResult) -> list[tuple[str, str]]:
+def _errors(result: Checked) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
 def _assert_field(
-    field: object,
-    expected_type: str,
-    expected_nullability: EffectiveNullability,
+    field: tuple[str | None, str], expected_type: str, expected_nullability: str
 ) -> None:
-    assert getattr(field, "resolved_type").kind is TypeKind.BUILTIN
-    assert getattr(field, "resolved_type").name == expected_type
-    assert getattr(field, "nullability") is expected_nullability
-
-
-def _assert_field_like_value(field: object, value_type: object) -> None:
-    assert (
-        getattr(field, "resolved_type").name
-        == getattr(value_type, "resolved_type").name
-    )
-    assert getattr(field, "nullability") is getattr(value_type, "nullability")
+    assert field == (expected_type, expected_nullability)

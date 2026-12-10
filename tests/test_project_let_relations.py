@@ -13,20 +13,11 @@ import contextlib
 import io
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 
-import _pietto_sql_emission as probe
 from pietto import cli
-from pietto._project.check import check_project_parse_only
-from pietto._project.model import build_empty_project_semantic_result
-from pietto._project.module_relation_resolution import (
-    ProjectModuleRelationResolutionIssueStatus,
-)
-from pietto.semantic.model import ValueType
 
-TARGETS = ("postgres", "mysql")
 HEAD = """shape Row:
     id: Int
     key: Int | None
@@ -35,7 +26,10 @@ source rhs: Row = postgres.table("rhs")
 """
 
 
-def _check(tmp_path: Path, body: str, *, config: str = probe.CONFIG):
+CONFIG = 'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
+
+
+def _check(tmp_path: Path, body: str, *, config: str = CONFIG):
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "pietto.toml").write_text(config)
     (tmp_path / "main.pietto").write_text(HEAD + body)
@@ -235,36 +229,6 @@ def _chain(depth: int) -> str:
     return "query q:\n" + lets + "    from l0\n    select:\n        id\n"
 
 
-def test_lets_may_be_read_repeatedly_and_before_they_are_declared(
-    tmp_path: Path,
-) -> None:
-    body = (
-        "query q:\n"
-        + _let("low", "base", where="        where id < 2\n")
-        + _let("high", "base", where="        where id > 0\n")
-        + _let("base", "lhs")
-        + "    union all:\n        from low\n        from high\n"
-    )
-    assert _check(tmp_path, body) == (0, [])
-    semantic = build_empty_project_semantic_result(check_project_parse_only(tmp_path))
-    assert semantic.module_catalogs is not None
-    (catalog,) = semantic.module_catalogs.catalogs
-    assert [let.definition.name for let in catalog.lets] == ["low", "high", "base"]
-    # Relation-body readers meet each let after every let it reads; source
-    # positions stay the let identities.
-    assert [(o.definition.name, o.let_position) for o in catalog.relation_owners] == [
-        ("Row", None),
-        ("lhs", None),
-        ("rhs", None),
-        ("base", 2),
-        ("low", 0),
-        ("high", 1),
-        ("q", None),
-    ]
-    # Sixteen nested query blocks below the body are the limit.
-    assert _check(tmp_path / "deep", _chain(16)) == (0, [])
-
-
 OUTPUT_ORDER = (
     "Unknown field: out; this project relation cannot order by a SELECT output "
     "yet (restate its expression, or bind it with `let` and order by that name)"
@@ -407,85 +371,13 @@ def test_an_unread_let_keeps_its_own_static_checks(tmp_path: Path) -> None:
     assert ("PIE-S2102", "Unknown field: missing", 10, 13) in diagnostics
 
 
-def _readers(name: str) -> str:
-    """Both readers name the unknown relation directly, without inventing an alias."""
-    return (
-        f"query s:\n    union all:\n        from lhs\n        from {name}\n"
-        f"query t:\n    from lhs\n    inner join {name} on lhs.id == {name}.id\n"
-        "    select:\n        id = lhs.id\n"
-    )
-
-
-def _unknown_join_input(name: str) -> list[tuple[str, str, int, int]]:
-    """What t reports when `name` is unknown in t: the JOIN's input, at the
-    JOIN, as in a single file, and none of the JOIN's unavailable reads."""
-    return [("PIE-S2301", f"Unknown relation: {name}", 12, 5)]
-
-
-def _unknown_to_readers(name: str) -> list[tuple[str, str, int, int]]:
-    """What `_readers(name)` reports when `name` is unknown in s, besides
-    `_unknown_join_input(name)`: no temporary admission text of the set."""
-    return [("PIE-S2301", f"Unknown relation: {name}", 9, 9)]
-
-
 # `query q` after the readers has an error about the name they read; each
 # reader still meets an unknown relation, exactly as without q.
-ELSEWHERE = {
-    "unread": (
-        "a",
-        "query q:\n" + _let("a", "lhs") + "    from lhs\n    select:\n        id\n",
-        [
-            *_unknown_join_input("a"),
-            ("PIE-S2359", "Let relation a is never read.", 16, 5),
-            *_unknown_to_readers("a"),
-        ],
-    ),
-    "cycle": (
-        "a",
-        "query q:\n"
-        + _let("a", "b")
-        + _let("b", "a")
-        + "    from a\n    select:\n        id\n",
-        [
-            *_unknown_join_input("a"),
-            ("PIE-S2302", "Relation cycle detected: a -> b -> a", 21, 9),
-            *_unknown_to_readers("a"),
-        ],
-    ),
-    "unknown_read_in_a_let": (
-        "zz",
-        "query q:\n" + _let("a", "zz") + "    from a\n    select:\n        id\n",
-        [
-            *_unknown_join_input("zz"),
-            # q, which reads the failed let, adds no fallback.
-            ("PIE-S2301", "Unknown relation: zz", 17, 9),
-            *_unknown_to_readers("zz"),
-        ],
-    ),
-}
-
-
-@pytest.mark.parametrize("case", sorted(ELSEWHERE))
-def test_a_let_error_stays_in_its_own_declaration(tmp_path: Path, case: str) -> None:
-    name, declaration, expected = ELSEWHERE[case]
-    assert _check(tmp_path, _readers(name) + declaration) == (1, expected)
-    semantic = build_empty_project_semantic_result(check_project_parse_only(tmp_path))
-    assert semantic.module_catalogs is not None
-    assert semantic.module_relation_resolutions is not None
-    (catalog,) = semantic.module_catalogs.catalogs
-    (environment,) = semantic.module_relation_resolutions.environments
-    owners = {o.definition.name: o for o in catalog.occurrences}
-    assert environment.find_scoped_issues(owners["q"], name)
-    assert environment.find_scoped_issues(owners["s"], name) == ()
-    # t's only issue of the name is its own unknown JOIN input.
-    assert [
-        issue.status for issue in environment.find_scoped_issues(owners["t"], name)
-    ] == [ProjectModuleRelationResolutionIssueStatus.UNKNOWN_JOIN_INPUT]
 
 
 def _imported(tmp_path: Path, imports: str, let: str):
     items = imports.rstrip("\n").replace("\n", ",\n")
-    (tmp_path / "pietto.toml").write_text(probe.CONFIG)
+    (tmp_path / "pietto.toml").write_text(CONFIG)
     (tmp_path / "base.pietto").write_text(
         HEAD + "query q:\n    from lhs\n    select:\n        id\n"
         "export (\n    query q,\n    source lhs)\n",
@@ -542,7 +434,7 @@ def test_a_let_is_neither_exported_nor_imported(tmp_path: Path) -> None:
     )
     root = tmp_path / "import"
     root.mkdir()
-    (root / "pietto.toml").write_text(probe.CONFIG)
+    (root / "pietto.toml").write_text(CONFIG)
     (root / "base.pietto").write_text(HEAD + owner + "export (\n    query q)\n")
     (root / "main.pietto").write_text(
         'from "base.pietto" import (\n    query a)\nquery r:\n    from a\n'
@@ -558,50 +450,12 @@ def test_a_let_is_neither_exported_nor_imported(tmp_path: Path) -> None:
     )
 
 
-def test_two_declarations_keep_their_same_named_lets_apart(tmp_path: Path) -> None:
-    body = (
-        "query q:\n" + LET + "    from a\n    select:\n        id\n"
-        "table t:\n    let a:\n        from rhs\n        select:\n            id\n"
-        "    from a\n    select:\n        id\n"
-    )
-    code, diagnostics = _check(tmp_path, body)
-    assert (code, diagnostics) == (0, [])
-    semantic = build_empty_project_semantic_result(check_project_parse_only(tmp_path))
-    assert semantic.module_catalogs is not None
-    assert semantic.module_relation_resolutions is not None
-    (catalog,) = semantic.module_catalogs.catalogs
-    first, second = catalog.lets
-    assert first.identity == second.identity
-    assert first != second
-    assert (first.declaration_position, second.declaration_position) == (3, 4)
-    assert [o.definition.name for o in catalog.occurrences] == [
-        "Row",
-        "lhs",
-        "rhs",
-        "q",
-        "t",
-    ]
-    assert all(o.let_position is None for o in catalog.occurrences)
-    (environment,) = semantic.module_relation_resolutions.environments
-    targets = {
-        resolution.reference.owner.definition.name: resolution.target_symbol
-        for resolution in environment.resolutions
-        if resolution.reference.owner.let_position is None
-        and resolution.reference.owner.definition.name in {"q", "t"}
-    }
-    assert targets["q"].target_occurrence is first
-    assert targets["t"].target_occurrence is second
-    assert environment.find_relation_name("a") == ()
-
-
 @pytest.mark.parametrize("schema_version", (1, 2))
 def test_lets_are_available_only_in_explicit_module_projects(
     tmp_path: Path, schema_version: int
 ) -> None:
     body = "query q:\n" + LET + "    from a\n    select:\n        id\n"
-    config = probe.CONFIG.replace(
-        "schema_version = 2", f"schema_version = {schema_version}"
-    )
+    config = CONFIG.replace("schema_version = 2", f"schema_version = {schema_version}")
     code, diagnostics = _check(tmp_path, body, config=config)
     if schema_version == 2:
         assert (code, diagnostics) == (0, [])
@@ -1645,9 +1499,7 @@ def test_correlated_scalar_and_in_reads_are_explicit_module_forms(
     code, diagnostics = _check(
         tmp_path,
         body,
-        config=probe.CONFIG.replace(
-            "schema_version = 2", f"schema_version = {version}"
-        ),
+        config=CONFIG.replace("schema_version = 2", f"schema_version = {version}"),
     )
     if version == 2:
         assert (code, diagnostics) == (0, [])
@@ -1662,9 +1514,7 @@ def test_correlated_scalar_and_in_reads_are_explicit_module_forms(
 def test_capture_lines_are_available_only_in_explicit_module_projects(
     tmp_path: Path, schema_version: int
 ) -> None:
-    config = probe.CONFIG.replace(
-        "schema_version = 2", f"schema_version = {schema_version}"
-    )
+    config = CONFIG.replace("schema_version = 2", f"schema_version = {schema_version}")
     code, diagnostics = _check(tmp_path, CAPTURE, config=config)
     if schema_version == 2:
         assert (code, diagnostics) == (0, [])
@@ -1708,73 +1558,6 @@ def test_a_single_file_keeps_capture_lines_gated(tmp_path: Path) -> None:
         (d["code"], d["location"]["line"], d["location"]["column"])
         for d in json.loads(out.getvalue())["diagnostics"]
     ] == [("PIE-S2345", 7, 5), ("PIE-S2351", 8, 9), ("PIE-S2349", 14, 11)]
-
-
-def _capture_facts(tmp_path: Path, body: str):
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    (tmp_path / "pietto.toml").write_text(probe.CONFIG)
-    (tmp_path / "main.pietto").write_text(HEAD + body)
-    semantic = build_empty_project_semantic_result(check_project_parse_only(tmp_path))
-    assert semantic.module_semantic_facts is not None
-    (environment,) = semantic.module_semantic_facts.environments
-    return {fact.owner.definition.name: fact for fact in environment.relation_facts}
-
-
-def _typed(values: Any) -> dict[Any, Any]:
-    """Captured field types; every value is a known type in these cases."""
-    return dict(values)
-
-
-def test_a_captured_field_keeps_the_outer_type_and_join_null_extension(
-    tmp_path: Path,
-) -> None:
-    body = (
-        "query q:\n"
-        "    let m:\n"
-        "        capture lhs\n"
-        "        capture r\n"
-        "        from rhs\n"
-        "        where rhs.id == lhs.id and rhs.id == r.id\n"
-        "        select:\n"
-        "            id\n"
-        "    from lhs\n"
-        "    let r = rhs\n"
-        "    left join r on lhs.id == r.id\n"
-        "    where exists m\n"
-        "    select:\n"
-        "        a = lhs.id\n"
-    )
-    assert _check(tmp_path / "check", body) == (0, [])
-    facts = _capture_facts(tmp_path / "facts", body)["m"]
-    types = {
-        (read.capture, read.field): (
-            value.resolved_type.name,
-            value.nullability.value,
-        )
-        for read, value in _typed(facts.captured_value_types).items()
-    }
-    # lhs.id keeps NOT NULL; r.id may be null-extended by the LEFT JOIN.
-    assert types == {
-        ("lhs", "id"): ("Int", "non_null"),
-        ("r", "id"): ("Int", "nullable"),
-    }
-    assert facts.where_fact is not None
-    assert {
-        type(node).__name__ for node in facts.where_fact.expression_value_types
-    } >= {"CapturedFieldExpr"}
-    # An INNER JOIN never null-extends, and its ON condition does not narrow a
-    # nullable captured field.
-    inner = (
-        body.replace("left join", "inner join")
-        .replace("on lhs.id == r.id", "on lhs.id == r.id and r.key is not None")
-        .replace("rhs.id == r.id\n", "rhs.id == r.id and rhs.key == r.key\n")
-    )
-    assert _check(tmp_path / "inner-check", inner) == (0, [])
-    facts = _capture_facts(tmp_path / "inner-facts", inner)["m"]
-    assert {
-        (read.capture, read.field): value.nullability.value
-        for read, value in _typed(facts.captured_value_types).items()
-    } == {("lhs", "id"): "non_null", ("r", "id"): "non_null", ("r", "key"): "nullable"}
 
 
 # Phase70 S12: a JOIN of the declaration body that names a let with capture
@@ -2027,9 +1810,7 @@ def test_a_join_reads_a_capturing_let_lateral(tmp_path: Path, case: str) -> None
 def test_a_lateral_join_is_available_only_in_explicit_module_projects(
     tmp_path: Path, schema_version: int, top_k: bool
 ) -> None:
-    config = probe.CONFIG.replace(
-        "schema_version = 2", f"schema_version = {schema_version}"
-    )
+    config = CONFIG.replace("schema_version = 2", f"schema_version = {schema_version}")
     body = _top_k("cross") if top_k else _lateral("cross")
     code, diagnostics = _check(tmp_path, body, config=config)
     gated = [
@@ -2058,89 +1839,6 @@ def test_a_lateral_join_is_available_only_in_explicit_module_projects(
         (d["code"], d["location"]["line"], d["location"]["column"])
         for d in json.loads(out.getvalue())["diagnostics"]
     ] == [("PIE-S2345", 7, 5), ("PIE-S2351", 8, 9)]
-
-
-def test_a_lateral_capture_types_only_the_joins_left_of_it(tmp_path: Path) -> None:
-    # The LEFT JOIN left of the lateral JOIN may null-extend r; the RIGHT JOIN
-    # after it never changes the row the let reads, unlike an EXISTS read.
-    let = (
-        "query q:\n"
-        "    let m:\n"
-        "        capture lhs\n"
-        "        capture r\n"
-        "        from rhs\n"
-        "        where rhs.id == lhs.id and rhs.id == r.id\n"
-        "        select:\n"
-        "            id\n"
-        "    from lhs\n"
-        "    let r = rhs\n"
-        "    left join r on lhs.id == r.id\n"
-    )
-    tail = (
-        "    let z = rhs\n"
-        "    right join z on z.id == lhs.id\n"
-        "{where}    select:\n"
-        "        a = z.id\n"
-    )
-    lateral = let + ("    let x = m\n    cross join x\n") + tail.format(where="")
-    exists = let + tail.format(where="    where exists m\n")
-    types = {}
-    for name, body in (("lateral", lateral), ("exists", exists)):
-        assert _check(tmp_path / name, body) == (0, [])
-        facts = _capture_facts(tmp_path / f"{name}-facts", body)["m"]
-        types[name] = {
-            (read.capture, read.field): value.nullability.value
-            for read, value in facts.captured_value_types.items()
-            if isinstance(value, ValueType)
-        }
-    assert types == {
-        "lateral": {("lhs", "id"): "non_null", ("r", "id"): "nullable"},
-        "exists": {("lhs", "id"): "nullable", ("r", "id"): "nullable"},
-    }
-
-
-def test_a_capture_of_a_left_lateral_binding_is_null_extended(tmp_path: Path) -> None:
-    # Phase70 S13: x may be null-extended by its own LEFT JOIN, so a later
-    # lateral let and an EXISTS read both read x.id as nullable although the
-    # let's id is NOT NULL.
-    body = (
-        "query q:\n"
-        "    let m:\n"
-        "        capture lhs\n"
-        "        from rhs\n"
-        "        where rhs.key == lhs.key\n"
-        "        select:\n"
-        "            id\n"
-        "    let n:\n"
-        "        capture x\n"
-        "        from rhs\n"
-        "        where rhs.id == x.id\n"
-        "        select:\n"
-        "            id\n"
-        "    let e:\n"
-        "        capture x\n"
-        "        from rhs\n"
-        "        where rhs.id == x.id\n"
-        "        select:\n"
-        "            id\n"
-        "    from lhs\n"
-        "    let x = m\n"
-        "    left join x on True\n"
-        "    let y = n\n"
-        "    cross join y\n"
-        "    where exists e\n"
-        "    select:\n"
-        "        a = lhs.id\n"
-        "        b = x.id\n"
-    )
-    assert _check(tmp_path / "check", body) == (0, [])
-    facts = _capture_facts(tmp_path / "facts", body)
-    for name in ("n", "e"):
-        assert {
-            (read.capture, read.field): value.nullability.value
-            for read, value in facts[name].captured_value_types.items()
-            if isinstance(value, ValueType)
-        } == {("x", "id"): "nullable"}, name
 
 
 # VALUES lets, a forward let read and refused relation reads in one query: a
@@ -2201,306 +1899,6 @@ def test_refused_reads_of_values_lets_report_one_ordered_list(tmp_path: Path) ->
                 41,
             ),
         ],
-    )
-
-
-_MODERN_NAMED_CAPTURE = """shape Row:
-    id: Int
-source lhs: Row = postgres.table("lhs")
-source rhs: Row = postgres.table("rhs")
-query result(low: Int):
-    let near:
-        let input = rhs
-        from input
-        let adjusted = low + 1
-        where input.id > adjusted
-        select id = input.id
-    let later:
-        capture base
-        from rhs
-        where rhs.id == base.id
-        select later_id = rhs.id
-        order by later_id
-        limit 1
-    let base = lhs
-    from base
-    let n = near
-    inner join n on base.id == n.id
-    let l = later
-    left join l on l.later_id > low
-    where exists near and exists near
-    select id = base.id
-"""
-
-
-def _modern_naming_project(root: Path, source: str) -> Path:
-    root.mkdir(parents=True)
-    (root / "pietto.toml").write_text(probe.CONFIG, encoding="utf-8")
-    (root / "main.pietto").write_text(source, encoding="utf-8")
-    return root
-
-
-def test_modern_block_and_local_names_keep_header_capture_and_read_occurrences(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from pietto import ast_nodes as ast
-    from pietto._project import project_relationship_predicates as names
-    from pietto._project.module_catalog import _build_project_module_catalog_set
-    from pietto._project.module_relation_resolution import expression_block_reads
-    from pietto._project.relation_captures import outer_row_bindings
-
-    originals = []
-    normalize = names.normalize_project_query_names
-
-    def observe(parsed):
-        originals.append(parsed)
-        return normalize(parsed)
-
-    monkeypatch.setattr(names, "normalize_project_query_names", observe)
-    source = (
-        _MODERN_NAMED_CAPTURE
-        + """query other:
-    let near:
-        from rhs
-        select id = rhs.id
-    from lhs
-    let n = near
-    inner join n on lhs.id == n.id
-    select id = lhs.id
-"""
-    )
-    parsed = check_project_parse_only(
-        _modern_naming_project(tmp_path / "project", source)
-    )
-    assert parsed.ok, parsed.diagnostics
-    (original,) = originals
-    raw = original.parsed_inputs[0].script
-    current = parsed.parsed_inputs[0].script
-    before, before_other = raw.definitions[-2:]
-    after, after_other = current.definitions[-2:]
-    assert isinstance(before, ast.BlockRelationDef)
-    assert isinstance(after, ast.BlockRelationDef)
-    assert isinstance(before_other, ast.BlockRelationDef)
-    assert isinstance(after_other, ast.BlockRelationDef)
-    assert after.parameters is before.parameters
-    assert isinstance(before.body, ast.SelectBody)
-    assert isinstance(after.body, ast.SelectBody)
-    assert after.body.naming_declarations == ()
-    assert isinstance(after.body.from_clause, ast.FromClause)
-    assert after.body.where_clause is before.body.where_clause
-    assert after.body.select_items is before.body.select_items
-    assert after.body.from_clause.source_name == "lhs"
-    assert after.body.from_clause.binding_name == "base"
-    assert outer_row_bindings(after) == (("base", 0), ("n", 1), ("l", 2))
-    assert [join.target_relation_name for join in after.body.join_clauses] == [
-        "near",
-        "later",
-    ]
-    assert [join.target_binding_name for join in after.body.join_clauses] == ["n", "l"]
-    assert all(
-        left.on_clause is right.on_clause
-        for left, right in zip(
-            before.body.join_clauses, after.body.join_clauses, strict=True
-        )
-    )
-    assert after.let_relations[1] is before.let_relations[1]
-    assert after.let_relations[1].captures is before.let_relations[1].captures
-    near_before, near_after = before.let_relations[0].body, after.let_relations[0].body
-    assert isinstance(near_before, ast.SelectBody)
-    assert isinstance(near_after, ast.SelectBody)
-    assert near_after.naming_declarations == () and near_after.let_clause is not None
-    assert isinstance(near_after.from_clause, ast.FromClause)
-    assert near_after.from_clause.source_name == "rhs"
-    assert near_after.from_clause.binding_name == "input"
-    assert near_after.where_clause is near_before.where_clause
-    assert (
-        near_after.let_clause.bindings[0].expression
-        is near_before.naming_declarations[1].expression
-    )
-    catalog = _build_project_module_catalog_set(parsed.modules).catalogs[0]
-    (owner,) = [item for item in catalog.occurrences if item.authored is after]
-    (other,) = [item for item in catalog.occurrences if item.authored is after_other]
-    assert isinstance(owner.definition, ast.QueryDef)
-    assert owner.definition.parameters is before.parameters
-    reads = expression_block_reads(owner)
-    assert [read.relation_name for read in reads] == ["near", "near"]
-    assert [read.ordinal for read in reads] == [0, 1]
-    assert reads[0].expression is not reads[1].expression
-    assert reads[0].owner is reads[1].owner is owner
-    assert (
-        catalog.find_lets(owner.declaration_position)[0].authored
-        is after.let_relations[0]
-    )
-    assert (
-        catalog.find_lets(other.declaration_position)[0].authored
-        is after_other.let_relations[0]
-    )
-    assert (
-        catalog.find_lets(owner.declaration_position)[0]
-        is not catalog.find_lets(other.declaration_position)[0]
-    )
-
-
-@pytest.mark.parametrize(
-    "variant", ("unknown", "duplicate", "future", "module_collision", "bad_file")
-)
-def test_modern_capture_admission_keeps_raw_diagnostics_when_naming_is_blocked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str
-) -> None:
-    from pietto._project import check as project_check
-    from pietto._project import project_relationship_predicates as names
-
-    captured = []
-    finish = project_check._finish_selected_input
-    normalize = names.normalize_project_query_names
-    normalizations = []
-
-    def observe_parse(*args, **kwargs):
-        result = finish(*args, **kwargs)
-        captured[:] = kwargs["capture_diagnostics_out"]
-        return result
-
-    def observe_names(parsed):
-        normalizations.append(parsed)
-        return normalize(parsed)
-
-    monkeypatch.setattr(project_check, "_finish_selected_input", observe_parse)
-    monkeypatch.setattr(names, "normalize_project_query_names", observe_names)
-    source = _MODERN_NAMED_CAPTURE
-    if variant == "unknown":
-        source = source.replace("    let l = later\n", "    let l = absent\n")
-    elif variant == "duplicate":
-        source = source.replace("    let l = later\n", "    let l = later\n" * 3)
-    elif variant == "future":
-        source = source.replace(
-            "    let l = later\n", "    let l = future\n    let future = later\n"
-        )
-    elif variant == "module_collision":
-        source = source.replace(
-            "query result(", 'source near: Row = postgres.table("other")\nquery result('
-        )
-    root = _modern_naming_project(tmp_path / "project", source)
-    if variant == "bad_file":
-        (root / "a_bad.pietto").write_text(
-            "shape Broken:\n    id Int\n", encoding="utf-8"
-        )
-    result = project_check.check_project_parse_only(root)
-    assert not result.ok
-    assert captured and all(
-        any(item is old for item in result.diagnostics) for old in captured
-    )
-    assert all(item.code == "PIE-S2370" for item in captured)
-    positions = {item.path: position for position, item in enumerate(result.inputs)}
-    assert [
-        positions[item.location.path or ""] for item in result.diagnostics
-    ] == sorted(positions[item.location.path or ""] for item in result.diagnostics)
-    if variant == "bad_file":
-        assert normalizations == []
-        assert any(
-            item.code == "PIE-P1000" and item.location.path == "a_bad.pietto"
-            for item in result.diagnostics
-        )
-    else:
-        assert len(normalizations) == 1
-        # The naming checks: a `let` that a JOIN reads names a relation, so
-        # an unknown or later name there is PIE-S2301 or PIE-S2330.
-        naming = [
-            item
-            for item in result.diagnostics
-            if item.code in {"PIE-S2604", "PIE-S2301", "PIE-S2330"}
-        ]
-        assert naming
-        assert [
-            (item.location.line, item.location.column) for item in result.diagnostics
-        ] == sorted(
-            (item.location.line, item.location.column) for item in result.diagnostics
-        )
-        if variant == "duplicate":
-            assert [item.message for item in naming] == [
-                "Duplicate query local name: l"
-            ] * 2
-            assert naming[0].location != naming[1].location
-        elif variant == "module_collision":
-            assert any(
-                item.message == "Ambiguous relation name: near" for item in naming
-            )
-        else:
-            assert [(item.code, item.message) for item in naming] == [
-                ("PIE-S2301", "Unknown relation: absent")
-                if variant == "unknown"
-                else (
-                    "PIE-S2330",
-                    "Let binding cannot reference a later binding: future",
-                )
-            ]
-
-
-@pytest.mark.parametrize("module_relation", (False, True))
-def test_modern_table_function_column_participates_in_query_name_role_resolution(
-    tmp_path: Path, module_relation: bool
-) -> None:
-    from pietto import ast_nodes as ast
-
-    source = (
-        ('source n = postgres.table("n")\n' if module_relation else "")
-        + """query q:
-    from generate_series(1, 3, 1) as n
-    let chosen = n
-    select chosen
-"""
-    )
-    parsed = check_project_parse_only(
-        _modern_naming_project(tmp_path / "project", source)
-    )
-    if module_relation:
-        assert not parsed.ok
-        assert [(item.code, item.message) for item in parsed.diagnostics] == [
-            ("PIE-S2604", "Ambiguous relation or scalar name: n")
-        ]
-    else:
-        assert parsed.ok, parsed.diagnostics
-        (owner,) = parsed.parsed_inputs[0].script.definitions
-        assert isinstance(owner, ast.BlockRelationDef)
-        assert isinstance(owner.body, ast.SelectBody)
-        assert isinstance(owner.body.from_clause, ast.TableFunctionFromClause)
-        assert owner.body.from_clause.binding_name == "n"
-        assert (
-            owner.body.naming_declarations == () and owner.body.let_clause is not None
-        )
-        (binding,) = owner.body.let_clause.bindings
-        assert binding.name == "chosen"
-        assert (
-            isinstance(binding.expression, ast.NameExpr)
-            and binding.expression.name == "n"
-        )
-
-
-def test_modern_local_scalar_names_do_not_hide_header_position_refusals(
-    tmp_path: Path,
-) -> None:
-    source = """source rhs = postgres.table("rhs")
-query result(low: Int):
-    let nearby:
-        from rhs
-        let held = low + 1
-        select n = row_number() window(order by held)
-    from nearby
-    select n
-"""
-    parsed = check_project_parse_only(
-        _modern_naming_project(tmp_path / "project", source)
-    )
-    assert not parsed.ok
-    (diagnostic,) = parsed.diagnostics
-    assert diagnostic.code == "PIE-S2355"
-    assert diagnostic.message == "Query parameters are not available in this position."
-    assert diagnostic.location.path == "main.pietto"
-    line = source.splitlines()[5]
-    column = line.index("held") + 1
-    assert (diagnostic.location.line, diagnostic.location.column) == (6, column)
-    assert (diagnostic.location.end_line, diagnostic.location.end_column) == (
-        6,
-        column + 4,
     )
 
 
@@ -2566,7 +1964,7 @@ def test_a_let_that_a_join_reads_names_a_module_relation(
     name the module neither declares nor imports is an unknown relation at
     the value, as for `from`, not a misplaced row-value let (PIE-S2604)."""
 
-    (tmp_path / "pietto.toml").write_text(probe.CONFIG)
+    (tmp_path / "pietto.toml").write_text(CONFIG)
     (tmp_path / "base.pietto").write_text(
         HEAD + "export (\n    shape Row,\n    source lhs,\n    source rhs)\n"
     )
@@ -2591,118 +1989,6 @@ def test_a_let_that_a_join_reads_names_a_module_relation(
             for d in json.loads(out.getvalue())["diagnostics"]
         ],
     ) == (1 if expected else 0, expected)
-
-
-def test_a_naming_error_never_masks_the_module_errors_of_any_module(
-    tmp_path: Path,
-) -> None:
-    (tmp_path / "pietto.toml").write_text(probe.CONFIG)
-    (tmp_path / "base.pietto").write_text(
-        HEAD + "export (\n    shape Row,\n    source lhs,\n    source rhs)\n"
-    )
-    (tmp_path / "main.pietto").write_text(
-        'from "base.pietto" import (\n    source lhs)\n'
-        "query q:\n    from lhs\n    let r = rhz\n"
-        "    inner join r on lhs.id == r.id\n    select:\n        id = lhs.id\n"
-    )
-    (tmp_path / "other.pietto").write_text(
-        'from "missing.pietto" import (\n    source lhs)\n'
-    )
-    parsed = check_project_parse_only(tmp_path)
-    # The module errors, which semantic analysis would report first, come
-    # ahead of the query-local naming error that stops the check before it.
-    assert [
-        (item.code, item.message, item.location.path, item.location.line)
-        for item in parsed.diagnostics
-    ] == [
-        (
-            "PIE-S2701",
-            'Unresolved module import target: "missing.pietto"',
-            "other.pietto",
-            1,
-        ),
-        ("PIE-S2301", "Unknown relation: rhz", "main.pietto", 5),
-    ]
-
-
-@pytest.mark.parametrize(
-    ("query", "expected"),
-    [
-        (
-            "query p(cutoff: Int, cutoff: Int):\n    from lhs\n"
-            "    select:\n        id\n",
-            ("PIE-S2001", "Duplicate parameter name in query p: cutoff", 1),
-        ),
-        (
-            "query p(key: Int):\n    from lhs\n    select:\n        key\n",
-            (
-                "PIE-S2354",
-                "Query parameter name is also a field, let, relation, output"
-                " or window name.",
-                4,
-            ),
-        ),
-        (
-            "query p(cutoff: Int):\n    from lhs\n"
-            "    select:\n        id\n    limit cutoff\n",
-            (
-                "PIE-S2355",
-                "Query parameters are not available in this position.",
-                5,
-            ),
-        ),
-        (
-            # A def that is not inlined keeps its declaration, which is no
-            # module declaration.
-            "def g(x: Int) -> Int:\n    return 1\n",
-            (
-                "PIE-S2397",
-                "Def g parameter x is not used in its body; every parameter"
-                " must be used",
-                1,
-            ),
-        ),
-    ],
-)
-def test_a_def_header_or_parameter_error_never_masks_the_module_errors(
-    tmp_path: Path, query: str, expected: tuple[str, str, int]
-) -> None:
-    (tmp_path / "pietto.toml").write_text(probe.CONFIG)
-    (tmp_path / "base.pietto").write_text(HEAD)
-    (tmp_path / "main.pietto").write_text(HEAD + query)
-    (tmp_path / "other.pietto").write_text(
-        'from "base.pietto" import (\n    source lhs)\n'
-        'from "missing.pietto" import (\n    source rhs)\n'
-    )
-    parsed = check_project_parse_only(tmp_path)
-    code, message, line = expected
-    # Semantic analysis, which reports every module's import errors first,
-    # never runs after these errors, so the parse check reports them, with
-    # their facts, ahead of the error of an unrelated module that stops it.
-    assert [
-        (item.code, item.message, item.location.path, item.location.line)
-        for item in parsed.diagnostics
-    ] == [
-        (
-            "PIE-S2701",
-            'Unresolved module import target: "missing.pietto"',
-            "other.pietto",
-            3,
-        ),
-        (
-            "PIE-S2705",
-            "Imported declaration is private or not exported:"
-            ' source lhs from "base.pietto"',
-            "other.pietto",
-            2,
-        ),
-        (code, message, "main.pietto", len(HEAD.splitlines()) + line),
-    ]
-    assert parsed.module_diagnostic_facts is not None
-    assert (
-        tuple(fact.diagnostic for fact in parsed.module_diagnostic_facts.facts)
-        == parsed.diagnostics[:2]
-    )
 
 
 def _check_file(

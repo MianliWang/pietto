@@ -17483,6 +17483,37 @@ def build_case(
     )
 
 
+def compile_case(directory, source, contract, policy="preserve_literals"):
+    """build_case's public twin: the same project files and the contract beside
+    them, compiled by `pietto.compiler.compile_sql` for the definition named
+    `result`; returns (None, the emission document's bytes)."""
+    from pietto.compiler import compile_sql
+
+    text = contract if type(contract) is str else contract.decode()
+    files = source_files(source)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "pietto.toml").write_text(CONFIG)
+    for name, content in sorted(files.items()):
+        if Path(name).name != name or not name.endswith(".pietto"):
+            raise ValueError("closed fixture module path required")
+        (directory / name).write_text(content, encoding="utf-8", newline="\n")
+    (directory / "contract.json").write_text(text, encoding="utf-8", newline="\n")
+    (kind,) = re.findall(r"^(table|query) result\b", files["main.pietto"], re.M)
+    emission = compile_sql(
+        directory,
+        module="main.pietto",
+        kind=kind,
+        name="result",
+        dialect=json.loads(text)["target"]["family"],
+        emission_contract="contract.json",
+        literal_policy={
+            "preserve_literals": "preserve",
+            "bind_safe_literals": "bind-safe",
+        }[policy],
+    )
+    return None, emission.document
+
+
 def installed_origins():
     """Wheel-relative origins of every pietto module this child actually loaded."""
     origins = {}

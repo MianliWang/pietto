@@ -398,12 +398,14 @@ def test_installed_check_resolves_the_wheel_url_that_uv_records(
 
 
 def test_installed_lsp_smoke_requires_the_exact_round_trip(tmp_path: Path) -> None:
+    import importlib.metadata
+
     def round_trip(program: str) -> None:
         smoke._smoke_installed_lsp(
             (sys.executable, "-c", program),
             scratch_dir=tmp_path,
             environment=smoke._clean_environment(),
-            version=cli._package_version(),
+            version=importlib.metadata.version("pietto"),
         )
 
     round_trip("import sys; from pietto.cli import main; sys.exit(main(sys.argv[1:]))")

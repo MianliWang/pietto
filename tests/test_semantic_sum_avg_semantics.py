@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import pytest
 
-from pietto.ast_nodes import QueryDef, Script, TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import EffectiveNullability, SemanticResult, TypeKind, analyze
+import _pietto_cli_public as cli
+
+NULLABLE_FLOAT = ("Float", "nullable")
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -19,9 +21,10 @@ SOURCE_PREFIX = (
 
 @pytest.mark.parametrize("relation_kind", ["table", "query"])
 def test_direct_aliased_sum_avg_projections_are_semantically_accepted(
-    relation_kind: str,
+    tmp_path: Path, relation_kind: str
 ) -> None:
-    script = _parse(
+    relation = _relation(
+        tmp_path,
         SOURCE_PREFIX + f"{relation_kind} paid_order_stats:\n"
         "    from orders\n"
         '    where status == "paid"\n'
@@ -30,56 +33,38 @@ def test_direct_aliased_sum_avg_projections_are_semantically_accepted(
         "        revenue = sum(amount)\n"
         "        score_total = sum(score)\n"
         "        average_amount = avg(amount)\n"
-        "        average_score = avg(score)\n"
+        "        average_score = avg(score)\n",
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
-
-    assert _errors(result) == []
-    assert list(schema.fields) == [
-        "total",
-        "revenue",
-        "score_total",
-        "average_amount",
-        "average_score",
+    assert list(_fields(relation).items()) == [
+        ("total", ("Int", "non_null")),
+        ("revenue", ("Int", "nullable")),
+        ("score_total", NULLABLE_FLOAT),
+        ("average_amount", NULLABLE_FLOAT),
+        ("average_score", NULLABLE_FLOAT),
     ]
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NON_NULL)
-    _assert_field(schema.fields["revenue"], "Int", EffectiveNullability.NULLABLE)
-    _assert_field(schema.fields["score_total"], "Float", EffectiveNullability.NULLABLE)
-    _assert_field(
-        schema.fields["average_amount"],
-        "Float",
-        EffectiveNullability.NULLABLE,
-    )
-    _assert_field(
-        schema.fields["average_score"],
-        "Float",
-        EffectiveNullability.NULLABLE,
-    )
-
-    for item in relation.select_items:
-        value_type = result.model.expression_value_types[item.expression]
-        _assert_field_like_value(schema.fields[item.alias or ""], value_type)
+    assert {
+        item["name"]: (item["type"]["canonical_name"], item["type"]["nullability"])
+        for item in relation["projections"]
+    } == _fields(relation)
 
 
-def test_qualified_sum_avg_field_arguments_are_semantically_accepted() -> None:
-    script = _parse(
+def test_qualified_sum_avg_field_arguments_are_semantically_accepted(
+    tmp_path: Path,
+) -> None:
+    relation = _relation(
+        tmp_path,
         SOURCE_PREFIX + "table paid_order_stats:\n"
         "    from orders\n"
         "    select:\n"
         "        revenue = sum(orders.amount)\n"
-        "        average = avg(orders.score)\n"
+        "        average = avg(orders.score)\n",
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
-
-    assert _errors(result) == []
-    _assert_field(schema.fields["revenue"], "Int", EffectiveNullability.NULLABLE)
-    _assert_field(schema.fields["average"], "Float", EffectiveNullability.NULLABLE)
+    assert _fields(relation) == {
+        "revenue": ("Int", "nullable"),
+        "average": NULLABLE_FLOAT,
+    }
 
 
 @pytest.mark.parametrize(
@@ -248,12 +233,9 @@ def test_qualified_sum_avg_field_arguments_are_semantically_accepted() -> None:
     ],
 )
 def test_sum_avg_aggregate_diagnostics(
-    source: str,
-    expected: tuple[str, str],
+    tmp_path: Path, source: str, expected: tuple[str, str]
 ) -> None:
-    result = analyze(_parse(source))
-
-    assert _errors(result) == [expected]
+    assert _errors(tmp_path, source) == [expected]
 
 
 @pytest.mark.parametrize(
@@ -265,58 +247,49 @@ def test_sum_avg_aggregate_diagnostics(
     ],
 )
 def test_invalid_sum_avg_projection_aliases_keep_unknown_schema(
-    projection: str,
+    tmp_path: Path, projection: str
 ) -> None:
-    script = _parse(
+    source = (
         SOURCE_PREFIX + "table paid_order_stats:\n"
         "    from orders\n"
         "    select:\n"
         f"        {projection}\n"
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    field = result.model.relation_row_schemas[relation].fields["revenue"]
-
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
+    assert _errors(tmp_path, source)
+    assert _metadata(tmp_path, source) is None
 
 
-def test_mixed_sum_projection_does_not_publish_precise_sum_schema() -> None:
-    script = _parse(
+def test_mixed_sum_projection_does_not_publish_precise_sum_schema(
+    tmp_path: Path,
+) -> None:
+    source = (
         SOURCE_PREFIX + "table paid_order_stats:\n"
         "    from orders\n"
         "    select:\n"
         "        status\n"
         "        revenue = sum(amount)\n"
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
-
-    assert schema.fields["status"].resolved_type.name == "Text"
-    assert schema.fields["revenue"].resolved_type.kind is TypeKind.UNKNOWN
-    assert schema.fields["revenue"].nullability is EffectiveNullability.UNKNOWN
+    assert [code for code, _ in _errors(tmp_path, source)] == ["PIE-S2312"]
+    assert _metadata(tmp_path, source) is None
 
 
-def test_round_of_an_avg_names_the_two_query_route_that_is_accepted() -> None:
+def test_round_of_an_avg_names_the_two_query_route_that_is_accepted(
+    tmp_path: Path,
+) -> None:
     grouped = (
         SOURCE_PREFIX + "query per_status:\n    from orders\n    group by status\n"
     )
-    composed = analyze(
-        _parse(grouped + "    select status, mean = round(avg(price), 2)\n")
+    composed = grouped + "    select status, mean = round(avg(price), 2)\n"
+    assert cli.check(tmp_path, composed).json["diagnostics"] == []
+    accepted = (
+        grouped + "    select status, mean = avg(price)\n"
+        "query rounded:\n"
+        "    from per_status\n"
+        "    select status, mean = round(mean, 2)\n"
     )
-    assert composed.diagnostics == ()
-    accepted = analyze(
-        _parse(
-            grouped + "    select status, mean = avg(price)\n"
-            "query rounded:\n"
-            "    from per_status\n"
-            "    select status, mean = round(mean, 2)\n"
-        )
-    )
-    assert accepted.diagnostics == ()
+    assert cli.check(tmp_path, accepted).json["diagnostics"] == []
 
 
 @pytest.mark.parametrize(
@@ -330,19 +303,16 @@ def test_round_of_an_avg_names_the_two_query_route_that_is_accepted() -> None:
     ],
 )
 def test_sum_avg_unknown_field_suppresses_aggregate_cascade(
-    projection: str,
-    expected: tuple[str, str],
+    tmp_path: Path, projection: str, expected: tuple[str, str]
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table paid_order_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    source = (
+        SOURCE_PREFIX + "table paid_order_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
 
-    assert _errors(result) == [expected]
+    assert _errors(tmp_path, source) == [expected]
 
 
 # The sample deviation and the sample and population variances and deviation
@@ -351,44 +321,40 @@ SPREADS = ("stddev", "variance", "pvariance", "pstdev")
 
 
 @pytest.mark.parametrize("function", SPREADS)
-def test_stddev_of_an_int_or_float_field_is_a_nullable_float(function: str) -> None:
+def test_stddev_of_an_int_or_float_field_is_a_nullable_float(
+    tmp_path: Path, function: str
+) -> None:
     """`stddev` is the sample deviation of an Int or Float direct field, an
     alias of either or a qualified field; below two values it is None.
     `variance`, `pvariance` and `pstdev` take the same arguments."""
-    script = _parse(
-        (
-            SOURCE_PREFIX + "type Ratio = Float\n"
-            "shape Reading:\n"
-            "    ratio: Ratio\n"
-            'source readings: Reading = postgres.table("readings")\n'
-            "table by_status:\n"
-            "    from orders\n"
-            "    group by status\n"
-            "    select:\n"
-            "        status\n"
-            "        spread = stddev(amount)\n"
-            "        score_spread = stddev(orders.score)\n"
-            "    qualify:\n"
-            "        spread > 1.0\n"
-            "table ratio_spread:\n"
-            "    from readings\n"
-            "    select:\n"
-            "        spread = stddev(ratio)\n"
-        ).replace("stddev(", f"{function}(")
-    )
-    result = analyze(script)
+    source = (
+        SOURCE_PREFIX + "type Ratio = Float\n"
+        "shape Reading:\n"
+        "    ratio: Ratio\n"
+        'source readings: Reading = postgres.table("readings")\n'
+        "table by_status:\n"
+        "    from orders\n"
+        "    group by status\n"
+        "    select:\n"
+        "        status\n"
+        "        spread = stddev(amount)\n"
+        "        score_spread = stddev(orders.score)\n"
+        "    qualify:\n"
+        "        spread > 1.0\n"
+        "table ratio_spread:\n"
+        "    from readings\n"
+        "    select:\n"
+        "        spread = stddev(ratio)\n"
+    ).replace("stddev(", f"{function}(")
 
-    assert _errors(result) == []
-    grouped, plain = script.definitions[-2], script.definitions[-1]
-    assert isinstance(grouped, (QueryDef, TableDef))
-    assert isinstance(plain, (QueryDef, TableDef))
-    for relation, names in (
-        (grouped, ("spread", "score_spread")),
-        (plain, ("spread",)),
-    ):
-        fields = result.model.relation_row_schemas[relation].fields
-        for name in names:
-            _assert_field(fields[name], "Float", EffectiveNullability.NULLABLE)
+    assert _fields(_relation(tmp_path, source, "by_status")) == {
+        "status": ("Text", "non_null"),
+        "spread": NULLABLE_FLOAT,
+        "score_spread": NULLABLE_FLOAT,
+    }
+    assert _fields(_relation(tmp_path, source, "ratio_spread")) == {
+        "spread": NULLABLE_FLOAT
+    }
 
 
 @pytest.mark.parametrize(
@@ -465,22 +431,24 @@ def test_stddev_of_an_int_or_float_field_is_a_nullable_float(function: str) -> N
 )
 @pytest.mark.parametrize("function", SPREADS)
 def test_stddev_misuse_keeps_the_aggregate_diagnostics(
-    body: str, expected: tuple[str, str], function: str
+    tmp_path: Path, body: str, expected: tuple[str, str], function: str
 ) -> None:
     """Each of `stddev`, `variance`, `pvariance` and `pstdev` refuses a
     Decimal, a misplaced or composed call, an expression and a `let` name with
     the diagnostics of every aggregate, under its own name."""
     body = body.replace("stddev(", f"{function}(")
     code, message = expected
-    result = analyze(_parse(SOURCE_PREFIX + "table t:\n    from orders\n" + body))
+    source = SOURCE_PREFIX + "table t:\n    from orders\n" + body
 
-    assert _errors(result) == [(code, message.replace("stddev", function))]
+    assert _errors(tmp_path, source) == [(code, message.replace("stddev", function))]
 
 
-def test_median_and_quantile_of_an_int_or_float_field_are_a_nullable_float() -> None:
+def test_median_and_quantile_of_an_int_or_float_field_are_a_nullable_float(
+    tmp_path: Path,
+) -> None:
     """`median(x)` and `quantile(x, q)` interpolate the non-None Int or Float
     values (pandas `Series.median` and `Series.quantile`), None for no value."""
-    script = _parse(
+    source = (
         SOURCE_PREFIX + "type Ratio = Float\n"
         "shape Reading:\n"
         "    ratio: Ratio\n"
@@ -501,19 +469,17 @@ def test_median_and_quantile_of_an_int_or_float_field_are_a_nullable_float() -> 
         "        top = quantile(ratio, 1.0)\n"
         "        middle = median(ratio)\n"
     )
-    result = analyze(script)
 
-    assert _errors(result) == []
-    grouped, plain = script.definitions[-2], script.definitions[-1]
-    assert isinstance(grouped, (QueryDef, TableDef))
-    assert isinstance(plain, (QueryDef, TableDef))
-    for relation, names in (
-        (grouped, ("middle", "high")),
-        (plain, ("low", "top", "middle")),
-    ):
-        fields = result.model.relation_row_schemas[relation].fields
-        for name in names:
-            _assert_field(fields[name], "Float", EffectiveNullability.NULLABLE)
+    assert _fields(_relation(tmp_path, source, "by_status")) == {
+        "status": ("Text", "non_null"),
+        "middle": NULLABLE_FLOAT,
+        "high": NULLABLE_FLOAT,
+    }
+    assert _fields(_relation(tmp_path, source, "ratio_spread")) == {
+        "low": NULLABLE_FLOAT,
+        "top": NULLABLE_FLOAT,
+        "middle": NULLABLE_FLOAT,
+    }
 
 
 _LITERAL_Q = (
@@ -591,63 +557,52 @@ _LITERAL_Q = (
     ],
 )
 def test_median_and_quantile_misuse_is_refused_with_a_hint(
-    body: str, expected: tuple[str, str]
+    tmp_path: Path, body: str, expected: tuple[str, str]
 ) -> None:
-    result = analyze(_parse(SOURCE_PREFIX + "table t:\n    from orders\n" + body))
+    source = SOURCE_PREFIX + "table t:\n    from orders\n" + body
 
-    assert _errors(result) == [expected]
+    assert _errors(tmp_path, source) == [expected]
 
 
-def test_a_quantile_fraction_error_is_located_at_the_fraction() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table t:\n    from orders\n    select:\n"
-            "        x = quantile(amount, 2.0)\n"
-        )
+def test_a_quantile_fraction_error_is_located_at_the_fraction(tmp_path: Path) -> None:
+    source = (
+        SOURCE_PREFIX + "table t:\n    from orders\n    select:\n"
+        "        x = quantile(amount, 2.0)\n"
     )
 
-    [error] = result.diagnostics
-    assert (error.location.line, error.location.column) == (10, 30)
-    assert (error.location.end_line, error.location.end_column) == (10, 33)
+    [error] = cli.check(tmp_path, source).json["diagnostics"]
+    location = error["location"]
+    assert (location["line"], location["column"]) == (10, 30)
+    assert (location["end_line"], location["end_column"]) == (10, 33)
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _relation(script: Script) -> TableDef | QueryDef:
-    relation = script.definitions[-1]
-    assert isinstance(relation, (TableDef, QueryDef))
-    return relation
-
-
-def _errors(result: SemanticResult) -> list[tuple[str, str]]:
+def _errors(tmp_path: Path, source: str) -> list[tuple[str, str]]:
     return [
-        (diagnostic.code, diagnostic.message)
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        (d["code"], d["message"])
+        for d in cli.check(tmp_path, source).json["diagnostics"]
+        if d["severity"] == "error"
     ]
 
 
-def _assert_field(
-    field: object,
-    expected_type: str,
-    expected_nullability: EffectiveNullability,
-) -> None:
-    assert getattr(field, "resolved_type").kind is TypeKind.BUILTIN
-    assert getattr(field, "resolved_type").name == expected_type
-    assert getattr(field, "nullability") is expected_nullability
-
-
-def _assert_field_like_value(field: object, value_type: object) -> None:
-    assert (
-        getattr(field, "resolved_type").name
-        == getattr(
-            value_type,
-            "resolved_type",
-        ).name
+def _metadata(tmp_path: Path, source: str) -> Any:
+    name = cli.source(tmp_path, source).name
+    return cli.run("explain", name, "--format", "json", cwd=tmp_path).json.get(
+        "metadata"
     )
-    assert getattr(field, "nullability") is getattr(value_type, "nullability")
+
+
+def _relation(tmp_path: Path, source: str, name: str | None = None) -> dict[str, Any]:
+    metadata = _metadata(tmp_path, source)
+    assert metadata is not None, _errors(tmp_path, source)
+    relations = metadata["relations"]
+    if name is None:
+        return relations[-1]
+    (found,) = (item for item in relations if item["name"] == name)
+    return found
+
+
+def _fields(relation: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    return {
+        field["name"]: (field["type"]["canonical_name"], field["nullability"])
+        for field in relation["output_schema"]["fields"]
+    }

@@ -15,7 +15,6 @@ from pietto.ir import (
     FieldRefIR,
     LiteralIR,
     NullabilityIR,
-    ProjectionIR,
     RelationIR,
     ScriptIR,
     SourceSpan,
@@ -29,9 +28,7 @@ from pietto.ir.model import StaticValue
 from pietto.parser_api import parse_source
 from pietto.semantic import analyze
 from pietto.sql import SqlResult, emit_postgres_sql
-from pietto.sql.expressions import render_expression_sql
 from pietto.sql.mysql import emit_mysql_sql
-from pietto.sql.mysql_expressions import render_mysql_expression
 
 SPAN = SourceSpan(
     path="phase28-numeric-literal-aggregate-sql.pietto",
@@ -103,298 +100,6 @@ BASE_SHAPE = (
     "    discount: Decimal\n"
     "    active: Bool\n"
 )
-
-
-@pytest.mark.parametrize(
-    ("projection", "expected_postgres", "expected_mysql"),
-    [
-        (
-            "total = sum(amount + 1)",
-            'CAST(SUM(CAST(("amount" + 1) AS pg_catalog.int8)) AS pg_catalog.int8)',
-            "SUM((`amount` + 1))",
-        ),
-        (
-            "total = sum(1 + amount)",
-            'CAST(SUM(CAST((1 + "amount") AS pg_catalog.int8)) AS pg_catalog.int8)',
-            "SUM((1 + `amount`))",
-        ),
-        (
-            "total = sum(amount - 1)",
-            'CAST(SUM(CAST(("amount" - 1) AS pg_catalog.int8)) AS pg_catalog.int8)',
-            "SUM((`amount` - 1))",
-        ),
-        (
-            "total = sum(amount * 2)",
-            'CAST(SUM(CAST(("amount" * 2) AS pg_catalog.int8)) AS pg_catalog.int8)',
-            "SUM((`amount` * 2))",
-        ),
-        (
-            "average = avg(score * 2)",
-            'AVG(("score" * 2))',
-            "AVG((`score` * 2))",
-        ),
-        (
-            "average = avg(score + 1.5)",
-            'AVG(("score" + 1.5))',
-            "AVG((`score` + 1.5))",
-        ),
-    ],
-)
-def test_direct_renderers_render_numeric_literal_aggregate_arguments(
-    projection: str,
-    expected_postgres: str,
-    expected_mysql: str,
-) -> None:
-    expression = _single_projection_expression(_source("postgres.table", projection))
-
-    assert render_expression_sql(expression) == expected_postgres
-    assert render_mysql_expression(expression) == expected_mysql
-
-
-def test_direct_renderers_render_qualified_and_unary_literal_aggregate_arguments() -> (
-    None
-):
-    relation = _single_relation_ir(
-        _source(
-            "postgres.table",
-            "qualified = sum(orders.amount + 1)\n"
-            "        unary_total = sum(+orders.amount + 1)\n"
-            "        unary_average = avg(-orders.score + 1.5)",
-            table_name="physical_orders",
-        )
-    )
-    projections = _projections(relation)
-
-    assert (
-        render_expression_sql(projections["qualified"].expression)
-        == 'CAST(SUM(CAST(("orders"."amount" + 1) AS pg_catalog.int8)) AS pg_catalog.int8)'
-    )
-    assert (
-        render_mysql_expression(projections["qualified"].expression)
-        == "SUM((`orders`.`amount` + 1))"
-    )
-    assert (
-        render_expression_sql(projections["unary_total"].expression)
-        == 'CAST(SUM(CAST(((+"orders"."amount") + 1) AS pg_catalog.int8)) AS pg_catalog.int8)'
-    )
-    assert (
-        render_mysql_expression(projections["unary_total"].expression)
-        == "SUM(((+`orders`.`amount`) + 1))"
-    )
-    assert (
-        render_expression_sql(projections["unary_average"].expression)
-        == 'AVG(((-"orders"."score") + 1.5))'
-    )
-    assert (
-        render_mysql_expression(projections["unary_average"].expression)
-        == "AVG(((-`orders`.`score`) + 1.5))"
-    )
-
-
-@pytest.mark.parametrize(
-    ("connector", "emitter", "expected_sql"),
-    [
-        (
-            "postgres.table",
-            emit_postgres_sql,
-            "SELECT\n"
-            '    CAST(SUM(CAST(("amount" + 1) AS pg_catalog.int8)) AS pg_catalog.int8) AS "plus_total",\n'
-            '    CAST(SUM(CAST((1 + "amount") AS pg_catalog.int8)) AS pg_catalog.int8) AS "left_literal_total",\n'
-            '    CAST(SUM(CAST(("amount" - 1) AS pg_catalog.int8)) AS pg_catalog.int8) AS "minus_total",\n'
-            '    CAST(SUM(CAST(("amount" * 2) AS pg_catalog.int8)) AS pg_catalog.int8) AS "multiplied_total",\n'
-            '    AVG(("score" * 2)) AS "weighted_average",\n'
-            '    AVG(("score" + 1.5)) AS "adjusted_average"\n'
-            'FROM "orders"',
-        ),
-        (
-            "mysql.table",
-            emit_mysql_sql,
-            "SELECT\n"
-            "    SUM((`amount` + 1)) AS `plus_total`,\n"
-            "    SUM((1 + `amount`)) AS `left_literal_total`,\n"
-            "    SUM((`amount` - 1)) AS `minus_total`,\n"
-            "    SUM((`amount` * 2)) AS `multiplied_total`,\n"
-            "    AVG((`score` * 2)) AS `weighted_average`,\n"
-            "    AVG((`score` + 1.5)) AS `adjusted_average`\n"
-            "FROM `orders`",
-        ),
-    ],
-)
-def test_backends_emit_no_group_numeric_literal_aggregate_sql(
-    connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
-    expected_sql: str,
-) -> None:
-    result = emitter(
-        _compile(
-            _source(
-                connector,
-                "plus_total = sum(amount + 1)\n"
-                "        left_literal_total = sum(1 + amount)\n"
-                "        minus_total = sum(amount - 1)\n"
-                "        multiplied_total = sum(amount * 2)\n"
-                "        weighted_average = avg(score * 2)\n"
-                "        adjusted_average = avg(score + 1.5)",
-            )
-        )
-    )
-
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].sql == expected_sql
-
-
-@pytest.mark.parametrize(
-    ("connector", "emitter", "expected_sql"),
-    [
-        (
-            "postgres.table",
-            emit_postgres_sql,
-            "SELECT\n"
-            '    "region" AS "region",\n'
-            '    CAST(SUM(CAST(("amount" + 1) AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
-            '    AVG(("score" * 2)) AS "average"\n'
-            'FROM "orders"\n'
-            "GROUP BY\n"
-            '    "region"\n'
-            "HAVING\n"
-            '    CAST(SUM(CAST(("amount" + 1) AS pg_catalog.int8)) AS pg_catalog.int8) > 1000\n'
-            "ORDER BY\n"
-            '    AVG(("score" * 2)) DESC,\n'
-            '    CAST(SUM(CAST(("amount" + 1) AS pg_catalog.int8)) AS pg_catalog.int8) ASC\n'
-            "LIMIT 10",
-        ),
-        (
-            "mysql.table",
-            emit_mysql_sql,
-            "SELECT\n"
-            "    `region` AS `region`,\n"
-            "    SUM((`amount` + 1)) AS `total`,\n"
-            "    AVG((`score` * 2)) AS `average`\n"
-            "FROM `orders`\n"
-            "GROUP BY\n"
-            "    `region`\n"
-            "HAVING\n"
-            "    SUM((`amount` + 1)) > 1000\n"
-            "ORDER BY\n"
-            "    AVG((`score` * 2)) DESC,\n"
-            "    SUM((`amount` + 1)) ASC\n"
-            "LIMIT 10",
-        ),
-    ],
-)
-def test_grouped_satisfying_order_by_and_limit_render_numeric_literal_aggregates(
-    connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
-    expected_sql: str,
-) -> None:
-    result = emitter(
-        _compile(
-            _source(
-                connector,
-                "region\n"
-                "        total = sum(amount + 1)\n"
-                "        average = avg(score * 2)",
-                grouped=True,
-                satisfying="total > 1000",
-                order_by=("average desc", "total asc"),
-                limit="10",
-            )
-        )
-    )
-
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    sql = result.artifacts[0].sql
-    assert sql == expected_sql
-    assert sql.index("GROUP BY") < sql.index("HAVING") < sql.index("ORDER BY")
-    assert sql.index("ORDER BY") < sql.index("LIMIT")
-    assert '"total"' not in _order_by_clause(sql)
-    assert "`total`" not in _order_by_clause(sql)
-
-
-@pytest.mark.parametrize(
-    ("connector", "emitter", "expected_sql"),
-    [
-        (
-            "postgres.table",
-            emit_postgres_sql,
-            "SELECT\n"
-            '    CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
-            '    AVG(("score" * "weight")) AS "weighted",\n'
-            '    SUM(("price" + "discount")) AS "decimal_total",\n'
-            '    AVG(("price" - "discount")) AS "decimal_average"\n'
-            'FROM "orders"',
-        ),
-        (
-            "mysql.table",
-            emit_mysql_sql,
-            "SELECT\n"
-            "    SUM((`amount` + `tax`)) AS `total`,\n"
-            "    AVG((`score` * `weight`)) AS `weighted`,\n"
-            "    SUM((`price` + `discount`)) AS `decimal_total`,\n"
-            "    AVG((`price` - `discount`)) AS `decimal_average`\n"
-            "FROM `orders`",
-        ),
-    ],
-)
-def test_phase26_field_only_expression_aggregate_sql_remains_supported(
-    connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
-    expected_sql: str,
-) -> None:
-    result = emitter(
-        _compile(
-            _source(
-                connector,
-                "total = sum(amount + tax)\n"
-                "        weighted = avg(score * weight)\n"
-                "        decimal_total = sum(price + discount)\n"
-                "        decimal_average = avg(price - discount)",
-            )
-        )
-    )
-
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].sql == expected_sql
-
-
-@pytest.mark.parametrize(
-    ("projection", "expected_code"),
-    [
-        ("value = sum(1)", "PIE-S2315"),
-        ("value = avg(1)", "PIE-S2315"),
-        ("value = sum(1 + 2)", "PIE-S2315"),
-        ("value = avg(1.5 * 2)", "PIE-S2315"),
-        ("value = sum(amount / tax)", "PIE-S2315"),
-        ("value = sum(amount % tax)", "PIE-S2315"),
-        ("value = sum(amount + len(status))", "PIE-S2315"),
-        ("value = count(1)", "PIE-S2315"),
-        ("value = min(amount + 1)", "PIE-S2315"),
-        ("value = max(score * 2)", "PIE-S2315"),
-        ("value = count_distinct(len(status))", "PIE-S2315"),
-        ("value = sum(price + 1)", "PIE-S2315"),
-        ("value = sum(price + 1.5)", "PIE-S2315"),
-        ("value = sum(avg(amount))", "PIE-S2311"),
-        ("value = sum(amount) if True else 1", "PIE-S2310"),
-    ],
-)
-def test_unsupported_source_shapes_stop_before_sql_with_semantic_diagnostics(
-    projection: str,
-    expected_code: str,
-) -> None:
-    parse_result = parse_source(_source("postgres.table", projection))
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    result = analyze(parse_result.ast)
-
-    assert [
-        diagnostic.code
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    ] == [expected_code]
 
 
 @pytest.mark.parametrize(
@@ -477,16 +182,6 @@ def _source(
     )
 
 
-def _single_projection_expression(source: str) -> ExpressionIR:
-    relation = _single_relation_ir(source)
-    assert len(relation.projections) == 1
-    return relation.projections[0].expression
-
-
-def _single_relation_ir(source: str) -> RelationIR:
-    return _single_relation(_compile(source))
-
-
 def _compile(source: str) -> ScriptIR:
     parse_result = parse_source(source)
     assert parse_result.diagnostics == ()
@@ -512,15 +207,6 @@ def _single_relation(script_ir: ScriptIR) -> RelationIR:
     ]
     assert len(relations) == 1
     return relations[0]
-
-
-def _projections(relation: RelationIR) -> dict[str, ProjectionIR]:
-    return {str(projection.name): projection for projection in relation.projections}
-
-
-def _order_by_clause(sql: str) -> str:
-    _, order = sql.split("ORDER BY\n", maxsplit=1)
-    return order.split("\nLIMIT", maxsplit=1)[0]
 
 
 def _malformed_aggregate(case: str) -> AggregateCallIR:

@@ -14,8 +14,10 @@ from pathlib import Path
 
 import pytest
 
-import _pietto_sql_emission as probe
 from pietto import cli
+
+
+CONFIG = 'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
 
 HEAD = """shape Row:
     id: Int
@@ -33,7 +35,7 @@ LATER = "are not known before completion."
 def _check(tmp_path: Path, body: str, *, schema: int = 2):
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "pietto.toml").write_text(
-        probe.CONFIG.replace("schema_version = 2", f"schema_version = {schema}")
+        CONFIG.replace("schema_version = 2", f"schema_version = {schema}")
     )
     (tmp_path / "main.pietto").write_text(HEAD + body)
     out = io.StringIO()

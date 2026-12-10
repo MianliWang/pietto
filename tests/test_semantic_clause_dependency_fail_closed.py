@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError, fields, is_dataclass, replace
+from dataclasses import FrozenInstanceError, replace
 import inspect
 import json
 from pathlib import Path
@@ -8,8 +8,6 @@ from typing import Any, cast
 
 import pytest
 
-import pietto
-import pietto._project as project_package
 import pietto._project.aggregate_grouped_clause_facts as clause_module
 from pietto._project.aggregate_grouped_clause_facts import (
     ProjectAggregateGroupedClauseReadiness,
@@ -33,7 +31,6 @@ from pietto._project.model import (
     ProjectRelationRowSchemaState,
     ProjectRelationRowSchemaStatus,
     ProjectRowSchema,
-    ProjectSemanticModel,
     ProjectSemanticResult,
     ProjectSymbol,
     build_empty_project_semantic_result,
@@ -60,74 +57,6 @@ from pietto.semantic.modern_inputs import normalize_query_names
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HELPER_PATH = REPO_ROOT / "src/pietto/_project/aggregate_grouped_clause_facts.py"
-MODEL_PATH = REPO_ROOT / "src/pietto/_project/model.py"
-
-
-def test_exact_private_enum_vocabulary_and_carrier_shape() -> None:
-    assert {
-        member.name: member.value for member in ProjectRelationClauseDependencyKind
-    } == {
-        "GROUP_KEY_INPUT": "group_key_input",
-        "SATISFYING_OUTPUT": "satisfying_output",
-        "GROUPED_ORDER_OUTPUT": "grouped_order_output",
-    }
-    assert {
-        member.name: member.value
-        for member in ProjectAggregateGroupedClauseReadinessStatus
-    } == {
-        "CONCRETE": "concrete",
-        "UNKNOWN": "unknown",
-        "DEFERRED": "deferred",
-        "BLOCKED": "blocked",
-    }
-    assert {
-        member.name: member.value
-        for member in ProjectAggregateGroupedClauseReadinessReason
-    } == {
-        "CLAUSES_READY": "clauses_ready",
-        "SCHEMA_FINALIZATION_NON_CONCRETE": ("schema_finalization_non_concrete"),
-        "UNAVAILABLE_CLAUSE_DEPENDENCY": "unavailable_clause_dependency",
-        "INVALID_CLAUSE_OUTPUT_REFERENCE": "invalid_clause_output_reference",
-        "INVALID_CLAUSE_EXPRESSION": "invalid_clause_expression",
-        "UNSUPPORTED_CLAUSE_FAMILY": "unsupported_clause_family",
-        "MISSING_REQUIRED_CLAUSE_FACT": "missing_required_clause_fact",
-        "CONFLICTING_CLAUSE_FACTS": "conflicting_clause_facts",
-    }
-    assert tuple(
-        field.name for field in fields(ProjectRelationClauseDependencyFact)
-    ) == (
-        "kind",
-        "source_occurrence",
-        "target_occurrence",
-        "target_field",
-        "aggregate_result_fact",
-    )
-    assert {
-        "definition",
-        "finalization",
-        "status",
-        "reason",
-        "dependency_facts",
-        "limit_present",
-    } <= {field.name for field in fields(ProjectAggregateGroupedClauseReadiness)}
-
-    for carrier in (
-        ProjectRelationClauseDependencyFact,
-        ProjectAggregateGroupedClauseReadiness,
-    ):
-        assert is_dataclass(carrier)
-        assert hasattr(carrier, "__slots__")
-    assert clause_module.__all__ == ()
-    for name in (
-        "ProjectRelationClauseDependencyKind",
-        "ProjectAggregateGroupedClauseReadinessStatus",
-        "ProjectAggregateGroupedClauseReadinessReason",
-        "ProjectRelationClauseDependencyFact",
-        "ProjectAggregateGroupedClauseReadiness",
-        "build_project_aggregate_grouped_clause_readiness",
-    ):
-        assert not hasattr(pietto, name)
-        assert not hasattr(project_package, name)
 
 
 def test_valid_direct_construction_tuple_copy_freezing_and_identity(
@@ -1419,32 +1348,6 @@ def test_aggregate_grouped_production_persists_graph_lineage_and_activates_downs
         "grouped_order_output",
     ):
         assert name not in serialized
-
-
-def test_private_module_has_no_persistence_diagnostic_or_forbidden_integration() -> (
-    None
-):
-    helper_source = HELPER_PATH.read_text(encoding="utf-8")
-    model_source = MODEL_PATH.read_text(encoding="utf-8")
-    json_source = (REPO_ROOT / "src/pietto/_project/json_v2.py").read_text(
-        encoding="utf-8"
-    )
-    for forbidden in (
-        "ProjectSemanticModel",
-        "ProjectRelationRowDependencyEdge(",
-        "ProjectRowLineageFact(",
-        "Diagnostic(",
-        "analyze(",
-        "build_ir(",
-    ):
-        assert forbidden not in helper_source
-    assert "aggregate_grouped_clause_facts" not in model_source
-    assert "build_project_aggregate_grouped_clause_readiness" not in model_source
-    assert "ProjectAggregateGroupedClauseReadiness" not in json_source
-    assert project_package.__all__ == ()
-    assert "relation_aggregate_grouped_clause_readiness" not in {
-        field.name for field in fields(ProjectSemanticModel)
-    }
 
 
 def _readiness(

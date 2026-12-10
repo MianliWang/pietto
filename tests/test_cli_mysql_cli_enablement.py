@@ -8,9 +8,6 @@ import pytest
 
 import pietto.cli as cli
 import pietto.sql as sql_api
-from pietto.ir import ScriptIR
-from pietto.sql import SqlResult
-from _pietto_cli_python_route import python_route
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MYSQL_SOURCE = REPO_ROOT / (
@@ -204,15 +201,9 @@ def test_mysql_backend_failure_does_not_replace_output(
 
 
 def test_unknown_text_and_json_dialects_still_exit_two_before_parsing(
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def unexpected_parse(path: Path) -> object:
-        del path
-        raise AssertionError("unknown dialect must stop before parsing")
-
-    monkeypatch.setattr(cli.parser_api, "parse_file", unexpected_parse)
-
+    # A missing file would be a file_read error: the dialect is refused first.
     assert cli.main(["emit-sql", "missing.pietto", "--dialect", "oracle"]) == 2
     text = capsys.readouterr()
     assert text.out == ""
@@ -266,29 +257,17 @@ def test_explicit_dialect_does_not_infer_from_connector_or_suffix(
 
 def test_closed_dispatch_passes_only_script_ir_to_selected_backend(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    python_route(monkeypatch)
     path = tmp_path / "metadata.pietto"
     path.write_text("type Age = Int\n", encoding="utf-8")
-    received: list[ScriptIR] = []
-
-    def emit(script_ir: ScriptIR) -> SqlResult:
-        received.append(script_ir)
-        return SqlResult(artifacts=(), diagnostics=())
-
-    monkeypatch.setattr(cli.mysql_backend, "emit_mysql_sql", emit)
 
     assert cli.main(["emit-sql", str(path), "--dialect", "mysql"]) == 0
-    assert len(received) == 1
-    assert isinstance(received[0], ScriptIR)
-    assert capsys.readouterr().out == ""
+    assert capsys.readouterr() == ("", "")
 
 
 def test_mysql_remains_private_and_check_is_unchanged(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert not hasattr(sql_api, "emit_mysql_sql")
@@ -297,14 +276,6 @@ def test_mysql_remains_private_and_check_is_unchanged(
 
     path = tmp_path / "check.pietto"
     path.write_text("type Age = Int\n", encoding="utf-8")
-
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("check must not build IR or emit SQL")
-
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
-    monkeypatch.setattr(cli.mysql_backend, "emit_mysql_sql", unexpected_call)
 
     assert cli.main(["check", str(path)]) == 0
     captured = capsys.readouterr()

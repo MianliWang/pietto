@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
 import pytest
 
+import _pietto_cli_public as cli_public
+
 import pietto.cli as cli
+from collections.abc import Callable
+from dataclasses import replace
 from pietto.errors import Severity
 from pietto.ir import (
     AggregateCallIR,
@@ -19,7 +21,6 @@ from pietto.ir import (
     FieldRefIR,
     LiteralIR,
     NullabilityIR,
-    ProjectionIR,
     RelationIR,
     ScriptIR,
     SourceSpan,
@@ -37,56 +38,6 @@ from pietto.sql.expressions import render_expression_sql
 from pietto.sql.mysql import emit_mysql_sql
 from pietto.sql.mysql_expressions import render_mysql_expression
 from pietto.sql.mysql_render import MySqlRenderError
-
-SPAN = SourceSpan(
-    path="phase26-aggregate-expression-argument-sql.pietto",
-    line=1,
-    column=1,
-    end_line=1,
-    end_column=2,
-)
-OWNER = SymbolId(SymbolNamespace.RELATION, "orders")
-INT_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
-    declared_name="Int",
-    canonical_name="Int",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-INT_NULLABLE = replace(INT_NON_NULL, nullability=NullabilityIR.NULLABLE)
-FLOAT_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
-    declared_name="Float",
-    canonical_name="Float",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-FLOAT_NULLABLE = replace(FLOAT_NON_NULL, nullability=NullabilityIR.NULLABLE)
-DECIMAL_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
-    declared_name="Decimal",
-    canonical_name="Decimal",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-DECIMAL_NULLABLE = replace(DECIMAL_NON_NULL, nullability=NullabilityIR.NULLABLE)
-TEXT_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
-    declared_name="Text",
-    canonical_name="Text",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-TEXT_NULLABLE = replace(TEXT_NON_NULL, nullability=NullabilityIR.NULLABLE)
-TEXT_UNKNOWN = replace(TEXT_NON_NULL, nullability=NullabilityIR.UNKNOWN)
 
 BASE_SHAPE = (
     "shape Order:\n"
@@ -164,99 +115,24 @@ def test_direct_renderers_render_supported_expression_argument_aggregates(
     projection: str,
     expected_postgres: str,
     expected_mysql: str,
+    tmp_path: Path,
 ) -> None:
-    expression = _single_projection_expression(_source("postgres.table", projection))
+    alias = projection.split(" = ")[0]
 
-    assert render_expression_sql(expression) == expected_postgres
-    assert render_mysql_expression(expression) == expected_mysql
-
-
-def test_direct_renderers_preserve_qualified_expression_argument_leaves() -> None:
-    relation = _single_relation_ir(
-        _source(
-            "postgres.table",
-            "total = sum(orders.amount + orders.tax)\n"
-            "        normalized = count_distinct(lower(orders.status))",
-            table_name="physical_orders",
-        )
-    )
-    projections = _projections(relation)
-
-    assert (
-        render_expression_sql(projections["total"].expression)
-        == 'CAST(SUM(CAST(("orders"."amount" + "orders"."tax") AS pg_catalog.int8)) AS pg_catalog.int8)'
-    )
-    assert (
-        render_mysql_expression(projections["total"].expression)
-        == "SUM((`orders`.`amount` + `orders`.`tax`))"
-    )
-    assert (
-        render_expression_sql(projections["normalized"].expression)
-        == 'COUNT(DISTINCT lower("orders"."status"))'
-    )
-    assert (
-        render_mysql_expression(projections["normalized"].expression)
-        == "COUNT(DISTINCT LOWER(`orders`.`status`))"
-    )
+    assert _emit(tmp_path, _source("postgres.table", projection), "postgres") == [
+        f'SELECT\n    {expected_postgres} AS "{alias}"\nFROM "orders"'
+    ]
+    assert _emit(tmp_path, _source("mysql.table", projection), "mysql") == [
+        f"SELECT\n    {expected_mysql} AS `{alias}`\nFROM `orders`"
+    ]
 
 
 @pytest.mark.parametrize(
-    ("case", "expected_postgres", "expected_mysql"),
-    [
-        (
-            "count_star",
-            "COUNT(*)",
-            "COUNT(*)",
-        ),
-        (
-            "count_field",
-            'COUNT("status")',
-            "COUNT(`status`)",
-        ),
-        (
-            "count_distinct_field",
-            'COUNT(DISTINCT "status")',
-            "COUNT(DISTINCT `status`)",
-        ),
-        (
-            "sum_field",
-            'CAST(SUM(CAST("amount" AS pg_catalog.int8)) AS pg_catalog.int8)',
-            "SUM(`amount`)",
-        ),
-        (
-            "avg_field",
-            'AVG("score")',
-            "AVG(`score`)",
-        ),
-        (
-            "min_field",
-            'MIN("amount")',
-            "MIN(`amount`)",
-        ),
-        (
-            "max_field",
-            'MAX("score")',
-            "MAX(`score`)",
-        ),
-    ],
-)
-def test_direct_field_aggregate_renderer_sql_remains_byte_exact(
-    case: str,
-    expected_postgres: str,
-    expected_mysql: str,
-) -> None:
-    aggregate = _direct_field_aggregate(case)
-
-    assert render_expression_sql(aggregate) == expected_postgres
-    assert render_mysql_expression(aggregate) == expected_mysql
-
-
-@pytest.mark.parametrize(
-    ("connector", "emitter", "expected_sql"),
+    ("connector", "dialect", "expected_sql"),
     [
         (
             "postgres.table",
-            emit_postgres_sql,
+            "postgres",
             "SELECT\n"
             '    CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
             '    AVG(("score" * "weight")) AS "weighted",\n'
@@ -267,7 +143,7 @@ def test_direct_field_aggregate_renderer_sql_remains_byte_exact(
         ),
         (
             "mysql.table",
-            emit_mysql_sql,
+            "mysql",
             "SELECT\n"
             "    SUM((`amount` + `tax`)) AS `total`,\n"
             "    AVG((`score` * `weight`)) AS `weighted`,\n"
@@ -280,33 +156,28 @@ def test_direct_field_aggregate_renderer_sql_remains_byte_exact(
 )
 def test_backends_emit_no_group_aggregate_expression_argument_sql(
     connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
     expected_sql: str,
+    tmp_path: Path,
 ) -> None:
-    script_ir = _compile(
-        _source(
-            connector,
-            "total = sum(amount + tax)\n"
-            "        weighted = avg(score * weight)\n"
-            "        decimal_total = sum(price + price)\n"
-            "        decimal_average = avg(price - price)\n"
-            "        normalized = count_distinct(lower(status))",
-        )
+    source = _source(
+        connector,
+        "total = sum(amount + tax)\n"
+        "        weighted = avg(score * weight)\n"
+        "        decimal_total = sum(price + price)\n"
+        "        decimal_average = avg(price - price)\n"
+        "        normalized = count_distinct(lower(status))",
     )
 
-    result = emitter(script_ir)
-
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].sql == expected_sql
+    assert _emit(tmp_path, source, dialect) == [expected_sql]
 
 
 @pytest.mark.parametrize(
-    ("connector", "emitter", "expected_sql"),
+    ("connector", "dialect", "expected_sql"),
     [
         (
             "postgres.table",
-            emit_postgres_sql,
+            "postgres",
             "SELECT\n"
             '    "region" AS "region",\n'
             '    CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
@@ -317,7 +188,7 @@ def test_backends_emit_no_group_aggregate_expression_argument_sql(
         ),
         (
             "mysql.table",
-            emit_mysql_sql,
+            "mysql",
             "SELECT\n"
             "    `region` AS `region`,\n"
             "    SUM((`amount` + `tax`)) AS `total`,\n"
@@ -330,32 +201,27 @@ def test_backends_emit_no_group_aggregate_expression_argument_sql(
 )
 def test_backends_emit_grouped_aggregate_expression_argument_sql(
     connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
     expected_sql: str,
+    tmp_path: Path,
 ) -> None:
-    script_ir = _compile(
-        _source(
-            connector,
-            "region\n"
-            "        total = sum(amount + tax)\n"
-            "        normalized = count_distinct(lower(trim(status)))",
-            grouped=True,
-        )
+    source = _source(
+        connector,
+        "region\n"
+        "        total = sum(amount + tax)\n"
+        "        normalized = count_distinct(lower(trim(status)))",
+        grouped=True,
     )
 
-    result = emitter(script_ir)
-
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].sql == expected_sql
+    assert _emit(tmp_path, source, dialect) == [expected_sql]
 
 
 @pytest.mark.parametrize(
-    ("connector", "emitter", "expected_sql", "forbidden_alias"),
+    ("connector", "dialect", "expected_sql", "forbidden_alias"),
     [
         (
             "postgres.table",
-            emit_postgres_sql,
+            "postgres",
             "SELECT\n"
             '    "region" AS "region",\n'
             '    CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total"\n'
@@ -368,7 +234,7 @@ def test_backends_emit_grouped_aggregate_expression_argument_sql(
         ),
         (
             "mysql.table",
-            emit_mysql_sql,
+            "mysql",
             "SELECT\n"
             "    `region` AS `region`,\n"
             "    SUM((`amount` + `tax`)) AS `total`\n"
@@ -383,33 +249,30 @@ def test_backends_emit_grouped_aggregate_expression_argument_sql(
 )
 def test_grouped_satisfying_uses_underlying_aggregate_expression_not_alias(
     connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
     expected_sql: str,
     forbidden_alias: str,
+    tmp_path: Path,
 ) -> None:
-    script_ir = _compile(
-        _source(
-            connector,
-            "region\n        total = sum(amount + tax)",
-            grouped=True,
-            satisfying="total > 1000",
-        )
+    source = _source(
+        connector,
+        "region\n        total = sum(amount + tax)",
+        grouped=True,
+        satisfying="total > 1000",
     )
 
-    result = emitter(script_ir)
+    (sql,) = _emit(tmp_path, source, dialect)
 
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].sql == expected_sql
-    assert forbidden_alias not in result.artifacts[0].sql
+    assert sql == expected_sql
+    assert forbidden_alias not in sql
 
 
 @pytest.mark.parametrize(
-    ("connector", "emitter", "expected_sql"),
+    ("connector", "dialect", "expected_sql"),
     [
         (
             "postgres.table",
-            emit_postgres_sql,
+            "postgres",
             "SELECT\n"
             '    CAST(SUM(CAST(("orders"."amount" + "orders"."tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
             '    COUNT(DISTINCT lower("orders"."status")) AS "normalized"\n'
@@ -417,7 +280,7 @@ def test_grouped_satisfying_uses_underlying_aggregate_expression_not_alias(
         ),
         (
             "mysql.table",
-            emit_mysql_sql,
+            "mysql",
             "SELECT\n"
             "    SUM((`orders`.`amount` + `orders`.`tax`)) AS `total`,\n"
             "    COUNT(DISTINCT LOWER(`orders`.`status`)) AS `normalized`\n"
@@ -427,23 +290,18 @@ def test_grouped_satisfying_uses_underlying_aggregate_expression_not_alias(
 )
 def test_backends_preserve_source_aliases_for_qualified_expression_leaves(
     connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
     expected_sql: str,
+    tmp_path: Path,
 ) -> None:
-    script_ir = _compile(
-        _source(
-            connector,
-            "total = sum(orders.amount + orders.tax)\n"
-            "        normalized = count_distinct(lower(orders.status))",
-            table_name="physical_orders",
-        )
+    source = _source(
+        connector,
+        "total = sum(orders.amount + orders.tax)\n"
+        "        normalized = count_distinct(lower(orders.status))",
+        table_name="physical_orders",
     )
 
-    result = emitter(script_ir)
-
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].sql == expected_sql
+    assert _emit(tmp_path, source, dialect) == [expected_sql]
 
 
 @pytest.mark.parametrize(
@@ -727,6 +585,314 @@ def test_unsupported_semantic_shapes_stop_before_sql_without_artifacts(
 
 
 @pytest.mark.parametrize(
+    ("connector", "dialect"),
+    [("postgres.table", "postgres"), ("mysql.table", "mysql")],
+)
+@pytest.mark.parametrize("grouped", [False, True])
+def test_a_let_name_inside_an_aggregate_argument_is_written_as_its_value(
+    connector: str, dialect: str, grouped: bool, tmp_path: Path
+) -> None:
+    """PL.48 (1): a single file reads a `let:` name inside an aggregate's
+    expression argument as its value and inlines it, so its SQL is the SQL of
+    the value written in place (before: PIE-S2102 `Unknown field`)."""
+
+    def sql(lets: str, body: str) -> str:
+        (artifact,) = _emit(
+            tmp_path,
+            BASE_SHAPE
+            + f'source orders: Order = {connector}("orders")\n'
+            + "table aggregate_stats:\n    from orders\n"
+            + lets
+            + ("    group by:\n        region\n" if grouped else "")
+            + "    select:\n"
+            + ("        region\n" if grouped else "")
+            + body,
+            dialect,
+        )
+        return artifact
+
+    assert sql(
+        "    let d = amount * 2\n    let e = d + tax\n    let l = lower(status)\n"
+        "    let f = score\n",
+        "        s = sum(d + 1)\n        a = avg(e - d)\n        c = count(-e)\n"
+        "        u = count_distinct(trim(l))\n        w = sum(f * 2.0)\n",
+    ) == sql(
+        "",
+        "        s = sum(amount * 2 + 1)\n        a = avg(amount * 2 + tax - amount * 2)\n"
+        "        c = count(-(amount * 2 + tax))\n        u = count_distinct(trim(lower(status)))\n"
+        "        w = sum(score * 2.0)\n",
+    )
+
+
+def test_string_agg_preserves_all_internal_order_keys_and_refuses_mysql(
+    tmp_path: Path,
+) -> None:
+    def source(connector: str) -> str:
+        return (
+            "shape Order:\n"
+            "    status: Text\n"
+            "    period_end: Int\n"
+            "    sequence: Int\n"
+            f'source orders: Order = {connector}("orders")\n'
+            "table aggregate_stats:\n"
+            "    from orders\n"
+            "    select:\n"
+            '        summary = string_agg(orders.status, "//", order by '
+            "orders.period_end desc, orders.sequence asc)\n"
+        )
+
+    assert _emit(tmp_path, source("postgres.table"), "postgres") == [
+        "SELECT\n"
+        '    string_agg("orders"."status", \'//\' ORDER BY '
+        '"orders"."period_end" DESC, "orders"."sequence" ASC) AS "summary"\n'
+        'FROM "orders" AS "orders"'
+    ]
+
+    mysql = cli_public.emit_sql(
+        tmp_path, source("mysql.table"), "mysql", "--format", "json"
+    )
+    assert mysql.code == 1
+    assert mysql.json["artifacts"] == []
+    assert [(item["code"], item["severity"]) for item in mysql.json["diagnostics"]] == [
+        ("PIE-B1000", "error")
+    ]
+    assert "string_agg" in mysql.json["diagnostics"][0]["message"]
+
+
+@pytest.mark.parametrize(
+    ("connector", "dialect", "expected_round", "expected_text_cast"),
+    [
+        (
+            "postgres.table",
+            "postgres",
+            'round("price", (-2))',
+            'CAST("amount" AS text)',
+        ),
+        (
+            "mysql.table",
+            "mysql",
+            "ROUND(`price`, (-2))",
+            "CAST(`amount` AS CHAR)",
+        ),
+    ],
+)
+def test_signed_decimal_scale_reaches_both_sql_backends_from_source(
+    connector: str,
+    dialect: str,
+    expected_round: str,
+    expected_text_cast: str,
+    tmp_path: Path,
+) -> None:
+    (sql,) = _emit(
+        tmp_path,
+        _source(
+            connector,
+            "rounded = round(price, -2)\n        identifier = Text(amount)",
+        ),
+        dialect,
+    )
+
+    assert expected_round in sql
+    assert expected_text_cast in sql
+
+
+def test_mysql_source_preserves_proven_artifact_and_refuses_string_agg(
+    tmp_path: Path,
+) -> None:
+    source = (
+        BASE_SHAPE
+        + 'source orders: Order = mysql.table("physical_orders")\n'
+        + "table allowed:\n"
+        + "    from orders\n"
+        + "    select:\n"
+        + "        rounded = round(price, -2)\n"
+        + "        identifier = Text(amount)\n"
+        + "table refused:\n"
+        + "    from orders\n"
+        + "    select:\n"
+        + '        summary = string_agg(status, ",", order by amount)\n'
+    )
+
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 1
+    artifacts = run.json["artifacts"]
+    assert [artifact["name"] for artifact in artifacts] == ["allowed"]
+    assert "ROUND(`price`, (-2))" in artifacts[0]["sql"]
+    assert "CAST(`amount` AS CHAR)" in artifacts[0]["sql"]
+    assert [(item["code"], item["severity"]) for item in run.json["diagnostics"]] == [
+        ("PIE-B1000", "error")
+    ]
+
+
+def _source(
+    connector: str,
+    select_body: str,
+    *,
+    table_name: str = "orders",
+    grouped: bool = False,
+    satisfying: str | None = None,
+) -> str:
+    group_block = "    group by:\n        region\n" if grouped else ""
+    having_block = (
+        f"    having:\n        {satisfying}\n" if satisfying is not None else ""
+    )
+    return (
+        BASE_SHAPE + f'source orders: Order = {connector}("{table_name}")\n'
+        "table aggregate_stats:\n"
+        "    from orders\n"
+        f"{group_block}"
+        "    select:\n"
+        f"        {select_body}\n"
+        f"{having_block}"
+    )
+
+
+def _emit(tmp_path: Path, source: str, dialect: str) -> list[str]:
+    run = cli_public.emit_sql(tmp_path, source, dialect, "--format", "json")
+    assert (run.code, run.err) == (0, b""), run.out
+    return [artifact["sql"] for artifact in run.json["artifacts"]]
+
+
+def _write(tmp_path: Path, name: str, source: str) -> Path:
+    path = tmp_path / name
+    path.write_text(source, encoding="utf-8")
+    return path
+
+
+def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out.startswith("{")
+    return cast(dict[str, object], json.loads(captured.out))
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
+
+
+SPAN = SourceSpan(
+    path="phase26-aggregate-expression-argument-sql.pietto",
+    line=1,
+    column=1,
+    end_line=1,
+    end_column=2,
+)
+
+
+OWNER = SymbolId(SymbolNamespace.RELATION, "orders")
+
+
+INT_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
+    declared_name="Int",
+    canonical_name="Int",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+INT_NULLABLE = replace(INT_NON_NULL, nullability=NullabilityIR.NULLABLE)
+
+
+FLOAT_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
+    declared_name="Float",
+    canonical_name="Float",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+FLOAT_NULLABLE = replace(FLOAT_NON_NULL, nullability=NullabilityIR.NULLABLE)
+
+
+DECIMAL_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
+    declared_name="Decimal",
+    canonical_name="Decimal",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+DECIMAL_NULLABLE = replace(DECIMAL_NON_NULL, nullability=NullabilityIR.NULLABLE)
+
+
+TEXT_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
+    declared_name="Text",
+    canonical_name="Text",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+TEXT_NULLABLE = replace(TEXT_NON_NULL, nullability=NullabilityIR.NULLABLE)
+
+
+TEXT_UNKNOWN = replace(TEXT_NON_NULL, nullability=NullabilityIR.UNKNOWN)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_postgres", "expected_mysql"),
+    [
+        (
+            "count_star",
+            "COUNT(*)",
+            "COUNT(*)",
+        ),
+        (
+            "count_field",
+            'COUNT("status")',
+            "COUNT(`status`)",
+        ),
+        (
+            "count_distinct_field",
+            'COUNT(DISTINCT "status")',
+            "COUNT(DISTINCT `status`)",
+        ),
+        (
+            "sum_field",
+            'CAST(SUM(CAST("amount" AS pg_catalog.int8)) AS pg_catalog.int8)',
+            "SUM(`amount`)",
+        ),
+        (
+            "avg_field",
+            'AVG("score")',
+            "AVG(`score`)",
+        ),
+        (
+            "min_field",
+            'MIN("amount")',
+            "MIN(`amount`)",
+        ),
+        (
+            "max_field",
+            'MAX("score")',
+            "MAX(`score`)",
+        ),
+    ],
+)
+def test_direct_field_aggregate_renderer_sql_remains_byte_exact(
+    case: str,
+    expected_postgres: str,
+    expected_mysql: str,
+) -> None:
+    aggregate = _direct_field_aggregate(case)
+
+    assert render_expression_sql(aggregate) == expected_postgres
+    assert render_mysql_expression(aggregate) == expected_mysql
+
+
+@pytest.mark.parametrize(
     ("connector", "emitter"),
     [
         ("postgres.table", emit_postgres_sql),
@@ -768,79 +934,6 @@ def test_malformed_hand_built_aggregate_expression_ir_fails_closed_with_pie_b100
     assert result.diagnostics[0].severity is Severity.ERROR
 
 
-@pytest.mark.parametrize(
-    ("connector", "emitter"),
-    [("postgres.table", emit_postgres_sql), ("mysql.table", emit_mysql_sql)],
-)
-@pytest.mark.parametrize("grouped", [False, True])
-def test_a_let_name_inside_an_aggregate_argument_is_written_as_its_value(
-    connector: str, emitter: Callable[[ScriptIR], SqlResult], grouped: bool
-) -> None:
-    """PL.48 (1): a single file reads a `let:` name inside an aggregate's
-    expression argument as its value and inlines it, so its SQL is the SQL of
-    the value written in place (before: PIE-S2102 `Unknown field`)."""
-
-    def sql(lets: str, body: str) -> str:
-        (artifact,) = emitter(
-            _compile(
-                BASE_SHAPE
-                + f'source orders: Order = {connector}("orders")\n'
-                + "table aggregate_stats:\n    from orders\n"
-                + lets
-                + ("    group by:\n        region\n" if grouped else "")
-                + "    select:\n"
-                + ("        region\n" if grouped else "")
-                + body
-            )
-        ).artifacts
-        return artifact.sql
-
-    assert sql(
-        "    let d = amount * 2\n    let e = d + tax\n    let l = lower(status)\n"
-        "    let f = score\n",
-        "        s = sum(d + 1)\n        a = avg(e - d)\n        c = count(-e)\n"
-        "        u = count_distinct(trim(l))\n        w = sum(f * 2.0)\n",
-    ) == sql(
-        "",
-        "        s = sum(amount * 2 + 1)\n        a = avg(amount * 2 + tax - amount * 2)\n"
-        "        c = count(-(amount * 2 + tax))\n        u = count_distinct(trim(lower(status)))\n"
-        "        w = sum(score * 2.0)\n",
-    )
-
-
-def _source(
-    connector: str,
-    select_body: str,
-    *,
-    table_name: str = "orders",
-    grouped: bool = False,
-    satisfying: str | None = None,
-) -> str:
-    group_block = "    group by:\n        region\n" if grouped else ""
-    having_block = (
-        f"    having:\n        {satisfying}\n" if satisfying is not None else ""
-    )
-    return (
-        BASE_SHAPE + f'source orders: Order = {connector}("{table_name}")\n'
-        "table aggregate_stats:\n"
-        "    from orders\n"
-        f"{group_block}"
-        "    select:\n"
-        f"        {select_body}\n"
-        f"{having_block}"
-    )
-
-
-def _single_projection_expression(source: str) -> ExpressionIR:
-    relation = _single_relation_ir(source)
-    assert len(relation.projections) == 1
-    return relation.projections[0].expression
-
-
-def _single_relation_ir(source: str) -> RelationIR:
-    return _single_relation(_compile(source))
-
-
 def _compile(source: str) -> ScriptIR:
     parse_result = parse_source(source)
     assert parse_result.diagnostics == ()
@@ -868,10 +961,6 @@ def _single_relation(script_ir: ScriptIR) -> RelationIR:
     ]
     assert len(relations) == 1
     return relations[0]
-
-
-def _projections(relation: RelationIR) -> dict[str, ProjectionIR]:
-    return {str(projection.name): projection for projection in relation.projections}
 
 
 def _malformed_aggregate(case: str) -> AggregateCallIR:
@@ -930,7 +1019,7 @@ def _direct_field_aggregate(case: str) -> AggregateCallIR:
     raise AssertionError(f"Unknown direct aggregate case: {case}")
 
 
-def test_string_agg_preserves_all_internal_order_keys_and_refuses_mysql() -> None:
+def test_string_agg_preserves_all_internal_order_keys_and_refuses_mysql_forge() -> None:
     value = _field("status", TEXT_NON_NULL, qualifier=("orders",))
     delimiter = _literal("//", TEXT_NON_NULL)
     period_end = _field("period_end", INT_NON_NULL, qualifier=("orders",))
@@ -995,70 +1084,6 @@ def test_string_agg_preserves_all_internal_order_keys_and_refuses_mysql() -> Non
         render_expression_sql(malformed_order)
 
 
-@pytest.mark.parametrize(
-    ("connector", "emitter", "expected_round", "expected_text_cast"),
-    [
-        (
-            "postgres.table",
-            emit_postgres_sql,
-            'round("price", (-2))',
-            'CAST("amount" AS text)',
-        ),
-        (
-            "mysql.table",
-            emit_mysql_sql,
-            "ROUND(`price`, (-2))",
-            "CAST(`amount` AS CHAR)",
-        ),
-    ],
-)
-def test_signed_decimal_scale_reaches_both_sql_backends_from_source(
-    connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
-    expected_round: str,
-    expected_text_cast: str,
-) -> None:
-    result = emitter(
-        _compile(
-            _source(
-                connector,
-                "rounded = round(price, -2)\n        identifier = Text(amount)",
-            )
-        )
-    )
-
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert expected_round in result.artifacts[0].sql
-    assert expected_text_cast in result.artifacts[0].sql
-
-
-def test_mysql_source_preserves_proven_artifact_and_refuses_string_agg() -> None:
-    source = (
-        BASE_SHAPE
-        + 'source orders: Order = mysql.table("physical_orders")\n'
-        + "table allowed:\n"
-        + "    from orders\n"
-        + "    select:\n"
-        + "        rounded = round(price, -2)\n"
-        + "        identifier = Text(amount)\n"
-        + "table refused:\n"
-        + "    from orders\n"
-        + "    select:\n"
-        + '        summary = string_agg(status, ",", order by amount)\n'
-    )
-
-    result = emit_mysql_sql(_compile(source))
-
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].name == "allowed"
-    assert "ROUND(`price`, (-2))" in result.artifacts[0].sql
-    assert "CAST(`amount` AS CHAR)" in result.artifacts[0].sql
-    assert [(item.code, item.severity) for item in result.diagnostics] == [
-        ("PIE-B1000", Severity.ERROR)
-    ]
-
-
 def _aggregate(
     function: str,
     value_type: TypeRefIR,
@@ -1121,16 +1146,3 @@ def _binary(
         operator=operator,
         right=right,
     )
-
-
-def _write(tmp_path: Path, name: str, source: str) -> Path:
-    path = tmp_path / name
-    path.write_text(source, encoding="utf-8")
-    return path
-
-
-def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
-    captured = capsys.readouterr()
-    assert captured.err == ""
-    assert captured.out.startswith("{")
-    return cast(dict[str, object], json.loads(captured.out))

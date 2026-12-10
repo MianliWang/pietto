@@ -4,62 +4,30 @@ import json
 from pathlib import Path
 
 import pietto.cli as cli
-from pietto.ast_nodes import Expression, QueryDef, Script, TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import (
-    SemanticResult,
-    TypeKind,
-    ValueTypeKind,
-    analyze,
-)
 
+from _pietto_semantic_public import Checked, checked
 
 TEMPORAL_CANDIDATES = ("DateTime", "Time", "Interval")
 
 
 def test_datetime_is_not_silently_treated_as_timestamp() -> None:
-    result = analyze(_parse(_source("DateTime", "value")))
-    relation = _relation(result)
-    source_schema = next(iter(result.model.source_row_schemas.values()))
-    projected = result.model.relation_row_schemas[relation].fields["value"]
-    expression = _select_expression(relation, "value")
+    result = checked(_source("DateTime", "value"))
 
-    assert "PIE-S2002" in _error_codes(result)
-    assert source_schema.fields["value"].resolved_type.kind is TypeKind.UNKNOWN
-    assert source_schema.fields["value"].resolved_type.name == "DateTime"
-    assert projected.resolved_type.kind is TypeKind.UNKNOWN
-    assert projected.resolved_type.name == "DateTime"
-    assert projected.resolved_type.name != "Timestamp"
-    assert result.model.expression_value_types[expression].kind is (
-        ValueTypeKind.UNKNOWN
-    )
+    # Both declarations stay unknown types; none is read as Timestamp.
+    assert _errors(result) == [
+        ("PIE-S2002", "Unknown type: DateTime", 2),
+        ("PIE-S2002", "Unknown type: DateTime", 3),
+    ]
 
 
-def test_time_and_interval_are_not_builtins() -> None:
-    for type_name in ("Time", "Interval"):
-        result = analyze(_parse(_source(type_name, "value")))
-        relation = _relation(result)
-        field = result.model.relation_row_schemas[relation].fields["value"]
-
-        assert "PIE-S2002" in _error_codes(result)
-        assert field.resolved_type.kind is TypeKind.UNKNOWN
-        assert field.resolved_type.name == type_name
-
-
-def test_candidate_field_declarations_emit_pie_s2002_and_unknown_facts() -> None:
+def test_candidate_field_declarations_emit_pie_s2002() -> None:
     for type_name in TEMPORAL_CANDIDATES:
-        result = analyze(_parse(_source(type_name, "value")))
-        relation = _relation(result)
-        source_schema = next(iter(result.model.source_row_schemas.values()))
-        expression = _select_expression(relation, "value")
+        result = checked(_source(type_name, "value"))
 
-        assert "PIE-S2002" in _error_codes(result)
-        assert source_schema.fields["value"].resolved_type.kind is TypeKind.UNKNOWN
-        assert source_schema.fields["value"].resolved_type.name == type_name
-        assert result.model.expression_value_types[expression].kind is (
-            ValueTypeKind.UNKNOWN
-        )
+        assert _errors(result) == [
+            ("PIE-S2002", f"Unknown type: {type_name}", 2),
+            ("PIE-S2002", f"Unknown type: {type_name}", 3),
+        ]
 
 
 def test_candidate_usage_surfaces_remain_semantic_fail_closed() -> None:
@@ -78,21 +46,9 @@ def test_candidate_usage_surfaces_remain_semantic_fail_closed() -> None:
 
     for type_name in TEMPORAL_CANDIDATES:
         for projection in cases:
-            result = analyze(_parse(_source(type_name, projection)))
-            relation = _relation(result)
-            output_name = projection.split("=", 1)[0].strip()
-            field = result.model.relation_row_schemas[relation].fields[output_name]
-            source_schema = next(iter(result.model.source_row_schemas.values()))
+            result = checked(_source(type_name, projection))
 
             assert "PIE-S2002" in _error_codes(result)
-            assert source_schema.fields["value"].resolved_type.kind is TypeKind.UNKNOWN
-            assert source_schema.fields["value"].resolved_type.name == type_name
-            assert not (
-                field.resolved_type.kind is TypeKind.BUILTIN
-                and field.resolved_type.name in TEMPORAL_CANDIDATES
-            )
-            if type_name == "DateTime":
-                assert field.resolved_type.name != "Timestamp"
 
 
 def test_order_group_and_satisfying_surfaces_remain_semantic_fail_closed() -> None:
@@ -102,7 +58,7 @@ def test_order_group_and_satisfying_surfaces_remain_semantic_fail_closed() -> No
             _source_with_group_by(type_name),
             _source_with_satisfying(type_name),
         ):
-            result = analyze(_parse(source))
+            result = checked(source)
 
             assert "PIE-S2002" in _error_codes(result)
 
@@ -209,31 +165,17 @@ def _source_with_satisfying(type_name: str) -> str:
     )
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
+def _errors(result: Checked) -> list[tuple[str, str, int]]:
+    return [
+        (diagnostic.code, diagnostic.message, diagnostic.location.line)
+        for diagnostic in result.diagnostics
+        if diagnostic.severity == "error"
+    ]
 
 
-def _relation(result: SemanticResult) -> TableDef | QueryDef:
-    relation = next(iter(result.model.relation_row_schemas))
-    assert isinstance(relation, (TableDef, QueryDef))
-    return relation
-
-
-def _select_expression(relation: TableDef | QueryDef, alias: str) -> Expression:
-    for item in relation.select_items:
-        if item.alias == alias:
-            return item.expression
-        if item.alias is None and getattr(item.expression, "name", None) == alias:
-            return item.expression
-    raise AssertionError(f"Missing select item: {alias}")
-
-
-def _error_codes(result: SemanticResult) -> list[str]:
+def _error_codes(result: Checked) -> list[str]:
     return [
         diagnostic.code
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]

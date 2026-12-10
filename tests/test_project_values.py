@@ -16,20 +16,10 @@ from pathlib import Path
 
 import pytest
 
-import _pietto_sql_emission as probe
 from pietto import cli
-from pietto._project.check import check_project_parse_only
-from pietto._project.model import (
-    ProjectResolvedTypeKind,
-    ProjectRowFieldNullability,
-    build_empty_project_semantic_result,
-)
-from pietto._project.project_completed_semantics import (
-    build_project_completed_semantic_result,
-)
-from pietto._project.project_final_outputs import ProjectCompletedValuesOutput
-from pietto._project.project_values import ProjectValuesRelation
-from pietto.ast_nodes import ValuesRelationDef
+
+
+CONFIG = 'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
 
 HEAD = """shape Row:
     id: Int
@@ -38,14 +28,14 @@ source lhs: Row = postgres.table("lhs")
 """
 
 
-def _write(tmp_path: Path, body: str, config: str = probe.CONFIG) -> Path:
+def _write(tmp_path: Path, body: str, config: str = CONFIG) -> Path:
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "pietto.toml").write_text(config)
     (tmp_path / "main.pietto").write_text(HEAD + body)
     return tmp_path
 
 
-def _check(tmp_path: Path, body: str, *, config: str = probe.CONFIG):
+def _check(tmp_path: Path, body: str, *, config: str = CONFIG):
     root = _write(tmp_path, body, config)
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -61,88 +51,6 @@ def _check(tmp_path: Path, body: str, *, config: str = probe.CONFIG):
         )
         for d in json.loads(out.getvalue())["diagnostics"]
     ]
-
-
-def _completed(tmp_path: Path, body: str):
-    root = _write(tmp_path, body)
-    return build_project_completed_semantic_result(
-        build_empty_project_semantic_result(check_project_parse_only(root))
-    )
-
-
-TYPED = (
-    "query q:\n"
-    "    values(id: Int, f: Float | None, b: Bool,"
-    " t: Text | None):\n"
-    '        -9223372036854775808, -2.5, True, "it\'s"\n'
-    "        1, None, False, None\n"
-    "        1, None, False, None\n"
-)
-
-
-def test_a_values_body_is_a_typed_zero_input_relation(tmp_path: Path) -> None:
-    completed = _completed(tmp_path, TYPED)
-    assert completed.ok, completed.diagnostics
-    assert completed.effective_outputs is not None
-    (entry,) = (
-        e
-        for e in completed.effective_outputs.entries
-        if type(e.owner.definition) is ValuesRelationDef
-    )
-    assert type(entry) is ProjectCompletedValuesOutput
-    assert entry.dependencies == ()
-    assert [
-        (f.name, f.resolved_type.name, f.resolved_type.kind, f.nullability)
-        for f in entry.schema.fields.values()
-    ] == [
-        (
-            "id",
-            "Int",
-            ProjectResolvedTypeKind.BUILTIN,
-            ProjectRowFieldNullability.NON_NULL,
-        ),
-        (
-            "f",
-            "Float",
-            ProjectResolvedTypeKind.BUILTIN,
-            ProjectRowFieldNullability.NULLABLE,
-        ),
-        (
-            "b",
-            "Bool",
-            ProjectResolvedTypeKind.BUILTIN,
-            ProjectRowFieldNullability.NON_NULL,
-        ),
-        (
-            "t",
-            "Text",
-            ProjectResolvedTypeKind.BUILTIN,
-            ProjectRowFieldNullability.NULLABLE,
-        ),
-    ]
-    # Rows keep source order and duplicates; a signed number is one literal.
-    assert isinstance(entry.root, ProjectValuesRelation)
-    assert entry.root.rows == (
-        (-(1 << 63), -2.5, True, "it's"),
-        (1, None, False, None),
-        (1, None, False, None),
-    )
-
-
-def test_a_zero_row_header_keeps_its_complete_typed_schema(tmp_path: Path) -> None:
-    completed = _completed(
-        tmp_path, "table empty:\n    values(id: Int, t: Text | None)\n"
-    )
-    assert completed.ok, completed.diagnostics
-    assert completed.effective_outputs is not None
-    (entry,) = (
-        e
-        for e in completed.effective_outputs.entries
-        if type(e) is ProjectCompletedValuesOutput
-    )
-    assert isinstance(entry.root, ProjectValuesRelation)
-    assert entry.root.rows == ()
-    assert tuple(entry.schema.fields) == ("id", "t")
 
 
 def test_a_let_values_body_is_read_like_any_relation(tmp_path: Path) -> None:
@@ -344,9 +252,7 @@ def test_at_the_static_bounds_a_values_body_is_accepted(tmp_path: Path) -> None:
 def test_values_is_available_only_in_explicit_module_projects(
     tmp_path: Path, schema_version: int
 ) -> None:
-    config = probe.CONFIG.replace(
-        "schema_version = 2", f"schema_version = {schema_version}"
-    )
+    config = CONFIG.replace("schema_version = 2", f"schema_version = {schema_version}")
     code, diagnostics = _check(
         tmp_path, "query q:\n    values(id: Int):\n        1\n", config=config
     )

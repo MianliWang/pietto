@@ -7,9 +7,8 @@ from __future__ import annotations
 
 import pytest
 
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, analyze
+from _pietto_semantic_public import Checked, checked, output_types
+
 
 PREFIX = """type Cents = Int
 shape Order:
@@ -36,19 +35,18 @@ def _grouped(call: str) -> str:
     )
 
 
-def _analyze(body: str) -> SemanticResult:
-    parsed = parse_source(PREFIX + body)
-    assert parsed.diagnostics == () and parsed.ast is not None, parsed.diagnostics
-    return analyze(parsed.ast)
+def _analyze(body: str) -> Checked:
+    parsed = checked(PREFIX + body)
+    return parsed
 
 
 def _rows(
-    result: SemanticResult,
+    result: Checked,
 ) -> list[tuple[str, str, int, int | None, str, str | None]]:
     return [
         (
             item.code,
-            item.severity.value,
+            item.severity,
             item.location.line,
             item.location.column,
             item.message,
@@ -76,13 +74,7 @@ def test_a_group_generator_sum_is_a_non_none_int(call: str) -> None:
     result = _analyze(_grouped(call.replace("'", '"')))
 
     assert result.diagnostics == ()
-    (relation,) = (
-        schema
-        for definition, schema in result.model.relation_row_schemas.items()
-        if getattr(definition, "name", None) == "q"
-    )
-    field = relation.fields["n"]
-    assert (field.resolved_type.name, field.nullability.value) == ("Int", "non_null")
+    assert output_types(result.source, "q")["n"] == ("Int", "non_null")
 
 
 def test_an_aggregate_query_without_group_by_reads_its_whole_input_as_a_group() -> None:
@@ -422,17 +414,12 @@ def test_member_reads_and_the_test_are_typed_as_input_row_reads() -> None:
 
 
 def test_a_generator_needs_the_field_types_of_its_input() -> None:
-    parsed = parse_source(
+    parsed = checked(
         'source raw = postgres.table("raw")\n'
         "query q:\n    from raw\n    group by k\n"
         "    select k, n = sum(1 for o in group if o.paid)\n"
     )
-    assert parsed.ast is not None
-    errors = [
-        item
-        for item in analyze(parsed.ast).diagnostics
-        if item.severity is Severity.ERROR
-    ]
+    errors = [item for item in parsed.diagnostics if item.severity == "error"]
 
     assert [(item.code, item.location.line, item.message) for item in errors] == [
         (
@@ -457,9 +444,8 @@ def test_a_relation_named_group_keeps_its_meaning_and_is_refused_in_sum() -> Non
         "    where any(o.customer_id == customers.id for o in group)\n"
         "    select id\n" + _grouped("sum(1 for o in group if o.paid)")
     )
-    parsed = parse_source(source)
-    assert parsed.ast is not None
-    rows = _rows(analyze(parsed.ast))
+    parsed = checked(source)
+    rows = _rows(parsed)
 
     hint = "rename the relation group to read this group's rows"
     assert rows == [
@@ -502,14 +488,8 @@ def test_a_let_named_group_keeps_its_meaning_and_is_refused_in_sum() -> None:
     ]
 
 
-def _schema_field(result: SemanticResult, relation: str, name: str) -> tuple[str, str]:
-    (schema,) = (
-        schema
-        for definition, schema in result.model.relation_row_schemas.items()
-        if getattr(definition, "name", None) == relation
-    )
-    field = schema.fields[name]
-    return field.resolved_type.name, field.nullability.value
+def _schema_field(result: Checked, relation: str, name: str) -> tuple[str, str]:
+    return output_types(result.source, relation)[name]
 
 
 @pytest.mark.parametrize(
@@ -876,10 +856,9 @@ def test_a_select_item_refuses_a_group_test_over_a_relation_named_group(
         + "query q:\n    from orders\n"
         + select.format(f"{name}(o.paid for o in group)")
     )
-    parsed = parse_source(source)
-    assert parsed.ast is not None
+    parsed = checked(source)
 
-    assert _rows(analyze(parsed.ast)) == [
+    assert _rows(parsed) == [
         (
             "PIE-S2334",
             "error",
@@ -981,7 +960,7 @@ def test_a_group_test_inherits_the_not_in_warning_of_where() -> None:
     )
 
     assert [(item.code, item.severity) for item in warned.diagnostics] == [
-        ("PIE-S2384", Severity.WARNING)
+        ("PIE-S2384", "warning")
     ]
     assert silenced.diagnostics == ()
 
@@ -1065,7 +1044,7 @@ def test_count_of_a_bool_field_warns_that_false_counts_too() -> None:
     ] == [
         (
             "PIE-S2388",
-            Severity.WARNING,
+            "warning",
             line,
             f"`count({written})` counts every row whose paid is not None, False "
             "included; to count the rows where it is True, write "

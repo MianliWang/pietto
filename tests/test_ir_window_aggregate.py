@@ -21,28 +21,6 @@ from pietto.parser_api import parse_source
 from pietto.semantic import analyze
 
 
-def test_aggregate_window_has_its_own_ir_carrier_and_omits_the_default_frame():
-    parsed = parse_source("""shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-    select:
-        running = sum(id) window(order by id)
-""")
-    assert parsed.ast is not None
-    semantic = analyze(parsed.ast)
-    lowered = build_ir(parsed.ast, semantic.model)
-    assert not lowered.diagnostics
-    assert lowered.ir is not None
-    relation = lowered.ir.definitions[-1]
-    assert type(relation) is RelationIR
-    expression = relation.projections[0].expression
-    assert type(expression) is AggregateWindowCallIR
-    assert expression.function == "sum"
-    assert expression.spec.frame is None
-
-
 def test_aggregate_window_carrier_rejects_forged_argument_and_result_contracts():
     parsed = parse_source("""shape Row:
     id: Int

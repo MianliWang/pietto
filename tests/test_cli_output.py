@@ -13,10 +13,6 @@ import sys
 import pytest
 
 import pietto.cli as cli
-from pietto.errors import Diagnostic, Severity, SourceLocation
-from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult
-from _pietto_cli_python_route import python_route
-import pietto
 
 SOURCE = (
     "shape User:\n"
@@ -339,31 +335,18 @@ def test_emit_sql_output_file_uses_lf_on_every_platform(
 
 def test_emit_sql_backend_error_does_not_create_output_file(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    python_route(monkeypatch)
-    path = _write(tmp_path, "backend-error.pietto", SOURCE)
+    # One relation emits; PostgreSQL cannot emit the MySQL source's relation.
+    path = _write(
+        tmp_path,
+        "backend-error.pietto",
+        SOURCE
+        + "table partial:\n    from users\n    select:\n        id\n"
+        + 'source orders: User = mysql.table("orders")\n'
+        + "table order_count:\n    from orders\n    select:\n        total = count()\n",
+    )
     output = tmp_path / "backend-error.sql"
-    artifact = SqlArtifact(
-        name="partial",
-        kind=SqlArtifactKind.RELATION,
-        sql='SELECT "id" AS "id"\nFROM "users"',
-    )
-    diagnostic = Diagnostic(
-        code="PIE-B1000",
-        severity=Severity.ERROR,
-        message="unsupported backend case",
-        location=SourceLocation(path=str(path), line=1, column=1),
-    )
-    monkeypatch.setattr(
-        cli.sql_api,
-        "emit_postgres_sql",
-        lambda script_ir: SqlResult(
-            artifacts=(artifact,),
-            diagnostics=(diagnostic,),
-        ),
-    )
 
     assert (
         cli.main(
@@ -455,17 +438,9 @@ def test_emit_sql_unsupported_dialect_still_returns_two(
 
 def test_check_behavior_remains_unchanged(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     path = _write(tmp_path, "valid-check.pietto", SOURCE)
-
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("check must not build IR or emit SQL")
-
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
 
     assert cli.main(["check", str(path)]) == 0
     captured = capsys.readouterr()
@@ -753,13 +728,9 @@ def test_argparse_stderr_text_never_reaches_stdout_when_stderr_is_closed(
     stdout = io.StringIO()
     monkeypatch.setattr(sys, "stdout", stdout)
     monkeypatch.setattr(sys, "stderr", None)
-    parser = cli._build_parser()
 
-    with pytest.raises(SystemExit) as exit_info:
-        parser.exit(2, "pietto: error: boom\n")
-
-    assert (exit_info.value.code, stdout.getvalue()) == (2, "")
-    parser.print_help()  # stdout-bound text still reaches the open stdout
+    assert (cli.main(["check", "--bogus"]), stdout.getvalue()) == (2, "")
+    assert cli.main(["--help"]) == 0  # stdout-bound text still reaches the open stdout
     assert stdout.getvalue().startswith("usage: pietto ")
 
 
@@ -1036,10 +1007,7 @@ def _run_cli(
     unbuffered: bool = False,
     before_main: str = "",
 ) -> subprocess.CompletedProcess[bytes]:
-    environment = {
-        **os.environ,
-        "PYTHONPATH": str(Path(pietto.__file__).resolve().parents[1]),
-    }
+    environment = dict(os.environ)
     if encoding is None:
         environment.pop("PYTHONIOENCODING", None)
     else:

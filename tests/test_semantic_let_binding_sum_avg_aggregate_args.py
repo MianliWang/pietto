@@ -1,27 +1,18 @@
 from __future__ import annotations
 
 import json
-from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 import pietto.cli as cli
-from pietto.ast_nodes import QueryDef, TableDef
-from pietto.errors import Severity
-from pietto.ir import (
-    AggregateCallIR,
-    BinaryIR,
-    FieldRefIR,
-    RelationIR,
-    ScriptIR,
-    build_ir,
+from _pietto_semantic_expressions import (
+    Analysis,
+    ValueFacts,
+    analysis,
+    emitted_sql,
 )
-from pietto.parser_api import parse_source
-from pietto.semantic import EffectiveNullability, RowField, SemanticResult, analyze
-from pietto.sql import SqlArtifactKind, emit_postgres_sql
-from pietto.sql.mysql import emit_mysql_sql
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -51,20 +42,19 @@ def test_sum_avg_row_let_arguments_are_semantically_accepted() -> None:
         "        average_net = avg(net)\n"
         "        average_weighted = avg(weighted)\n"
     )
-    relation = _relation_ast(semantic)
-    schema = semantic.model.relation_row_schemas[relation]
+    schema = semantic.schema()
 
     assert _errors(semantic) == []
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NULLABLE)
+    _assert_field(schema["total"], "Int", "nullable")
     _assert_field(
-        schema.fields["average_net"],
+        schema["average_net"],
         "Float",
-        EffectiveNullability.NULLABLE,
+        "nullable",
     )
     _assert_field(
-        schema.fields["average_weighted"],
+        schema["average_weighted"],
         "Float",
-        EffectiveNullability.NULLABLE,
+        "nullable",
     )
 
 
@@ -81,17 +71,16 @@ def test_grouped_sum_avg_row_let_arguments_are_semantically_accepted() -> None:
         "        total = sum(gross)\n"
         "        average_weighted = avg(weighted)\n"
     )
-    relation = _relation_ast(semantic)
-    schema = semantic.model.relation_row_schemas[relation]
+    schema = semantic.schema()
 
     assert _errors(semantic) == []
-    assert list(schema.fields) == ["status", "total", "average_weighted"]
-    _assert_field(schema.fields["status"], "Text", EffectiveNullability.NON_NULL)
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NULLABLE)
+    assert list(schema) == ["status", "total", "average_weighted"]
+    _assert_field(schema["status"], "Text", "non_null")
+    _assert_field(schema["total"], "Int", "nullable")
     _assert_field(
-        schema.fields["average_weighted"],
+        schema["average_weighted"],
         "Float",
-        EffectiveNullability.NULLABLE,
+        "nullable",
     )
 
 
@@ -145,25 +134,6 @@ def test_sql_inlines_sum_avg_row_let_arguments_without_hidden_layers(
             assert fragment not in sql.upper()
         else:
             assert fragment not in sql
-
-
-def test_ir_aggregate_arguments_inline_expand_row_let_names() -> None:
-    relation = _relation_ir(
-        "query aggregate_orders:\n"
-        "    from orders\n"
-        "    let gross = amount + tax\n"
-        "    let net = gross - discount\n"
-        "    select:\n"
-        "        total = sum(gross)\n"
-        "        average_net = avg(net)\n"
-    )
-
-    total = _aggregate_projection(relation, "total")
-    average_net = _aggregate_projection(relation, "average_net")
-
-    assert isinstance(total.arguments[0], BinaryIR)
-    assert isinstance(average_net.arguments[0], BinaryIR)
-    assert not _field_refs_named(relation, {"gross", "net"})
 
 
 def test_cli_json_and_explain_shapes_remain_compatible(
@@ -307,84 +277,37 @@ def test_unsupported_sum_avg_let_expansion_shapes_keep_existing_diagnostics(
     assert _error_codes(semantic) == [expected_code]
 
 
-def _semantic_for(source: str) -> SemanticResult:
-    result = parse_source(SOURCE_PREFIX + source, path="phase43-slice2.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return analyze(result.ast)
-
-
-def _relation_ast(semantic: SemanticResult) -> TableDef | QueryDef:
-    for definition in semantic.model.relation_row_schemas:
-        if definition.name == "aggregate_orders":
-            return definition
-    raise AssertionError("aggregate_orders relation not found")
-
-
-def _relation_ir(source: str, *, prefix: str = SOURCE_PREFIX) -> RelationIR:
-    script_ir = _script_ir(source, prefix=prefix)
-    relation = script_ir.definitions[-1]
-    assert isinstance(relation, RelationIR)
-    return relation
-
-
-def _script_ir(source: str, *, prefix: str = SOURCE_PREFIX) -> ScriptIR:
-    result = parse_source(prefix + source, path="phase43-slice2.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    semantic = analyze(result.ast)
-    assert semantic.diagnostics == ()
-    assert semantic.script is not None
-    ir_result = build_ir(semantic.script, semantic.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir
+def _semantic_for(source: str) -> Analysis:
+    return analysis(SOURCE_PREFIX + source)
 
 
 def _sql_for(source: str, *, prefix: str, dialect: str) -> str:
-    script_ir = _script_ir(source, prefix=prefix)
-    result = (
-        emit_mysql_sql(script_ir)
-        if dialect == "mysql"
-        else emit_postgres_sql(script_ir)
-    )
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].kind is SqlArtifactKind.RELATION
-    return result.artifacts[0].sql
-
-
-def _aggregate_projection(relation: RelationIR, name: str) -> AggregateCallIR:
-    for projection in relation.projections:
-        if projection.name != name:
-            continue
-        assert isinstance(projection.expression, AggregateCallIR)
-        return projection.expression
-    raise AssertionError(f"projection not found: {name}")
+    (sql,) = emitted_sql(prefix + source, dialect).values()
+    return sql
 
 
 def _assert_field(
-    field: RowField,
+    field: ValueFacts,
     expected_type: str,
-    expected_nullability: EffectiveNullability,
+    expected_nullability: str,
 ) -> None:
     assert field.resolved_type.name == expected_type
-    assert field.nullability is expected_nullability
+    assert field.nullability == expected_nullability
 
 
-def _error_codes(semantic: SemanticResult) -> list[str]:
+def _error_codes(semantic: Analysis) -> list[str]:
     return [
         diagnostic.code
         for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
-def _errors(semantic: SemanticResult) -> list[tuple[str, str]]:
+def _errors(semantic: Analysis) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
@@ -399,20 +322,3 @@ def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
     assert captured.err == ""
     assert captured.out.endswith("\n")
     return cast(dict[str, object], json.loads(captured.out))
-
-
-def _field_refs_named(relation: RelationIR, names: set[str]) -> bool:
-    return any(ref.name in names for ref in _field_refs(relation))
-
-
-def _field_refs(value: object) -> tuple[FieldRefIR, ...]:
-    refs: list[FieldRefIR] = []
-    if isinstance(value, FieldRefIR):
-        refs.append(value)
-    if isinstance(value, tuple):
-        for item in value:
-            refs.extend(_field_refs(item))
-    elif is_dataclass(value) and not isinstance(value, type):
-        for field in fields(value):
-            refs.extend(_field_refs(getattr(value, field.name)))
-    return tuple(refs)

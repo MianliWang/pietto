@@ -1,48 +1,42 @@
 from __future__ import annotations
 
-from pietto.semantic import EffectiveNullability, TypeKind, ValueTypeKind
-
-from _pietto_semantic_expressions import expression_facts
+from _pietto_semantic_expressions import diagnostics, expression_facts, run_json
 
 
 def test_expression_nullability_rules_preserve_current_behavior() -> None:
     for expression, type_name, nullability in (
-        ("True", "Bool", EffectiveNullability.NON_NULL),
-        ('"text"', "Text", EffectiveNullability.NON_NULL),
-        ("1", "Int", EffectiveNullability.NON_NULL),
-        ("1.5", "Float", EffectiveNullability.NON_NULL),
-        ("+amount", "Int", EffectiveNullability.NON_NULL),
-        ("-weight", "Float", EffectiveNullability.NULLABLE),
-        ("amount + tax", "Int", EffectiveNullability.UNKNOWN),
-        ("amount - tax", "Int", EffectiveNullability.UNKNOWN),
-        ("amount * tax", "Int", EffectiveNullability.UNKNOWN),
-        ("amount % tax", "Int", EffectiveNullability.UNKNOWN),
-        ("active and active", "Bool", EffectiveNullability.UNKNOWN),
-        ("active or active", "Bool", EffectiveNullability.UNKNOWN),
-        ("amount > tax", "Bool", EffectiveNullability.UNKNOWN),
-        ("1 <= amount <= 10", "Bool", EffectiveNullability.UNKNOWN),
-        ("amount is None", "Bool", EffectiveNullability.NON_NULL),
-        ("amount is not None", "Bool", EffectiveNullability.NON_NULL),
-        ("lower(status)", "Text", EffectiveNullability.NON_NULL),
-        ("len(status)", "Int", EffectiveNullability.NON_NULL),
-        ('matches(status, "ok")', "Bool", EffectiveNullability.UNKNOWN),
+        ("True", "Bool", "non_null"),
+        ('"text"', "Text", "non_null"),
+        ("1", "Int", "non_null"),
+        ("1.5", "Float", "non_null"),
+        ("+amount", "Int", "non_null"),
+        ("-weight", "Float", "nullable"),
+        ("amount + tax", "Int", "unknown"),
+        ("amount - tax", "Int", "unknown"),
+        ("amount * tax", "Int", "unknown"),
+        ("amount % tax", "Int", "unknown"),
+        ("active and active", "Bool", "unknown"),
+        ("active or active", "Bool", "unknown"),
+        ("amount > tax", "Bool", "unknown"),
+        ("1 <= amount <= 10", "Bool", "unknown"),
+        ("amount is None", "Bool", "non_null"),
+        ("amount is not None", "Bool", "non_null"),
+        ("lower(status)", "Text", "non_null"),
+        ("len(status)", "Int", "non_null"),
+        ('matches(status, "ok")', "Bool", "unknown"),
     ):
         value, diagnostics = expression_facts(expression)
-        assert value.kind is ValueTypeKind.KNOWN
-        assert value.resolved_type.kind is TypeKind.BUILTIN
+        assert value.kind == "known"
+        assert value.resolved_type.kind == "builtin"
         assert value.resolved_type.name == type_name
-        assert value.nullability is nullability
+        assert value.nullability == nullability
         assert diagnostics == ()
 
 
 def test_declared_types_have_two_states_and_only_shapeless_fields_stay_unknown() -> (
     None
 ):
-    from pietto.parser_api import parse_source
-    from pietto.semantic import analyze
-    from pietto.semantic.model import CheckMode
-
-    parsed = parse_source(
+    source = (
         "shape Order:\n"
         "    id: Int\n"
         "    customer_id: Int\n"
@@ -66,42 +60,44 @@ def test_declared_types_have_two_states_and_only_shapeless_fields_stay_unknown()
         "    select:\n"
         "        x = raw.x\n"
     )
-    assert parsed.diagnostics == () and parsed.ast is not None
-
-    result = analyze(parsed.ast, mode_override=CheckMode.STRICT)
+    found = diagnostics(source, "--check-mode", "strict")
+    # Explain needs IR, which neither a shapeless source (PIE-I1000) nor a
+    # single-file JOIN relation has: it reads the shaped sources through a plain
+    # query. The LEFT JOIN's null-extension of a bare field is public as
+    # PIE-S2383 (test_semantic_null_warnings).
+    shaped = source[: source.index('source raw = ')] + (
+        "query listed:\n"
+        "    from customers\n"
+        "    select:\n"
+        "        name = customers.name\n"
+        "        note = customers.note\n"
+    )
+    metadata = run_json("explain", shaped)["metadata"]
 
     # Bare types report no implicit-nullability diagnostic in any mode.
-    assert [(item.code, item.location.line) for item in result.diagnostics] == [
-        ("PIE-S2303", 10)
-    ]
+    assert [(item.code, item.location.line) for item in found] == [("PIE-S2303", 10)]
     sources = {
-        source.name: {name: field.nullability for name, field in schema.fields.items()}
-        for source, schema in result.model.source_row_schemas.items()
+        entry["name"]: {
+            field["name"]: field["nullability"] for field in entry["schema"]["fields"]
+        }
+        for entry in metadata["sources"]
     }
     assert sources == {
         "orders": {
-            "id": EffectiveNullability.NON_NULL,
-            "customer_id": EffectiveNullability.NON_NULL,
+            "id": "non_null",
+            "customer_id": "non_null",
         },
         "customers": {
-            "id": EffectiveNullability.NON_NULL,
-            "name": EffectiveNullability.NON_NULL,
-            "note": EffectiveNullability.NULLABLE,
+            "id": "non_null",
+            "name": "non_null",
+            "note": "nullable",
         },
-        "raw": {},
     }
     relations = {
-        relation.name: {
-            name: field.nullability for name, field in schema.fields.items()
+        entry["name"]: {
+            field["name"]: field["nullability"]
+            for field in entry["output_schema"]["fields"]
         }
-        for relation, schema in result.model.relation_row_schemas.items()
+        for entry in metadata["relations"]
     }
-    # The LEFT JOIN null-extends the bare `name` field of its target.
-    assert relations == {
-        "joined": {
-            "order_id": EffectiveNullability.NON_NULL,
-            "name": EffectiveNullability.NULLABLE,
-            "note": EffectiveNullability.NULLABLE,
-        },
-        "unshaped": {"x": EffectiveNullability.UNKNOWN},
-    }
+    assert relations == {"listed": {"name": "non_null", "note": "nullable"}}

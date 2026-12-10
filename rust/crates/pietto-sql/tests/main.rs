@@ -21,6 +21,8 @@ mod literals;
 mod mysql_double;
 #[path = "mysql_paired_names.rs"]
 mod mysql_paired_names;
+#[path = "mysql_render.rs"]
+mod mysql_render;
 #[path = "oracle_emit.rs"]
 mod oracle_emit;
 #[path = "oracle_expressions.rs"]

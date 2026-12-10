@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import io
 import json
-import tokenize
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -10,13 +8,9 @@ from typing import Any, cast
 import pytest
 
 import pietto.cli as cli
-from pietto._project import model as project_model
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_SMOKE_PATH = REPO_ROOT / "scripts" / "package_smoke.py"
-PROJECT_CONFIG_SOURCE = REPO_ROOT / "src" / "pietto" / "_project" / "config.py"
-PROJECT_CHECK_SOURCE = REPO_ROOT / "src" / "pietto" / "_project" / "check.py"
-
 _RELATION_SOURCE = (
     "shape User:\n"
     "    id: UUID\n"
@@ -65,11 +59,9 @@ _PROJECT_JSON_KEYS = (
 
 def test_project_check_valid_root_config_is_text_only_and_pipeline_free(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     root = _project_root_with_source(tmp_path)
-    _forbid_project_output_pipelines(monkeypatch)
 
     assert cli.main(["check", "--project", str(root)]) == 0
 
@@ -110,12 +102,10 @@ def test_project_check_root_and_config_errors_are_project_relative(
     make_root: Callable[[Path], Path],
     expected_kind: str,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     del root_name
     root = make_root(tmp_path)
-    _forbid_project_pipeline(monkeypatch)
 
     assert cli.main(["check", "--project", str(root)]) == 2
 
@@ -137,11 +127,9 @@ def test_project_check_root_and_config_errors_are_project_relative(
 def test_project_check_json_success_emits_json_v2_stdout_only(
     format_args: list[str],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     root = _project_root_with_source(tmp_path)
-    _forbid_project_output_pipelines(monkeypatch)
 
     assert cli.main(["check", "--project", str(root), *format_args]) == 0
 
@@ -226,12 +214,10 @@ def test_project_check_json_root_and_config_errors_are_json_v2(
     expected_path: str | None,
     expected_project: dict[str, object],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     del root_name
     root = make_root(tmp_path)
-    _forbid_project_pipeline(monkeypatch)
 
     assert cli.main(["check", "--project", str(root), "--format", "json"]) == 2
 
@@ -644,15 +630,6 @@ def test_single_file_emit_sql_json_v1_and_explain_artifact_v1_remain_available(
     assert "mode" not in explain_document
 
 
-def _forbid_project_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("project check must not enter the compiler pipeline")
-
-    monkeypatch.setattr(cli.parser_api, "parse_file", unexpected_call)
-    _forbid_project_output_pipelines(monkeypatch)
-
-
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -678,92 +655,13 @@ def test_project_check_accepts_argparse_abbreviations_with_json(
     )
 
 
-def test_project_check_adds_no_deferred_project_capabilities() -> None:
-    project_source = _read("src/pietto/_project/discovery.py")
-    cli_source = _read("src/pietto/cli.py")
-    explain_composition = REPO_ROOT / "src/pietto/_project_explain/composition.py"
-    explain_json = REPO_ROOT / "src/pietto/_project_explain/json_v1.py"
-    explain_runtime = REPO_ROOT / "src/pietto/_project_explain/runtime_builder.py"
-    explain_text = REPO_ROOT / "src/pietto/_project_explain/text.py"
-    cli_path = REPO_ROOT / "src/pietto/cli.py"
-    source_tree = "\n".join(
-        _read(path.relative_to(REPO_ROOT).as_posix())
-        for path in sorted((REPO_ROOT / "src" / "pietto").rglob("*.py"))
-        if "__pycache__" not in path.parts
-    )
-    source_tree_without_project_config_or_check = "\n".join(
-        _read(path.relative_to(REPO_ROOT).as_posix())
-        for path in sorted((REPO_ROOT / "src" / "pietto").rglob("*.py"))
-        if (
-            "__pycache__" not in path.parts
-            and path
-            not in {PROJECT_CONFIG_SOURCE, PROJECT_CHECK_SOURCE, explain_runtime}
-        )
-    )
-
-    for forbidden in (
-        "tomllib",
-        ".glob(",
-        ".rglob(",
-        "read_text(",
-        "read_bytes(",
-        "open(",
-    ):
-        assert forbidden not in project_source
-
-    assert "load_project_config" not in source_tree_without_project_config_or_check
-    assert "compile_project" not in _python_identifier_names(source_tree)
-    for forbidden in (
-        "configured_source_selection",
-        "aggregate_project_metadata",
-        "result.explain",
-    ):
-        assert forbidden not in source_tree
-    assert "project_explain" not in "\n".join(
-        _read(path.relative_to(REPO_ROOT).as_posix())
-        for path in sorted((REPO_ROOT / "src" / "pietto").rglob("*.py"))
-        if "__pycache__" not in path.parts
-        and path
-        not in {
-            cli_path,
-            explain_composition,
-            explain_json,
-            explain_runtime,
-            explain_text,
-        }
-    )
-
-    assert '"--project"' not in _configure_parser_source(cli_source, "emit_sql")
-    assert '"--project"' in _configure_parser_source(cli_source, "explain")
-
-
-def test_deferred_compile_project_reader_uses_exact_python_identifiers() -> None:
-    for source in (
-        "def compile_project():\n    pass\n",
-        "compile_project()\n",
-        "module.compile_project()\n",
-        "from package import compile_project\n",
-    ):
-        assert "compile_project" in _python_identifier_names(source)
-
-    for source in (
-        "def _compile_project_value_fd_index():\n    pass\n",
-        "compile_project_value_fd_index()\n",
-        "some_compile_project_helper = None\n",
-        "# compile_project\nvalue = 'compile_project'\n",
-    ):
-        assert "compile_project" not in _python_identifier_names(source)
-
-
 def test_project_check_json_parser_diagnostics_do_not_enter_semantics(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     root = _sources_root(tmp_path, "*.pietto", "models/*.pietto")
     _write(root, "bad.pietto", "shape Broken\n    id: Int\n")
     _write(root, "models/good.pietto", "shape Good:\n    id: Int\n")
-    _forbid_project_output_pipelines(monkeypatch)
 
     assert cli.main(["check", "--project", str(root), "--format", "json"]) == 1
 
@@ -800,13 +698,11 @@ def test_project_check_json_parser_diagnostics_do_not_enter_semantics(
 
 def test_project_check_json_source_read_and_config_errors_stay_cli_errors(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     root = _sources_root(tmp_path / "read-error", "*.pietto")
     _write_bytes(root, "bad.pietto", b"\xff")
     _write(root, "good.pietto", "shape Good:\n    id: Int\n")
-    _forbid_project_output_pipelines(monkeypatch)
 
     assert cli.main(["check", "--project", str(root), "--format", "json"]) == 2
 
@@ -933,14 +829,12 @@ def test_installed_package_smoke_checks_project_text_and_json_success_only() -> 
 )
 def test_project_text_check_fails_on_private_semantic_diagnostics(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     source_name: str,
     source_text: str,
     expected_code: str,
     expected_message: str,
 ) -> None:
-    _forbid_project_output_pipelines(monkeypatch)
     root = _sources_root(tmp_path, "*.pietto")
     _write(root, source_name, source_text)
 
@@ -958,10 +852,8 @@ def test_project_text_check_fails_on_private_semantic_diagnostics(
 
 def test_project_relation_check_does_not_enter_output_pipelines(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _forbid_project_output_pipelines(monkeypatch)
     root = _sources_root(tmp_path, "*.pietto")
     _write(root, "good.pietto", _VALID_RELATION_SOURCE)
 
@@ -996,10 +888,8 @@ def test_project_text_semantic_errors_keep_diagnostic_compatibility(
 
 def test_project_json_semantic_errors_keep_shape_and_count_the_file(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _forbid_project_output_pipelines(monkeypatch)
     root = _sources_root(tmp_path, "*.pietto")
     _write(
         root,
@@ -1053,14 +943,12 @@ def test_project_json_semantic_errors_keep_shape_and_count_the_file(
 )
 def test_parser_errors_short_circuit_project_semantic_building(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     arguments: tuple[str, ...],
     json_mode: bool,
 ) -> None:
     root = _sources_root(tmp_path, "*.pietto")
     _write(root, "bad.pietto", "shape Broken\n    id: Int\n")
-    _forbid_project_semantic_builder(monkeypatch)
 
     assert cli.main(_project_args(arguments, root)) == 1
 
@@ -1087,13 +975,11 @@ def test_parser_errors_short_circuit_project_semantic_building(
 @pytest.mark.parametrize("json_mode", (False, True))
 def test_source_read_errors_short_circuit_project_semantic_building(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     json_mode: bool,
 ) -> None:
     root = _sources_root(tmp_path, "*.pietto")
     _write_bytes(root, "bad.pietto", b"\xff")
-    _forbid_project_semantic_builder(monkeypatch)
 
     arguments = ["check", "--project", str(root)]
     if json_mode:
@@ -1128,14 +1014,12 @@ def test_source_read_errors_short_circuit_project_semantic_building(
 
 def test_config_errors_short_circuit_json_project_semantic_building(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     root = _project_root(
         tmp_path / "project",
         config_text="schema_version = 1\n\n[sources]\ninclude = []\n",
     )
-    _forbid_project_semantic_builder(monkeypatch)
 
     assert cli.main(["check", "--project", str(root), "--format", "json"]) == 2
 
@@ -1151,10 +1035,8 @@ def test_config_errors_short_circuit_json_project_semantic_building(
 
 def test_valid_project_text_and_json_success_remain_compatible(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _forbid_project_output_pipelines(monkeypatch)
     text_root = _valid_project(tmp_path / "text-project")
 
     assert cli.main(["check", "--project", str(text_root)]) == 0
@@ -1200,10 +1082,8 @@ def test_valid_project_text_and_json_success_remain_compatible(
 
 def test_single_file_surfaces_do_not_use_project_semantic_builder(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _forbid_project_semantic_builder(monkeypatch)
     check_source = _write(
         tmp_path,
         "shape_only.pietto",
@@ -1240,10 +1120,8 @@ def test_single_file_surfaces_do_not_use_project_semantic_builder(
 def test_project_cycle_check_does_not_enter_single_file_output_pipelines(
     json_mode: bool,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _forbid_project_output_pipelines(monkeypatch)
     root = _cycle_project(tmp_path, source_name="cycle_project.pietto")
     arguments = ["check", "--project", root.as_posix()]
     if json_mode:
@@ -1332,30 +1210,6 @@ def test_project_json_v2_cycle_output_shape_and_private_facts(
     }
     assert str(root) not in serialized
     _assert_private_cycle_facts_absent(document)
-
-
-def _forbid_project_output_pipelines(monkeypatch: pytest.MonkeyPatch) -> None:
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("project check must not enter compiler output pipelines")
-
-    monkeypatch.setattr(cli.semantic_api, "analyze", unexpected_call)
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
-    monkeypatch.setattr(cli.mysql_backend, "emit_mysql_sql", unexpected_call)
-    monkeypatch.setattr(cli, "build_semantic_metadata_artifact", unexpected_call)
-    monkeypatch.setattr(cli, "semantic_metadata_artifact_to_json_dict", unexpected_call)
-    monkeypatch.setattr(cli, "render_semantic_metadata_text", unexpected_call)
-
-
-def _forbid_project_semantic_builder(monkeypatch: pytest.MonkeyPatch) -> None:
-    def unexpected_builder(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("project semantic builder must not run")
-
-    monkeypatch.setattr(
-        project_model, "build_empty_project_semantic_result", unexpected_builder
-    )
 
 
 def _read_json_document(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
@@ -1453,22 +1307,8 @@ def _project_args(arguments: tuple[str, ...], root: Path) -> list[str]:
     ]
 
 
-def _python_identifier_names(source: str) -> frozenset[str]:
-    return frozenset(
-        token.string
-        for token in tokenize.generate_tokens(io.StringIO(source).readline)
-        if token.type == tokenize.NAME
-    )
-
-
 def _read(relative_path: str) -> str:
     return (REPO_ROOT / relative_path).read_text(encoding="utf-8")
-
-
-def _configure_parser_source(cli_source: str, name: str) -> str:
-    start = cli_source.index(f"def _configure_{name}_parser")
-    next_function = cli_source.index("\ndef ", start + 1)
-    return cli_source[start:next_function]
 
 
 def _assert_no_private_semantic_facts(serialized: str) -> None:

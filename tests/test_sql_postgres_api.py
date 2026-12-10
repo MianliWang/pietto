@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 import re
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
@@ -11,11 +10,9 @@ from _pietto_repo_facts import REPOSITORY_FACTS
 import pietto.ir as ir_api
 import pietto.parser_api as parser_api
 import pietto.semantic as semantic_api
-import pietto.sql as sql_api
-import pietto.sql.postgres as postgres_module
 from pietto.errors import Diagnostic, Severity
 from pietto.ir import CallIR, RelationIR, ScriptIR, SourceIR, build_ir
-from pietto.parser_api import parse_file, parse_source
+from pietto.parser_api import parse_source
 from pietto.semantic import analyze
 from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult, emit_postgres_sql
 
@@ -49,72 +46,6 @@ PIPELINE_SOURCE = (
 )
 
 
-def test_public_sql_api_is_complete_and_internal_helpers_stay_private() -> None:
-    assert sql_api.__all__ == [
-        "SqlArtifact",
-        "SqlArtifactKind",
-        "SqlResult",
-        "emit_postgres_sql",
-    ]
-    assert all(hasattr(sql_api, name) for name in sql_api.__all__)
-    for internal in (
-        "quote_identifier",
-        "render_expression_sql",
-        "render_relation_sql",
-        "_unsupported_definition_diagnostic",
-    ):
-        assert not hasattr(sql_api, internal)
-    assert not hasattr(ir_api, "compile_to_ir")
-
-
-def test_the_path_to_emit_postgres_sql_keeps_the_names_it_reads() -> None:
-    """Its input is built only through parse_source, analyze and build_ir, so
-    they, the parameters the path passes and the attributes read here freeze
-    with emit_postgres_sql; analyze's mode_override, the semantic model and
-    ScriptIR stay internal. build_ir reads the analyzed script, whose def
-    calls are inlined, not the parsed one."""
-    assert tuple(inspect.signature(parse_source).parameters)[0] == "source"
-    assert tuple(inspect.signature(analyze).parameters)[0] == "script"
-    assert tuple(inspect.signature(build_ir).parameters) == ("script", "semantic_model")
-    parsed = parse_source(
-        "def twice(x: Int) -> Int:\n    return x * 2\n"
-        + PIPELINE_SOURCE
-        + "table doubled:\n    from active_users\n    select:\n"
-        + "        d = twice(1)\n"
-    )
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    analyzed = analyze(parsed.ast)
-    assert analyzed.script is not None
-    lowered = build_ir(analyzed.script, analyzed.model)
-    assert lowered.ir is not None
-    assert (analyzed.diagnostics, lowered.diagnostics) == ((), ())
-    assert [artifact.name for artifact in emit_postgres_sql(lowered.ir).artifacts] == [
-        "active_users",
-        "active_user_emails",
-        "doubled",
-    ]
-
-
-def test_empty_script_ir_returns_successful_empty_result() -> None:
-    result = emit_postgres_sql(ScriptIR(definitions=()))
-
-    assert result == SqlResult(artifacts=(), diagnostics=())
-    assert isinstance(result.artifacts, tuple)
-    assert isinstance(result.diagnostics, tuple)
-
-
-def test_nonempty_script_ir_emits_relations_and_skips_metadata() -> None:
-    script_ir = _compile_ir(PIPELINE_SOURCE)
-
-    result = emit_postgres_sql(script_ir)
-
-    assert [artifact.name for artifact in result.artifacts] == [
-        "active_users",
-        "active_user_emails",
-    ]
-    assert result.diagnostics == ()
-
-
 def test_sql_models_are_frozen_and_tuple_backed() -> None:
     artifact = SqlArtifact(
         name="active_users",
@@ -129,23 +60,6 @@ def test_sql_models_are_frozen_and_tuple_backed() -> None:
         artifact.sql = "SELECT 1"  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
         result.artifacts = ()  # type: ignore[misc]
-
-
-def test_emitter_has_no_sqlglot_or_ddl_emission() -> None:
-    source = inspect.getsource(postgres_module)
-    result = emit_postgres_sql(_compile_ir(PIPELINE_SOURCE))
-
-    assert "sqlglot" not in source
-    assert [artifact.name for artifact in result.artifacts] == [
-        "active_users",
-        "active_user_emails",
-    ]
-    assert all(
-        keyword not in artifact.sql.upper()
-        for artifact in result.artifacts
-        for keyword in ("CREATE", "ALTER", "DROP")
-    )
-    assert not hasattr(ir_api, "compile_to_ir")
 
 
 def test_sql_entry_point_accepts_script_ir_without_running_earlier_stages(
@@ -187,40 +101,6 @@ def test_empty_and_metadata_only_ir_are_successful_noops() -> None:
 
     assert emit_postgres_sql(ScriptIR(definitions=())) == SqlResult((), ())
     assert emit_postgres_sql(metadata_ir) == SqlResult((), ())
-
-
-def test_current_pipeline_emits_stable_ordered_relation_sql() -> None:
-    result = emit_postgres_sql(_compile_ir(PIPELINE_SOURCE))
-
-    assert [
-        (artifact.name, artifact.kind, artifact.sql) for artifact in result.artifacts
-    ] == [
-        (
-            "active_users",
-            SqlArtifactKind.RELATION,
-            "SELECT\n"
-            '    "id" AS "id",\n'
-            '    lower(trim("email")) AS "normalized_email"\n'
-            'FROM "users"\n'
-            'WHERE "active" = TRUE',
-        ),
-        (
-            "active_user_emails",
-            SqlArtifactKind.RELATION,
-            'WITH "active_users" AS (\n'
-            "SELECT\n"
-            '    "id" AS "id",\n'
-            '    lower(trim("email")) AS "normalized_email"\n'
-            'FROM "users"\n'
-            'WHERE "active" = TRUE\n'
-            ")\n"
-            "SELECT\n"
-            '    "normalized_email" AS "normalized_email"\n'
-            'FROM "active_users"\n'
-            "WHERE \"normalized_email\" ~ '@'",
-        ),
-    ]
-    assert result.diagnostics == ()
 
 
 def test_supported_artifacts_and_ordered_backend_diagnostics_can_coexist() -> None:
@@ -275,51 +155,6 @@ def test_supported_artifacts_and_ordered_backend_diagnostics_can_coexist() -> No
         ("PIE-B1000", "bad_connector"),
         ("PIE-B1000", "bad_expression"),
     ]
-
-
-@pytest.mark.parametrize("path", EXAMPLE_PATHS, ids=str)
-def test_all_committed_examples_complete_the_sql_pipeline(path: Path) -> None:
-    parse_result = parse_file(path)
-    assert parse_result.diagnostics == (), _format_diagnostics(
-        path,
-        "parser",
-        parse_result.diagnostics,
-    )
-    assert parse_result.ast is not None
-
-    semantic_result = analyze(parse_result.ast)
-    semantic_errors = tuple(
-        diagnostic
-        for diagnostic in semantic_result.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    )
-    assert semantic_errors == (), _format_diagnostics(
-        path,
-        "semantic",
-        semantic_errors,
-    )
-
-    ir_result = build_ir(
-        semantic_result.script or parse_result.ast, semantic_result.model
-    )
-    ir_errors = tuple(
-        diagnostic
-        for diagnostic in ir_result.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    )
-    assert ir_errors == (), _format_diagnostics(path, "IR", ir_errors)
-    assert ir_result.ir is not None
-
-    sql_result = emit_postgres_sql(ir_result.ir)
-
-    assert sql_result.diagnostics == (), _format_diagnostics(
-        path,
-        "PostgreSQL",
-        sql_result.diagnostics,
-    )
-    assert all(
-        artifact.kind is SqlArtifactKind.RELATION for artifact in sql_result.artifacts
-    )
 
 
 def test_implemented_backend_diagnostics_match_documented_codes() -> None:
@@ -398,14 +233,6 @@ def test_sql_backend_has_no_forbidden_integration_or_runtime_features() -> None:
     ] == ["src/pietto/sql/mysql_relations.py"]
 
 
-def test_sql_public_entry_point_type_contract_uses_script_ir() -> None:
-    signature = inspect.signature(emit_postgres_sql)
-
-    assert tuple(signature.parameters) == ("script_ir",)
-    assert signature.parameters["script_ir"].annotation == "ScriptIR"
-    assert signature.return_annotation == "SqlResult"
-
-
 def _compile_ir(source: str) -> ScriptIR:
     parse_result = parse_source(source, path="sql-postgres-api.pietto")
     assert parse_result.diagnostics == ()
@@ -441,19 +268,3 @@ def _relation(script_ir: ScriptIR, name: str) -> RelationIR:
 def _diagnostic_definition_name(diagnostic: Diagnostic) -> str:
     head = diagnostic.message.split(".", maxsplit=1)[0]
     return head.rsplit(": ", maxsplit=1)[-1]
-
-
-def _format_diagnostics(
-    path: Path,
-    stage: str,
-    diagnostics: tuple[Diagnostic, ...],
-) -> str:
-    details = "\n".join(
-        (
-            f"{diagnostic.severity.value} {diagnostic.code} "
-            f"{diagnostic.location.line}:{diagnostic.location.column} "
-            f"{diagnostic.message}"
-        )
-        for diagnostic in diagnostics
-    )
-    return f"{path} produced {stage} diagnostics:\n{details}"

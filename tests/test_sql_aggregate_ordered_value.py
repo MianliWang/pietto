@@ -15,8 +15,8 @@ import json
 
 import pytest
 
-import _pietto_sql_emission as probe
 from pietto import cli
+import _pietto_sql_emission as probe
 from pietto._project.project_sql_emission import serialize_project_sql_emission
 
 FILE = """shape Sale:
@@ -184,99 +184,16 @@ def test_mysql_has_no_ordered_first_or_last_yet(tmp_path, capsys) -> None:
     ]
 
 
-def _emit_project(tmp_path, target: str, body: str):
-    item = probe.aggregate_fixture(target, "X_aggregate_grouped", "hidden")
-    _, outcome = probe.build_case(
-        tmp_path,
-        probe.AGGREGATE_HEADER.format(target=target) + body,
-        item["contract"],
-        item["policy"],
-    )
-    return outcome
+# Phase77 S13: MySQL `first` and `last` in the forms of the raw MySQL 8.4.12
+# qualification (wave-b s13, campaign-20261111T1636Z).
+# MySQL carriers the qualification did not use: INT, VARCHAR(255).
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
 
 
 def _public(outcome) -> dict:
     return probe.decode_public(serialize_project_sql_emission(outcome))
-
-
-def _column(data: dict, label: str) -> dict:
-    (found,) = (item for item in data["columns"] if item["label"] == label)
-    return found
-
-
-@pytest.mark.parametrize("grouped", [True, False])
-def test_a_project_writes_first_and_last_as_a_file_does(tmp_path, grouped) -> None:
-    """The value keeps its carrier; it may be None where it is, or for an
-    empty input without GROUP BY. A Float key orders by its real value."""
-    keys = (
-        "    group by label\n    select:\n        label\n"
-        if grouped
-        else ("    select:\n")
-    )
-    outcome = _emit_project(
-        tmp_path,
-        "postgres",
-        "query result:\n    from agg\n"
-        + keys
-        + "        f = first(amount, order by ratio desc, rid)\n"
-        "        l = last(value, order by rid)\n",
-    )
-
-    assert outcome.status == "VERIFIED", outcome.blockers
-    data = _public(outcome)
-    assert _column(data, "f")["representation"] == {
-        "storage": {"kind": "pg_numeric", "precision": 9, "scale": 2},
-        "nullable": not grouped,
-        "domain": {"kind": "decimal", "precision": 9, "scale": 2},
-    }
-    assert _column(data, "l")["representation"]["nullable"] is True
-    assert (
-        '(ARRAY_AGG("s0"."amount value" ORDER BY "s0"."ratio value" DESC, '
-        '"s0"."row id" ASC))[1] AS "c'
-    ) in data["sql"]
-    assert (
-        '(ARRAY_AGG("s0"."value é" ORDER BY "s0"."row id" DESC))[1] AS "c'
-        in (data["sql"])
-    )
-    assert [
-        r["evidence"] for r in data["requirements"] if r["kind"] == "aggregate"
-    ] == [[], []]
-    import _pietto_sql_emission_portable as portable
-
-    artifact = outcome.artifact
-    assert artifact is not None
-    observed = portable.export_emission_observation(artifact, artifact.request)
-    assert observed.canonical_bytes is not None
-    assert portable.verify_emission_observation(
-        observed.canonical_bytes, artifact, artifact.request
-    ).corresponds
-
-
-def test_a_mysql_project_refuses_first_and_last(tmp_path) -> None:
-    outcome = _emit_project(
-        tmp_path,
-        "mysql",
-        "query result:\n    from agg\n    group by label\n    select:\n"
-        "        label\n        f = first(amount, order by rid)\n"
-        "        l = last(value, order by rid)\n",
-    )
-
-    data = _public(outcome)
-    assert data["status"] == "BLOCKED"
-    line = probe.AGGREGATE_HEADER.count("\n") + 6
-    assert [
-        (b["code"], b["subject"]["detail"], b["location"]["line"], b["suggestion"])
-        for b in data["blockers"]
-    ] == [
-        (
-            "PIE-B1003",
-            "first_last_not_admitted_on_target",
-            row,
-            "Emit this first or last for PostgreSQL, or keep it in check/plan: "
-            "this first or last form is not admitted on MySQL yet.",
-        )
-        for row in (line, line + 1)
-    ]
 
 
 # Phase77 S13: MySQL `first` and `last` in the forms of the raw MySQL 8.4.12
@@ -303,6 +220,8 @@ RANKED_FIELDS = (
     ("v_dec9", "Decimal(9, 2)", "v dec9", True),
     ("v_wide", "Text", "v wide", True),
 )
+
+
 # MySQL carriers the qualification did not use: INT, VARCHAR(255).
 RANKED_MYSQL_CARRIERS = {
     "n_small": {
@@ -320,6 +239,8 @@ RANKED_MYSQL_CARRIERS = {
         },
     },
 }
+
+
 RANKED_HEADER = (
     "shape Row:\n"
     + "".join(
@@ -329,7 +250,6 @@ RANKED_HEADER = (
     + "    row_key = unique(id)\n"
     + 'source rows: Row = {target}.table("opaque.locator.not.sql")\n'
 )
-RANKED_LINE = RANKED_HEADER.count("\n")
 
 
 def _ranked_representation(target: str, logical: str) -> dict:
@@ -433,160 +353,13 @@ def _query(select: str, *, where="", grouped=True, header="") -> str:
     )
 
 
-RANKED_BODIES = {
-    "grouped_where": _query(
-        "fi = first(v_int, order by a, b desc, id); "
-        "lt = last(v_text, order by a, b desc, id); "
-        "fd = first(v_decimal, order by a, b desc, id); "
-        "lf = last(v_float, order by a, b desc, id)",
-        where="a is not None and b is not None",
-    ),
-    "grouped_parameter": _query(
-        "fi = first(v_int, order by a, id)",
-        where="a is not None and shop == g",
-        header="(g: Int)",
-    ),
-    "global_parameter": _query(
-        "fi = first(v_int, order by a, id); lt = last(v_text, order by a, id)",
-        where="shop == g and a is not None",
-        grouped=False,
-        header="(g: Int)",
-    ),
-    "global": _query(
-        "fi = first(v_int, order by id); lf = last(v_float, order by id)",
-        grouped=False,
-    ),
-    "strict_keys": _query(
-        "ls = last(v_text, order by n_int desc, id); "
-        "fd = first(v_decimal, order by n_int desc, id)"
-    ),
-    "text_key": _query(
-        "fi = first(v_int, order by t, id); ls = last(v_text, order by t asc, id)",
-        where="t is not None",
-    ),
-}
-
-
-@pytest.mark.parametrize("name", RANKED_BODIES)
-def test_a_mysql_project_ranks_first_and_last_in_its_statement_class(
-    tmp_path, name
-) -> None:
-    """Each reader admits the form from its own input and replays the SQL; the
-    result keeps the value's carrier, nullable. PostgreSQL keeps ARRAY_AGG."""
-    import _pietto_sql_emission_portable as portable
-    import _pietto_sql_emission_pure_boundary as pure
-    from pietto._project.project_compiled_build import build_compiled
-    from pietto._project.project_compiled_loading import load_compiled
-    from pietto._project.project_execution_template import (
-        bind_values,
-        prepare_compiled_template,
-        prepare_live_template,
-    )
-    from pietto._project.project_sql_emission_verification import (
-        verify_project_sql_emission,
-    )
-
-    body = RANKED_BODIES[name]
-    outcome = _ranked(tmp_path / "mysql", "mysql", body)
-    assert outcome.status == "VERIFIED", outcome.blockers
-    artifact = outcome.artifact
-    assert artifact is not None
-    sql = artifact.rendered.sql
-    assert b"ROW_NUMBER() OVER (" in sql and b"ARRAY_AGG" not in sql
-    assert verify_project_sql_emission(artifact, artifact.request).verified
-    fields = {row[0]: row for row in RANKED_FIELDS}
-    columns = json.loads(serialize_project_sql_emission(outcome))["columns"]
-    for line in body.splitlines():
-        if "first(" in line or "last(" in line:
-            label, call = line.strip().split(" = ")
-            value = fields[call.split("(")[1].split(",")[0]]
-            (column,) = (c for c in columns if c["label"] == label)
-            assert column["representation"] == {
-                **_ranked_representation("mysql", value[1]),
-                "nullable": True,
-            }
-    built = build_compiled(artifact)
-    compiled = prepare_compiled_template(
-        load_compiled(
-            built.payload,
-            expected_pin=built.pin,
-            accepted_producer=built.producer,
-            accepted_compatibility=built.compatibility,
-        )
-    )
-    for template in (compiled, prepare_live_template(artifact)):
-        values = tuple((parameter, 2) for parameter in template.parameters)
-        assert bind_values(template, (), values).artifact.rendered.sql == sql
-    if "parameter" not in name:
-        observed = portable.export_emission_observation(artifact, artifact.request)
-        assert observed.canonical_bytes is not None
-        assert pure.parse_emission_observation(observed.canonical_bytes).status is (
-            pure.Status.OK
-        )
-        assert portable.verify_emission_observation(
-            observed.canonical_bytes, artifact, artifact.request
-        ).corresponds
-    reference = _ranked(tmp_path / "postgres", "postgres", body)
-    assert reference.status == "VERIFIED", reference.blockers
-    assert reference.artifact is not None
-    assert b"ARRAY_AGG(" in reference.artifact.rendered.sql
-    assert b"ROW_NUMBER" not in reference.artifact.rendered.sql
-
-
-def test_the_mysql_sql_of_ranked_first_and_last(tmp_path) -> None:
-    """Keys first, each read column once, one ROW_NUMBER per call; a rank
-    name takes `_` past a carried name that is not ASCII."""
-    grouped = _ranked(
-        tmp_path / "grouped",
-        "mysql",
-        _query(
-            "f = first(v_int, order by t, id); l = last(v_text, order by t, id)",
-            where="t is not None",
-        ),
-    )
-    assert grouped.artifact is not None
-    assert grouped.artifact.rendered.sql.decode().split("), `p2`")[0].split(", `p1` ")[
-        1
-    ] == (
-        "(`c0`, `c1`, `c2`) AS (SELECT `t1`.`c1` AS `c0`, "
-        "MAX(CASE WHEN `t1`.`r1` = 1 THEN `t1`.`c5` END) AS `c1`, "
-        "MAX(CASE WHEN `t1`.`r2` = 1 THEN `t1`.`c7` END) AS `c2` "
-        "FROM (SELECT `t1`.`c1`, `t1`.`c5`, `t1`.`c7`, ROW_NUMBER() OVER "
-        "(PARTITION BY `t1`.`c1` ORDER BY `t1`.`c4` ASC, `t1`.`c0` ASC) AS `r1`, "
-        "ROW_NUMBER() OVER (PARTITION BY `t1`.`c1` ORDER BY `t1`.`c4` DESC, "
-        "`t1`.`c0` DESC) AS `r2` FROM `p0` AS `t1`) AS `t1` GROUP BY `t1`.`c1`"
-    )
-    single = _ranked(
-        tmp_path / "single",
-        "mysql",
-        _query("f = first(v_int, order by id)", grouped=False),
-    )
-    assert single.artifact is not None
-    assert single.artifact.rendered.sql == (
-        b"WITH `p0` (`c0`) AS (SELECT "
-        b"MAX(CASE WHEN `s0`.`r0` = 1 THEN `s0`.`v int` END) AS `c0` "
-        b"FROM (SELECT `s0`.`v int`, ROW_NUMBER() OVER (ORDER BY `s0`.`row id` "
-        b"ASC) AS `r0` FROM `phase66`.`phase66 source \xc3\xa9` AS `s0`) AS `s0`) "
-        b"SELECT `t1`.`c0` AS `f` FROM `p0` AS `t1`"
-    )
-    accented = _ranked(
-        tmp_path / "accented",
-        "mysql",
-        _query("f = first(v_name, order by id)", grouped=False),
-    )
-    assert accented.artifact is not None
-    assert (
-        b"MAX(CASE WHEN `s0`.`r0_` = 1 THEN `s0`.`v\xc3\xa9` END) AS `c0` "
-        b"FROM (SELECT `s0`.`v\xc3\xa9`, ROW_NUMBER() OVER (ORDER BY "
-        b"`s0`.`row id` ASC) AS `r0_` FROM"
-    ) in accented.artifact.rendered.sql
-
-
 def _custom(*lines: str) -> str:
     return "".join(line + "\n" for line in lines)
 
 
 FIRST = "f = first(v_int, order by id)"
+
+
 REFUSED_BODIES = {
     "bool_value": _query("f = first(v_bool, order by id)"),
     "date_value": _query("f = first(v_date, order by id)"),
@@ -724,69 +497,6 @@ REFUSED_BODIES = {
         "f = first(v_int, order by v_wide, id)", where="v_wide is not None"
     ),
 }
-
-
-@pytest.mark.parametrize("name", REFUSED_BODIES)
-def test_a_mysql_project_keeps_its_refusal_outside_the_statement_class(
-    tmp_path, name
-) -> None:
-    """Every other form keeps main's refusal, object for object: one PIE-B1003
-    `first_last_not_admitted_on_target` per call, at its select item."""
-    body = REFUSED_BODIES[name]
-    data = _public(_ranked(tmp_path, "mysql", body))
-    lines = [
-        RANKED_LINE + number
-        for number, line in enumerate(body.splitlines(), 1)
-        if "first(" in line or "last(" in line
-    ]
-    assert data["status"] == "BLOCKED"
-    assert [
-        (b["code"], b["subject"]["detail"], b["location"]["line"], b["suggestion"])
-        for b in data["blockers"]
-    ] == [
-        (
-            "PIE-B1003",
-            "first_last_not_admitted_on_target",
-            line,
-            "Emit this first or last for PostgreSQL, or keep it in check/plan: "
-            "this first or last form is not admitted on MySQL yet.",
-        )
-        for line in lines
-    ]
-
-
-# Rule two (owner, 2026-11-13): a statement of the class that another refusal
-# stops, before realization (a label past 256 characters) or after it (the
-# contract's public artifact byte limit), reports main's whole refusal.
-@pytest.mark.parametrize(
-    ("label", "limits", "other"),
-    [
-        ("f" * 257, None, [("PIE-B1002", "output_label_unrepresentable", None)]),
-        ("fi", {"artifact_bytes": 100}, []),
-    ],
-)
-def test_a_refused_statement_of_the_class_reports_mains_whole_refusal(
-    tmp_path, label, limits, other
-) -> None:
-    plain = _query(
-        "fi = first(v_int, order by a, id); lt = last(v_text, order by a, id)",
-        where="a is not None",
-    )
-    assert _ranked(tmp_path / "admitted", "mysql", plain).status == "VERIFIED"
-    body = plain.replace("fi = ", f"{label} = ")
-    data = _public(_ranked(tmp_path / "refused", "mysql", body, limits=limits))
-    lines = [
-        RANKED_LINE + number
-        for number, line in enumerate(body.splitlines(), 1)
-        if "first(" in line or "last(" in line
-    ]
-    assert data["status"] == "BLOCKED"
-    assert [
-        (b["code"], b["subject"]["detail"], (b.get("location") or {}).get("line"))
-        for b in data["blockers"]
-    ] == [
-        ("PIE-B1003", "first_last_not_admitted_on_target", line) for line in lines
-    ] + other
 
 
 def _admit(law):

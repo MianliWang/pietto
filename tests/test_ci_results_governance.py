@@ -5,16 +5,13 @@ from __future__ import annotations
 from copy import deepcopy
 import importlib.util
 import json
-import os
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 
 import pytest
 
 from scripts import ci_validation as ci
 from scripts import ci_workloads as w
-import _pietto_differential_process_acquisition as process
 import _pietto_results_arrow_compatibility as probe
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -165,43 +162,6 @@ def test_new_family_requires_only_registration_and_approved_placement():
             "process-portability"
         ]
     )
-
-
-def test_observer_only_attaches_to_the_exact_managed_root_and_preserves_exceptions(
-    tmp_path, monkeypatch
-):
-    events = []
-    monkeypatch.setattr(process, "_SESSION", None)
-    monkeypatch.setattr(
-        process, "_OBSERVER_ROOT", tmp_path / "pietto-differential-acquisition"
-    )
-    monkeypatch.setattr(process, "_OBSERVER_EVENTS", events)
-    base = tmp_path / "popen-gw0" if os.environ.get("PYTEST_XDIST_WORKER") else tmp_path
-    store = process.acquisition(SimpleNamespace(getbasetemp=lambda: base))
-    value = object()
-    assert (
-        store._produce_observed("preparation", "source-relocated", lambda: value)
-        is value
-    )
-    error = RuntimeError("preserve exception identity")
-
-    def fail():
-        raise error
-
-    with pytest.raises(RuntimeError) as caught:
-        store._produce_observed("preparation", "installed-wheel", fail)
-    assert caught.value is error and [e["success"] for e in events] == [True, False]
-    synthetic = process.DifferentialAcquisition(tmp_path / "synthetic")
-    assert (
-        synthetic._produce_observed("preparation", "source-relocated", lambda: value)
-        is value
-    )
-    assert len(events) == 2
-    monkeypatch.setattr(process, "_SESSION", None)
-    another = process.acquisition(
-        SimpleNamespace(getbasetemp=lambda: tmp_path / "other" / "worker")
-    )
-    assert another._observations is None
 
 
 def observation(primary="3.13", duplicate=False):

@@ -1,37 +1,21 @@
+"""`let` visibility, ordering and shadowing through the public CLI.
+
+Let-scope facts and row provenance have no public surface; their assertions
+live in `rust/crates/pietto-project/tests/let_visibility.rs`.
+"""
+
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from pietto._project.check import check_project_parse_only
-from pietto._project.json_v2 import project_check_result_to_json_dict
-from pietto._project.let_scope_facts import (
-    ProjectLetScopeFactsReason,
-    ProjectLetScopeFactsStatus,
-)
-from pietto._project.model import (
-    ProjectParseCheckResult,
-    ProjectRelationRowSchemaReason,
-    ProjectRelationRowSchemaStatus,
-    ProjectRowField,
-    ProjectRowFieldProvenanceKind,
-    ProjectSemanticResult,
-    build_empty_project_semantic_result,
-)
-from pietto._project.row_dependency_graph import (
-    ProjectRowDependencyGraphReason,
-    ProjectRowDependencyGraphStatus,
-)
-from pietto._project.row_lineage import (
-    ProjectRowLineageReason,
-    ProjectRowLineageStatus,
-)
-from pietto.ast_nodes import QueryDef, SourceDef, TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, analyze
+import pietto.cli as cli
+from _pietto_semantic_expressions import analysis, error_codes
 
 
 PRIVATE_JSON_FACTS = (
@@ -67,8 +51,8 @@ SINGLE_FILE_PREFIX = (
 
 
 def test_public_single_file_default_accepts_unaliased_selected_let_output() -> None:
-    semantic = _analyze_single_file(
-        "query projected:\n"
+    result = analysis(
+        SINGLE_FILE_PREFIX + "query projected:\n"
         "    from orders\n"
         "    let gross = amount + tax\n"
         "    select:\n"
@@ -77,13 +61,10 @@ def test_public_single_file_default_accepts_unaliased_selected_let_output() -> N
 
     # Before: PIE-S2329. Without GROUP BY a `let` name selected alone is an
     # output of the binding's value.
-    assert semantic.diagnostics == ()
-    assert semantic.script is not None
-    relation = semantic.script.definitions[-1]
-    assert isinstance(relation, QueryDef)
-    schema = semantic.model.relation_row_schemas[relation]
-    assert list(schema.fields) == ["gross"]
-    assert schema.fields["gross"].resolved_type.name == "Int"
+    assert result.diagnostics == ()
+    schema = result.schema("projected")
+    assert list(schema) == ["gross"]
+    assert schema["gross"].resolved_type.name == "Int"
 
 
 @pytest.mark.parametrize(
@@ -153,41 +134,14 @@ def test_public_let_visibility_order_and_shadowing_fail_closed(
     body: str,
     expected_code: str,
 ) -> None:
-    semantic = _analyze_single_file("query boundary:\n" + body)
-
-    assert expected_code in _error_codes(semantic)
-
-
-def test_project_private_exact_unaliased_selected_let_output_is_let_derived(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project(
-            tmp_path,
-            "query projected:\n"
-            "    from users\n"
-            "    let total = score + bonus\n"
-            "    select:\n"
-            "        total\n",
-        )
-    )
-
-    assert semantic_result.ok
-    assert semantic_result.model is not None
-    projected = _derived_definition(parse_result, "projected")
-    facts = semantic_result.model.relation_let_scope_facts[projected]
-    field = semantic_result.model.relation_row_schemas[projected].fields["total"]
-
-    assert facts.status is ProjectLetScopeFactsStatus.CONCRETE
-    assert facts.reason is ProjectLetScopeFactsReason.UPSTREAM_CONCRETE
-    assert tuple(facts.value_types) == ("total",)
-    _assert_let_derived_field(field)
+    assert expected_code in error_codes(SINGLE_FILE_PREFIX + "query boundary:\n" + body)
 
 
 def test_project_direct_input_field_keeps_priority_over_local_let(
     tmp_path: Path,
 ) -> None:
-    parse_result, semantic_result = _project_semantic_result(
+    document = _cli(
+        "check",
         _project(
             tmp_path,
             "query projected:\n"
@@ -195,72 +149,16 @@ def test_project_direct_input_field_keeps_priority_over_local_let(
             "    let score = bonus\n"
             "    select:\n"
             "        score\n",
-        )
+        ),
     )
 
-    assert semantic_result.ok
-    assert semantic_result.model is not None
-    users = _source_definition(parse_result, "users")
-    projected = _derived_definition(parse_result, "projected")
-    source_field = semantic_result.model.source_row_schemas[users].fields["score"]
-    field = semantic_result.model.relation_row_schemas[projected].fields["score"]
-    facts = semantic_result.model.relation_let_scope_facts[projected]
-
-    assert facts.status is ProjectLetScopeFactsStatus.UNKNOWN
-    assert facts.reason is ProjectLetScopeFactsReason.LET_DIAGNOSTICS_SUPPRESSED
-    assert field.field_def is source_field.field_def
-    assert field.provenance is not None
-    assert field.provenance.kind is ProjectRowFieldProvenanceKind.DIRECT_PROJECTION
-
-
-def test_project_aliased_selected_let_reference_is_let_derived(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project(
-            tmp_path,
-            "query projected:\n"
-            "    from users\n"
-            "    let total = score + bonus\n"
-            "    select:\n"
-            "        exported_total = total\n",
-        )
-    )
-
-    assert semantic_result.ok
-    assert semantic_result.model is not None
-    projected = _derived_definition(parse_result, "projected")
-    field = semantic_result.model.relation_row_schemas[projected].fields[
-        "exported_total"
-    ]
-
-    _assert_let_derived_field(field)
-
-
-def test_project_alias_output_conflict_keeps_let_facts_non_concrete(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project(
-            tmp_path,
-            "query projected:\n"
-            "    from users\n"
-            "    let total = score + bonus\n"
-            "    select:\n"
-            "        total = id\n",
-        )
-    )
-
-    assert semantic_result.ok
-    assert semantic_result.model is not None
-    projected = _derived_definition(parse_result, "projected")
-    facts = semantic_result.model.relation_let_scope_facts[projected]
-    field = semantic_result.model.relation_row_schemas[projected].fields["total"]
-
-    assert facts.status is ProjectLetScopeFactsStatus.UNKNOWN
-    assert facts.reason is ProjectLetScopeFactsReason.LET_DIAGNOSTICS_SUPPRESSED
-    assert field.provenance is not None
-    assert field.provenance.kind is ProjectRowFieldProvenanceKind.DIRECT_PROJECTION
+    # The project check rejects the shadowing let; the field's priority in the
+    # flat model is asserted by the crate test.
+    assert document["ok"] is False
+    assert [
+        (item["code"], item["location"]["line"], item["message"])
+        for item in document["diagnostics"]
+    ] == [("PIE-S2329", 9, "Let binding cannot shadow input field: score")]
 
 
 @pytest.mark.parametrize(
@@ -315,29 +213,21 @@ def test_project_alias_output_conflict_keeps_let_facts_non_concrete(
         ),
     ],
 )
-def test_project_invalid_let_cases_do_not_make_selected_outputs_concrete(
+def test_project_invalid_let_cases_fail_closed(
     tmp_path: Path,
     relation_name: str,
     relation_source: str,
     expected_message: str,
 ) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project(tmp_path / relation_name, relation_source)
-    )
+    document = _cli("check", _project(tmp_path, relation_source))
 
-    assert not semantic_result.ok
-    assert semantic_result.model is not None
-    definition = _derived_definition(parse_result, relation_name)
-    facts = semantic_result.model.relation_let_scope_facts[definition]
-
-    assert facts.status is ProjectLetScopeFactsStatus.UNKNOWN
-    assert facts.reason is ProjectLetScopeFactsReason.LET_DIAGNOSTICS_SUPPRESSED
-    assert semantic_result.model.relation_row_schemas[definition].is_unknown
-    assert ("PIE-S2102", expected_message) in _diagnostics(semantic_result)
+    assert document["ok"] is False
+    assert ("PIE-S2102", expected_message) in _diagnostics(document)
 
 
 def test_project_qualified_let_reference_stays_unknown(tmp_path: Path) -> None:
-    parse_result, semantic_result = _project_semantic_result(
+    document = _cli(
+        "check",
         _project(
             tmp_path,
             "query projected:\n"
@@ -345,124 +235,18 @@ def test_project_qualified_let_reference_stays_unknown(tmp_path: Path) -> None:
             "    let total = score + bonus\n"
             "    select:\n"
             "        exported_total = users.total\n",
-        )
+        ),
     )
 
-    assert not semantic_result.ok
-    assert semantic_result.model is not None
-    projected = _derived_definition(parse_result, "projected")
-    assert semantic_result.model.relation_row_schemas[projected].is_unknown
-    assert _diagnostics(semantic_result) == [
-        ("PIE-S2102", "Unknown field: users.total")
-    ]
-
-
-def test_invalid_grouped_selected_let_output_schema_is_unknown(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project(
-            tmp_path,
-            "query grouped:\n"
-            "    from users\n"
-            "    let total = score + bonus\n"
-            "    group by:\n"
-            "        email\n"
-            "    select:\n"
-            "        total\n",
-        )
-    )
-
-    assert semantic_result.ok
-    assert semantic_result.model is not None
-    grouped = _derived_definition(parse_result, "grouped")
-    state = semantic_result.model.relation_row_schema_states[grouped]
-
-    assert state.status is ProjectRelationRowSchemaStatus.UNKNOWN
-    assert state.reason is (
-        ProjectRelationRowSchemaReason.INVALID_AGGREGATE_OR_GROUPED_OUTPUT
-    )
-    schema = state.schema
-    assert schema is not None
-    assert schema is semantic_result.model.relation_row_schemas[grouped]
-    assert schema.is_unknown
-    assert schema.fields == {}
-    assert grouped not in semantic_result.model.relation_aggregate_result_facts
-    graph = semantic_result.model.relation_row_dependency_graphs[grouped]
-    assert graph.status is ProjectRowDependencyGraphStatus.UNKNOWN
-    assert graph.reason is (
-        ProjectRowDependencyGraphReason.INVALID_AGGREGATE_OR_GROUPED_OUTPUT
-    )
-    assert graph.nodes == ()
-    assert graph.edges == ()
-    lineage = semantic_result.model.relation_row_lineages[grouped]
-    assert lineage.status is ProjectRowLineageStatus.UNKNOWN
-    assert lineage.reason is (
-        ProjectRowLineageReason.INVALID_AGGREGATE_OR_GROUPED_OUTPUT
-    )
-    assert lineage.facts == ()
-
-
-def test_project_multi_hop_let_derived_field_keeps_field_def_none(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project(
-            tmp_path,
-            "query seed:\n"
-            "    from users\n"
-            "    let total = score + bonus\n"
-            "    select:\n"
-            "        total\n"
-            "query exported:\n"
-            "    from seed\n"
-            "    select:\n"
-            "        final_total = total\n",
-        )
-    )
-
-    assert semantic_result.ok
-    assert semantic_result.model is not None
-    seed = _derived_definition(parse_result, "seed")
-    exported = _derived_definition(parse_result, "exported")
-    seed_total = semantic_result.model.relation_row_schemas[seed].fields["total"]
-    final_total = semantic_result.model.relation_row_schemas[exported].fields[
-        "final_total"
-    ]
-
-    _assert_let_derived_field(seed_total)
-    assert final_total.field_def is None
-    assert final_total.provenance is not None
-    assert (
-        final_total.provenance.kind is ProjectRowFieldProvenanceKind.DIRECT_PROJECTION
-    )
-
-
-def test_project_computed_alias_remains_derived_expression(tmp_path: Path) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project(
-            tmp_path,
-            "query projected:\n"
-            "    from users\n"
-            "    select:\n"
-            "        total = score + bonus\n",
-        )
-    )
-
-    assert semantic_result.ok
-    assert semantic_result.model is not None
-    projected = _derived_definition(parse_result, "projected")
-    field = semantic_result.model.relation_row_schemas[projected].fields["total"]
-
-    assert field.field_def is None
-    assert field.provenance is not None
-    assert field.provenance.kind is ProjectRowFieldProvenanceKind.DERIVED_EXPRESSION
+    assert document["ok"] is False
+    assert _diagnostics(document) == [("PIE-S2102", "Unknown field: users.total")]
 
 
 def test_project_json_v2_keeps_let_visibility_facts_private(
     tmp_path: Path,
 ) -> None:
-    parse_result, semantic_result = _project_semantic_result(
+    document = _cli(
+        "check",
         _project(
             tmp_path,
             "query projected:\n"
@@ -470,16 +254,11 @@ def test_project_json_v2_keeps_let_visibility_facts_private(
             "    let total = score + bonus\n"
             "    select:\n"
             "        total\n",
-        )
-    )
-
-    assert semantic_result.ok
-    document = project_check_result_to_json_dict(
-        parse_result,
-        semantic_diagnostics=semantic_result.diagnostics,
+        ),
     )
     serialized = json.dumps(document)
 
+    assert document["ok"] is True
     assert tuple(document) == (
         "schema_version",
         "command",
@@ -495,44 +274,24 @@ def test_project_json_v2_keeps_let_visibility_facts_private(
         assert private_fact not in serialized
 
 
-def _analyze_single_file(source: str) -> SemanticResult:
-    result = parse_source(SINGLE_FILE_PREFIX + source, path="slice8_let.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return analyze(result.ast)
+def _cli(command: str, root: Path) -> dict[str, Any]:
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+        cli.main([command, "--project", str(root), "--format", "json"])
+    return json.loads(stdout.getvalue())
 
 
-def _error_codes(semantic: SemanticResult) -> list[str]:
-    return [
-        diagnostic.code
-        for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    ]
-
-
-def _assert_let_derived_field(field: ProjectRowField) -> None:
-    assert field.field_def is None
-    assert field.provenance is not None
-    assert field.provenance.kind is ProjectRowFieldProvenanceKind.LET_DERIVED
-
-
-def _diagnostics(result: ProjectSemanticResult) -> list[tuple[str, str]]:
-    return [(diagnostic.code, diagnostic.message) for diagnostic in result.diagnostics]
-
-
-def _project_semantic_result(
-    root: Path,
-) -> tuple[ProjectParseCheckResult, ProjectSemanticResult]:
-    parse_result = check_project_parse_only(root)
-    assert parse_result.ok
-    return parse_result, build_empty_project_semantic_result(parse_result)
+def _diagnostics(document: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(item["code"], item["message"]) for item in document["diagnostics"]]
 
 
 def _project(tmp_path: Path, relation_source: str) -> Path:
-    root = _project_root(tmp_path, include=("*.pietto",))
-    _write(
-        root,
-        "models.pietto",
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 1\n\n[sources]\ninclude = ["*.pietto"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "models.pietto").write_text(
         "shape User:\n"
         "    id: Int\n"
         "    email: Text\n"
@@ -540,44 +299,6 @@ def _project(tmp_path: Path, relation_source: str) -> Path:
         "    bonus: Int | None\n"
         'source users: User = postgres.table("users")\n'
         f"{relation_source}",
+        encoding="utf-8",
     )
-    return root
-
-
-def _source_definition(
-    parse_result: ProjectParseCheckResult,
-    name: str,
-) -> SourceDef:
-    for parsed_input in parse_result.parsed_inputs:
-        for definition in parsed_input.script.definitions:
-            if isinstance(definition, SourceDef) and definition.name == name:
-                return definition
-    raise AssertionError(f"Source definition not found: {name}")
-
-
-def _derived_definition(
-    parse_result: ProjectParseCheckResult,
-    name: str,
-) -> TableDef | QueryDef:
-    for parsed_input in parse_result.parsed_inputs:
-        for definition in parsed_input.script.definitions:
-            if isinstance(definition, (TableDef, QueryDef)) and definition.name == name:
-                return definition
-    raise AssertionError(f"Derived relation not found: {name}")
-
-
-def _project_root(path: Path, *, include: tuple[str, ...]) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    include_text = ", ".join(f'"{pattern}"' for pattern in include)
-    _write(
-        path,
-        "pietto.toml",
-        f"schema_version = 1\n\n[sources]\ninclude = [{include_text}]\n",
-    )
-    return path
-
-
-def _write(root: Path, relative_path: str, text: str) -> None:
-    path = root / relative_path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    return tmp_path

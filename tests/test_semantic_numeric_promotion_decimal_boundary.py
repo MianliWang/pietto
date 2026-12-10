@@ -1,52 +1,19 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from pathlib import Path
+from typing import Any
 
 import pytest
 
-from _pietto_semantic_expressions import expression_facts
-
-from pietto.ast_nodes import (
-    BinaryExpr,
-    Expression,
-    LiteralExpr,
-    QueryDef,
-    Script,
-    ShapeDef,
-    TableDef,
+from _pietto_semantic_expressions import (
+    ResolvedType,
+    ValueFacts,
+    diagnostics,
+    emitted_sql,
+    error_codes,
+    expression_facts,
+    run_json,
+    value_facts,
 )
-from pietto.errors import Severity
-from pietto.ir import (
-    AggregateCallIR,
-    BinaryIR,
-    FieldRefIR,
-    NullabilityIR,
-    ProjectionIR,
-    RelationIR,
-    ScriptIR,
-    TypeKindIR,
-    UnaryIR,
-    build_ir,
-)
-from pietto.parser_api import parse_source
-from pietto.semantic import (
-    EffectiveNullability,
-    SemanticResult,
-    TypeKind,
-    ValueTypeKind,
-    analyze,
-)
-from pietto.sql import SqlResult, emit_postgres_sql
-from pietto.sql.mysql import emit_mysql_sql
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SEMANTIC_MODEL_PATH = REPO_ROOT / "src/pietto/semantic/model.py"
-SEMANTIC_ANALYZER_PATH = REPO_ROOT / "src/pietto/semantic/analyzer.py"
-AGGREGATES_PATH = REPO_ROOT / "src/pietto/semantic/aggregates.py"
-IR_MODEL_PATH = REPO_ROOT / "src/pietto/ir/model.py"
-POSTGRES_EXPRESSIONS_PATH = REPO_ROOT / "src/pietto/sql/expressions.py"
-MYSQL_EXPRESSIONS_PATH = REPO_ROOT / "src/pietto/sql/mysql_expressions.py"
 
 BOUNDARY_SHAPE = (
     "shape Order:\n"
@@ -83,40 +50,30 @@ def test_semantic_numeric_promotion_matrix_is_locked() -> None:
         "        decimal_delta = price - discount\n"
         "        modulo = amount % tax\n"
     )
-    script = _parse(source)
-    relation = _relation_ast(script)
+    relation = _explained(source, "projected")
 
-    result = analyze(script)
-
-    assert _error_codes(result) == []
+    assert error_codes(source) == []
     expected = {
-        "int_literal": ("Int", EffectiveNullability.NON_NULL, LiteralExpr),
-        "float_literal": ("Float", EffectiveNullability.NON_NULL, LiteralExpr),
-        "plus_amount": ("Int", EffectiveNullability.NON_NULL, object),
-        "minus_weight": ("Float", EffectiveNullability.NULLABLE, object),
-        "int_total": ("Int", EffectiveNullability.UNKNOWN, BinaryExpr),
-        "int_delta": ("Int", EffectiveNullability.UNKNOWN, BinaryExpr),
-        "int_product": ("Int", EffectiveNullability.UNKNOWN, BinaryExpr),
-        "mixed_total": ("Float", EffectiveNullability.UNKNOWN, BinaryExpr),
-        "mixed_product": ("Float", EffectiveNullability.UNKNOWN, BinaryExpr),
-        "float_total": ("Float", EffectiveNullability.UNKNOWN, BinaryExpr),
-        "decimal_total": ("Decimal", EffectiveNullability.UNKNOWN, BinaryExpr),
-        "decimal_delta": ("Decimal", EffectiveNullability.UNKNOWN, BinaryExpr),
-        "modulo": ("Int", EffectiveNullability.UNKNOWN, BinaryExpr),
+        "int_literal": ("Int", "non_null", "literal"),
+        "float_literal": ("Float", "non_null", "literal"),
+        "plus_amount": ("Int", "non_null", "bounded_expression"),
+        "minus_weight": ("Float", "nullable", "bounded_expression"),
+        "int_total": ("Int", "unknown", "bounded_expression"),
+        "int_delta": ("Int", "unknown", "bounded_expression"),
+        "int_product": ("Int", "unknown", "bounded_expression"),
+        "mixed_total": ("Float", "unknown", "bounded_expression"),
+        "mixed_product": ("Float", "unknown", "bounded_expression"),
+        "float_total": ("Float", "unknown", "bounded_expression"),
+        "decimal_total": ("Decimal", "unknown", "bounded_expression"),
+        "decimal_delta": ("Decimal", "unknown", "bounded_expression"),
+        "modulo": ("Int", "unknown", "bounded_expression"),
     }
-    for alias, (
-        expected_name,
-        expected_nullability,
-        expected_expression_type,
-    ) in expected.items():
-        expression = _select_expression(relation, alias)
-        field = result.model.relation_row_schemas[relation].fields[alias]
-        value_type = result.model.expression_value_types[expression]
-
-        if expected_expression_type is not object:
-            assert isinstance(expression, expected_expression_type)
-        _assert_semantic_type(field, expected_name, expected_nullability)
-        _assert_semantic_type(value_type, expected_name, expected_nullability)
+    fields = {field["name"]: field for field in relation["output_schema"]["fields"]}
+    projections = {item["name"]: item for item in relation["projections"]}
+    for alias, (expected_name, expected_nullability, kind) in expected.items():
+        assert projections[alias]["expression_kind"] == kind
+        _assert_semantic_type(fields[alias], expected_name, expected_nullability)
+        _assert_semantic_type(projections[alias], expected_name, expected_nullability)
 
 
 @pytest.mark.parametrize(
@@ -133,23 +90,11 @@ def test_semantic_numeric_promotion_matrix_is_locked() -> None:
 def test_decimal_and_unsupported_numeric_boundaries_fail_closed(
     projection: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            _source_prefix("postgres.table") + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
-    )
-    relation = _relation(result)
-    expression = _select_expression(relation, "value")
-    field = result.model.relation_row_schemas[relation].fields["value"]
+    source = _projected_source("postgres.table", projection)
 
-    assert _error_codes(result) == ["PIE-S2105"]
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
-    assert result.model.expression_value_types[expression].kind is (
-        ValueTypeKind.UNKNOWN
+    assert error_codes(source) == ["PIE-S2105"]
+    assert value_facts(source, "projected", "value") == ValueFacts(
+        "unknown", ResolvedType("<unknown>", "unknown"), "unknown"
     )
 
 
@@ -166,92 +111,29 @@ def test_decimal_and_unsupported_numeric_boundaries_fail_closed(
 def test_decimal_division_remains_deferred_unknown_without_new_diagnostic(
     projection: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            _source_prefix("postgres.table") + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
-    )
-    relation = _relation(result)
-    expression = _select_expression(relation, "value")
-    field = result.model.relation_row_schemas[relation].fields["value"]
-    value_type = result.model.expression_value_types[expression]
+    source = _projected_source("postgres.table", projection)
+    relation = _explained(source, "projected")
+    (field,) = relation["output_schema"]["fields"]
 
-    assert result.diagnostics == ()
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
-    assert value_type.kind is ValueTypeKind.UNKNOWN
-    assert value_type.resolved_type.kind is TypeKind.UNKNOWN
+    assert diagnostics(source) == ()
+    assert field["type"]["status"] == "unknown"
+    assert field["nullability"] == "unknown"
+    assert value_facts(source, "projected", "value").kind == "unknown"
 
 
 def test_unknown_operand_suppresses_invalid_operand_cascade() -> None:
-    result = analyze(
-        _parse(
-            _source_prefix("postgres.table") + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        value = missing + amount\n"
-        )
-    )
-    relation = _relation(result)
-    expression = _select_expression(relation, "value")
+    source = _projected_source("postgres.table", "value = missing + amount")
 
-    assert _error_codes(result) == ["PIE-S2102"]
-    assert "PIE-S2105" not in [diagnostic.code for diagnostic in result.diagnostics]
-    assert result.model.expression_value_types[expression].kind is (
-        ValueTypeKind.UNKNOWN
-    )
-
-
-def test_scalar_row_schema_and_ir_numeric_decimal_matrix_match() -> None:
-    script_ir = _compile(
-        _source_prefix("postgres.table") + "table projected:\n"
-        "    from orders\n"
-        "    select:\n"
-        "        plus_amount = +amount\n"
-        "        minus_weight = -weight\n"
-        "        int_total = amount + tax\n"
-        "        mixed_total = amount + score\n"
-        "        decimal_total = price + discount\n"
-        "        decimal_delta = price - discount\n"
-        "        modulo = amount % tax\n"
-    )
-    projections = _projections(_relation_ir(script_ir))
-
-    unary_expectations = {
-        "plus_amount": ("+", "Int", NullabilityIR.NON_NULL),
-        "minus_weight": ("-", "Float", NullabilityIR.NULLABLE),
-    }
-    for alias, (
-        operator,
-        expected_name,
-        expected_nullability,
-    ) in unary_expectations.items():
-        expression = projections[alias].expression
-        assert isinstance(expression, UnaryIR)
-        assert expression.operator == operator
-        assert isinstance(expression.operand, FieldRefIR)
-        _assert_ir_type(expression, expected_name, expected_nullability)
-
-    binary_expectations = {
-        "int_total": ("+", "Int"),
-        "mixed_total": ("+", "Float"),
-        "decimal_total": ("+", "Decimal"),
-        "decimal_delta": ("-", "Decimal"),
-        "modulo": ("%", "Int"),
-    }
-    for alias, (operator, expected_name) in binary_expectations.items():
-        expression = projections[alias].expression
-        assert isinstance(expression, BinaryIR)
-        assert expression.operator == operator
-        _assert_ir_type(expression, expected_name, NullabilityIR.UNKNOWN)
+    assert error_codes(source) == ["PIE-S2102"]
+    assert "PIE-S2105" not in [item.code for item in diagnostics(source)]
+    assert value_facts(source, "projected", "value").kind == "unknown"
 
 
 def test_postgres_and_private_mysql_sql_for_accepted_expressions_is_stable() -> None:
     scalar_projection = (
-        "int_total = amount + tax\n"
+        "plus_amount = +amount\n"
+        "        minus_weight = -weight\n"
+        "        int_total = amount + tax\n"
         "        mixed_total = amount + score\n"
         "        decimal_total = price + discount\n"
         "        decimal_delta = price - discount\n"
@@ -263,11 +145,13 @@ def test_postgres_and_private_mysql_sql_for_accepted_expressions_is_stable() -> 
         "        decimal_total = sum(price + discount)\n"
         "        decimal_average = avg(price - discount)"
     )
-    cases: tuple[tuple[str, Callable[[ScriptIR], SqlResult], tuple[str, ...]], ...] = (
+    cases: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         (
             "postgres.table",
-            emit_postgres_sql,
+            "postgres",
             (
+                '+"amount" AS "plus_amount"',
+                '-"weight" AS "minus_weight"',
                 '"amount" + "tax" AS "int_total"',
                 '"amount" + "score" AS "mixed_total"',
                 '"price" + "discount" AS "decimal_total"',
@@ -281,7 +165,7 @@ def test_postgres_and_private_mysql_sql_for_accepted_expressions_is_stable() -> 
         ),
         (
             "mysql.table",
-            emit_mysql_sql,
+            "mysql",
             (
                 "`amount` + `tax` AS `int_total`",
                 "`amount` + `score` AS `mixed_total`",
@@ -296,43 +180,37 @@ def test_postgres_and_private_mysql_sql_for_accepted_expressions_is_stable() -> 
         ),
     )
 
-    for connector, emitter, expected_fragments in cases:
-        scalar_result = emitter(
-            _compile(_projected_source(connector, scalar_projection))
-        )
-        aggregate_result = emitter(
-            _compile(_aggregate_source(connector, aggregate_projection))
-        )
-
-        assert scalar_result.diagnostics == ()
-        assert aggregate_result.diagnostics == ()
+    for connector, dialect, expected_fragments in cases:
         sql = "\n".join(
-            artifact.sql
-            for result in (scalar_result, aggregate_result)
-            for artifact in result.artifacts
+            [
+                *emitted_sql(
+                    _projected_source(connector, scalar_projection), dialect
+                ).values(),
+                *emitted_sql(
+                    _aggregate_source(connector, aggregate_projection), dialect
+                ).values(),
+            ]
         )
         for fragment in expected_fragments:
             assert fragment in sql
 
 
 def test_sum_avg_numeric_expression_boundaries_are_locked() -> None:
-    result = analyze(
-        _parse(
-            _aggregate_source(
-                "postgres.table",
-                "total = sum(amount + tax)\n"
-                "        weighted = avg(score * weight)\n"
-                "        decimal_total = sum(price + discount)\n"
-                "        decimal_average = avg(price - discount)\n"
-                "        literal_total = sum(amount + 1)\n"
-                "        literal_average = avg(score * 2)",
-            )
-        )
+    source = _aggregate_source(
+        "postgres.table",
+        "total = sum(amount + tax)\n"
+        "        weighted = avg(score * weight)\n"
+        "        decimal_total = sum(price + discount)\n"
+        "        decimal_average = avg(price - discount)\n"
+        "        literal_total = sum(amount + 1)\n"
+        "        literal_average = avg(score * 2)",
     )
-    relation = _relation(result)
-    schema = result.model.relation_row_schemas[relation]
+    fields = {
+        field["name"]: field
+        for field in _explained(source, "aggregate_stats")["output_schema"]["fields"]
+    }
 
-    assert _error_codes(result) == []
+    assert error_codes(source) == []
     for name, expected_type in (
         ("total", "Int"),
         ("weighted", "Float"),
@@ -341,25 +219,19 @@ def test_sum_avg_numeric_expression_boundaries_are_locked() -> None:
         ("literal_total", "Int"),
         ("literal_average", "Float"),
     ):
-        _assert_semantic_type(
-            schema.fields[name],
-            expected_type,
-            EffectiveNullability.NULLABLE,
-        )
+        _assert_semantic_type(fields[name], expected_type, "nullable")
 
-    script_ir = _compile(
+    (sql,) = emitted_sql(
         _aggregate_source(
             "postgres.table",
             "total = sum(amount + tax)\n"
             "        decimal_average = avg(price - discount)\n"
             "        literal_total = sum(amount + 1)",
         )
-    )
-    projections = _projections(_relation_ir(script_ir))
-    for name in ("total", "decimal_average", "literal_total"):
-        aggregate = projections[name].expression
-        assert isinstance(aggregate, AggregateCallIR)
-        assert isinstance(aggregate.arguments[0], BinaryIR)
+    ).values()
+    assert '("amount" + "tax")' in sql
+    assert 'AVG(("price" - "discount")) AS "decimal_average"' in sql
+    assert '("amount" + 1)' in sql
 
 
 @pytest.mark.parametrize(
@@ -381,14 +253,10 @@ def test_sum_avg_numeric_expression_boundaries_are_locked() -> None:
 def test_unsupported_sum_avg_literal_and_expression_boundaries_fail_closed(
     projection: str,
 ) -> None:
-    script = _parse(_aggregate_source("postgres.table", projection))
-    semantic_result = analyze(script)
+    source = _aggregate_source("postgres.table", projection)
 
-    assert _error_codes(semantic_result) == ["PIE-S2315"]
-    ir_result = build_ir(script, semantic_result.model)
-    if ir_result.ir is not None:
-        sql_result = emit_postgres_sql(ir_result.ir)
-        assert sql_result.artifacts == ()
+    assert error_codes(source) == ["PIE-S2315"]
+    assert run_json("emit-sql", source, "--dialect", "postgres")["artifacts"] == []
 
 
 def test_decimal_value_facts_keep_logical_types_and_deferred_operators() -> None:
@@ -401,51 +269,25 @@ def test_decimal_value_facts_keep_logical_types_and_deferred_operators() -> None
         "    select:\n"
         "        price\n"
     )
-    script = _parse(source)
-    shape = script.definitions[0]
-    assert isinstance(shape, ShapeDef)
-    type_expr = shape.fields[0].type_expr
-    assert type_expr.name == "Decimal"
-    assert [argument.name for argument in type_expr.arguments] == [None, None]
-    assert [
-        getattr(argument.value, "value", None) for argument in type_expr.arguments
-    ] == [12, 2]
+    metadata = run_json("explain", source)["metadata"]
+    ((source_field,),) = (entry["schema"]["fields"] for entry in metadata["sources"])
+    (relation,) = metadata["relations"]
+    (output_field,) = relation["output_schema"]["fields"]
+    (projection,) = relation["projections"]
 
-    semantic_result = analyze(script)
-    schema = next(iter(semantic_result.model.source_row_schemas.values()))
-    semantic_field = schema.fields["price"]
-    _assert_semantic_type(
-        semantic_field,
-        "Decimal",
-        EffectiveNullability.NON_NULL,
-    )
-
-    script_ir = _compile(source)
-    ir_field = _relation_ir(script_ir).row_schema.fields[0]
-    _assert_ir_type(ir_field.type_ref, "Decimal", NullabilityIR.NON_NULL)
-
-    for semantic_object in (
-        semantic_field.resolved_type,
-        semantic_result.model.expression_value_types[
-            _select_expression(
-                _relation(semantic_result),
-                "price",
-            )
-        ],
-    ):
-        assert not hasattr(semantic_object, "precision")
-        assert not hasattr(semantic_object, "scale")
-    assert not hasattr(ir_field.type_ref, "precision")
-    assert not hasattr(ir_field.type_ref, "scale")
+    for facts in (source_field, output_field, projection):
+        _assert_semantic_type(facts, "Decimal", "non_null")
+        assert set(facts["type"]).isdisjoint({"precision", "scale"})
+    assert "Decimal(12, 2)" not in str(metadata)
 
     divided, division_diagnostics = expression_facts("price / price")
-    assert divided.kind is ValueTypeKind.UNKNOWN
-    assert divided.nullability is EffectiveNullability.UNKNOWN
+    assert divided.kind == "unknown"
+    assert divided.nullability == "unknown"
     assert division_diagnostics == ()
     unary, unary_diagnostics = expression_facts("+price")
-    assert unary.kind is ValueTypeKind.KNOWN
+    assert unary.kind == "known"
     assert unary.resolved_type.name == "Decimal"
-    assert unary.nullability is EffectiveNullability.NON_NULL
+    assert unary.nullability == "non_null"
     assert unary_diagnostics == ()
 
 
@@ -471,102 +313,19 @@ def _aggregate_source(connector: str, projections: str) -> str:
     )
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _compile(source: str) -> ScriptIR:
-    script = _parse(source)
-    semantic_result = analyze(script)
-    ir_result = build_ir(script, semantic_result.model)
-
-    assert _error_codes(semantic_result) == []
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir
-
-
-def _relation(result: SemanticResult) -> TableDef | QueryDef:
-    relation = next(iter(result.model.relation_row_schemas))
-    assert isinstance(relation, (TableDef, QueryDef))
+def _explained(source: str, name: str) -> dict[str, Any]:
+    (relation,) = (
+        entry
+        for entry in run_json("explain", source)["metadata"]["relations"]
+        if entry["name"] == name
+    )
     return relation
-
-
-def _relation_ast(script: Script) -> TableDef | QueryDef:
-    relation = script.definitions[-1]
-    assert isinstance(relation, (TableDef, QueryDef))
-    return relation
-
-
-def _relation_ir(script_ir: ScriptIR) -> RelationIR:
-    relations = [
-        definition
-        for definition in script_ir.definitions
-        if isinstance(definition, RelationIR)
-    ]
-    assert len(relations) == 1
-    return relations[0]
-
-
-def _projections(relation: RelationIR) -> dict[str, ProjectionIR]:
-    return {str(projection.name): projection for projection in relation.projections}
-
-
-def _select_expression(relation: TableDef | QueryDef, alias: str) -> Expression:
-    for item in relation.select_items:
-        if item.alias == alias:
-            return item.expression
-        if item.alias is None and getattr(item.expression, "name", None) == alias:
-            return item.expression
-    raise AssertionError(f"Missing select item: {alias}")
-
-
-def _error_codes(result: SemanticResult) -> list[str]:
-    return [
-        diagnostic.code
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    ]
 
 
 def _assert_semantic_type(
-    value_type: object,
-    expected_name: str,
-    expected_nullability: EffectiveNullability,
+    facts: dict[str, Any], expected_name: str, expected_nullability: str
 ) -> None:
-    assert getattr(value_type, "resolved_type").kind is TypeKind.BUILTIN
-    assert getattr(value_type, "resolved_type").name == expected_name
-    assert getattr(value_type, "nullability") is expected_nullability
-
-
-def _assert_ir_type(
-    value_type: object,
-    expected_name: str,
-    expected_nullability: NullabilityIR,
-) -> None:
-    if hasattr(value_type, "value_type"):
-        value_type = getattr(value_type, "value_type")
-    assert getattr(value_type, "canonical_kind") is TypeKindIR.BUILTIN
-    assert getattr(value_type, "canonical_name") == expected_name
-    assert getattr(value_type, "nullability") is expected_nullability
-
-
-def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
-
-
-def _function_body(source: str, marker: str) -> str:
-    start = source.index(marker)
-    rest = source[start:]
-    next_def = rest.find("\n\ndef ", len(marker))
-    return rest if next_def == -1 else rest[:next_def]
-
-
-def _class_body(source: str, marker: str) -> str:
-    start = source.index(marker)
-    rest = source[start:]
-    next_class = rest.find("\n\n@dataclass", len(marker))
-    return rest if next_class == -1 else rest[:next_class]
+    assert facts["type"]["status"] == "known"
+    assert facts["type"]["kind"] == "builtin"
+    assert facts["type"]["name"] == expected_name
+    assert facts["type"]["nullability"] == expected_nullability

@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import importlib.util
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 from typing import cast
 
 import pytest
 
+import _pietto_cli_public as cli_public
+from dataclasses import replace
 from pietto.errors import Severity
 from pietto.ir import (
     AggregateCallIR,
@@ -35,6 +36,7 @@ from pietto.sql.mysql import emit_mysql_sql
 from pietto.sql.mysql_expressions import render_mysql_expression
 from pietto.sql.mysql_render import MySqlRenderError
 
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GOLDEN_ROOT = REPO_ROOT / "tests" / "fixtures" / "golden"
 CHECK_GOLDENS_PATH = REPO_ROOT / "scripts" / "check_goldens.py"
@@ -53,21 +55,21 @@ POSTGRES_GROUPED_GOLDEN = "emit_sql_grouped_decimal_aggregate.sql"
 MYSQL_GROUPED_GOLDEN = "emit_mysql_grouped_decimal_aggregate.sql"
 
 DECIMAL_SQL_CASES: tuple[
-    tuple[Path, str, Callable[[ScriptIR], SqlResult], str],
+    tuple[Path, str, str, str],
     ...,
 ] = (
-    (POSTGRES_INPUT, POSTGRES_GOLDEN, emit_postgres_sql, "decimal_order_stats"),
-    (MYSQL_INPUT, MYSQL_GOLDEN, emit_mysql_sql, "decimal_order_stats"),
+    (POSTGRES_INPUT, POSTGRES_GOLDEN, "postgres", "decimal_order_stats"),
+    (MYSQL_INPUT, MYSQL_GOLDEN, "mysql", "decimal_order_stats"),
     (
         POSTGRES_GROUPED_INPUT,
         POSTGRES_GROUPED_GOLDEN,
-        emit_postgres_sql,
+        "postgres",
         "decimal_order_stats_by_status",
     ),
     (
         MYSQL_GROUPED_INPUT,
         MYSQL_GROUPED_GOLDEN,
-        emit_mysql_sql,
+        "mysql",
         "decimal_order_stats_by_status",
     ),
 )
@@ -78,123 +80,22 @@ PHASE24_DECIMAL_SQL_GOLDENS = {
     MYSQL_GROUPED_GOLDEN,
 }
 
-SPAN = SourceSpan(
-    path="phase24-decimal-aggregate-sql.pietto",
-    line=1,
-    column=1,
-    end_line=1,
-    end_column=2,
-)
-OWNER = SymbolId(SymbolNamespace.RELATION, "orders")
-INT_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
-    declared_name="Int",
-    canonical_name="Int",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-FLOAT_NULLABLE = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
-    declared_name="Float",
-    canonical_name="Float",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NULLABLE,
-)
-DECIMAL_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
-    declared_name="Decimal",
-    canonical_name="Decimal",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-DECIMAL_NULLABLE = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
-    declared_name="Decimal",
-    canonical_name="Decimal",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NULLABLE,
-)
-TEXT_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
-    declared_name="Text",
-    canonical_name="Text",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-
 
 @pytest.mark.parametrize(
-    ("function", "postgres_sql", "mysql_sql"),
-    [
-        ("sum", 'SUM("amount")', "SUM(`amount`)"),
-        ("avg", 'AVG("amount")', "AVG(`amount`)"),
-        ("min", 'MIN("amount")', "MIN(`amount`)"),
-        ("max", 'MAX("amount")', "MAX(`amount`)"),
-    ],
-)
-def test_direct_renderers_support_decimal_aggregate_shapes(
-    function: str,
-    postgres_sql: str,
-    mysql_sql: str,
-) -> None:
-    aggregate = _aggregate(
-        function, DECIMAL_NULLABLE, _field("amount", DECIMAL_NON_NULL)
-    )
-
-    assert render_expression_sql(aggregate) == postgres_sql
-    assert render_mysql_expression(aggregate) == mysql_sql
-
-
-@pytest.mark.parametrize(
-    ("function", "postgres_sql", "mysql_sql"),
-    [
-        ("sum", 'SUM("orders"."amount")', "SUM(`orders`.`amount`)"),
-        ("avg", 'AVG("orders"."amount")', "AVG(`orders`.`amount`)"),
-        ("min", 'MIN("orders"."amount")', "MIN(`orders`.`amount`)"),
-        ("max", 'MAX("orders"."amount")', "MAX(`orders`.`amount`)"),
-    ],
-)
-def test_direct_renderers_support_qualified_decimal_aggregate_shapes(
-    function: str,
-    postgres_sql: str,
-    mysql_sql: str,
-) -> None:
-    aggregate = _aggregate(
-        function,
-        DECIMAL_NULLABLE,
-        _field("amount", DECIMAL_NON_NULL, qualifier=("orders",)),
-    )
-
-    assert render_expression_sql(aggregate) == postgres_sql
-    assert render_mysql_expression(aggregate) == mysql_sql
-
-
-@pytest.mark.parametrize(
-    ("input_path", "golden_name", "emitter", "artifact_name"),
+    ("input_path", "golden_name", "dialect", "artifact_name"),
     DECIMAL_SQL_CASES,
 )
 def test_direct_backend_decimal_aggregate_sql_matches_reviewed_golden(
     input_path: Path,
     golden_name: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
     artifact_name: str,
 ) -> None:
-    result = emitter(_compile(input_path))
+    run = cli_public.run("emit-sql", input_path, "--dialect", dialect, cwd=REPO_ROOT)
 
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].name == artifact_name
-    assert _render_artifacts(result) == _golden_bytes(golden_name)
+    assert (run.code, run.err) == (0, b"")
+    assert run.text.startswith(f"-- {artifact_name}\n")
+    assert run.out == _golden_bytes(golden_name)
 
 
 @pytest.mark.parametrize(
@@ -262,6 +163,117 @@ def test_decimal_aggregate_goldens_lock_no_cast_function_shape(
     assert "::" not in sql
 
 
+def test_phase24_decimal_aggregate_goldens_are_registered_and_audited() -> None:
+    goldens = _check_goldens()
+    sql_fixtures = cast(frozenset[str], getattr(goldens, "SQL_FIXTURES"))
+    fixture_inputs = cast(
+        dict[str, tuple[str, ...]],
+        getattr(goldens, "FIXTURE_INPUTS"),
+    )
+    reference_tests = cast(tuple[Path, ...], getattr(goldens, "REFERENCE_TESTS"))
+    audit = cast(Callable[[Path], tuple[str, ...]], getattr(goldens, "audit"))
+
+    assert PHASE24_DECIMAL_SQL_GOLDENS <= sql_fixtures
+    assert fixture_inputs[POSTGRES_GOLDEN] == (POSTGRES_INPUT.as_posix(),)
+    assert fixture_inputs[MYSQL_GOLDEN] == (MYSQL_INPUT.as_posix(),)
+    assert fixture_inputs[POSTGRES_GROUPED_GOLDEN] == (
+        POSTGRES_GROUPED_INPUT.as_posix(),
+    )
+    assert fixture_inputs[MYSQL_GROUPED_GOLDEN] == (MYSQL_GROUPED_INPUT.as_posix(),)
+    assert Path("tests/test_sql_decimal_aggregate_sql.py") in reference_tests
+    assert audit(REPO_ROOT) == ()
+
+
+def _check_goldens() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "pietto_phase24_decimal_check_goldens",
+        CHECK_GOLDENS_PATH,
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _golden_text(name: str) -> str:
+    return (GOLDEN_ROOT / name).read_text(encoding="utf-8")
+
+
+def _golden_bytes(name: str) -> bytes:
+    return (GOLDEN_ROOT / name).read_bytes()
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
+
+
+SPAN = SourceSpan(
+    path="phase24-decimal-aggregate-sql.pietto",
+    line=1,
+    column=1,
+    end_line=1,
+    end_column=2,
+)
+
+
+OWNER = SymbolId(SymbolNamespace.RELATION, "orders")
+
+
+INT_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
+    declared_name="Int",
+    canonical_name="Int",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+FLOAT_NULLABLE = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
+    declared_name="Float",
+    canonical_name="Float",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NULLABLE,
+)
+
+
+DECIMAL_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
+    declared_name="Decimal",
+    canonical_name="Decimal",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+DECIMAL_NULLABLE = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
+    declared_name="Decimal",
+    canonical_name="Decimal",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NULLABLE,
+)
+
+
+TEXT_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
+    declared_name="Text",
+    canonical_name="Text",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
 @pytest.mark.parametrize(
     ("input_path", "emitter"),
     [
@@ -318,27 +330,6 @@ def test_direct_malformed_decimal_renderer_errors_stay_dialect_specific() -> Non
         match="field-only Int, Float, or Decimal expression argument",
     ):
         render_mysql_expression(aggregate)
-
-
-def test_phase24_decimal_aggregate_goldens_are_registered_and_audited() -> None:
-    goldens = _check_goldens()
-    sql_fixtures = cast(frozenset[str], getattr(goldens, "SQL_FIXTURES"))
-    fixture_inputs = cast(
-        dict[str, tuple[str, ...]],
-        getattr(goldens, "FIXTURE_INPUTS"),
-    )
-    reference_tests = cast(tuple[Path, ...], getattr(goldens, "REFERENCE_TESTS"))
-    audit = cast(Callable[[Path], tuple[str, ...]], getattr(goldens, "audit"))
-
-    assert PHASE24_DECIMAL_SQL_GOLDENS <= sql_fixtures
-    assert fixture_inputs[POSTGRES_GOLDEN] == (POSTGRES_INPUT.as_posix(),)
-    assert fixture_inputs[MYSQL_GOLDEN] == (MYSQL_INPUT.as_posix(),)
-    assert fixture_inputs[POSTGRES_GROUPED_GOLDEN] == (
-        POSTGRES_GROUPED_INPUT.as_posix(),
-    )
-    assert fixture_inputs[MYSQL_GROUPED_GOLDEN] == (MYSQL_GROUPED_INPUT.as_posix(),)
-    assert Path("tests/test_sql_decimal_aggregate_sql.py") in reference_tests
-    assert audit(REPO_ROOT) == ()
 
 
 def _compile(path: Path) -> ScriptIR:
@@ -419,31 +410,3 @@ def _field(
 
 def _literal(value: StaticValue, value_type: TypeRefIR) -> LiteralIR:
     return LiteralIR(span=SPAN, value_type=value_type, value=value)
-
-
-def _check_goldens() -> ModuleType:
-    spec = importlib.util.spec_from_file_location(
-        "pietto_phase24_decimal_check_goldens",
-        CHECK_GOLDENS_PATH,
-    )
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _golden_text(name: str) -> str:
-    return (GOLDEN_ROOT / name).read_text(encoding="utf-8")
-
-
-def _golden_bytes(name: str) -> bytes:
-    return (GOLDEN_ROOT / name).read_bytes()
-
-
-def _render_artifacts(result: SqlResult) -> bytes:
-    """The artifacts as `emit-sql` text prints them: named, `;`-terminated."""
-
-    return (
-        "\n\n".join(f"-- {item.name}\n{item.sql};" for item in result.artifacts) + "\n"
-    ).encode("utf-8")

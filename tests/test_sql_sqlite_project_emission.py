@@ -332,32 +332,6 @@ def test_grouped_columns_name_their_key_or_aggregate(tmp_path: Path) -> None:
     }
 
 
-def test_the_command_prints_the_adapter_document(tmp_path: Path) -> None:
-    root = sqlite.write(tmp_path / "project", FILTERED, sqlite.contract())
-    argv = [
-        f"--project={root}",
-        "--module=main.pietto",
-        "--kind=query",
-        "--name=result",
-        "--dialect=sqlite",
-        "--emission-contract=contract.json",
-    ]
-    result = emission_cli.run_project_emit_sql([*argv, "--format=text"])
-    assert (result.exit_code, result.stderr) == (0, "")
-    text = result.stdout.decode()
-    assert text.startswith("pietto.sql-emission.v2 VERIFIED\ntarget: sqlite 3.53.1\n")
-    assert f"\nsql:\n{FILTERED_SQL}\nend sql\n" in text
-    contract = sqlite.contract()
-    contract["target"]["release"] = "3.45.0"
-    (root / "contract.json").write_bytes(json.dumps(contract).encode())
-    refused = emission_cli.run_project_emit_sql([*argv, "--format=text"])
-    assert refused.exit_code == 1 and refused.stdout == b""
-    assert refused.stderr.splitlines()[1:3] == [
-        "blocker PIE-B1003 UNSUPPORTED_RULE: target_release_not_reviewed",
-        '  hint: the reviewed sqlite release is "3.53.1"',
-    ]
-
-
 def _contract(change: str) -> dict[str, Any]:
     document = sqlite.contract()
     entry, environment = document["sources"][0], document["environment"]

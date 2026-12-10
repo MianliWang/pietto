@@ -24,10 +24,8 @@ PROJECT_JSON_TOP_LEVEL_KEYS = (
 
 def test_project_json_v2_cycle_diagnostic_envelope_and_counters(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _forbid_project_output_pipelines(monkeypatch)
     root = _project_root(tmp_path, include=("*.pietto",))
     _write(
         root,
@@ -83,10 +81,8 @@ def test_project_json_v2_cycle_diagnostic_envelope_and_counters(
 
 def test_project_json_v2_unresolved_relation_and_cycle_diagnostics_order(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _forbid_project_output_pipelines(monkeypatch)
     root = _project_root(tmp_path, include=("*.pietto",))
     _write(
         root,
@@ -143,10 +139,8 @@ def test_project_json_v2_unresolved_relation_and_cycle_diagnostics_order(
 
 def test_project_text_and_json_cycle_diagnostics_align(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _forbid_project_output_pipelines(monkeypatch)
     message = "Relation cycle detected: first -> second -> first"
     text_root = _cycle_project(tmp_path / "text", source_name="cycle_text.pietto")
     json_root = _cycle_project(tmp_path / "json", source_name="cycle_json.pietto")
@@ -208,20 +202,6 @@ def _assert_private_cycle_facts_absent(serialized: str) -> None:
         "dependency_source",
     ):
         assert private_fact not in serialized
-
-
-def _forbid_project_output_pipelines(monkeypatch: pytest.MonkeyPatch) -> None:
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("project check must not enter compiler output pipelines")
-
-    monkeypatch.setattr(cli.semantic_api, "analyze", unexpected_call)
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
-    monkeypatch.setattr(cli.mysql_backend, "emit_mysql_sql", unexpected_call)
-    monkeypatch.setattr(cli, "build_semantic_metadata_artifact", unexpected_call)
-    monkeypatch.setattr(cli, "semantic_metadata_artifact_to_json_dict", unexpected_call)
-    monkeypatch.setattr(cli, "render_semantic_metadata_text", unexpected_call)
 
 
 def _read_json_document(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:

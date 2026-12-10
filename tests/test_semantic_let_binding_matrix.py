@@ -1,27 +1,18 @@
 from __future__ import annotations
 
 import json
-from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 import pietto.cli as cli
-from pietto.errors import Severity
-from pietto.ir import BinaryIR, ComparisonIR, FieldRefIR, RelationIR, build_ir
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, analyze
-from pietto.sql import SqlArtifactKind, emit_postgres_sql
-from pietto.sql.mysql import emit_mysql_sql
-
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-IR_SURFACE_PATHS = (
-    REPO_ROOT / "src/pietto/ir/model.py",
-    REPO_ROOT / "src/pietto/ir/builder.py",
-    REPO_ROOT / "src/pietto/ir/lowering.py",
+from _pietto_semantic_expressions import (
+    Analysis,
+    analysis,
+    emitted_sql,
 )
+
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -78,7 +69,7 @@ EXPLAIN_JSON_KEYS = (
 def test_table_and_query_supported_row_level_matrix_inline_expands(
     keyword: str,
 ) -> None:
-    relation = _relation_ir(
+    sql = _postgres_sql(
         f"{keyword} enriched_orders:\n"
         "    from orders\n"
         "    let gross = amount + tax\n"
@@ -89,16 +80,19 @@ def test_table_and_query_supported_row_level_matrix_inline_expands(
         "        gross\n"
     )
 
-    assert relation.filter is not None
-    assert isinstance(relation.filter.expression, ComparisonIR)
-    assert isinstance(relation.filter.expression.left, BinaryIR)
-    assert isinstance(relation.projections[0].expression, BinaryIR)
-    assert isinstance(relation.order_by[0].expression, BinaryIR)
-    assert not _field_refs_named(relation, {"gross"})
+    # The row-level let names never reach SQL: each use is inlined.
+    assert sql == (
+        "SELECT\n"
+        '    "amount" + "tax" AS "gross_value"\n'
+        'FROM "orders"\n'
+        'WHERE ("amount" + "tax") > 0\n'
+        "ORDER BY\n"
+        '    "amount" + "tax" ASC'
+    )
 
 
 def test_supported_grouped_where_remains_pre_aggregate_row_scope() -> None:
-    relation = _relation_ir(
+    sql = _postgres_sql(
         "query grouped_orders:\n"
         "    from orders\n"
         "    let gross = amount + tax\n"
@@ -110,14 +104,20 @@ def test_supported_grouped_where_remains_pre_aggregate_row_scope() -> None:
         "        total = sum(amount)\n"
     )
 
-    assert relation.filter is not None
-    assert isinstance(relation.filter.expression, ComparisonIR)
-    assert isinstance(relation.filter.expression.left, BinaryIR)
-    assert not _field_refs_named(relation, {"gross"})
+    # The row-level let names never reach SQL: each use is inlined.
+    assert sql == (
+        "SELECT\n"
+        '    "status" AS "status",\n'
+        '    CAST(SUM(CAST("amount" AS pg_catalog.int8)) AS pg_catalog.int8) AS "total"\n'
+        'FROM "orders"\n'
+        'WHERE ("amount" + "tax") > 0\n'
+        "GROUP BY\n"
+        '    "status"'
+    )
 
 
 def test_supported_dependency_and_qualified_input_matrix_inline_expands() -> None:
-    relation = _relation_ir(
+    sql = _postgres_sql(
         "query enriched_orders:\n"
         "    from orders\n"
         "    let gross = orders.amount + orders.tax\n"
@@ -128,16 +128,14 @@ def test_supported_dependency_and_qualified_input_matrix_inline_expands() -> Non
         "        net\n"
     )
 
-    projection = relation.projections[0].expression
-    assert isinstance(projection, BinaryIR)
-    assert projection.operator == "-"
-    assert isinstance(projection.left, BinaryIR)
-    assert {(ref.qualifier, ref.name) for ref in _field_refs(projection)} == {
-        (("orders",), "amount"),
-        (("orders",), "tax"),
-    }
-    assert isinstance(relation.order_by[0].expression, BinaryIR)
-    assert not _field_refs_named(relation, {"gross", "net"})
+    # The row-level let names never reach SQL: each use is inlined.
+    assert sql == (
+        "SELECT\n"
+        '    ("orders"."amount" + "orders"."tax") - 5 AS "net_value"\n'
+        'FROM "orders" AS "orders"\n'
+        "ORDER BY\n"
+        '    ("orders"."amount" + "orders"."tax") - 5 ASC'
+    )
 
 
 def test_postgres_and_mysql_supported_matrix_emit_inline_sql() -> None:
@@ -398,15 +396,6 @@ def test_unsupported_min_max_aggregate_let_stops_before_ir() -> None:
     assert semantic.diagnostics != ()
 
 
-def test_ir_surface_has_no_let_or_relation_layer_nodes() -> None:
-    combined_ir = "\n".join(
-        path.read_text(encoding="utf-8") for path in IR_SURFACE_PATHS
-    )
-
-    assert "LetBindingIR" not in combined_ir
-    assert "RelationLayerIR" not in combined_ir
-
-
 def test_unsupported_matrix_emit_sql_json_and_output_fail_closed(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -468,67 +457,25 @@ def test_unsupported_matrix_emit_sql_json_and_output_fail_closed(
     assert existing_output.read_text(encoding="utf-8") == "original SQL\n"
 
 
-def _relation_ir(source: str, *, prefix: str = SOURCE_PREFIX) -> RelationIR:
-    result = parse_source(prefix + source, path="boundary_matrix.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    semantic = analyze(result.ast)
-    assert semantic.diagnostics == ()
-    assert semantic.script is not None
-    ir_result = build_ir(semantic.script, semantic.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    relation = ir_result.ir.definitions[-1]
-    assert isinstance(relation, RelationIR)
-    return relation
-
-
-def _semantic_for(source: str) -> SemanticResult:
-    result = parse_source(SOURCE_PREFIX + source, path="boundary_matrix.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return analyze(result.ast)
+def _semantic_for(source: str) -> Analysis:
+    return analysis(SOURCE_PREFIX + source)
 
 
 def _postgres_sql(source: str) -> str:
-    result = parse_source(SOURCE_PREFIX + source, path="boundary_matrix.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    semantic = analyze(result.ast)
-    assert semantic.diagnostics == ()
-    assert semantic.script is not None
-    ir_result = build_ir(semantic.script, semantic.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    sql_result = emit_postgres_sql(ir_result.ir)
-    assert sql_result.diagnostics == ()
-    assert len(sql_result.artifacts) == 1
-    assert sql_result.artifacts[0].kind is SqlArtifactKind.RELATION
-    return sql_result.artifacts[0].sql
+    (sql,) = emitted_sql(SOURCE_PREFIX + source).values()
+    return sql
 
 
 def _mysql_sql(source: str) -> str:
-    result = parse_source(MYSQL_SOURCE_PREFIX + source, path="boundary_matrix.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    semantic = analyze(result.ast)
-    assert semantic.diagnostics == ()
-    assert semantic.script is not None
-    ir_result = build_ir(semantic.script, semantic.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    sql_result = emit_mysql_sql(ir_result.ir)
-    assert sql_result.diagnostics == ()
-    assert len(sql_result.artifacts) == 1
-    assert sql_result.artifacts[0].kind is SqlArtifactKind.RELATION
-    return sql_result.artifacts[0].sql
+    (sql,) = emitted_sql(MYSQL_SOURCE_PREFIX + source, "mysql").values()
+    return sql
 
 
-def _error_codes(semantic: SemanticResult) -> list[str]:
+def _error_codes(semantic: Analysis) -> list[str]:
     return [
         diagnostic.code
         for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
@@ -544,20 +491,3 @@ def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
     assert captured.out.endswith("\n")
     assert not captured.out.endswith("\n\n")
     return cast(dict[str, object], json.loads(captured.out))
-
-
-def _field_refs_named(relation: RelationIR, names: set[str]) -> bool:
-    return any(ref.name in names for ref in _field_refs(relation))
-
-
-def _field_refs(value: object) -> tuple[FieldRefIR, ...]:
-    refs: list[FieldRefIR] = []
-    if isinstance(value, FieldRefIR):
-        refs.append(value)
-    if isinstance(value, tuple):
-        for item in value:
-            refs.extend(_field_refs(item))
-    elif is_dataclass(value) and not isinstance(value, type):
-        for field in fields(value):
-            refs.extend(_field_refs(getattr(value, field.name)))
-    return tuple(refs)

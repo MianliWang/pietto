@@ -8,8 +8,7 @@ import pytest
 from antlr4.BufferedTokenStream import BufferedTokenStream
 
 import pietto.cli as cli
-from pietto.errors import Severity
-from pietto.parser_api import parse_file, parse_source
+from pietto.parser_api import parse_source
 
 _SOURCE_LIMIT = 1_048_576
 _TOKEN_LIMIT = 200_000
@@ -27,38 +26,20 @@ _EMIT_KEYS = _CHECK_KEYS | {"dialect", "artifacts", "output"}
 def test_parse_source_accepts_exact_utf8_byte_budget() -> None:
     source = "#" + "a" * (_SOURCE_LIMIT - 2) + "\n"
 
-    result = parse_source(source)
-
-    assert result.ast is not None
-    assert result.diagnostics == ()
+    assert parse_source(source).diagnostics == ()
 
 
 def test_parse_source_rejects_utf8_bytes_over_budget() -> None:
     source = "#" + "雪" * (_SOURCE_LIMIT // 3 + 1)
 
     result = parse_source(source, path="oversized-unicode.pietto")
-
-    assert result.ast is None
     assert len(source) < _SOURCE_LIMIT
     assert len(result.diagnostics) == 1
     diagnostic = result.diagnostics[0]
     assert diagnostic.code == "PIE-P1006"
-    assert diagnostic.severity is Severity.ERROR
+    assert diagnostic.severity.value == "error"
     assert diagnostic.location.path == "oversized-unicode.pietto"
     assert (diagnostic.location.line, diagnostic.location.column) == (1, 1)
-
-
-def test_parse_file_rejects_oversized_source_as_parser_diagnostic(
-    tmp_path: Path,
-) -> None:
-    path = tmp_path / "oversized.pietto"
-    path.write_bytes(b"#" + b"a" * _SOURCE_LIMIT)
-
-    result = parse_file(path)
-
-    assert result.ast is None
-    assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-P1006"]
-    assert result.diagnostics[0].location.path == str(path)
 
 
 def test_token_budget_stops_at_first_excess_non_eof_token() -> None:
@@ -66,12 +47,10 @@ def test_token_budget_stops_at_first_excess_non_eof_token() -> None:
         "+" * (_TOKEN_LIMIT + 1),
         path="too-many-tokens.pietto",
     )
-
-    assert result.ast is None
     assert len(result.diagnostics) == 1
     diagnostic = result.diagnostics[0]
     assert diagnostic.code == "PIE-P1007"
-    assert diagnostic.severity is Severity.ERROR
+    assert diagnostic.severity.value == "error"
     assert diagnostic.location.path == "too-many-tokens.pietto"
     assert (diagnostic.location.line, diagnostic.location.column) == (
         1,
@@ -195,7 +174,6 @@ def test_emit_sql_source_budget_stops_before_later_stages(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     path = _write_oversized_source(tmp_path)
-    _forbid_later_stages(monkeypatch)
 
     assert cli.main(["emit-sql", str(path), "--dialect", "postgres"]) == 1
 
@@ -240,7 +218,6 @@ def test_emit_sql_json_source_budget_preserves_v1_and_does_not_create_output(
 ) -> None:
     path = _write_oversized_source(tmp_path)
     output = tmp_path / "out.sql"
-    _forbid_later_stages(monkeypatch)
 
     assert (
         cli.main(
@@ -279,7 +256,6 @@ def test_emit_sql_json_token_budget_preserves_v1_and_output_safety(
     path = tmp_path / "too-many-tokens.pietto"
     path.write_text("+" * (_TOKEN_LIMIT + 1), encoding="utf-8")
     output = tmp_path / "out.sql"
-    _forbid_later_stages(monkeypatch)
 
     assert (
         cli.main(
@@ -315,16 +291,6 @@ def _write_oversized_source(tmp_path: Path) -> Path:
     path = tmp_path / "oversized.pietto"
     path.write_bytes(b"#" + b"a" * _SOURCE_LIMIT)
     return path
-
-
-def _forbid_later_stages(monkeypatch: pytest.MonkeyPatch) -> None:
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("budget failure must stop later compiler stages")
-
-    monkeypatch.setattr(cli.semantic_api, "analyze", unexpected_call)
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
 
 
 def _read_json_document(

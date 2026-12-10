@@ -1,28 +1,17 @@
 from __future__ import annotations
 
 import json
-from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 import pietto.cli as cli
-from pietto.errors import Severity
-from pietto.ir import (
-    FieldId,
-    FieldRefIR,
-    RelationIR,
-    ScriptIR,
-    SymbolId,
-    SymbolNamespace,
-    build_ir,
+from _pietto_semantic_expressions import (
+    Analysis,
+    analysis,
+    emitted_sql,
 )
-from pietto.ir.model import OrderDirectionIR
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, analyze
-from pietto.sql import SqlArtifactKind, emit_postgres_sql
-from pietto.sql.mysql import emit_mysql_sql
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -73,7 +62,7 @@ def test_grouped_order_by_qualified_chained_alias_row_let_is_accepted() -> None:
 
 
 def test_ir_lowers_grouped_order_row_let_to_selected_field_expression() -> None:
-    relation = _relation_ir(
+    sql = _postgres_sql(
         "query grouped_orders:\n"
         "    from orders\n"
         "    let region_key = orders.region\n"
@@ -87,13 +76,17 @@ def test_ir_lowers_grouped_order_row_let_to_selected_field_expression() -> None:
         "        bucket desc\n"
     )
 
-    assert len(relation.order_by) == 1
-    order_item = relation.order_by[0]
-    assert order_item.direction is OrderDirectionIR.DESC
-    field = _assert_field_ref(order_item.expression, name="region")
-    assert field.qualifier == ("orders",)
-    assert field.name != "bucket"
-    assert not _field_refs_named(relation, {"region_key", "bucket"})
+    # The row-level let names never reach SQL: each use is inlined.
+    assert sql == (
+        "SELECT\n"
+        '    "orders"."region" AS "bucket_name",\n'
+        '    COUNT(*) AS "total"\n'
+        'FROM "orders" AS "orders"\n'
+        "GROUP BY\n"
+        '    "orders"."region"\n'
+        "ORDER BY\n"
+        '    "orders"."region" DESC'
+    )
 
 
 @pytest.mark.parametrize(
@@ -277,43 +270,18 @@ def test_non_slice5_grouped_order_let_consumers_remain_rejected(
     assert expected_code in _error_codes(semantic)
 
 
-def _semantic_for(source: str) -> SemanticResult:
-    result = parse_source(SOURCE_PREFIX + source, path="phase43-slice5.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return analyze(result.ast)
+def _semantic_for(source: str) -> Analysis:
+    return analysis(SOURCE_PREFIX + source)
 
 
-def _relation_ir(source: str, *, prefix: str = SOURCE_PREFIX) -> RelationIR:
-    script_ir = _script_ir(source, prefix=prefix)
-    relation = script_ir.definitions[-1]
-    assert isinstance(relation, RelationIR)
-    return relation
-
-
-def _script_ir(source: str, *, prefix: str = SOURCE_PREFIX) -> ScriptIR:
-    result = parse_source(prefix + source, path="phase43-slice5.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    semantic = analyze(result.ast)
-    assert semantic.diagnostics == ()
-    ir_result = build_ir(semantic.script or result.ast, semantic.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir
+def _postgres_sql(source: str, *, prefix: str = SOURCE_PREFIX) -> str:
+    (sql,) = emitted_sql(prefix + source).values()
+    return sql
 
 
 def _sql_for(source: str, *, prefix: str, dialect: str) -> str:
-    script_ir = _script_ir(source, prefix=prefix)
-    result = (
-        emit_mysql_sql(script_ir)
-        if dialect == "mysql"
-        else emit_postgres_sql(script_ir)
-    )
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].kind is SqlArtifactKind.RELATION
-    return result.artifacts[0].sql
+    (sql,) = emitted_sql(prefix + source, dialect).values()
+    return sql
 
 
 def _write_source(tmp_path: Path, filename: str, relation_source: str) -> Path:
@@ -333,45 +301,17 @@ def _order_by_clause(sql: str) -> str:
     return sql.split("ORDER BY\n", maxsplit=1)[1].split("\nLIMIT", maxsplit=1)[0]
 
 
-def _assert_field_ref(expression: object, *, name: str) -> FieldRefIR:
-    assert isinstance(expression, FieldRefIR)
-    assert expression.name == name
-    assert expression.field == FieldId(owner=_orders_symbol(), name=name)
-    return expression
-
-
-def _field_refs_named(relation: RelationIR, names: set[str]) -> bool:
-    return any(ref.name in names for ref in _field_refs(relation))
-
-
-def _field_refs(value: object) -> tuple[FieldRefIR, ...]:
-    refs: list[FieldRefIR] = []
-    if isinstance(value, FieldRefIR):
-        refs.append(value)
-    if isinstance(value, tuple):
-        for item in value:
-            refs.extend(_field_refs(item))
-    elif is_dataclass(value) and not isinstance(value, type):
-        for field in fields(value):
-            refs.extend(_field_refs(getattr(value, field.name)))
-    return tuple(refs)
-
-
-def _orders_symbol() -> SymbolId:
-    return SymbolId(SymbolNamespace.RELATION, "orders")
-
-
-def _error_codes(semantic: SemanticResult) -> list[str]:
+def _error_codes(semantic: Analysis) -> list[str]:
     return [
         diagnostic.code
         for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
-def _errors(semantic: SemanticResult) -> list[tuple[str, str]]:
+def _errors(semantic: Analysis) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]

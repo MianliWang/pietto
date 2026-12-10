@@ -8,9 +8,6 @@ from typing import Any, cast
 
 import pytest
 
-import _pietto_differential_process_acquisition as acquisition
-import _pietto_differential_probe_batch as batch
-
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VALIDATE_PATH = REPO_ROOT / "scripts/validate.py"
@@ -74,13 +71,9 @@ def test_no_custom_scheduler_exists_and_the_retained_policy_is_intact() -> None:
     for override in ("--pytest-workers", "--pytest-dist", "--pytest-maxprocesses"):
         assert override not in workflow
 
-    scheduling_owners = (
-        VALIDATE_PATH.read_text(encoding="utf-8")
-        + inspect.getsource(acquisition)
-        + inspect.getsource(batch)
-    )
+    scheduling_owner = VALIDATE_PATH.read_text(encoding="utf-8")
     for token in CUSTOM_SCHEDULER_TOKENS:
-        assert token not in scheduling_owners
+        assert token not in scheduling_owner
     for retained in ("worksteal", "loadgroup"):
         assert retained not in VALIDATE_PATH.read_text(encoding="utf-8")
 

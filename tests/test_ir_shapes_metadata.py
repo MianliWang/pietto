@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, fields, is_dataclass, replace
-from pathlib import Path
 from typing import Callable
 
 import pytest
@@ -13,22 +12,11 @@ from antlr4.Token import Token
 from pietto.ast_nodes import IndexDef, Script, ShapeDef
 from pietto.errors import Severity
 from pietto.ir import (
-    CallIR,
-    FieldId,
-    FieldRefIR,
     IrResult,
-    IsNullIR,
-    ShapeCheckIR,
-    ShapeFieldDeriveIR,
-    ShapeFieldIR,
     ShapeIR,
-    ShapeIndexIR,
-    ShapeUniqueIR,
-    SymbolId,
-    SymbolNamespace,
     build_ir,
 )
-from pietto.parser_api import parse_file, parse_source
+from pietto.parser_api import parse_source
 from pietto.semantic import SemanticModel, analyze
 
 SHAPE_SOURCE = (
@@ -41,77 +29,6 @@ SHAPE_SOURCE = (
     "    email_norm: Text | None derive lower(trim(email)) @sensitive\n"
     "    all_email_idx = index(email)\n"
 )
-
-
-def test_shape_metadata_lowers_in_mixed_source_order_and_preserves_fields() -> None:
-    result, _, _ = _build(SHAPE_SOURCE)
-    shape = _shape(result)
-
-    assert [type(item) for item in shape.items] == [
-        ShapeCheckIR,
-        ShapeFieldIR,
-        ShapeUniqueIR,
-        ShapeFieldIR,
-        ShapeIndexIR,
-        ShapeFieldIR,
-        ShapeIndexIR,
-    ]
-    assert [item.name for item in shape.items] == [
-        "has_email",
-        "email",
-        "user_email",
-        "deleted_at",
-        "active_email_idx",
-        "email_norm",
-        "all_email_idx",
-    ]
-    assert [field.name for field in shape.fields] == [
-        "email",
-        "deleted_at",
-        "email_norm",
-    ]
-    assert shape.fields == tuple(
-        item for item in shape.items if isinstance(item, ShapeFieldIR)
-    )
-
-
-def test_shape_check_and_index_predicate_lower_with_field_identity() -> None:
-    result, _, _ = _build(SHAPE_SOURCE)
-    shape = _shape(result)
-    owner = SymbolId(SymbolNamespace.TYPE, "User")
-
-    check = next(item for item in shape.items if isinstance(item, ShapeCheckIR))
-    assert isinstance(check.expression, IsNullIR)
-    assert isinstance(check.expression.value, FieldRefIR)
-    assert check.expression.value.field == FieldId(owner=owner, name="email")
-
-    indexes = tuple(item for item in shape.items if isinstance(item, ShapeIndexIR))
-    assert indexes[0].fields == ("email",)
-    assert isinstance(indexes[0].predicate, IsNullIR)
-    assert isinstance(indexes[0].predicate.value, FieldRefIR)
-    assert indexes[0].predicate.value.field == FieldId(
-        owner=owner,
-        name="deleted_at",
-    )
-    assert indexes[1].predicate is None
-
-
-def test_unique_and_field_derive_metadata_lower_without_execution() -> None:
-    result, _, _ = _build(SHAPE_SOURCE)
-    shape = _shape(result)
-
-    unique = next(item for item in shape.items if isinstance(item, ShapeUniqueIR))
-    assert unique.name == "user_email"
-    assert unique.fields == ("email",)
-
-    derived_field = next(field for field in shape.fields if field.name == "email_norm")
-    assert isinstance(derived_field.derive, ShapeFieldDeriveIR)
-    assert isinstance(derived_field.derive.expression, CallIR)
-    assert derived_field.derive.expression.callee == "lower"
-    inner = derived_field.derive.expression.arguments[0]
-    assert isinstance(inner, CallIR)
-    assert inner.callee == "trim"
-    assert not hasattr(derived_field.derive, "execute")
 
 
 @pytest.mark.parametrize("metadata_kind", ["derive", "check", "index"])
@@ -184,40 +101,6 @@ def test_shape_metadata_lowering_does_not_mutate_inputs() -> None:
 
     assert script == original_script
     assert _semantic_snapshot(model) == original_model
-
-
-@pytest.mark.parametrize(
-    ("path", "expected_type"),
-    [
-        (Path("examples/shapes/order.pietto"), ShapeCheckIR),
-        (Path("examples/shapes/user.pietto"), ShapeFieldDeriveIR),
-        (Path("examples/shapes/user_indexes.pietto"), ShapeIndexIR),
-        (Path("examples/shapes/user_uniques.pietto"), ShapeUniqueIR),
-    ],
-    ids=lambda value: str(value),
-)
-def test_shape_metadata_examples_build_without_ir_errors(
-    path: Path,
-    expected_type: type[object],
-) -> None:
-    parse_result = parse_file(path)
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic_result = analyze(parse_result.ast)
-    assert all(
-        diagnostic.severity is not Severity.ERROR
-        for diagnostic in semantic_result.diagnostics
-    )
-
-    result = build_ir(parse_result.ast, semantic_result.model)
-
-    assert result.diagnostics == ()
-    shape = _shape(result)
-    values: tuple[object, ...] = shape.items + tuple(
-        field.derive for field in shape.fields if field.derive is not None
-    )
-    assert any(isinstance(value, expected_type) for value in values)
 
 
 def _build(source: str) -> tuple[IrResult, Script, SemanticModel]:

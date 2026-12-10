@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import io
-import json
-from contextlib import redirect_stdout
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -10,7 +7,7 @@ from typing import cast
 import pytest
 
 import _pietto_project_join_aggregate as slice9
-from pietto import cli
+from _pietto_cli_public import run
 from pietto._project import project_completion as completion
 from pietto._project import project_completed_semantics as completed_semantics
 from pietto._project import project_joined_aggregation as aggregation
@@ -861,14 +858,12 @@ def test_a_refused_aggregate_window_names_the_window_aggregates(
         (tmp_path / "pietto.toml").write_text(
             'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
         )
-    out = io.StringIO()
-    with redirect_stdout(out):
-        exit_code = cli.main(["check", *target, "--format", "json"])
+    result = run("check", *target, "--format", "json")
     suffix = _WINDOW_AGGREGATES
-    assert exit_code == 1
+    assert result.code == 1
     assert [
         (item["code"], item["location"]["line"], item["message"])
-        for item in json.loads(out.getvalue())["diagnostics"]
+        for item in result.json["diagnostics"]
     ] == [
         ("PIE-S2103", 9, f"{_AGGREGATE} count_distinct{suffix}"),
         ("PIE-S2103", 10, f"{_AGGREGATE} stddev{suffix}"),

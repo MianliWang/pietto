@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-from pietto.ast_nodes import TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import EffectiveNullability, analyze
+from _pietto_semantic_public import check, output_types
 
 
 def test_boundary_type_count_capabilities_remain_fail_closed() -> None:
@@ -13,38 +10,23 @@ def test_boundary_type_count_capabilities_remain_fail_closed() -> None:
         ("Bytes", "raw", None),
         ("UUID", "identifier", None),
     ):
-        result = analyze(
-            _parse(
-                "shape Row:\n"
-                f"    {field_name}: {type_name} | None\n"
-                'source rows: Row = postgres.table("rows")\n'
-                "table totals:\n"
-                "    from rows\n"
-                "    select:\n"
-                f"        total = count({field_name})\n"
-            )
+        source = (
+            "shape Row:\n"
+            f"    {field_name}: {type_name} | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "table totals:\n"
+            "    from rows\n"
+            "    select:\n"
+            f"        total = count({field_name})\n"
         )
-        relation = next(
-            definition
-            for definition in result.model.relation_row_schemas
-            if isinstance(definition, TableDef)
-        )
-        field = result.model.relation_row_schemas[relation].fields["total"]
+        diagnostics = check(source)
 
         if expected_code is None:
-            assert result.diagnostics == ()
-            assert field.resolved_type.name == "Int"
-            assert field.nullability is EffectiveNullability.NON_NULL
+            assert diagnostics == ()
+            assert output_types(source, "totals")["total"] == ("Int", "non_null")
         else:
             assert [
                 diagnostic.code
-                for diagnostic in result.diagnostics
-                if diagnostic.severity is Severity.ERROR
+                for diagnostic in diagnostics
+                if diagnostic.severity == "error"
             ] == [expected_code]
-
-
-def _parse(source: str):
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast

@@ -4,12 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from pietto.errors import Severity
-from pietto.ir import build_ir
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
-from pietto.sql.mysql import emit_mysql_sql
-from pietto.sql.postgres import emit_postgres_sql
+from _pietto_semantic_public import checked, emission, sql
 
 
 _PREFIX = """shape Row:
@@ -32,9 +27,7 @@ source rows: Row = postgres.table("rows")
 def test_window_emission_blockers_warn_without_failing_check(body: str) -> None:
     result = _analyze(_PREFIX + "query q:\n    from rows\n    select " + body + "\n")
 
-    assert [(item.code, item.severity) for item in result] == [
-        ("PIE-S2385", Severity.WARNING)
-    ]
+    assert [(item.code, item.severity) for item in result] == [("PIE-S2385", "warning")]
 
 
 def test_selected_aggregate_range_offset_warns() -> None:
@@ -46,9 +39,7 @@ def test_selected_aggregate_range_offset_warns() -> None:
 """
     )
 
-    assert [(item.code, item.severity) for item in result] == [
-        ("PIE-S2385", Severity.WARNING)
-    ]
+    assert [(item.code, item.severity) for item in result] == [("PIE-S2385", "warning")]
 
 
 def test_hidden_qualify_aggregate_range_offset_warns() -> None:
@@ -61,9 +52,7 @@ def test_hidden_qualify_aggregate_range_offset_warns() -> None:
 """
     )
 
-    assert [(item.code, item.severity) for item in result] == [
-        ("PIE-S2385", Severity.WARNING)
-    ]
+    assert [(item.code, item.severity) for item in result] == [("PIE-S2385", "warning")]
 
 
 def test_mixed_window_families_keep_every_range_warning_in_source_order() -> None:
@@ -111,9 +100,7 @@ def test_full_join_text_equality_warns_but_other_join_errors_remain_errors() -> 
 
     result = _analyze(source)
 
-    assert [(item.code, item.severity) for item in result] == [
-        ("PIE-S2385", Severity.WARNING)
-    ]
+    assert [(item.code, item.severity) for item in result] == [("PIE-S2385", "warning")]
 
 
 def test_full_join_warns_for_each_noncanonical_equality_in_a_positive_and() -> None:
@@ -484,9 +471,7 @@ def test_qualify_reads_of_null_values_warn_where_postgresql_refuses(
         source = _NULLS.replace("postgres.", f"{dialect}.") + (
             f"        {item}\n    qualify:\n        {predicate}\n"
         )
-        parsed = parse_source(source, path="input.pietto")
-        assert parsed.ast is not None
-        result = analyze(parsed.ast)
+        result = checked(source)
 
         assert [
             (found.code, found.location.line, found.location.column, found.message)
@@ -496,14 +481,8 @@ def test_qualify_reads_of_null_values_warn_where_postgresql_refuses(
             if dialect == "postgres"
             else []
         )
-        assert result.script is not None
-        lowered = build_ir(result.script, result.model)
-        assert lowered.ir is not None
         if dialect == "postgres":
-            assert [
-                (found.code, found.message)
-                for found in emit_postgres_sql(lowered.ir).diagnostics
-            ] == [
+            assert [(found.code, found.message) for found in emission(source)] == [
                 (
                     "PIE-B1000",
                     "PostgreSQL SQL emission is not implemented for RelationIR: q. "
@@ -511,9 +490,8 @@ def test_qualify_reads_of_null_values_warn_where_postgresql_refuses(
                 )
             ]
         else:
-            emitted = emit_mysql_sql(lowered.ir)
-            assert emitted.diagnostics == ()
-            assert len(emitted.artifacts) == 1
+            assert emission(source, "mysql") == ()
+            assert len(sql(source, "mysql")) == 1
 
 
 # A statement defines each relation it reads as a CTE, which takes the place
@@ -591,9 +569,7 @@ def test_a_count_of_a_shape_typed_field_warns(call: str, warned: bool) -> None:
             "query q:\n    from rows\n    let h = home\n    select:\n"
             f"        n = {call}\n"
         )
-        parsed = parse_source(source, path="input.pietto")
-        assert parsed.ast is not None
-        result = analyze(parsed.ast)
+        result = checked(source)
         assert [
             (item.code, item.location.line, item.location.column, item.message)
             for item in result.diagnostics
@@ -613,12 +589,9 @@ def test_a_count_of_a_shape_typed_field_warns(call: str, warned: bool) -> None:
             else []
         )
         if dialect == "postgres":
-            assert result.script is not None
-            lowered = build_ir(result.script, result.model)
-            assert lowered.ir is not None
-            assert [
-                item.code for item in emit_postgres_sql(lowered.ir).diagnostics
-            ] == (["PIE-B1000"] if warned else [])
+            assert [item.code for item in emission(source)] == (
+                ["PIE-B1000"] if warned else []
+            )
 
 
 def _message(detail: str) -> str:
@@ -646,9 +619,7 @@ query read:
 
     result = _analyze(source)
 
-    assert [(item.code, item.severity) for item in result] == [
-        ("PIE-S2385", Severity.WARNING)
-    ]
+    assert [(item.code, item.severity) for item in result] == [("PIE-S2385", "warning")]
 
 
 @pytest.mark.parametrize(
@@ -667,7 +638,7 @@ def test_only_a_postgresql_file_warns_for_a_read_of_an_all_null_output(
     result = _analyze(source)
 
     assert [(item.code, item.severity) for item in result] == (
-        [("PIE-S2385", Severity.WARNING)] if warned else []
+        [("PIE-S2385", "warning")] if warned else []
     )
 
 
@@ -693,9 +664,7 @@ query final:
 
     result = _analyze(source)
 
-    assert [(item.code, item.severity) for item in result] == [
-        ("PIE-S2385", Severity.WARNING)
-    ]
+    assert [(item.code, item.severity) for item in result] == [("PIE-S2385", "warning")]
 
 
 def test_all_null_outputs_follow_admitted_lets_and_implicit_names() -> None:
@@ -724,9 +693,9 @@ query implicit_reader:
     result = _analyze(source)
 
     assert [(item.code, item.severity) for item in result] == [
-        ("PIE-S2385", Severity.WARNING),
-        ("PIE-S2385", Severity.WARNING),
-        ("PIE-S2385", Severity.WARNING),
+        ("PIE-S2385", "warning"),
+        ("PIE-S2385", "warning"),
+        ("PIE-S2385", "warning"),
     ]
 
 
@@ -752,9 +721,7 @@ def test_all_null_output_keeps_repeated_and_diamond_let_reads(
         + "query reader:\n    from produced\n    select out\n"
     )
 
-    assert [(item.code, item.severity) for item in result] == [
-        ("PIE-S2385", Severity.WARNING)
-    ]
+    assert [(item.code, item.severity) for item in result] == [("PIE-S2385", "warning")]
 
 
 def test_all_null_warning_keeps_an_independent_error_and_ignores_typed_or_unread() -> (
@@ -819,6 +786,5 @@ query q:
 
 
 def _analyze(source: str):
-    parsed = parse_source(source, path="input.pietto")
-    assert parsed.ast is not None, parsed.diagnostics
-    return analyze(parsed.ast).diagnostics
+    parsed = checked(source)
+    return parsed.diagnostics

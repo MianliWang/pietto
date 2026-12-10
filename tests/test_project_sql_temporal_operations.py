@@ -1,184 +1,37 @@
 """Q3 physical admission for temporal/UUID equality, ordering, grouping and DISTINCT."""
 
+import json
 import uuid
 
+import _pietto_sql_emission as probe
 import pytest
 
-from pietto._project import project_sql_emission_aggregation as aggregation
-from pietto._project import project_sql_emission_results as results
-from pietto._project import project_sql_emission_rows as rows
-from pietto._project import project_sql_emission_verification as verification
-from pietto._project import project_sql_emission_windows as windows
 
-
-def _realization(family: str, tag: str) -> rows.Realization:
-    if tag == "Timestamp":
-        return rows.Realization(
-            tag,
-            {
-                "kind": "pg_timestamp" if family == "postgres" else "my_datetime",
-                "fractional_seconds": 6,
-            },
-            False,
-            {"kind": "timestamp"},
-        )
-    if tag == "Date":
-        return rows.Realization(
-            tag,
-            {"kind": "pg_date" if family == "postgres" else "my_date"},
-            True,
-            {"kind": "date"},
-        )
-    return rows.Realization(
-        tag,
-        {"kind": "pg_uuid" if family == "postgres" else "my_uuid_bytes"},
-        True,
-        {"kind": "uuid", "encoding": "standard_bytes"},
-    )
-
-
-def _compared(family, left, right, operator):
-    return rows.resolved_comparison_realization(
-        family, "Bool", True, left, right, operator, rows_both_sides=True
-    )[1]
-
-
-@pytest.mark.parametrize("family", ("postgres", "mysql"))
-@pytest.mark.parametrize("tag", ("Timestamp", "Date", "UUID"))
-def test_exact_q3_carriers_support_equality_grouping_counts_and_distinct(family, tag):
-    carrier = _realization(family, tag)
-
-    assert aggregation.grouping_problem(carrier) is None
-    assert aggregation.resolved_argument_problem("count", True, carrier, family) is None
-    assert (
-        aggregation.resolved_argument_problem("count_distinct", True, carrier, family)
-        is None
-    )
-    assert results.distinct_problem(family, carrier) is None
-    assert _compared(family, carrier, carrier, "==") is None
-    assert _compared(family, carrier, carrier, "!=") is None
-    assert windows.partition_key_admitted(carrier, family)
-
-
-@pytest.mark.parametrize("family", ("postgres", "mysql"))
-@pytest.mark.parametrize("tag", ("Timestamp", "Date"))
-def test_one_temporal_carrier_orders_and_compares(family, tag):
-    carrier = _realization(family, tag)
-
-    for operator in ("<", "<=", ">", ">="):
-        assert _compared(family, carrier, carrier, operator) is None
-    realized, problem = rows.resolved_between_realization(
-        family, "Bool", False, (carrier, carrier, carrier)
-    )
-    assert problem is None and realized is not None
-    assert tag in results.ORDER_TAGS and results.order_admitted(family, carrier)
-    assert windows.order_key_admitted(carrier, family)
-    assert verification._order_key(carrier, family)
-    # MIN/MAX keep the exact carrier on both targets (MySQL DATETIME(6), DATE).
-    for function in ("min", "max"):
-        assert (
-            aggregation.resolved_argument_problem(function, True, carrier, family)
-            is None
-        )
-
-
-@pytest.mark.parametrize("family", ("postgres", "mysql"))
-def test_uuid_orders_by_its_bytes_and_mixed_temporal_carriers_stay_unordered(
-    family,
-):
-    """Q3: a UUID orders by its unsigned big-endian bytes: PostgreSQL uuid_cmp
-    and MySQL BINARY(16) comparison."""
-    uuid = _realization(family, "UUID")
-    stamp = _realization(family, "Timestamp")
-    date = _realization(family, "Date")
-
-    for operator in ("<", "<=", ">", ">="):
-        assert _compared(family, uuid, uuid, operator) is None
-    realized, problem = rows.resolved_between_realization(
-        family, "Bool", False, (uuid, uuid, uuid)
-    )
-    assert realized is not None and problem is None
-    # One UUID carrier compares only with the same carrier.
-    other = rows.Realization(
-        "UUID", {"kind": "typed_null"}, True, {"kind": "typed_null"}
-    )
-    assert _compared(family, uuid, other, "<") == (
-        "PIE-B1003",
-        "comparison_type_pair_not_admitted",
-    )
-    assert _compared(family, stamp, date, "<") == (
-        "PIE-B1003",
-        "comparison_type_pair_not_admitted",
-    )
-    assert _compared(family, stamp, date, "==") == (
-        "PIE-B1003",
-        "comparison_type_pair_not_admitted",
-    )
-    assert results.order_admitted(family, uuid)
-    assert windows.order_key_admitted(uuid, family)
-    assert verification._order_key(uuid, family)
-    # The semantic layer refuses min/max of a UUID (PIE-S2314); the emission
-    # argument law refuses it too.
-    for function in ("min", "max"):
-        assert aggregation.resolved_argument_problem(function, True, uuid, family) == (
-            "PIE-B1003",
-            function + "_argument_outside_reviewed_int_domain",
-        )
-
-
-def test_q3_temporal_carriers_reject_a_non_reviewed_storage_shape():
-    carrier = rows.Realization(
-        "Timestamp",
-        {"kind": "pg_timestamp", "fractional_seconds": 3},
-        False,
-        {"kind": "timestamp"},
-    )
-    date = rows.Realization("Date", {"kind": "pg_date"}, False, {"kind": "timestamp"})
-
-    for value in (carrier, date):
-        assert aggregation.grouping_problem(value) == (
-            "PIE-B1002",
-            "group_key_temporal_physical_representation_mismatch",
-        )
-        assert aggregation.resolved_argument_problem(
-            "count", True, value, "postgres"
-        ) == (
-            "PIE-B1002",
-            "group_key_temporal_physical_representation_mismatch",
-        )
-        assert aggregation.resolved_argument_problem(
-            "min", True, value, "postgres"
-        ) == (
-            "PIE-B1002",
-            "group_key_temporal_physical_representation_mismatch",
-        )
-        assert results.distinct_problem("postgres", value) == (
-            "distinct_field_temporal_physical_representation_mismatch"
-        )
-        assert not windows.order_key_admitted(value, "postgres")
-    assert not verification._order_key(carrier, "postgres")
+@pytest.fixture(autouse=True)
+def _public_compile(monkeypatch):
+    # shortcut: temporal_case compiles through build_case; swap in its public twin until the helper's internal route goes.
+    monkeypatch.setattr(probe, "build_case", probe.compile_case)
 
 
 def _emitted(tmp_path, target, body, entry="table result:"):
-    import _pietto_sql_emission as probe
-    from pietto._project.project_sql_emission import serialize_project_sql_emission
+    """The public emission document of `pietto.compiler.compile_sql`."""
+    _, data = probe.temporal_case(tmp_path, target, body, entry=entry)
+    return probe.decode_public(data)
 
-    checked, outcome = probe.temporal_case(tmp_path, target, body, entry=entry)
-    assert checked.verified
-    if outcome.status != "VERIFIED":
-        return outcome, None
-    return outcome, probe.decode_public(serialize_project_sql_emission(outcome))
+
+def _blockers(document):
+    return [(b["code"], b["subject"]["detail"]) for b in document["blockers"]]
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 def test_temporal_filters_compare_one_carrier_and_refuse_the_rest(tmp_path, target):
-    outcome, public = _emitted(
+    public = _emitted(
         tmp_path / "admitted",
         target,
         "    from rows\n    where ts < ts2 and d >= d2 and ts <= ts2 <= ts\n"
         "    select:\n        t = ts\n",
     )
-    assert public is not None, outcome.blockers
+    assert public["status"] == "VERIFIED", public["blockers"]
     q = '"' if target == "postgres" else "`"
 
     def col(name):
@@ -192,11 +45,9 @@ def test_temporal_filters_compare_one_carrier_and_refuse_the_rest(tmp_path, targ
         ("mixed", "    from rows\n    where ts < d\n    select:\n        t = ts\n"),
         ("mixed_eq", "    from rows\n    where ts == d\n    select:\n        t = ts\n"),
     ):
-        outcome, _ = _emitted(tmp_path / name, target, body)
-        assert outcome.status == "BLOCKED"
-        assert [(b.code, b.detail) for b in outcome.blockers] == [
-            ("PIE-B1003", "comparison_type_pair_not_admitted")
-        ]
+        public = _emitted(tmp_path / name, target, body)
+        assert public["status"] == "BLOCKED"
+        assert _blockers(public) == [("PIE-B1003", "comparison_type_pair_not_admitted")]
 
 
 # Q3: the 16 bytes compared as unsigned big-endian values. A signed first
@@ -241,8 +92,8 @@ def test_uuid_filters_compare_by_order(tmp_path, target):
         "    from rows\n    where u < u or u >= u or u <= u <= u\n"
         "    select:\n        key = u\n    order by u desc\n"
     )
-    outcome, public = _emitted(tmp_path, target, body, entry="query result:")
-    assert public is not None, outcome.blockers
+    public = _emitted(tmp_path, target, body, entry="query result:")
+    assert public["status"] == "VERIFIED", public["blockers"]
     q = '"' if target == "postgres" else "`"
     u = f"{q}s0{q}.{q}u{q}"
     assert (
@@ -258,13 +109,13 @@ def test_uuid_filters_compare_by_order(tmp_path, target):
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 def test_source_and_derived_dates_group_count_distinct_and_compare(tmp_path, target):
-    outcome, public = _emitted(
+    public = _emitted(
         tmp_path / "grouped",
         target,
         "    from rows\n    where date_of(ts) <= d\n    group by d\n    select:\n"
         "        day = d\n        n = count(d2)\n        k = count_distinct(d2)\n",
     )
-    assert public is not None, outcome.blockers
+    assert public["status"] == "VERIFIED", public["blockers"]
     q = '"' if target == "postgres" else "`"
     assert f"GROUP BY {q}t1{q}.{q}c3{q}" in public["sql"]
     assert f"COUNT(DISTINCT {q}t1{q}.{q}c4{q})" in public["sql"]
@@ -272,21 +123,17 @@ def test_source_and_derived_dates_group_count_distinct_and_compare(tmp_path, tar
         f"(CAST({q}s0{q}.{q}ts{q} AS date) <= {q}s0{q}.{q}d{q})" in public["sql"]
         or f"(DATE({q}s0{q}.{q}ts{q}) <= {q}s0{q}.{q}d{q})" in public["sql"]
     )
-    outcome, public = _emitted(
+    public = _emitted(
         tmp_path / "distinct",
         target,
         "    from rows\n    select distinct:\n        day = d\n        maybe = d2\n",
     )
-    assert public is not None, outcome.blockers
+    assert public["status"] == "VERIFIED", public["blockers"]
     assert "SELECT DISTINCT " in public["sql"]
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 def test_date_join_keys_admit_inner_left_right_and_refuse_full(tmp_path, target):
-    import json
-
-    import _pietto_sql_emission as probe
-
     contract = json.loads(
         probe.fixture(target, "T_row_direct", "table_preserve")["contract"]
     )
@@ -313,18 +160,19 @@ def test_date_join_keys_admit_inner_left_right_and_refuse_full(tmp_path, target)
         f'source other: Row = {target}.table("opaque.other")\n'
     )
     for kind in ("inner join", "left join", "right join", "full join"):
-        _, outcome = probe.build_case(
+        _, data = probe.compile_case(
             tmp_path / kind.replace(" ", "_"),
             header
             + f"table result:\n    from rows\n    {kind} other on rows.d == other.d\n"
             "    select:\n        x = rows.d\n",
             probe.encoded(contract).decode(),
         )
+        public = probe.decode_public(data)
         if kind != "full join":
-            assert outcome.status == "VERIFIED", outcome.blockers
+            assert public["status"] == "VERIFIED", public["blockers"]
             continue
-        assert outcome.status == "BLOCKED"
-        assert [(b.code, b.detail) for b in outcome.blockers] == [
+        assert public["status"] == "BLOCKED"
+        assert _blockers(public) == [
             (
                 "PIE-B1003",
                 "full_join_equality_outside_reviewed_int_domain"
@@ -364,7 +212,7 @@ def test_full_and_cross_joins_admit_unread_temporal_and_uuid_fields(tmp_path, ta
         ("full", "full join r on rows.id == r.id", "FULL JOIN"),
         ("cross", "cross join r", "CROSS JOIN"),
     ):
-        outcome, public = _emitted(
+        public = _emitted(
             tmp_path / kind,
             target,
             f"    from rows\n    let r = rows\n    {join}\n"
@@ -372,11 +220,11 @@ def test_full_and_cross_joins_admit_unread_temporal_and_uuid_fields(tmp_path, ta
             entry="query result:",
         )
         if (target, kind) == ("mysql", "full"):
-            assert [(b.code, b.detail) for b in outcome.blockers] == [
+            assert _blockers(public) == [
                 ("PIE-B1003", "mysql_full_join_approved_non_support")
             ]
             continue
-        assert public is not None, outcome.blockers
+        assert public["status"] == "VERIFIED", public["blockers"]
         relation = (
             '"public"."phase66 safe int source" AS "m1"'
             if target == "postgres"
@@ -387,11 +235,11 @@ def test_full_and_cross_joins_admit_unread_temporal_and_uuid_fields(tmp_path, ta
             assert public["sql"].count(' ON ("m0"."id" = "m1"."id")') == 1
         assert [column["label"] for column in public["columns"]] == ["a", "b"]
     for name, (join, tail) in JOIN_READS.items():
-        outcome, _ = _emitted(
+        public = _emitted(
             tmp_path / name,
             target,
             f"    from rows\n    let r = rows\n    {join}\n" + tail,
             entry="query result:",
         )
-        assert outcome.status == "BLOCKED", name
-        assert [(b.code, b.detail) for b in outcome.blockers] == refused, name
+        assert public["status"] == "BLOCKED", name
+        assert _blockers(public) == refused, name

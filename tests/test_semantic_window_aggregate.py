@@ -1,15 +1,15 @@
-import dataclasses
-import json
+"""Aggregate windows (sum, count, avg, min, max over a window) as `pietto check`,
+`explain` and `emit-sql` report them.
+
+The aggregate-window analyses and their order bindings have no public output;
+explain's projection types and nullability are their public result contract.
+"""
+
+from pathlib import Path
 
 import pytest
 
-from pietto import cli
-from pietto.ast_nodes import NameExpr, TableDef, WindowExpr
-from pietto.parser_api import parse_source
-from pietto.semantic import EffectiveNullability, analyze
-from pietto.semantic.analyzer import analyze_project_namespace
-from pietto.semantic.window_semantics import AggregateWindowAnalysis
-
+from _pietto_cli_public import Run, check, emit_sql, run
 
 SOURCE = """shape Row:
     id: Int
@@ -21,318 +21,192 @@ table totals:
         running = sum(value) window(order by id)
         all_rows = count() window()
 """
+TOTALS = """shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+table totals:
+    from rows
+"""
+
+
+def _found(result: Run) -> list[tuple[str, str, int, int]]:
+    return [
+        (
+            item["code"],
+            item["message"],
+            item["location"]["line"],
+            item["location"]["column"],
+        )
+        for item in result.json["diagnostics"]
+    ]
+
+
+def _projections(directory: Path, text: str) -> list[tuple[str, str, str]]:
+    """Check is clean; explain's projections as (name, type, nullability)."""
+    checked = check(directory, text)
+    assert (checked.code, checked.json["diagnostics"]) == (0, [])
+    explained = run("explain", "main.pietto", "--format", "json", cwd=directory)
+    assert explained.code == 0
+    return [
+        (item["name"], item["type"]["name"], item["type"]["nullability"])
+        for relation in explained.json["metadata"]["relations"]
+        for item in relation["projections"]
+    ]
 
 
 @pytest.mark.parametrize("window_first", (True, False))
 def test_grouped_window_sees_complete_string_agg_inputs_regardless_of_select_order(
-    window_first: bool,
+    tmp_path, window_first: bool
 ) -> None:
-    select = "        category\n" + (
-        "        picked = first_value(summary) window(order by category)\n"
-        '        summary = string_agg(label, ",", order by id)\n'
-        if window_first
-        else '        summary = string_agg(label, ",", order by id)\n'
-        "        picked = first_value(summary) window(order by category)\n"
+    picked = "        picked = first_value(summary) window(order by category)\n"
+    summary = '        summary = string_agg(label, ",", order by id)\n'
+    source = (
+        "shape Row:\n    id: Int\n    category: Int\n    label: Text\n"
+        'source rows: Row = postgres.table("rows")\n'
+        "table totals:\n    from rows\n    group by category\n    select:\n"
+        "        category\n" + (picked + summary if window_first else summary + picked)
     )
-    parsed = parse_source(
-        """shape Row:
-    id: Int
-    category: Int
-    label: Text
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-    group by category
-    select:
-"""
-        + select
-    )
-    assert parsed.diagnostics == ()
-    assert parsed.ast is not None
-
-    checked = analyze(parsed.ast)
-
-    assert checked.diagnostics == ()
-    assert checked.script is not None
-    table = next(
-        definition
-        for definition in checked.script.definitions
-        if isinstance(definition, TableDef) and definition.name == "totals"
-    )
-    picked = next(
-        item.expression for item in table.select_items if item.alias == "picked"
-    )
-    assert isinstance(picked, WindowExpr)
-    assert picked in checked.model.window_expression_analyses
-    value_type = checked.model.expression_value_types[picked]
-    assert value_type.resolved_type.name == "Text"
-    assert value_type.nullability is EffectiveNullability.NULLABLE
+    projections = _projections(tmp_path, source)
+    assert ("picked", "Text", "nullable") in projections
+    assert ("summary", "Text", "nullable") in projections
 
 
-def test_aggregate_windows_reuse_ordinary_result_contracts_and_allow_default_frames():
-    parsed = parse_source(SOURCE)
-    assert not parsed.diagnostics
-    assert parsed.ast is not None
-    result = analyze(parsed.ast)
-    assert not result.diagnostics
-    analyses = tuple(result.model.aggregate_window_analyses.values())
-    assert all(type(item) is AggregateWindowAnalysis for item in analyses)
-    assert all(item.semantic_fact.result.value_type is not None for item in analyses)
-    assert tuple(
-        item.semantic_fact.result.value_type.resolved_type.name
-        for item in analyses
-        if item.semantic_fact.result.value_type is not None
-    ) == (
-        "Int",
-        "Int",
-    )
-    assert analyses[1].order_binding_fact is None
+def test_aggregate_windows_reuse_ordinary_result_contracts_and_allow_default_frames(
+    tmp_path,
+):
+    assert _projections(tmp_path, SOURCE) == [
+        ("running", "Int", "nullable"),
+        ("all_rows", "Int", "non_null"),
+    ]
 
 
 @pytest.mark.parametrize(
     ("call", "result"),
     (
-        ("sum(value)", "Int"),
-        ("count()", "Int"),
-        ("count(value)", "Int"),
-        ("avg(value)", "Float"),
-        ("min(value)", "Int"),
-        ("max(value)", "Int"),
+        ("sum(value)", ("Int", "nullable")),
+        ("count()", ("Int", "non_null")),
+        ("count(value)", ("Int", "non_null")),
+        ("avg(value)", ("Float", "nullable")),
+        ("min(value)", ("Int", "nullable")),
+        ("max(value)", ("Int", "nullable")),
     ),
 )
 def test_every_admitted_aggregate_window_reuses_the_ordinary_result_contract(
-    call, result
+    tmp_path, call, result
 ):
-    parsed = parse_source(
-        f"""shape Row:
-    id: Int
-    value: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-    select:
-        value = {call} window(order by id)
-"""
+    source = (
+        'shape Row:\n    id: Int\n    value: Int\nsource rows: Row = postgres.table("rows")\n'
+        f"table totals:\n    from rows\n    select:\n        value = {call} window(order by id)\n"
     )
-    assert parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert not checked.diagnostics
-    analysis = next(iter(checked.model.aggregate_window_analyses.values()))
-    assert type(analysis) is AggregateWindowAnalysis
-    assert analysis.semantic_fact.result.value_type is not None
-    assert analysis.semantic_fact.result.value_type.resolved_type.name == result
-
-
-@pytest.mark.parametrize("call", ("sum()", "avg()", "min()", "max()", 'sum("x")'))
-def test_bad_aggregate_window_arguments_remain_rejected(call):
-    parsed = parse_source(
-        f"""shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-    select:
-        value = {call} window(order by id)
-"""
-    )
-    assert parsed.ast is not None
-    assert [diagnostic.code for diagnostic in analyze(parsed.ast).diagnostics] == [
-        "PIE-S2104"
-    ]
+    assert _projections(tmp_path, source) == [("value", *result)]
 
 
 @pytest.mark.parametrize(
     "call",
     (
+        "sum()",
+        "avg()",
+        "min()",
+        "max()",
+        'sum("x")',
         "sum(id) ignore nulls",
         "avg(id) from last",
     ),
 )
-def test_aggregate_windows_reject_inapplicable_authored_modifiers(call):
-    parsed = parse_source(
-        f"""shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-    select:
-        value = {call} window(order by id)
-"""
-    )
-    assert parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert [diagnostic.code for diagnostic in checked.diagnostics] == ["PIE-S2104"]
-    assert not checked.model.aggregate_window_analyses
+def test_bad_aggregate_window_arguments_and_modifiers_remain_rejected(tmp_path, call):
+    source = TOTALS + f"    select:\n        value = {call} window(order by id)\n"
+    assert check(tmp_path, source).codes == ["PIE-S2104"]
 
 
 @pytest.mark.parametrize(
     ("bound", "codes"),
     (
-        ("9223372036854775807", ()),
-        ("9223372036854775808", ("PIE-S2104",)),
+        ("9223372036854775807", []),
+        ("9223372036854775808", ["PIE-S2104"]),
     ),
 )
 def test_aggregate_window_frame_bounds_keep_the_shared_signed_int64_contract(
-    bound, codes
+    tmp_path, bound, codes
 ):
-    parsed = parse_source(
-        f"""shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-    select:
-        value = sum(id) window(order by id rows between {bound} preceding and current row)
-"""
+    source = TOTALS + (
+        "    select:\n"
+        f"        value = sum(id) window(order by id rows between {bound} preceding"
+        " and current row)\n"
     )
-    assert parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert tuple(diagnostic.code for diagnostic in checked.diagnostics) == codes
+    assert check(tmp_path, source).codes == codes
 
 
-def test_aggregate_window_keeps_result_type_and_hidden_qualify_in_their_exact_maps():
-    parsed = parse_source(
-        """shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-    select:
-        id
-    qualify:
-        sum(id) window(order by id rows between 1 preceding and current row) > 0
-"""
+def test_aggregate_window_in_a_hidden_qualify_keeps_the_selected_outputs(tmp_path):
+    source = TOTALS + (
+        "    select:\n        id\n    qualify:\n"
+        "        sum(id) window(order by id rows between 1 preceding and current row) > 0\n"
     )
-    assert parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert not checked.diagnostics
-    expression = next(iter(checked.model.aggregate_window_analyses))
-    analysis = checked.model.aggregate_window_analyses[expression]
-    assert (
-        checked.model.expression_value_types[expression]
-        is analysis.semantic_fact.result.value_type
+    assert _projections(tmp_path, source) == [("id", "Int", "non_null")]
+
+
+def test_aggregate_window_keeps_single_file_admission_and_ordinary_let_contracts(
+    tmp_path,
+):
+    source = TOTALS + (
+        "    let shifted = id + 1\n"
+        "    select:\n        value = sum(shifted) window(order by id)\n"
     )
-    assert not checked.model.window_expression_analyses
-    with pytest.raises(ValueError, match="resolved order"):
-        dataclasses.replace(analysis, order_binding_fact=None)
-
-
-def test_aggregate_window_keeps_single_file_admission_and_ordinary_let_contracts():
-    source = """shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-    let shifted = id + 1
-    select:
-        value = sum(shifted) window(order by id)
-"""
-    parsed = parse_source(source)
-    assert parsed.ast is not None
-    single_file = analyze(parsed.ast)
-    assert not single_file.diagnostics
-    assert single_file.model.aggregate_window_analyses
-    project = analyze_project_namespace(parsed.ast)
-    assert [diagnostic.code for diagnostic in project.diagnostics] == ["PIE-S2103"]
-    assert not project.model.aggregate_window_analyses
-
-
-def test_min_window_reads_no_let_name_in_a_single_file():
-    """A window's `min` or `max` reads no `let:` name (PIE-S2104), as in a
-    project, although an ordinary `min(alias)` does (PL.48 (3))."""
-
-    parsed = parse_source(
-        """shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-    let alias = id
-    select:
-        value = min(alias) window(order by id)
-"""
+    assert _projections(tmp_path, source) == [("value", "Int", "nullable")]
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
     )
-    assert parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert [diagnostic.code for diagnostic in checked.diagnostics] == ["PIE-S2104"]
-    assert not checked.model.aggregate_window_analyses
-
-
-def test_aggregate_window_orders_by_a_computed_let():
-    parsed = parse_source(
-        """shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-    let shifted = id + 1
-    select:
-        value = sum(id) window(order by shifted)
-"""
+    project = run("check", "--project", ".", "--format", "json", cwd=tmp_path)
+    assert (project.code, _found(project)) == (
+        1,
+        [
+            (
+                "PIE-S2103",
+                "Unsupported window computation for function sum: argument must "
+                "be a direct field in a project",
+                8,
+                17,
+            )
+        ],
     )
-    assert parsed.ast is not None
-    checked = analyze(parsed.ast)
-    # As in every window: a key may name a `let` computed from input fields.
-    assert checked.diagnostics == ()
-    assert len(checked.model.aggregate_window_analyses) == 1
 
 
-def test_aggregate_window_does_not_add_an_argument_error_to_a_failed_let_read():
-    parsed = parse_source(
-        """shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-    let broken = missing
-    select:
-        value = sum(broken) window(order by id)
-"""
-    )
-    assert parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert [diagnostic.code for diagnostic in checked.diagnostics] == ["PIE-S2102"]
-
-
-def test_aggregate_window_count_keeps_an_explained_unknown_unavailable():
-    parsed = parse_source(
-        """shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-    select:
-        value = count(missing) window()
-"""
-    )
-    assert parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert [diagnostic.code for diagnostic in checked.diagnostics] == ["PIE-S2102"]
-    assert not checked.model.aggregate_window_analyses
-
-
-def test_hidden_unavailable_aggregate_window_keeps_its_argument_diagnostic_only():
-    parsed = parse_source(
-        """shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-    select:
-        id
-    qualify:
-        sum(missing) window() > 0
-"""
-    )
-    assert parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert [diagnostic.code for diagnostic in checked.diagnostics] == ["PIE-S2102"]
-    window = next(
-        item
-        for item in checked.model.expression_value_types
-        if type(item) is WindowExpr
-    )
-    assert checked.model.expression_value_types[window].kind.value == "unknown"
+@pytest.mark.parametrize(
+    ("body", "codes"),
+    (
+        # A window's `min` or `max` reads no `let:` name (PIE-S2104), as in a
+        # project, although an ordinary `min(alias)` does (PL.48 (3)).
+        (
+            "    let alias = id\n    select:\n        value = min(alias) window(order by id)\n",
+            ["PIE-S2104"],
+        ),
+        # As in every window: a key may name a `let` computed from input fields.
+        (
+            "    let shifted = id + 1\n"
+            "    select:\n        value = sum(id) window(order by shifted)\n",
+            [],
+        ),
+        # No argument error is added to a failed `let` read.
+        (
+            "    let broken = missing\n"
+            "    select:\n        value = sum(broken) window(order by id)\n",
+            ["PIE-S2102"],
+        ),
+        ("    select:\n        value = count(missing) window()\n", ["PIE-S2102"]),
+        (
+            "    select:\n        id\n    qualify:\n        sum(missing) window() > 0\n",
+            ["PIE-S2102"],
+        ),
+    ),
+    ids=(
+        "min_let",
+        "computed_let_key",
+        "failed_let",
+        "count_unknown",
+        "hidden_unknown",
+    ),
+)
+def test_aggregate_window_let_and_unknown_argument_diagnostics(tmp_path, body, codes):
+    assert check(tmp_path, TOTALS + body).codes == codes
 
 
 _NESTED = "Nested aggregate {}() is not supported"
@@ -376,7 +250,7 @@ _UNADMITTED = (
 )
 @pytest.mark.parametrize("hidden", (False, True))
 def test_aggregate_window_arguments_keep_the_ordinary_aggregate_diagnostics(
-    tmp_path, capsys, call, offset, code, message, hidden
+    tmp_path, call, offset, code, message, hidden
 ):
     source = (
         "shape Row:\n    id: Int\n    n: Int\n    g: Text\n"
@@ -389,33 +263,16 @@ def test_aggregate_window_arguments_keep_the_ordinary_aggregate_diagnostics(
     if code == "PIE-S2103":
         message = message.format(call.partition("(")[0])
     expected = (code, message, *((14, 9 + offset) if hidden else (13, 13 + offset)))
-    parsed = parse_source(source, path="main.pietto")
-    assert parsed.ast is not None and not parsed.diagnostics
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in analyze(parsed.ast).diagnostics
-    ] == [expected]
-    path = tmp_path / "main.pietto"
-    path.write_text(source, encoding="utf-8")
-    arguments = ["emit-sql", str(path), "--dialect", "postgres", "--format", "json"]
-    assert cli.main(arguments) == 1
-    assert [
-        (
-            item["code"],
-            item["message"],
-            item["location"]["line"],
-            item["location"]["column"],
-        )
-        for item in json.loads(capsys.readouterr().out)["diagnostics"]
-    ] == [expected]
+    checked = check(tmp_path, source)
+    assert (checked.code, _found(checked)) == (1, [expected])
+    emitted = emit_sql(tmp_path, source, "postgres", "--format", "json")
+    assert (emitted.code, _found(emitted)) == (1, [expected])
 
 
 # A window counts a value of a built-in type only, so a field typed by a
 # shape, also through an alias, is refused at the call, by `emit-sql` too.
 @pytest.mark.parametrize("field", ("home", "maybe", "aliased"))
-def test_aggregate_window_count_refuses_a_field_typed_by_a_shape(
-    tmp_path, capsys, field
-):
+def test_aggregate_window_count_refuses_a_field_typed_by_a_shape(tmp_path, field):
     source = (
         "shape Address:\n    city: Text\n"
         "type Place = Address\n"
@@ -426,25 +283,10 @@ def test_aggregate_window_count_refuses_a_field_typed_by_a_shape(
         f"        x = count({field}) window()\n"
     )
     expected = [("PIE-S2104", "Invalid arguments for function count", 13, 13)]
-    parsed = parse_source(source, path="main.pietto")
-    assert parsed.ast is not None and not parsed.diagnostics
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in analyze(parsed.ast).diagnostics
-    ] == expected
-    path = tmp_path / "main.pietto"
-    path.write_text(source, encoding="utf-8")
-    arguments = ["emit-sql", str(path), "--dialect", "postgres", "--format", "json"]
-    assert cli.main(arguments) == 1
-    assert [
-        (
-            item["code"],
-            item["message"],
-            item["location"]["line"],
-            item["location"]["column"],
-        )
-        for item in json.loads(capsys.readouterr().out)["diagnostics"]
-    ] == expected
+    checked = check(tmp_path, source)
+    assert (checked.code, _found(checked)) == (1, expected)
+    emitted = emit_sql(tmp_path, source, "postgres", "--format", "json")
+    assert (emitted.code, _found(emitted)) == (1, expected)
 
 
 @pytest.mark.parametrize(
@@ -457,16 +299,14 @@ def test_aggregate_window_count_refuses_a_field_typed_by_a_shape(
         "max(qty) window(partition by g)",
     ),
 )
-def test_aggregate_window_over_a_row_of_unknown_type_is_refused_as_any_window(call):
-    parsed = parse_source(
+def test_aggregate_window_over_a_row_of_unknown_type_is_refused_as_any_window(
+    tmp_path, call
+):
+    source = (
         'source rows = postgres.table("rows")\n'
         f"table t:\n    from rows\n    select:\n        id\n        x = {call}\n"
     )
-    assert parsed.ast is not None
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in analyze(parsed.ast).diagnostics
-    ] == [
+    assert _found(check(tmp_path, source)) == [
         (
             "PIE-S2303",
             "Source rows has no bound shape; row schema is unknown",
@@ -487,15 +327,15 @@ def test_aggregate_window_over_a_row_of_unknown_type_is_refused_as_any_window(ca
 @pytest.mark.parametrize(
     ("bound", "codes"),
     (
-        ("9223372036854775807", ()),
-        ("9223372036854775808", ("PIE-S2104",)),
-        ("-1", ("PIE-S2104",)),
-        ("id", ("PIE-S2104",)),
+        ("9223372036854775807", []),
+        ("9223372036854775808", ["PIE-S2104"]),
+        ("-1", ["PIE-S2104"]),
+        ("id", ["PIE-S2104"]),
     ),
 )
 @pytest.mark.parametrize("hidden", (False, True))
 def test_hidden_qualify_and_selected_windows_share_single_file_frame_literal_ranges(
-    call, bound, codes, hidden
+    tmp_path, call, bound, codes, hidden
 ):
     window = (
         f"{call} window(order by id rows between {bound} preceding and current row)"
@@ -505,24 +345,15 @@ def test_hidden_qualify_and_selected_windows_share_single_file_frame_literal_ran
         if hidden
         else f"    select:\n        value = {window}\n"
     )
-    parsed = parse_source(
-        """shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-"""
-        + body
-    )
-    assert parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert tuple(diagnostic.code for diagnostic in checked.diagnostics) == codes
+    assert check(tmp_path, TOTALS + body).codes == codes
 
 
 @pytest.mark.parametrize("call", ("first_value(id)", "sum(id)"))
 @pytest.mark.parametrize("site", ("selected", "hidden", "named"))
 @pytest.mark.parametrize("ordered", (False, True))
-def test_groups_frames_require_order_for_old_and_aggregate_windows(call, site, ordered):
+def test_groups_frames_require_order_for_old_and_aggregate_windows(
+    tmp_path, call, site, ordered
+):
     order = " order by id" if ordered else ""
     frame = "groups between unbounded preceding and current row"
     window = f"{call} window({order.strip()} {frame})"
@@ -536,25 +367,13 @@ def test_groups_frames_require_order_for_old_and_aggregate_windows(call, site, o
             "    select:\n"
             f"        value = {call} window frame\n"
         )
-    parsed = parse_source(
-        """shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-table totals:
-    from rows
-"""
-        + body
-    )
-    assert parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert tuple(diagnostic.code for diagnostic in checked.diagnostics) == (
-        () if ordered else ("PIE-S2103" if call == "first_value(id)" else "PIE-S2104",)
+    assert check(tmp_path, TOTALS + body).codes == (
+        [] if ordered else ["PIE-S2103" if call == "first_value(id)" else "PIE-S2104"]
     )
 
 
-def test_hidden_aggregate_windows_keep_a_qualified_join_group_key_origin():
-    parsed = parse_source(
-        """shape Row:
+def test_hidden_aggregate_windows_keep_a_qualified_join_group_key_origin(tmp_path):
+    source = """shape Row:
     id: Int
     row_key = unique(id)
     label: Text
@@ -571,20 +390,8 @@ query result:
     qualify:
         sum(total) window(order by key) > 0 and count(len(key)) window(order by key) > 0
 """
-    )
-    assert parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert not checked.diagnostics
-    analyses = tuple(checked.model.aggregate_window_analyses.values())
-    assert len(analyses) == 2
-    assert all(analysis.order_binding_fact is not None for analysis in analyses)
-    for analysis in analyses:
-        assert analysis.order_binding_fact is not None
-        names: list[str] = []
-        for binding in analysis.order_binding_fact.bindings:
-            assert isinstance(binding.expression, NameExpr)
-            names.append(binding.expression.name)
-        assert tuple(names) == ("key",)
+    checked = check(tmp_path, source)
+    assert (checked.code, checked.json["diagnostics"]) == (0, [])
 
 
 _PROJECT_HEADER = """shape Row:
@@ -634,7 +441,7 @@ query hidden_let:
 """
 
 
-def _project_and_single_file_check(tmp_path, capsys, source):
+def _project_and_single_file_check(tmp_path, source):
     """`check --project` and `check` of the same one-module source, as
     (exit code, [(code, message, line, column)]) each."""
     (tmp_path / "pietto.toml").write_text(
@@ -643,38 +450,25 @@ def _project_and_single_file_check(tmp_path, capsys, source):
     path = tmp_path / "main.pietto"
     path.write_text(source, encoding="utf-8")
     results = []
-    for target in (["--project", str(tmp_path)], [str(path)]):
-        code = cli.main(["check", *target, "--format", "json"])
-        results.append(
-            (
-                code,
-                [
-                    (
-                        item["code"],
-                        item["message"],
-                        item["location"]["line"],
-                        item["location"]["column"],
-                    )
-                    for item in json.loads(capsys.readouterr().out)["diagnostics"]
-                ],
-            )
-        )
+    for target in (["--project", tmp_path], [path]):
+        result = run("check", *target, "--format", "json")
+        results.append((result.code, _found(result)))
     return results
 
 
-def test_a_project_admits_the_aggregate_windows_a_single_file_admits(tmp_path, capsys):
+def test_a_project_admits_the_aggregate_windows_a_single_file_admits(tmp_path):
     """An explicit-module project admits sum, count, avg, min and max over a
     window as a single file does: selected, over grouped rows, in a hidden
     QUALIFY window, also of a `let:` name bound to a field, and over JOIN
     rows."""
 
     project, single_file = _project_and_single_file_check(
-        tmp_path, capsys, _PROJECT_HEADER + _PROJECT_WINDOWS
+        tmp_path, _PROJECT_HEADER + _PROJECT_WINDOWS
     )
     assert project == single_file == (0, [])
 
 
-def test_a_project_aggregate_window_reads_only_direct_fields(tmp_path, capsys):
+def test_a_project_aggregate_window_reads_only_direct_fields(tmp_path):
     """A project's aggregate window reads each argument as one input column,
     so a computed argument, also through a computed `let:` name, is PIE-S2103
     at the call in a selected, hidden or joined window; a single file admits
@@ -699,7 +493,7 @@ def test_a_project_aggregate_window_reads_only_direct_fields(tmp_path, capsys):
         "Unsupported window computation for function {}: argument must be a "
         "direct field in a project"
     )
-    project, single_file = _project_and_single_file_check(tmp_path, capsys, source)
+    project, single_file = _project_and_single_file_check(tmp_path, source)
     assert single_file == (0, [])
     assert project == (
         1,
@@ -713,7 +507,7 @@ def test_a_project_aggregate_window_reads_only_direct_fields(tmp_path, capsys):
     )
 
 
-def test_a_project_refuses_what_a_single_file_refuses_at_the_call(tmp_path, capsys):
+def test_a_project_refuses_what_a_single_file_refuses_at_the_call(tmp_path):
     """A QUALIFY window of a query with aggregates and no GROUP BY, also over
     JOIN rows, is PIE-S2103 at the call in a project as in a single file, and
     an argument the ordinary aggregate rules refuse keeps their PIE-S2104,
@@ -743,7 +537,7 @@ def test_a_project_refuses_what_a_single_file_refuses_at_the_call(tmp_path, caps
         "Unsupported window computation for function {}: a query with "
         "aggregates and no GROUP BY admits no hidden QUALIFY window"
     )
-    project, single_file = _project_and_single_file_check(tmp_path, capsys, source)
+    project, single_file = _project_and_single_file_check(tmp_path, source)
     assert (
         project
         == single_file

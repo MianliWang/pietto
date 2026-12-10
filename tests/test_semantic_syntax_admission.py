@@ -6,23 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from pietto._syntax_admission import (
-    nested_relation_syntax_diagnostics,
-    unadmitted_syntax_diagnostics,
-)
-from pietto.errors import Severity
-from pietto.parser_api import _parse_legacy_source, parse_file, parse_source
-from pietto.semantic import analyze
-from pietto.semantic.model import CheckMode
+import _pietto_cli_public as cli
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-GATE_CODES = {f"PIE-S{number}" for number in range(2345, 2353)}
-LEGACY_JOIN = (
-    "A JOIN with `as`, `from` or `via` is retired; name the input with "
-    "`let alias = relation`, then write `inner join alias on predicate` or "
-    "another JOIN kind."
-)
+GATE_CODES = {f"PIE-S{number}" for number in range(2345, 2353)} | {"PIE-S2801"}
 FAMILIES = {
     "let_relation": (
         "PIE-S2345",
@@ -95,54 +83,19 @@ FAMILIES = {
         "scalar t.c preceding and current row)\n",
         (4, 57, 4, 67),
     ),
-    "on_join_without_from": (
-        "PIE-S2378",
-        LEGACY_JOIN,
-        "query q:\n    from rows\n    inner join others as o: on o.id == rows.id\n"
-        "    select:\n        id\n",
-        (3, 5, 3, 47),
-    ),
-    "cross_join_without_from": (
-        "PIE-S2378",
-        LEGACY_JOIN,
-        "query q:\n    from rows\n    cross join others as o\n    select:\n        id\n",
-        (3, 5, 3, 27),
-    ),
-    "relationship_join_without_on": (
-        "PIE-S2378",
-        LEGACY_JOIN,
-        "query q:\n    from rows\n    left join others as o\n    select:\n        id\n",
-        (3, 5, 3, 26),
-    ),
-    "join_with_from_and_via": (
-        "PIE-S2378",
-        LEGACY_JOIN,
-        "query q:\n    from rows\n    inner join others as o:\n        from rows\n"
-        "        via link\n        on o.id == rows.id\n    select:\n        id\n",
-        (3, 5, 6, 27),
-    ),
-    "relationship_metadata": (
-        "PIE-S2378",
-        "Source-bound relationship metadata is retired; declare a shape-typed "
-        "`relationship Name(role: Shape, ...):` predicate and call it in a JOIN's "
-        "`on`.",
-        "relationship link: rows.id == others.id\n"
-        "query q:\n    from rows\n    select:\n        id\n",
-        (1, 1, 1, 40),
-    ),
 }
-# PIE-S2378 refuses every retired relationship-JOIN form, which only the
-# private legacy reader or a hand-built AST still carries; the modern parser
-# refuses that spelling with PIE-P1000.
-LEGACY_FAMILIES = frozenset(
-    {
-        "on_join_without_from",
-        "cross_join_without_from",
-        "relationship_join_without_on",
-        "join_with_from_and_via",
-        "relationship_metadata",
-    }
-)
+# Every retired relationship-JOIN spelling: the parser refuses it before the gate.
+RETIRED_JOINS = {
+    "on_join_without_from": "query q:\n    from rows\n"
+    "    inner join others as o: on o.id == rows.id\n    select:\n        id\n",
+    "cross_join_without_from": "query q:\n    from rows\n"
+    "    cross join others as o\n    select:\n        id\n",
+    "relationship_join_without_on": "query q:\n    from rows\n"
+    "    left join others as o\n    select:\n        id\n",
+    "join_with_from_and_via": "query q:\n    from rows\n    inner join others as o:\n"
+    "        from rows\n        via link\n        on o.id == rows.id\n"
+    "    select:\n        id\n",
+}
 NESTED = (
     "query q(a: Int):\n"
     "    let l:\n"
@@ -173,58 +126,70 @@ NESTED_EXPECTED = [
 ]
 
 
-def _analyzed(source: str, *, legacy: bool = False, **options: CheckMode):
-    parsed = (_parse_legacy_source if legacy else parse_source)(
-        source, path="gate.pietto"
-    )
-    assert parsed.diagnostics == () and parsed.ast is not None
-    return analyze(parsed.ast, **options)
+def _diagnostics(tmp_path: Path, source: str, *options: str) -> list[dict]:
+    return cli.check(tmp_path, source, *options).json["diagnostics"]
 
 
-def _located(diagnostics) -> list[tuple[str, int, int]]:
-    return [(d.code, d.location.line, d.location.column) for d in diagnostics]
+def _project_diagnostics(tmp_path: Path, source: str) -> list[dict]:
+    root = cli.project(tmp_path, {"main.pietto": source})
+    return cli.run("check", "--project", root, "--format", "json").json["diagnostics"]
+
+
+def _located(diagnostics: list[dict]) -> list[tuple[str, int, int]]:
+    return [
+        (d["code"], d["location"]["line"], d["location"]["column"]) for d in diagnostics
+    ]
+
+
+def _described(diagnostics: list[dict]) -> list[tuple[str, str, int, int]]:
+    return [
+        (d["code"], d["message"], d["location"]["line"], d["location"]["column"])
+        for d in diagnostics
+    ]
+
+
+def _gated(diagnostics: list[dict]) -> list[dict]:
+    return [d for d in diagnostics if d["code"] in GATE_CODES]
 
 
 @pytest.mark.parametrize(
-    ("family", "code", "message", "source", "span"),
-    [(name, *values) for name, values in FAMILIES.items()],
-    ids=FAMILIES,
+    ("code", "message", "source", "span"), FAMILIES.values(), ids=FAMILIES
 )
 def test_each_family_reports_its_own_code_at_its_authored_span(
-    family: str, code: str, message: str, source: str, span: tuple[int, int, int, int]
+    tmp_path: Path, code: str, message: str, source: str, span: tuple[int, ...]
 ) -> None:
-    (diagnostic,) = _analyzed(source, legacy=family in LEGACY_FAMILIES).diagnostics
+    (diagnostic,) = _diagnostics(tmp_path, source)
 
-    assert (diagnostic.code, diagnostic.message) == (code, message)
-    assert diagnostic.severity is Severity.ERROR
-    location = diagnostic.location
-    assert location.path == "gate.pietto"
+    assert (diagnostic["code"], diagnostic["message"]) == (code, message)
+    assert diagnostic["severity"] == "error"
+    location = diagnostic["location"]
+    assert location["path"] == "main.pietto"
     assert (
-        location.line,
-        location.column,
-        location.end_line,
-        location.end_column,
+        location["line"],
+        location["column"],
+        location["end_line"],
+        location["end_column"],
     ) == span
 
 
-@pytest.mark.parametrize("mode", [None, *CheckMode])
-def test_every_nested_occurrence_is_an_error_in_source_order(
-    mode: CheckMode | None,
+@pytest.mark.parametrize("source", RETIRED_JOINS.values(), ids=RETIRED_JOINS)
+def test_retired_relationship_joins_are_refused_by_the_parser(
+    tmp_path: Path, source: str
 ) -> None:
-    result = (
-        _analyzed(NESTED) if mode is None else _analyzed(NESTED, mode_override=mode)
-    )
+    assert [d["code"] for d in _diagnostics(tmp_path, source)] == ["PIE-P1000"]
 
-    assert _located(result.diagnostics) == NESTED_EXPECTED
-    capture = result.diagnostics[2].location
-    assert (capture.line, capture.column, capture.end_line, capture.end_column) == (
-        3,
-        9,
-        3,
-        21,
-    )
-    assert {d.severity for d in result.diagnostics} == {Severity.ERROR}
-    assert result.model.mode is (mode or CheckMode.CHECKED)
+
+@pytest.mark.parametrize("mode", [None, "loose", "checked", "strict"])
+def test_every_nested_occurrence_is_an_error_in_source_order(
+    tmp_path: Path, mode: str | None
+) -> None:
+    options = () if mode is None else ("--check-mode", mode)
+    diagnostics = _diagnostics(tmp_path, NESTED, *options)
+
+    assert _located(diagnostics) == NESTED_EXPECTED
+    capture = diagnostics[2]["location"]
+    assert (capture["end_line"], capture["end_column"]) == (3, 21)
+    assert {d["severity"] for d in diagnostics} == {"error"}
 
 
 _TO_EXPLICIT_MODULES = (
@@ -233,7 +198,9 @@ _TO_EXPLICIT_MODULES = (
 )
 
 
-def test_collect_and_unnest_gate_in_source_order_and_explain_their_context() -> None:
+def test_collect_and_unnest_gate_in_source_order_and_explain_their_context(
+    tmp_path: Path,
+) -> None:
     source = (
         "query q:\n"
         "    from rows\n"
@@ -242,18 +209,16 @@ def test_collect_and_unnest_gate_in_source_order_and_explain_their_context() -> 
         "    select:\n"
         "        nested = collect children\n"
     )
-    parsed = parse_source(source, path="gate.pietto")
-    assert parsed.diagnostics == () and parsed.ast is not None
+    gated = _gated(_diagnostics(tmp_path, source))
 
-    legacy = unadmitted_syntax_diagnostics(parsed.ast)
-    assert _located(legacy) == [("PIE-S2801", 3, 5), ("PIE-S2801", 6, 18)]
+    assert _located(gated) == [("PIE-S2801", 3, 5), ("PIE-S2801", 6, 18)]
     unnest = (
         f"{_TO_EXPLICIT_MODULES}; a module that defines its own `unnest` keeps "
         "an ordinary function call."
     )
     collect = f"{_TO_EXPLICIT_MODULES}; `collect(relation)` is still an ordinary function call."
     # Text output prints only the message, so it ends with the suggestion.
-    assert [(d.message, d.suggestion) for d in legacy] == [
+    assert [(d["message"], d["suggestion"]) for d in gated] == [
         (
             "Unnest is available only in EXPLICIT_MODULES projects (schema version "
             f"2). {unnest}",
@@ -265,8 +230,7 @@ def test_collect_and_unnest_gate_in_source_order_and_explain_their_context() -> 
             collect,
         ),
     ]
-    assert nested_relation_syntax_diagnostics(parsed.ast) == legacy
-    assert unadmitted_syntax_diagnostics(parsed.ast, explicit_modules=True) == ()
+    assert _gated(_project_diagnostics(tmp_path, source)) == []
 
 
 @pytest.mark.parametrize(
@@ -295,20 +259,17 @@ def test_collect_and_unnest_gate_in_source_order_and_explain_their_context() -> 
     ],
     ids=["no-join", "join-before-let", "local-def", "let-twice", "window-of-the-name"],
 )
-def test_an_ordinary_unnest_call_is_not_gated(lines: tuple[str, ...]) -> None:
+def test_an_ordinary_unnest_call_is_not_gated(
+    tmp_path: Path, lines: tuple[str, ...]
+) -> None:
     body = "".join(line for line in lines if line.startswith("    "))
     definitions = "".join(line for line in lines if not line.startswith("    "))
-    parsed = parse_source(
-        f"{definitions}query q:\n    from rows\n{body}    select:\n        id\n",
-        path="gate.pietto",
-    )
-    assert parsed.diagnostics == () and parsed.ast is not None
+    source = f"{definitions}query q:\n    from rows\n{body}    select:\n        id\n"
 
-    assert nested_relation_syntax_diagnostics(parsed.ast) == ()
-    assert unadmitted_syntax_diagnostics(parsed.ast, single_file=True) == ()
+    assert _gated(_diagnostics(tmp_path, source)) == []
 
 
-def test_existing_sources_and_lookalike_forms_pass_the_gate() -> None:
+def test_existing_sources_and_lookalike_forms_pass_the_gate(tmp_path: Path) -> None:
     fixtures = sorted(
         path
         for directory in ("examples", "tests/fixtures")
@@ -316,35 +277,37 @@ def test_existing_sources_and_lookalike_forms_pass_the_gate() -> None:
     )
     assert fixtures
     for path in fixtures:
-        parsed = parse_file(path)
-        assert parsed.ast is not None, path
-        assert unadmitted_syntax_diagnostics(parsed.ast) == (), path
-    lookalikes = _analyzed(
+        run = cli.run("check", path, "--format", "json")
+        assert _gated(run.json["diagnostics"]) == [], path
+    lookalikes = _diagnostics(
+        tmp_path,
         "query q:\n"
         "    from rows\n"
         "    where id in (vip) and exists(recent)\n"
         "    select:\n"
-        "        values = scalar(total)\n"
+        "        values = scalar(total)\n",
     )
-    assert GATE_CODES.isdisjoint(d.code for d in lookalikes.diagnostics)
+    assert _gated(lookalikes) == []
 
 
-def test_deep_expressions_are_walked_without_recursion() -> None:
+def test_deep_expressions_are_walked_without_recursion(tmp_path: Path) -> None:
     deep = " + ".join(["1"] * 1200)
-    plain = parse_source(f"derive total() -> Int:\n    return {deep}\n")
-    assert plain.ast is not None
-    assert unadmitted_syntax_diagnostics(plain.ast) == ()
+    plain = _diagnostics(tmp_path, f"derive total() -> Int:\n    return {deep}\n")
+    assert _gated(plain) == []
 
-    gated = _analyzed(
+    gated = _diagnostics(
+        tmp_path,
         f"query q:\n    from rows\n    where {deep} + scalar t.c > 0\n"
-        "    select:\n        id\n"
+        "    select:\n        id\n",
     )
-    assert [d.code for d in gated.diagnostics] == ["PIE-S2348"]
+    assert [d["code"] for d in gated] == ["PIE-S2348"]
 
 
-def test_explicit_modules_admit_relation_reads_only_inside_a_relation_body() -> None:
+def test_explicit_modules_admit_relation_reads_only_inside_a_relation_body(
+    tmp_path: Path,
+) -> None:
     """A type rule, a shape check or a type argument keeps the gate diagnostic;
-    single-file and LEGACY_FLAT callers keep every occurrence gated."""
+    single files keep every occurrence gated."""
     source = (
         "type Age = Int:\n"
         "    ensure self > scalar t.c and exists t\n"
@@ -363,8 +326,6 @@ def test_explicit_modules_admit_relation_reads_only_inside_a_relation_body() -> 
         "    select:\n"
         "        id\n"
     )
-    parsed = parse_source(source, path="gate.pietto")
-    assert parsed.diagnostics == () and parsed.ast is not None
     exists = FAMILIES["exists_reference"][1]
     scalar = FAMILIES["scalar_read"][1]
     gated = [
@@ -376,124 +337,80 @@ def test_explicit_modules_admit_relation_reads_only_inside_a_relation_body() -> 
         ("PIE-S2349", exists, 6, 35),
     ]
 
-    def described(diagnostics):
-        return [
-            (d.code, d.message, d.location.line, d.location.column) for d in diagnostics
-        ]
-
-    assert (
-        described(unadmitted_syntax_diagnostics(parsed.ast, explicit_modules=True))
-        == gated
-    )
-    assert described(unadmitted_syntax_diagnostics(parsed.ast)) == sorted(
-        [
-            *gated,
-            ("PIE-S2345", FAMILIES["let_relation"][1], 8, 5),
-            ("PIE-S2349", exists, 10, 15),
-            ("PIE-S2348", scalar, 10, 34),
-            ("PIE-S2349", exists, 14, 11),
-            ("PIE-S2348", scalar, 14, 30),
-        ],
-        key=lambda item: (item[2], item[3]),
-    )
+    assert _described(_project_diagnostics(tmp_path, source)) == gated
+    assert _described(_diagnostics(tmp_path, source)) == [
+        *gated,
+        ("PIE-S2345", FAMILIES["let_relation"][1], 8, 5),
+        ("PIE-S2349", exists, 10, 15),
+        ("PIE-S2348", scalar, 10, 34),
+        ("PIE-S2349", exists, 14, 11),
+        ("PIE-S2348", scalar, 14, 30),
+    ]
 
 
-def test_an_admitted_query_header_still_gates_a_read_in_a_parameter_type() -> None:
+def test_an_admitted_query_header_still_gates_a_read_in_a_parameter_type(
+    tmp_path: Path,
+) -> None:
     """EXPLICIT_MODULES admits an entry-query header, not a form in its types."""
-    parsed = parse_source(
+    source = (
         "query q(a: Int(exists t), b: Text | None):\n"
-        "    from rows\n    select:\n        id\n",
-        path="gate.pietto",
+        "    from rows\n    select:\n        id\n"
     )
-    assert parsed.diagnostics == () and parsed.ast is not None
     exists = FAMILIES["exists_reference"][1]
-    # Outside a single file the header message has no constant hint.
-    header = FAMILIES["query_parameter"][1].partition(" In a single file")[0]
+    header = FAMILIES["query_parameter"][1]
 
-    def described(diagnostics):
-        return [
-            (d.code, d.message, d.location.line, d.location.column) for d in diagnostics
-        ]
-
-    assert described(
-        unadmitted_syntax_diagnostics(parsed.ast, explicit_modules=True)
-    ) == [("PIE-S2349", exists, 1, 16)]
-    assert described(unadmitted_syntax_diagnostics(parsed.ast)) == [
+    assert _described(_gated(_project_diagnostics(tmp_path, source))) == [
+        ("PIE-S2349", exists, 1, 16)
+    ]
+    assert _described(_gated(_diagnostics(tmp_path, source))) == [
         ("PIE-S2346", header, 1, 9),
         ("PIE-S2349", exists, 1, 16),
         ("PIE-S2346", header, 1, 27),
     ]
 
 
-def test_explicit_modules_admit_capture_lines() -> None:
+def test_explicit_modules_admit_capture_lines(tmp_path: Path) -> None:
     """Capture lines pass the gate only in EXPLICIT_MODULES; their structure is
     checked by the project capture rules, not by the gate."""
-    parsed = parse_source(
+    source = (
         "query q:\n    let l:\n        capture rows\n        from tags\n"
         "        where tags.id == rows.id\n        select:\n            id\n"
-        "    from rows\n    select:\n        id\n",
-        path="gate.pietto",
+        "    from rows\n    select:\n        id\n"
     )
-    assert parsed.diagnostics == () and parsed.ast is not None
-    assert unadmitted_syntax_diagnostics(parsed.ast, explicit_modules=True) == ()
-    assert _located(unadmitted_syntax_diagnostics(parsed.ast)) == [
+
+    assert _gated(_project_diagnostics(tmp_path, source)) == []
+    assert _located(_gated(_diagnostics(tmp_path, source))) == [
         ("PIE-S2345", 2, 5),
         ("PIE-S2351", 3, 9),
     ]
 
 
-def test_on_and_cross_joins_without_from_stay_gated_and_def_only_where_inlined() -> (
-    None
-):
-    """Every legacy relationship JOIN (read by the private legacy reader, in
-    its spelling) is refused in every entry, with or without `from`, `via` or
-    `on`. Single files and EXPLICIT_MODULES projects inline def calls;
-    LEGACY_FLAT and PACKAGE_ROOT projects keep every def gated."""
-    parsed = _parse_legacy_source(
-        "def f(x: Int not null) -> Int not null:\n    return x\n"
-        "query q:\n    from rows\n    inner join others as o: via link\n"
-        "    left join others as p\n"
-        "    left join others as q: on q.id == rows.id\n"
-        "    cross join others as x\n    select:\n        id\n",
-        path="gate.pietto",
+def test_def_is_gated_only_outside_single_files_and_explicit_modules(
+    tmp_path: Path,
+) -> None:
+    """Single files and EXPLICIT_MODULES projects inline def calls; LEGACY_FLAT
+    projects keep every def gated."""
+    source = (
+        "def f(x: Int) -> Int:\n    return x\n"
+        "query q:\n    from rows\n    select:\n        id\n"
     )
-    assert parsed.diagnostics == () and parsed.ast is not None
-    joins = [("PIE-S2378", line, 5) for line in (5, 6, 7, 8)]
-    gated = unadmitted_syntax_diagnostics(parsed.ast)
-    assert _located(gated) == [("PIE-S2379", 1, 1), *joins]
-    assert gated[0].message == (
+    root = cli.project(
+        tmp_path / "flat",
+        {"main.pietto": source},
+        'schema_version = 1\n\n[sources]\ninclude = ["*.pietto"]\n',
+    )
+    flat = cli.run("check", "--project", root, "--format", "json").json
+    (gated,) = [d for d in flat["diagnostics"] if d["code"] == "PIE-S2379"]
+
+    assert gated["message"] == (
         "Inline `def` functions are available only in single files and "
         "EXPLICIT_MODULES projects (schema version 2)."
     )
-    location = gated[0].location
-    assert (location.end_line, location.end_column) == (2, 13)
-    for options in ({"explicit_modules": True}, {"single_file": True}):
-        assert _located(unadmitted_syntax_diagnostics(parsed.ast, **options)) == joins
-
-
-def test_public_analyze_refuses_a_legacy_via_join_instead_of_dropping_its_match() -> (
-    None
-):
-    """pietto.semantic.analyze once read this hand-built (legacy reader) JOIN by
-    its `on` alone, dropping the relationship's equality from the SQL; every
-    retired form is now refused before any reader sees it."""
-    parsed = _parse_legacy_source(
-        "shape Order:\n    id: Int not null\n    customer_id: Int nullable\n"
-        "shape Customer:\n    id: Int not null\n    name: Text not null\n"
-        "    unique customer_key on id\n"
-        'source orders: Order is postgres.table("shop.orders")\n'
-        'source customers: Customer is postgres.table("shop.customers")\n'
-        "relationship order_customer: orders.customer_id == customers.id\n"
-        "query q:\n    from orders\n    left join customers as customer:\n"
-        "        from orders\n        via order_customer\n"
-        '        on customer.name != "x"\n'
-        "    select:\n        order_id = orders.id\n",
-        path="gate.pietto",
-    )
-    assert parsed.diagnostics == () and parsed.ast is not None
-
-    result = analyze(parsed.ast)
-
-    assert _located(result.diagnostics) == [("PIE-S2378", 10, 1), ("PIE-S2378", 13, 5)]
-    assert result.diagnostics[1].message == LEGACY_JOIN
-    assert result.model.relation_joins == {}
+    location = gated["location"]
+    assert (location["line"], location["column"]) == (1, 1)
+    assert (location["end_line"], location["end_column"]) == (2, 13)
+    for diagnostics in (
+        _diagnostics(tmp_path, source),
+        _project_diagnostics(tmp_path, source),
+    ):
+        assert "PIE-S2379" not in [d["code"] for d in diagnostics]

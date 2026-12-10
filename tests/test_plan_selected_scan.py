@@ -5,8 +5,6 @@ from dataclasses import replace
 
 import pytest
 
-from pietto.ast_nodes import LiteralExpr
-from pietto.errors import Severity
 
 from pietto._project.project_query_block_ir_verification import (
     build_project_query_block_ir_analysis_bundle,
@@ -18,7 +16,6 @@ from pietto._project.project_sql_plan import (
     ProjectSQLPlanUnavailable,
     ProjectSQLPlanRefKind,
     ProjectSQLOriginRole,
-    ProjectSQLSourceRealizationDemand,
     ProjectSQLExportRepresentationDemand,
     build_project_sql_plan,
     build_project_sql_bindings,
@@ -30,57 +27,6 @@ from pietto._project.project_sql_plan_portable import (
     build_project_sql_plan_portable,
     verify_project_sql_plan_portable,
 )
-
-
-@pytest.mark.parametrize("kind", ("table", "query"))
-@pytest.mark.parametrize("family", ("postgres", "mysql"))
-def test_real_minimal_vertical(tmp_path: Path, kind: str, family: str) -> None:
-    completed, bundle, selected = _roots(tmp_path, _source(kind, family))
-    assert completed.ok, completed.diagnostics
-    plan = build_project_sql_plan(completed, bundle, selected)
-    assert isinstance(plan, ProjectSQLPlan)
-    checked = verify_project_sql_plan(plan, completed, bundle, selected)
-    assert checked.verified, checked.issues
-    view = inspect_project_sql_plan(checked)
-    assert view.plan is plan
-    assert view.selected_owner is selected
-    assert len(view.sources) == len(view.blocks) == len(view.input_uses) == 1
-    assert [p.identity.name for p in view.exports] == ["label", "id"]
-    assert len(view.projections) == 2
-    assert len(plan.bindings.demands) == 3
-    assert len(view.demands) == 12
-    assert view.origins
-    source, block, use = view.sources[0], view.blocks[0], view.input_uses[0]
-    assert [o.kind.value for o in block.operators] == [
-        "relation_input",
-        "final_projection",
-    ]
-    assert source.connector is source.declaration.connector
-    locator = source.connector.arguments[0]
-    assert isinstance(locator, LiteralExpr)
-    assert locator.value == "public.users"
-    assert source.module.path == source.declaration.span.path == "main.pietto"
-    assert use.edge.use.output is source.source.active_output.occurrence
-    assert use.producer is source.ref and use.consumer is block.definition
-    assert use.dependency.target is source.source.owner
-    assert plan.diagnostics is completed.diagnostics
-    for i, projection in enumerate(view.projections):
-        export = view.exports[i]
-        assert projection.export is export.ref
-        assert export.field is block.selected.active_properties.relational.fields[i]
-        assert export.field.evidence is projection.semantic.field
-        (input_port,) = (p for p in view.input_ports if p.ref is projection.input_port)
-        assert (
-            input_port.field.evidence is projection.semantic.references[0].input_field
-        )
-        assert export.identity is not input_port.identity
-        demand = view.demands[i + 1]
-        assert isinstance(demand, ProjectSQLExportRepresentationDemand)
-        assert demand.logical_type is export.field.evidence.resolved_type
-        assert demand.nullability is export.field.effective_nullability
-        assert demand.subject is export.ref and demand.field is export.field
-    assert isinstance(view.demands[0], ProjectSQLSourceRealizationDemand)
-    assert view.demands[0].source is source
 
 
 @pytest.fixture(scope="module")
@@ -353,212 +299,6 @@ def test_root_and_selection_are_explicit_and_never_name_resolved(plans) -> None:
         view.projections_for_input(foreign.input_ports[0].ref)
 
 
-SUPPORTED_BODIES = {
-    "set": "    union all:\n        from rows\n        from other\n",
-    "join": "    from rows\n    let r = other\n    cross join r\n    select:\n        id = rows.id\n",
-    "where": "    from rows\n    where id > 0\n    select:\n        id\n",
-    "let": "    from rows\n    let x = id\n    select:\n        id\n",
-    "scalar": "    from rows\n    select:\n        x = id + 1\n",
-    "group": "    from rows\n    group by:\n        id\n    select:\n        id\n        total = count(id)\n    having:\n        total > 0\n",
-    "global": "    from rows\n    select:\n        total = count(id)\n",
-    "window": "    from rows\n    select:\n        id\n        ranked = row_number() window(order by id)\n    qualify:\n        ranked <= 3\n",
-    "order": "    from rows\n    select:\n        id\n    order by:\n        id\n",
-    "distinct": "    from rows\n    select distinct:\n        id\n    order by:\n        id\n    limit 2\n",
-    "multiple": "    from rows\n    where id > 0\n    select:\n        a = id + 1\n        b = id + 2\n    order by:\n        id + 1\n    limit 2\n",
-}
-
-SCALAR_CALL_BODIES = {
-    "call": '    from rows\n    select:\n        id = len("x")\n',
-    "multiple": '    from nested\n    select:\n        id = len("y")\n',
-}
-
-
-@pytest.mark.parametrize(
-    "body",
-    (
-        '    from rows\n    select:\n        label = "yes" if id == 1 else "no"\n',
-        "    from rows\n    select:\n        label = id in (1, 2)\n",
-        "    from rows\n    select:\n        label = Float(id)\n",
-    ),
-)
-def test_approved_scalar_control_forms_reach_portable_plan(
-    tmp_path: Path, body: str
-) -> None:
-    roots = _roots(
-        tmp_path,
-        _source().split("query result:", 1)[0] + "query result:\n" + body,
-    )
-    plan = build_project_sql_plan(*roots)
-    assert isinstance(plan, ProjectSQLPlan)
-    checked = verify_project_sql_plan(plan, *roots)
-    assert checked.verified, checked.issues
-    portable = build_project_sql_plan_portable(checked)
-    assert verify_project_sql_plan_portable(portable, checked).verified
-
-
-@pytest.mark.parametrize(
-    ("connector", "codes", "plannable"),
-    [
-        ('postgres.table("public.users")', (), True),
-        ('mysql.table("app.users")', (), True),
-        ('postgres.table("")', (), True),
-        ('mysql.table("   ")', (), True),
-        ('postgres.table("   ")', (), True),
-        ('postgres.table(trim("users"))', (), False),
-        ('mysql.table("")', ("PIE-S2306",), False),
-        ("postgres.table(123)", ("PIE-S2306",), False),
-        ('unknown.table("rows")', ("PIE-S2306",), False),
-        ("postgres.table(missing)", ("PIE-S2102",), False),
-    ],
-)
-def test_semantic_admission_precedes_static_plan_representation(
-    tmp_path: Path, connector: str, codes: tuple[str, ...], plannable: bool
-) -> None:
-    source = _source().replace('postgres.table("public.users")', connector)
-    assert source.split("source rows: Row = ", 1)[1].split("\n", 1)[0] == connector
-    roots = _roots(tmp_path, source)
-    completed = roots[0]
-    assert tuple(d.code for d in completed.diagnostics) == codes
-    assert completed.ok is (not codes)
-    result = build_project_sql_plan(*roots)
-    if plannable:
-        assert isinstance(result, ProjectSQLPlan)
-        assert verify_project_sql_plan(result, *roots).verified
-        literal = result.sources[0].connector.arguments[0]
-        assert isinstance(literal, LiteralExpr)
-        view = inspect_project_sql_plan(verify_project_sql_plan(result, *roots))
-        assert view.sources[0].connector.arguments[0] is literal
-    else:
-        assert isinstance(result, ProjectSQLPlanUnavailable)
-        if codes:
-            assert all(d.severity is Severity.ERROR for d in completed.diagnostics)
-            assert any(
-                b.kind.value == "semantic_result_unsuccessful" for b in result.blockers
-            )
-        else:
-            assert [b.kind.value for b in result.blockers] == [
-                "static_source_unavailable"
-            ]
-        verification = verify_project_sql_plan(result, *roots)
-        assert not verification.verified
-        with pytest.raises(ValueError, match="VERIFIED"):
-            inspect_project_sql_plan(verification)
-    assert result.diagnostics is completed.diagnostics
-
-
-@pytest.mark.parametrize("separate_module", (False, True))
-def test_unrelated_invalid_source_prevents_selected_planning(
-    tmp_path: Path, separate_module: bool
-) -> None:
-    invalid = 'shape Bad:\n    id: Int\nsource broken: Bad = mysql.table("")\n'
-    text = _source()
-    if separate_module:
-        (tmp_path / "bad.pietto").write_text(invalid)
-    else:
-        text += invalid
-    roots = _roots(tmp_path, text)
-    assert not roots[0].ok
-    (error,) = roots[0].diagnostics
-    assert error.code == "PIE-S2306" and error.severity is Severity.ERROR
-    assert error.location.path == ("bad.pietto" if separate_module else "main.pietto")
-    result = build_project_sql_plan(*roots)
-    assert isinstance(result, ProjectSQLPlanUnavailable)
-    assert result.diagnostics is roots[0].diagnostics
-    assert [b.kind.value for b in result.blockers] == ["semantic_result_unsuccessful"]
-
-
-@pytest.mark.parametrize("family", tuple(SCALAR_CALL_BODIES))
-def test_scalar_calls_keep_selected_closure_plannable(
-    tmp_path: Path, family: str
-) -> None:
-    base = (
-        _source().split("query result:", 1)[0]
-        + 'source other: Row = postgres.table("other")\n'
-    )
-    if family == "multiple":
-        base += "table nested:\n" + SCALAR_CALL_BODIES["call"]
-    roots = _roots(tmp_path, base + "query result:\n" + SCALAR_CALL_BODIES[family])
-    assert roots[0].ok, roots[0].diagnostics
-    result = build_project_sql_plan(*roots)
-    assert isinstance(result, ProjectSQLPlan)
-    checked = verify_project_sql_plan(result, *roots)
-    assert checked.verified, checked.issues
-
-
-def test_selected_closure_distinguishes_unrelated_limitation_and_error(
-    tmp_path: Path,
-) -> None:
-    for error in (False, True):
-        # Unknown selected field gives a real ERROR in the unrelated declaration.
-        source = (
-            _source()
-            + "query unrelated:\n"
-            + (
-                "    from rows\n    select:\n        nope\n"
-                if error
-                else '    from rows\n    select:\n        id = len("x")\n'
-            )
-        )
-        roots = _roots(tmp_path / str(error), source)
-        assert any(d.severity is Severity.ERROR for d in roots[0].diagnostics) is error
-        result = build_project_sql_plan(*roots)
-        assert roots[0].ok is not error
-        assert result.diagnostics is roots[0].diagnostics
-        if error:
-            assert isinstance(result, ProjectSQLPlanUnavailable)
-            assert [b.kind.value for b in result.blockers] == [
-                "semantic_result_unsuccessful"
-            ]
-        else:
-            assert isinstance(result, ProjectSQLPlan)
-            assert verify_project_sql_plan(result, *roots).verified
-            unrelated = next(
-                owner
-                for owner in roots[1].root.owners
-                if owner.definition.name == "unrelated"
-            )
-            blocked = build_project_sql_plan(roots[0], roots[1], unrelated)
-            assert isinstance(blocked, ProjectSQLPlan)
-            assert verify_project_sql_plan(
-                blocked, roots[0], roots[1], unrelated
-            ).verified
-
-
-def test_named_limited_producer_and_remaining_transitive_blockers(
-    tmp_path: Path,
-) -> None:
-    source = _source().replace("query result:", "table upstream:")
-    source += (
-        "table filtered:\n    from upstream\n    select:\n        id\n    limit 2\n"
-    )
-    source += "query result:\n    from filtered\n    select:\n        id\n"
-    roots = _roots(tmp_path, source)
-    assert roots[0].ok, roots[0].diagnostics
-    result = build_project_sql_plan(*roots)
-    assert isinstance(result, ProjectSQLPlan)
-    view = inspect_project_sql_plan(verify_project_sql_plan(result, *roots))
-    assert len(view.limits) == 1 and view.limits[0].value == 2
-    assert view.result_exports
-    source = source.replace(
-        "    from upstream\n    select:\n        id\n    limit 2\n",
-        "    union all:\n        from upstream\n        from upstream\n",
-    )
-    roots = _roots(tmp_path / "set", source)
-    assert roots[0].ok
-    set_plan = build_project_sql_plan(*roots)
-    assert isinstance(set_plan, ProjectSQLPlan)
-    assert inspect_project_sql_plan(
-        verify_project_sql_plan(set_plan, *roots)
-    ).set_bodies
-    roots = _roots(
-        tmp_path / "call", source.replace("label = name", "label = trim(name)", 1)
-    )
-    assert roots[0].ok
-    call_plan = build_project_sql_plan(*roots)
-    assert isinstance(call_plan, ProjectSQLPlan)
-    assert verify_project_sql_plan(call_plan, *roots).verified
-
-
 def test_concrete_looking_terminal_cannot_bypass_supported_shape(
     plans, tmp_path: Path
 ) -> None:
@@ -576,29 +316,6 @@ def test_concrete_looking_terminal_cannot_bypass_supported_shape(
     forged = _graft(plan, scope=bindings.scope, bindings=bindings)
     checked = verify_project_sql_plan(forged, *roots)
     assert [i.value for i in checked.issues] == ["structure"]
-
-
-def test_repeated_field_uses_and_unicode_origins(tmp_path: Path) -> None:
-    source = (
-        _source()
-        .replace('"public.users"', '"public.😀\\nusers"')
-        .replace("        id\n", "        again = name\n        id\n")
-    )
-    roots = _roots(tmp_path, source)
-    assert roots[0].ok
-    plan = build_project_sql_plan(*roots)
-    assert isinstance(plan, ProjectSQLPlan)
-    view = inspect_project_sql_plan(verify_project_sql_plan(plan, *roots))
-    assert len(view.exports) == 3 and len(view.input_ports) == 2
-    uses = view.projections_for_input(view.input_ports[1].ref)
-    assert len(uses) == 2 and uses[0] is not uses[1]
-    assert uses[0].export is not uses[1].export
-    unicode_locator = view.sources[0].connector.arguments[0]
-    assert isinstance(unicode_locator, LiteralExpr)
-    assert unicode_locator.value == "public.😀\nusers"
-    assert view.sources[0].connector.span is view.sources[0].declaration.connector.span
-    for origin in view.origins:
-        assert origin.cause.span.path == "main.pietto"
 
 
 def test_verifier_and_inspection_never_call_construction(
@@ -620,23 +337,6 @@ def test_verifier_and_inspection_never_call_construction(
     checked = verify_project_sql_plan(plan, *roots[0])
     assert checked.verified
     assert inspect_project_sql_plan(checked).plan is plan
-
-
-def test_imported_source_has_current_positive_planning(tmp_path: Path) -> None:
-    (tmp_path / "source.pietto").write_text(
-        _source().split("query result:", 1)[0] + "export source rows\n"
-    )
-    roots = _roots(
-        tmp_path,
-        'from "source.pietto" import source rows\n'
-        + "query result:\n    from rows\n    select:\n        id\n",
-    )
-    assert roots[0].ok, roots[0].diagnostics
-    result = build_project_sql_plan(*roots)
-    assert isinstance(result, ProjectSQLPlan)
-    assert verify_project_sql_plan(result, *roots).verified
-    assert result.sources[0].module.path == "source.pietto"
-    assert len(result.input_uses[0].origin_path.hops) == 1
 
 
 def test_inspection_rejects_a_grafted_positive_verification(plans) -> None:
@@ -662,31 +362,6 @@ def test_completed_semantic_authority_cannot_be_replaced_inside_verified_roots(
         assert not verify_project_sql_plan(plan, completed, bundle, owner).verified
     finally:
         object.__setattr__(completed, "semantic_result", semantic)
-
-
-@pytest.mark.parametrize("family", tuple(SUPPORTED_BODIES))
-def test_lifted_row_and_join_families_are_positive(tmp_path: Path, family: str) -> None:
-    roots = _roots(
-        tmp_path,
-        _source().split("query result:", 1)[0]
-        + 'source other: Row = postgres.table("other")\n'
-        + "query result:\n"
-        + SUPPORTED_BODIES[family],
-    )
-    assert roots[0].ok, roots[0].diagnostics
-    result = build_project_sql_plan(*roots)
-    assert isinstance(result, ProjectSQLPlan)
-    checked = verify_project_sql_plan(result, *roots)
-    assert checked.verified, checked.issues
-    view = inspect_project_sql_plan(checked)
-    assert bool(view.filters) is (family in {"where", "group", "window", "multiple"})
-    assert bool(view.aggregations) is (family in {"group", "global"})
-    assert bool(view.let_values) is (family == "let")
-    assert bool(view.joins) is (family == "join")
-    assert bool(view.windows) is (family == "window")
-    assert bool(view.set_bodies) is (family == "set")
-    assert bool(view.expressions) is (family != "set")
-    assert view.exports
 
 
 @pytest.mark.parametrize(

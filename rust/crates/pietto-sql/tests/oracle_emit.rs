@@ -208,3 +208,79 @@ fn sqlite_matches_the_oracle() {
         },
     );
 }
+
+/// The hand-built IR that the Python SQL tests gave the backends directly, one record per
+/// distinct call, recorded on `0.2.3`'s `pietto.sql` (`tests/fixtures/handbuilt.jsonl`; each
+/// record names the test nodes that made it): every result, or the error raised, byte for byte.
+#[test]
+fn handbuilt_calls_match_the_oracle() {
+    use pietto_ir::oracle_codec::expr;
+    use pietto_sql::sql::expressions::render_expression_sql;
+    use pietto_sql::sql::mysql_expressions::render_mysql_expression;
+
+    fn text(result: SqlResultOf<String>) -> String {
+        match result {
+            Ok(sql) => format!("{sql}\n"),
+            Err(error) => format!("raise {}\n", raised(&error)),
+        }
+    }
+    fn script(result: SqlResultOf<SqlResult>) -> String {
+        match result {
+            Ok(result) => rust_text(&result),
+            Err(error) => format!("raise {}\n", raised(&error)),
+        }
+    }
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/handbuilt.jsonl");
+    let quiet = crate::thread_hook::thread_panic_hook(|_| {});
+    let (mut total, mut blocked, mut unrepresentable, mut mismatches) =
+        (0, Vec::new(), 0, Vec::new());
+    for line in std::fs::read_to_string(path).unwrap().lines() {
+        let record = parse(line);
+        if lookup(&record, "rust").is_some() {
+            // A Python-only malformation (a value of the wrong Python type) that Rust's typed IR cannot hold.
+            unrepresentable += 1;
+            continue;
+        }
+        let (arg, out) = (get(&record, "arg"), get(&record, "out"));
+        let expected = match (lookup(out, "raise"), lookup(out, "ok")) {
+            (Some(raise), _) => format!("raise {}\n", s_ref(raise)),
+            (None, Some(sql)) => format!("{}\n", s_ref(sql)),
+            (None, None) => oracle_text(out),
+        };
+        total += 1;
+        let Ok(actual) = std::panic::catch_unwind(|| match s_ref(get(&record, "fn")) {
+            "render_expression_sql" => text(render_expression_sql(&expr(arg))),
+            "render_mysql_expression" => text(render_mysql_expression(&expr(arg))),
+            "emit_postgres_sql" => script(Ok(emit_postgres_sql(&dec_ScriptIR(arg)))),
+            "emit_mysql_sql" => script(emit_mysql_sql(&dec_ScriptIR(arg), false)),
+            other => panic!("unknown backend {other}"),
+        }) else {
+            blocked.push(list(get(&record, "tests"), |test| s_ref(test).to_string()));
+            continue;
+        };
+        if actual != expected {
+            let tests = list(get(&record, "tests"), |test| s_ref(test).to_string());
+            mismatches.push(format!(
+                "{tests:?}\n--- oracle\n{expected}--- rust\n{actual}"
+            ));
+        }
+    }
+    drop(quiet);
+    for mismatch in mismatches.iter().take(8) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "handbuilt: {} of {total} differ",
+        mismatches.len()
+    );
+    assert!(
+        total > 0 && blocked.is_empty(),
+        "handbuilt: of {total}, blocked: {blocked:?}"
+    );
+    assert_eq!(
+        unrepresentable, 6,
+        "handbuilt: records Rust's IR cannot hold"
+    );
+}

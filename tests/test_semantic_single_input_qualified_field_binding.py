@@ -1,90 +1,47 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import cast
+from typing import Any
 
 import pytest
 
-from pietto.ast_nodes import (
-    ComparisonExpr,
-    DottedNameExpr,
-    QueryDef,
-    Script,
-    SourceDef,
-    TableDef,
-)
-from pietto.errors import Diagnostic, Severity
-from pietto.ir import (
-    ComparisonIR,
-    FieldId,
-    FieldRefIR,
-    RelationIR,
-    ScriptIR,
-    SourceIR,
-    SymbolId,
-    SymbolNamespace,
-    build_ir,
-)
-from pietto.parser_api import parse_source
-from pietto.semantic import EffectiveNullability, SemanticResult, TypeKind, analyze
-from pietto.sql import emit_postgres_sql
-from pietto.sql.mysql import emit_mysql_sql
+import _pietto_cli_public as cli
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+TEXT_NULLABLE = ("Text", "nullable")
 
 
-def test_qualified_projection_resolves_type_and_field_identity() -> None:
-    script, semantic, script_ir = _compile(_source("postgres.table", "public.users"))
-    relation_ast = cast(TableDef, script.definitions[-1])
-    expression = cast(DottedNameExpr, relation_ast.select_items[0].expression)
+def test_qualified_projection_resolves_type_and_field_identity(tmp_path: Path) -> None:
+    relation = _relation(tmp_path, _source("postgres.table", "public.users"))
 
-    value_type = semantic.model.expression_value_types[expression]
-    assert value_type.resolved_type.name == "Text"
-    assert value_type.resolved_type.kind is TypeKind.BUILTIN
-    assert value_type.nullability is EffectiveNullability.NULLABLE
-
-    row_schema = semantic.model.relation_row_schemas[relation_ast]
-    assert list(row_schema.fields) == ["email"]
-    assert row_schema.fields["email"].resolved_type.name == "Text"
-    assert row_schema.fields["email"].nullability is EffectiveNullability.NULLABLE
-
-    relation_ir = _relation_ir(script_ir)
-    field = cast(FieldRefIR, relation_ir.projections[0].expression)
-    assert field.qualifier == ("users",)
-    assert field.name == "email"
-    assert field.field == FieldId(
-        owner=SymbolId(SymbolNamespace.RELATION, "users"),
-        name="email",
-    )
-    assert field.value_type.canonical_name == "Text"
-    assert field.value_type.nullability.value == "nullable"
+    assert _fields(relation) == {"email": TEXT_NULLABLE}
+    (projection,) = relation["projections"]
+    assert (
+        projection["type"]["canonical_name"],
+        projection["type"]["nullability"],
+    ) == (TEXT_NULLABLE)
+    assert _leaves(projection) == [("users", "email", ["users"])]
 
 
-def test_aliased_qualified_projection_preserves_output_schema_type() -> None:
+def test_aliased_qualified_projection_preserves_output_schema_type(
+    tmp_path: Path,
+) -> None:
     source = (
         _source_prefix("postgres.table", "public.users") + "table selected:\n"
         "    from users\n"
         "    select:\n"
         "        email = users.email\n"
     )
-    script, semantic, script_ir = _compile(source)
-    relation_ast = cast(TableDef, script.definitions[-1])
+    relation = _relation(tmp_path, source)
 
-    row_schema = semantic.model.relation_row_schemas[relation_ast]
-    assert list(row_schema.fields) == ["email"]
-    assert row_schema.fields["email"].resolved_type.name == "Text"
-    assert row_schema.fields["email"].nullability is EffectiveNullability.NULLABLE
-
-    relation_ir = _relation_ir(script_ir)
-    assert relation_ir.projections[0].name == "email"
-    field = cast(FieldRefIR, relation_ir.projections[0].expression)
-    assert field.field == FieldId(
-        owner=SymbolId(SymbolNamespace.RELATION, "users"),
-        name="email",
-    )
+    assert _fields(relation) == {"email": TEXT_NULLABLE}
+    (projection,) = relation["projections"]
+    assert projection["name"] == "email"
+    assert _leaves(projection) == [("users", "email", ["users"])]
 
 
-def test_downstream_relation_reads_unaliased_qualified_projection_schema() -> None:
+def test_downstream_relation_reads_unaliased_qualified_projection_schema(
+    tmp_path: Path,
+) -> None:
     source = (
         _source_prefix("postgres.table", "public.users") + "table user_emails:\n"
         "    from users\n"
@@ -95,29 +52,18 @@ def test_downstream_relation_reads_unaliased_qualified_projection_schema() -> No
         "    select:\n"
         "        email\n"
     )
-    script, semantic, script_ir = _compile(source)
-    user_emails_ast = cast(TableDef, script.definitions[-2])
-    normalized_ast = cast(TableDef, script.definitions[-1])
+    user_emails = _relation(tmp_path, source, "user_emails")
+    normalized = _relation(tmp_path, source, "normalized")
 
-    user_emails_schema = semantic.model.relation_row_schemas[user_emails_ast]
-    normalized_schema = semantic.model.relation_row_schemas[normalized_ast]
-    assert list(user_emails_schema.fields) == ["email"]
-    assert list(normalized_schema.fields) == ["email"]
-    assert user_emails_schema.fields["email"].resolved_type.name == "Text"
-    assert normalized_schema.fields["email"].resolved_type.name == "Text"
-    assert normalized_schema.fields["email"].nullability is (
-        EffectiveNullability.NULLABLE
-    )
-
-    normalized_ir = _relation_ir_by_name(script_ir, "normalized")
-    field = cast(FieldRefIR, normalized_ir.projections[0].expression)
-    assert field.field == FieldId(
-        owner=SymbolId(SymbolNamespace.RELATION, "user_emails"),
-        name="email",
-    )
+    assert _fields(user_emails) == {"email": TEXT_NULLABLE}
+    assert _fields(normalized) == {"email": TEXT_NULLABLE}
+    (projection,) = normalized["projections"]
+    assert _leaves(projection) == [("user_emails", "email", [])]
 
 
-def test_qualified_fields_bind_in_where_and_input_scope_ordering() -> None:
+def test_qualified_fields_bind_in_where_and_input_scope_ordering(
+    tmp_path: Path,
+) -> None:
     source = (
         _source_prefix("postgres.table", "public.users") + "query selected:\n"
         "    from users\n"
@@ -127,34 +73,14 @@ def test_qualified_fields_bind_in_where_and_input_scope_ordering() -> None:
         "    order by:\n"
         "        users.email desc\n"
     )
-    script, semantic, script_ir = _compile(source)
-    relation_ast = cast(QueryDef, script.definitions[-1])
-    assert relation_ast.where_clause is not None
-    predicate = cast(ComparisonExpr, relation_ast.where_clause.expression)
-    where_field = cast(DottedNameExpr, predicate.left)
-    assert relation_ast.order_by_clause is not None
-    order_field = cast(
-        DottedNameExpr,
-        relation_ast.order_by_clause.items[0].expression,
-    )
 
-    assert semantic.model.expression_value_types[where_field].resolved_type.name == (
-        "Bool"
-    )
-    assert semantic.model.expression_value_types[order_field].resolved_type.name == (
-        "Text"
-    )
-
-    relation_ir = _relation_ir(script_ir)
-    assert relation_ir.filter is not None
-    filter_ir = cast(ComparisonIR, relation_ir.filter.expression)
-    assert cast(FieldRefIR, filter_ir.left).field == FieldId(
-        owner=relation_ir.source.target,
-        name="active",
-    )
-    assert cast(FieldRefIR, relation_ir.order_by[0].expression).field == FieldId(
-        owner=relation_ir.source.target,
-        name="email",
+    assert _sql(tmp_path, source, "postgres") == (
+        "SELECT\n"
+        '    "users"."email" AS "email"\n'
+        'FROM "public"."users" AS "users"\n'
+        'WHERE "users"."active" = TRUE\n'
+        "ORDER BY\n"
+        '    "users"."email" DESC'
     )
 
 
@@ -167,35 +93,29 @@ def test_qualified_fields_bind_in_where_and_input_scope_ordering() -> None:
     ],
 )
 def test_invalid_qualified_references_fail_closed_with_exact_span(
-    reference: str,
-    message: str,
+    tmp_path: Path, reference: str, message: str
 ) -> None:
-    parse_result = parse_source(
+    source = (
         _source_prefix("postgres.table", "public.users") + "table selected:\n"
         "    from users\n"
         "    select:\n"
-        f"        {reference}\n",
-        path="qualified.pietto",
+        f"        {reference}\n"
     )
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-    relation = cast(TableDef, parse_result.ast.definitions[-1])
-    expression = cast(DottedNameExpr, relation.select_items[0].expression)
+    errors = _errors(tmp_path, source)
 
-    semantic = analyze(parse_result.ast)
-    errors = [
-        diagnostic
-        for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    ]
-
-    assert [(diagnostic.code, diagnostic.message) for diagnostic in errors] == [
-        ("PIE-S2102", message)
-    ]
-    _assert_diagnostic_span(errors[0], expression)
+    assert [(d["code"], d["message"]) for d in errors] == [("PIE-S2102", message)]
+    assert errors[0]["location"] == {
+        "path": "main.pietto",
+        "line": 8,
+        "column": 9,
+        "end_line": 8,
+        "end_column": 9 + len(reference),
+    }
 
 
-def test_existing_relation_name_that_is_not_input_fails_as_qualifier() -> None:
+def test_existing_relation_name_that_is_not_input_fails_as_qualifier(
+    tmp_path: Path,
+) -> None:
     source = (
         _source_prefix("postgres.table", "public.users")
         + 'source orders: User = postgres.table("public.orders")\n'
@@ -204,17 +124,10 @@ def test_existing_relation_name_that_is_not_input_fails_as_qualifier() -> None:
         "    select:\n"
         "        orders.email\n"
     )
-    parse_result = parse_source(source, path="qualified.pietto")
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
 
-    semantic = analyze(parse_result.ast)
-
-    assert [
-        (diagnostic.code, diagnostic.message)
-        for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    ] == [("PIE-S2102", "Unknown field: orders.email")]
+    assert [(d["code"], d["message"]) for d in _errors(tmp_path, source)] == [
+        ("PIE-S2102", "Unknown field: orders.email")
+    ]
 
 
 @pytest.mark.parametrize(
@@ -243,66 +156,47 @@ def test_existing_relation_name_that_is_not_input_fails_as_qualifier() -> None:
     ],
 )
 def test_invalid_qualified_references_fail_closed_over_a_source_without_a_shape(
-    body: str,
-    expected: list[tuple[str, int, int]],
+    tmp_path: Path, body: str, expected: list[tuple[str, int, int]]
 ) -> None:
-    parse_result = parse_source(
-        'source items = postgres.table("shop.items")\n'
-        "query q:\n"
-        "    from items\n" + body,
-        path="qualified.pietto",
-    )
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic = analyze(parse_result.ast)
+    source = 'source items = postgres.table("shop.items")\nquery q:\n    from items\n'
 
     # Before: a row of unknown type also hid its input's name, so check passed
     # and the SQL named a FROM entry that does not exist.
     assert [
-        (
-            diagnostic.code,
-            diagnostic.message,
-            diagnostic.location.line,
-            diagnostic.location.column,
-        )
-        for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        (d["code"], d["message"], d["location"]["line"], d["location"]["column"])
+        for d in _errors(tmp_path, source + body)
     ] == [("PIE-S2102", message, line, column) for message, line, column in expected]
 
 
-def test_connector_dotted_call_remains_static_connector_metadata() -> None:
-    script, semantic, script_ir = _compile(_source("postgres.table", "public.users"))
-    source_ast = cast(SourceDef, script.definitions[1])
-    source_ir = cast(SourceIR, script_ir.definitions[1])
+def test_connector_dotted_call_remains_static_connector_metadata(
+    tmp_path: Path,
+) -> None:
+    source = _source("postgres.table", "public.users")
+    name = cli.source(tmp_path, source).name
+    run = cli.run("explain", name, "--format", "json", cwd=tmp_path)
 
-    assert semantic.diagnostics == ()
-    assert source_ast.connector not in semantic.model.expression_value_types
-    assert source_ir.connector.name == "postgres.table"
-    assert source_ir.connector.arguments == ("public.users",)
+    assert run.code == 0 and run.json["diagnostics"] == []
+    assert [item["name"] for item in run.json["metadata"]["sources"]] == ["users"]
+    assert 'FROM "public"."users"' in _sql(tmp_path, source, "postgres")
 
 
-def test_dotted_function_call_remains_call_not_qualified_field() -> None:
-    parse_result = parse_source(
+def test_dotted_function_call_remains_call_not_qualified_field(tmp_path: Path) -> None:
+    source = (
         _source_prefix("postgres.table", "public.users") + "table selected:\n"
         "    from users\n"
         "    select:\n"
         "        email_call = users.email()\n"
     )
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
 
-    semantic = analyze(parse_result.ast)
-
-    assert [
-        (diagnostic.code, diagnostic.message)
-        for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    ] == [("PIE-S2103", "Unknown function: users.email")]
+    assert [(d["code"], d["message"]) for d in _errors(tmp_path, source)] == [
+        ("PIE-S2103", "Unknown function: users.email")
+    ]
 
 
-def test_projection_alias_order_by_key_reads_the_qualified_output() -> None:
-    script, semantic, script_ir = _compile(
+def test_projection_alias_order_by_key_reads_the_qualified_output(
+    tmp_path: Path,
+) -> None:
+    source = (
         _source_prefix("postgres.table", "public.users") + "table selected:\n"
         "    from users\n"
         "    select:\n"
@@ -310,27 +204,20 @@ def test_projection_alias_order_by_key_reads_the_qualified_output() -> None:
         "    order by:\n"
         "        sort_key\n"
     )
-    relation_ast = cast(TableDef, script.definitions[-1])
-    assert relation_ast.order_by_clause is not None
-    order_key = relation_ast.order_by_clause.items[0].expression
 
     # Before: PIE-S2102 said an ORDER BY key outside a grouped query cannot
     # name a SELECT output. The key now reads the output's qualified field.
-    assert semantic.diagnostics == ()
-    value_type = semantic.model.expression_value_types[order_key]
-    assert value_type.resolved_type.name == "Text"
-    assert value_type.nullability is EffectiveNullability.NULLABLE
-    relation_ir = _relation_ir(script_ir)
-    assert relation_ir.order_by[0].expression is relation_ir.projections[0].expression
-    field = cast(FieldRefIR, relation_ir.order_by[0].expression)
-    assert field.qualifier == ("users",)
-    assert field.field == FieldId(
-        owner=SymbolId(SymbolNamespace.RELATION, "users"),
-        name="email",
+    assert cli.check(tmp_path, source).json["diagnostics"] == []
+    (projection,) = _relation(tmp_path, source)["projections"]
+    assert _leaves(projection) == [("users", "email", ["users"])]
+    assert _sql(tmp_path, source, "postgres").endswith(
+        'ORDER BY\n    "users"."email" ASC'
     )
 
 
-def test_relationship_metadata_does_not_participate_in_qualified_lookup() -> None:
+def test_relationship_metadata_does_not_participate_in_qualified_lookup(
+    tmp_path: Path,
+) -> None:
     source = (
         _source_prefix("postgres.table", "public.users")
         + "relationship membership(member: User, group: User):\n"
@@ -340,84 +227,71 @@ def test_relationship_metadata_does_not_participate_in_qualified_lookup() -> Non
         "    select:\n"
         "        users.email\n"
     )
-    _, semantic, script_ir = _compile(source)
-
-    assert len(semantic.model.relationship_templates) == 1
-    field = cast(FieldRefIR, _relation_ir(script_ir).projections[0].expression)
-    assert field.field == FieldId(
-        owner=SymbolId(SymbolNamespace.RELATION, "users"),
-        name="email",
-    )
+    (projection,) = _relation(tmp_path, source)["projections"]
+    assert _leaves(projection) == [("users", "email", ["users"])]
 
 
-def test_postgres_qualified_sql_uses_narrow_logical_input_alias() -> None:
-    _, _, script_ir = _compile(
-        _source("postgres.table", "public.users", include_where_order=True)
-    )
+@pytest.mark.parametrize(
+    ("connector", "physical_name", "expected"),
+    [
+        (
+            "postgres.table",
+            "public.users",
+            "SELECT\n"
+            '    "users"."email" AS "email"\n'
+            'FROM "public"."users" AS "users"\n'
+            'WHERE "users"."active" = TRUE\n'
+            "ORDER BY\n"
+            '    "users"."email" DESC',
+        ),
+        (
+            "mysql.table",
+            "app_users",
+            "SELECT\n"
+            "    `users`.`email` AS `email`\n"
+            "FROM `app_users` AS `users`\n"
+            "WHERE `users`.`active` = TRUE\n"
+            "ORDER BY\n"
+            "    `users`.`email` DESC",
+        ),
+    ],
+    ids=["postgres", "mysql"],
+)
+def test_qualified_sql_uses_narrow_logical_input_alias(
+    tmp_path: Path, connector: str, physical_name: str, expected: str
+) -> None:
+    source = _source(connector, physical_name, include_where_order=True)
 
-    result = emit_postgres_sql(script_ir)
-
-    assert result.diagnostics == ()
-    assert result.artifacts[0].sql == (
-        "SELECT\n"
-        '    "users"."email" AS "email"\n'
-        'FROM "public"."users" AS "users"\n'
-        'WHERE "users"."active" = TRUE\n'
-        "ORDER BY\n"
-        '    "users"."email" DESC'
-    )
-
-
-def test_mysql_qualified_sql_uses_narrow_logical_input_alias() -> None:
-    _, _, script_ir = _compile(
-        _source("mysql.table", "app_users", include_where_order=True)
-    )
-
-    result = emit_mysql_sql(script_ir)
-
-    assert result.diagnostics == ()
-    assert result.artifacts[0].sql == (
-        "SELECT\n"
-        "    `users`.`email` AS `email`\n"
-        "FROM `app_users` AS `users`\n"
-        "WHERE `users`.`active` = TRUE\n"
-        "ORDER BY\n"
-        "    `users`.`email` DESC"
-    )
+    assert _sql(tmp_path, source, connector.partition(".")[0]) == expected
 
 
-def test_unqualified_sql_keeps_existing_from_bytes() -> None:
+@pytest.mark.parametrize(
+    ("connector", "physical_name", "expected"),
+    [
+        (
+            "postgres.table",
+            "public.users",
+            'SELECT\n    "email" AS "email"\nFROM "public"."users"',
+        ),
+        (
+            "mysql.table",
+            "app_users",
+            "SELECT\n    `email` AS `email`\nFROM `app_users`",
+        ),
+    ],
+    ids=["postgres", "mysql"],
+)
+def test_unqualified_sql_keeps_existing_from_bytes(
+    tmp_path: Path, connector: str, physical_name: str, expected: str
+) -> None:
     source = (
-        _source_prefix("postgres.table", "public.users") + "table selected:\n"
+        _source_prefix(connector, physical_name) + "table selected:\n"
         "    from users\n"
         "    select:\n"
         "        email\n"
     )
-    _, _, script_ir = _compile(source)
 
-    result = emit_postgres_sql(script_ir)
-
-    assert result.diagnostics == ()
-    assert result.artifacts[0].sql == (
-        'SELECT\n    "email" AS "email"\nFROM "public"."users"'
-    )
-
-
-def test_unqualified_mysql_sql_keeps_existing_from_bytes() -> None:
-    source = (
-        _source_prefix("mysql.table", "app_users") + "table selected:\n"
-        "    from users\n"
-        "    select:\n"
-        "        email\n"
-    )
-    _, _, script_ir = _compile(source)
-
-    result = emit_mysql_sql(script_ir)
-
-    assert result.diagnostics == ()
-    assert result.artifacts[0].sql == (
-        "SELECT\n    `email` AS `email`\nFROM `app_users`"
-    )
+    assert _sql(tmp_path, source, connector.partition(".")[0]) == expected
 
 
 def _source(
@@ -444,43 +318,42 @@ def _source_prefix(connector: str, physical_name: str) -> str:
     )
 
 
-def _compile(source: str) -> tuple[Script, SemanticResult, ScriptIR]:
-    parse_result = parse_source(source, path="qualified.pietto")
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic = analyze(parse_result.ast)
-    assert all(
-        diagnostic.severity is not Severity.ERROR for diagnostic in semantic.diagnostics
+def _relation(tmp_path: Path, source: str, name: str | None = None) -> dict[str, Any]:
+    run = cli.run(
+        "explain", cli.source(tmp_path, source).name, "--format", "json", cwd=tmp_path
     )
-    ir_result = build_ir(parse_result.ast, semantic.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return parse_result.ast, semantic, ir_result.ir
+    assert run.code == 0 and run.json["diagnostics"] == []
+    relations = run.json["metadata"]["relations"]
+    if name is None:
+        return relations[-1]
+    (found,) = (item for item in relations if item["name"] == name)
+    return found
 
 
-def _relation_ir(script_ir: ScriptIR) -> RelationIR:
-    return next(
-        definition
-        for definition in script_ir.definitions
-        if isinstance(definition, RelationIR)
-    )
+def _fields(relation: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    return {
+        field["name"]: (field["type"]["canonical_name"], field["nullability"])
+        for field in relation["output_schema"]["fields"]
+    }
 
 
-def _relation_ir_by_name(script_ir: ScriptIR, name: str) -> RelationIR:
-    return next(
-        definition
-        for definition in script_ir.definitions
-        if isinstance(definition, RelationIR) and definition.name == name
-    )
+def _leaves(projection: dict[str, Any]) -> list[tuple[str, str, list[str]]]:
+    return [
+        (leaf["relation"], leaf["field"], leaf["qualifier"])
+        for leaf in projection["field_leaves"]
+    ]
 
 
-def _assert_diagnostic_span(
-    diagnostic: Diagnostic,
-    expression: DottedNameExpr,
-) -> None:
-    assert diagnostic.location.path == expression.span.path
-    assert diagnostic.location.line == expression.span.line
-    assert diagnostic.location.column == expression.span.column
-    assert diagnostic.location.end_line == expression.span.end_line
-    assert diagnostic.location.end_column == expression.span.end_column
+def _sql(tmp_path: Path, source: str, dialect: str) -> str:
+    run = cli.emit_sql(tmp_path, source, dialect, "--format", "json")
+    assert run.code == 0 and run.json["diagnostics"] == []
+    (artifact,) = run.json["artifacts"]
+    return artifact["sql"]
+
+
+def _errors(tmp_path: Path, source: str) -> list[dict[str, Any]]:
+    return [
+        d
+        for d in cli.check(tmp_path, source).json["diagnostics"]
+        if d["severity"] == "error"
+    ]

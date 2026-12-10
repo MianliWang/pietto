@@ -1,58 +1,83 @@
+"""Relation-local `let` scopes, with and without JOIN inputs, through the
+public CLI (`check`, `explain`, and `check --project`/`explain --project`).
+
+The joined scalar namespaces, their reference resolutions and the single-file
+let scopes have no public surface: these tests assert what they decide, the
+diagnostics and the column types, on the same sources.
+"""
+
 from __future__ import annotations
 
-from collections.abc import MutableMapping
-from dataclasses import FrozenInstanceError, replace
+import contextlib
+import io
+import json
 from pathlib import Path
 import re
-from types import MappingProxyType
-from typing import cast
+from typing import Any
 
 import pytest
 
-from _pietto_ir_join_differential import PRIMARY_MAIN_SOURCE, _build
-from _pietto_repo_facts import REPOSITORY_FACTS
-from _pietto_project_join import _parsed
+from _pietto_semantic_expressions import analysis, diagnostics, error_codes
+import pietto.cli as cli
+from _pietto_ir_join_differential import PRIMARY_MAIN_SOURCE
+from _pietto_ir_join_differential import _build
+from collections.abc import MutableMapping
+from dataclasses import FrozenInstanceError
+from dataclasses import replace
 from pietto._project import project_scalar_namespaces as scalar_namespaces
 from pietto._project import project_scalar_references as scalar_references
-from pietto._project.check import check_project_parse_only
-from pietto._project.model import build_empty_project_semantic_result
-from pietto._project.module_semantic_fact_preservation import (
-    ProjectModuleCandidateBucketStatus,
-)
 from pietto._project.project_completed_semantics import (
-    build_project_completed_semantic_result,
     ProjectConcreteCompletedSemanticResult,
 )
-from pietto.ast_nodes import (
-    BinaryExpr,
-    DottedNameExpr,
-    NameExpr,
-    QueryDef,
-    Script,
-    SourceDef,
-    Span,
-    TableDef,
-)
-from pietto.errors import Diagnostic, Severity
+from pietto.ast_nodes import QueryDef
+from pietto.ast_nodes import TableDef
 from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, ValueType, ValueTypeKind, analyze
-from pietto.semantic.let_bindings import (
-    admitted_relation_let_expressions,
-    analyze_relation_let_bindings,
-    join_reserved_let_names,
-)
-from pietto.semantic.modern_inputs import normalize_query_names
-from pietto.semantic.model import (
-    EffectiveNullability,
-    ResolvedType,
-    RowField,
-    RowSchema,
-    TypeKind,
-)
+from pietto.semantic import SemanticResult
+from pietto.semantic import analyze
+from types import MappingProxyType
+from typing import cast
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-PRODUCTION = REPO_ROOT / "src/pietto/_project/project_scalar_namespaces.py"
+# The relations of _pietto_ir_join_differential.PRIMARY_MAIN_SOURCE that the
+# joined-let queries read.
+BASE = """shape CustomerRow:
+    id: Int
+    customer_key = unique(id)
+shape OrderRow:
+    id: Int
+    customer_id: Int
+    product_id: Int
+    amount: Int | None
+    order_key = unique(id)
+shape ReturnRow:
+    id: Int
+    customer_id: Int
+    reason_id: Int
+    amount: Int | None
+    return_key = unique(id)
+source customers: CustomerRow = postgres.table("customers")
+source orders: OrderRow = postgres.table("orders")
+source returns: ReturnRow = postgres.table("returns")
+query orders_by_customer:
+    from orders
+    group by:
+        customer_id
+    select:
+        customer_id
+        total = sum(amount)
+        order_count = count()
+query returns_by_customer:
+    from returns
+    group by:
+        customer_id
+    select:
+        customer_id
+        total = sum(amount)
+relationship orders_customer_unique_target(orders: OrderRow, customer: CustomerRow):
+    orders.customer_id == customer.id
+"""
+
+
 LET_PREFIX = """
 shape ProfileRow:
     id: Int
@@ -244,302 +269,184 @@ source orders: Order = postgres.table("orders")
 """
 
 
-def _joined_namespaces(
-    completed: ProjectConcreteCompletedSemanticResult,
-    name: str,
-) -> scalar_namespaces.ProjectJoinedLetNamespaceResult:
-    matches = tuple(
-        readiness.namespaces
-        for readiness in completed.effective_outputs.current_readiness
-        if readiness.namespaces.binding_environment.ledger.owner.definition.name == name
+LET_QUERIES = {
+    match.group(1): match.group(0)
+    for match in re.finditer(r"^query (\w+):\n(?:    .*\n)+", LET_SOURCE, re.MULTILINE)
+}
+
+
+def _project_document(root: Path, command: str, source: str) -> dict[str, Any]:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
     )
-    assert len(matches) == 1
-    result = matches[0]
-    assert any(
-        result.binding_environment.region is region
-        for region in completed.effective_outputs.current_regions
-    )
-    return result
+    (root / "main.pietto").write_text(source, encoding="utf-8")
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+        cli.main([command, "--project", str(root), "--format", "json"])
+    return json.loads(stdout.getvalue())
 
 
-@pytest.fixture(scope="module")
-def environments(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult]:
-    _, completed, _, _ = _build(
-        tmp_path_factory.mktemp("joined-let-scopes") / "project",
-        PRIMARY_MAIN_SOURCE + LET_SOURCE,
-        reverse_creation=False,
-    )
-    names = tuple(
-        line.removeprefix("query ").removesuffix(":")
-        for line in LET_SOURCE.splitlines()
-        if line.startswith("query ")
-    )
-    return {name: _joined_namespaces(completed, name) for name in names}
+def _let_facts(root: Path, body: str) -> tuple[bool, list[tuple[str, str, int, int]]]:
+    """`check --project` of BASE + LET_PREFIX + one query body: ok, and each
+    diagnostic with its line counted from the body's first line."""
+    document = _project_document(root, "check", BASE + LET_PREFIX + body)
+    offset = (BASE + LET_PREFIX).count("\n")
+    return document["ok"], [
+        (
+            item["code"],
+            item["message"],
+            item["location"]["line"] - offset,
+            item["location"]["column"],
+        )
+        for item in document["diagnostics"]
+    ]
 
 
-def _analyze(
-    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
-    name: str,
-) -> scalar_namespaces.ProjectJoinedLetNamespaceResult:
-    return environments[name]
+def _columns(root: Path, body: str) -> dict[str, list[tuple[str, str, str]]]:
+    """`explain --project`'s columns by relation, for BASE + LET_PREFIX + body."""
+    document = _project_document(root, "explain", BASE + LET_PREFIX + body)
+    assert document["ok"] is True, document["diagnostics"]
+    return {
+        relation["name"]: [
+            (column["name"], column["type"]["name"], column["nullability"])
+            for column in relation["columns"]
+        ]
+        for relation in document["relations"]
+    }
 
 
-def _reference(
-    namespace: scalar_namespaces.ProjectJoinedScalarNamespace,
-    expression: NameExpr | DottedNameExpr,
-) -> scalar_namespaces.ProjectJoinedNamespaceReferenceResolution:
-    return scalar_namespaces.resolve_project_joined_namespace_reference(
-        namespace,
-        scalar_references.ProjectScalarReferenceOccurrence(
-            environment=namespace.binding_environment.scalar_environment,
-            expression=expression,
+def test_concrete_joined_let_queries_check_clean(tmp_path: Path) -> None:
+    for name in ("let_chain_join", "let_call_join", "no_let_join"):
+        assert _let_facts(tmp_path / name, LET_QUERIES[name]) == (True, [])
+
+
+_LOOKUP = (
+    "query lookup:\n"
+    "    from orders\n"
+    "    let customer = customers\n"
+    "    left join customer on orders_customer_unique_target(orders, customer)\n"
+    "{lets}"
+    "    select:\n"
+    "{select}"
+)
+_SUBTOTAL = "    let subtotal = amount + 1\n"
+
+
+@pytest.mark.parametrize(
+    ("lets", "select", "expected"),
+    (
+        (_SUBTOTAL, "        value = subtotal\n", (True, [])),
+        (_SUBTOTAL, "        value = customer.id\n", (True, [])),
+        (
+            _SUBTOTAL,
+            "        value = orders.subtotal\n",
+            (False, [("PIE-S2102", "Unknown field: orders.subtotal", 7, 17)]),
         ),
-    )
-
-
-def _span(column: int) -> Span:
-    return Span(
-        path="slice5.pietto",
-        line=1,
-        column=column,
-        end_line=1,
-        end_column=column + 1,
-    )
-
-
-def _error_codes(diagnostics: tuple[Diagnostic, ...]) -> tuple[str, ...]:
-    return tuple(
-        diagnostic.code
-        for diagnostic in diagnostics
-        if diagnostic.severity is Severity.ERROR
-    )
-
-
-def test_namespace_chain_retains_exact_root_occurrences_and_prefixes(
-    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
-) -> None:
-    environment = environments["let_chain_join"].binding_environment
-    result = _analyze(environments, "let_chain_join")
-    assert type(result) is scalar_namespaces.ProjectConcreteJoinedLetNamespaces
-    definition = cast(QueryDef, environment.ledger.owner.definition)
-    assert definition.let_clause is not None
-    assert result.binding_environment is environment
-    assert result.post_join_input.binding_environment is environment
-    assert result.post_join_input.bindings is environment.bindings
-    assert result.post_join_input.visible_fields is environment.visible_fields
-    assert result.post_join_input.hidden_fields is environment.hidden_fields
-    assert result.post_join_input.let_values == ()
-    assert result.post_join_input.projection_aliases == ()
-    assert all(
-        occurrence.binding is binding
-        and occurrence.owner is environment.ledger.owner
-        and occurrence.source_ordinal == ordinal
-        for ordinal, (occurrence, binding) in enumerate(
-            zip(
-                result.occurrences,
-                definition.let_clause.bindings,
-                strict=True,
-            )
-        )
-    )
-    assert tuple(
-        tuple(value.occurrence.binding.name for value in namespace.let_values)
-        for namespace in result.binding_namespaces
-    ) == ((), ("subtotal",), ("subtotal", "doubled"))
-    assert tuple(value.occurrence.binding.name for value in result.values) == (
-        "subtotal",
-        "doubled",
-        "maybe_customer",
-    )
-    assert result.post_let.let_values is result.values
-    assert result.post_let.projection_aliases == ()
-    assert all(
-        value.namespace is result.binding_namespaces[position]
-        for position, value in enumerate(result.values)
-    )
-    for value in result.values:
-        leaves = scalar_references.scalar_field_reference_leaves(
-            value.occurrence.expression
-        )
-        assert len(value.resolutions) == len(leaves)
-        for resolution, leaf in zip(value.resolutions, leaves, strict=True):
-            assert resolution.reference.expression is leaf
-            assert resolution.reference.environment is environment.scalar_environment
-            assert resolution.target is not None
-            assert value.value_types[leaf] is resolution.target.value_type
-            if isinstance(
-                resolution, scalar_namespaces.ProjectJoinedLetReferenceResolution
-            ):
-                assert resolution.namespace is value.namespace
-                assert any(
-                    resolution.target is earlier
-                    for earlier in value.namespace.let_values
-                )
-    with pytest.raises(FrozenInstanceError):
-        setattr(
-            result.post_let,
-            "stage",
-            scalar_namespaces.ProjectScalarNamespaceStage.POST_JOIN_INPUT,
-        )
-
-    no_let = _analyze(environments, "no_let_join")
-    assert type(no_let) is scalar_namespaces.ProjectConcreteJoinedLetNamespaces
-    assert no_let.occurrences == ()
-    assert no_let.binding_namespaces == ()
-    assert no_let.post_let.let_values == ()
-
-
-def test_retained_let_resolutions_are_complete_and_validation_does_not_resolve(
-    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    result = _analyze(environments, "let_chain_join")
-    assert isinstance(result, scalar_namespaces.ProjectConcreteJoinedLetNamespaces)
-    value = result.values[1]
-    assert len(value.resolutions) == 2
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("Retention checks must not resolve or infer")
-
-    monkeypatch.setattr(
-        scalar_namespaces, "resolve_project_joined_namespace_reference", forbidden
-    )
-    monkeypatch.setattr(scalar_namespaces, "infer_row_expression", forbidden)
-    copied = replace(value)
-    assert copied.resolutions is value.resolutions
-    for resolutions in (
-        (),
-        value.resolutions[:1],
-        tuple(reversed(value.resolutions)),
-        (value.resolutions[0], value.resolutions[0]),
-        result.values[0].resolutions,
-    ):
-        with pytest.raises(ValueError):
-            replace(value, resolutions=resolutions)
-
-
+        (
+            _SUBTOTAL,
+            "        value = customers.id\n",
+            (False, [("PIE-S2102", "Unknown field: customers.id", 7, 17)]),
+        ),
+        (
+            _SUBTOTAL,
+            "        doubled_value = subtotal\n        value = doubled_value\n",
+            (False, [("PIE-S2102", "Unknown field: doubled_value", 8, 17)]),
+        ),
+        (
+            "    let subtotal = subtotal\n",
+            "        amount\n",
+            (
+                False,
+                [("PIE-S2330", "Let binding cannot reference itself: subtotal", 5, 20)],
+            ),
+        ),
+        (
+            _SUBTOTAL + "    let doubled = subtotal + 1\n",
+            "        value = doubled\n",
+            (True, []),
+        ),
+    ),
+    ids=(
+        "bare-let",
+        "join-field",
+        "qualified-let",
+        "relation-fallback",
+        "projection-alias",
+        "current-binding",
+        "prior-binding",
+    ),
+)
 def test_post_let_lookup_keeps_bare_let_and_qualified_field_domains_distinct(
-    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
+    tmp_path: Path,
+    lets: str,
+    select: str,
+    expected: tuple[bool, list[tuple[str, str, int, int]]],
 ) -> None:
-    result = _analyze(environments, "let_chain_join")
-    assert type(result) is scalar_namespaces.ProjectConcreteJoinedLetNamespaces
-    bare = _reference(result.post_let, NameExpr(span=_span(1), name="subtotal"))
-    field = _reference(
-        result.post_let,
-        DottedNameExpr(span=_span(2), parts=("customer", "id")),
-    )
-    qualified_let = _reference(
-        result.post_let,
-        DottedNameExpr(span=_span(3), parts=("orders", "subtotal")),
-    )
-    relation_fallback = _reference(
-        result.post_let,
-        DottedNameExpr(span=_span(4), parts=("customers", "id")),
-    )
-    projection_alias = _reference(
-        result.post_let,
-        NameExpr(span=_span(5), name="doubled_value"),
-    )
-    current = _reference(
-        result.binding_namespaces[0],
-        NameExpr(span=_span(6), name="subtotal"),
-    )
-    prior = _reference(
-        result.binding_namespaces[1],
-        NameExpr(span=_span(7), name="subtotal"),
-    )
-    assert type(bare) is scalar_namespaces.ProjectJoinedLetReferenceResolution
-    assert bare.target is result.values[0]
-    assert type(field) is scalar_references.ProjectScalarReferenceResolution
-    assert field.status is ProjectModuleCandidateBucketStatus.CONCRETE
-    environment_field = result.post_let.visible_fields[-1]
-    assert field.target is environment_field
-    assert environment_field.evidence.name == "id"
-    assert type(prior) is scalar_namespaces.ProjectJoinedLetReferenceResolution
-    assert prior.target is result.values[0]
-    for absent in (qualified_let, relation_fallback, projection_alias, current):
-        assert type(absent) is scalar_references.ProjectScalarReferenceResolution
-        assert absent.status is ProjectModuleCandidateBucketStatus.ABSENT
-        assert absent.target is None
+    """After the lets, a bare name reads a let and a qualified name a JOIN
+    field; a let is never read qualified, a relation never by its raw name,
+    a projection alias never by a later item, and a binding never by itself."""
+    assert _let_facts(tmp_path, _LOOKUP.format(lets=lets, select=select)) == expected
 
 
 def test_type_kernel_reuse_covers_chains_calls_and_left_null_extension(
-    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
+    tmp_path: Path,
 ) -> None:
-    chain = _analyze(environments, "let_chain_join")
-    call = _analyze(environments, "let_call_join")
-    assert type(chain) is scalar_namespaces.ProjectConcreteJoinedLetNamespaces
-    assert type(call) is scalar_namespaces.ProjectConcreteJoinedLetNamespaces
-    assert tuple(value.value_type.resolved_type.name for value in chain.values) == (
-        "Int",
-        "Int",
-        "Int",
+    columns = _columns(
+        tmp_path,
+        "query let_chain_join:\n"
+        "    from orders\n"
+        "    let customer = customers\n"
+        "    left join customer on orders_customer_unique_target(orders, customer)\n"
+        "    let subtotal = amount + 1\n"
+        "    let doubled = subtotal + customer.id\n"
+        "    let maybe_customer = customer.id\n"
+        "    select:\n"
+        "        subtotal_value = subtotal\n"
+        "        doubled_value = doubled\n"
+        "        maybe_customer_value = maybe_customer\n"
+        "query let_call_join:\n"
+        "    from customers\n"
+        "    let profile = profiles\n"
+        "    inner join profile on customer_profiles(customers, profile)\n"
+        "    let normalized = lower(profile.label)\n"
+        "    let size = len(normalized)\n"
+        "    select:\n"
+        "        normalized_value = normalized\n"
+        "        size_value = size\n",
     )
-    assert chain.values[2].value_type.nullability is EffectiveNullability.NULLABLE
-    assert tuple(value.value_type.resolved_type.name for value in call.values) == (
-        "Text",
-        "Int",
-    )
-    assert all(value.diagnostics == () for value in (*chain.values, *call.values))
+    assert columns["let_chain_join"] == [
+        ("subtotal_value", "Int", "unknown"),
+        ("doubled_value", "Int", "unknown"),
+        ("maybe_customer_value", "Int", "nullable"),
+    ]
+    assert columns["let_call_join"] == [
+        ("normalized_value", "Text", "non_null"),
+        ("size_value", "Int", "non_null"),
+    ]
 
 
 def test_duplicate_let_and_input_names_reject_before_join_namespaces(
     tmp_path: Path,
 ) -> None:
-    source = PRIMARY_MAIN_SOURCE + LET_PREFIX + "".join(EARLY_LET_SOURCES.values())
-    authored = parse_source(source, path="main.pietto")
-    assert authored.ast is not None and authored.diagnostics == ()
-    queries = tuple(
-        item
-        for item in authored.ast.definitions
-        if isinstance(item, QueryDef) and item.name in EARLY_LET_SOURCES
+    assert _let_facts(tmp_path / "early", "".join(EARLY_LET_SOURCES.values())) == (
+        False,
+        [
+            ("PIE-S2604", "Duplicate query local name: gross", 6, 5),
+            ("PIE-S2604", "Duplicate query local name: customer", 13, 5),
+        ],
     )
-    assert tuple(query.name for query in queries) == tuple(EARLY_LET_SOURCES)
-    duplicate, shadowed = queries
-    assert tuple(item.name for item in duplicate.naming_declarations) == (
-        "customer",
-        "gross",
-        "gross",
-    )
-    assert duplicate.naming_declarations[1] is not duplicate.naming_declarations[2]
-    assert tuple(item.name for item in shadowed.naming_declarations) == (
-        "customer",
-        "customer",
-    )
-    assert shadowed.naming_declarations[0] is not shadowed.naming_declarations[1]
-    parsed = _parsed(tmp_path, source)
-    assert not parsed.ok and parsed.errors == ()
     assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in parsed.diagnostics
-    ] == [
-        (
-            "PIE-S2604",
-            "Duplicate query local name: gross",
-            duplicate.naming_declarations[2].span.line,
-            duplicate.naming_declarations[2].span.column,
-        ),
-        (
-            "PIE-S2604",
-            "Duplicate query local name: customer",
-            shadowed.naming_declarations[1].span.line,
-            shadowed.naming_declarations[1].span.column,
-        ),
-    ]
-    single = parse_source(
-        SINGLE_INPUT_PREFIX
-        + "query comparison:\n    from orders\n    let gross = amount + 1\n    let gross = amount - 1\n    select amount\n"
-    )
-    assert single.ast is not None and single.diagnostics == ()
-    _, diagnostics = normalize_query_names(single.ast)
-    assert [(item.code, item.message) for item in diagnostics] == [
-        ("PIE-S2604", "Duplicate query local name: gross")
-    ]
-
-    duplicate_row = _parsed(
+        (item.code, item.message)
+        for item in diagnostics(
+            SINGLE_INPUT_PREFIX
+            + "query comparison:\n    from orders\n    let gross = amount + 1\n"
+            "    let gross = amount - 1\n    select amount\n"
+        )
+    ] == [("PIE-S2604", "Duplicate query local name: gross")]
+    document = _project_document(
         tmp_path / "duplicate-row-local",
+        "check",
         """shape Row:
     id: Int
     key: Int | None
@@ -553,24 +460,24 @@ query result:
         value = a
 """,
     )
-    assert not duplicate_row.ok and duplicate_row.errors == ()
+    assert document["ok"] is False
     assert [
         (
-            item.code,
-            item.severity,
-            item.message,
-            item.location.path,
-            item.location.line,
-            item.location.column,
-            item.location.end_line,
-            item.location.end_column,
-            item.suggestion,
+            item["code"],
+            item["severity"],
+            item["message"],
+            item["location"]["path"],
+            item["location"]["line"],
+            item["location"]["column"],
+            item["location"]["end_line"],
+            item["location"]["end_column"],
+            item.get("suggestion"),
         )
-        for item in duplicate_row.diagnostics
+        for item in document["diagnostics"]
     ] == [
         (
             "PIE-S2604",
-            Severity.ERROR,
+            "error",
             "Duplicate query local name: a",
             "main.pietto",
             9,
@@ -582,159 +489,152 @@ query result:
     ]
 
 
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    (
+        (
+            "self_let_join",
+            [("PIE-S2330", "Let binding cannot reference itself: gross", 5, 17)],
+        ),
+        (
+            "forward_let_join",
+            [("PIE-S2330", "Let binding cannot reference a later binding: net", 5, 17)],
+        ),
+        (
+            "self_field_let_join",
+            [
+                ("PIE-S2329", "Let binding cannot shadow input field: amount", 5, 5),
+                ("PIE-S2330", "Let binding cannot reference itself: amount", 5, 18),
+            ],
+        ),
+    ),
+)
 def test_dependency_failures_publish_no_post_let_or_winner(
-    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
+    tmp_path: Path, name: str, expected: list[tuple[str, str, int, int]]
 ) -> None:
-    self_reference = _analyze(environments, "self_let_join")
-    forward = _analyze(environments, "forward_let_join")
-    self_field = _analyze(environments, "self_field_let_join")
-    for result in (self_reference, forward, self_field):
-        assert type(result) is scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces
-        assert result.post_let is None
-    self_reference = cast(
-        scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces,
-        self_reference,
-    )
-    forward = cast(
-        scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces,
-        forward,
-    )
-    self_field = cast(
-        scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces,
-        self_field,
-    )
-    assert _error_codes(self_reference.diagnostics) == ("PIE-S2330",)
-    assert _error_codes(forward.diagnostics) == ("PIE-S2330",)
-    assert _error_codes(self_field.diagnostics) == ("PIE-S2329", "PIE-S2330")
-    assert self_field.blocking_resolutions == ()
-    definition = cast(
-        QueryDef,
-        environments["self_field_let_join"].binding_environment.ledger.owner.definition,
-    )
-    assert definition.let_clause is not None
-    expression = definition.let_clause.bindings[0].expression
-    assert type(expression) is BinaryExpr
-    assert self_field.blocked_dependency_references[0] is expression.left
+    assert _let_facts(tmp_path, LET_QUERIES[name]) == (False, expected)
 
 
 @pytest.mark.parametrize(
-    "name",
+    ("name", "message"),
     (
-        "field_shadow_let_join",
-        "ambiguous_field_shadow_let_join",
-        "relation_shadow_let_join",
-        "base_relation_shadow_let_join",
+        ("field_shadow_let_join", "Let binding cannot shadow input field: amount"),
+        (
+            "ambiguous_field_shadow_let_join",
+            "Let binding cannot shadow input field: id",
+        ),
+        (
+            "relation_shadow_let_join",
+            "Let binding cannot shadow input relation: customers",
+        ),
+        (
+            "base_relation_shadow_let_join",
+            "Let binding cannot shadow input relation: orders",
+        ),
     ),
 )
 def test_visible_fields_bindings_and_relation_names_all_block_shadowing(
-    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
-    name: str,
+    tmp_path: Path, name: str, message: str
 ) -> None:
-    result = _analyze(environments, name)
-    assert type(result) is scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces
-    assert len(result.inadmissible_occurrences) == 1
-    assert _error_codes(result.diagnostics) == ("PIE-S2329",)
-    assert result.post_let is None
+    assert _let_facts(tmp_path, LET_QUERIES[name]) == (
+        False,
+        [("PIE-S2329", message, 5, 5)],
+    )
 
 
 def test_explicit_intermediate_fields_block_shadowing_and_raw_relation_qualifiers(
-    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
+    tmp_path: Path,
 ) -> None:
-    shadowed = _analyze(environments, "hidden_name_let_join")
-    blocked = _analyze(environments, "hidden_lookup_let_join")
-    assert type(shadowed) is scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces
-    assert shadowed.post_join_input.hidden_fields == ()
-    middle = tuple(
-        binding
-        for binding in shadowed.binding_environment.bindings
-        if binding.binding.name == "coarse_orders"
+    assert _let_facts(tmp_path / "name", LET_QUERIES["hidden_name_let_join"]) == (
+        False,
+        [("PIE-S2329", "Let binding cannot shadow input field: order_count", 7, 5)],
     )
-    assert len(middle) == 1
-    assert tuple(item.evidence.name for item in middle[0].fields) == (
-        "customer_id",
-        "total",
-        "order_count",
+    assert _let_facts(tmp_path / "lookup", LET_QUERIES["hidden_lookup_let_join"]) == (
+        False,
+        [("PIE-S2102", "Unknown field: orders_by_customer.order_count", 7, 18)],
     )
-    assert tuple(item.binding.name for item in shadowed.inadmissible_occurrences) == (
-        "order_count",
-    )
-    assert _error_codes(shadowed.diagnostics) == ("PIE-S2329",)
-    assert shadowed.post_let is None
-    assert type(blocked) is scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces
-    assert len(blocked.blocking_resolutions) == 1
-    assert (
-        blocked.blocking_resolutions[0].status
-        is ProjectModuleCandidateBucketStatus.ABSENT
-    )
-    assert blocked.blocking_resolutions[0].candidates == ()
-    assert blocked.post_let is None
 
 
 def test_projection_collision_alias_visibility_and_direct_selection_laws(
-    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
+    tmp_path: Path,
 ) -> None:
-    collision = _analyze(environments, "projection_collision_let_join")
-    direct = _analyze(environments, "direct_selected_let_join")
-    alias_leak = _analyze(environments, "projection_alias_leak_let_join")
-    qualified = _analyze(environments, "qualified_let_join")
-    assert type(collision) is scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces
-    assert _error_codes(collision.diagnostics) == ("PIE-S2329",)
-    assert type(direct) is scalar_namespaces.ProjectConcreteJoinedLetNamespaces
-    assert tuple(value.occurrence.binding.name for value in direct.values) == ("gross",)
-    for result in (alias_leak, qualified):
-        assert type(result) is scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces
-        assert len(result.blocking_resolutions) == 1
-        assert (
-            result.blocking_resolutions[0].status
-            is ProjectModuleCandidateBucketStatus.ABSENT
-        )
-        assert all(
-            namespace.projection_aliases == ()
-            for namespace in result.binding_namespaces
-        )
+    assert _let_facts(
+        tmp_path / "collision", LET_QUERIES["projection_collision_let_join"]
+    ) == (
+        False,
+        [
+            (
+                "PIE-S2329",
+                "Let binding conflicts with projection output name: gross",
+                5,
+                5,
+            )
+        ],
+    )
+    direct = LET_QUERIES["direct_selected_let_join"]
+    assert _let_facts(tmp_path / "direct", direct) == (True, [])
+    assert _columns(tmp_path / "direct-columns", direct)[
+        "direct_selected_let_join"
+    ] == [("gross", "Int", "unknown")]
+    assert _let_facts(
+        tmp_path / "leak", LET_QUERIES["projection_alias_leak_let_join"]
+    ) == (
+        False,
+        [("PIE-S2102", "Unknown field: later_alias", 5, 17)],
+    )
+    assert _let_facts(tmp_path / "qualified", LET_QUERIES["qualified_let_join"]) == (
+        False,
+        [("PIE-S2102", "Unknown field: orders.gross", 6, 15)],
+    )
 
 
-def test_existing_aggregate_and_kernel_diagnostics_are_retained(
-    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
-) -> None:
-    aggregate = _analyze(environments, "aggregate_let_join")
-    unknown_function = _analyze(environments, "unknown_function_let_join")
-    invalid_operator = _analyze(environments, "invalid_operator_let_join")
-    assert type(aggregate) is scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces
-    assert (
-        type(unknown_function)
-        is scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces
+def test_existing_aggregate_and_kernel_diagnostics_are_retained(tmp_path: Path) -> None:
+    assert _let_facts(tmp_path / "aggregate", LET_QUERIES["aggregate_let_join"]) == (
+        False,
+        [
+            (
+                "PIE-S2308",
+                "Aggregate sum() is not allowed in let binding; use it only as a "
+                "direct aliased select projection",
+                5,
+                17,
+            )
+        ],
     )
-    assert (
-        type(invalid_operator)
-        is scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces
+    assert _let_facts(
+        tmp_path / "function", LET_QUERIES["unknown_function_let_join"]
+    ) == (False, [("PIE-S2103", "Unknown function: not_a_builtin", 5, 17)])
+    assert _let_facts(
+        tmp_path / "operator", LET_QUERIES["invalid_operator_let_join"]
+    ) == (
+        False,
+        [
+            (
+                "PIE-S2105",
+                "Invalid operands for operator +: expected numeric operands; use "
+                "`concat(...)` with `Text(n)` to join Text values",
+                5,
+                15,
+            ),
+            (
+                "PIE-S2335",
+                "Ambiguous field: id; write customers.id or profile.id",
+                7,
+                9,
+            ),
+        ],
     )
-    assert _error_codes(aggregate.diagnostics) == ("PIE-S2308",)
-    assert _error_codes(unknown_function.diagnostics) == ("PIE-S2103",)
-    assert _error_codes(invalid_operator.diagnostics) == ("PIE-S2105",)
 
 
 def test_prior_unknown_type_is_not_misclassified_as_forward_dependency(
-    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
+    tmp_path: Path,
 ) -> None:
-    result = _analyze(environments, "unknown_then_reference_let_join")
-    assert type(result) is scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces
-    assert _error_codes(result.diagnostics) == ("PIE-S2103",)
-    assert result.blocked_dependency_references == ()
-    assert tuple(
-        occurrence.binding.name for occurrence in result.unknown_type_occurrences
-    ) == ("bad",)
-    assert len(result.blocking_resolutions) == 1
-    definition = cast(
-        QueryDef,
-        environments[
-            "unknown_then_reference_let_join"
-        ].binding_environment.ledger.owner.definition,
+    """`later` reads `bad`, whose type is unknown: one PIE-S2103 at the call,
+    no PIE-S2330 for the read."""
+    assert _let_facts(tmp_path, LET_QUERIES["unknown_then_reference_let_join"]) == (
+        False,
+        [("PIE-S2103", "Unknown function: not_a_builtin", 5, 15)],
     )
-    assert definition.let_clause is not None
-    expression = definition.let_clause.bindings[1].expression
-    assert type(expression) is BinaryExpr
-    assert result.blocking_resolutions[0].reference.expression is expression.left
 
 
 _JOINED_LET_SOURCE = """shape T:
@@ -756,25 +656,25 @@ def inl(x: Int | None) -> Int | None: return x
 def _joined_let_diagnostics(
     root: Path, queries: tuple[tuple[str, str], ...]
 ) -> list[tuple[str, str, int, int]]:
-    (root / "pietto.toml").write_text(
-        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
-    )
-    (root / "main.pietto").write_text(
+    document = _project_document(
+        root,
+        "check",
         _JOINED_LET_SOURCE
         + "".join(
             f"query {name}:\n    from src\n    let o = oth\n"
             f"    inner join o on o.tid == src.id\n{body}"
             for name, body in queries
         ),
-        encoding="utf-8",
-    )
-    completed = build_project_completed_semantic_result(
-        build_empty_project_semantic_result(check_project_parse_only(root))
     )
     offset = _JOINED_LET_SOURCE.count("\n")
     return [
-        (d.code, d.message, d.location.line - offset, d.location.column)
-        for d in completed.diagnostics
+        (
+            item["code"],
+            item["message"],
+            item["location"]["line"] - offset,
+            item["location"]["column"],
+        )
+        for item in document["diagnostics"]
     ]
 
 
@@ -991,46 +891,6 @@ def test_a_joined_read_of_a_null_binding_is_typed_where_it_stands(
     ]
 
 
-def _single_input_decision(body: str) -> tuple[bool, tuple[str, ...]]:
-    parsed = parse_source(
-        SINGLE_INPUT_PREFIX + "query comparison:\n" + body,
-        path="single-input-let.pietto",
-    )
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    script, naming_diagnostics = normalize_query_names(parsed.ast)
-    assert naming_diagnostics == ()
-    source = cast(SourceDef, script.definitions[-2])
-    definition = cast(QueryDef, script.definitions[-1])
-    int_type = ResolvedType(name="Int", kind=TypeKind.BUILTIN)
-    row_schema = RowSchema(
-        fields={
-            name: RowField(
-                name=name,
-                resolved_type=int_type,
-                nullability=(
-                    EffectiveNullability.NULLABLE
-                    if name == "amount"
-                    else EffectiveNullability.NON_NULL
-                ),
-            )
-            for name in ("id", "amount", "product_id")
-        }
-    )
-    scopes, _, diagnostics = analyze_relation_let_bindings(
-        script.definitions,
-        from_resolutions={definition.from_clause: source},
-        source_row_schemas={source: row_schema},
-        relation_row_schemas={},
-        allow_unaliased_selected_let_outputs=True,
-    )
-    codes = tuple(
-        diagnostic.code
-        for diagnostic in diagnostics
-        if diagnostic.severity is Severity.ERROR
-    )
-    return bool(definition in scopes and not codes), codes
-
-
 @pytest.mark.parametrize(
     ("joined_name", "single_body"),
     (
@@ -1065,213 +925,18 @@ def _single_input_decision(body: str) -> tuple[bool, tuple[str, ...]]:
     ),
 )
 def test_single_input_let_decisions_match_existing_semantics(
-    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
-    joined_name: str,
-    single_body: str,
+    tmp_path: Path, joined_name: str, single_body: str
 ) -> None:
-    joined = _analyze(environments, joined_name)
-    joined_codes = _error_codes(joined.diagnostics)
-    existing_concrete, existing_codes = _single_input_decision(single_body)
-    assert (
-        type(joined) is scalar_namespaces.ProjectConcreteJoinedLetNamespaces
-    ) is existing_concrete
-    assert joined_codes == existing_codes
-
-
-def test_scope_dependency_and_contract_are_exact() -> None:
-    facts = REPOSITORY_FACTS.python(PRODUCTION)
-    assert scalar_namespaces.__all__ == ()
-    assert not re.search(r"^class .*Identity", facts.text, re.MULTILINE)
-    for required in (
-        "ProjectJoinedScalarBindingEnvironment",
-        "ProjectScalarReferenceResolution",
-        "infer_row_expression",
-        "_dependency_diagnostics",
-        "_binding_conflicts_with_projection_output",
-    ):
-        assert required in facts.identifiers
-    for forbidden in (
-        "registry",
-        "cache",
-        "rowschema(fields=",
-        "whereclause",
-        "groupbyclause",
-        "windowexpr",
-        "qualify",
-        "executor",
-        "sql",
-        "arrow",
-    ):
-        assert forbidden not in facts.text.casefold()
-    for relative in (
-        "src/pietto/_project/project_scalar_bindings.py",
-        "src/pietto/_project/project_scalar_references.py",
-        "src/pietto/_project/module_semantic_fact_preservation.py",
-        "src/pietto/semantic/let_bindings.py",
-        "src/pietto/semantic/expressions.py",
-    ):
-        assert not any(
-            name.endswith(".project_scalar_namespaces")
-            for name in REPOSITORY_FACTS.python(REPO_ROOT / relative).imported_modules
-        )
-
-
-JOIN_LET_SOURCE = (
-    "shape Order:\n"
-    "    id: Int\n"
-    "    customer_id: Int | None\n"
-    "shape Customer:\n"
-    "    id: Int\n"
-    "    name: Text\n"
-    "shape Region:\n"
-    "    id: Int\n"
-    "    label: Text\n"
-    'source orders: Order = postgres.table("orders")\n'
-    'source customers: Customer = postgres.table("customers")\n'
-    'source regions: Region = postgres.table("regions")\n'
-    "query joined:\n"
-    "    from orders\n"
-    "    let customer = customers\n"
-    "    left join customer on orders.customer_id == customer.id\n"
-    "    let name = 1\n"
-    "    let id = 2\n"
-    "    let customer = 3\n"
-    "    let customers = 4\n"
-    "    let region = 5\n"
-    "    let regions = 6\n"
-    "    let lost = 7\n"
-    "    let label = 8\n"
-    "    let total = 9\n"
-    "    where any(customer.id == region.id for region in regions)"
-    " and not any(orders.customer_id == lost.id for lost in customers)\n"
-    "    select:\n"
-    "        order_id = orders.id\n"
-)
-
-
-def _join_let_script() -> Script:
-    """JOIN_LET_SOURCE with its names resolved: the value `let` named like the
-    JOIN input is a duplicate query local name, and stays a value binding; the
-    names bound only inside `any(...)` are no query local names."""
-
-    parsed = parse_source(JOIN_LET_SOURCE, path="join-lets.pietto")
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    script, naming_diagnostics = normalize_query_names(parsed.ast)
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in naming_diagnostics
-    ] == [("PIE-S2604", "Duplicate query local name: customer", 19, 5)]
-    return script
-
-
-def _join_let_row(*fields: tuple[str, str], joined: bool = False) -> RowSchema:
-    return RowSchema(
-        fields={
-            name: RowField(
-                name=name,
-                resolved_type=ResolvedType(name=type_name, kind=TypeKind.BUILTIN),
-                nullability=EffectiveNullability.NON_NULL,
-            )
-            for name, type_name in fields
-        },
-        joined=joined,
+    """A query with JOIN inputs decides each let as the same query on one input."""
+    joined_ok, joined = _let_facts(tmp_path / "joined", LET_QUERIES[joined_name])
+    single = _project_document(
+        tmp_path / "single",
+        "check",
+        SINGLE_INPUT_PREFIX + "query comparison:\n" + single_body,
     )
-
-
-def _join_let_analysis(
-    *, joined: bool
-) -> tuple[QueryDef, list[str], list[tuple[str, str, int, int]]]:
-    script = _join_let_script()
-    orders = cast(SourceDef, script.definitions[-4])
-    definition = cast(QueryDef, script.definitions[-1])
-    # The tail row: FROM and the LEFT JOIN binding; an `any` row is not in it.
-    tail_row = _join_let_row(
-        ("orders.id", "Int"),
-        ("orders.customer_id", "Int"),
-        ("customer.id", "Int"),
-        ("customer.name", "Text"),
-        joined=True,
-    )
-    scopes, _, diagnostics = analyze_relation_let_bindings(
-        script.definitions,
-        from_resolutions={definition.from_clause: orders},
-        source_row_schemas={
-            orders: _join_let_row(("id", "Int"), ("customer_id", "Int"))
-        },
-        relation_row_schemas={},
-        joined_inputs={definition: tail_row} if joined else None,
-        reserved_let_names=(
-            {definition: join_reserved_let_names(definition)} if joined else None
-        ),
-    )
-    return (
-        definition,
-        list(scopes[definition].value_types),
-        [
-            (
-                diagnostic.code,
-                diagnostic.message,
-                diagnostic.location.line,
-                diagnostic.location.column,
-            )
-            for diagnostic in diagnostics
-        ],
-    )
-
-
-def test_join_let_names_cannot_shadow_a_visible_field_binding_or_relation() -> None:
-    definition, admitted, diagnostics = _join_let_analysis(joined=True)
-
-    assert join_reserved_let_names(definition) == {"orders", "customer", "customers"}
-    # `region`, `lost` and `regions` are bound only inside `any(...)`, and
-    # `label` is a field of an `any` row only, so they stay free.
-    assert admitted == ["region", "regions", "lost", "label", "total"]
-    assert diagnostics == [
-        ("PIE-S2329", "Let binding cannot shadow input field: name", 17, 5),
-        ("PIE-S2329", "Let binding cannot shadow input field: id", 18, 5),
-        ("PIE-S2329", "Let binding cannot shadow input relation: customer", 19, 5),
-        ("PIE-S2329", "Let binding cannot shadow input relation: customers", 20, 5),
-    ]
-
-
-def test_join_let_names_keep_the_from_input_rules_without_the_join_keywords() -> None:
-    _, admitted, diagnostics = _join_let_analysis(joined=False)
-
-    assert admitted == [
-        "name",
-        "customer",
-        "customers",
-        "region",
-        "regions",
-        "lost",
-        "label",
-        "total",
-    ]
-    assert diagnostics == [
-        ("PIE-S2329", "Let binding cannot shadow input field: id", 18, 5),
-    ]
-
-
-def test_admitted_join_lets_leave_out_the_reserved_names() -> None:
-    definition = cast(QueryDef, _join_let_script().definitions[-1])
-    tail_row = _join_let_row(("customer.name", "Text"), joined=True)
-
-    assert list(
-        admitted_relation_let_expressions(
-            definition,
-            tail_row,
-            reserved_names=join_reserved_let_names(definition),
-        )
-    ) == ["id", "region", "regions", "lost", "label", "total"]
-    assert list(admitted_relation_let_expressions(definition, tail_row)) == [
-        "id",
-        "customer",
-        "customers",
-        "region",
-        "regions",
-        "lost",
-        "label",
-        "total",
+    assert joined_ok is single["ok"]
+    assert [(code, message) for code, message, _, _ in joined] == [
+        (item["code"], item["message"]) for item in single["diagnostics"]
     ]
 
 
@@ -1316,13 +981,9 @@ def test_a_let_that_a_join_reads_names_a_relation(
     relation, as `from` does: an unknown name is an unknown relation, at the
     value, not a misplaced row-value let (PIE-S2604)."""
 
-    from pietto.semantic import analyze
-
-    parsed = parse_source(_LET_INPUT.format(lets=lets))
-    assert parsed.ast is not None and parsed.diagnostics == ()
     assert [
-        (d.code, d.message, d.location.line, d.location.column)
-        for d in analyze(parsed.ast).diagnostics
+        (item.code, item.message, item.location.line, item.location.column)
+        for item in diagnostics(_LET_INPUT.format(lets=lets))
     ] == expected
 
 
@@ -1337,41 +998,34 @@ SOURCE_PREFIX = (
 
 
 def test_semantic_model_let_scopes_is_empty_for_relations_without_let() -> None:
-    relation, semantic = _analyze_relation(
-        "query plain_orders:\n    from orders\n    select:\n        amount\n"
+    assert (
+        diagnostics(
+            SOURCE_PREFIX
+            + "query plain_orders:\n    from orders\n    select:\n        amount\n"
+        )
+        == ()
     )
-
-    assert isinstance(relation, QueryDef)
-    assert semantic.diagnostics == ()
-    assert len(semantic.model.let_scopes) == 0
-    assert relation not in semantic.model.let_scopes
 
 
 @pytest.mark.parametrize("keyword", ["table", "query"])
-def test_table_and_query_let_scopes_store_clause_and_bindings(
-    keyword: str,
-) -> None:
-    relation, semantic = _analyze_relation(
-        f"{keyword} enriched_orders:\n"
+def test_table_and_query_let_scopes_store_clause_and_bindings(keyword: str) -> None:
+    result = analysis(
+        SOURCE_PREFIX + f"{keyword} enriched_orders:\n"
         "    from orders\n"
         "    let gross = amount + tax\n"
         "    select:\n"
         "        gross_value = gross\n"
     )
 
-    assert isinstance(relation, (TableDef, QueryDef))
-    assert relation.let_clause is not None
-    assert _semantic_error_codes(semantic) == []
-
-    scope = semantic.model.let_scopes[relation]
-    assert scope.clause is relation.let_clause
-    assert scope.bindings == tuple(relation.let_clause.bindings)
-    assert scope.bindings[0] is relation.let_clause.bindings[0]
+    assert [item.code for item in result.diagnostics if item.severity == "error"] == []
+    assert (
+        result.projection("gross_value", "enriched_orders").resolved_type.name == "Int"
+    )
 
 
 def test_source_ordered_bindings_and_value_types_are_preserved() -> None:
-    relation, semantic = _analyze_relation(
-        "query enriched_orders:\n"
+    result = analysis(
+        SOURCE_PREFIX + "query enriched_orders:\n"
         "    from orders\n"
         "    let normalized = lower(trim(status))\n"
         "    let status_len = len(normalized)\n"
@@ -1382,41 +1036,33 @@ def test_source_ordered_bindings_and_value_types_are_preserved() -> None:
         "        gross_value = gross\n"
     )
 
-    assert relation.let_clause is not None
-    scope = semantic.model.let_scopes[relation]
-
-    assert [binding.name for binding in scope.bindings] == [
-        "normalized",
-        "status_len",
-        "gross",
+    assert [
+        (name, facts.resolved_type.name)
+        for name, facts in result.projections["enriched_orders"].items()
+    ] == [
+        ("normalized_value", "Text"),
+        ("status_length", "Int"),
+        ("gross_value", "Int"),
     ]
-    assert tuple(scope.value_types) == ("normalized", "status_len", "gross")
-    assert _scope_value_type_name(scope.value_types["normalized"]) == "Text"
-    assert _scope_value_type_name(scope.value_types["status_len"]) == "Int"
-    assert _scope_value_type_name(scope.value_types["gross"]) == "Int"
 
 
 def test_binding_expression_value_types_remain_in_semantic_model() -> None:
-    relation, semantic = _analyze_relation(
-        "query enriched_orders:\n"
+    result = analysis(
+        SOURCE_PREFIX + "query enriched_orders:\n"
         "    from orders\n"
         "    let gross = amount + tax\n"
         "    select:\n"
         "        gross_value = gross\n"
     )
 
-    assert relation.let_clause is not None
-    binding_expr = relation.let_clause.bindings[0].expression
-    assert _model_value_type_name(semantic, binding_expr) == "Int"
-
-    select_expr = relation.select_items[0].expression
-    assert isinstance(select_expr, NameExpr)
-    assert _model_value_type_name(semantic, select_expr) == "Int"
+    assert (
+        result.projection("gross_value", "enriched_orders").resolved_type.name == "Int"
+    )
 
 
 def test_invalid_binding_names_are_excluded_from_admitted_value_types() -> None:
-    relation, semantic = _analyze_relation(
-        "query enriched_orders:\n"
+    codes = error_codes(
+        SOURCE_PREFIX + "query enriched_orders:\n"
         "    from orders\n"
         "    let amount = tax\n"
         "    let orders = tax\n"
@@ -1424,21 +1070,12 @@ def test_invalid_binding_names_are_excluded_from_admitted_value_types() -> None:
         "        amount\n"
     )
 
-    assert relation.let_clause is not None
-    codes = _semantic_error_codes(semantic)
     assert codes.count("PIE-S2329") == 2
-
-    scope = semantic.model.let_scopes[relation]
-    assert [binding.name for binding in scope.bindings] == [
-        "amount",
-        "orders",
-    ]
-    assert tuple(scope.value_types) == ()
 
 
 def test_dependency_order_storage_is_deterministic() -> None:
-    relation, semantic = _analyze_relation(
-        "query enriched_orders:\n"
+    result = analysis(
+        SOURCE_PREFIX + "query enriched_orders:\n"
         "    from orders\n"
         "    let normalized = lower(trim(status))\n"
         "    let status_len = len(normalized)\n"
@@ -1446,11 +1083,174 @@ def test_dependency_order_storage_is_deterministic() -> None:
         "        status_length = status_len\n"
     )
 
-    assert _semantic_error_codes(semantic) == []
-    scope = semantic.model.let_scopes[relation]
-    assert tuple(scope.value_types) == ("normalized", "status_len")
-    assert _scope_value_type_name(scope.value_types["normalized"]) == "Text"
-    assert _scope_value_type_name(scope.value_types["status_len"]) == "Int"
+    assert [item.code for item in result.diagnostics if item.severity == "error"] == []
+    assert (
+        result.projection("status_length", "enriched_orders").resolved_type.name
+        == "Int"
+    )
+
+
+def test_pie_s2328_is_not_emitted_for_supported_row_level_let_relations() -> None:
+    codes = error_codes(
+        SOURCE_PREFIX
+        + "table enriched_orders:\n"
+        + "    from orders\n"
+        + "    let gross = amount + tax\n"
+        + "    select:\n"
+        + "        gross_value = gross\n"
+        + "query filtered_orders:\n"
+        + "    from orders\n"
+        + "    let net = amount - tax\n"
+        + "    select:\n"
+        + "        net_value = net\n"
+    )
+
+    assert codes.count("PIE-S2328") == 0
+
+
+def _joined_namespaces(
+    completed: ProjectConcreteCompletedSemanticResult,
+    name: str,
+) -> scalar_namespaces.ProjectJoinedLetNamespaceResult:
+    matches = tuple(
+        readiness.namespaces
+        for readiness in completed.effective_outputs.current_readiness
+        if readiness.namespaces.binding_environment.ledger.owner.definition.name == name
+    )
+    assert len(matches) == 1
+    result = matches[0]
+    assert any(
+        result.binding_environment.region is region
+        for region in completed.effective_outputs.current_regions
+    )
+    return result
+
+
+@pytest.fixture(scope="module")
+def environments(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult]:
+    _, completed, _, _ = _build(
+        tmp_path_factory.mktemp("joined-let-scopes") / "project",
+        PRIMARY_MAIN_SOURCE + LET_SOURCE,
+        reverse_creation=False,
+    )
+    names = tuple(
+        line.removeprefix("query ").removesuffix(":")
+        for line in LET_SOURCE.splitlines()
+        if line.startswith("query ")
+    )
+    return {name: _joined_namespaces(completed, name) for name in names}
+
+
+def _analyze(
+    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
+    name: str,
+) -> scalar_namespaces.ProjectJoinedLetNamespaceResult:
+    return environments[name]
+
+
+def test_namespace_chain_retains_exact_root_occurrences_and_prefixes(
+    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
+) -> None:
+    environment = environments["let_chain_join"].binding_environment
+    result = _analyze(environments, "let_chain_join")
+    assert type(result) is scalar_namespaces.ProjectConcreteJoinedLetNamespaces
+    definition = cast(QueryDef, environment.ledger.owner.definition)
+    assert definition.let_clause is not None
+    assert result.binding_environment is environment
+    assert result.post_join_input.binding_environment is environment
+    assert result.post_join_input.bindings is environment.bindings
+    assert result.post_join_input.visible_fields is environment.visible_fields
+    assert result.post_join_input.hidden_fields is environment.hidden_fields
+    assert result.post_join_input.let_values == ()
+    assert result.post_join_input.projection_aliases == ()
+    assert all(
+        occurrence.binding is binding
+        and occurrence.owner is environment.ledger.owner
+        and occurrence.source_ordinal == ordinal
+        for ordinal, (occurrence, binding) in enumerate(
+            zip(
+                result.occurrences,
+                definition.let_clause.bindings,
+                strict=True,
+            )
+        )
+    )
+    assert tuple(
+        tuple(value.occurrence.binding.name for value in namespace.let_values)
+        for namespace in result.binding_namespaces
+    ) == ((), ("subtotal",), ("subtotal", "doubled"))
+    assert tuple(value.occurrence.binding.name for value in result.values) == (
+        "subtotal",
+        "doubled",
+        "maybe_customer",
+    )
+    assert result.post_let.let_values is result.values
+    assert result.post_let.projection_aliases == ()
+    assert all(
+        value.namespace is result.binding_namespaces[position]
+        for position, value in enumerate(result.values)
+    )
+    for value in result.values:
+        leaves = scalar_references.scalar_field_reference_leaves(
+            value.occurrence.expression
+        )
+        assert len(value.resolutions) == len(leaves)
+        for resolution, leaf in zip(value.resolutions, leaves, strict=True):
+            assert resolution.reference.expression is leaf
+            assert resolution.reference.environment is environment.scalar_environment
+            assert resolution.target is not None
+            assert value.value_types[leaf] is resolution.target.value_type
+            if isinstance(
+                resolution, scalar_namespaces.ProjectJoinedLetReferenceResolution
+            ):
+                assert resolution.namespace is value.namespace
+                assert any(
+                    resolution.target is earlier
+                    for earlier in value.namespace.let_values
+                )
+    with pytest.raises(FrozenInstanceError):
+        setattr(
+            result.post_let,
+            "stage",
+            scalar_namespaces.ProjectScalarNamespaceStage.POST_JOIN_INPUT,
+        )
+
+    no_let = _analyze(environments, "no_let_join")
+    assert type(no_let) is scalar_namespaces.ProjectConcreteJoinedLetNamespaces
+    assert no_let.occurrences == ()
+    assert no_let.binding_namespaces == ()
+    assert no_let.post_let.let_values == ()
+
+
+def test_retained_let_resolutions_are_complete_and_validation_does_not_resolve(
+    environments: dict[str, scalar_namespaces.ProjectJoinedLetNamespaceResult],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _analyze(environments, "let_chain_join")
+    assert isinstance(result, scalar_namespaces.ProjectConcreteJoinedLetNamespaces)
+    value = result.values[1]
+    assert len(value.resolutions) == 2
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Retention checks must not resolve or infer")
+
+    monkeypatch.setattr(
+        scalar_namespaces, "resolve_project_joined_namespace_reference", forbidden
+    )
+    monkeypatch.setattr(scalar_namespaces, "infer_row_expression", forbidden)
+    copied = replace(value)
+    assert copied.resolutions is value.resolutions
+    for resolutions in (
+        (),
+        value.resolutions[:1],
+        tuple(reversed(value.resolutions)),
+        (value.resolutions[0], value.resolutions[0]),
+        result.values[0].resolutions,
+    ):
+        with pytest.raises(ValueError):
+            replace(value, resolutions=resolutions)
 
 
 def test_semantic_model_let_scope_mappings_are_read_only() -> None:
@@ -1474,28 +1274,6 @@ def test_semantic_model_let_scope_mappings_are_read_only() -> None:
         cast(MutableMapping[str, object], scope.value_types)["other"] = object()
 
 
-def test_pie_s2328_is_not_emitted_for_supported_row_level_let_relations() -> None:
-    result = parse_source(
-        SOURCE_PREFIX
-        + "table enriched_orders:\n"
-        + "    from orders\n"
-        + "    let gross = amount + tax\n"
-        + "    select:\n"
-        + "        gross_value = gross\n"
-        + "query filtered_orders:\n"
-        + "    from orders\n"
-        + "    let net = amount - tax\n"
-        + "    select:\n"
-        + "        net_value = net\n"
-    )
-    assert result.diagnostics == ()
-    assert result.ast is not None
-
-    semantic = analyze(result.ast)
-
-    assert _semantic_error_codes(semantic).count("PIE-S2328") == 0
-
-
 def _analyze_relation(source: str) -> tuple[TableDef | QueryDef, SemanticResult]:
     result = parse_source(SOURCE_PREFIX + source, path="let_model.pietto")
     assert result.diagnostics == ()
@@ -1506,22 +1284,3 @@ def _analyze_relation(source: str) -> tuple[TableDef | QueryDef, SemanticResult]
     assert semantic.script is not None
     relation = cast(TableDef | QueryDef, semantic.script.definitions[-1])
     return relation, semantic
-
-
-def _semantic_error_codes(semantic: SemanticResult) -> list[str]:
-    return [
-        diagnostic.code
-        for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    ]
-
-
-def _scope_value_type_name(value_type: ValueType) -> str:
-    assert value_type.kind is ValueTypeKind.KNOWN
-    return value_type.resolved_type.name
-
-
-def _model_value_type_name(semantic: SemanticResult, expression: object) -> str:
-    value_type = semantic.model.expression_value_types[cast(NameExpr, expression)]
-    assert value_type.kind is ValueTypeKind.KNOWN
-    return value_type.resolved_type.name

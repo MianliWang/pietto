@@ -2,230 +2,149 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import cast
 
 import pytest
 
-import pietto.cli as cli
-from pietto._project.check import check_project_parse_only
-from pietto._project.json_v2 import project_check_result_to_json_dict
-from pietto._project.model import (
-    ProjectParseCheckResult,
-    ProjectSemanticResult,
-    build_empty_project_semantic_result,
+import _pietto_cli_public as cli
+
+CONFIG = 'schema_version = 1\n\n[sources]\ninclude = ["*.pietto"]\nexclude = []\n'
+MODELS = (
+    "shape User:\n"
+    "    id: Int\n"
+    "    email: Text | None\n"
+    "    score: Int\n"
+    'source users: User = postgres.table("users")\n'
+    "table projected:\n"
+    "    from users\n"
+    "    select:\n"
 )
-from pietto.ast_nodes import QueryDef, TableDef
-from pietto.errors import Severity
 
 
-def test_unknown_bare_field_emits_pie_s2102_and_unknown_schema(
-    tmp_path: Path,
+def _check(tmp_path: Path, files: dict[str, str], *options: str) -> cli.Run:
+    root = cli.project(tmp_path, files, CONFIG)
+    return cli.run("check", "--project", root, *options)
+
+
+def _diagnostics(tmp_path: Path, files: dict[str, str]) -> list[dict]:
+    document = _check(tmp_path, files, "--format", "json").json
+    return document["diagnostics"]
+
+
+@pytest.mark.parametrize(
+    ("select_body", "message", "column"),
+    [
+        ("missing", "Unknown field: missing", 9),
+        ("users.missing", "Unknown field: users.missing", 9),
+        ("alias = missing", "Unknown field: missing", 17),
+        ("alias = users.missing", "Unknown field: users.missing", 17),
+        ("orders.id", "Unknown field: orders.id", 9),
+        ("alias = orders.id", "Unknown field: orders.id", 17),
+        ("db.users.id", "Unknown field: db.users.id", 9),
+        ("alias = db.users.id", "Unknown field: db.users.id", 17),
+    ],
+    ids=[
+        "bare",
+        "qualified",
+        "renamed-bare",
+        "renamed-qualified",
+        "wrong-qualifier",
+        "wrong-qualifier-renamed",
+        "multi-part",
+        "multi-part-renamed",
+    ],
+)
+def test_unknown_direct_field_emits_pie_s2102(
+    tmp_path: Path, select_body: str, message: str, column: int
 ) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project_with_select(tmp_path, "        missing\n")
+    diagnostics = _diagnostics(
+        tmp_path, {"models.pietto": MODELS + f"        {select_body}\n"}
     )
 
-    _assert_unknown_direct_field(
-        parse_result,
-        semantic_result,
-        expected_message="Unknown field: missing",
+    assert [
+        (
+            d["code"],
+            d["severity"],
+            d["message"],
+            d["location"]["path"],
+            d["location"]["line"],
+            d["location"]["column"],
+        )
+        for d in diagnostics
+    ] == [("PIE-S2102", "error", message, "models.pietto", 9, column)]
+
+
+def test_duplicate_output_reports_pie_s2305_without_pie_s2102(tmp_path: Path) -> None:
+    diagnostics = _diagnostics(
+        tmp_path, {"models.pietto": MODELS + "        id\n        id = users.id\n"}
     )
 
+    assert [(d["code"], d["message"], d["location"]["line"]) for d in diagnostics] == [
+        ("PIE-S2305", "Duplicate projection field: id", 10)
+    ]
 
-def test_unknown_qualified_field_emits_pie_s2102_with_full_dotted_name(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project_with_select(tmp_path, "        users.missing\n")
+
+def test_computed_alias_reports_its_unknown_field_once(tmp_path: Path) -> None:
+    diagnostics = _diagnostics(
+        tmp_path, {"models.pietto": MODELS + "        total = missing + 1\n"}
     )
 
-    _assert_unknown_direct_field(
-        parse_result,
-        semantic_result,
-        expected_message="Unknown field: users.missing",
-    )
-
-
-def test_unknown_renamed_bare_field_uses_expression_name_not_alias(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project_with_select(tmp_path, "        alias = missing\n")
-    )
-
-    _assert_unknown_direct_field(
-        parse_result,
-        semantic_result,
-        expected_message="Unknown field: missing",
-        expected_column=17,
-    )
-
-
-def test_unknown_renamed_qualified_field_uses_expression_text(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project_with_select(tmp_path, "        alias = users.missing\n")
-    )
-
-    _assert_unknown_direct_field(
-        parse_result,
-        semantic_result,
-        expected_message="Unknown field: users.missing",
-        expected_column=17,
-    )
-
-
-def test_wrong_qualifier_emits_pie_s2102_for_full_dotted_name(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project_with_select(tmp_path, "        orders.id\n")
-    )
-
-    _assert_unknown_direct_field(
-        parse_result,
-        semantic_result,
-        expected_message="Unknown field: orders.id",
-    )
-
-
-def test_wrong_qualifier_in_rename_emits_pie_s2102_for_expression(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project_with_select(tmp_path, "        alias = orders.id\n")
-    )
-
-    _assert_unknown_direct_field(
-        parse_result,
-        semantic_result,
-        expected_message="Unknown field: orders.id",
-        expected_column=17,
-    )
-
-
-def test_multi_part_dotted_projection_emits_pie_s2102(tmp_path: Path) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project_with_select(tmp_path, "        db.users.id\n")
-    )
-
-    _assert_unknown_direct_field(
-        parse_result,
-        semantic_result,
-        expected_message="Unknown field: db.users.id",
-    )
-
-
-def test_multi_part_dotted_rename_emits_pie_s2102(tmp_path: Path) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project_with_select(tmp_path, "        alias = db.users.id\n")
-    )
-
-    _assert_unknown_direct_field(
-        parse_result,
-        semantic_result,
-        expected_message="Unknown field: db.users.id",
-        expected_column=17,
-    )
-
-
-def test_duplicate_output_remains_unknown_schema_without_pie_s2305_or_pie_s2102(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project_with_select(tmp_path, "        id\n        id = users.id\n")
-    )
-
-    assert semantic_result.ok
-    assert semantic_result.model is not None
-    table = _derived_definition(parse_result, "projected")
-    relation_schema = semantic_result.model.relation_row_schemas[table]
-    assert relation_schema.is_unknown is True
-    assert relation_schema.fields == {}
-    assert _diagnostic_codes(semantic_result).isdisjoint({"PIE-S2102", "PIE-S2305"})
-
-
-def test_computed_alias_remains_deferred_without_direct_field_diagnostics(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project_with_select(tmp_path, "        total = missing + 1\n")
-    )
-
-    assert semantic_result.ok
-    assert semantic_result.diagnostics == ()
-    assert semantic_result.model is not None
-    table = _derived_definition(parse_result, "projected")
-    assert table not in semantic_result.model.relation_row_schemas
+    assert [
+        (d["code"], d["message"], d["location"]["line"], d["location"]["column"])
+        for d in diagnostics
+    ] == [("PIE-S2102", "Unknown field: missing", 9, 17)]
 
 
 def test_phase48_table_to_query_unknown_field_emits_pie_s2102(
     tmp_path: Path,
 ) -> None:
-    root = _project_root(tmp_path, include=("*.pietto",))
-    _write(
-        root,
-        "models.pietto",
-        "shape User:\n"
-        "    id: Int\n"
-        'source users: User = postgres.table("users")\n'
-        "table staged:\n"
-        "    from users\n"
-        "    select:\n"
-        "        id\n"
-        "query exported:\n"
-        "    from staged\n"
-        "    select:\n"
-        "        missing\n",
+    diagnostics = _diagnostics(
+        tmp_path,
+        {
+            "models.pietto": "shape User:\n"
+            "    id: Int\n"
+            'source users: User = postgres.table("users")\n'
+            "table staged:\n"
+            "    from users\n"
+            "    select:\n"
+            "        id\n"
+            "query exported:\n"
+            "    from staged\n"
+            "    select:\n"
+            "        missing\n"
+        },
     )
 
-    parse_result, semantic_result = _project_semantic_result(root)
-
-    assert not semantic_result.ok
-    assert semantic_result.model is not None
-    staged = _derived_definition(parse_result, "staged")
-    exported = _derived_definition(parse_result, "exported")
-    assert tuple(semantic_result.model.relation_row_schemas) == (staged, exported)
-    relation_schema = semantic_result.model.relation_row_schemas[exported]
-    assert relation_schema.is_unknown is True
-    assert relation_schema.fields == {}
-    assert [
-        (diagnostic.code, diagnostic.message)
-        for diagnostic in semantic_result.diagnostics
-    ] == [("PIE-S2102", "Unknown field: missing")]
+    assert [(d["code"], d["message"]) for d in diagnostics] == [
+        ("PIE-S2102", "Unknown field: missing")
+    ]
 
 
 def test_direct_field_diagnostics_are_ordered_by_file_definition_and_select_item(
     tmp_path: Path,
 ) -> None:
-    root = _project_root(tmp_path, include=("*.pietto",))
-    _write(
-        root,
-        "a_first.pietto",
-        "shape User:\n"
-        "    id: Int\n"
-        'source users: User = postgres.table("users")\n'
-        "table first:\n"
-        "    from users\n"
-        "    select:\n"
-        "        first_missing\n"
-        "        users.second_missing\n"
-        "table second:\n"
-        "    from users\n"
-        "    select:\n"
-        "        second_table_missing\n",
-    )
-    _write(
-        root,
-        "b_third.pietto",
-        "table third:\n    from users\n    select:\n        third_missing\n",
+    diagnostics = _diagnostics(
+        tmp_path,
+        {
+            "a_first.pietto": "shape User:\n"
+            "    id: Int\n"
+            'source users: User = postgres.table("users")\n'
+            "table first:\n"
+            "    from users\n"
+            "    select:\n"
+            "        first_missing\n"
+            "        users.second_missing\n"
+            "table second:\n"
+            "    from users\n"
+            "    select:\n"
+            "        second_table_missing\n",
+            "b_third.pietto": "table third:\n"
+            "    from users\n"
+            "    select:\n"
+            "        third_missing\n",
+        },
     )
 
-    _, semantic_result = _project_semantic_result(root)
-
-    assert not semantic_result.ok
-    assert _diagnostic_messages(semantic_result) == [
+    assert [d["message"] for d in diagnostics] == [
         "Unknown field: first_missing",
         "Unknown field: users.second_missing",
         "Unknown field: second_table_missing",
@@ -236,23 +155,21 @@ def test_direct_field_diagnostics_are_ordered_by_file_definition_and_select_item
 def test_project_json_v2_receives_unknown_field_diagnostics_without_private_fact_leakage(
     tmp_path: Path,
 ) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project_with_select(tmp_path, "        users.missing\n")
+    run = _check(
+        tmp_path,
+        {"models.pietto": MODELS + "        users.missing\n"},
+        "--format",
+        "json",
     )
-    document = project_check_result_to_json_dict(
-        parse_result,
-        semantic_diagnostics=semantic_result.diagnostics,
-    )
-    serialized = json.dumps(document)
+    document = run.json
 
-    assert semantic_result.model is not None
-    assert semantic_result.model.relation_row_schemas
     assert document["ok"] is False
-    diagnostics = cast(list[dict[str, object]], document["diagnostics"])
+    diagnostics = document["diagnostics"]
     assert [(item["code"], item["message"]) for item in diagnostics] == [
         ("PIE-S2102", "Unknown field: users.missing")
     ]
     assert diagnostics[0]["related_locations"] == []
+    serialized = json.dumps(document)
     for private_fact in (
         "relation_row_schemas",
         "source_row_schemas",
@@ -266,124 +183,12 @@ def test_project_json_v2_receives_unknown_field_diagnostics_without_private_fact
 
 def test_project_text_check_reports_unknown_direct_field_diagnostic_through_existing_flow(
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    root = _project_root(tmp_path, include=("*.pietto",))
-    _write(
-        root,
-        "text.pietto",
-        "shape User:\n"
-        "    id: Int\n"
-        "    email: Text | None\n"
-        "    score: Int\n"
-        'source users: User = postgres.table("users")\n'
-        "table projected:\n"
-        "    from users\n"
-        "    select:\n"
-        "        missing\n",
-    )
+    run = _check(tmp_path, {"text.pietto": MODELS + "        missing\n"})
 
-    assert cli.main(["check", "--project", str(root)]) == 1
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "text.pietto" in captured.err
-    assert "PIE-S2102 error" in captured.err
-    assert "Unknown field: missing" in captured.err
-
-
-def _assert_unknown_direct_field(
-    parse_result: ProjectParseCheckResult,
-    semantic_result: ProjectSemanticResult,
-    *,
-    expected_message: str,
-    expected_column: int = 9,
-) -> None:
-    assert not semantic_result.ok
-    assert semantic_result.model is not None
-    table = _derived_definition(parse_result, "projected")
-    relation_schema = semantic_result.model.relation_row_schemas[table]
-    assert relation_schema.is_unknown is True
-    assert relation_schema.fields == {}
-    assert [
-        (diagnostic.code, diagnostic.severity, diagnostic.message)
-        for diagnostic in semantic_result.diagnostics
-    ] == [("PIE-S2102", Severity.ERROR, expected_message)]
-    location = semantic_result.diagnostics[0].location
-    assert location.path == "models.pietto"
-    assert location.line == 9
-    assert location.column == expected_column
-
-
-def _project_semantic_result(
-    root: Path,
-) -> tuple[ProjectParseCheckResult, ProjectSemanticResult]:
-    parse_result = check_project_parse_only(root)
-    assert parse_result.ok
-    return parse_result, build_empty_project_semantic_result(parse_result)
-
-
-def _project_with_select(tmp_path: Path, select_body: str) -> Path:
-    root = _project_root(tmp_path, include=("*.pietto",))
-    _write(
-        root,
-        "models.pietto",
-        "shape User:\n"
-        "    id: Int\n"
-        "    email: Text | None\n"
-        "    score: Int\n"
-        'source users: User = postgres.table("users")\n'
-        "table projected:\n"
-        "    from users\n"
-        "    select:\n"
-        f"{select_body}",
-    )
-    return root
-
-
-def _derived_definition(
-    parse_result: ProjectParseCheckResult,
-    name: str,
-) -> TableDef | QueryDef:
-    for parsed_input in parse_result.parsed_inputs:
-        for definition in parsed_input.script.definitions:
-            if isinstance(definition, (TableDef, QueryDef)) and definition.name == name:
-                return definition
-    raise AssertionError(f"Derived relation not found: {name}")
-
-
-def _diagnostic_codes(semantic_result: ProjectSemanticResult) -> set[str]:
-    return {diagnostic.code for diagnostic in semantic_result.diagnostics}
-
-
-def _diagnostic_messages(semantic_result: ProjectSemanticResult) -> list[str]:
-    return [diagnostic.message for diagnostic in semantic_result.diagnostics]
-
-
-def _project_root(
-    tmp_path: Path,
-    *,
-    include: tuple[str, ...],
-    exclude: tuple[str, ...] = (),
-) -> Path:
-    root = tmp_path / "project"
-    root.mkdir(parents=True)
-    config_text = (
-        "schema_version = 1\n\n"
-        "[sources]\n"
-        f"include = {_toml_array(include)}\n"
-        f"exclude = {_toml_array(exclude)}\n"
-    )
-    (root / "pietto.toml").write_text(config_text, encoding="utf-8")
-    return root
-
-
-def _toml_array(values: tuple[str, ...]) -> str:
-    return "[" + ", ".join(json.dumps(value) for value in values) + "]"
-
-
-def _write(root: Path, relative_path: str, source: str) -> Path:
-    path = root / relative_path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(source, encoding="utf-8")
-    return path
+    assert run.code == 1
+    assert run.out == b""
+    err = run.err.decode("utf-8")
+    assert "text.pietto" in err
+    assert "PIE-S2102 error" in err
+    assert "Unknown field: missing" in err

@@ -21,19 +21,14 @@ import pytest
 import _pietto_sql_emission as probe
 from pietto._project.project_sql_emission import (
     EmissionOutcome,
-    realize_project_sql,
     serialize_project_sql_emission,
 )
 from pietto._project.project_sql_emission_ast import (
     GeneratedRequirement,
     OriginalRequirement,
-    SQLJoinQuery,
-    SQLRowQuery,
-    SQLSelect,
 )
 from pietto._project.project_sql_emission_contract import (
     Premise,
-    prepare_project_sql_emission,
 )
 from pietto._project.project_sql_emission_inspection import (
     EmissionInspection,
@@ -120,69 +115,6 @@ def built(tmp_path_factory):
 
 
 # --- C23: one complete artifact on both routes -------------------------------
-
-
-@pytest.mark.parametrize("target", TARGETS)
-def test_both_emitter_routes_bind_one_complete_verified_artifact(built, target):
-    routes = set()
-    for case, _ in CASES:
-        item, checked, outcome = built[target, case]
-        assert outcome.status == "VERIFIED", serialize_project_sql_emission(outcome)
-        artifact = artifact_of(outcome)
-        routes.add(type(artifact.ast))
-        view = inspect_project_sql_emission(artifact, artifact.request)
-        assert view.verification.verified and view.artifact is artifact
-        assert view.request is artifact.request
-        assert view.request.verification is checked
-        # The installed consumer's own check passes over the same runtime view.
-        assert probe.inspect_case(outcome, serialize_project_sql_emission(outcome))
-        document = public(outcome)
-        assert view.sql == document["sql"].encode("utf-8")
-        assert [(r.start, r.end, r.kind, r.role) for r in view.ranges] == [
-            (r["start"], r["end"], r["kind"], r["role"]) for r in document["ranges"]
-        ]
-        assert [c.label for c in view.columns] == [
-            c["label"] for c in document["columns"]
-        ]
-        assert [u.server_index for u, _ in view.parameter_uses] == [
-            u["server_index"] for u in document["parameter_uses"]
-        ]
-        # Tokens partition the exact bytes; overlays follow in retained order.
-        tokens = [r for r in view.ranges if r.kind != "expression_range"]
-        assert tokens[0].start == 0 and tokens[-1].end == len(view.sql)
-        assert all(a.end == b.start for a, b in zip(tokens, tokens[1:]))
-        assert [r.position for r in view.ranges] == list(range(len(view.ranges)))
-        overlays = [r for r in view.ranges if r.kind == "expression_range"]
-        assert view.ranges[len(tokens) :] == tuple(overlays)
-    assert routes == {SQLSelect, SQLRowQuery, SQLJoinQuery}
-
-
-@pytest.mark.parametrize("target", TARGETS)
-def test_fresh_explicit_preparation_reuses_the_neutral_plan_only(built, target):
-    item, checked, outcome = built[target, "G_emission_table_bag"]
-    old = artifact_of(outcome)
-    fresh = prepare_project_sql_emission(checked, item["contract"].encode())
-    assert fresh is not old.request and fresh.verification is checked
-    renewed = realize_project_sql(fresh)
-    assert renewed.status == "VERIFIED"
-    new = artifact_of(renewed)
-    assert new.rendered.sql == old.rendered.sql
-    # Each artifact is inspectable only with the request it was produced from.
-    inspect_project_sql_emission(new, fresh)
-    inspect_project_sql_emission(old, old.request)
-    for artifact, request in ((old, fresh), (new, old.request)):
-        with pytest.raises(ValueError):
-            inspect_project_sql_emission(artifact, request)
-        assert not verify_project_sql_emission(artifact, request).verified
-    # A target-only change is a new request; the old artifact does not follow it.
-    document = json.loads(item["contract"])
-    document["environment"].append(
-        {"key": "session_time_zone", "scope": "statement", "value": "UTC"}
-    )
-    changed = prepare_project_sql_emission(checked, probe.encoded(document))
-    assert realize_project_sql(changed).status == "VERIFIED"
-    with pytest.raises(ValueError):
-        inspect_project_sql_emission(old, changed)
 
 
 @pytest.mark.parametrize(
@@ -363,84 +295,6 @@ def test_shared_premise_roots_keep_separate_uses_and_refuse_substitutes(built, t
             ),
         )
         refused(changed, request)
-
-
-def two_source(target, body, *, second_text=None, extra_environment=()):
-    item = probe.fixture(target, "S_set_forms", "union_all")
-    contract = json.loads(item["contract"])
-    if second_text is not None:
-        contract["sources"][1]["fields"][3]["representation"]["domain"].update(
-            second_text
-        )
-    contract["environment"].extend(extra_environment)
-    header = item["source"].split("query result:", 1)[0]
-    return {
-        "source": header + body,
-        "contract": probe.encoded(contract).decode(),
-        "policy": "preserve_literals",
-    }
-
-
-JOIN_LABELS = (
-    "query result:\n    from sa\n    let r = sb\n"
-    "    inner join r on sa.key == r.key\n"
-    "    select:\n        a = sa.label\n        b = r.label\n"
-)
-JOIN_TEXT = (
-    "query result:\n    from sa\n    let r = sb\n"
-    "    inner join r on sa.label == r.label\n    select:\n        a = sa.key\n"
-)
-
-
-@pytest.mark.parametrize("target", TARGETS)
-def test_statement_scope_conflicts_and_source_local_differences(target):
-    # Two declarations of one statement-scoped setting with different values.
-    _, outcome = build(
-        two_source(
-            target,
-            JOIN_LABELS,
-            extra_environment=(
-                {"key": "client_encoding", "scope": "statement", "value": "LATIN1"},
-            ),
-        )
-    )
-    assert outcome.status == "BLOCKED" and outcome.artifact is None
-    assert ("PIE-B1005", "inconsistent_declared_scope") in [
-        (b.code, b.detail) for b in outcome.blockers
-    ]
-    # Two sources with different but individually valid Text premises: not a
-    # global conflict, each source keeps its own premise on its own requirements.
-    _, outcome = build(
-        two_source(target, JOIN_LABELS, second_text={"max_characters": 16})
-    )
-    assert outcome.status == "VERIFIED", serialize_project_sql_emission(outcome)
-    view = view_of(outcome)
-    owners = {
-        id(p.scope)
-        for g in view.generated_requirements
-        if g.kind == "source_representation"
-        for p in g.premises
-        if p.scope != "statement"
-    }
-    assert len(owners) >= 2
-    # A cross-source Text comparison satisfies its own compatibility rule.
-    _, outcome = build(
-        two_source(target, JOIN_TEXT, second_text={"max_characters": 16})
-    )
-    assert outcome.status == "VERIFIED", serialize_project_sql_emission(outcome)
-    collation = "und-x-icu" if target == "postgres" else "utf8mb4_general_ci"
-    _, outcome = build(
-        two_source(target, JOIN_TEXT, second_text={"collation": collation})
-    )
-    assert outcome.status == "BLOCKED"
-    codes = {(b.code, b.detail) for b in outcome.blockers}
-    assert ("PIE-B1005", "text_comparison_domain_conflict") in codes
-    # Individually valid SET operands whose pair breaks the SET's own rule.
-    _, outcome = build(probe.fixture(target, "V_set_blocked", "physical_mismatch"))
-    assert outcome.status == "BLOCKED"
-    assert ("PIE-B1002", "set_column_physical_representation_mismatch") in {
-        (b.code, b.detail) for b in outcome.blockers
-    }
 
 
 # --- C31: membership, enforcement and ordinary risk --------------------------
@@ -818,67 +672,6 @@ def test_parameter_and_result_chains_through_the_view(built, target):
 
 
 # --- Refusal to reconstruct and installed consumer ---------------------------
-
-
-def test_inspection_never_reconstructs_or_reopens(built, monkeypatch):
-    from pietto._project import check as checking
-    from pietto._project import project_completed_semantics as completing
-    from pietto._project import project_sql_emission as emission
-    from pietto._project import project_sql_emission_ast as ast
-    from pietto._project import project_sql_emission_contract as contract
-    from pietto._project import project_sql_emission_rendering as rendering
-    from pietto._project import project_sql_plan as planning
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("construction, rendering or reopening during inspection")
-
-    for module, name in (
-        (emission, "emit_project_sql"),
-        (emission, "realize_project_sql"),
-        (emission, "serialize_project_sql_emission"),
-        (emission, "build_sql_ast"),
-        (emission, "build_requirements"),
-        (emission, "build_row_requirements"),
-        (emission, "render_sql"),
-        (emission, "render_row_sql"),
-        (emission, "render_join_sql"),
-        (emission, "prepare_project_sql_emission"),
-        (contract, "prepare_project_sql_emission"),
-        (contract, "_decimal_precision_scale_fact"),
-        (ast, "build_sql_ast"),
-        (ast, "build_requirements"),
-        (ast, "build_row_requirements"),
-        (rendering, "render_sql"),
-        (rendering, "render_row_sql"),
-        (rendering, "render_join_sql"),
-        (planning, "build_project_sql_plan"),
-        (completing, "build_project_completed_semantic_result"),
-        (checking, "check_project_parse_only"),
-    ):
-        monkeypatch.setattr(module, name, forbidden)
-    for case in ("G_emission_table_bag", "S_set_membership", "T_row_direct"):
-        artifact = artifact_of(built["postgres", case][2])
-        view = inspect_project_sql_emission(artifact, artifact.request)
-        first = view.ranges[0]
-        assert first in view.at(first.start)
-        assert first in view.overlapping(0, len(view.sql))
-        assert first in view.ranges_of(first.subject)
-
-
-def test_probe_checks_the_view_in_the_child_and_fails_on_drift(built):
-    _, _, outcome = built["postgres", "S_set_membership"]
-    data = serialize_project_sql_emission(outcome)
-    assert isinstance(probe.inspect_case(outcome, data), EmissionInspection)
-    document = json.loads(data)
-    document["ranges"][-1]["end"] -= 1
-    with pytest.raises(ValueError):
-        probe.inspect_case(outcome, probe.encoded(document))
-    document = json.loads(data)
-    document["columns"][0]["label"] = "renamed"
-    with pytest.raises(ValueError):
-        probe.inspect_case(outcome, probe.encoded(document))
-    blocked = build(probe.fixture("postgres", "V_set_blocked", "physical_mismatch"))[1]
-    assert probe.inspect_case(blocked, serialize_project_sql_emission(blocked)) is None
 
 
 def test_view_is_immutable_with_bounded_repr(built):

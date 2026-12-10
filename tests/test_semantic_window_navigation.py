@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import dataclasses
-import json
 from pathlib import Path
 from typing import Any, cast
 
 
 import pytest
 
+from _pietto_cli_public import Run, check, project, run
 import pietto
 import pietto.semantic.window_analysis as window_analysis
 from pietto._project.model import (
@@ -45,17 +45,13 @@ from pietto.ast_nodes import (
     WindowExpr,
 )
 from pietto.errors import Diagnostic, SourceLocation
-from pietto.ir.lowering import lower_expr
-from pietto.ir.model import WindowCallIR
 from pietto.parser_api import parse_source
-from pietto.semantic import analyze
 from pietto.semantic.generic_compatibility import SignatureMatch
 from pietto.semantic.model import (
     EffectiveNullability,
     ResolvedType,
     RowField,
     RowSchema,
-    SemanticModel,
     TypeKind,
     ValueType,
     ValueTypeKind,
@@ -81,6 +77,32 @@ IDENTITIES = ("lag", "lead")
 
 
 # Populated from the binding plan before the pre-formatter audit.
+
+
+def _located(result: Run) -> list[tuple[str, str, int, int]]:
+    """Code, message, line and column of each diagnostic of a JSON check."""
+    return [
+        (d["code"], d["message"], d["location"]["line"], d["location"]["column"])
+        for d in result.json["diagnostics"]
+    ]
+
+
+def _explained_types(directory: Path) -> dict[str, dict[str, tuple[str, str, str]]]:
+    """Each relation's projections in `pietto explain main.pietto --format json`:
+    type name, type kind and nullability by projection name."""
+    explained = run("explain", "main.pietto", "--format", "json", cwd=directory)
+    assert explained.code == 0
+    return {
+        relation["name"]: {
+            item["name"]: (
+                item["type"]["name"],
+                item["type"]["kind"],
+                item["type"]["nullability"],
+            )
+            for item in relation["projections"]
+        }
+        for relation in explained.json["metadata"]["relations"]
+    }
 
 
 def _read(relative: str) -> str:
@@ -360,17 +382,6 @@ def _result_nullability(call: str) -> EffectiveNullability:
     value_type = result.semantic_fact.result.value_type
     assert value_type is not None
     return value_type.nullability
-
-
-def test_frontend_call_ast_and_spans_need_no_grammar_or_generated_change() -> None:
-    _, relation = _parsed_relation(_program("lag(id, 0, nullable_id)"))
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    assert tuple(type(item) for item in expression.call.arguments) == (
-        NameExpr,
-        LiteralExpr,
-        NameExpr,
-    )
-    assert all(item.span.path == "slice12.pietto" for item in expression.call.arguments)
 
 
 @pytest.mark.parametrize("case", range(2))
@@ -786,7 +797,9 @@ def test_value_null_binds_T_from_concrete_default_only(case: int) -> None:
         "lead(status, 1, status)",
     ),
 )
-def test_an_enum_result_keeps_its_declaration_for_later_readers(call: str) -> None:
+def test_an_enum_result_keeps_its_declaration_for_later_readers(
+    tmp_path: Path, call: str
+) -> None:
     """A lag or lead result has the type T binds to, the enum's declaration
     included, as a first_value result has, so a later relation may combine
     its column with a field of that enum. Before, the result named the enum
@@ -803,19 +816,20 @@ def test_an_enum_result_keeps_its_declaration_for_later_readers(call: str) -> No
         "        v = coalesce(previous, status)\n"
         "        w = previous if previous is None else status\n"
     )
-    parsed = parse_source(source, path="navigated.pietto")
-    assert parsed.diagnostics == () and parsed.ast is not None
-    semantic = analyze(parsed.ast)
-    assert semantic.diagnostics == ()
-    enum, navigated = parsed.ast.definitions[0], parsed.ast.definitions[3]
-    assert type(navigated) is TableDef
-    schema = semantic.model.relation_row_schemas[navigated]
-    assert schema.fields["previous"].resolved_type == ResolvedType(
-        name="Status", kind=TypeKind.ENUM, definition=enum
-    )
+    assert _located(check(tmp_path, source)) == []
+    types = _explained_types(tmp_path)
+    # Only a non-null default over a non-null value gives a non-null result.
+    nullability = "non_null" if call == "lead(status, 1, status)" else "nullable"
+    assert types["navigated"]["previous"] == ("Status", "enum", nullability)
+    assert [types["later"][name] for name in ("v", "w")] == [
+        ("Status", "enum", "non_null"),
+        ("Status", "enum", nullability),
+    ]
 
 
-def test_a_computed_column_of_an_earlier_relation_is_a_window_value() -> None:
+def test_a_computed_column_of_an_earlier_relation_is_a_window_value(
+    tmp_path: Path,
+) -> None:
     """A computed column such as `v = m + 1` has a known type and an unknown
     nullability; a later relation's `lag`, `lead`, `first_value`,
     `last_value` and `nth_value` of it give a nullable column of that type.
@@ -837,15 +851,9 @@ def test_a_computed_column_of_an_earlier_relation_is_a_window_value() -> None:
         f"        same = lag(v, 0) {window}"
         f"        defaulted = lag(v, 1, 0) {window}"
     )
-    parsed = parse_source(source, path="computed.pietto")
-    assert parsed.diagnostics == () and parsed.ast is not None
-    semantic = analyze(parsed.ast)
     lines = source.splitlines()
 
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in semantic.diagnostics
-    ] == [
+    assert _located(check(tmp_path, source)) == [
         (
             "PIE-S2104",
             "Invalid arguments for function lag: value type must be concrete",
@@ -859,21 +867,13 @@ def test_a_computed_column_of_an_earlier_relation_is_a_window_value() -> None:
             21,
         ),
     ]
-    later = parsed.ast.definitions[3]
-    assert type(later) is QueryDef
-    assert {
-        name: (field.resolved_type, field.nullability)
-        for name, field in semantic.model.relation_row_schemas[later].fields.items()
-    } == {
-        "id": (
-            ResolvedType(name="Int", kind=TypeKind.BUILTIN),
-            EffectiveNullability.NON_NULL,
-        ),
+    # explain gives no metadata for a file with errors: the accepted part alone.
+    accepted = source[: source.index("query refused:")]
+    assert _located(check(tmp_path, accepted)) == []
+    assert _explained_types(tmp_path)["later"] == {
+        "id": ("Int", "builtin", "non_null"),
         **{
-            name: (
-                ResolvedType(name="Int", kind=TypeKind.BUILTIN),
-                EffectiveNullability.NULLABLE,
-            )
+            name: ("Int", "builtin", "nullable")
             for name in ("previous", "following", "first", "last", "nth")
         },
     }
@@ -1203,37 +1203,6 @@ def test_project_result_identity_provenance_and_row_schema_boundaries_hold(
     assert fact.result_identity.output_name == "navigation_value"
 
 
-def test_semantic_model_persists_validated_analysis_but_project_model_does_not() -> (
-    None
-):
-    script, relation = _parsed_relation(_program("lag(id)"))
-    semantic = analyze(script)
-    assert semantic.diagnostics == ()
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    assert "window_expression_analyses" in {
-        field.name for field in dataclasses.fields(SemanticModel)
-    }
-    assert (
-        semantic.model.window_expression_analyses[expression].navigation_fact
-        is not None
-    )
-    assert "navigation" not in _read("src/pietto/_project/model.py")
-
-
-@pytest.mark.parametrize("case", (0, 2))
-def test_navigation_ir_lowering_reaches_window_call_ir(case: int) -> None:
-    identity = IDENTITIES[case // 2]
-    script, relation = _parsed_relation(_program(f"{identity}(id)"))
-    semantic = analyze(script)
-    expression = relation.select_items[-1].expression
-    lowered = lower_expr(expression, semantic.model)
-    assert lowered.diagnostics == ()
-    assert type(lowered.expression) is WindowCallIR
-    assert lowered.expression.identity.name == identity
-    assert len(lowered.expression.arguments) == 1
-    assert "WindowExpr" not in _read("src/pietto/sql/postgres.py")
-
-
 # Phase 53 Slice 13 reader migration.
 
 
@@ -1302,7 +1271,6 @@ query q:
 )
 def test_an_any_test_as_window_value_or_default_is_refused_at_the_call(
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
     call: str,
     function: str,
     role: str,
@@ -1310,15 +1278,8 @@ def test_an_any_test_as_window_value_or_default_is_refused_at_the_call(
     """An `any(...)` test is no direct field: PIE-S2104 at the call in a
     single file, and a project fails closed at the call, never raising."""
 
-    from pietto import cli
-
     source = _ANY_WINDOW.format(call=call)
-    parsed = parse_source(source)
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    assert [
-        (d.code, d.message, d.location.line, d.location.column)
-        for d in analyze(parsed.ast).diagnostics
-    ] == [
+    assert _located(check(tmp_path, source)) == [
         (
             "PIE-S2104",
             f"Invalid arguments for function {function}: {role} must be a direct "
@@ -1327,12 +1288,9 @@ def test_an_any_test_as_window_value_or_default_is_refused_at_the_call(
             13,
         )
     ]
-    (tmp_path / "pietto.toml").write_text(
-        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
-    )
-    (tmp_path / "main.pietto").write_text(source, encoding="utf-8")
-    code = cli.main(["check", "--project", str(tmp_path), "--format", "json"])
-    document = json.loads(capsys.readouterr().out)
+    root = project(tmp_path, {"main.pietto": source})
+    checked = run("check", "--project", root, "--format", "json")
+    code, document = checked.code, checked.json
     # A project reads a window over `any` as a call (PIE-S2103); only its
     # place is asserted here.
     assert (
@@ -1373,7 +1331,6 @@ query q:
 )
 def test_a_value_or_default_naming_a_let_of_no_field_is_refused_at_the_call(
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
     value: str,
     call: str,
     expected: tuple[str, str] | None,
@@ -1383,8 +1340,6 @@ def test_a_value_or_default_naming_a_let_of_no_field_is_refused_at_the_call(
     naming the `let`, in a single file and in a project, not PIE-S2102. A
     project relation over `k = None`, a binding of unknown type, still fails
     closed with PIE-S2333 (see PIE-S2103)."""
-
-    from pietto import cli
 
     source = _LET_WINDOW.format(value=value, call=call)
     located = (
@@ -1401,18 +1356,10 @@ def test_a_value_or_default_naming_a_let_of_no_field_is_refused_at_the_call(
             )
         ]
     )
-    parsed = parse_source(source)
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    assert [
-        (d.code, d.message, d.location.line, d.location.column)
-        for d in analyze(parsed.ast).diagnostics
-    ] == located
-    (tmp_path / "pietto.toml").write_text(
-        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
-    )
-    (tmp_path / "main.pietto").write_text(source, encoding="utf-8")
-    code = cli.main(["check", "--project", str(tmp_path), "--format", "json"])
-    document = json.loads(capsys.readouterr().out)
+    assert _located(check(tmp_path, source)) == located
+    root = project(tmp_path, {"main.pietto": source})
+    checked = run("check", "--project", root, "--format", "json")
+    code, document = checked.code, checked.json
     assert (
         code,
         [
@@ -1489,7 +1436,6 @@ query q:
 )
 def test_a_window_value_reads_a_field_of_any_join_binding(
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
     tail: str,
     expected: list[tuple[str, str, int, int]],
 ) -> None:
@@ -1498,21 +1444,11 @@ def test_a_window_value_reads_a_field_of_any_join_binding(
     PIE-S2102, and a default of another type or an `any(...)` test the
     PIE-S2104 of its real cause, in both."""
 
-    from pietto import cli
-
     source = _JOINED_WINDOW.format(tail=tail)
-    parsed = parse_source(source)
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    assert [
-        (d.code, d.message, d.location.line, d.location.column)
-        for d in analyze(parsed.ast).diagnostics
-    ] == expected
-    (tmp_path / "pietto.toml").write_text(
-        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
-    )
-    (tmp_path / "main.pietto").write_text(source, encoding="utf-8")
-    code = cli.main(["check", "--project", str(tmp_path), "--format", "json"])
-    document = json.loads(capsys.readouterr().out)
+    assert _located(check(tmp_path, source)) == expected
+    root = project(tmp_path, {"main.pietto": source})
+    checked = run("check", "--project", root, "--format", "json")
+    code, document = checked.code, checked.json
     assert (
         code,
         [

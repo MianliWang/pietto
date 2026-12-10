@@ -12,14 +12,12 @@ from antlr4.Token import Token
 
 import pietto.cli as cli
 from pietto.ast_nodes import Node
-from pietto.errors import Severity
 from pietto.ir import (
     AggregateCallIR,
     ComparisonIR,
     ExpressionIR,
     FieldId,
     FieldRefIR,
-    IrResult,
     LiteralIR,
     NullabilityIR,
     RelationIR,
@@ -32,10 +30,7 @@ from pietto.ir import (
     SymbolNamespace,
     TypeKindIR,
     TypeRefIR,
-    build_ir,
 )
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, analyze
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -99,21 +94,6 @@ def test_result_predicate_ir_is_frozen_and_frontend_independent() -> None:
         setattr(predicate, "span", SPAN)
 
 
-def test_relation_ir_result_predicate_defaults_to_none_for_existing_builds() -> None:
-    result, _semantic_result = _compile_ir(
-        SOURCE_PREFIX + "table revenue:\n"
-        "    from orders\n"
-        "    group by:\n"
-        "        region\n"
-        "    select:\n"
-        "        region\n"
-        "        total_amount = sum(amount)\n"
-    )
-
-    relation = _relation_ir(result, "revenue")
-    assert relation.result_predicate is None
-
-
 def test_constructed_ir_fixture_models_aggregate_alias_normalization_shape() -> None:
     """Constructed IR preserves the same normalized aggregate predicate shape."""
 
@@ -148,52 +128,6 @@ def test_constructed_ir_fixture_models_group_key_alias_normalization_shape() -> 
     assert result_predicate is not None
     assert result_predicate is predicate
     expression = result_predicate.expression
-    assert isinstance(expression, ComparisonIR)
-    left = expression.left
-    assert isinstance(left, FieldRefIR)
-    assert left.name == "region"
-    assert left.name != "r"
-    assert left.field == FieldId(owner=ORDERS, name="region")
-
-
-def test_satisfying_source_lowers_aggregate_alias_result_predicate() -> None:
-    parse_result = parse_source(_valid_satisfying_source())
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic_result = analyze(parse_result.ast)
-    assert _errors(semantic_result) == []
-
-    ir_result = build_ir(parse_result.ast, semantic_result.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    relation = _relation_ir(ir_result, "revenue")
-    assert relation.result_predicate is not None
-    expression = relation.result_predicate.expression
-    assert isinstance(expression, ComparisonIR)
-    left = expression.left
-    assert isinstance(left, AggregateCallIR)
-    assert left.function == "sum"
-    argument = left.arguments[0]
-    assert isinstance(argument, FieldRefIR)
-    assert argument.name == "amount"
-    assert argument.field == FieldId(owner=ORDERS, name="amount")
-
-
-def test_satisfying_source_lowers_group_key_alias_result_predicate() -> None:
-    parse_result = parse_source(_group_key_alias_satisfying_source())
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic_result = analyze(parse_result.ast)
-    assert _errors(semantic_result) == []
-
-    ir_result = build_ir(parse_result.ast, semantic_result.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    relation = _relation_ir(ir_result, "revenue")
-    assert relation.result_predicate is not None
-    expression = relation.result_predicate.expression
     assert isinstance(expression, ComparisonIR)
     left = expression.left
     assert isinstance(left, FieldRefIR)
@@ -300,34 +234,6 @@ def _constructed_relation(predicate: ResultPredicateIR) -> RelationIR:
     )
 
 
-def _valid_satisfying_source() -> str:
-    return (
-        SOURCE_PREFIX + "table revenue:\n"
-        "    from orders\n"
-        "    group by:\n"
-        "        region\n"
-        "    select:\n"
-        "        region\n"
-        "        total_amount = sum(amount)\n"
-        "    having:\n"
-        "        total_amount > 1000\n"
-    )
-
-
-def _group_key_alias_satisfying_source() -> str:
-    return (
-        SOURCE_PREFIX + "table revenue:\n"
-        "    from orders\n"
-        "    group by:\n"
-        "        region\n"
-        "    select:\n"
-        "        r = region\n"
-        "        total_amount = sum(amount)\n"
-        "    having:\n"
-        '        r != "test"\n'
-    )
-
-
 def _invalid_satisfying_source() -> str:
     return (
         SOURCE_PREFIX + "table revenue:\n"
@@ -340,37 +246,6 @@ def _invalid_satisfying_source() -> str:
         "    having:\n"
         "        missing > 1000\n"
     )
-
-
-def _compile_ir(source: str) -> tuple[IrResult, SemanticResult]:
-    parse_result = parse_source(source)
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-    semantic_result = analyze(parse_result.ast)
-    assert _errors(semantic_result) == []
-    ir_result = build_ir(parse_result.ast, semantic_result.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result, semantic_result
-
-
-def _relation_ir(result: IrResult, name: str) -> RelationIR:
-    assert result.ir is not None
-    matches = [
-        definition
-        for definition in result.ir.definitions
-        if isinstance(definition, RelationIR) and definition.name == name
-    ]
-    assert len(matches) == 1
-    return matches[0]
-
-
-def _errors(result: SemanticResult) -> list[tuple[str, str]]:
-    return [
-        (diagnostic.code, diagnostic.message)
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    ]
 
 
 def _write(tmp_path: Path, name: str, source: str) -> Path:

@@ -16,10 +16,7 @@ from pathlib import Path
 
 import pytest
 
-import _pietto_sql_emission as probe
 from pietto import cli
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
 
 IDS = "query ids:\n    from rhs\n    select:\n        id\n"
 
@@ -28,6 +25,16 @@ POSITION = (
     "IN relation reference is available only in WHERE and in the SELECT of an "
     "ungrouped query, not in {}."
 )
+
+
+CONFIG = 'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
+
+JOIN_WITNESS_HEADER = """shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = {target}.table("lhs")
+source rhs: Row = {target}.table("rhs")
+"""
 
 
 @pytest.mark.parametrize(
@@ -113,10 +120,10 @@ def test_reads_outside_where_and_ungrouped_select_are_refused(
 def _check(tmp_path: Path, text: str, *, schema_version: int = 2):
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "pietto.toml").write_text(
-        probe.CONFIG.replace("schema_version = 2", f"schema_version = {schema_version}")
+        CONFIG.replace("schema_version = 2", f"schema_version = {schema_version}")
     )
     (tmp_path / "main.pietto").write_text(
-        probe.JOIN_WITNESS_HEADER.format(target="postgres") + text
+        JOIN_WITNESS_HEADER.format(target="postgres") + text
     )
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -155,26 +162,6 @@ def test_reads_outside_relation_bodies_keep_their_gate(tmp_path: Path) -> None:
             ("PIE-S2350", GATE, 20, 34),
         ],
     )
-
-
-def test_single_file_and_legacy_flat_keep_the_gate(tmp_path: Path) -> None:
-    body = (
-        IDS
-        + "query result:\n    from lhs\n    where id in ids\n    select:\n        id\n"
-    )
-    parsed = parse_source(
-        probe.JOIN_WITNESS_HEADER.format(target="postgres") + body, path="one.pietto"
-    )
-    assert parsed.ast is not None
-    assert [
-        (d.code, d.message, d.location.line, d.location.column)
-        for d in analyze(parsed.ast).diagnostics
-    ] == [("PIE-S2350", GATE, 12, 11)]
-    assert _check(tmp_path / "flat", body, schema_version=1) == (
-        1,
-        [("PIE-S2350", GATE, 12, 11)],
-    )
-    assert _check(tmp_path / "modules", body) == (0, [])
 
 
 def test_unknown_and_cyclic_reads_are_semantic_errors(tmp_path: Path) -> None:

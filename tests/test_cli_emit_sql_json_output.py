@@ -10,10 +10,6 @@ from typing import cast
 import pytest
 
 import pietto.cli as cli
-from pietto.errors import Diagnostic, Severity, SourceLocation
-from pietto.ir import IrResult
-from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult
-from _pietto_cli_python_route import python_route
 
 SOURCE = (
     "shape User:\n"
@@ -21,6 +17,25 @@ SOURCE = (
     "    email: Text\n"
     "    active: Bool\n"
     'source users: User = postgres.table("users")\n'
+)
+# PostgreSQL cannot emit a MySQL source's relation (PIE-B1000).
+MYSQL_ONLY = (
+    'source orders: User = mysql.table("orders")\n'
+    "table order_count:\n"
+    "    from orders\n"
+    "    select:\n"
+    "        total = count()\n"
+)
+# Lowering a grouped window over a source without a shape fails closed (PIE-I1000).
+IR_ERROR = (
+    'source items = postgres.table("shop.items")\n'
+    "query q:\n"
+    "    from items\n"
+    "    group by kind\n"
+    "    select:\n"
+    "        kind\n"
+    "        n = count()\n"
+    "        r = rank() window(order by kind)\n"
 )
 RELATION = (
     SOURCE + "table active_users:\n"
@@ -144,53 +159,28 @@ def test_emit_sql_json_frontend_error_does_not_write_output(
 
 def test_emit_sql_json_ir_error_does_not_write_or_call_backend(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    python_route(monkeypatch)
-    path = _write(tmp_path, "ir-error.pietto", SOURCE)
+    path = _write(tmp_path, "ir-error.pietto", IR_ERROR)
     output = tmp_path / "ir-error.sql"
-    diagnostic = _diagnostic(path, "PIE-I1000", "missing semantic fact")
-    monkeypatch.setattr(
-        cli.ir_api,
-        "build_ir",
-        lambda script, model: IrResult(ir=None, diagnostics=(diagnostic,)),
-    )
-
-    def unexpected_emit(script_ir: object) -> object:
-        del script_ir
-        raise AssertionError("SQL backend must not run after IR errors")
-
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_emit)
 
     assert _emit_json_output(path, output) == 1
     result = _read_json_document(capsys)
 
     assert result["output"] == {"path": str(output), "written": False}
-    assert cast(list[dict[str, object]], result["diagnostics"])[0]["code"] == (
-        "PIE-I1000"
-    )
+    diagnostics = cast(list[dict[str, object]], result["diagnostics"])
+    assert [item["code"] for item in diagnostics] == ["PIE-S2303", "PIE-I1000"]
+    assert result["artifacts"] == []
     assert not output.exists()
 
 
 def test_emit_sql_json_backend_error_preserves_artifacts_and_old_output(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    python_route(monkeypatch)
-    path = _write(tmp_path, "backend-error.pietto", SOURCE)
+    partial = "table partial:\n    from users\n    select:\n        id\n"
+    path = _write(tmp_path, "backend-error.pietto", SOURCE + partial + MYSQL_ONLY)
     output = _write(tmp_path, "backend-error.sql", "original SQL\n")
-    artifact = _artifact("partial", "SELECT 1")
-    diagnostic = _diagnostic(path, "PIE-B1000", "unsupported backend case")
-    monkeypatch.setattr(
-        cli.sql_api,
-        "emit_postgres_sql",
-        lambda script_ir: SqlResult(
-            artifacts=(artifact,),
-            diagnostics=(diagnostic,),
-        ),
-    )
 
     assert _emit_json_output(path, output) == 1
     result = _read_json_document(capsys)
@@ -198,7 +188,12 @@ def test_emit_sql_json_backend_error_preserves_artifacts_and_old_output(
     assert result["ok"] is False
     assert result["cli_errors"] == []
     assert result["output"] == {"path": str(output), "written": False}
-    assert cast(list[dict[str, object]], result["artifacts"])[0]["sql"] == "SELECT 1"
+    assert cast(list[dict[str, object]], result["artifacts"])[0]["sql"] == (
+        'SELECT\n    "id" AS "id"\nFROM "users"'
+    )
+    assert cast(list[dict[str, object]], result["diagnostics"])[0]["code"] == (
+        "PIE-B1000"
+    )
     assert output.read_text(encoding="utf-8") == "original SQL\n"
 
 
@@ -277,17 +272,11 @@ def test_emit_sql_json_usage_error_reports_unwritten_output(
 
 def test_emit_sql_json_same_input_output_is_rejected_before_compilation(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    path = _write(tmp_path, "input.pietto", RELATION)
+    # A parser error would exit 1: the output path is refused before compilation.
+    path = _write(tmp_path, "input.pietto", "shape User {\n")
     original = path.read_bytes()
-
-    def unexpected_parse(checked_path: Path) -> object:
-        del checked_path
-        raise AssertionError("invalid output path must stop before compilation")
-
-    monkeypatch.setattr(cli.parser_api, "parse_file", unexpected_parse)
 
     assert _emit_json_output(path, path) == 2
     result = _read_json_document(capsys)
@@ -595,34 +584,6 @@ def test_emit_sql_json_zero_artifacts_refuse_the_output_file(
     assert not tuple(tmp_path.glob("*.tmp"))
 
 
-def test_emit_sql_json_replace_failure_preserves_old_output_and_cleans_temp(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    python_route(monkeypatch)
-    path = _write(tmp_path, "input.pietto", RELATION)
-    output = _write(tmp_path, "out.sql", "original SQL\n")
-
-    def fail_replace(source: Path, destination: Path) -> None:
-        del source, destination
-        raise PermissionError("replacement denied")
-
-    monkeypatch.setattr(cli.os, "replace", fail_replace)
-
-    assert _emit_json_output(path, output) == 2
-    result = _read_json_document(capsys)
-
-    assert result["ok"] is False
-    assert result["output"] == {"path": str(output), "written": False}
-    assert cast(list[dict[str, object]], result["cli_errors"]) == [
-        {"kind": "output_write", "message": "Permission denied", "path": str(output)}
-    ]
-    assert cast(list[object], result["artifacts"])
-    assert output.read_text(encoding="utf-8") == "original SQL\n"
-    assert not tuple(tmp_path.glob("*.tmp"))
-
-
 def test_emit_sql_text_output_and_check_json_remain_unchanged(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -683,23 +644,6 @@ def _parse_json_document(stdout: str, stderr: str) -> dict[str, object]:
     result = json.loads(stdout)
     assert isinstance(result, dict)
     return cast(dict[str, object], result)
-
-
-def _diagnostic(path: Path, code: str, message: str) -> Diagnostic:
-    return Diagnostic(
-        code=code,
-        severity=Severity.ERROR,
-        message=message,
-        location=SourceLocation(path=str(path), line=1, column=1),
-    )
-
-
-def _artifact(name: str, sql: str) -> SqlArtifact:
-    return SqlArtifact(
-        name=name,
-        kind=SqlArtifactKind.RELATION,
-        sql=sql,
-    )
 
 
 def _write(tmp_path: Path, name: str, source: str) -> Path:

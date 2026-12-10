@@ -5,16 +5,8 @@ from pathlib import Path
 import pytest
 
 import pietto.cli as cli
-from pietto.ast_nodes import CallExpr, QueryDef, Script, TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import (
-    EffectiveNullability,
-    SemanticResult,
-    TypeKind,
-    ValueTypeKind,
-    analyze,
-)
+
+from _pietto_semantic_expressions import Analysis, ValueFacts, analysis
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -43,46 +35,47 @@ INT_AMOUNT_PREFIX = (
         "expected_result_type",
     ),
     [
-        ("value = sum(amount + 1)", "Int", EffectiveNullability.UNKNOWN, "Int"),
-        ("value = sum(1 + amount)", "Int", EffectiveNullability.UNKNOWN, "Int"),
-        ("value = sum(amount - 1)", "Int", EffectiveNullability.UNKNOWN, "Int"),
-        ("value = sum(amount * 2)", "Int", EffectiveNullability.UNKNOWN, "Int"),
-        ("value = sum(score + 1)", "Float", EffectiveNullability.UNKNOWN, "Float"),
-        ("value = sum(amount + 1.5)", "Float", EffectiveNullability.UNKNOWN, "Float"),
-        ("value = avg(amount + 1)", "Int", EffectiveNullability.UNKNOWN, "Float"),
-        ("value = avg(score * 2)", "Float", EffectiveNullability.UNKNOWN, "Float"),
-        ("value = avg(score + 1.5)", "Float", EffectiveNullability.UNKNOWN, "Float"),
+        ("value = sum(amount + 1)", "Int", "unknown", "Int"),
+        ("value = sum(1 + amount)", "Int", "unknown", "Int"),
+        ("value = sum(amount - 1)", "Int", "unknown", "Int"),
+        ("value = sum(amount * 2)", "Int", "unknown", "Int"),
+        ("value = sum(score + 1)", "Float", "unknown", "Float"),
+        ("value = sum(amount + 1.5)", "Float", "unknown", "Float"),
+        ("value = avg(amount + 1)", "Int", "unknown", "Float"),
+        ("value = avg(score * 2)", "Float", "unknown", "Float"),
+        ("value = avg(score + 1.5)", "Float", "unknown", "Float"),
     ],
 )
 def test_sum_avg_numeric_literal_expression_arguments_are_semantically_accepted(
     projection: str,
     expected_argument_type: str,
-    expected_argument_nullability: EffectiveNullability,
+    expected_argument_nullability: str,
     expected_result_type: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table aggregate_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
-    relation = _relation(result)
-    expression = _select_expression(relation, 0)
-    assert isinstance(expression, CallExpr)
-    argument = expression.arguments[0]
-    schema = result.model.relation_row_schemas[relation]
-    field = schema.fields["value"]
-    expression_type = result.model.expression_value_types[expression]
-    argument_type = result.model.expression_value_types[argument]
+    schema = result.schema()
+    field = schema["value"]
+    expression_type = result.projection("value")
+    # The argument, read in the same row as a projection of its own.
+    argument = projection.removeprefix("value = ").split("(", 1)[1][:-1]
+    argument_type = analysis(
+        SOURCE_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        value = {argument}\n"
+    ).projection("value")
 
     assert _errors(result) == []
-    _assert_field(field, expected_result_type, EffectiveNullability.NULLABLE)
+    _assert_field(field, expected_result_type, "nullable")
     _assert_value_type(
         expression_type,
         expected_result_type,
-        EffectiveNullability.NULLABLE,
+        "nullable",
     )
     _assert_value_type(
         argument_type,
@@ -92,64 +85,55 @@ def test_sum_avg_numeric_literal_expression_arguments_are_semantically_accepted(
 
 
 def test_qualified_field_and_unary_leaves_are_semantically_accepted() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table aggregate_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        total = sum(+orders.amount + 1)\n"
-            "        average = avg(-orders.score + 1.5)\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        total = sum(+orders.amount + 1)\n"
+        "        average = avg(-orders.score + 1.5)\n"
     )
-    relation = _relation(result)
-    schema = result.model.relation_row_schemas[relation]
+    schema = result.schema()
 
     assert _errors(result) == []
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NULLABLE)
-    _assert_field(schema.fields["average"], "Float", EffectiveNullability.NULLABLE)
+    _assert_field(schema["total"], "Int", "nullable")
+    _assert_field(schema["average"], "Float", "nullable")
 
 
 def test_grouped_numeric_literal_aggregate_arguments_are_semantically_accepted() -> (
     None
 ):
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table aggregate_stats:\n"
-            "    from orders\n"
-            "    group by:\n"
-            "        status\n"
-            "    select:\n"
-            "        status\n"
-            "        total = sum(amount + 1)\n"
-            "        average = avg(score * 2)\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    group by:\n"
+        "        status\n"
+        "    select:\n"
+        "        status\n"
+        "        total = sum(amount + 1)\n"
+        "        average = avg(score * 2)\n"
     )
-    relation = _relation(result)
-    schema = result.model.relation_row_schemas[relation]
+    schema = result.schema()
 
     assert _errors(result) == []
-    assert list(schema.fields) == ["status", "total", "average"]
-    _assert_field(schema.fields["status"], "Text", EffectiveNullability.NON_NULL)
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NULLABLE)
-    _assert_field(schema.fields["average"], "Float", EffectiveNullability.NULLABLE)
+    assert list(schema) == ["status", "total", "average"]
+    _assert_field(schema["status"], "Text", "non_null")
+    _assert_field(schema["total"], "Int", "nullable")
+    _assert_field(schema["average"], "Float", "nullable")
 
 
 def test_phase26_decimal_field_only_expression_arguments_remain_accepted() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table aggregate_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        total = sum(price + discount)\n"
-            "        average = avg(price - discount)\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        total = sum(price + discount)\n"
+        "        average = avg(price - discount)\n"
     )
-    relation = _relation(result)
-    schema = result.model.relation_row_schemas[relation]
+    schema = result.schema()
 
     assert _errors(result) == []
-    _assert_field(schema.fields["total"], "Decimal", EffectiveNullability.NULLABLE)
-    _assert_field(schema.fields["average"], "Decimal", EffectiveNullability.NULLABLE)
+    _assert_field(schema["total"], "Decimal", "nullable")
+    _assert_field(schema["average"], "Decimal", "nullable")
 
 
 def test_cli_check_accepts_numeric_literal_aggregate_arguments(
@@ -196,13 +180,11 @@ def test_unsupported_literal_and_expression_shapes_still_use_s2315(
     projection: str,
     function_name: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table aggregate_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
 
     assert _errors(result) == [
@@ -225,13 +207,11 @@ def test_unsupported_literal_and_expression_shapes_still_use_s2315(
 def test_decimal_literal_multiplication_and_mixed_promotion_remain_deferred(
     projection: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table aggregate_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
 
     assert _errors(result) == [
@@ -272,13 +252,11 @@ def test_existing_primary_aggregate_diagnostics_remain_primary(
     projection: str,
     expected: tuple[str, str],
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table aggregate_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
 
     assert _errors(result) == [expected]
@@ -299,65 +277,46 @@ def test_existing_primary_aggregate_diagnostics_remain_primary(
 def test_literal_only_aggregate_arguments_currently_fail_closed(
     projection: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            INT_AMOUNT_PREFIX + "table aggregate_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = analysis(
+        INT_AMOUNT_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
     assert [
         diagnostic.code
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ] == ["PIE-S2315"]
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _relation(result: SemanticResult) -> TableDef | QueryDef:
-    relation = next(iter(result.model.relation_row_schemas))
-    assert isinstance(relation, (TableDef, QueryDef))
-    return relation
-
-
-def _select_expression(relation: TableDef | QueryDef, index: int) -> object:
-    return relation.select_items[index].expression
-
-
-def _errors(result: SemanticResult) -> list[tuple[str, str]]:
+def _errors(result: Analysis) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
 def _assert_field(
-    field: object,
+    field: ValueFacts,
     expected_type: str,
-    expected_nullability: EffectiveNullability,
+    expected_nullability: str,
 ) -> None:
-    assert getattr(field, "resolved_type").kind is TypeKind.BUILTIN
+    assert getattr(field, "resolved_type").kind == "builtin"
     assert getattr(field, "resolved_type").name == expected_type
-    assert getattr(field, "nullability") is expected_nullability
+    assert getattr(field, "nullability") == expected_nullability
 
 
 def _assert_value_type(
-    value_type: object,
+    value_type: ValueFacts,
     expected_type: str,
-    expected_nullability: EffectiveNullability,
+    expected_nullability: str,
 ) -> None:
-    assert getattr(value_type, "kind") is not ValueTypeKind.UNKNOWN
-    assert getattr(value_type, "resolved_type").kind is TypeKind.BUILTIN
+    assert getattr(value_type, "kind") != "unknown"
+    assert getattr(value_type, "resolved_type").kind == "builtin"
     assert getattr(value_type, "resolved_type").name == expected_type
-    assert getattr(value_type, "nullability") is expected_nullability
+    assert getattr(value_type, "nullability") == expected_nullability
 
 
 def _write(tmp_path: Path, name: str, source: str) -> Path:

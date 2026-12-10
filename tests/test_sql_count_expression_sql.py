@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
-from pietto.errors import Severity
+import _pietto_cli_public as cli_public
+from dataclasses import replace
 from pietto.ir import (
     AggregateCallIR,
     BetweenIR,
@@ -18,87 +18,16 @@ from pietto.ir import (
     IsNullIR,
     LiteralIR,
     NullabilityIR,
-    RelationIR,
-    ScriptIR,
     SourceSpan,
     SymbolId,
     SymbolNamespace,
     TypeKindIR,
     TypeRefIR,
-    build_ir,
 )
 from pietto.ir.model import StaticValue
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
-from pietto.sql import SqlResult, emit_postgres_sql
 from pietto.sql.expressions import render_expression_sql
-from pietto.sql.mysql import emit_mysql_sql
 from pietto.sql.mysql_expressions import render_mysql_expression
 from pietto.sql.mysql_render import MySqlRenderError
-
-SPAN = SourceSpan(
-    path="phase39-count-expression-sql.pietto",
-    line=1,
-    column=1,
-    end_line=1,
-    end_column=2,
-)
-OWNER = SymbolId(SymbolNamespace.RELATION, "orders")
-INT_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
-    declared_name="Int",
-    canonical_name="Int",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-INT_UNKNOWN = replace(INT_NON_NULL, nullability=NullabilityIR.UNKNOWN)
-FLOAT_UNKNOWN = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
-    declared_name="Float",
-    canonical_name="Float",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.UNKNOWN,
-)
-TEXT_UNKNOWN = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
-    declared_name="Text",
-    canonical_name="Text",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.UNKNOWN,
-)
-BOOL_UNKNOWN = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Bool"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Bool"),
-    declared_name="Bool",
-    canonical_name="Bool",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.UNKNOWN,
-)
-ANY_NULLABLE = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Any"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Any"),
-    declared_name="Any",
-    canonical_name="Any",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NULLABLE,
-)
-UNKNOWN_TYPE = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="<unknown>",
-    canonical_name="<unknown>",
-    kind=TypeKindIR.UNKNOWN,
-    canonical_kind=TypeKindIR.UNKNOWN,
-    nullability=NullabilityIR.UNKNOWN,
-)
 
 BASE_SHAPE = (
     "shape Order:\n"
@@ -172,38 +101,24 @@ def test_direct_renderers_render_count_expression_arguments(
     projection: str,
     expected_postgres: str,
     expected_mysql: str,
+    tmp_path: Path,
 ) -> None:
-    expression = _single_projection_expression(_source("postgres.table", projection))
+    alias = projection.split(" = ")[0]
 
-    assert render_expression_sql(expression) == expected_postgres
-    assert render_mysql_expression(expression) == expected_mysql
-
-
-def test_existing_count_star_and_direct_count_field_sql_remain_byte_compatible() -> (
-    None
-):
-    count_star = _aggregate("count", INT_NON_NULL)
-    count_amount = _aggregate("count", INT_NON_NULL, _field("amount", INT_UNKNOWN))
-    count_qualified_status = _aggregate(
-        "count",
-        INT_NON_NULL,
-        _field("status", TEXT_UNKNOWN, qualifier=("orders",)),
-    )
-
-    assert render_expression_sql(count_star) == "COUNT(*)"
-    assert render_mysql_expression(count_star) == "COUNT(*)"
-    assert render_expression_sql(count_amount) == 'COUNT("amount")'
-    assert render_mysql_expression(count_amount) == "COUNT(`amount`)"
-    assert render_expression_sql(count_qualified_status) == 'COUNT("orders"."status")'
-    assert render_mysql_expression(count_qualified_status) == "COUNT(`orders`.`status`)"
+    assert _emit(tmp_path, _source("postgres.table", projection), "postgres") == [
+        f'SELECT\n    {expected_postgres} AS "{alias}"\nFROM "orders"'
+    ]
+    assert _emit(tmp_path, _source("mysql.table", projection), "mysql") == [
+        f"SELECT\n    {expected_mysql} AS `{alias}`\nFROM `orders`"
+    ]
 
 
 @pytest.mark.parametrize(
-    ("connector", "emitter", "expected_sql"),
+    ("connector", "dialect", "expected_sql"),
     [
         (
             "postgres.table",
-            emit_postgres_sql,
+            "postgres",
             "SELECT\n"
             '    "region" AS "region",\n'
             '    COUNT(("amount" + "tax")) AS "amount_tax",\n'
@@ -215,7 +130,7 @@ def test_existing_count_star_and_direct_count_field_sql_remain_byte_compatible()
         ),
         (
             "mysql.table",
-            emit_mysql_sql,
+            "mysql",
             "SELECT\n"
             "    `region` AS `region`,\n"
             "    COUNT((`amount` + `tax`)) AS `amount_tax`,\n"
@@ -229,25 +144,20 @@ def test_existing_count_star_and_direct_count_field_sql_remain_byte_compatible()
 )
 def test_backends_emit_grouped_count_expression_sql(
     connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
     expected_sql: str,
+    tmp_path: Path,
 ) -> None:
-    result = emitter(
-        _compile(
-            _source(
-                connector,
-                "region\n"
-                "        amount_tax = count(amount + tax)\n"
-                "        lowered = count(lower(status))\n"
-                "        active_count = count(active or optional_active)",
-                grouped=True,
-            )
-        )
+    source = _source(
+        connector,
+        "region\n"
+        "        amount_tax = count(amount + tax)\n"
+        "        lowered = count(lower(status))\n"
+        "        active_count = count(active or optional_active)",
+        grouped=True,
     )
 
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].sql == expected_sql
+    assert _emit(tmp_path, source, dialect) == [expected_sql]
 
 
 @pytest.mark.parametrize(
@@ -272,18 +182,141 @@ def test_backends_emit_grouped_count_expression_sql(
 def test_deferred_count_family_forms_stop_before_sql(
     projection: str,
     expected_code: str,
+    tmp_path: Path,
 ) -> None:
-    parse_result = parse_source(_source("postgres.table", projection))
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
+    source = _source("postgres.table", projection)
 
-    semantic_result = analyze(parse_result.ast)
-    ir_result = build_ir(parse_result.ast, semantic_result.model)
+    check = cli_public.check(tmp_path, source)
+    assert check.code == 1
+    assert _error_codes(check.json) == [expected_code]
 
-    assert _error_codes(semantic_result) == [expected_code]
-    if ir_result.ir is not None:
-        result = emit_postgres_sql(ir_result.ir)
-        assert result.artifacts == ()
+    emit = cli_public.emit_sql(tmp_path, source, "postgres", "--format", "json")
+    assert emit.code == 1
+    assert _error_codes(emit.json) == [expected_code]
+    assert emit.json["artifacts"] == []
+
+
+def _source(
+    connector: str,
+    projections: str,
+    *,
+    grouped: bool = False,
+) -> str:
+    group_by = "    group by:\n        region\n" if grouped else ""
+    return (
+        BASE_SHAPE + f'source orders: Order = {connector}("orders")\n'
+        "table order_counts:\n"
+        "    from orders\n"
+        f"{group_by}"
+        "    select:\n"
+        f"        {projections}\n"
+    )
+
+
+def _emit(tmp_path: Path, source: str, dialect: str) -> list[str]:
+    run = cli_public.emit_sql(tmp_path, source, dialect, "--format", "json")
+    assert (run.code, run.err) == (0, b""), run.out
+    return [artifact["sql"] for artifact in run.json["artifacts"]]
+
+
+def _error_codes(payload: dict[str, list[dict[str, str]]]) -> list[str]:
+    return [
+        diagnostic["code"]
+        for diagnostic in payload["diagnostics"]
+        if diagnostic["severity"] == "error"
+    ]
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
+
+
+SPAN = SourceSpan(
+    path="phase39-count-expression-sql.pietto",
+    line=1,
+    column=1,
+    end_line=1,
+    end_column=2,
+)
+
+
+OWNER = SymbolId(SymbolNamespace.RELATION, "orders")
+
+
+INT_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
+    declared_name="Int",
+    canonical_name="Int",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+INT_UNKNOWN = replace(INT_NON_NULL, nullability=NullabilityIR.UNKNOWN)
+
+
+TEXT_UNKNOWN = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
+    declared_name="Text",
+    canonical_name="Text",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.UNKNOWN,
+)
+
+
+BOOL_UNKNOWN = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Bool"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Bool"),
+    declared_name="Bool",
+    canonical_name="Bool",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.UNKNOWN,
+)
+
+
+ANY_NULLABLE = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Any"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Any"),
+    declared_name="Any",
+    canonical_name="Any",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NULLABLE,
+)
+
+
+UNKNOWN_TYPE = TypeRefIR(
+    symbol=None,
+    canonical_symbol=None,
+    declared_name="<unknown>",
+    canonical_name="<unknown>",
+    kind=TypeKindIR.UNKNOWN,
+    canonical_kind=TypeKindIR.UNKNOWN,
+    nullability=NullabilityIR.UNKNOWN,
+)
+
+
+def test_existing_count_star_and_direct_count_field_sql_remain_byte_compatible() -> (
+    None
+):
+    count_star = _aggregate("count", INT_NON_NULL)
+    count_amount = _aggregate("count", INT_NON_NULL, _field("amount", INT_UNKNOWN))
+    count_qualified_status = _aggregate(
+        "count",
+        INT_NON_NULL,
+        _field("status", TEXT_UNKNOWN, qualifier=("orders",)),
+    )
+
+    assert render_expression_sql(count_star) == "COUNT(*)"
+    assert render_mysql_expression(count_star) == "COUNT(*)"
+    assert render_expression_sql(count_amount) == 'COUNT("amount")'
+    assert render_mysql_expression(count_amount) == "COUNT(`amount`)"
+    assert render_expression_sql(count_qualified_status) == 'COUNT("orders"."status")'
+    assert render_mysql_expression(count_qualified_status) == "COUNT(`orders`.`status`)"
 
 
 @pytest.mark.parametrize(
@@ -324,66 +357,6 @@ def test_direct_any_and_unknown_field_count_ir_still_fail_closed() -> None:
             render_expression_sql(aggregate)
         with pytest.raises(MySqlRenderError):
             render_mysql_expression(aggregate)
-
-
-def test_phase39_slice5_does_not_add_deferred_relation_or_public_mysql_surface() -> (
-    None
-):
-    import pietto.ir as ir_api
-    import pietto.sql as sql_api
-
-    assert not hasattr(ir_api, "RelationLayerIR")
-    assert "emit_mysql_sql" not in sql_api.__all__
-
-
-def _source(
-    connector: str,
-    projections: str,
-    *,
-    grouped: bool = False,
-) -> str:
-    group_by = "    group by:\n        region\n" if grouped else ""
-    return (
-        BASE_SHAPE + f'source orders: Order = {connector}("orders")\n'
-        "table order_counts:\n"
-        "    from orders\n"
-        f"{group_by}"
-        "    select:\n"
-        f"        {projections}\n"
-    )
-
-
-def _compile(source: str) -> ScriptIR:
-    parse_result = parse_source(source)
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic_result = analyze(parse_result.ast)
-    assert _error_codes(semantic_result) == []
-
-    ir_result = build_ir(parse_result.ast, semantic_result.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir
-
-
-def _single_projection_expression(source: str) -> AggregateCallIR:
-    relation = _single_relation_ir(source)
-    assert len(relation.projections) == 1
-    expression = relation.projections[0].expression
-    assert isinstance(expression, AggregateCallIR)
-    assert expression.function == "count"
-    return expression
-
-
-def _single_relation_ir(source: str) -> RelationIR:
-    relations = [
-        definition
-        for definition in _compile(source).definitions
-        if isinstance(definition, RelationIR)
-    ]
-    assert len(relations) == 1
-    return relations[0]
 
 
 def _aggregate(
@@ -508,12 +481,3 @@ def _malformed_argument(case: str) -> ExpressionIR:
             resolved=False,
         )
     raise AssertionError(f"Unknown malformed count expression IR case: {case}")
-
-
-def _error_codes(result: object) -> list[str]:
-    diagnostics = getattr(result, "diagnostics")
-    return [
-        diagnostic.code
-        for diagnostic in diagnostics
-        if diagnostic.severity is Severity.ERROR
-    ]

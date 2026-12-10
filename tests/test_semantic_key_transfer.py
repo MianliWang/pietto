@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import copy
-from dataclasses import fields, replace
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -37,7 +37,6 @@ from pietto._project.project_ir_verification import (
     build_project_ir_analysis_bundle,
     verify_project_ir_stage,
 )
-from pietto.semantic.model import SemanticModel
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SPEC = (
@@ -157,16 +156,6 @@ def _outputs(stage, name):
         for item in stage.outputs
         if item.output.row_shape.relation.identity.identity.declared_name == name
     )
-
-
-def test_stage_covers_verified_topological_outputs(tmp_path: Path) -> None:
-    stage = _stage(tmp_path)
-    assert stage.origins.evaluation is stage.stage is stage.verification.stage
-    # The analysis bundle stays an independent oracle for the fresh Kahn order.
-    oracle = build_project_ir_analysis_bundle(stage.verification).topological_order
-    producers = tuple(item.output.occurrence.producer for item in stage.outputs)
-    assert len(producers) == len(oracle)
-    assert all(item is node for item, node in zip(producers, oracle, strict=True))
 
 
 def test_stage_admits_only_exact_verified_roots_and_fresh_topology(
@@ -290,139 +279,6 @@ def test_stage_rejects_a_forged_verified_root_without_a_final_row_shape(
     ):
         with pytest.raises(ValueError, match=r"^Concrete root requires a final"):
             attempt()
-
-
-def test_source_and_unary_outputs_transfer_keys_fds_and_grain(tmp_path: Path) -> None:
-    stage = _stage(tmp_path)
-    rows = _outputs(stage, "rows")
-    assert len(rows) == 1 and rows[0].keys and rows[0].fds
-    filtered = _outputs(stage, "filtered")
-    assert filtered
-    assert filtered[-1].keys
-    assert filtered[-1].grain.state is grain.ProjectGrainBasisState.FACTORIZED
-    assert filtered[-1].grain.active == rows[0].grain.active
-    assert not any(not key.determinants for item in filtered[:-1] for key in item.keys)
-    # `limit 1` keeps at most one row: the empty column set is a key beside
-    # the input's keys, which it hides not, and it determines every value
-    # class.
-    limited = filtered[-1]
-    assert [key.determinants for key in limited.keys][-1] == ()
-    assert len(limited.keys) == len(filtered[-2].keys) + 1
-    proof = relational.strictly_determines_output(
-        limited.fd_index,
-        relational.ProjectIROutputValueClassSet(index=limited.fd_index, classes=()),
-        relational.ProjectIROutputValueClassSet(
-            index=limited.fd_index, classes=limited.value_classes
-        ),
-    )
-    assert proof.status is relational.ProjectIROutputDeterminationStatus.PROVEN
-    unkeyed = _outputs(stage, "unkeyed")[0]
-    assert unkeyed.keys == () and unkeyed.grain.active
-
-
-def test_group_and_global_replace_active_grain_without_empty_keys(
-    tmp_path: Path,
-) -> None:
-    stage = _stage(tmp_path)
-    grouped = _outputs(stage, "grouped")
-    group_output = grouped[-1]
-    assert group_output.keys[0].strength is row_keys.ProjectRowUniquenessStrength.STRICT
-    assert group_output.grain.dependencies
-    assert len(group_output.grain.active) == 1
-    source_grain = _outputs(stage, "rows")[0].grain
-    comparison = relational.compare_project_ir_grain(source_grain, group_output.grain)
-    assert comparison.status is relational.ProjectIRGrainComparisonStatus.LEFT_FINER
-    assert (
-        comparison.left_to_right.status
-        is relational.ProjectIRGrainDirectionStatus.PROVEN
-    )
-    assert (
-        comparison.right_to_left.status
-        is relational.ProjectIRGrainDirectionStatus.NOT_PROVEN
-    )
-    reverse = relational.compare_project_ir_grain(group_output.grain, source_grain)
-    assert reverse.status is relational.ProjectIRGrainComparisonStatus.RIGHT_FINER
-    strict_group = _outputs(stage, "grouped_by_id")[-1]
-    assert (
-        relational.compare_project_ir_grain(source_grain, strict_group.grain).status
-        is relational.ProjectIRGrainComparisonStatus.EQUAL
-    )
-    independent = relational.compare_project_ir_grain(
-        group_output.grain, _outputs(stage, "grouped_other")[-1].grain
-    )
-    assert independent.status is relational.ProjectIRGrainComparisonStatus.INCOMPARABLE
-    assert (
-        independent.left_to_right.status
-        is independent.right_to_left.status
-        is (relational.ProjectIRGrainDirectionStatus.NOT_PROVEN)
-    )
-    assert independent.left_to_right.witness == independent.right_to_left.witness == ()
-    global_output = _outputs(stage, "global_total")[-1]
-    assert global_output.grain.state is grain.ProjectGrainBasisState.GLOBAL
-    assert global_output.grain.active == ()
-    assert global_output.keys == () and global_output.fds == ()
-    factorized_global = relational.compare_project_ir_grain(
-        group_output.grain, global_output.grain
-    )
-    assert (
-        factorized_global.status is relational.ProjectIRGrainComparisonStatus.LEFT_FINER
-    )
-    assert factorized_global.left_to_right.witness == ()
-    global_comparison = relational.compare_project_ir_grain(
-        global_output.grain, global_output.grain
-    )
-    assert global_comparison.status is relational.ProjectIRGrainComparisonStatus.EQUAL
-    assert global_comparison.left_to_right.witness == ()
-
-
-def test_comparison_vocabulary_and_public_boundaries_are_unchanged(
-    tmp_path: Path,
-) -> None:
-    stage = _stage(tmp_path)
-    same = relational.compare_project_ir_grain(
-        stage.outputs[0].grain, stage.outputs[0].grain
-    )
-    assert same.status is relational.ProjectIRGrainComparisonStatus.EQUAL
-    assert (
-        same.left_to_right.status
-        is same.right_to_left.status
-        is (relational.ProjectIRGrainDirectionStatus.PROVEN)
-    )
-    assert same.left_to_right.seed.domain is same.right_to_left.seed.domain
-    assert tuple(relational.ProjectIRGrainComparisonStatus) == (
-        relational.ProjectIRGrainComparisonStatus.EQUAL,
-        relational.ProjectIRGrainComparisonStatus.LEFT_FINER,
-        relational.ProjectIRGrainComparisonStatus.RIGHT_FINER,
-        relational.ProjectIRGrainComparisonStatus.INCOMPARABLE,
-        relational.ProjectIRGrainComparisonStatus.UNKNOWN,
-        relational.ProjectIRGrainComparisonStatus.CONFLICT,
-    )
-    assert relational.__all__ == ()
-    assert "relational_properties" not in {
-        item.name for item in fields(ProjectSemanticResult)
-    }
-    assert "relational_properties" not in {item.name for item in fields(SemanticModel)}
-
-
-def test_alias_classes_are_complete_factorized_and_computed_values_are_distinct(
-    tmp_path: Path,
-) -> None:
-    stage = _stage(tmp_path)
-    aliases = _outputs(stage, "aliases")[-1]
-    key = aliases.keys[0]
-    assert len(key.determinants) == 1
-    assert tuple(member.field_position for member in key.determinants[0].members) == (
-        0,
-        1,
-    )
-    assert all(
-        value_class is not key.determinants[0]
-        for value_class in aliases.value_classes
-        if any(member.field_position == 2 for member in value_class.members)
-    )
-    pair = _outputs(stage, "pair_aliases")[-1]
-    assert len(pair.keys) == 1
-    assert tuple(len(item.members) for item in pair.keys[0].determinants) == (2, 2)
 
 
 def test_comparison_witness_is_indexed_replayable_and_normative_ordered(

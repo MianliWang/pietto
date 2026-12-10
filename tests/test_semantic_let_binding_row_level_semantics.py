@@ -1,22 +1,8 @@
 from __future__ import annotations
 
-from typing import cast
-
 import pytest
 
-import pietto.semantic.let_bindings as let_bindings
-from pietto.ast_nodes import (
-    BinaryExpr,
-    ComparisonExpr,
-    IsNullExpr,
-    NameExpr,
-    QueryDef,
-    TableDef,
-)
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, ValueTypeKind, analyze
-from pietto.semantic.modern_inputs import normalize_query_names
+from _pietto_semantic_expressions import Analysis, analysis, diagnostics
 
 
 SOURCE_PREFIX = (
@@ -33,7 +19,7 @@ SOURCE_PREFIX = (
 def test_valid_table_and_query_let_validate_row_scope_and_succeed(
     keyword: str,
 ) -> None:
-    relation, semantic = _analyze_relation(
+    semantic = _analyze_relation(
         f"{keyword} enriched_orders:\n"
         "    from orders\n"
         "    let gross = amount + tax\n"
@@ -44,24 +30,13 @@ def test_valid_table_and_query_let_validate_row_scope_and_succeed(
         "        gross\n"
     )
 
-    assert isinstance(relation, (TableDef, QueryDef))
-    assert _error_codes(semantic) == []
-    assert "PIE-S2102" not in _error_codes(semantic)
-
-    assert relation.where_clause is not None
-    assert relation.order_by_clause is not None
-    select_expr = relation.select_items[0].expression
-    order_expr = relation.order_by_clause.items[0].expression
-    assert isinstance(select_expr, NameExpr)
-    assert isinstance(order_expr, NameExpr)
-
-    assert _value_type_name(semantic, select_expr) == "Int"
-    assert _value_type_name(semantic, order_expr) == "Int"
-    assert _value_type_name(semantic, relation.where_clause.expression) == "Bool"
+    # WHERE and ORDER BY read the binding too; a WHERE that is no Bool is an error.
+    assert semantic.diagnostics == ()
+    assert _value_type_name(semantic, "gross_value") == "Int"
 
 
 def test_source_qualified_input_fields_work_inside_let_expression() -> None:
-    relation, semantic = _analyze_relation(
+    semantic = _analyze_relation(
         "query enriched_orders:\n"
         "    from orders\n"
         "    let gross = orders.amount + orders.tax\n"
@@ -69,16 +44,12 @@ def test_source_qualified_input_fields_work_inside_let_expression() -> None:
         "        gross_value = gross\n"
     )
 
-    assert _error_codes(semantic) == []
-    assert "PIE-S2102" not in _error_codes(semantic)
-    assert relation.let_clause is not None
-    binding_expr = relation.let_clause.bindings[0].expression
-    assert isinstance(binding_expr, BinaryExpr)
-    assert _value_type_name(semantic, binding_expr) == "Int"
+    assert semantic.diagnostics == ()
+    assert _value_type_name(semantic, "gross_value") == "Int"
 
 
 def test_function_calls_and_earlier_let_references_type_in_binding_order() -> None:
-    relation, semantic = _analyze_relation(
+    semantic = _analyze_relation(
         "query enriched_orders:\n"
         "    from orders\n"
         "    let normalized = lower(trim(status))\n"
@@ -88,17 +59,13 @@ def test_function_calls_and_earlier_let_references_type_in_binding_order() -> No
         "        status_length = status_len\n"
     )
 
-    assert _error_codes(semantic) == []
-    assert relation.let_clause is not None
-    normalized, status_len = relation.let_clause.bindings
-    assert _value_type_name(semantic, normalized.expression) == "Text"
-    assert _value_type_name(semantic, status_len.expression) == "Int"
-    assert _value_type_name(semantic, relation.select_items[0].expression) == "Text"
-    assert _value_type_name(semantic, relation.select_items[1].expression) == "Int"
+    assert semantic.diagnostics == ()
+    assert _value_type_name(semantic, "normalized_value") == "Text"
+    assert _value_type_name(semantic, "status_length") == "Int"
 
 
 def test_unary_binary_comparison_and_is_null_value_types_are_preserved() -> None:
-    relation, semantic = _analyze_relation(
+    semantic = _analyze_relation(
         "query enriched_orders:\n"
         "    from orders\n"
         "    let negative = -amount\n"
@@ -112,16 +79,11 @@ def test_unary_binary_comparison_and_is_null_value_types_are_preserved() -> None
         "        missing_value = tax_missing\n"
     )
 
-    assert _error_codes(semantic) == []
-    assert relation.let_clause is not None
-    negative, gross, is_large, tax_missing = relation.let_clause.bindings
-
-    assert _value_type_name(semantic, negative.expression) == "Int"
-    assert _value_type_name(semantic, gross.expression) == "Int"
-    assert isinstance(is_large.expression, ComparisonExpr)
-    assert _value_type_name(semantic, is_large.expression) == "Bool"
-    assert isinstance(tax_missing.expression, IsNullExpr)
-    assert _value_type_name(semantic, tax_missing.expression) == "Bool"
+    assert semantic.diagnostics == ()
+    assert _value_type_name(semantic, "negative_value") == "Int"
+    assert _value_type_name(semantic, "gross_value") == "Int"
+    assert _value_type_name(semantic, "large_value") == "Bool"
+    assert _value_type_name(semantic, "missing_value") == "Bool"
 
 
 @pytest.mark.parametrize(
@@ -133,7 +95,8 @@ def test_unary_binary_comparison_and_is_null_value_types_are_preserved() -> None
             "    let gross = amount - tax\n"
             "    select:\n"
             "        amount\n",
-            "PIE-S2329",
+            # The query's local names are checked first.
+            "PIE-S2604",
         ),
         (
             "    from orders\n    let amount = tax\n    select:\n        amount\n",
@@ -225,7 +188,7 @@ def test_invalid_let_binding_cases_fail_closed(
     body: str,
     expected_code: str,
 ) -> None:
-    _, semantic = _analyze_relation("query enriched_orders:\n" + body)
+    semantic = _analyze_relation("query enriched_orders:\n" + body)
 
     codes = _error_codes(semantic)
     assert expected_code in codes
@@ -274,26 +237,25 @@ def test_invalid_let_binding_cases_fail_closed(
     ],
 )
 def test_reads_of_a_refused_let_name_report_only_the_refusal(body: str) -> None:
-    relation, semantic = _analyze_relation(
-        "query enriched_orders:\n    from orders\n" + body
-    )
-    assert relation.let_clause is not None
-    binding = relation.let_clause.bindings[0]
+    source = "query enriched_orders:\n    from orders\n" + body
+    semantic = _analyze_relation(source)
 
     # In the grouped body `gross` is selected by its own name but no key.
-    hint = "; gross is not a GROUP BY key" if relation.group_by_clause else ""
+    hint = "; gross is not a GROUP BY key" if "group by" in body else ""
     assert [(d.code, d.message) for d in semantic.diagnostics] == [
         ("PIE-S2329", "Let binding conflicts with projection output name: gross" + hint)
     ]
     location = semantic.diagnostics[0].location
-    assert (location.line, location.column) == (binding.span.line, binding.span.column)
+    assert (location.line, location.column) == _position(
+        source, "let gross = amount + tax"
+    )
 
 
 def test_a_let_name_selected_alone_is_the_binding_output() -> None:
     """Without GROUP BY, a `let` name selected alone is an output of the
     binding's value that WHERE, later outputs and ORDER BY read (before:
     PIE-S2329 `Let binding conflicts with projection output name: gross`)."""
-    relation, semantic = _analyze_relation(
+    semantic = _analyze_relation(
         "query enriched_orders:\n    from orders\n"
         "    let gross = amount + tax\n"
         "    where gross > 0\n"
@@ -306,10 +268,10 @@ def test_a_let_name_selected_alone_is_the_binding_output() -> None:
     )
 
     assert semantic.diagnostics == ()
-    schema = semantic.model.relation_row_schemas[relation]
-    assert list(schema.fields) == ["id", "gross", "twice"]
-    assert schema.fields["gross"].resolved_type.name == "Int"
-    assert _value_type_name(semantic, relation.select_items[1].expression) == "Int"
+    schema = semantic.schema()
+    assert list(schema) == ["id", "gross", "twice"]
+    assert schema["gross"].resolved_type.name == "Int"
+    assert _value_type_name(semantic, "gross") == "Int"
 
 
 def _let_chain(count: int, step: str) -> str:
@@ -343,11 +305,12 @@ def _let_chain(count: int, step: str) -> str:
 def test_let_inline_expansion_is_bounded_on_read_paths(
     count: int, step: str, select: str, culprit: str | None, limit: str | None
 ) -> None:
-    relation, semantic = _analyze_relation(
+    source = (
         "query chained:\n    from orders\n"
         + _let_chain(count, step)
         + f"    select:\n        {select}\n"
     )
+    semantic = _analyze_relation(source)
 
     messages = [(d.code, d.message) for d in semantic.diagnostics]
     if culprit is None:
@@ -361,18 +324,18 @@ def test_let_inline_expansion_is_bounded_on_read_paths(
             f"{limit} after inlining the let bindings it reads{suffix}",
         )
     ]
-    node = relation.select_items[0].expression
     location = semantic.diagnostics[0].location
-    assert (location.line, location.column) == (node.span.line, node.span.column)
+    assert (location.line, location.column) == _position(source, select[4:])
 
 
 def test_qualify_reads_let_bindings_under_the_existing_expansion_limit() -> None:
-    relation, semantic = _analyze_relation(
+    source = (
         "query chained:\n    from orders\n"
         + _let_chain(17, "{previous} + {previous}")
         + "    select:\n        rn = row_number() window(order by id)\n"
         + "    qualify:\n        lag(v16) window(order by id) > 0\n"
     )
+    semantic = _analyze_relation(source)
 
     diagnostic = next(item for item in semantic.diagnostics if item.code == "PIE-S2328")
     assert diagnostic.message == (
@@ -380,8 +343,7 @@ def test_qualify_reads_let_bindings_under_the_existing_expansion_limit() -> None
         "100000 expression nodes after inlining the let bindings it reads "
         "(first at let binding v16)"
     )
-    assert relation.qualify_clause is not None
-    assert diagnostic.location.line == relation.qualify_clause.expression.span.line
+    assert diagnostic.location.line == _position(source, "lag(v16)")[0]
 
 
 @pytest.mark.parametrize("ones", [314, 315])
@@ -392,14 +354,13 @@ def test_an_aggregate_argument_reads_bindings_inlined_up_to_the_limit(
     # 495 levels, so `check` refused it with PIE-S2006 while text `emit-sql`,
     # one frame shallower, could still write SQL for it.
     terms = " + ".join(["amount"] * 449)
-    relation, semantic = _analyze_relation(
+    source = (
         "query totals:\n    from orders\n"
         f"    let v0 = {terms}\n    let v1 = v0{' + 1' * ones}\n"
         "    group by:\n        status\n"
         "    select:\n        status\n        total = sum(v1)\n"
     )
-
-    node = relation.select_items[1].expression
+    semantic = _analyze_relation(source)
     assert [
         (d.code, d.message, d.location.line, d.location.column)
         for d in semantic.diagnostics
@@ -411,33 +372,30 @@ def test_an_aggregate_argument_reads_bindings_inlined_up_to_the_limit(
                 "PIE-S2328",
                 "Expression exceeds the single-file let inline expansion limit "
                 "of 768 nested levels after inlining the let bindings it reads",
-                node.span.line,
-                node.span.column,
+                *_position(source, "sum(v1)"),
             )
         ]
     )
 
 
-def test_let_inline_expansion_names_a_binding_past_the_limit_by_itself(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A binding that reads no other one cannot pass the real limit while
-    # PIE-S2006 admits it, so a smaller limit shows which binding is named.
-    monkeypatch.setattr(let_bindings, "_MAX_INLINE_LEVELS", 8)
-    _relation, semantic = _analyze_relation(
-        "query chained:\n    from orders\n"
-        "    let c = amount + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1\n"
+def test_let_inline_expansion_names_a_binding_past_the_limit_by_itself() -> None:
+    # A binding that reads no other one passes the node limit by itself: 5264
+    # arguments of 19 nodes each.
+    chain = " + ".join(["amount"] * 10)
+    found = diagnostics(
+        SOURCE_PREFIX + "query chained:\n    from orders\n"
+        f"    let c = coalesce({', '.join([chain] * 5264)})\n"
         "    let d = c + 1\n"
         "    select:\n        y = d\n"
     )
 
     # Before: the message named d, which is past the limit only because it
     # reads c.
-    assert [(d.code, d.message) for d in semantic.diagnostics] == [
+    assert [(d.code, d.message) for d in found] == [
         (
             "PIE-S2328",
             "Expression exceeds the single-file let inline expansion limit of "
-            "8 nested levels after inlining the let bindings it reads "
+            "100000 expression nodes after inlining the let bindings it reads "
             "(first at let binding c)",
         )
     ]
@@ -501,7 +459,7 @@ def test_non_row_level_consumers_do_not_see_let_names(
     body: str,
     expected_code: str,
 ) -> None:
-    _, semantic = _analyze_relation("query enriched_orders:\n" + body)
+    semantic = _analyze_relation("query enriched_orders:\n" + body)
 
     codes = _error_codes(semantic)
     assert expected_code in codes
@@ -512,7 +470,7 @@ def test_a_let_name_bound_through_null_is_typed_as_its_value_written_there() -> 
     read, as `None` does, so each binding and read has the type and errors
     of its value written by hand, at their own positions (before: `j`, `c`
     and every read of them were unknown and none of these was reported)."""
-    relation, semantic = _analyze_relation(
+    semantic = _analyze_relation(
         "table t:\n    from orders\n    let k = None\n"
         "    let j = coalesce(k, 1)\n    let d = len(j) + len(j)\n"
         '    let c = status if k else "x"\n    select:\n        v = lower(j)\n'
@@ -546,14 +504,14 @@ def test_a_let_name_bound_through_null_is_typed_as_its_value_written_there() -> 
             "write `Float(x) / y` for a fractional result",
         ),
     ]
-    assert _value_type_name(semantic, relation.select_items[2].expression) == "Int"
+    # `q`'s PIE-S2106 above reads `j` as Int; explain prints no types with errors.
 
 
 def test_a_let_name_over_an_unknown_row_is_typed_as_its_binding() -> None:
     """Over a source without a shape, a `let` name is read as its value, as
     emission inlines it, with the binding's type (before: unknown, so `-w`
     and `coalesce(w, 0)` passed and emission wrote them)."""
-    relation, semantic = _analyze_relation(
+    semantic = _analyze_relation(
         'source raw = postgres.table("raw")\n'
         "table c:\n    from raw\n    let w = n is None\n    let u = 7\n"
         "    select:\n        id\n        o = -w\n        p = coalesce(w, 0)\n"
@@ -583,7 +541,7 @@ def test_a_let_name_over_an_unknown_row_is_typed_as_its_binding() -> None:
             "write `Float(x) / y` for a fractional result",
         ),
     ]
-    assert _value_type_name(semantic, relation.select_items[3].expression) == "Int"
+    # `q`'s PIE-S2106 above reads `u` as Int; explain prints no types with errors.
 
 
 def test_a_cast_of_a_let_with_an_error_of_its_own_adds_nothing() -> None:
@@ -591,7 +549,7 @@ def test_a_cast_of_a_let_with_an_error_of_its_own_adds_nothing() -> None:
     explained by that error, as the value written by hand in its place is
     (before: also PIE-S2105 `cast(unknown as ...)` at each cast). `Float(...)`
     is the one modern conversion; `cast(... as T)` is a parser refusal."""
-    _, semantic = _analyze_relation(
+    semantic = _analyze_relation(
         "table t:\n    from orders\n    let w = status like tax\n"
         "    let w2 = Float(w)\n    select:\n        o = Float(w)\n"
         "        f = Float(w2)\n"
@@ -606,41 +564,33 @@ def test_a_cast_of_a_let_with_an_error_of_its_own_adds_nothing() -> None:
     ]
 
 
-def _analyze_relation(source: str) -> tuple[TableDef | QueryDef, SemanticResult]:
-    result = parse_source(SOURCE_PREFIX + source, path="let_semantics.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    # The modern `let name = value` declarations become the let clause that
-    # this module's semantic-layer checks read. A duplicate name is one of the
-    # fail-closed cases below, checked here by the semantic layer's PIE-S2329,
-    # so the normalizer's duplicate-name report is expected; any other naming
-    # refusal is a fixture mistake.
-    script, naming_diagnostics = normalize_query_names(result.ast)
-    assert all(
-        diagnostic.code == "PIE-S2604"
-        and diagnostic.message.startswith("Duplicate query local name: ")
-        for diagnostic in naming_diagnostics
-    )
-    relation = cast(TableDef | QueryDef, script.definitions[-1])
-    return relation, analyze(script)
+def _analyze_relation(source: str) -> Analysis:
+    return analysis(SOURCE_PREFIX + source)
 
 
-def _errors(semantic: SemanticResult) -> list[tuple[str, int, int, str]]:
+def _position(source: str, text: str) -> tuple[int, int]:
+    """Line and column of the last `text` in the analyzed source."""
+    full = SOURCE_PREFIX + source
+    index = full.rindex(text)
+    return full.count("\n", 0, index) + 1, index - full.rfind("\n", 0, index)
+
+
+def _errors(semantic: Analysis) -> list[tuple[str, int, int, str]]:
     return [
         (d.code, d.location.line, d.location.column, d.message)
         for d in semantic.diagnostics
     ]
 
 
-def _error_codes(semantic: SemanticResult) -> list[str]:
+def _error_codes(semantic: Analysis) -> list[str]:
     return [
         diagnostic.code
         for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
-def _value_type_name(semantic: SemanticResult, expression: object) -> str:
-    value_type = semantic.model.expression_value_types[cast(NameExpr, expression)]
-    assert value_type.kind is ValueTypeKind.KNOWN
-    return value_type.resolved_type.name
+def _value_type_name(semantic: Analysis, projection: str) -> str:
+    value = semantic.projection(projection)
+    assert value.kind == "known"
+    return value.resolved_type.name

@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
+from _pietto_semantic_expressions import error_codes
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -18,15 +16,7 @@ SOURCE_PREFIX = (
 
 
 def _errors(source: str) -> list[str]:
-    parsed = parse_source(source, path="phase37-slice6-hardening.pietto")
-    assert parsed.diagnostics == ()
-    assert parsed.ast is not None
-    result = analyze(parsed.ast)
-    return [
-        diagnostic.code
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    ]
+    return error_codes(source)
 
 
 def _aggregate_projection(projection: str) -> str:

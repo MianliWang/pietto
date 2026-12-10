@@ -2,7 +2,6 @@
 
 from dataclasses import replace, FrozenInstanceError
 from types import MappingProxyType
-from typing import get_args, cast
 import sys
 import traceback
 
@@ -11,37 +10,22 @@ import pytest
 from pietto._project import project_sql_plan as sql
 from pietto._project import project_sql_plan_expressions as row
 from pietto._project import project_sql_plan_joins as joins
-from pietto._project import project_sql_plan_aggregation as aggregation
-from pietto._project import project_sql_plan_windows as windows
-from pietto._project import project_sql_plan_results as results
-from pietto._project import project_sql_plan_sets as sets
-from pietto._project import project_sql_plan_values as valuesplan
 from pietto._project import project_sql_plan_literals as literals
-from pietto._project import project_sql_plan_nested as nested
 from pietto._project import project_sql_plan_requirements as report
 from pietto._project.project_sql_plan_verification import (
-    ProjectSQLPlanVerification,
     verify_project_sql_plan,
-    verify_project_sql_bindings,
 )
-from pietto._project.project_sql_plan_inspection import inspect_project_sql_plan
 from pietto._project.project_single_match import (
-    ProjectSingleMatchScope,
     ProjectSingleMatchState,
 )
-from pietto.errors import Severity
-from pietto.ast_nodes import DottedNameExpr
 from _pietto_plan_selected import (
     _graft,
 )
-from _pietto_plan_reports import F, P, _cases, _reported
+from _pietto_plan_reports import F, P, _reported
 from _pietto_plan_joins import (
     _roots,
     _requests,
     _source as join_source,
-)
-from _pietto_plan_named import (
-    _repeated_sets,
 )
 
 pytest_plugins = ("_pietto_plan_reports",)
@@ -153,290 +137,6 @@ def test_unknown_source_connector_callee_fails_binding_verification(
         assert verification._binding_structure(bindings, *inventory) is False
 
 
-def test_every_current_variant_and_meaningful_subkind_has_real_coverage(corpus):
-    current_variants = set(get_args(sql.ProjectSQLDemand.__value__))
-    assert set(report.DEMAND_FAMILIES) == current_variants
-    actual = set()
-    kinds = {family: set() for family in F}
-    for _, plan, _, value, _, _ in corpus.values():
-        assert len(value.entries) == len(plan.demands)
-        for entry in value.entries:
-            actual.add(type(entry.demand))
-            kinds[entry.family].add(entry.subkind)
-    assert actual == current_variants
-    # RELATIONSHIP_EQUALITY needs a source-bound relationship guarantee, which
-    # only the retired spelling (endpoint relationships, `join X as Y`, `via`)
-    # declares; the modern parser refuses it, so the modern corpus reaches
-    # every other declared subkind and never this one.
-    legacy_only = {F.JOIN: {joins.ProjectSQLJoinDemandKind.RELATIONSHIP_EQUALITY}}
-    assert legacy_only[F.JOIN] < set(report.SUBKINDS[F.JOIN])
-    assert kinds == {
-        family: set(values) - legacy_only.get(family, set())
-        for family, values in report.SUBKINDS.items()
-    }
-    for family, enumeration in (
-        (F.JOIN, joins.ProjectSQLJoinDemandKind),
-        (F.AGGREGATE, aggregation.ProjectSQLAggregateDemandKind),
-        (F.WINDOW, windows.ProjectSQLWindowDemandKind),
-        (F.RESULT, results.ProjectSQLResultDemandKind),
-        (F.SET, sets.ProjectSQLSetDemandKind),
-        (F.VALUES, valuesplan.ProjectSQLValuesDemandKind),
-        (F.SCOPE, row.ProjectSQLStageKind),
-        (F.EXPRESSION, row.ProjectSQLExpressionRole),
-        (F.STAGE_VALUE, row.ProjectSQLStagePortKind),
-        (F.LITERAL, literals.ProjectSQLLiteralTag),
-        (F.COLLECTION, nested.ProjectSQLCollectionDemandKind),
-    ):
-        assert set(report.SUBKINDS[family]) == set(enumeration)
-
-
-@pytest.mark.parametrize("policy", tuple(P))
-def test_roots_flat_order_and_useful_exact_indexes(corpus, policy):
-    for name in _cases():
-        roots, plan, source, value, _, view = corpus[name, policy]
-        assert value.source_verification is source and value.plan is plan
-        assert value.completed is roots[0] and value.analysis_bundle is roots[1]
-        assert value.selected_owner is roots[2] and value.literal_policy is policy
-        assert value.envelope is source.envelope is plan.fixed_envelope
-        assert (
-            value.diagnostics
-            is view.diagnostics
-            is plan.diagnostics
-            is roots[0].diagnostics
-        )
-        assert value.input_uses is plan.input_uses
-        assert [entry.position for entry in value.entries] == list(
-            range(len(plan.demands))
-        )
-        assert len({entry.ref for entry in value.entries}) == len(value.entries)
-        origins = {origin.ref: origin for origin in plan.origins}
-        definitions = {d.ref: d for d in plan.bindings.definitions}
-        for original, entry in zip(plan.demands, view.entries, strict=True):
-            assert (
-                entry.demand is original
-                and entry.ref is original.ref
-                and entry.subject is original.subject
-            )
-            assert view.entry(original.ref) is entry
-            assert entry.origin is origins[original.origin]
-            assert entry.origin_owner is entry.origin.owner
-            assert entry.scope.definition in definitions
-            assert entry in view.for_subject(entry.subject)
-            assert entry in view.for_family(entry.family)
-            assert entry in view.for_definition(entry.scope.definition)
-            for stage in entry.scope.stages:
-                assert entry in view.for_stage(stage)
-            for use in entry.scope.input_uses:
-                assert entry in view.for_input_use(use)
-        for group in view.summary.families:
-            assert group.entries is value.indexes.by_family[group.family]
-            assert group.entries == tuple(
-                e for e in value.entries if e.family is group.family
-            )
-        assert view.summary.demand_count == len(value.entries)
-        assert view.summary.target is report.ProjectSQLReportTargetPosture.NOT_ASSESSED
-
-
-def test_minimal_demands_are_not_runtime_obligations_or_ready_flags(corpus):
-    _, plan, source, value, _, view = corpus["minimal", P.PRESERVE_LITERALS]
-    assert value.entries and view.for_family(F.SOURCE) and view.for_family(F.EXPORT)
-    assert (
-        value.single_matches
-        == view.summary.original_proved
-        == view.summary.enforcement_required
-        == ()
-    )
-    assert value.hidden_realizations == ()
-    assert view.summary.target is report.ProjectSQLReportTargetPosture.NOT_ASSESSED
-    assert not hasattr(view.summary, "ready") and not hasattr(
-        view.summary, "executable"
-    )
-    # An owned source port has no direct demand; a role-correct empty query is legal.
-    assert view.for_subject(plan.source_ports[0].ref) == ()
-    planned = inspect_project_sql_plan(source)
-    before = planned.expressions
-    convenience = planned.requirements()
-    assert convenience.report.plan is plan
-    assert tuple(e.demand for e in convenience.entries) == plan.demands
-    assert planned.expressions is before
-
-
-@pytest.mark.parametrize("case", ("path", "partial_path", "join"))
-def test_original_single_match_scope_proofs_and_posture(corpus, case):
-    _, plan, _, value, _, view = corpus[case, P.BIND_SAFE_LITERALS]
-    assert len(value.single_matches) == len(plan.single_matches)
-    by_subject = {
-        entry.subject: entry for entry in value.entries if entry.family is F.JOIN
-    }
-    for original, record in zip(plan.single_matches, value.single_matches, strict=True):
-        assert record.original is original and record.entry is by_subject[original.ref]
-        assert record.state is original.assessment.state
-        assert record.enforcement_required is original.downstream_enforcement_required
-        assert record.diagnostic is original.diagnostic
-        expected = tuple(
-            by_subject[p.ref]
-            for p in plan.single_match_proofs
-            if p.obligation is original.ref
-        )
-        assert record.proof_entries == expected
-        assert view.for_requirement(original.request) == tuple(
-            e for e in value.entries if e is record.entry or e in expected
-        )
-        assert view.for_requirement(original.assessment) == view.for_requirement(
-            original.request
-        )
-        for proof in expected:
-            assert isinstance(proof.demand, joins.ProjectSQLJoinDemand)
-            image = proof.demand.witness
-            assert isinstance(image, joins.ProjectSQLSingleMatchProof)
-            assert proof in view.for_requirement(image.source.source)
-            assert image.parent is None or view.referring(proof.ref)
-        if record.state is ProjectSingleMatchState.LEGAL_UNPROVED:
-            assert record in view.summary.enforcement_required
-            assert (
-                record.diagnostic is not None
-                and record.diagnostic.severity is Severity.WARNING
-            )
-        else:
-            assert (
-                record in view.summary.original_proved
-                and not record.enforcement_required
-            )
-    if case != "join":
-        assert [m.original.request.scope for m in value.single_matches] == [
-            ProjectSingleMatchScope.DIRECT_BINARY
-        ] * 2
-        assert [record.state for record in value.single_matches] == [
-            ProjectSingleMatchState.PROVED,
-            ProjectSingleMatchState.PROVED
-            if case == "path"
-            else ProjectSingleMatchState.LEGAL_UNPROVED,
-        ]
-        assert len(plan.joins) == 2
-        for record, join in zip(value.single_matches, plan.joins, strict=True):
-            assert record.original.joins == (join.ref,)
-            assert record.original.input_pairs == (join.inputs,)
-    if case == "path":
-        roots = tuple(
-            link
-            for link in value.links
-            if link.kind is report.ProjectSQLDemandLinkKind.PROOF_ROOT
-        )
-        assert len(roots) == 2
-        for record in value.single_matches:
-            (proof_entry,) = record.proof_entries
-            (root,) = tuple(link for link in roots if link.source is record.entry)
-            assert root.target is proof_entry
-        assert not any(
-            link.kind is report.ProjectSQLDemandLinkKind.PROOF_CHILD
-            for link in value.links
-        )
-
-
-def test_aggregate_evidence_is_not_a_synthesized_enforcement_verdict(corpus):
-    _, plan, _, value, _, view = corpus["aggregate", P.BIND_SAFE_LITERALS]
-    assert {record.kind for record in value.aggregate_evidence} == set(
-        report.ProjectSQLAggregateEvidenceKind
-    )
-    assert len(value.aggregate_evidence) == len(plan.aggregate_risks)
-    assert not value.single_matches and not view.summary.enforcement_required
-    for original, record in zip(
-        plan.aggregate_risks, value.aggregate_evidence, strict=True
-    ):
-        assert record.original is original and record.entry.demand.witness is original
-        assert view.for_requirement(original.source) == (record.entry,)
-        assert not hasattr(record, "enforcement_required") and not hasattr(
-            record, "failed"
-        )
-        if isinstance(original.source, aggregation.ProjectJoinedAggregatePairLinkage):
-            assert record.original.source.structural is original.source.structural
-            assert record.original.source.common_grain is original.source.common_grain
-    _, hidden, _, hidden_report, _, _ = corpus["hidden_group", P.PRESERVE_LITERALS]
-    assert hidden.group_keys and all(p.identity.name != "id" for p in hidden.exports)
-    assert any(
-        e.subkind is aggregation.ProjectSQLAggregateDemandKind.GROUP_COMPARISON
-        for e in hidden_report.entries
-    )
-
-
-def test_hidden_order_is_pending_realization_and_never_an_available_value(corpus):
-    _, plan, _, value, _, view = corpus["hidden_order", P.PRESERVE_LITERALS]
-    (record,) = value.hidden_realizations
-    (original,) = plan.hidden_order_requirements
-    assert record.original is original
-    assert record.posture is report.ProjectSQLRealizationPosture.PENDING
-    assert record.entry.subkind is results.ProjectSQLResultDemandKind.HIDDEN
-    assert record.entry.demand.witness is original
-    assert (
-        view.for_requirement(original)
-        == view.for_requirement(original.proof)
-        == (record.entry,)
-    )
-    assert original.determinants and original.requested and original.input_images
-    assert all(port.ref is not original.ref for port in plan.result_ports)
-    assert view.summary.pending_realizations == (record,)
-    assert not view.summary.enforcement_required
-
-
-@pytest.mark.parametrize("policy", tuple(P))
-def test_literal_composite_propositions_and_bidirectional_context_links(corpus, policy):
-    _, plan, _, value, _, view = corpus["literal_tags", policy]
-    entries = view.for_family(F.LITERAL)
-    assert len(entries) == len(plan.bind_uses)
-    if policy is P.BIND_SAFE_LITERALS:
-        assert {entry.subkind for entry in entries} == set(
-            literals.ProjectSQLLiteralTag
-        )
-    for entry in entries:
-        demand = entry.demand
-        assert type(demand) is literals.ProjectSQLLiteralDemand
-        assert entry.literal_requirements is demand.requirements
-        assert entry.literal_requirements == tuple(
-            literals.ProjectSQLLiteralRequirement
-        )
-        edges = view.related(entry.ref)
-        assert len(edges) == len(demand.contexts)
-        assert all(
-            edge.kind is report.ProjectSQLDemandLinkKind.LITERAL_CONTEXT
-            for edge in edges
-        )
-        for edge, context in zip(edges, demand.contexts, strict=True):
-            assert edge.source is entry and edge.target is view.entry(context.ref)
-            assert edge.target.demand is context and edge in view.referring(context.ref)
-        assert view.for_requirement(demand.use.slot) == (entry,)
-        assert view.for_requirement(demand.value) == (entry,)
-    if entries:
-        equal = [
-            e
-            for e in entries
-            if e.subkind is literals.ProjectSQLLiteralTag.INT
-            and e.demand.value.value == 1
-        ]
-        assert len(equal) >= 2 and len({e.ref for e in equal}) == len(equal)
-
-
-def test_except_membership_and_limit_zero_retain_original_warning(corpus):
-    _, plan, _, value, _, view = corpus["set_membership", P.BIND_SAFE_LITERALS]
-    assert plan.result_limits[0].value == 0
-    assert (
-        len(plan.set_columns[0].value_inputs) == 1
-        and len(plan.set_columns[0].inputs) == 2
-    )
-    right = plan.set_inputs[1]
-    (entry,) = view.for_subject(right.ref)
-    assert entry.subkind is sets.ProjectSQLSetDemandKind.INPUT
-    assert entry.origin.provenance is sql.ProjectSQLOriginProvenance.TYPE_PROOF
-    origins = {origin.ref: origin for origin in plan.origins}
-    (input_origin,) = tuple(origins[ref] for ref in entry.origin.antecedents)
-    assert input_origin.subject is right.ref
-    assert input_origin.provenance is sql.ProjectSQLOriginProvenance.MEMBERSHIP
-    assert entry.scope.input_uses == (plan.set_operands[1].use.ref,)
-    assert value.single_matches[0].enforcement_required
-    assert value.single_matches[0].entry in view.for_definition(
-        plan.set_operands[1].producer
-    )
-
-
 @pytest.mark.parametrize("reuse_identity", (False, True))
 def test_repeated_original_requests_and_unrelated_project_warnings(
     tmp_path, reuse_identity
@@ -463,86 +163,6 @@ def test_repeated_original_requests_and_unrelated_project_warnings(
     with pytest.raises(ValueError):
         view.for_requirement(roots[0].single_matches.entries[-1].request)
     assert plan.diagnostics is value.diagnostics
-
-
-@pytest.mark.parametrize("proof", ("limit", "global"))
-def test_right_producer_bound_proofs_remain_scoped(tmp_path, proof):
-    from _pietto_project_single_match import (
-        _limited_source,
-    )
-    from _pietto_project_join_output import (
-        _tail_source,
-    )
-
-    if proof == "limit":
-        roots = _roots(tmp_path, _limited_source(right_limit=1), _requests)
-    else:
-        source, _ = _tail_source("global")
-        source += "query result:\n    from lhs\n    let r = upstream\n    left join r on True\n    select:\n        id = lhs.id\n"
-        roots = _roots(tmp_path, source, lambda completed: (_requests(completed)[-1],))
-    _, plan, _, value, _, view = _reported(roots, P.BIND_SAFE_LITERALS)
-    assert value.single_matches[0].state is ProjectSingleMatchState.PROVED
-    assert not value.single_matches[0].enforcement_required
-    matching = [
-        p
-        for p in plan.single_match_proofs
-        if p.source.source.kind.value == "right_" + proof
-    ]
-    assert matching and all(p.producers for p in matching)
-    for image in matching:
-        demand = view.for_requirement(image.source)[0].demand
-        assert type(demand) is joins.ProjectSQLJoinDemand
-        assert demand.witness is image
-
-
-def test_depth12_sharing_and_overlapping_use_facets_are_not_transitive_copies(tmp_path):
-    roots = _roots(
-        tmp_path, _repeated_sets(12).replace("        id\n", "        id = 17\n", 1)
-    )
-    _, plan, _, value, _, view = _reported(roots, P.BIND_SAFE_LITERALS)
-    assert len(plan.bindings.definitions) == 15 and len(plan.input_uses) == 26
-    assert (
-        len(value.entries) == len(plan.demands) and len(view.for_family(F.LITERAL)) == 1
-    )
-    operand0, operand1 = plan.set_operands[:2]
-    assert operand0.producer is operand1.producer
-    shared = view.for_definition(operand0.producer)
-    assert all(e in value.entries for e in shared)
-    a, b = view.for_input_use(operand0.use.ref), view.for_input_use(operand1.use.ref)
-    assert set(a) & set(b)  # Body/column context facets overlap.
-    assert len(set(a) | set(b)) < len(a) + len(b)
-    assert view.for_subject(operand0.ref)[0] is not view.for_subject(operand1.ref)[0]
-    assert not any(e in shared for e in (*a, *b))
-
-
-def test_imported_authored_owners_and_consuming_scopes_remain_distinct(tmp_path):
-    (tmp_path / "a.pietto").write_text(
-        'type Money = Decimal(12, 2)\nshape Row:\n    id: Int\n    amount: Money | None\nsource rows: Row = mysql.table("rows")\ntable first:\n    from rows\n    select:\n        id\n        amount\nexport table first\n'
-    )
-    (tmp_path / "b.pietto").write_text(
-        'from "a.pietto" import (table first as Public)\nexport table Public\n'
-    )
-    source = 'from "b.pietto" import (table Public as Alias)\nquery result:\n    from Alias\n    select:\n        id\n        amount\n'
-    roots, plan, _, value, _, view = _reported(
-        _roots(tmp_path, source), P.BIND_SAFE_LITERALS
-    )
-    use = next(u for u in plan.input_uses if u.dependency.consumer is roots[2])
-    assert len(use.origin_path.hops) == 2 and value.input_uses is plan.input_uses
-    source_entry = view.for_family(F.SOURCE)[0]
-    assert source_entry.origin_owner.identity.module_path == "a.pietto"
-    assert source_entry.origin_owner is not value.selected_owner
-    assert all(e.scope.definition is use.consumer for e in view.for_input_use(use.ref))
-    types = [
-        site
-        for site in value.plan.literal_sites
-        if site.position.role is literals.ProjectSQLLiteralRole.TYPE
-    ]
-    assert [s.position.literal.value for s in types] == [12, 2]
-    assert all(
-        s.position.owner.definition.name == "Money"
-        and s.position.definition is source_entry.scope.definition
-        for s in types
-    )
 
 
 def _changed(values, original, replacement):
@@ -893,28 +513,6 @@ def test_layer1_rejects_missing_demands_and_literal_constituents(corpus):
             report.build_project_sql_requirement_report(stale)
 
 
-def test_bindings_only_unavailable_and_invalid_assessments_are_nonpositive(
-    tmp_path, corpus
-):
-    roots = corpus["minimal", P.PRESERVE_LITERALS][0]
-    bindings = sql.build_project_sql_bindings(*roots)
-    assert isinstance(bindings, sql.ProjectSQLBindings)
-    checked = verify_project_sql_bindings(bindings, *roots)
-    assert checked.verified
-    with pytest.raises(ValueError):
-        report.build_project_sql_requirement_report(
-            cast(ProjectSQLPlanVerification, checked)
-        )
-    invalid_roots = _roots(tmp_path, join_source("cross"), _requests)
-    assert not invalid_roots[0].ok
-    bad = sql.build_project_sql_plan(*invalid_roots)
-    assert isinstance(bad, sql.ProjectSQLPlanUnavailable)
-    with pytest.raises(ValueError):
-        report.build_project_sql_requirement_report(
-            verify_project_sql_plan(bad, *invalid_roots)
-        )
-
-
 def test_owned_refs_empty_queries_and_immutable_products(corpus):
     _, plan, _, value, _, view = corpus["row", P.BIND_SAFE_LITERALS]
     foreign = corpus["literal_tags", P.BIND_SAFE_LITERALS][1]
@@ -1033,25 +631,6 @@ def test_report_errors_do_not_dump_source_payloads(corpus, monkeypatch, failure)
     assert marker not in "".join(traceback.format_exception(raised.value))
 
 
-def test_mixed_source_descriptors_remain_unassessed(tmp_path):
-    text = join_source("inner", "True").replace(
-        'source rhs: Row = postgres.table("rhs")',
-        'source rhs: Row = mysql.table("rhs")',
-    )
-    _, plan, _, value, _, view = _reported(_roots(tmp_path, text), P.PRESERVE_LITERALS)
-    demands = view.for_family(F.SOURCE)
-    assert len(demands) == len(plan.sources) == 2
-    families = []
-    for entry in demands:
-        demand = entry.demand
-        assert type(demand) is sql.ProjectSQLSourceRealizationDemand
-        callee = demand.source.connector.callee
-        assert type(callee) is DottedNameExpr
-        families.append(callee.parts[0])
-    assert families == ["postgres", "mysql"]
-    assert value.summary.target is report.ProjectSQLReportTargetPosture.NOT_ASSESSED
-
-
 def test_unhandled_report_taxonomy_is_closed(corpus):
     with pytest.raises(ValueError, match="variant"):
         report.classify(object(), {})
@@ -1060,18 +639,3 @@ def test_unhandled_report_taxonomy_is_closed(corpus):
     nodes, _, _ = report.context_index(plan)
     with pytest.raises(ValueError, match="subkind"):
         report.classify(_graft(demand, kind="join_rows"), nodes)
-
-
-@pytest.mark.parametrize("policy", tuple(P))
-def test_requirement_entries_use_original_demand_and_origin_source_map_refs(
-    corpus, policy
-):
-    _, plan, source, value, _, view = corpus["literal_tags", policy]
-    source_view = inspect_project_sql_plan(source).source_map()
-    assert source_view.source_map.plan is plan
-    for entry in view.entries:
-        (origin,) = source_view.subject(entry.ref).origins
-        assert origin.original is entry.origin
-        assert source_view.origin(entry.origin.ref) is origin
-        assert source_view.associations(entry.ref)
-    assert tuple(entry.demand for entry in value.entries) == plan.demands

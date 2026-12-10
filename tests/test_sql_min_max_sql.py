@@ -3,14 +3,16 @@ from __future__ import annotations
 import importlib.util
 import json
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 from typing import cast
 
 import pytest
 
+import _pietto_cli_public as cli_public
+
 import pietto.cli as cli
+from dataclasses import replace
 from pietto.errors import Severity
 from pietto.ir import (
     AggregateCallIR,
@@ -30,7 +32,7 @@ from pietto.ir import (
     build_ir,
 )
 from pietto.ir.model import StaticValue
-from pietto.parser_api import parse_file, parse_source
+from pietto.parser_api import parse_file
 from pietto.semantic import analyze
 from pietto.sql import SqlResult, emit_postgres_sql
 from pietto.sql.mysql import emit_mysql_sql
@@ -69,99 +71,45 @@ MIN_MAX_CLI_CASES: tuple[tuple[Path, str, str, str], ...] = (
     ),
 )
 
-HISTORICAL_SQL_CASES: tuple[tuple[Path, str, Callable[[ScriptIR], SqlResult]], ...] = (
+HISTORICAL_SQL_CASES: tuple[tuple[Path, str, str], ...] = (
     (
         Path("tests/fixtures/phase19/postgres_count_aggregate.pietto"),
         "emit_sql_count_aggregate.sql",
-        emit_postgres_sql,
+        "postgres",
     ),
     (
         Path("tests/fixtures/phase19/mysql_count_aggregate.pietto"),
         "emit_mysql_count_aggregate.sql",
-        emit_mysql_sql,
+        "mysql",
     ),
     (
         Path("tests/fixtures/phase20/postgres_sum_avg_aggregate.pietto"),
         "emit_sql_sum_avg_aggregate.sql",
-        emit_postgres_sql,
+        "postgres",
     ),
     (
         Path("tests/fixtures/phase20/mysql_sum_avg_aggregate.pietto"),
         "emit_mysql_sum_avg_aggregate.sql",
-        emit_mysql_sql,
+        "mysql",
     ),
-)
-
-SPAN = SourceSpan(
-    path="phase22-min-max-sql.pietto",
-    line=1,
-    column=1,
-    end_line=1,
-    end_column=2,
-)
-OWNER = SymbolId(SymbolNamespace.RELATION, "orders")
-INT_NON_NULL = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Int",
-    canonical_name="Int",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-INT_NULLABLE = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Int",
-    canonical_name="Int",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NULLABLE,
-)
-FLOAT_NULLABLE = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Float",
-    canonical_name="Float",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NULLABLE,
-)
-TEXT_NON_NULL = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Text",
-    canonical_name="Text",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-TEXT_NULLABLE = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Text",
-    canonical_name="Text",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NULLABLE,
 )
 
 
 @pytest.mark.parametrize(
-    ("input_path", "golden_name", "emitter", "artifact_name"),
+    ("input_path", "golden_name", "dialect", "artifact_name"),
     [
-        (POSTGRES_INPUT, POSTGRES_GOLDEN, emit_postgres_sql, "order_extremes"),
-        (MYSQL_INPUT, MYSQL_GOLDEN, emit_mysql_sql, "order_extremes"),
+        (POSTGRES_INPUT, POSTGRES_GOLDEN, "postgres", "order_extremes"),
+        (MYSQL_INPUT, MYSQL_GOLDEN, "mysql", "order_extremes"),
         (
             POSTGRES_GROUPED_INPUT,
             POSTGRES_GROUPED_GOLDEN,
-            emit_postgres_sql,
+            "postgres",
             "order_extremes_by_status",
         ),
         (
             MYSQL_GROUPED_INPUT,
             MYSQL_GROUPED_GOLDEN,
-            emit_mysql_sql,
+            "mysql",
             "order_extremes_by_status",
         ),
     ],
@@ -169,15 +117,14 @@ TEXT_NULLABLE = TypeRefIR(
 def test_direct_backend_min_max_sql_matches_reviewed_golden(
     input_path: Path,
     golden_name: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
     artifact_name: str,
 ) -> None:
-    result = emitter(_compile(input_path))
+    run = cli_public.run("emit-sql", input_path, "--dialect", dialect, cwd=REPO_ROOT)
 
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].name == artifact_name
-    assert _render_artifacts(result) == _golden_bytes(golden_name)
+    assert (run.code, run.err) == (0, b"")
+    assert run.text.startswith(f"-- {artifact_name}\n")
+    assert run.out == _golden_bytes(golden_name)
 
 
 @pytest.mark.parametrize(
@@ -358,16 +305,16 @@ def test_min_max_goldens_lock_extrema_function_and_qualification_shape(
         assert fragment in sql
 
 
-@pytest.mark.parametrize(("input_path", "golden_name", "emitter"), HISTORICAL_SQL_CASES)
+@pytest.mark.parametrize(("input_path", "golden_name", "dialect"), HISTORICAL_SQL_CASES)
 def test_historical_count_sum_avg_sql_goldens_remain_byte_stable(
     input_path: Path,
     golden_name: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
 ) -> None:
-    result = emitter(_compile(input_path))
+    run = cli_public.run("emit-sql", input_path, "--dialect", dialect, cwd=REPO_ROOT)
 
-    assert result.diagnostics == ()
-    assert _render_artifacts(result) == _golden_bytes(golden_name)
+    assert (run.code, run.err) == (0, b"")
+    assert run.out == _golden_bytes(golden_name)
 
 
 @pytest.mark.parametrize(
@@ -438,18 +385,15 @@ def test_invalid_min_max_emit_sql_json_output_fails_before_sql_without_writing(
 
 
 @pytest.mark.parametrize(
-    ("connector", "emitter", "quote"),
+    ("connector", "dialect", "quote"),
     [
-        ("postgres.table", emit_postgres_sql, '"'),
-        ("mysql.table", emit_mysql_sql, "`"),
+        ("postgres.table", "postgres", '"'),
+        ("mysql.table", "mysql", "`"),
     ],
 )
 @pytest.mark.parametrize("grouped", [False, True])
 def test_min_max_of_a_let_name_is_written_as_its_value(
-    connector: str,
-    emitter: Callable[[ScriptIR], SqlResult],
-    quote: str,
-    grouped: bool,
+    connector: str, dialect: str, quote: str, grouped: bool, tmp_path: Path
 ) -> None:
     """PL.48 (3): a single file accepts `min` and `max` of a whole `let` name
     of an `Int`, `Float`, `Decimal`, `Date` or `Timestamp` value, as a
@@ -457,7 +401,8 @@ def test_min_max_of_a_let_name_is_written_as_its_value(
     written in place stays PIE-S2315 (above). Before: PIE-S2315 at each
     call."""
 
-    parsed = parse_source(
+    (artifact,) = _emitted(
+        tmp_path,
         "shape Order:\n    status: Text\n    amount: Int\n    score: Float\n"
         "    price: Decimal(9, 2)\n    placed: Date | None\n    seen: Timestamp\n"
         f'source orders: Order = {connector}("orders")\n'
@@ -469,19 +414,14 @@ def test_min_max_of_a_let_name_is_written_as_its_value(
         + ("        status\n" if grouped else "")
         + "        high = max(doubled)\n        low = min(rate)\n"
         "        top = max(cost)\n        first = min(day)\n"
-        "        last = max(stamp)\n"
+        "        last = max(stamp)\n",
+        dialect,
     )
-    assert parsed.ast is not None
-    semantic_result = analyze(parsed.ast)
-    assert semantic_result.diagnostics == ()
-    ir_result = build_ir(semantic_result.script or parsed.ast, semantic_result.model)
-    assert ir_result.ir is not None
-    (artifact,) = emitter(ir_result.ir).artifacts
 
     def q(name: str) -> str:
         return f"{quote}{name}{quote}"
 
-    assert artifact.sql == (
+    assert artifact["sql"] == (
         "SELECT\n"
         + (f"    {q('status')} AS {q('status')},\n" if grouped else "")
         + f"    MAX(({q('amount')} * 2)) AS {q('high')},\n"
@@ -493,27 +433,23 @@ def test_min_max_of_a_let_name_is_written_as_its_value(
     )
 
 
-def test_postgresql_min_max_of_an_integer_let_value_is_bigint() -> None:
+def test_postgresql_min_max_of_an_integer_let_value_is_bigint(tmp_path: Path) -> None:
     """PostgreSQL types `MAX(5)` as integer, whose `*` and `+` fail beyond 32
     bits, so the argument is cast, as a widened operand is. Before the cast:
     `MAX(5) * 1000000000`, `integer out of range`."""
 
-    parsed = parse_source(
+    (artifact,) = _emitted(
+        tmp_path,
         "shape Order:\n    amount: Int\n    flag: Bool\n"
         'source orders: Order = postgres.table("orders")\n'
         "table order_extremes:\n    from orders\n"
         "    let five = 5\n    let pick = 5 if flag else 6\n    select:\n"
         "        high = max(five) * 1000000000\n"
-        "        low = min(pick) + 2147483647\n        top = max(amount)\n"
+        "        low = min(pick) + 2147483647\n        top = max(amount)\n",
+        "postgres",
     )
-    assert parsed.ast is not None
-    semantic_result = analyze(parsed.ast)
-    assert semantic_result.diagnostics == ()
-    ir_result = build_ir(semantic_result.script or parsed.ast, semantic_result.model)
-    assert ir_result.ir is not None
-    (artifact,) = emit_postgres_sql(ir_result.ir).artifacts
 
-    assert artifact.sql == (
+    assert artifact["sql"] == (
         "SELECT\n"
         '    MAX(CAST(5 AS bigint)) * 1000000000 AS "high",\n'
         '    MIN(CAST(CASE WHEN "flag" THEN 5 ELSE 6 END AS bigint)) + 2147483647'
@@ -523,31 +459,177 @@ def test_postgresql_min_max_of_an_integer_let_value_is_bigint() -> None:
     )
 
 
-def test_mysql_max_of_a_timestamp_date_trunc_is_datetime6() -> None:
+def test_mysql_max_of_a_timestamp_date_trunc_is_datetime6(tmp_path: Path) -> None:
     """A Timestamp is `DATETIME(6)` on MySQL, so its `date_trunc` is cast to
     it. Before: `MAX(TIMESTAMP(...))`, a `DATETIME` without fractional
     seconds digits."""
 
-    parsed = parse_source(
+    (artifact,) = _emitted(
+        tmp_path,
         "shape Order:\n    seen: Timestamp\n"
         'source orders: Order = mysql.table("orders")\n'
         "table order_extremes:\n    from orders\n"
         '    let start = date_trunc("month", seen)\n    select:\n'
-        "        last = max(start)\n"
+        "        last = max(start)\n",
+        "mysql",
     )
-    assert parsed.ast is not None
-    semantic_result = analyze(parsed.ast)
-    assert semantic_result.diagnostics == ()
-    ir_result = build_ir(semantic_result.script or parsed.ast, semantic_result.model)
-    assert ir_result.ir is not None
-    (artifact,) = emit_mysql_sql(ir_result.ir).artifacts
 
-    assert artifact.sql == (
+    assert artifact["sql"] == (
         "SELECT\n"
         "    MAX(CAST(TIMESTAMP(DATE_SUB(DATE(`seen`), INTERVAL"
         " (DAYOFMONTH(`seen`) - 1) DAY)) AS DATETIME(6))) AS `last`\n"
         "FROM `orders`"
     )
+
+
+def test_phase22_min_max_goldens_are_registered_and_audited() -> None:
+    goldens = _check_goldens()
+    sql_fixtures = cast(frozenset[str], getattr(goldens, "SQL_FIXTURES"))
+    fixture_inputs = cast(
+        dict[str, tuple[str, ...]],
+        getattr(goldens, "FIXTURE_INPUTS"),
+    )
+    reference_tests = cast(tuple[Path, ...], getattr(goldens, "REFERENCE_TESTS"))
+    audit = cast(Callable[[Path], tuple[str, ...]], getattr(goldens, "audit"))
+
+    assert {
+        POSTGRES_GOLDEN,
+        MYSQL_GOLDEN,
+        POSTGRES_GROUPED_GOLDEN,
+        MYSQL_GROUPED_GOLDEN,
+    } <= sql_fixtures
+    assert fixture_inputs[POSTGRES_GOLDEN] == (POSTGRES_INPUT.as_posix(),)
+    assert fixture_inputs[MYSQL_GOLDEN] == (MYSQL_INPUT.as_posix(),)
+    assert fixture_inputs[POSTGRES_GROUPED_GOLDEN] == (
+        POSTGRES_GROUPED_INPUT.as_posix(),
+    )
+    assert fixture_inputs[MYSQL_GROUPED_GOLDEN] == (MYSQL_GROUPED_INPUT.as_posix(),)
+    assert Path("tests/test_sql_min_max_sql.py") in reference_tests
+    assert audit(REPO_ROOT) == ()
+
+
+def _invalid_min_max_source(connector: str, select_body: str) -> str:
+    return (
+        "shape Order:\n"
+        "    status: Text\n"
+        "    amount: Int\n"
+        f'source orders: Order = {connector}("orders")\n'
+        "table order_extremes:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"{select_body}"
+    )
+
+
+def _check_goldens() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "pietto_phase22_check_goldens",
+        CHECK_GOLDENS_PATH,
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _golden_text(name: str) -> str:
+    return (GOLDEN_ROOT / name).read_text(encoding="utf-8")
+
+
+def _golden_sql(name: str) -> str:
+    """The SQL of a one-artifact golden, without its `--` name line and `;`."""
+
+    return _golden_text(name).split("\n", 1)[1].removesuffix(";\n")
+
+
+def _golden_bytes(name: str) -> bytes:
+    return (GOLDEN_ROOT / name).read_bytes()
+
+
+def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    document = json.loads(captured.out)
+    assert isinstance(document, dict)
+    return cast(dict[str, object], document)
+
+
+def _emitted(directory: Path, source: str, dialect: str) -> list[dict[str, str]]:
+    """The artifacts of `pietto emit-sql --format json`, which must succeed cleanly."""
+    run = cli_public.emit_sql(directory, source, dialect, "--format", "json")
+    assert (run.code, run.json["diagnostics"]) == (0, []), run.out
+    return run.json["artifacts"]
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
+
+
+SPAN = SourceSpan(
+    path="phase22-min-max-sql.pietto",
+    line=1,
+    column=1,
+    end_line=1,
+    end_column=2,
+)
+
+
+OWNER = SymbolId(SymbolNamespace.RELATION, "orders")
+
+
+INT_NON_NULL = TypeRefIR(
+    symbol=None,
+    canonical_symbol=None,
+    declared_name="Int",
+    canonical_name="Int",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+INT_NULLABLE = TypeRefIR(
+    symbol=None,
+    canonical_symbol=None,
+    declared_name="Int",
+    canonical_name="Int",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NULLABLE,
+)
+
+
+FLOAT_NULLABLE = TypeRefIR(
+    symbol=None,
+    canonical_symbol=None,
+    declared_name="Float",
+    canonical_name="Float",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NULLABLE,
+)
+
+
+TEXT_NON_NULL = TypeRefIR(
+    symbol=None,
+    canonical_symbol=None,
+    declared_name="Text",
+    canonical_name="Text",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+TEXT_NULLABLE = TypeRefIR(
+    symbol=None,
+    canonical_symbol=None,
+    declared_name="Text",
+    canonical_name="Text",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NULLABLE,
+)
 
 
 @pytest.mark.parametrize(
@@ -593,32 +675,6 @@ def test_malformed_hand_built_min_max_ir_fails_closed_with_pie_b1000(
     assert len(result.diagnostics) == 1
     assert result.diagnostics[0].code == "PIE-B1000"
     assert result.diagnostics[0].severity is Severity.ERROR
-
-
-def test_phase22_min_max_goldens_are_registered_and_audited() -> None:
-    goldens = _check_goldens()
-    sql_fixtures = cast(frozenset[str], getattr(goldens, "SQL_FIXTURES"))
-    fixture_inputs = cast(
-        dict[str, tuple[str, ...]],
-        getattr(goldens, "FIXTURE_INPUTS"),
-    )
-    reference_tests = cast(tuple[Path, ...], getattr(goldens, "REFERENCE_TESTS"))
-    audit = cast(Callable[[Path], tuple[str, ...]], getattr(goldens, "audit"))
-
-    assert {
-        POSTGRES_GOLDEN,
-        MYSQL_GOLDEN,
-        POSTGRES_GROUPED_GOLDEN,
-        MYSQL_GROUPED_GOLDEN,
-    } <= sql_fixtures
-    assert fixture_inputs[POSTGRES_GOLDEN] == (POSTGRES_INPUT.as_posix(),)
-    assert fixture_inputs[MYSQL_GOLDEN] == (MYSQL_INPUT.as_posix(),)
-    assert fixture_inputs[POSTGRES_GROUPED_GOLDEN] == (
-        POSTGRES_GROUPED_INPUT.as_posix(),
-    )
-    assert fixture_inputs[MYSQL_GROUPED_GOLDEN] == (MYSQL_GROUPED_INPUT.as_posix(),)
-    assert Path("tests/test_sql_min_max_sql.py") in reference_tests
-    assert audit(REPO_ROOT) == ()
 
 
 def _compile(path: Path) -> ScriptIR:
@@ -717,58 +773,3 @@ def _field(
 
 def _literal(value: StaticValue, value_type: TypeRefIR) -> LiteralIR:
     return LiteralIR(span=SPAN, value_type=value_type, value=value)
-
-
-def _invalid_min_max_source(connector: str, select_body: str) -> str:
-    return (
-        "shape Order:\n"
-        "    status: Text\n"
-        "    amount: Int\n"
-        f'source orders: Order = {connector}("orders")\n'
-        "table order_extremes:\n"
-        "    from orders\n"
-        "    select:\n"
-        f"{select_body}"
-    )
-
-
-def _check_goldens() -> ModuleType:
-    spec = importlib.util.spec_from_file_location(
-        "pietto_phase22_check_goldens",
-        CHECK_GOLDENS_PATH,
-    )
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _golden_text(name: str) -> str:
-    return (GOLDEN_ROOT / name).read_text(encoding="utf-8")
-
-
-def _golden_sql(name: str) -> str:
-    """The SQL of a one-artifact golden, without its `--` name line and `;`."""
-
-    return _golden_text(name).split("\n", 1)[1].removesuffix(";\n")
-
-
-def _golden_bytes(name: str) -> bytes:
-    return (GOLDEN_ROOT / name).read_bytes()
-
-
-def _render_artifacts(result: SqlResult) -> bytes:
-    """The artifacts as `emit-sql` text prints them: named, `;`-terminated."""
-
-    return (
-        "\n\n".join(f"-- {item.name}\n{item.sql};" for item in result.artifacts) + "\n"
-    ).encode("utf-8")
-
-
-def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
-    captured = capsys.readouterr()
-    assert captured.err == ""
-    document = json.loads(captured.out)
-    assert isinstance(document, dict)
-    return cast(dict[str, object], document)

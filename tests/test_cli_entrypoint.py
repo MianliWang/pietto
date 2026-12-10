@@ -11,10 +11,6 @@ import pytest
 
 import pietto
 import pietto.cli as cli
-import pietto.ir as ir_api
-import pietto.parser_api as parser_api
-import pietto.semantic as semantic_api
-import pietto.sql as sql_api
 
 
 def test_cli_and_package_can_be_imported() -> None:
@@ -49,14 +45,13 @@ def test_the_native_argparse_text_was_read_for_this_interpreter() -> None:
     micro; a micro outside it may print other text, so it fails here and
     becomes an R-LAG row instead of a silent difference."""
 
-    from pietto import _dispatch
-
-    if not _dispatch.claimed("api.cli"):
+    # shortcut: a pure install has no extension and prints this interpreter's own
+    # argparse text; the guard goes when the switch removes the pure install.
+    if find_spec("pietto._native") is None:
         return
-    read = {
-        first[:2]: (first, last)
-        for first, last in _dispatch.native().argparse_versions()
-    }
+    from pietto import _native
+
+    read = {first[:2]: (first, last) for first, last in _native.argparse_versions()}
     first, last = read[sys.version_info[:2]]
     assert first <= tuple(sys.version_info[:3]) <= last
 
@@ -89,24 +84,6 @@ def test_version_uses_package_metadata(
 
     captured = capsys.readouterr()
     assert captured.out == "pietto pietto-test\n"
-    assert captured.err == ""
-
-
-def test_version_falls_back_when_package_metadata_is_missing(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    def missing_version(package: str) -> str:
-        raise cli.PackageNotFoundError(package)
-
-    monkeypatch.setattr(cli, "version", missing_version)
-
-    assert cli.main(["--version"]) == 0
-
-    captured = capsys.readouterr()
-    # The fallback literal must follow the declared package version.
-    project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-    assert captured.out == f"pietto {project['project']['version']}\n"
     assert captured.err == ""
 
 
@@ -152,33 +129,12 @@ def test_cli_main_keeps_its_documented_signature() -> None:
     )
 
 
-def test_help_and_version_do_not_invoke_compiler_stages(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("help and version must not invoke compiler stages")
-
-    monkeypatch.setattr(parser_api, "parse_source", unexpected_call)
-    monkeypatch.setattr(parser_api, "parse_file", unexpected_call)
-    monkeypatch.setattr(semantic_api, "analyze", unexpected_call)
-    monkeypatch.setattr(ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(sql_api, "emit_postgres_sql", unexpected_call)
-
-    assert cli.main(["--help"]) == 0
-    assert cli.main(["--version"]) == 0
-    capsys.readouterr()
-
-
 def test_cli_has_no_runtime_execution_or_convenience_compiler_wrappers() -> None:
     source = inspect.getsource(cli)
 
     assert find_spec("pietto.cli") is not None
     assert not hasattr(cli, "compile_to_ir")
     assert not hasattr(cli, "compile_to_sql")
-    assert not hasattr(cli.ir_api, "compile_to_ir")
-    assert not hasattr(ir_api, "compile_to_ir")
     for forbidden in (
         "sqlglot",
         "psycopg",

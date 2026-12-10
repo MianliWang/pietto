@@ -1,32 +1,32 @@
+"""Named imports, aliases and binding collisions through `check --project`.
+
+The binding environments themselves have no public surface; the crate tests
+`pietto-project-core/tests/module_facts.rs` and `tests/mgraph_diag.rs` compare
+them with the oracle.
+"""
+
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError, fields, is_dataclass, replace
+import contextlib
+import io
 import json
-import os
 from pathlib import Path
-from types import MappingProxyType
 
 import pytest
 
 import pietto
+import pietto.cli as cli
+from dataclasses import FrozenInstanceError
+from dataclasses import replace
+from pietto._project.model import ProjectParseCheckResult
+from pietto._project.model import ProjectSemanticResult
+from pietto._project.model import ProjectSymbolKind
+from pietto._project.model import ProjectSymbolNamespace
+from pietto._project.model import build_empty_project_semantic_result
+from types import MappingProxyType
 import pietto._project.check as project_check
 import pietto._project.module_bindings as module_bindings
-import pietto._project.module_catalog as module_catalog
-import pietto._project.module_exports as module_exports
-import pietto.cli as cli
-from pietto._project.json_v2 import project_check_result_to_json_dict
-from pietto._project.model import (
-    ProjectParseCheckResult,
-    ProjectSemanticResult,
-    ProjectSymbolKind,
-    ProjectSymbolNamespace,
-    build_empty_project_semantic_result,
-)
-from pietto._project.module_carrier import ProjectCompilationMode
 
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SOURCE_REL = "src/pietto/_project/module_bindings.py"
 
 SIX_KIND_SOURCE = (
     "type Email = Text\n"
@@ -83,6 +83,553 @@ def _configured_project(
     return root
 
 
+def _checked(root: Path) -> tuple[bool, list[tuple[str, str, int, int, str]]]:
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+        cli.main(["check", "--project", str(root), "--format", "json"])
+    document = json.loads(stdout.getvalue())
+    return document["ok"], [
+        (
+            item["code"],
+            item["location"]["path"],
+            item["location"]["line"],
+            item["location"]["column"],
+            item["message"],
+        )
+        for item in document["diagnostics"]
+    ]
+
+
+def test_modules_without_imports(tmp_path: Path) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "a.pietto": "shape A:\n    id: Int\n",
+            "b.pietto": "shape B:\n    id: Int\n",
+        },
+    )
+
+    assert _checked(root) == (True, [])
+
+
+def test_exact_six_named_import_kinds_resolve_from_direct_facade(
+    tmp_path: Path,
+) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
+            "main.pietto": SIX_KIND_IMPORTS,
+        },
+    )
+
+    assert _checked(root) == (True, [])
+
+
+def test_unaliased_import_uses_exported_name(tmp_path: Path) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
+            "main.pietto": 'from "library.pietto" import (\n    shape Customer)\n',
+        },
+    )
+
+    assert _checked(root) == (True, [])
+
+
+def test_alias_changes_only_local_binding_name(tmp_path: Path) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
+            "main.pietto": 'from "library.pietto" import (\n    shape Customer as Buyer)\nsource buyers: Buyer = postgres.table("buyers")\n',
+        },
+    )
+
+    assert _checked(root) == (True, [])
+
+
+def test_target_resolution_preserves_exact_path_case_and_unicode(
+    tmp_path: Path,
+) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "Mód.pietto": "shape Row:\n    id: Int\nexport (\n    shape Row)\n",
+            "main.pietto": 'from "Mód.pietto" import (\n    shape Row as Exact)\nfrom "mód.pietto" import (\n    shape Row as Folded)\n',
+        },
+    )
+
+    assert _checked(root) == (
+        False,
+        [
+            (
+                "PIE-S2701",
+                "main.pietto",
+                3,
+                6,
+                'Unresolved module import target: "mód.pietto"; did you mean "Mód.pietto"? An import path is the project-root-relative path of a selected source, with / separators',
+            )
+        ],
+    )
+
+
+def test_unknown_exported_name_retains_issue_without_winner(tmp_path: Path) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
+            "main.pietto": 'from "library.pietto" import (\n    shape Missing)\n',
+        },
+    )
+
+    assert _checked(root) == (
+        False,
+        [
+            (
+                "PIE-S2705",
+                "main.pietto",
+                2,
+                11,
+                'Unknown imported declaration: shape Missing from "library.pietto"',
+            )
+        ],
+    )
+
+
+def test_private_or_unexported_declaration_is_not_importable(tmp_path: Path) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": SIX_KIND_SOURCE,
+            "main.pietto": 'from "library.pietto" import (\n    shape Customer)\n',
+        },
+    )
+
+    assert _checked(root) == (
+        False,
+        [
+            (
+                "PIE-S2705",
+                "main.pietto",
+                2,
+                11,
+                'Imported declaration is private or not exported: shape Customer from "library.pietto"',
+            )
+        ],
+    )
+
+
+def test_namespace_or_kind_disagreement_retains_inconsistent_facade_issue(
+    tmp_path: Path,
+) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": 'shape Shared:\n    id: Int\nshape Row:\n    id: Int\nsource rows: Row = postgres.table("public.rows")\nquery Shared:\n    from rows\n    select:\n        id\nexport (\n    query Shared)\n',
+            "main.pietto": 'from "library.pietto" import (\n    shape Shared)\n',
+        },
+    )
+
+    assert _checked(root) == (
+        False,
+        [
+            (
+                "PIE-S2705",
+                "main.pietto",
+                2,
+                11,
+                'Imported declaration is private or not exported: shape Shared from "library.pietto"',
+            )
+        ],
+    )
+
+
+def test_ambiguous_target_facade_retains_all_entries_without_winner(
+    tmp_path: Path,
+) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": "shape Shared:\n    id: Int\nexport (\n    shape Shared,\n    shape Shared)\n",
+            "main.pietto": 'from "library.pietto" import (\n    shape Shared)\n',
+        },
+    )
+
+    assert _checked(root) == (
+        False,
+        [
+            (
+                "PIE-S2704",
+                "library.pietto",
+                5,
+                11,
+                "Duplicate export request: shape Shared",
+            )
+        ],
+    )
+
+
+def test_local_declaration_and_import_collision_has_no_winner(tmp_path: Path) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
+            "main.pietto": 'shape Local:\n    id: Int\nfrom "library.pietto" import (\n    shape Customer as Local)\n',
+        },
+    )
+
+    assert _checked(root) == (
+        False,
+        [
+            (
+                "PIE-S2706",
+                "main.pietto",
+                4,
+                23,
+                "Import binding collides with a local declaration: Local",
+            )
+        ],
+    )
+
+
+def test_repeated_local_binding_name_has_no_first_or_last_winner(
+    tmp_path: Path,
+) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
+            "main.pietto": 'from "library.pietto" import (\n    shape Customer as Shared,\n    type Email as Shared)\n',
+        },
+    )
+
+    assert _checked(root) == (
+        False,
+        [
+            (
+                "PIE-S2706",
+                "main.pietto",
+                2,
+                23,
+                "Import binding name is ambiguous: Shared",
+            )
+        ],
+    )
+
+
+def test_distinct_exported_names_aliased_to_same_local_name_collide(
+    tmp_path: Path,
+) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
+            "main.pietto": 'from "library.pietto" import (\n    shape Customer as Shared,\n    enum Status as Shared)\n',
+        },
+    )
+
+    assert _checked(root) == (
+        False,
+        [
+            (
+                "PIE-S2706",
+                "main.pietto",
+                2,
+                23,
+                "Import binding name is ambiguous: Shared",
+            )
+        ],
+    )
+
+
+def test_import_order_changes_evidence_order_not_collision_meaning(
+    tmp_path: Path,
+) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
+            "main.pietto": 'from "library.pietto" import (\n    enum Status as Shared,\n    shape Customer as Shared)\n',
+        },
+    )
+
+    assert _checked(root) == (
+        False,
+        [
+            (
+                "PIE-S2706",
+                "main.pietto",
+                2,
+                20,
+                "Import binding name is ambiguous: Shared",
+            )
+        ],
+    )
+
+
+def test_exact_duplicate_requests_remain_distinct_with_prior_evidence(
+    tmp_path: Path,
+) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
+            "main.pietto": 'from "library.pietto" import (\n    shape Customer as Shared,\n    shape Customer as Shared)\n',
+        },
+    )
+
+    assert _checked(root) == (
+        False,
+        [
+            (
+                "PIE-S2706",
+                "main.pietto",
+                2,
+                23,
+                "Import binding name is ambiguous: Shared",
+            )
+        ],
+    )
+
+
+def test_environment_set_preserves_selected_input_and_source_order(
+    tmp_path: Path,
+) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "a-library.pietto": "shape A:\n    id: Int\nexport (\n    shape A)\n",
+            "b-library.pietto": "shape B:\n    id: Int\nexport (\n    shape B)\n",
+            "z-main.pietto": 'from "b-library.pietto" import (\n    shape B)\nfrom "a-library.pietto" import (\n    shape A)\nfrom "a-library.pietto" import (\n    shape Missing)\nfrom "b-library.pietto" import (\n    shape Missing)\n',
+        },
+    )
+
+    assert _checked(root) == (
+        False,
+        [
+            (
+                "PIE-S2706",
+                "z-main.pietto",
+                6,
+                11,
+                "Import binding name is ambiguous: Missing",
+            )
+        ],
+    )
+
+
+def test_direct_explicit_reexport_entry_is_importable(tmp_path: Path) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "a-origin.pietto": "shape Original:\n    id: Int\nexport (\n    shape Original)\n",
+            "b-middle.pietto": 'from "a-origin.pietto" import (\n    shape Original as Shared)\nexport (\n    shape Shared)\n',
+            "c-consumer.pietto": 'from "b-middle.pietto" import (\n    shape Shared as Local)\nsource locals: Local = postgres.table("locals")\n',
+        },
+    )
+
+    assert _checked(root) == (True, [])
+
+
+def test_backfill_resolves_reexport_chains_to_a_fixpoint(tmp_path: Path) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "a-origin.pietto": "shape Original:\n    id: Int\nexport (\n    shape Original)\n",
+            "b-one.pietto": 'from "a-origin.pietto" import (\n    shape Original as One)\nexport (\n    shape One)\n',
+            "c-two.pietto": 'from "b-one.pietto" import (\n    shape One as Two)\nexport (\n    shape Two)\n',
+            "d-consumer.pietto": 'from "c-two.pietto" import (\n    shape Two as Final)\nsource finals: Final = postgres.table("finals")\n',
+        },
+    )
+
+    assert _checked(root) == (True, [])
+
+
+def test_matching_export_request_consumes_real_candidate_for_reexport(
+    tmp_path: Path,
+) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
+            "main.pietto": 'from "library.pietto" import (\n    shape Customer as Buyer)\nexport (\n    shape Buyer)\n',
+            "user.pietto": 'from "main.pietto" import (\n    shape Buyer)\nsource buyers: Buyer = postgres.table("buyers")\n',
+        },
+    )
+
+    assert _checked(root) == (True, [])
+
+
+@pytest.mark.parametrize(
+    ("raw_target", "expected"),
+    [
+        (
+            "missing.pietto",
+            (
+                False,
+                [
+                    (
+                        "PIE-S2701",
+                        "main.pietto",
+                        1,
+                        6,
+                        'Unresolved module import target: "missing.pietto"',
+                    )
+                ],
+            ),
+        ),
+        (
+            "../outside/../shared.pietto",
+            (
+                False,
+                [
+                    (
+                        "PIE-S2701",
+                        "main.pietto",
+                        1,
+                        6,
+                        'Unresolved module import target: "../outside/../shared.pietto"',
+                    )
+                ],
+            ),
+        ),
+        (
+            "https://example.invalid/module.pietto",
+            (
+                False,
+                [
+                    (
+                        "PIE-S2701",
+                        "main.pietto",
+                        1,
+                        6,
+                        'Unresolved module import target: "https://example.invalid/module.pietto"',
+                    )
+                ],
+            ),
+        ),
+        (
+            "missing/./module.pietto",
+            (
+                False,
+                [
+                    (
+                        "PIE-S2701",
+                        "main.pietto",
+                        1,
+                        6,
+                        'Unresolved module import target: "missing/./module.pietto"',
+                    )
+                ],
+            ),
+        ),
+        (
+            "",
+            (
+                False,
+                [
+                    (
+                        "PIE-S2701",
+                        "main.pietto",
+                        1,
+                        6,
+                        'Unresolved module import target: ""',
+                    )
+                ],
+            ),
+        ),
+    ],
+)
+def test_unselected_target_fails_closed_without_filesystem_discovery(
+    tmp_path: Path, raw_target: str, expected: tuple[bool, list[tuple]]
+) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
+            "main.pietto": f'from "{raw_target}" import (\n    shape Customer)\n',
+        },
+    )
+
+    assert _checked(root) == expected
+
+
+def test_schema_v2_text_and_json_remain_exact_and_private(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
+            "main.pietto": 'from "library.pietto" import (\n    shape Customer)\n',
+        },
+    )
+    assert cli.main(["check", "--project", str(root)]) == 0
+    text_capture = capsys.readouterr()
+    assert text_capture.out == "Project check OK: .\nFiles checked: 2\n"
+    assert text_capture.err == ""
+    assert cli.main(["check", "--project", str(root), "--format", "json"]) == 0
+    capture = capsys.readouterr()
+    document = json.loads(capture.out)
+    assert tuple(document) == (
+        "schema_version",
+        "command",
+        "mode",
+        "ok",
+        "project",
+        "inputs",
+        "diagnostics",
+        "cli_errors",
+        "result",
+    )
+    assert document["ok"] is True
+    assert capture.err == ""
+    for forbidden in (
+        "module_bindings",
+        "module_graph",
+        "ProjectModuleBinding",
+        "local_binding_name",
+        "unresolved_target_module",
+        "import_binding_collision",
+    ):
+        assert forbidden not in capture.out
+
+
+def test_schema_v1_semantics_json_and_binding_absence_remain_exact(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _configured_project(
+        tmp_path / "project",
+        {
+            "a.pietto": "type Shared = Int\n",
+            "b.pietto": "type Shared = Text\n",
+        },
+        schema_version=1,
+    )
+    assert cli.main(["check", "--project", str(root), "--format", "json"]) == 1
+    capture = capsys.readouterr()
+    document = json.loads(capture.out)
+    assert [item["code"] for item in document["diagnostics"]] == ["PIE-S2001"]
+    assert capture.err == ""
+    assert "module_bindings" not in capture.out
+
+
+def test_no_public_binding_surface() -> None:
+    for name in (
+        "ProjectImportedBindingIdentity",
+        "ProjectModuleImportRequest",
+        "ProjectResolvedImportedBinding",
+        "ProjectModuleBindingIssue",
+        "ProjectModuleBindingEnvironment",
+        "ProjectModuleBindingEnvironmentSet",
+    ):
+        assert not hasattr(pietto, name)
+
+
 def _semantic_project(
     root: Path,
     sources: dict[str, str],
@@ -130,71 +677,6 @@ def _simple_semantic(
         },
     )
     return semantic
-
-
-def test_binding_carrier_enums_fields_privacy_and_manifest_are_locked() -> None:
-    assert module_bindings.__all__ == ()
-    assert tuple(module_bindings.ProjectModuleBindingIssueStatus) == (
-        module_bindings.ProjectModuleBindingIssueStatus.UNRESOLVED_TARGET_MODULE,
-        module_bindings.ProjectModuleBindingIssueStatus.UNKNOWN_EXPORTED_NAME,
-        module_bindings.ProjectModuleBindingIssueStatus.PRIVATE_OR_UNEXPORTED_DECLARATION,
-        module_bindings.ProjectModuleBindingIssueStatus.INCONSISTENT_TARGET_FACADE,
-        module_bindings.ProjectModuleBindingIssueStatus.AMBIGUOUS_TARGET_FACADE,
-        module_bindings.ProjectModuleBindingIssueStatus.LOCAL_DECLARATION_COLLISION,
-        module_bindings.ProjectModuleBindingIssueStatus.IMPORT_BINDING_COLLISION,
-        module_bindings.ProjectModuleBindingIssueStatus.DUPLICATE_SOURCE_REQUEST,
-    )
-    expected_fields = {
-        module_bindings.ProjectImportedBindingIdentity: (
-            "owning_module_path",
-            "namespace",
-            "declaration_kind",
-            "local_binding_name",
-        ),
-        module_bindings.ProjectModuleImportRequest: (
-            "identity",
-            "target_module_path",
-            "exported_name",
-            "module_statement_position",
-            "item_position",
-            "source_statement",
-            "source_item",
-        ),
-        module_bindings.ProjectResolvedImportedBinding: (
-            "identity",
-            "target_module_path",
-            "target_identity",
-            "request",
-            "resolved_entry",
-        ),
-        module_bindings.ProjectModuleBindingIssue: (
-            "status",
-            "request",
-            "target_surfaces",
-            "target_entries",
-            "target_occurrences",
-            "local_occurrences",
-            "competing_requests",
-            "prior_requests",
-        ),
-        module_bindings.ProjectModuleBindingEnvironment: (
-            "module",
-            "requests",
-            "bindings",
-            "issues",
-            "_bindings_by_identity",
-        ),
-        module_bindings.ProjectModuleBindingEnvironmentSet: (
-            "environments",
-            "imported_export_candidates",
-            "_environments_by_path",
-        ),
-    }
-    for carrier, names in expected_fields.items():
-        assert is_dataclass(carrier)
-        assert tuple(field.name for field in fields(carrier)) == names
-        assert getattr(carrier, "__dataclass_params__").frozen
-        assert "__dict__" not in getattr(carrier, "__slots__")
 
 
 def test_binding_carrier_constructors_reject_wrong_types_and_identity_rewrites(
@@ -304,410 +786,6 @@ def test_binding_carrier_constructors_reject_wrong_types_and_identity_rewrites(
         )
 
 
-def test_modules_without_imports_build_empty_ordered_environments(
-    tmp_path: Path,
-) -> None:
-    _, semantic = _semantic_project(
-        tmp_path / "project",
-        {
-            "a.pietto": "shape A:\n    id: Int\n",
-            "b.pietto": "shape B:\n    id: Int\n",
-        },
-    )
-    environments = _required_bindings(semantic).environments
-    assert tuple(item.module.path for item in environments) == (
-        "a.pietto",
-        "b.pietto",
-    )
-    assert all(
-        item.requests == item.bindings == item.issues == () for item in environments
-    )
-
-
-def test_exact_six_named_import_kinds_resolve_from_direct_facade(
-    tmp_path: Path,
-) -> None:
-    environment = _environment(
-        _simple_semantic(tmp_path, SIX_KIND_IMPORTS),
-        "main.pietto",
-    )
-    assert len(environment.requests) == 6
-    assert len(environment.bindings) == 6
-    assert environment.issues == ()
-    assert tuple(
-        binding.identity.declaration_kind for binding in environment.bindings
-    ) == (
-        ProjectSymbolKind.TYPE_ALIAS,
-        ProjectSymbolKind.ENUM,
-        ProjectSymbolKind.SHAPE,
-        ProjectSymbolKind.SOURCE,
-        ProjectSymbolKind.TABLE,
-        ProjectSymbolKind.QUERY,
-    )
-
-
-def test_unaliased_import_uses_exported_name_for_local_identity(
-    tmp_path: Path,
-) -> None:
-    binding = _environment(
-        _simple_semantic(
-            tmp_path,
-            'from "library.pietto" import (\n    shape Customer)\n',
-        ),
-        "main.pietto",
-    ).bindings[0]
-    assert binding.request.source_item.local_name is None
-    assert binding.identity.local_binding_name == "Customer"
-    assert binding.target_identity.declared_name == "Customer"
-
-
-def test_alias_changes_only_local_binding_name_and_preserves_target_identity(
-    tmp_path: Path,
-) -> None:
-    binding = _environment(
-        _simple_semantic(
-            tmp_path,
-            'from "library.pietto" import (\n    shape Customer as Buyer)\n',
-        ),
-        "main.pietto",
-    ).bindings[0]
-    assert binding.identity.local_binding_name == "Buyer"
-    assert binding.identity.owning_module_path == "main.pietto"
-    assert binding.target_identity == module_catalog.ProjectNominalDeclarationIdentity(
-        module_path="library.pietto",
-        namespace=ProjectSymbolNamespace.TYPE,
-        declaration_kind=ProjectSymbolKind.SHAPE,
-        declared_name="Customer",
-    )
-
-
-def test_target_resolution_preserves_exact_path_case_and_unicode(
-    tmp_path: Path,
-) -> None:
-    _, semantic = _semantic_project(
-        tmp_path / "project",
-        {
-            "Mód.pietto": "shape Row:\n    id: Int\nexport (\n    shape Row)\n",
-            "main.pietto": (
-                'from "Mód.pietto" import (\n'
-                "    shape Row as Exact)\n"
-                'from "mód.pietto" import (\n'
-                "    shape Row as Folded)\n"
-            ),
-        },
-    )
-    environment = _environment(semantic, "main.pietto")
-    assert tuple(
-        binding.identity.local_binding_name for binding in environment.bindings
-    ) == ("Exact",)
-    assert environment.bindings[0].target_module_path == "Mód.pietto"
-    assert environment.issues[0].status is (
-        module_bindings.ProjectModuleBindingIssueStatus.UNRESOLVED_TARGET_MODULE
-    )
-
-
-def test_unselected_target_fails_closed_without_filesystem_discovery(
-    tmp_path: Path,
-) -> None:
-    raw_targets = (
-        "missing.pietto",
-        "../outside/../shared.pietto",
-        "https://example.invalid/module.pietto",
-        "missing/./module.pietto",
-        "",
-    )
-    for position, raw_target in enumerate(raw_targets):
-        semantic = _simple_semantic(
-            tmp_path / f"target-{position}",
-            f'from "{raw_target}" import (\n    shape Customer)\n',
-        )
-        environment = _environment(semantic, "main.pietto")
-        assert environment.bindings == ()
-        assert environment.requests[0].target_module_path == raw_target
-        assert tuple(issue.status for issue in environment.issues) == (
-            module_bindings.ProjectModuleBindingIssueStatus.UNRESOLVED_TARGET_MODULE,
-        )
-
-
-def test_unknown_exported_name_retains_issue_without_winner(tmp_path: Path) -> None:
-    environment = _environment(
-        _simple_semantic(
-            tmp_path,
-            'from "library.pietto" import (\n    shape Missing)\n',
-        ),
-        "main.pietto",
-    )
-    assert environment.bindings == ()
-    issue = environment.issues[0]
-    assert (
-        issue.status
-        is module_bindings.ProjectModuleBindingIssueStatus.UNKNOWN_EXPORTED_NAME
-    )
-    assert len(issue.target_surfaces) == 1
-    assert issue.target_entries == issue.target_occurrences == ()
-
-
-def test_private_or_unexported_declaration_is_not_importable(
-    tmp_path: Path,
-) -> None:
-    environment = _environment(
-        _simple_semantic(
-            tmp_path,
-            'from "library.pietto" import (\n    shape Customer)\n',
-            library_source=SIX_KIND_SOURCE,
-        ),
-        "main.pietto",
-    )
-    assert environment.bindings == ()
-    issue = environment.issues[0]
-    assert issue.status is (
-        module_bindings.ProjectModuleBindingIssueStatus.PRIVATE_OR_UNEXPORTED_DECLARATION
-    )
-    assert tuple(item.identity.declared_name for item in issue.target_occurrences) == (
-        "Customer",
-    )
-
-
-def test_namespace_or_kind_disagreement_retains_inconsistent_facade_issue(
-    tmp_path: Path,
-) -> None:
-    library = (
-        "shape Shared:\n"
-        "    id: Int\n"
-        "shape Row:\n"
-        "    id: Int\n"
-        'source rows: Row = postgres.table("public.rows")\n'
-        "query Shared:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        id\n"
-        "export (\n"
-        "    query Shared)\n"
-    )
-    environment = _environment(
-        _simple_semantic(
-            tmp_path,
-            'from "library.pietto" import (\n    shape Shared)\n',
-            library_source=library,
-        ),
-        "main.pietto",
-    )
-    issue = environment.issues[0]
-    assert issue.status is (
-        module_bindings.ProjectModuleBindingIssueStatus.INCONSISTENT_TARGET_FACADE
-    )
-    assert tuple(entry.declaration_kind for entry in issue.target_entries) == (
-        ProjectSymbolKind.QUERY,
-    )
-    assert tuple(
-        occurrence.identity.declaration_kind for occurrence in issue.target_occurrences
-    ) == (ProjectSymbolKind.SHAPE, ProjectSymbolKind.QUERY)
-    exact_private_occurrence = issue.target_occurrences[0]
-    with pytest.raises(ValueError, match="prove its status"):
-        module_bindings.ProjectModuleBindingIssue(
-            status=(
-                module_bindings.ProjectModuleBindingIssueStatus.PRIVATE_OR_UNEXPORTED_DECLARATION
-            ),
-            request=issue.request,
-            target_surfaces=issue.target_surfaces,
-            target_occurrences=(exact_private_occurrence,),
-        )
-
-
-def test_ambiguous_target_facade_retains_all_entries_without_winner(
-    tmp_path: Path,
-) -> None:
-    library = (
-        "shape Shared:\n    id: Int\nexport (\n    shape Shared,\n    shape Shared)\n"
-    )
-    environment = _environment(
-        _simple_semantic(
-            tmp_path,
-            'from "library.pietto" import (\n    shape Shared)\n',
-            library_source=library,
-        ),
-        "main.pietto",
-    )
-    assert environment.bindings == ()
-    issue = environment.issues[0]
-    assert issue.status is (
-        module_bindings.ProjectModuleBindingIssueStatus.AMBIGUOUS_TARGET_FACADE
-    )
-    assert len(issue.target_entries) == 2
-
-
-def test_local_declaration_and_import_collision_has_no_winner(
-    tmp_path: Path,
-) -> None:
-    environment = _environment(
-        _simple_semantic(
-            tmp_path,
-            (
-                "shape Local:\n"
-                "    id: Int\n"
-                'from "library.pietto" import (\n'
-                "    shape Customer as Local)\n"
-            ),
-        ),
-        "main.pietto",
-    )
-    assert environment.bindings == ()
-    issue = environment.issues[0]
-    assert issue.status is (
-        module_bindings.ProjectModuleBindingIssueStatus.LOCAL_DECLARATION_COLLISION
-    )
-    assert tuple(item.identity.declared_name for item in issue.local_occurrences) == (
-        "Local",
-    )
-
-
-def test_repeated_local_binding_name_has_no_first_or_last_winner(
-    tmp_path: Path,
-) -> None:
-    environment = _environment(
-        _simple_semantic(
-            tmp_path,
-            (
-                'from "library.pietto" import (\n'
-                "    shape Customer as Shared,\n"
-                "    type Email as Shared)\n"
-            ),
-        ),
-        "main.pietto",
-    )
-    assert environment.bindings == ()
-    assert tuple(issue.status for issue in environment.issues) == (
-        module_bindings.ProjectModuleBindingIssueStatus.IMPORT_BINDING_COLLISION,
-        module_bindings.ProjectModuleBindingIssueStatus.IMPORT_BINDING_COLLISION,
-    )
-    assert all(len(issue.competing_requests) == 1 for issue in environment.issues)
-
-
-def test_distinct_exported_names_aliased_to_same_local_name_collide(
-    tmp_path: Path,
-) -> None:
-    environment = _environment(
-        _simple_semantic(
-            tmp_path,
-            (
-                'from "library.pietto" import (\n'
-                "    shape Customer as Shared,\n"
-                "    enum Status as Shared)\n"
-            ),
-        ),
-        "main.pietto",
-    )
-    assert environment.bindings == ()
-    assert {request.exported_name for request in environment.requests} == {
-        "Customer",
-        "Status",
-    }
-    assert all(
-        issue.status
-        is module_bindings.ProjectModuleBindingIssueStatus.IMPORT_BINDING_COLLISION
-        for issue in environment.issues
-    )
-
-
-def test_exact_duplicate_requests_remain_distinct_with_prior_evidence(
-    tmp_path: Path,
-) -> None:
-    environment = _environment(
-        _simple_semantic(
-            tmp_path,
-            (
-                'from "library.pietto" import (\n'
-                "    shape Customer as Shared,\n"
-                "    shape Customer as Shared)\n"
-            ),
-        ),
-        "main.pietto",
-    )
-    assert len(environment.requests) == 2
-    assert environment.requests[0] != environment.requests[1]
-    duplicate = next(
-        issue
-        for issue in environment.issues
-        if issue.status
-        is module_bindings.ProjectModuleBindingIssueStatus.DUPLICATE_SOURCE_REQUEST
-    )
-    assert duplicate.request is environment.requests[1]
-    assert duplicate.prior_requests == (environment.requests[0],)
-    assert environment.bindings == ()
-
-
-def test_import_order_changes_evidence_order_not_collision_meaning(
-    tmp_path: Path,
-) -> None:
-    first = _environment(
-        _simple_semantic(
-            tmp_path / "first",
-            (
-                'from "library.pietto" import (\n'
-                "    shape Customer as Shared,\n"
-                "    enum Status as Shared)\n"
-            ),
-        ),
-        "main.pietto",
-    )
-    second = _environment(
-        _simple_semantic(
-            tmp_path / "second",
-            (
-                'from "library.pietto" import (\n'
-                "    enum Status as Shared,\n"
-                "    shape Customer as Shared)\n"
-            ),
-        ),
-        "main.pietto",
-    )
-    assert first.bindings == second.bindings == ()
-    assert sorted(issue.status for issue in first.issues) == sorted(
-        issue.status for issue in second.issues
-    )
-    assert tuple(request.exported_name for request in first.requests) == (
-        "Customer",
-        "Status",
-    )
-    assert tuple(request.exported_name for request in second.requests) == (
-        "Status",
-        "Customer",
-    )
-
-
-def test_environment_set_preserves_selected_input_and_source_order(
-    tmp_path: Path,
-) -> None:
-    _, semantic = _semantic_project(
-        tmp_path / "project",
-        {
-            "a-library.pietto": "shape A:\n    id: Int\nexport (\n    shape A)\n",
-            "b-library.pietto": "shape B:\n    id: Int\nexport (\n    shape B)\n",
-            "z-main.pietto": (
-                'from "b-library.pietto" import (\n'
-                "    shape B)\n"
-                'from "a-library.pietto" import (\n'
-                "    shape A)\n"
-            ),
-        },
-    )
-    environments = _required_bindings(semantic).environments
-    assert tuple(item.module.path for item in environments) == (
-        "a-library.pietto",
-        "b-library.pietto",
-        "z-main.pietto",
-    )
-    main = environments[-1]
-    assert tuple(request.target_module_path for request in main.requests) == (
-        "b-library.pietto",
-        "a-library.pietto",
-    )
-    assert tuple(binding.identity.local_binding_name for binding in main.bindings) == (
-        "B",
-        "A",
-    )
-
-
 def test_environment_values_lookups_and_collections_are_immutable(
     tmp_path: Path,
 ) -> None:
@@ -728,305 +806,3 @@ def test_environment_values_lookups_and_collections_are_immutable(
         setattr(binding, "target_module_path", "other.pietto")
     with pytest.raises(TypeError):
         environment._bindings_by_identity[binding.identity] = ()  # type: ignore[index]
-
-
-def test_resolved_binding_keeps_separate_local_and_nominal_identities(
-    tmp_path: Path,
-) -> None:
-    binding = _environment(
-        _simple_semantic(
-            tmp_path,
-            'from "library.pietto" import (\n    shape Customer as LocalCustomer)\n',
-        ),
-        "main.pietto",
-    ).bindings[0]
-    assert binding.identity == module_bindings.ProjectImportedBindingIdentity(
-        owning_module_path="main.pietto",
-        namespace=ProjectSymbolNamespace.TYPE,
-        declaration_kind=ProjectSymbolKind.SHAPE,
-        local_binding_name="LocalCustomer",
-    )
-    assert binding.target_identity.module_path == "library.pietto"
-    assert binding.target_identity.declared_name == "Customer"
-    assert binding.identity != binding.target_identity
-
-
-def test_direct_explicit_reexport_entry_is_importable_without_identity_rewrite(
-    tmp_path: Path,
-) -> None:
-    _, semantic = _semantic_project(
-        tmp_path / "project",
-        {
-            "a-origin.pietto": (
-                "shape Original:\n    id: Int\nexport (\n    shape Original)\n"
-            ),
-            "b-middle.pietto": (
-                'from "a-origin.pietto" import (\n'
-                "    shape Original as Shared)\n"
-                "export (\n"
-                "    shape Shared)\n"
-            ),
-            "c-consumer.pietto": (
-                'from "b-middle.pietto" import (\n    shape Shared as Local)\n'
-            ),
-        },
-    )
-    binding = _environment(semantic, "c-consumer.pietto").bindings[0]
-    assert binding.resolved_entry.origin is (
-        module_exports.ProjectModuleExportEntryOrigin.EXPLICIT_REEXPORT
-    )
-    assert binding.target_identity.module_path == "a-origin.pietto"
-    assert binding.target_identity.declared_name == "Original"
-    assert binding.identity.local_binding_name == "Local"
-
-
-def test_backfill_resolves_reexport_chains_to_a_fixpoint_without_graph_state(
-    tmp_path: Path,
-) -> None:
-    _, semantic = _semantic_project(
-        tmp_path / "project",
-        {
-            "a-origin.pietto": (
-                "shape Original:\n    id: Int\nexport (\n    shape Original)\n"
-            ),
-            "b-one.pietto": (
-                'from "a-origin.pietto" import (\n'
-                "    shape Original as One)\n"
-                "export (\n"
-                "    shape One)\n"
-            ),
-            "c-two.pietto": (
-                'from "b-one.pietto" import (\n    shape One as Two)\nexport (\n    shape Two)\n'
-            ),
-            "d-consumer.pietto": (
-                'from "c-two.pietto" import (\n    shape Two as Final)\n'
-            ),
-        },
-    )
-    # A re-export of a re-export resolves: every hop binds the one original
-    # declaration, and no hop limit applies.
-    original = _environment(semantic, "b-one.pietto").bindings[0].target_identity
-    assert original.module_path == "a-origin.pietto"
-    assert len(_environment(semantic, "c-two.pietto").bindings) == 1
-    consumer = _environment(semantic, "d-consumer.pietto")
-    assert consumer.issues == ()
-    assert tuple(binding.target_identity for binding in consumer.bindings) == (
-        original,
-    )
-    assert semantic.diagnostics == ()
-    assert not hasattr(_required_bindings(semantic), "graph")
-    assert not hasattr(_required_bindings(semantic), "cycles")
-
-
-def test_slice6_candidate_proof_positions_and_alias_span_are_exact(
-    tmp_path: Path,
-) -> None:
-    semantic = _simple_semantic(
-        tmp_path,
-        'from "library.pietto" import (\n    shape Customer as Buyer)\n',
-    )
-    binding = _environment(semantic, "main.pietto").bindings[0]
-    candidate = _required_bindings(semantic).imported_export_candidates[-1]
-    assert candidate.owning_module_path == "main.pietto"
-    assert candidate.local_binding_name == "Buyer"
-    assert candidate.target_identity == binding.target_identity
-    assert candidate.proof is (
-        module_exports.ProjectImportedBindingCandidateProof.EXPLICIT_NAMED_IMPORT
-    )
-    assert candidate.module_statement_position == 0
-    assert candidate.item_position == 0
-    assert candidate.source_span == binding.request.source_item.local_name_span
-
-
-def test_matching_export_request_consumes_real_candidate_for_reexport(
-    tmp_path: Path,
-) -> None:
-    semantic = _simple_semantic(
-        tmp_path,
-        (
-            'from "library.pietto" import (\n'
-            "    shape Customer as Buyer)\n"
-            "export (\n"
-            "    shape Buyer)\n"
-        ),
-    )
-    assert semantic.module_exports is not None
-    surface = semantic.module_exports.find_module_path("main.pietto")[0]
-    assert len(surface.entries) == 1
-    entry = surface.entries[0]
-    assert (
-        entry.origin is module_exports.ProjectModuleExportEntryOrigin.EXPLICIT_REEXPORT
-    )
-    assert entry.target_identity.module_path == "library.pietto"
-    assert isinstance(
-        entry.resolved_from, module_exports.ProjectImportedExportCandidate
-    )
-
-
-def test_schema_v2_semantic_result_retains_private_bindings_and_fail_closed_posture(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic = _semantic_project(
-        tmp_path / "project",
-        {
-            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
-            "main.pietto": 'from "library.pietto" import (\n    shape Customer)\n',
-        },
-    )
-    assert parse_result.ok
-    assert semantic.compilation_mode is ProjectCompilationMode.EXPLICIT_MODULES
-    assert semantic.selected_input_index is not None
-    assert semantic.module_catalogs is not None
-    assert semantic.module_bindings is not None
-    assert semantic.module_exports is not None
-    assert semantic.module_graph is not None
-    assert semantic.module_diagnostic_facts is not None
-    assert semantic.model is None
-    assert semantic.diagnostics == ()
-    assert not semantic.ok
-    assert (
-        ProjectSemanticResult(root=None, config_path=None, model=None).module_bindings
-        is None
-    )
-    assert (
-        ProjectSemanticResult(root=None, config_path=None, model=None).module_graph
-        is None
-    )
-
-
-def test_schema_v2_text_and_json_remain_exact_and_private(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    root = _configured_project(
-        tmp_path / "project",
-        {
-            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
-            "main.pietto": 'from "library.pietto" import (\n    shape Customer)\n',
-        },
-    )
-    assert cli.main(["check", "--project", str(root)]) == 0
-    text_capture = capsys.readouterr()
-    assert text_capture.out == "Project check OK: .\nFiles checked: 2\n"
-    assert text_capture.err == ""
-    assert cli.main(["check", "--project", str(root), "--format", "json"]) == 0
-    capture = capsys.readouterr()
-    document = json.loads(capture.out)
-    assert tuple(document) == (
-        "schema_version",
-        "command",
-        "mode",
-        "ok",
-        "project",
-        "inputs",
-        "diagnostics",
-        "cli_errors",
-        "result",
-    )
-    assert document["ok"] is True
-    assert capture.err == ""
-    for forbidden in (
-        "module_bindings",
-        "module_graph",
-        "ProjectModuleBinding",
-        "local_binding_name",
-        "unresolved_target_module",
-        "import_binding_collision",
-    ):
-        assert forbidden not in capture.out
-
-
-def test_schema_v1_semantics_json_and_binding_absence_remain_exact(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    root = _configured_project(
-        tmp_path / "project",
-        {
-            "a.pietto": "type Shared = Int\n",
-            "b.pietto": "type Shared = Text\n",
-        },
-        schema_version=1,
-    )
-    parse_result = project_check.check_project_parse_only(root)
-    semantic = build_empty_project_semantic_result(parse_result)
-    assert semantic.model is not None
-    assert semantic.module_catalogs is None
-    assert semantic.module_exports is None
-    assert semantic.module_bindings is None
-    assert semantic.module_graph is None
-    assert semantic.module_diagnostic_facts is None
-    assert tuple(item.code for item in semantic.diagnostics) == ("PIE-S2001",)
-    assert semantic.model.catalog.type_symbols["Shared"].path == "a.pietto"
-    expected = project_check_result_to_json_dict(
-        parse_result,
-        semantic_diagnostics=semantic.diagnostics,
-    )
-    assert cli.main(["check", "--project", str(root), "--format", "json"]) == 1
-    capture = capsys.readouterr()
-    assert json.loads(capture.out) == expected
-    assert capture.err == ""
-    assert "module_bindings" not in capture.out
-
-
-def test_builder_uses_only_preloaded_inputs_and_performs_no_io(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    parse_result, _ = _semantic_project(
-        tmp_path / "project",
-        {
-            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
-            "main.pietto": 'from "library.pietto" import (\n    shape Customer)\n',
-        },
-    )
-    assert parse_result.selected_input_index is not None
-    catalogs = module_catalog._build_project_module_catalog_set(parse_result.modules)
-
-    def forbid_io(*args: object, **kwargs: object) -> object:
-        raise AssertionError("binding builder performed filesystem I/O")
-
-    monkeypatch.setattr(Path, "open", forbid_io)
-    monkeypatch.setattr(os, "stat", forbid_io)
-    result = module_bindings._build_project_module_binding_environment_set(
-        parse_result.selected_input_index,
-        parse_result.modules,
-        catalogs,
-    )
-    assert len(result.find_module_path("main.pietto")[0].bindings) == 1
-
-
-def test_no_public_diagnostics_graph_ir_sql_or_serialized_binding_surface(
-    tmp_path: Path,
-) -> None:
-    _, semantic = _semantic_project(
-        tmp_path / "project",
-        {
-            "library.pietto": SIX_KIND_SOURCE + SIX_KIND_EXPORTS,
-            "main.pietto": 'from "library.pietto" import (\n    shape Missing)\n',
-        },
-    )
-    assert tuple(item.code for item in semantic.diagnostics) == ("PIE-S2705",)
-    assert semantic.model is None
-    assert semantic.module_graph is not None
-    assert semantic.module_diagnostic_facts is not None
-    environment_set = _required_bindings(semantic)
-    assert not hasattr(environment_set, "graph")
-    assert not hasattr(environment_set, "cycles")
-    assert not hasattr(environment_set, "ir")
-    assert not hasattr(environment_set, "sql")
-    for name in (
-        "ProjectImportedBindingIdentity",
-        "ProjectModuleImportRequest",
-        "ProjectResolvedImportedBinding",
-        "ProjectModuleBindingIssue",
-        "ProjectModuleBindingEnvironment",
-        "ProjectModuleBindingEnvironmentSet",
-    ):
-        assert not hasattr(pietto, name)
-    binding_source = (REPO_ROOT / SOURCE_REL).read_text(encoding="utf-8")
-    graph_source = (REPO_ROOT / "src/pietto/_project/module_graph.py").read_text(
-        encoding="utf-8"
-    )
-    assert all(f"PIE-S270{number}" not in binding_source for number in range(1, 8))
-    assert all(f"PIE-S270{number}" in graph_source for number in range(1, 8))

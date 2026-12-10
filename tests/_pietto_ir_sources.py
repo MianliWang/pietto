@@ -1,20 +1,11 @@
 """Shared Project IR source fixtures and bounded test oracles."""
 
-from collections import Counter
 from pathlib import Path
 
 from _pietto_project_join import _source as _join_source
-import pietto._project.project_ir as project_ir
-import pietto._project.project_ir_construction as construction
-import _pietto_ir_pipeline as pipeline
-from pietto._project import check as project_check
 from pietto._project.project_final_outputs import (
     ProjectCompletedEffectiveOutput,
     ProjectCompletedSetOutput,
-)
-from pietto._project.model import (
-    ProjectSemanticResult,
-    build_empty_project_semantic_result,
 )
 
 
@@ -55,44 +46,6 @@ def set_entry(completed, name: str = "combined"):
         entries[0], (ProjectCompletedSetOutput, ProjectCompletedEffectiveOutput)
     ), completed.diagnostics
     return entries[0]
-
-
-SET_OPERATIONS = (
-    ("union", "all"),
-    ("union", "distinct"),
-    ("intersect", "all"),
-    ("intersect", "distinct"),
-    ("except", "all"),
-    ("except", "distinct"),
-)
-
-
-def bag_apply(kind: str, quantifier: str, left: Counter, right: Counter) -> Counter:
-    """Independent bounded test oracle; production never evaluates these rows."""
-    result = Counter()
-    for row in left.keys() | right.keys():
-        left_count, right_count = left[row], right[row]
-        if kind == "union":
-            count = (
-                left_count + right_count
-                if quantifier == "all"
-                else int(left_count + right_count > 0)
-            )
-        elif kind == "intersect":
-            count = (
-                min(left_count, right_count)
-                if quantifier == "all"
-                else int(left_count > 0 and right_count > 0)
-            )
-        else:
-            count = (
-                max(left_count - right_count, 0)
-                if quantifier == "all"
-                else int(left_count > 0 and right_count == 0)
-            )
-        if count:
-            result[row] = count
-    return result
 
 
 def distinct_source(type_name: str = "Int", *, distinct: bool = True) -> str:
@@ -169,29 +122,6 @@ def decimal_source(mode: str, tmp_path: Path) -> str:
     return source
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SPEC = (
-    REPO_ROOT
-    / "docs/spec/phase61-slice10-real-authored-multi-module-project-ir-e2e-v1.md"
-)
-SPEC_HEADINGS = (
-    "Answer And Exact Owner",
-    "Starting Authority",
-    "Frozen Reader And Changed-path Closure",
-    "Real-authored Semantic Entry And Exact Roots",
-    "Explicit Allocation And One-way Pipeline",
-    "Mandatory Independent Verification",
-    "Complete E2E Result And Authority Continuity",
-    "Real Multi-module Assurance Corpus",
-    "Mixed Concrete And Non-concrete Project",
-    "Canonical Observation And Bounded Determinism",
-    "Privacy Compatibility And Non-goals",
-    "Focused Assurance",
-    "Slice 11 Handoff",
-    "Gate Lifecycle And Publication",
-)
-
-
 def _project_files() -> dict[str, str]:
     return {
         "a.pietto": (
@@ -257,73 +187,3 @@ def _project_files() -> dict[str, str]:
             "        key\n"
         ),
     }
-
-
-def _semantic_project(root: Path) -> ProjectSemanticResult:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "pietto.toml").write_text(
-        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n',
-        encoding="utf-8",
-    )
-    for path, source in _project_files().items():
-        (root / path).write_text(source, encoding="utf-8")
-    parsed = project_check.check_project_parse_only(root)
-    assert parsed.ok
-    semantic = build_empty_project_semantic_result(parsed)
-    assert semantic.module_semantic_facts is not None
-    assert semantic.module_attribution_facts is not None
-    return semantic
-
-
-def _allocation() -> construction.ProjectIRAllocationState:
-    return construction.ProjectIRAllocationState(
-        scope=project_ir.ProjectIRSnapshotScope()
-    )
-
-
-def _build(
-    semantic: ProjectSemanticResult,
-    allocation: construction.ProjectIRAllocationState | None = None,
-) -> pipeline.ProjectIRPipelineResult:
-    return pipeline.build_project_ir_pipeline(
-        semantic_result=semantic,
-        allocation=_allocation() if allocation is None else allocation,
-    )
-
-
-def _fragment(
-    result: pipeline.ProjectIRPipelineResult,
-    module_path: str,
-    name: str,
-) -> construction.ProjectIRSingleRelationFragment:
-    matches = tuple(
-        fragment
-        for fragment in result.project_plan.fragments
-        if fragment.semantic_facts.owner.identity.module_path == module_path
-        and fragment.semantic_facts.owner.identity.declared_name == name
-    )
-    assert len(matches) == 1
-    return matches[0]
-
-
-def _concrete(
-    result: pipeline.ProjectIRPipelineResult,
-    module_path: str,
-    name: str,
-) -> construction.ProjectIRConcreteSingleRelationFragment:
-    fragment = _fragment(result, module_path, name)
-    assert type(fragment) is construction.ProjectIRConcreteSingleRelationFragment
-    return fragment
-
-
-def _edge(
-    result: pipeline.ProjectIRPipelineResult,
-    consumer: construction.ProjectIRConcreteSingleRelationFragment,
-):
-    matches = tuple(
-        edge
-        for edge in result.project_plan.cross_relation_edges
-        if edge.consumer is consumer
-    )
-    assert len(matches) == 1
-    return matches[0]

@@ -36,27 +36,25 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 from itertools import permutations
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
 
+import _pietto_cli_public as cli
 import _pietto_ir_bag_null_oracle as oracle
 import _pietto_sql_sqlite as project_files
-from _pietto_sql_sqlite import SQLITE_CLASS_VARIABLE, SQLITE_CLASSES
+from _pietto_sql_sqlite import (
+    QUALIFIED_SQLITE_BUILD,
+    SQLITE_CLASS_VARIABLE,
+    SQLITE_CLASSES,
+)
+from _pietto_sql_sqlite import SQLiteBuild as _Build
 from _pietto_sql_sqlite import observe as _observe
 from _pietto_sql_sqlite import qualified as _qualified
 from _pietto_sql_sqlite import refusal as _refusal
 from _pietto_sql_sqlite import sqlite_class as _sqlite_class
-from pietto._project import project_sql_emission_cli as emission_cli
-from pietto._project import project_sqlite_emission as adapter
-from pietto._project import project_sqlite_sql as adapter_sql
-from pietto.errors import Severity
-from pietto.ir import LiteralIR, RelationIR, ScriptIR, build_ir
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
-from pietto.sql import emit_postgres_sql, sqlite_relations
-from pietto.sql.sqlite import QUALIFIED_SQLITE_BUILD, emit_sqlite_sql
-from pietto.sql.sqlite import SQLiteBuild as _Build
+from pietto.compiler import compile_sql
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SOURCE = REPO_ROOT / "tests/fixtures/sqlite/single_file.pietto"
@@ -70,6 +68,50 @@ POSTGRES_REPLAY_R3 = REPO_ROOT / "tests/fixtures/sqlite/postgres_replay_r3.json"
 INT_MIN = -9_223_372_036_854_775_808
 INT_MAX = 9_223_372_036_854_775_807
 _RecordProperty = Callable[[str, object], None]
+
+# The SQLite emitters' vocabulary, which the coverage laws require a native
+# cell for: the single-file emitter's value types, comparisons (Pietto
+# spelling to SQL), connectives, key directions, extrema and the types they
+# read; the project adapter's value types with their storage kinds, the
+# aggregate and window functions with the field types each reads, JOIN key
+# types, arithmetic, rankings, frame units and frame bounds.
+_COMPARISONS = {"==": "=", "!=": "<>", "<": "<", "<=": "<=", ">": ">", ">=": ">="}
+_CONNECTIVES = ("AND", "OR")
+_KINDS = ("Bool", "Float", "Int", "Text")
+_DIRECTIONS = ("ASC NULLS LAST", "DESC NULLS FIRST")
+_EXTREMA = ("MIN", "MAX")
+_EXTREMA_TYPES = ("Float", "Int")
+_DISTINCT_TYPES = ("Bool", "Int", "Text")
+_STORAGES = {
+    "Int": "sqlite_integer",
+    "Bool": "sqlite_bool01",
+    "Text": "sqlite_text",
+    "Float": "sqlite_real",
+}
+_ARGUMENTS = {
+    "count_distinct": ("Bool", "Int", "Text"),
+    "min": ("Float", "Int"),
+    "max": ("Float", "Int"),
+    "avg": ("Int",),
+    "sum": ("Int",),
+}
+_WINDOW_ARGUMENTS = {
+    "count": ("Float", "Int"),
+    "min": ("Float", "Int"),
+    "max": ("Float", "Int"),
+    "sum": ("Int",),
+}
+_KEYS = ("Int", "Text", "Bool")
+_ARITHMETIC_OPERATORS = ("+", "-", "*")
+_RANKING = ("dense_rank", "rank", "row_number")
+_UNITS = {"ROWS": "rows", "RANGE": "range", "GROUPS": "groups"}
+_BOUNDS = {
+    "UNBOUNDED PRECEDING": "unbounded_preceding",
+    "PRECEDING": "offset_preceding",
+    "CURRENT ROW": "current_row",
+    "FOLLOWING": "offset_following",
+    "UNBOUNDED FOLLOWING": "unbounded_following",
+}
 
 
 @pytest.fixture(scope="module")
@@ -862,7 +904,7 @@ def _python_cells() -> tuple[_Cell, ...]:
     position = tuple(_TYPES).index
     cells: list[_Cell] = []
     for field, literal in (("n", "7"), ("s", '"a"'), ("b", "True"), ("x", "0.0")):
-        spellings = (*sqlite_relations._COMPARISONS, *_NULL_TESTS)
+        spellings = (*_COMPARISONS, *_NULL_TESTS)
         items = tuple(
             f"{_OUTPUTS[spelling]} = {field} {spelling}"
             + ("" if spelling in _NULL_TESTS else f" {literal}")
@@ -886,7 +928,7 @@ def _python_cells() -> tuple[_Cell, ...]:
         columns = ("id", *(_OUTPUTS[spelling] for spelling in spellings))
         name = f"python-select-{_TYPES[field].lower()}"
         cells.append(_Cell(name, _q(_b("select", "id", *items)), columns, rows, False))
-    spellings = tuple(sqlite_relations._COMPARISONS)
+    spellings = tuple(_COMPARISONS)
     rows = tuple(
         (
             identifier,
@@ -1144,7 +1186,7 @@ def _parameter_cells() -> tuple[_Cell, ...]:
     refuses a parameter as a grouped result (PIE-S2355)."""
 
     position = tuple(_TYPES).index
-    spellings = tuple(adapter_sql.OPERATORS)
+    spellings = tuple(_COMPARISONS)
     cells: list[_Cell] = []
     for field, value in _PARAMETERS:
         kind = _TYPES[field]
@@ -2118,25 +2160,23 @@ _JOIN_CELLS = (
 )
 
 
-def _ir(program: str) -> ScriptIR:
-    parsed = parse_source(program, path="native.pietto")
-    assert parsed.diagnostics == ()
-    assert parsed.ast is not None
-    semantic = analyze(parsed.ast)
-    assert all(item.severity is not Severity.ERROR for item in semantic.diagnostics), (
-        semantic.diagnostics
+def _cli(*argv: str, program: str) -> Any:
+    """The JSON document of `pietto ARGV main.pietto --format json` on a
+    program that has no error."""
+
+    with TemporaryDirectory() as directory:
+        name = cli.source(Path(directory), program).name
+        result = cli.run(*argv[:1], name, *argv[1:], "--format", "json", cwd=directory)
+    document = result.json
+    assert result.code == 0 and document["ok"], document["diagnostics"]
+    return document
+
+
+def _emit_all(program: str, dialect: str = "sqlite") -> tuple[tuple[str, str], ...]:
+    document = _cli("emit-sql", "--dialect", dialect, program=program)
+    return tuple(
+        (artifact["name"], artifact["sql"]) for artifact in document["artifacts"]
     )
-    assert semantic.script is not None
-    built = build_ir(semantic.script, semantic.model)
-    assert built.diagnostics == ()
-    assert built.ir is not None
-    return built.ir
-
-
-def _emit_all(program: str) -> tuple[tuple[str, str], ...]:
-    result = emit_sqlite_sql(_ir(program))
-    assert result.diagnostics == ()
-    return tuple((artifact.name, artifact.sql) for artifact in result.artifacts)
 
 
 def _emit(program: str) -> str:
@@ -2164,39 +2204,51 @@ def _project_source(fixture: str) -> dict[str, Any]:
     return entry
 
 
+def _compile(root: Path, dialect: str = "sqlite") -> tuple[str, dict[str, Any]]:
+    """`pietto emit-sql --project ROOT` of the query `q` in `main.pietto`
+    over `contract.json`: the status and the emission document."""
+
+    emission = compile_sql(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="q",
+        dialect=dialect,
+        emission_contract="contract.json",
+    )
+    return emission.status, json.loads(emission.document)
+
+
+def _verified(name: str, root: Path) -> dict[str, Any]:
+    status, document = _compile(root)
+    assert status == "VERIFIED", (
+        name,
+        document["diagnostics"],
+        document.get("blockers"),
+    )
+    return document
+
+
+# A project cell's verified emission document: its `sql` and `parameter_uses`.
+_Emit = Callable[[_Cell], dict[str, Any]]
+
+
 @pytest.fixture(scope="module")
-def project_emit(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Callable[[_Cell], adapter.SQLiteArtifact]:
+def project_emit(tmp_path_factory: pytest.TempPathFactory) -> _Emit:
     """Emits a project cell's program as the module `main.pietto` of an
     explicit-module project whose contract describes the fixture table, once
-    per program and contract, and returns the verified artifact."""
+    per program and contract, and returns the verified emission document."""
 
-    emitted: dict[tuple[object, ...], adapter.SQLiteArtifact] = {}
+    emitted: dict[tuple[object, ...], dict[str, Any]] = {}
 
-    def emit(cell: _Cell) -> adapter.SQLiteArtifact:
-        source = _project_source(cell.fixture)
-        key = (cell.program, json.dumps(source))
+    def emit(cell: _Cell) -> dict[str, Any]:
+        entry = _project_source(cell.fixture)
+        key = (cell.program, json.dumps(entry))
         if key not in emitted:
-            document = project_files.contract(source)
+            document = project_files.contract(entry)
             path = tmp_path_factory.mktemp("sqlite-project") / "project"
             project_files.write(path, cell.program, document, "")
-            outcome, _ = emission_cli.emit_project(
-                path,
-                "main.pietto",
-                "query",
-                "q",
-                "sqlite",
-                "contract.json",
-                emission_cli.POLICIES["preserve"],
-            )
-            assert type(outcome) is adapter.SQLiteEmission, (
-                cell.name,
-                outcome.diagnostics,
-                outcome.blockers,
-            )
-            assert outcome.artifact is not None, (cell.name, outcome.blockers)
-            emitted[key] = outcome.artifact
+            emitted[key] = _verified(cell.name, path)
         return emitted[key]
 
     return emit
@@ -2210,13 +2262,13 @@ _CARRIERS: dict[str, Callable[[Any], object]] = {
 }
 
 
-def _binding(cell: _Cell, artifact: adapter.SQLiteArtifact) -> tuple[object, ...]:
+def _binding(cell: _Cell, document: dict[str, Any]) -> tuple[object, ...]:
     """The values for `?1`, `?2`, ...: each read's argument, carried by its
     `physical_type`, at the `server_index` the document gives it."""
 
     assert cell.arguments is not None
     bound: dict[int, object] = {}
-    for use in json.loads(artifact.document)["parameter_uses"]:
+    for use in document["parameter_uses"]:
         value = cell.arguments[use["owner"]["parameter"]]
         carried = None if value is None else _CARRIERS[use["physical_type"]](value)
         assert repr(bound.setdefault(use["server_index"], carried)) == repr(carried)
@@ -2289,11 +2341,11 @@ def test_each_cell_matches_its_prewritten_oracle(cell: _Cell, native: _Native) -
 def test_each_project_cell_matches_its_prewritten_oracle(
     cell: _Cell,
     native: _Native,
-    project_emit: Callable[[_Cell], adapter.SQLiteArtifact],
+    project_emit: _Emit,
 ) -> None:
-    artifact = project_emit(cell)
-    sql = artifact.sql.decode("utf-8")
-    parameters = _binding(cell, artifact)
+    document = project_emit(cell)
+    sql = document["sql"]
+    parameters = _binding(cell, document)
     if not native.qualified:
         return
     record = _run(cell.fixture, sql, parameters)
@@ -2332,28 +2384,17 @@ def _join_sources(fixture: str) -> tuple[dict[str, Any], dict[str, Any]]:
     return sources
 
 
-def _join_emit(cell: _Cell, root: Path) -> adapter.SQLiteArtifact:
+def _join_emit(cell: _Cell, root: Path) -> str:
     document = project_files.contract(*_join_sources(cell.fixture))
     project_files.write(root, cell.program, document, "")
-    outcome, _ = emission_cli.emit_project(
-        root,
-        "main.pietto",
-        "query",
-        "q",
-        "sqlite",
-        "contract.json",
-        emission_cli.POLICIES["preserve"],
-    )
-    assert type(outcome) is adapter.SQLiteEmission, (cell.name, outcome.diagnostics)
-    assert outcome.artifact is not None, (cell.name, outcome.blockers)
-    return outcome.artifact
+    return _verified(cell.name, root)["sql"]
 
 
 @pytest.mark.parametrize("cell", _JOIN_CELLS, ids=lambda cell: cell.name)
 def test_each_join_cell_matches_its_prewritten_oracle(
     cell: _Cell, native: _Native, tmp_path: Path
 ) -> None:
-    sql = _join_emit(cell, tmp_path / "project").sql.decode("utf-8")
+    sql = _join_emit(cell, tmp_path / "project")
     if not native.qualified:
         return
     record = _join_run(cell.fixture, sql)
@@ -2361,33 +2402,226 @@ def test_each_join_cell_matches_its_prewritten_oracle(
     _judge(cell, sql, record)
 
 
+_TOKEN = re.compile(
+    r"\s*(`(?:[^`]|``)*`|\?\d+|'(?:[^']|'')*'|\d+(?:\.\d*)?(?:[eE][-+]?\d+)?"
+    r"|[A-Z_]+|<>|<=|>=|[-=<>+*(),.])"
+)
+_BINARY = ("=", "<>", "<", "<=", ">", ">=", "AND", "OR", *_ARITHMETIC_OPERATORS)
+_FUNCTIONS = ("COUNT", "SUM", "MIN", "MAX", "AVG", "RANK", "DENSE_RANK", "ROW_NUMBER")
+_TABLE_TYPES = {"t": _COLUMN_TYPES, "u": _U_TYPES}
+# A node read back: ("column", alias, column), ("parameter", number),
+# ("literal", token), ("cmp", operator, left, right, collate),
+# ("isnull", operand, negated), ("logic", operator, left, right),
+# ("not", operand), ("arith", operator, left, right), ("neg", operand),
+# ("abs", operand), ("aggregate", function, argument, collate) and
+# ("window", function, argument, partition keys, order keys, frame); a key is
+# (value, collate, descending) and a frame (unit, start, end).
+_Node = tuple[Any, ...]
+
+
+class _Statement:
+    """One SELECT of the SQLite project adapter, read back from its bytes.
+    The adapter writes each compound operand in parentheses, so a level holds
+    at most one binary operator; anything else fails the read."""
+
+    def __init__(self, sql: str) -> None:
+        self.sql = sql
+        self.tokens: list[str] = []
+        position = len(sql) - len(sql.lstrip())
+        while position < len(sql):
+            match = _TOKEN.match(sql, position)
+            assert match is not None, sql[position:]
+            self.tokens.append(match.group(1))
+            position = match.end()
+        self.at = 0
+        self.tables: dict[str, str] = {}
+        self.columns: list[tuple[str, str]] = []
+        self.joins: list[tuple[str, _Node]] = []
+        self.expect("SELECT")
+        self.results = self.items(self.result)
+        self.expect("FROM")
+        self.table()
+        while kind := self.take("INNER", "LEFT"):
+            self.expect("JOIN")
+            self.table()
+            self.expect("ON")
+            self.joins.append((kind, self.expression()))
+        self.where = self.expression() if self.take("WHERE") else None
+        self.group_by = self.items(self.key) if self.clause("GROUP", "BY") else ()
+        self.having = self.expression() if self.take("HAVING") else None
+        self.order_by = self.items(self.key) if self.clause("ORDER", "BY") else ()
+        self.limit = self.next() if self.take("LIMIT") else None
+        assert self.at == len(self.tokens), sql
+
+    def take(self, *values: str) -> str | None:
+        if self.at < len(self.tokens) and self.tokens[self.at] in values:
+            self.at += 1
+            return self.tokens[self.at - 1]
+        return None
+
+    def expect(self, *values: str) -> str:
+        token = self.take(*values)
+        assert token is not None, (values, self.tokens[self.at :], self.sql)
+        return token
+
+    def clause(self, *words: str) -> bool:
+        if self.take(words[0]) is None:
+            return False
+        for word in words[1:]:
+            self.expect(word)
+        return True
+
+    def next(self) -> str:
+        self.at += 1
+        return self.tokens[self.at - 1]
+
+    def name(self) -> str:
+        token = self.next()
+        assert token.startswith("`"), (token, self.sql)
+        return token[1:-1].replace("``", "`")
+
+    def table(self) -> None:
+        self.name()  # the schema
+        self.expect(".")
+        table = self.name()
+        self.expect("AS")
+        self.tables[self.name()] = table
+
+    def items(self, read: Callable[[], Any]) -> tuple[Any, ...]:
+        found = [read()]
+        while self.take(","):
+            found.append(read())
+        return tuple(found)
+
+    def result(self) -> _Node:
+        value = self.expression()
+        self.expect("AS")
+        self.name()
+        return value
+
+    def key(self) -> tuple[_Node, bool, bool | None]:
+        value, collate = self.collated(self.expression())
+        descending = None
+        if self.take("ASC"):
+            self.clause("NULLS", "LAST")
+            descending = False
+        elif self.take("DESC"):
+            self.clause("NULLS", "FIRST")
+            descending = True
+        return value, collate, descending
+
+    @staticmethod
+    def collated(node: _Node) -> tuple[_Node, bool]:
+        return (node[1], True) if node[0] == "collate" else (node, False)
+
+    def expression(self) -> _Node:
+        left = self.unary()
+        operator = self.take(*_BINARY)
+        if operator is None:
+            return left
+        right = self.unary()
+        assert self.take(*_BINARY) is None, self.sql
+        if operator in ("AND", "OR"):
+            return ("logic", operator, left, right)
+        if operator in _ARITHMETIC_OPERATORS:
+            return ("arith", operator, left, right)
+        (left, by_left), (right, by_right) = map(self.collated, (left, right))
+        return ("cmp", operator, left, right, by_left or by_right)
+
+    def unary(self) -> _Node:
+        if self.take("-"):
+            return ("neg", self.unary())
+        if self.take("NOT"):
+            return ("not", self.unary())
+        node = self.primary()
+        if self.take("COLLATE"):
+            self.expect("BINARY")
+            node = ("collate", node)
+        if self.take("IS"):
+            negated = self.take("NOT") is not None
+            self.expect("NULL")
+            node = ("isnull", node, negated)
+        return node
+
+    def primary(self) -> _Node:
+        token = self.next()
+        if token == "(":
+            node = self.expression()
+            self.expect(")")
+            return node
+        if token.startswith("`"):
+            self.at -= 1
+            alias = self.name()
+            self.expect(".")
+            self.columns.append((alias, self.name()))
+            return ("column", *self.columns[-1])
+        if token.startswith("?"):
+            return ("parameter", int(token[1:]))
+        if token[0] in "'0123456789":
+            return ("literal", token)
+        if token in ("CAST", "ABS"):
+            self.expect("(")
+            node = self.expression()
+            if token == "CAST":  # `avg` reads an Int as REAL: no form of its own
+                self.expect("AS")
+                self.expect("REAL")
+            self.expect(")")
+            return node if token == "CAST" else ("abs", node)
+        assert token in _FUNCTIONS, (token, self.sql)
+        self.expect("(")
+        function = "count_distinct" if self.take("DISTINCT") else token.lower()
+        argument, collate = None, False
+        if not self.take("*") and self.tokens[self.at] != ")":
+            argument, collate = self.collated(self.expression())
+        self.expect(")")
+        if not self.take("OVER"):
+            return ("aggregate", function, argument, collate)
+        self.expect("(")
+        partition = self.items(self.key) if self.clause("PARTITION", "BY") else ()
+        order = self.items(self.key) if self.clause("ORDER", "BY") else ()
+        frame = None
+        if unit := self.take(*_UNITS):
+            self.expect("BETWEEN")
+            start = self.bound()
+            self.expect("AND")
+            frame = (_UNITS[unit], start, self.bound())
+        self.expect(")")
+        return ("window", function, argument, partition, order, frame)
+
+    def bound(self) -> str:
+        if self.take("UNBOUNDED"):
+            text = "UNBOUNDED " + self.expect("PRECEDING", "FOLLOWING")
+        elif self.take("CURRENT"):
+            text = "CURRENT " + self.expect("ROW")
+        else:
+            self.next()  # the offset
+            text = self.expect("PRECEDING", "FOLLOWING")
+        return _BOUNDS[text]
+
+
 def test_every_join_form_has_a_native_cell(tmp_path: Path) -> None:
-    """Each JOIN kind on each key type of rule 5a, read from the SQL AST."""
-    types = {"t": _COLUMN_TYPES, "u": _U_TYPES}
+    """Each JOIN kind on each key type of rule 5a, read from the SQL bytes."""
     forms: set[str] = set()
     for position, cell in enumerate(_JOIN_BASE):
-        ast = _join_emit(cell, tmp_path / str(position)).ast
-        tables = (ast.table, *(join.table for join in ast.joins))
-        inputs = ast.inputs()
-        for join in ast.joins:
-            pending = [join.on]
+        statement = _Statement(_join_emit(cell, tmp_path / str(position)))
+        for kind, condition in statement.joins:
+            pending = [condition]
             while pending:
                 node = pending.pop()
-                if type(node) is adapter_sql.SQLiteLogical:
-                    pending.extend((node.left, node.right))
+                if node[0] == "logic":
+                    pending.extend(node[2:])
                     continue
-                assert type(node) is adapter_sql.SQLiteComparison, node
-                columns = (node.left, node.right)
-                assert all(type(c) is adapter_sql.SQLiteColumn for c in columns)
+                assert node[0] == "cmp", node
+                columns = node[2:4]
+                assert all(column[0] == "column" for column in columns), node
                 kinds = {
-                    types[tables[c.input]][inputs[c.input][c.field]]
-                    for c in columns
-                    if type(c) is adapter_sql.SQLiteColumn
+                    _TABLE_TYPES[statement.tables[alias]][name]
+                    for _tag, alias, name in columns
                 }
-                assert len(kinds) == 1 and node.collate is (kinds == {"Text"}), node
-                forms.add(f"join {join.kind} {kinds.pop()}")
+                assert len(kinds) == 1 and node[4] is (kinds == {"Text"}), node
+                forms.add(f"join {kind} {kinds.pop()}")
     assert forms == {
-        f"join {kind} {key}" for kind in ("INNER", "LEFT") for key in adapter._KEYS
+        f"join {kind} {key}" for kind in ("INNER", "LEFT") for key in _KEYS
     }
 
 
@@ -2431,7 +2665,7 @@ def test_a_one_sided_sum_or_abs_fails_exactly_outside_signed_64_bits(
     fixture: str,
     expected: tuple[object, ...],
     native: _Native,
-    project_emit: Callable[[_Cell], adapter.SQLiteArtifact],
+    project_emit: _Emit,
 ) -> None:
     """Rule 35's `sum` cells (PL.47): over one sign SQLite fails exactly
     when the result leaves signed 64 bits, where PostgreSQL's exact sum
@@ -2445,7 +2679,7 @@ def test_a_one_sided_sum_or_abs_fails_exactly_outside_signed_64_bits(
     cell = _Cell(
         f"project-t2-{fixture}", program, ("s",), (), False, fixture, arguments=()
     )
-    sql = project_emit(cell).sql.decode("utf-8")
+    sql = project_emit(cell)["sql"]
     if not native.qualified:
         return
     try:
@@ -2556,21 +2790,17 @@ def _postgres(program: str) -> dict[str, tuple[str, dict[str, tuple[str, bool]]]
     Pietto types and whether the column projects a bare Float literal."""
 
     assert 'sqlite.table("' in program
-    script = _ir(program.replace('sqlite.table("', 'postgres.table("'))
-    result = emit_postgres_sql(script)
-    assert result.diagnostics == ()
+    program = program.replace('sqlite.table("', 'postgres.table("')
     found: dict[str, dict[str, tuple[str, bool]]] = {}
-    for relation in script.definitions:
-        if not isinstance(relation, RelationIR):
-            continue
-        columns = found.setdefault(relation.name, {})
-        fields = relation.row_schema.fields
-        for field, projection in zip(fields, relation.projections, strict=True):
-            assert projection.name in (None, field.name)
-            value = projection.expression
-            literal = isinstance(value, LiteralIR) and type(value.value) is float
-            columns[field.name] = (field.type_ref.canonical_name, literal)
-    return {item.name: (item.sql, found[item.name]) for item in result.artifacts}
+    for relation in _cli("explain", program=program)["metadata"]["relations"]:
+        columns = found.setdefault(relation["name"], {})
+        fields = relation["output_schema"]["fields"]
+        for field, projection in zip(fields, relation["projections"], strict=True):
+            assert projection["name"] == field["name"]
+            kind = field["type"]["canonical_name"]
+            literal = projection["expression_kind"] == "literal" and kind == "Float"
+            columns[field["name"]] = (kind, literal)
+    return {name: (sql, found[name]) for name, sql in _emit_all(program, "postgres")}
 
 
 def _pg_key(kind: str, value: object, oid: int, signed: bool) -> object:
@@ -2864,20 +3094,14 @@ def _pg_bind(
             assert replay["fixtures"][cell.fixture]["postgres_contract"] == contract
         program = cell.program.replace('sqlite.table("', 'postgres.table("')
         root = project_files.write(tmp_path / str(index), program, contract, "")
-        outcome, _ = emission_cli.emit_project(
-            root,
-            "main.pietto",
-            "query",
-            "q",
-            "postgres",
-            "contract.json",
-            emission_cli.POLICIES["preserve"],
-        )
-        if outcome.artifact is None:
-            blockers = [[blocker.code, blocker.detail] for blocker in outcome.blockers]
+        status, document = _compile(root, "postgres")
+        if status != "VERIFIED":
+            blockers = [
+                [blocker["code"], blocker["subject"]["detail"]]
+                for blocker in document["blockers"]
+            ]
             refused.append([cell.name, blockers])
             continue
-        document = json.loads(emission_cli.serialize_emission(outcome))
         bound: dict[int, list[Any]] = {}
         for use in document["parameter_uses"]:
             assert cell.arguments is not None
@@ -2892,7 +3116,7 @@ def _pg_bind(
             column["label"]: (column["logical_type"]["name"], False)
             for column in document["columns"]
         }
-        sql = outcome.artifact.rendered.sql.decode("utf-8")
+        sql = document["sql"]
         subjects.append((cell, columns, sql, [bound[i] for i in sorted(bound)]))
     # One saved run per emitted cell, in that order, and no other.
     assert [entry["id"] for entry in replay["entries"]] == [s[0].name for s in subjects]
@@ -2962,7 +3186,7 @@ def test_each_r2_postgres_replay_binds_the_bytes_it_ran(tmp_path: Path) -> None:
 
 def test_each_r2_row_number_entry_has_no_peers(
     native: _Native,
-    project_emit: Callable[[_Cell], adapter.SQLiteArtifact],
+    project_emit: _Emit,
 ) -> None:
     """A saved `row_number` result counts only while no two rows of its window
     tie in the window's order (R2's D4): with `ROW_NUMBER()` read as `RANK()`
@@ -2974,7 +3198,7 @@ def test_each_r2_row_number_entry_has_no_peers(
     checked = []
     for entry in replay["entries"]:
         cell = cells[entry["id"]]
-        sql = project_emit(cell).sql.decode("utf-8")
+        sql = project_emit(cell)["sql"]
         if "ROW_NUMBER()" not in sql:
             continue
         ranked = sql.replace("ROW_NUMBER() OVER", "RANK() OVER")
@@ -3421,12 +3645,7 @@ def _forms(sql: str) -> set[str]:
 # The emitter's own vocabulary, so a new value type, operator, connective,
 # aggregate or direction needs a native cell before it can ship. Each
 # comparison and NULL test is required per clause and value type, not once.
-_KINDS = tuple(sorted(sqlite_relations._VALUE_TYPES))
-_ORDER_KEY = re.compile(
-    r"`t`\.`(\w+)` ("
-    + "|".join(map(re.escape, sqlite_relations._DIRECTIONS.values()))
-    + ")"
-)
+_ORDER_KEY = re.compile(r"`t`\.`(\w+)` (" + "|".join(map(re.escape, _DIRECTIONS)) + ")")
 _REQUIRED_FORMS = {
     *(
         f"{clause} {kind}"
@@ -3434,24 +3653,13 @@ _REQUIRED_FORMS = {
         for kind in _KINDS
     ),
     *(f"count {kind}" for kind in ("*", *_KINDS)),
-    *(
-        f"{function.lower()} {kind}"
-        for function in sqlite_relations._EXTREMA.values()
-        for kind in sorted(sqlite_relations._EXTREMA_TYPES)
-    ),
-    *(f"count_distinct {kind}" for kind in sorted(sqlite_relations._DISTINCT_TYPES)),
+    *(f"{function.lower()} {kind}" for function in _EXTREMA for kind in _EXTREMA_TYPES),
+    *(f"count_distinct {kind}" for kind in _DISTINCT_TYPES),
     "avg Int",
     "order by aggregate",
     "having aggregate",
-    *(
-        f"having {kind} {test}"
-        for kind in _KINDS
-        for test in sqlite_relations._COMPARISONS.values()
-    ),
-    *(
-        f"having Bool {connective}"
-        for connective in sqlite_relations._CONNECTIVES.values()
-    ),
+    *(f"having {kind} {test}" for kind in _KINDS for test in _COMPARISONS.values()),
+    *(f"having Bool {connective}" for connective in _CONNECTIVES),
     "limit",
     *(f"literal {kind}" for kind in _KINDS),
     *(
@@ -3459,7 +3667,7 @@ _REQUIRED_FORMS = {
         for clause in ("select", "where")
         for kind in _KINDS
         for test in (
-            *sqlite_relations._COMPARISONS.values(),
+            *_COMPARISONS.values(),
             "IS NULL",
             "IS NOT NULL",
         )
@@ -3467,13 +3675,9 @@ _REQUIRED_FORMS = {
     *(
         f"{clause} Bool {connective}"
         for clause in ("select", "where")
-        for connective in (*sqlite_relations._CONNECTIVES.values(), "NOT")
+        for connective in (*_CONNECTIVES, "NOT")
     ),
-    *(
-        f"order by {kind} {direction}"
-        for kind in _KINDS
-        for direction in sqlite_relations._DIRECTIONS.values()
-    ),
+    *(f"order by {kind} {direction}" for kind in _KINDS for direction in _DIRECTIONS),
 }
 
 
@@ -3482,131 +3686,124 @@ def _missing_forms(cells: Sequence[_Cell]) -> set[str]:
     return _REQUIRED_FORMS - forms
 
 
-_VALUE_KINDS = {bool: "Bool", int: "Int", float: "Float", str: "Text"}
-_STORAGE_KINDS = {storage: kind for kind, storage in adapter.STORAGES.items()}
-_PREDICATES = (
-    adapter_sql.SQLiteComparison,
-    adapter_sql.SQLiteLogical,
-    adapter_sql.SQLiteNot,
-    adapter_sql.SQLiteIsNull,
-)
-_ARITHMETIC = (
-    adapter_sql.SQLiteArithmetic,
-    adapter_sql.SQLiteNegative,
-    adapter_sql.SQLiteAbs,
-)
+_STORAGE_KINDS = {storage: kind for kind, storage in _STORAGES.items()}
+_AGGREGATE_RESULTS = {"count": "Int", "count_distinct": "Int", "avg": "Float"}
 
 
-def _project_forms(artifact: adapter.SQLiteArtifact) -> set[str]:
-    """The forms one verified project statement uses, read from the adapter's
-    SQL AST that renders its bytes: each column, parameter, literal,
-    comparison, NULL test, connective, aggregate and key with its clause and
-    type. It asserts that `COLLATE BINARY` is written exactly at each `Text`
-    comparison and key."""
+def _project_forms(document: dict[str, Any]) -> set[str]:
+    """The forms one verified project statement uses, read back from its SQL
+    bytes: each column, parameter, literal, comparison, NULL test,
+    connective, aggregate and key with its clause and type. A `1` or `0` is a
+    Bool literal where a Bool reads it. It asserts that `COLLATE BINARY` is
+    written exactly at each `Text` comparison and key."""
 
-    ast = artifact.ast
-    uses = json.loads(artifact.document)["parameter_uses"]
-    parameters = {u["server_index"]: _STORAGE_KINDS[u["physical_type"]] for u in uses}
-    forms = {"limit"} if ast.limit is not None else set()
+    statement = _Statement(document["sql"])
+    parameters = {
+        use["server_index"]: _STORAGE_KINDS[use["physical_type"]]
+        for use in document["parameter_uses"]
+    }
+    forms = {"limit"} if statement.limit is not None else set()
 
-    def kind(node: object) -> str:
-        if isinstance(node, _PREDICATES):
+    def kind(node: _Node, hint: str | None = None) -> str:
+        tag = node[0]
+        if tag in ("cmp", "isnull", "logic", "not"):
             return "Bool"
-        if isinstance(node, _ARITHMETIC):
+        if tag in ("arith", "neg", "abs"):
             return "Int"
-        if type(node) is adapter_sql.SQLiteAggregate:
-            results = {"count": "Int", "count_distinct": "Int", "avg": "Float"}
-            return results.get(node.function) or kind(node.argument)
-        if type(node) is adapter_sql.SQLiteColumn:
-            return _COLUMN_TYPES[ast.columns[node.field]]
-        if type(node) is adapter_sql.SQLiteParameter:
-            return parameters[node.number]
-        assert type(node) is adapter_sql.SQLiteLiteral, node
-        return _VALUE_KINDS[type(node.value)]
+        if tag == "aggregate":
+            return _AGGREGATE_RESULTS.get(node[1]) or kind(node[2])
+        if tag == "column":
+            return _TABLE_TYPES[statement.tables[node[1]]][node[2]]
+        if tag == "parameter":
+            return parameters[node[1]]
+        assert tag == "literal", node
+        if node[1].startswith("'"):
+            return "Text"
+        if re.search(r"[.eE]", node[1]):
+            return "Float"
+        return "Bool" if hint == "Bool" else "Int"
 
-    def window(node: adapter_sql.SQLiteWindow) -> None:
-        argument = "" if node.argument is None else f" {kind(node.argument)}"
-        if node.function == "count" and node.argument is None:
-            argument = " *"
-        forms.add(f"window {node.function}{argument}")
-        for name, keys in (("partition", node.partition_by), ("order", node.order_by)):
-            for key in keys:
-                assert key.collate is (kind(key.value) == "Text"), key
-                direction = {None: "", False: " asc", True: " desc"}[key.descending]
-                forms.add(f"window {name} {kind(key.value)}{direction}")
-        frame = node.frame
+    def window(node: _Node) -> None:
+        _tag, function, argument, partition, order, frame = node
+        written = "" if argument is None else f" {kind(argument)}"
+        if function == "count" and argument is None:
+            written = " *"
+        forms.add(f"window {function}{written}")
+        for name, keys in (("partition", partition), ("order", order)):
+            for value, collate, descending in keys:
+                assert collate is (kind(value) == "Text"), statement.sql
+                direction = {None: "", False: " asc", True: " desc"}[descending]
+                forms.add(f"window {name} {kind(value)}{direction}")
         if frame is not None:
-            forms.add(f"window frame {frame.unit}")
-            forms.add(f"window frame start {frame.start[0]}")
-            forms.add(f"window frame end {frame.end[0]}")
-            if node.function == "sum":
-                forms.add(f"window sum frame {frame.unit} {frame.end[0]}")
+            unit, start, end = frame
+            forms.add(f"window frame {unit}")
+            forms.add(f"window frame start {start}")
+            forms.add(f"window frame end {end}")
+            if function == "sum":
+                forms.add(f"window sum frame {unit} {end}")
 
-    def walk(node: object, clause: str) -> None:
-        if type(node) is adapter_sql.SQLiteWindow:
+    def walk(node: _Node, clause: str, hint: str | None = None) -> None:
+        tag = node[0]
+        if tag == "window":
             window(node)
-            return
-        if type(node) is adapter_sql.SQLiteAggregate:
-            argument = "*" if node.argument is None else kind(node.argument)
-            text = node.function == "count_distinct" and argument == "Text"
-            assert node.collate is text, node
-            forms.add(f"{node.function} {argument}")
+        elif tag == "aggregate":
+            _tag, function, argument, collate = node
+            written = "*" if argument is None else kind(argument)
+            assert collate is (function == "count_distinct" and written == "Text"), node
+            forms.add(f"{function} {written}")
             if clause == "having":
                 forms.add("having aggregate")
-            if isinstance(node.argument, _ARITHMETIC):
-                forms.add(f"{node.function} Int arithmetic")
-                walk(node.argument, "aggregate")
-            return
-        if type(node) is adapter_sql.SQLiteLiteral:
-            forms.add(f"literal {kind(node)}")
-        elif type(node) is adapter_sql.SQLiteParameter:
+            if argument is not None and argument[0] in ("arith", "neg", "abs"):
+                forms.add(f"{function} Int arithmetic")
+                walk(argument, "aggregate")
+        elif tag == "literal":
+            forms.add(f"literal {kind(node, hint)}")
+        elif tag == "parameter":
             forms.add(f"{clause} parameter {kind(node)}")
-        elif type(node) is adapter_sql.SQLiteColumn:
+        elif tag == "column":
             forms.add(f"{clause} {kind(node)}")
-        elif type(node) is adapter_sql.SQLiteComparison:
-            left = kind(node.left)
-            assert kind(node.right) == left, node
-            assert node.collate is (left == "Text"), node
-            forms.add(f"{clause} {left} {node.operator}")
-        elif type(node) is adapter_sql.SQLiteIsNull:
-            test = "IS NOT NULL" if node.negated else "IS NULL"
-            forms.add(f"{clause} {kind(node.operand)} {test}")
-        elif type(node) is adapter_sql.SQLiteLogical:
-            forms.add(f"{clause} Bool {node.operator}")
-        elif type(node) is adapter_sql.SQLiteArithmetic:
-            forms.add(f"{clause} Int {node.operator}")
-        elif type(node) is adapter_sql.SQLiteNegative:
-            forms.add(f"{clause} Int unary -")
-            operand = node.operand
-            if type(operand) is adapter_sql.SQLiteLiteral and operand.value == 2**63:
-                forms.add("literal Int minimum")
-        elif type(node) is adapter_sql.SQLiteAbs:
-            forms.add(f"{clause} Int ABS")
+        elif tag == "cmp":
+            _tag, operator, left, right, collate = node
+            types = (kind(left, kind(right)), kind(right, kind(left)))
+            assert types[0] == types[1] and collate is (types[0] == "Text"), node
+            forms.add(f"{clause} {types[0]} {operator}")
+            walk(left, clause, types[0])
+            walk(right, clause, types[0])
+        elif tag == "isnull":
+            test = "IS NOT NULL" if node[2] else "IS NULL"
+            forms.add(f"{clause} {kind(node[1])} {test}")
+            walk(node[1], clause)
+        elif tag in ("logic", "arith"):
+            forms.add(f"{clause} {kind(node)} {node[1]}")
+            walk(node[2], clause, kind(node))
+            walk(node[3], clause, kind(node))
         else:
-            assert type(node) is adapter_sql.SQLiteNot, node
-            forms.add(f"{clause} Bool NOT")
-        for name in ("left", "right", "operand"):
-            child = getattr(node, name, None)
-            if child is not None:
-                walk(child, clause)
+            written = {"not": "Bool NOT", "neg": "Int unary -", "abs": "Int ABS"}[tag]
+            forms.add(f"{clause} {written}")
+            if tag == "neg" and node[1] == ("literal", str(2**63)):
+                forms.add("literal Int minimum")
+            walk(node[1], clause, kind(node))
 
-    for result in ast.results:
-        walk(result.value, "select")
-    if ast.where is not None:
-        walk(ast.where, "where")
-    if ast.having is not None:
-        walk(ast.having, "having")
-    for clause, keys in (("group by", ast.group_by), ("order by", ast.order_by)):
-        for key in keys:
-            walk(key.value, clause)
-            if type(key.value) is adapter_sql.SQLiteAggregate:
-                assert not key.collate, key
+    labels = [column["logical_type"]["name"] for column in document["columns"]]
+    for value, label in zip(statement.results, labels, strict=True):
+        walk(value, "select", label)
+    for clause, condition in (("where", statement.where), ("having", statement.having)):
+        if condition is not None:
+            walk(condition, clause, "Bool")
+    for clause, keys in (
+        ("group by", statement.group_by),
+        ("order by", statement.order_by),
+    ):
+        for value, collate, descending in keys:
+            walk(value, clause)
+            if value[0] == "aggregate":
+                assert not collate, statement.sql
                 forms.add(f"{clause} aggregate")
                 continue
-            assert key.collate is (kind(key.value) == "Text"), key
-            if key.descending is not None:
-                direction = "desc" if key.descending else "asc"
-                forms.add(f"{clause} {kind(key.value)} {direction}")
+            assert collate is (kind(value) == "Text"), statement.sql
+            if descending is not None:
+                direction = "desc" if descending else "asc"
+                forms.add(f"{clause} {kind(value)} {direction}")
     return forms
 
 
@@ -3618,44 +3815,40 @@ _PROJECT_FORMS = {
     *(
         f"{clause} {kind}"
         for clause in ("select", "where", "group by", "order by")
-        for kind in adapter.TYPES
+        for kind in _KINDS
     ),
     *(
         f"{clause} parameter {kind}"
         for clause in ("select", "where", "having")
-        for kind in adapter.TYPES
+        for kind in _KINDS
     ),
-    *(f"count {kind}" for kind in ("*", *adapter.TYPES)),
+    *(f"count {kind}" for kind in ("*", *_KINDS)),
     # Rule 10 admits each other aggregate over the field types it reads.
     *(
         f"{function} {kind}"
-        for function, kinds in adapter._ARGUMENTS.items()
+        for function, kinds in _ARGUMENTS.items()
         for kind in sorted(kinds)
     ),
     "order by aggregate",
     "having aggregate",
-    *(
-        f"having {kind} {test}"
-        for kind in adapter.TYPES
-        for test in adapter_sql.OPERATORS.values()
-    ),
-    *(f"having Bool {connective}" for connective in adapter_sql.LOGICAL.values()),
+    *(f"having {kind} {test}" for kind in _KINDS for test in _COMPARISONS.values()),
+    *(f"having Bool {connective}" for connective in _CONNECTIVES),
     "limit",
-    *(f"literal {kind}" for kind in adapter.TYPES),
+    *(f"literal {kind}" for kind in _KINDS),
     *(
         f"{clause} {kind} {test}"
         for clause in ("select", "where")
-        for kind in adapter.TYPES
-        for test in (*adapter_sql.OPERATORS.values(), "IS NULL", "IS NOT NULL")
+        for kind in _KINDS
+        for test in (*_COMPARISONS.values(), "IS NULL", "IS NOT NULL")
     ),
     *(
         f"{clause} Bool {connective}"
         for clause in ("select", "where")
-        for connective in (*adapter_sql.LOGICAL.values(), "NOT")
+        for connective in (*_CONNECTIVES, "NOT")
     ),
     *(
         f"order by {kind} {direction}"
-        for kind in adapter.TYPES
+        for kind in _KINDS
         for direction in ("asc", "desc")
     ),
     # S14: range-proved `Int` arithmetic in `select` and `where` and in the
@@ -3664,55 +3857,56 @@ _PROJECT_FORMS = {
     *(
         f"{clause} Int {operator}"
         for clause in ("select", "where")
-        for operator in (*adapter_sql.ARITHMETIC, "unary -", "ABS")
+        for operator in (*_ARITHMETIC_OPERATORS, "unary -", "ABS")
     ),
-    *(f"aggregate Int {operator}" for operator in (*adapter_sql.ARITHMETIC, "unary -")),
+    *(f"aggregate Int {operator}" for operator in (*_ARITHMETIC_OPERATORS, "unary -")),
     *(f"{function} Int arithmetic" for function in ("avg", "sum")),
     "literal Int minimum",
     # Windows: each function over each type it reads, each key type and
     # direction, each frame unit and bound kind, and `sum` over each unit of
     # the monotone frames.
-    *(f"window {function}" for function in sorted(adapter_sql.RANKING)),
+    *(f"window {function}" for function in _RANKING),
     "window count *",
     *(
         f"window {function} {kind}"
-        for function, kinds in adapter._WINDOW_ARGUMENTS.items()
+        for function, kinds in _WINDOW_ARGUMENTS.items()
         for kind in sorted(kinds)
     ),
-    *(f"window partition {kind}" for kind in adapter.TYPES),
+    *(f"window partition {kind}" for kind in _KINDS),
     *(
         f"window order {kind} {direction}"
-        for kind in adapter.TYPES
+        for kind in _KINDS
         for direction in ("asc", "desc")
     ),
-    *(f"window frame {unit}" for unit in adapter_sql.UNITS),
+    *(f"window frame {unit}" for unit in _UNITS.values()),
     *(
         f"window frame {side} {kind}"
         for side, excluded in (
             ("start", "unbounded_following"),
             ("end", "unbounded_preceding"),
         )
-        for kind in adapter_sql.BOUNDS
+        for kind in _BOUNDS.values()
         if kind != excluded
     ),
     *(
         f"window sum frame {unit} {end}"
-        for unit in adapter_sql.UNITS
+        for unit in _UNITS.values()
         for end in ("current_row", "unbounded_following")
     ),
 }
 
 
 def test_every_emitted_form_has_a_native_cell(
-    project_emit: Callable[[_Cell], adapter.SQLiteArtifact],
+    project_emit: _Emit,
 ) -> None:
     assert _missing_forms((*_LAW_CELLS, *_T2_CELLS)) == set()
     cells = (*_PROJECT_LAW_CELLS, *_PROJECT_T4_CELLS, *_WINDOW_CELLS)
-    artifacts = (project_emit(cell) for cell in cells)
-    assert _PROJECT_FORMS - set().union(*map(_project_forms, artifacts)) == set()
+    documents = (project_emit(cell) for cell in cells)
+    assert _PROJECT_FORMS - set().union(*map(_project_forms, documents)) == set()
     for cell in _ALIASED_CELLS:
-        ast = project_emit(cell).ast
-        assert (ast.table, ast.columns) == (_ALIASED_TABLE, _ALIASED_COLUMNS)
+        statement = _Statement(project_emit(cell)["sql"])
+        assert set(statement.tables.values()) == {_ALIASED_TABLE}
+        assert {name for _alias, name in statement.columns} <= set(_ALIASED_COLUMNS)
     cells = (*_CELLS, *_PROJECT_CELLS, *_PROJECT_T4_CELLS, *_WINDOW_CELLS)
     names = [cell.name for cell in cells]
     assert len(names) == len(set(names))

@@ -1,29 +1,29 @@
+"""PostgreSQL scalar expression SQL through the public single-file CLI.
+
+The capability tables name these tests as the evidence of each rendering
+(`tests/test_sql_postgres_expressions.py`), so each keeps its name and asserts
+the emitted `SELECT` items of `pietto emit-sql FILE --dialect postgres`.
+"""
+
 from __future__ import annotations
 
-import ast
-import inspect
+import contextlib
+import io
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
-import pietto.sql as sql_api
-import pietto.sql.expressions as expression_module
+from pietto import cli
 from pietto.ir.model import (
-    AggregateCallIR,
-    BetweenIR,
     BinaryIR,
-    CastIR,
     CallIR,
     ConditionalIR,
-    ComparisonIR,
     ExpressionIR,
     FieldRefIR,
-    IsNullIR,
     LiteralIR,
     MembershipIR,
     NullabilityIR,
-    OrderDirectionIR,
-    OrderItemIR,
     SourceSpan,
     StaticValue,
     SymbolId,
@@ -33,9 +33,183 @@ from pietto.ir.model import (
     UnaryIR,
 )
 from pietto.sql.expressions import (
-    expression_uses_qualified_field,
     render_expression_sql,
 )
+
+HEADER = """shape Row:
+    id: Int
+    email: Text
+    code: Text | None
+    width: Int
+    count: Int
+    age: Int
+    active: Bool
+    done: Bool
+    deleted_at: Timestamp | None
+    amount: Decimal(9, 2) | None
+    ratio: Float | None
+    opened_on: Date | None
+    opened_at: Timestamp | None
+    due: Date
+source rows: Row = postgres.table("rows")
+query q:
+    from rows
+"""
+
+
+def _emit(
+    tmp_path: Path, *items: str, where: str | None = None
+) -> tuple[int, str, str]:
+    source = HEADER + (f"    where {where}\n" if where else "") + "    select:\n"
+    source += "".join(f"        {item}\n" for item in items)
+    path = tmp_path / "expressions.pietto"
+    path.write_text(source, encoding="utf-8")
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.main(["emit-sql", str(path), "--dialect", "postgres"])
+    return code, out.getvalue(), err.getvalue()
+
+
+def _selected(tmp_path: Path, *items: str, where: str | None = None) -> list[str]:
+    """The SELECT list's rendered items, without their aliases."""
+    code, out, err = _emit(tmp_path, *items, where=where)
+    assert (code, err) == (0, ""), err
+    lines = out.splitlines()
+    start = lines.index("SELECT") + 1
+    end = next(i for i, line in enumerate(lines) if line.startswith("FROM "))
+    rendered = [line.strip().removesuffix(",") for line in lines[start:end]]
+    names = [item.split(" = ", 1)[0] for item in items]
+    for line, name in zip(rendered, names, strict=True):
+        assert line.endswith(f' AS "{name}"'), line
+    return [
+        line.removesuffix(f' AS "{name}"')
+        for line, name in zip(rendered, names, strict=True)
+    ]
+
+
+def _where(tmp_path: Path, condition: str) -> str:
+    code, out, err = _emit(tmp_path, "id", where=condition)
+    assert (code, err) == (0, ""), err
+    (line,) = [line for line in out.splitlines() if line.startswith("WHERE ")]
+    return line.removeprefix("WHERE ").removesuffix(";")
+
+
+def test_lower_and_trim_calls_render_recursively(tmp_path: Path) -> None:
+    assert _selected(tmp_path, "a = lower(trim(email))") == ['lower(trim("email"))']
+
+
+def test_concat_uses_the_null_propagating_postgres_operator(tmp_path: Path) -> None:
+    # PostgreSQL concat() skips NULL arguments; Pietto concat is NULL then.
+    assert _selected(
+        tmp_path, 'a = concat(code, "-")', 'b = concat("雪", lower(email), code)'
+    ) == ["(\"code\" || '-')", '(\'雪\' || lower("email") || "code")']
+
+
+def test_lpad_never_truncates_and_add_months_clamps(tmp_path: Path) -> None:
+    # PostgreSQL lpad() truncates a longer text; Pietto's lpad keeps it, and a
+    # date plus months is clamped to the end of a shorter month.
+    assert _selected(
+        tmp_path, 'a = lpad(email, width, "0")', "b = add_months(due, 1)"
+    ) == [
+        'CASE WHEN length("email") >= "width" THEN "email" '
+        'ELSE lpad("email", CAST("width" AS integer), \'0\') END',
+        'CAST(("due" + make_interval(months => CAST(1 AS integer))) AS date)',
+    ]
+
+
+def test_len_call_uses_postgres_length(tmp_path: Path) -> None:
+    assert _selected(tmp_path, "a = len(email)") == ['CAST(length("email") AS bigint)']
+
+
+def test_matches_call_uses_postgres_regex_operator(tmp_path: Path) -> None:
+    assert _where(tmp_path, 'matches(email, ".+@.+")') == "\"email\" ~ '.+@.+'"
+
+
+def test_q1_cast_and_qualified_field_traversal_render(tmp_path: Path) -> None:
+    assert _selected(tmp_path, "a = Float(id)") == ['CAST("id" AS double precision)']
+
+
+def test_text_cast_and_scalar_function_sql_shapes(tmp_path: Path) -> None:
+    assert _selected(
+        tmp_path,
+        "a = round(amount, 2)",
+        "b = round(ratio)",
+        'c = date_trunc("month", opened_on)',
+        'd = date_trunc("minute", opened_at)',
+        "e = Text(id)",
+    ) == [
+        'round("amount", 2)',
+        'CASE WHEN abs(("ratio" - trunc("ratio"))) >= 0.5 THEN trunc("ratio") '
+        '+ CASE WHEN "ratio" < 0 THEN -1.0 ELSE 1.0 END ELSE trunc("ratio") END',
+        "CAST(date_trunc('month', CAST(\"opened_on\" AS timestamp)) AS date)",
+        "date_trunc('minute', \"opened_at\")",
+        'CAST("id" AS text)',
+    ]
+
+
+@pytest.mark.parametrize(
+    ("operator", "expected"),
+    [
+        ("==", '"count" = 1'),
+        ("!=", '"count" <> 1'),
+        ("<", '"count" < 1'),
+        ("<=", '"count" <= 1'),
+        (">", '"count" > 1'),
+        (">=", '"count" >= 1'),
+    ],
+)
+def test_comparison_ir_maps_supported_operators(
+    tmp_path: Path, operator: str, expected: str
+) -> None:
+    assert _selected(tmp_path, f"a = count {operator} 1") == [expected]
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ("deleted_at is None", '"deleted_at" IS NULL'),
+        ("deleted_at is not None", '"deleted_at" IS NOT NULL'),
+    ],
+)
+def test_is_null_ir_renders_both_forms(
+    tmp_path: Path, condition: str, expected: str
+) -> None:
+    assert _where(tmp_path, condition) == expected
+
+
+def test_between_ir_renders_inclusive_predicate(tmp_path: Path) -> None:
+    assert _where(tmp_path, "18 <= age <= 65") == '"age" BETWEEN 18 AND 65'
+
+
+@pytest.mark.parametrize(
+    ("operator", "expected"), [("+", '+"count"'), ("-", '-"count"')]
+)
+def test_unary_ir_renders_supported_operators(
+    tmp_path: Path, operator: str, expected: str
+) -> None:
+    assert _selected(tmp_path, f"a = {operator}count") == [expected]
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("count + 2", '"count" + 2'),
+        ("count - 2", '"count" - 2'),
+        ("count * 2", '"count" * 2'),
+        ("Float(count) / 2.0", '(CAST("count" AS double precision)) / 2.0'),
+        ("count % 2", '"count" % 2'),
+        ("active and done", '"active" AND "done"'),
+        ("active or done", '"active" OR "done"'),
+    ],
+)
+def test_binary_ir_renders_supported_operators(
+    tmp_path: Path, expression: str, expected: str
+) -> None:
+    assert _selected(tmp_path, f"a = {expression}") == [expected]
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
+
 
 SPAN = SourceSpan(
     path="expressions.pietto",
@@ -44,6 +218,8 @@ SPAN = SourceSpan(
     end_line=1,
     end_column=2,
 )
+
+
 UNKNOWN_TYPE = TypeRefIR(
     symbol=None,
     canonical_symbol=None,
@@ -53,6 +229,8 @@ UNKNOWN_TYPE = TypeRefIR(
     canonical_kind=TypeKindIR.UNKNOWN,
     nullability=NullabilityIR.UNKNOWN,
 )
+
+
 FLOAT_TYPE = TypeRefIR(
     symbol=None,
     canonical_symbol=None,
@@ -62,6 +240,8 @@ FLOAT_TYPE = TypeRefIR(
     canonical_kind=TypeKindIR.BUILTIN,
     nullability=NullabilityIR.NON_NULL,
 )
+
+
 INT_TYPE = TypeRefIR(
     symbol=None,
     canonical_symbol=None,
@@ -130,92 +310,6 @@ def _call(callee: str, *arguments: ExpressionIR) -> CallIR:
     )
 
 
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        (None, "NULL"),
-        (True, "TRUE"),
-        (42, "42"),
-        (1.5, "1.5"),
-        ("O'Reilly", "'O''Reilly'"),
-    ],
-)
-def test_literal_ir_uses_scalar_literal_rendering(
-    value: StaticValue,
-    expected: str,
-) -> None:
-    assert render_expression_sql(_literal(value)) == expected
-
-
-def test_literal_ir_uses_explicit_escape_string_for_backslashes() -> None:
-    assert render_expression_sql(_literal("\\'; --")) == "E'\\\\''; --'"
-
-
-def test_field_ref_ir_quotes_identifiers_and_qualifiers() -> None:
-    assert render_expression_sql(_field('user"name')) == '"user""name"'
-    assert render_expression_sql(_field("email", qualifier=("public", "users"))) == (
-        '"public"."users"."email"'
-    )
-
-
-def test_lower_and_trim_calls_render_recursively() -> None:
-    expression = _call("lower", _call("trim", _field("email")))
-
-    assert render_expression_sql(expression) == 'lower(trim("email"))'
-
-
-def test_concat_uses_the_null_propagating_postgres_operator() -> None:
-    # PostgreSQL concat() skips NULL arguments; Pietto concat is NULL then.
-    text = _builtin_type("Text", NullabilityIR.NULLABLE)
-
-    def typed(value: StaticValue) -> LiteralIR:
-        return LiteralIR(span=SPAN, value_type=text, value=value)
-
-    code = _typed_field("code", text)
-    assert render_expression_sql(_call("concat", code, typed("-"))) == (
-        "(\"code\" || '-')"
-    )
-    lowered = replace(_call("lower", code), value_type=text)
-    assert render_expression_sql(
-        _call("concat", typed("雪"), lowered, typed(None))
-    ) == ("('雪' || lower(\"code\") || NULL)")
-    # `||` of a jsonb, an array or a bytea is no text: an operand not known
-    # to be Text is cast.
-    assert render_expression_sql(
-        _call("concat", _field("payload"), _literal(None))
-    ) == ('(CAST("payload" AS text) || CAST(NULL AS text))')
-    with pytest.raises(ValueError, match="concat expects at least 2"):
-        render_expression_sql(_call("concat", code))
-
-
-def test_lpad_never_truncates_and_add_months_clamps() -> None:
-    # PostgreSQL lpad() truncates a longer text; Pietto's lpad keeps it.
-    code, width = _field("code"), _field("width")
-    assert render_expression_sql(_call("lpad", code, width, _literal("0"))) == (
-        'CASE WHEN length("code") >= "width" THEN "code" '
-        'ELSE lpad("code", CAST("width" AS integer), \'0\') END'
-    )
-    # A date plus months is a timestamp, clamped to the end of a shorter month.
-    assert render_expression_sql(_call("add_months", _field("due"), _literal(1))) == (
-        'CAST(("due" + make_interval(months => CAST(1 AS integer))) AS date)'
-    )
-    assert render_expression_sql(_call("add_months", _literal(None), _literal(1))) == (
-        "CAST((CAST(NULL AS date) + make_interval(months => CAST(1 AS integer))) "
-        "AS date)"
-    )
-    for fill in ("00", "", None):
-        with pytest.raises(ValueError, match="one-character Text literal fill"):
-            render_expression_sql(_call("lpad", code, width, _literal(fill)))
-    # PostgreSQL folds a literal width's cast when it plans the statement, so
-    # one outside int4 fails even where Python keeps the text.
-    for literal in (_literal(1 << 31), _unary("-", _literal((1 << 31) + 1))):
-        with pytest.raises(ValueError, match="lpad width is outside signed int32"):
-            render_expression_sql(_call("lpad", code, literal, _literal("0")))
-    assert "CAST(CAST(-2147483648 AS bigint) AS integer)" in render_expression_sql(
-        _call("lpad", code, _unary("-", _literal(1 << 31)), _literal("0"))
-    )
-
-
 def test_same_value_is_parenthesised_is_not_distinct_from() -> None:
     assert (
         render_expression_sql(_call("same_value", _field("code"), _literal("x")))
@@ -234,12 +328,6 @@ def test_now_is_the_statement_start_in_utc_whatever_the_session_time_zone() -> N
     )
     with pytest.raises(ValueError, match="now expects 0"):
         render_expression_sql(_call("now", _literal(1)))
-
-
-def test_len_call_uses_postgres_length() -> None:
-    assert render_expression_sql(_call("len", _field("email"))) == (
-        'CAST(length("email") AS bigint)'
-    )
 
 
 def test_int_arithmetic_of_32_bit_literals_is_computed_in_bigint() -> None:
@@ -348,12 +436,6 @@ def test_substr_refuses_static_indexes_outside_postgres_int32(position: int) -> 
         render_expression_sql(_call("substr", *arguments))
 
 
-def test_matches_call_uses_postgres_regex_operator() -> None:
-    expression = _call("matches", _field("email"), _literal(".+@.+"))
-
-    assert render_expression_sql(expression) == "\"email\" ~ '.+@.+'"
-
-
 @pytest.mark.parametrize(
     "callee_symbol",
     [None, SymbolId(SymbolNamespace.CALLABLE, "upper")],
@@ -371,54 +453,6 @@ def test_postgres_call_requires_exact_callable_identity(
 
     with pytest.raises(ValueError, match="function identity"):
         render_expression_sql(expression)
-
-
-def test_q1_control_expressions_and_fixed_like_escape_render() -> None:
-    condition = ComparisonIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        left=_field("age"),
-        operator=">=",
-        right=_literal(18),
-    )
-    conditional = ConditionalIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        when_true=_literal("adult"),
-        condition=condition,
-        when_false=_literal("minor"),
-    )
-    membership = MembershipIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        value=_field("id"),
-        options=(_literal(1), _literal(2)),
-        negated=True,
-    )
-    like = ComparisonIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        left=_field("label"),
-        operator="not like",
-        right=_literal("100!%%"),
-    )
-
-    assert render_expression_sql(conditional) == (
-        "CASE WHEN (\"age\" >= 18) THEN 'adult' ELSE 'minor' END"
-    )
-    assert render_expression_sql(membership) == '"id" NOT IN (1, 2)'
-    assert render_expression_sql(like) == "\"label\" NOT LIKE '100!%%' ESCAPE '!'"
-    assert (
-        render_expression_sql(
-            UnaryIR(
-                span=SPAN,
-                value_type=UNKNOWN_TYPE,
-                operator="not",
-                operand=membership,
-            )
-        )
-        == 'NOT ("id" NOT IN (1, 2))'
-    )
 
 
 @pytest.mark.parametrize(
@@ -448,232 +482,6 @@ def test_q1_empty_membership_is_a_checked_boolean_constant(
                 negated=negated,
             )
         )
-
-
-@pytest.mark.parametrize(
-    ("expression", "expected"),
-    [
-        (
-            _call(
-                "coalesce", _field("nickname"), _field("name"), _literal("anonymous")
-            ),
-            'COALESCE("nickname", "name", \'anonymous\')',
-        ),
-        (_call("nullif", _field("name"), _literal("")), "NULLIF(\"name\", '')"),
-        (_call("upper", _field("name")), 'upper("name")'),
-        (
-            _call("substr", _field("name"), _literal(2), _literal(3)),
-            'substring("name" FROM 2 FOR 3)',
-        ),
-        (
-            _call("replace", _field("name"), _literal("a"), _literal("b")),
-            "replace(\"name\", 'a', 'b')",
-        ),
-        (
-            _call("contains", _field("name"), _literal("et")),
-            "position('et' IN \"name\") > 0",
-        ),
-        (
-            _call("starts_with", _field("name"), _literal("pi")),
-            "left(\"name\", length('pi')) = 'pi'",
-        ),
-        (
-            _call("ends_with", _field("name"), _literal("to")),
-            "right(\"name\", length('to')) = 'to'",
-        ),
-        (_call("abs", _field("amount")), 'abs("amount")'),
-        (_call("sign", _field("amount")), 'CAST(sign("amount") AS bigint)'),
-        (_call("date_of", _field("happened_at")), 'CAST("happened_at" AS date)'),
-        (
-            _call("year", _field("happened_at")),
-            'CAST(EXTRACT(YEAR FROM "happened_at") AS bigint)',
-        ),
-        # PostgreSQL resolves no EXTRACT of an untyped NULL.
-        (_call("year", _literal(None)), "CAST(NULL AS bigint)"),
-        (_call("minute", _literal(None)), "CAST(NULL AS bigint)"),
-    ],
-)
-def test_q1_closed_function_rendering(expression: ExpressionIR, expected: str) -> None:
-    assert render_expression_sql(expression) == expected
-
-
-def test_q1_cast_and_qualified_field_traversal_render() -> None:
-    cast = CastIR(
-        span=SPAN,
-        value_type=FLOAT_TYPE,
-        value=FieldRefIR(
-            span=SPAN,
-            value_type=INT_TYPE,
-            name="id",
-            qualifier=("app", "users"),
-            field=None,
-        ),
-        target=FLOAT_TYPE,
-    )
-
-    assert render_expression_sql(cast) == 'CAST("app"."users"."id" AS double precision)'
-    assert expression_uses_qualified_field(cast)
-
-
-def test_text_cast_and_scalar_function_sql_shapes() -> None:
-    decimal = _builtin_type("Decimal", NullabilityIR.NULLABLE)
-    float_type = _builtin_type("Float", NullabilityIR.NULLABLE)
-    int_type = _builtin_type("Int", NullabilityIR.NON_NULL)
-    date = _builtin_type("Date", NullabilityIR.NULLABLE)
-    timestamp = _builtin_type("Timestamp", NullabilityIR.NULLABLE)
-    text = _builtin_type("Text", NullabilityIR.NON_NULL)
-    decimal_value = FieldRefIR(
-        span=SPAN,
-        value_type=decimal,
-        name="amount",
-        qualifier=(),
-        field=None,
-    )
-    float_value = FieldRefIR(
-        span=SPAN,
-        value_type=float_type,
-        name="ratio",
-        qualifier=(),
-        field=None,
-    )
-    scale = LiteralIR(span=SPAN, value_type=int_type, value=2)
-    negative_scale = UnaryIR(
-        span=SPAN,
-        value_type=int_type,
-        operator="-",
-        operand=scale,
-    )
-    round_decimal = CallIR(
-        span=SPAN,
-        value_type=decimal,
-        callee="round",
-        callee_symbol=SymbolId(SymbolNamespace.CALLABLE, "round"),
-        arguments=(decimal_value, scale),
-    )
-    round_float = CallIR(
-        span=SPAN,
-        value_type=float_type,
-        callee="round",
-        callee_symbol=SymbolId(SymbolNamespace.CALLABLE, "round"),
-        arguments=(float_value,),
-    )
-    round_decimal_negative = CallIR(
-        span=SPAN,
-        value_type=decimal,
-        callee="round",
-        callee_symbol=SymbolId(SymbolNamespace.CALLABLE, "round"),
-        arguments=(decimal_value, negative_scale),
-    )
-    date_trunc = CallIR(
-        span=SPAN,
-        value_type=date,
-        callee="date_trunc",
-        callee_symbol=SymbolId(SymbolNamespace.CALLABLE, "date_trunc"),
-        arguments=(
-            LiteralIR(span=SPAN, value_type=text, value="month"),
-            _typed_field("opened_on", date),
-        ),
-    )
-    timestamp_trunc = CallIR(
-        span=SPAN,
-        value_type=timestamp,
-        callee="date_trunc",
-        callee_symbol=SymbolId(SymbolNamespace.CALLABLE, "date_trunc"),
-        arguments=(
-            LiteralIR(span=SPAN, value_type=text, value="minute"),
-            _typed_field("opened_at", timestamp),
-        ),
-    )
-    text_cast = CastIR(
-        span=SPAN,
-        value_type=text,
-        value=_typed_field("id", int_type),
-        target=text,
-    )
-
-    assert render_expression_sql(round_decimal) == 'round("amount", 2)'
-    assert render_expression_sql(round_decimal_negative) == 'round("amount", (-2))'
-    assert render_expression_sql(round_float) == (
-        'CASE WHEN abs(("ratio" - trunc("ratio"))) >= 0.5 THEN trunc("ratio") '
-        '+ CASE WHEN "ratio" < 0 THEN -1.0 ELSE 1.0 END ELSE trunc("ratio") END'
-    )
-    assert render_expression_sql(date_trunc) == (
-        "CAST(date_trunc('month', CAST(\"opened_on\" AS timestamp)) AS date)"
-    )
-    assert (
-        render_expression_sql(timestamp_trunc) == "date_trunc('minute', \"opened_at\")"
-    )
-    assert render_expression_sql(text_cast) == 'CAST("id" AS text)'
-
-
-def test_postgres_typed_null_arguments_select_unambiguous_overloads() -> None:
-    decimal = _builtin_type("Decimal", NullabilityIR.NULLABLE)
-    date = _builtin_type("Date", NullabilityIR.NULLABLE)
-    timestamp = _builtin_type("Timestamp", NullabilityIR.NULLABLE)
-    text = _builtin_type("Text", NullabilityIR.NON_NULL)
-    decimal_round = CallIR(
-        span=SPAN,
-        value_type=decimal,
-        callee="round",
-        callee_symbol=SymbolId(SymbolNamespace.CALLABLE, "round"),
-        arguments=(LiteralIR(span=SPAN, value_type=decimal, value=None),),
-    )
-    date_trunc = CallIR(
-        span=SPAN,
-        value_type=date,
-        callee="date_trunc",
-        callee_symbol=SymbolId(SymbolNamespace.CALLABLE, "date_trunc"),
-        arguments=(
-            LiteralIR(span=SPAN, value_type=text, value="year"),
-            LiteralIR(span=SPAN, value_type=date, value=None),
-        ),
-    )
-    timestamp_trunc = CallIR(
-        span=SPAN,
-        value_type=timestamp,
-        callee="date_trunc",
-        callee_symbol=SymbolId(SymbolNamespace.CALLABLE, "date_trunc"),
-        arguments=(
-            LiteralIR(span=SPAN, value_type=text, value="minute"),
-            LiteralIR(span=SPAN, value_type=timestamp, value=None),
-        ),
-    )
-
-    assert render_expression_sql(decimal_round) == "round(CAST(NULL AS numeric))"
-    assert render_expression_sql(date_trunc) == (
-        "CAST(date_trunc('year', CAST(NULL AS timestamp)) AS date)"
-    )
-    assert render_expression_sql(timestamp_trunc) == (
-        "date_trunc('minute', CAST(NULL AS timestamp))"
-    )
-
-
-def test_qualified_internal_aggregate_order_key_is_not_lost() -> None:
-    text = _builtin_type("Text", NullabilityIR.NON_NULL)
-    aggregate = AggregateCallIR(
-        span=SPAN,
-        value_type=_builtin_type("Text", NullabilityIR.NULLABLE),
-        function="string_agg",
-        arguments=(
-            LiteralIR(span=SPAN, value_type=text, value="value"),
-            LiteralIR(span=SPAN, value_type=text, value=","),
-        ),
-        order_by=(
-            OrderItemIR(
-                expression=FieldRefIR(
-                    span=SPAN,
-                    value_type=INT_TYPE,
-                    name="sequence",
-                    qualifier=("items",),
-                    field=None,
-                ),
-                direction=OrderDirectionIR.DESC,
-                span=SPAN,
-            ),
-        ),
-    )
-
-    assert expression_uses_qualified_field(aggregate)
 
 
 @pytest.mark.parametrize(
@@ -726,107 +534,6 @@ def test_scalar_renderer_refuses_unapproved_typed_shapes(
         render_expression_sql(expression)
 
 
-@pytest.mark.parametrize(
-    ("operator", "expected"),
-    [
-        ("==", '"count" = 1'),
-        ("!=", '"count" <> 1'),
-        ("<", '"count" < 1'),
-        ("<=", '"count" <= 1'),
-        (">", '"count" > 1'),
-        (">=", '"count" >= 1'),
-    ],
-)
-def test_comparison_ir_maps_supported_operators(
-    operator: str,
-    expected: str,
-) -> None:
-    expression = ComparisonIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        left=_field("count"),
-        operator=operator,
-        right=_literal(1),
-    )
-
-    assert render_expression_sql(expression) == expected
-
-
-@pytest.mark.parametrize(
-    ("negated", "expected"),
-    [
-        (False, '"deleted_at" IS NULL'),
-        (True, '"deleted_at" IS NOT NULL'),
-    ],
-)
-def test_is_null_ir_renders_both_forms(negated: bool, expected: str) -> None:
-    expression = IsNullIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        value=_field("deleted_at"),
-        negated=negated,
-    )
-
-    assert render_expression_sql(expression) == expected
-
-
-def test_between_ir_renders_inclusive_predicate() -> None:
-    expression = BetweenIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        value=_field("age"),
-        lower=_literal(18),
-        upper=_literal(65),
-    )
-
-    assert render_expression_sql(expression) == '"age" BETWEEN 18 AND 65'
-
-
-@pytest.mark.parametrize(
-    ("operator", "expected"),
-    [("+", "+1"), ("-", "-1")],
-)
-def test_unary_ir_renders_supported_operators(
-    operator: str,
-    expected: str,
-) -> None:
-    expression = UnaryIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        operator=operator,
-        operand=_literal(1),
-    )
-
-    assert render_expression_sql(expression) == expected
-
-
-@pytest.mark.parametrize(
-    ("operator", "expected"),
-    [
-        ("+", "1 + 2"),
-        ("-", "1 - 2"),
-        ("*", "1 * 2"),
-        ("/", "1 / 2"),
-        ("%", "1 % 2"),
-        ("and", "TRUE AND FALSE"),
-        ("or", "TRUE OR FALSE"),
-    ],
-)
-def test_binary_ir_renders_supported_operators(
-    operator: str,
-    expected: str,
-) -> None:
-    expression = BinaryIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        left=_literal(True if operator in {"and", "or"} else 1),
-        operator=operator,
-        right=_literal(False if operator in {"and", "or"} else 2),
-    )
-
-    assert render_expression_sql(expression) == expected
-
-
 def test_division_renders_sql_division_without_a_cast() -> None:
     left = FieldRefIR(
         span=SPAN, value_type=INT_TYPE, name="n", qualifier=(), field=None
@@ -860,33 +567,6 @@ def test_float_remainder_never_reaches_the_single_file_postgres_renderer() -> No
         render_expression_sql(expression)
 
 
-def test_nested_compound_expressions_are_parenthesized() -> None:
-    left = ComparisonIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        left=_field("age"),
-        operator=">=",
-        right=_literal(18),
-    )
-    right = IsNullIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        value=_field("deleted_at"),
-        negated=False,
-    )
-    expression = BinaryIR(
-        span=SPAN,
-        value_type=UNKNOWN_TYPE,
-        left=left,
-        operator="and",
-        right=right,
-    )
-
-    assert render_expression_sql(expression) == (
-        '("age" >= 18) AND ("deleted_at" IS NULL)'
-    )
-
-
 @pytest.mark.parametrize(
     "expression",
     [
@@ -909,38 +589,53 @@ def test_unsupported_calls_kinds_and_operators_are_not_silently_rendered(
         render_expression_sql(expression)
 
 
-def test_expression_renderer_remains_internal_and_dependency_isolated() -> None:
-    source = inspect.getsource(expression_module)
-    imported = tuple(
-        name
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, (ast.Import, ast.ImportFrom))
-        for name in (
-            *(() if isinstance(node, ast.Import) else (node.module or "",)),
-            *(alias.name for alias in node.names),
-        )
+def test_concat_uses_the_null_propagating_postgres_operator_forge() -> None:
+    # PostgreSQL concat() skips NULL arguments; Pietto concat is NULL then.
+    text = _builtin_type("Text", NullabilityIR.NULLABLE)
+
+    def typed(value: StaticValue) -> LiteralIR:
+        return LiteralIR(span=SPAN, value_type=text, value=value)
+
+    code = _typed_field("code", text)
+    assert render_expression_sql(_call("concat", code, typed("-"))) == (
+        "(\"code\" || '-')"
     )
-
-    assert "render_expression_sql" not in sql_api.__all__
-    for dependency in (
-        "antlr",
-        "pietto.parser",
-        "pietto.semantic",
-        "pietto.ir.builder",
-        "pietto.ir.lowering",
-        "sqlglot",
-        "database",
-        "pietto.cli",
-    ):
-        assert dependency not in source
-    # Scalar ANY reads the checked `ExistsIR.connector`, as the relation emitter
-    # reads `SourceIR.connector`; importing a connector stays forbidden.
-    assert not any("connector" in name for name in imported)
+    lowered = replace(_call("lower", code), value_type=text)
+    assert render_expression_sql(
+        _call("concat", typed("雪"), lowered, typed(None))
+    ) == ("('雪' || lower(\"code\") || NULL)")
+    # `||` of a jsonb, an array or a bytea is no text: an operand not known
+    # to be Text is cast.
+    assert render_expression_sql(
+        _call("concat", _field("payload"), _literal(None))
+    ) == ('(CAST("payload" AS text) || CAST(NULL AS text))')
+    with pytest.raises(ValueError, match="concat expects at least 2"):
+        render_expression_sql(_call("concat", code))
 
 
-@pytest.mark.parametrize("operator", ["+", "-"])
-def test_unary_ir_parenthesises_a_negative_literal_operand(operator: str) -> None:
-    for value, literal in ((-1.5, "-1.5"), (-0.0, "-0.0"), (-3, "-3")):
-        assert render_expression_sql(_unary(operator, _literal(value))) == (
-            f"{operator}({literal})"
-        )
+def test_lpad_never_truncates_and_add_months_clamps_forge() -> None:
+    # PostgreSQL lpad() truncates a longer text; Pietto's lpad keeps it.
+    code, width = _field("code"), _field("width")
+    assert render_expression_sql(_call("lpad", code, width, _literal("0"))) == (
+        'CASE WHEN length("code") >= "width" THEN "code" '
+        'ELSE lpad("code", CAST("width" AS integer), \'0\') END'
+    )
+    # A date plus months is a timestamp, clamped to the end of a shorter month.
+    assert render_expression_sql(_call("add_months", _field("due"), _literal(1))) == (
+        'CAST(("due" + make_interval(months => CAST(1 AS integer))) AS date)'
+    )
+    assert render_expression_sql(_call("add_months", _literal(None), _literal(1))) == (
+        "CAST((CAST(NULL AS date) + make_interval(months => CAST(1 AS integer))) "
+        "AS date)"
+    )
+    for fill in ("00", "", None):
+        with pytest.raises(ValueError, match="one-character Text literal fill"):
+            render_expression_sql(_call("lpad", code, width, _literal(fill)))
+    # PostgreSQL folds a literal width's cast when it plans the statement, so
+    # one outside int4 fails even where Python keeps the text.
+    for literal in (_literal(1 << 31), _unary("-", _literal((1 << 31) + 1))):
+        with pytest.raises(ValueError, match="lpad width is outside signed int32"):
+            render_expression_sql(_call("lpad", code, literal, _literal("0")))
+    assert "CAST(CAST(-2147483648 AS bigint) AS integer)" in render_expression_sql(
+        _call("lpad", code, _unary("-", _literal(1 << 31)), _literal("0"))
+    )

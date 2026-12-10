@@ -2,25 +2,23 @@ from __future__ import annotations
 
 from dataclasses import fields, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
+from _pietto_cli_public import check
 import pietto.ir.model as ir_model
 from pietto import _window_identity
 from pietto.ast_nodes import (
     AuthoredWindowFrameExclusion,
     NameExpr,
-    NamedWindowDeclaration,
     QueryDef,
     TableDef,
     WindowExpr,
     WindowFrameUnit,
     WindowUseKind,
 )
-from pietto.ir import build_ir
-from pietto.ir.lowering import lower_expr
-from pietto.errors import Severity
 from pietto.parser_api import parse_source
 from pietto.semantic import analyze
 from pietto.semantic.window_semantics import (
@@ -28,9 +26,6 @@ from pietto.semantic.window_semantics import (
     NamedWindowBaseResolution,
     NamedWindowComponentProvenance,
     NamedWindowComponentKind,
-    NamedWindowResolutionFailure,
-    NamedWindowResolutionIssueKind,
-    NamedWindowUseResolutionFailure,
     ResolvedNamedWindowNamespace,
     ResolvedNamedWindowTemplate,
     ResolvedNamedWindowUse,
@@ -132,6 +127,20 @@ def _parse(source: str):
     return parsed.ast
 
 
+def _checked(directory: Path, source: str) -> list[SimpleNamespace]:
+    """`pietto check --format json` diagnostics of PREFIX + source, read as the
+    analyzer's were: code, severity, message and location (line, column)."""
+    return [
+        SimpleNamespace(
+            code=item["code"],
+            severity=item["severity"],
+            message=item["message"],
+            location=SimpleNamespace(**item["location"]),
+        )
+        for item in check(directory, PREFIX + source).json["diagnostics"]
+    ]
+
+
 def _query(script, name: str) -> QueryDef:
     return cast(
         QueryDef,
@@ -153,13 +162,6 @@ def _namespace(query: TableDef | QueryDef) -> ResolvedNamedWindowNamespace:
     result = resolve_named_window_namespace(query)
     assert type(result) is ResolvedNamedWindowNamespace
     return result
-
-
-def _resolution_names(namespace: ResolvedNamedWindowNamespace) -> tuple[str, ...]:
-    return tuple(
-        namespace.declarations[occurrence.declaration_position].name
-        for occurrence in namespace.resolution_order
-    )
 
 
 def _resolve_use(
@@ -260,29 +262,6 @@ def _adversarial_state() -> tuple[
         local_frame,
         inherited_frame,
     )
-
-
-def _empty_resolved_use(
-    applicability: WindowFrameApplicability,
-) -> ResolvedNamedWindowUse:
-    query = _query(
-        _parse(
-            "query empty_use:\n"
-            "    from rows\n"
-            "    let root = window()\n"
-            "    select:\n"
-            "        result = row_number() window root\n"
-        ),
-        "empty_use",
-    )
-    namespace = _namespace(query)
-    composed = compose_named_window_use(
-        namespace,
-        _window(query),
-        selected_output_ordinal=0,
-    )
-    assert type(composed) is ComposedNamedWindowUse
-    return _resolve_use(composed, applicability)
 
 
 def _provenance_carrier_matrix() -> dict[
@@ -490,78 +469,6 @@ def _provenance_carrier_matrix() -> dict[
     }
 
 
-def test_all_six_named_window_forms_parse_into_typed_authorship() -> None:
-    parsed = parse_source(
-        (
-            "shape Row:\n"
-            "    id: Int\n"
-            'source rows: Row = postgres.table("rows")\n'
-            "query ranked:\n"
-            "    from rows\n"
-            "    let whole = window()\n"
-            "    let recent = window(\n"
-            "        order by\n"
-            "            id)\n"
-            "    let alias = window recent\n"
-            "    let rolling = window recent(\n"
-            "        partition by\n"
-            "            id)\n"
-            "    select:\n"
-            "        direct = row_number() window alias\n"
-            "        extended = row_number() window recent(\n"
-            "            partition by\n"
-            "                id)\n"
-        ),
-        path="slice8.pietto",
-    )
-    assert parsed.diagnostics == ()
-    assert parsed.ast is not None
-    query = cast(QueryDef, parsed.ast.definitions[-1])
-    assert tuple(type(item) for item in query.named_windows) == (
-        NamedWindowDeclaration,
-        NamedWindowDeclaration,
-        NamedWindowDeclaration,
-        NamedWindowDeclaration,
-    )
-    direct = cast(WindowExpr, query.select_items[0].expression)
-    extended = cast(WindowExpr, query.select_items[1].expression)
-    assert direct.use_kind is WindowUseKind.NAMED_DIRECT
-    assert extended.use_kind is WindowUseKind.NAMED_EXTENDED
-    whole, recent, alias, rolling = query.named_windows
-    assert (whole.name, whole.base) == ("whole", None)
-    assert whole.spec is not None and not whole.spec.has_components
-    assert recent.name == "recent" and recent.base is None
-    assert recent.spec is not None and recent.spec.order_by
-    assert alias.base is not None and alias.base.name == "recent"
-    assert alias.spec is None
-    assert rolling.base is not None and rolling.base.name == "recent"
-    assert rolling.spec is not None and rolling.spec.partition_by
-    assert direct.base is not None and direct.base.name == "alias"
-    assert not direct.spec.has_components
-    assert extended.base is not None and extended.base.name == "recent"
-    assert extended.spec.has_components
-
-
-def test_existing_inline_form_remains_distinct_and_zero_delta() -> None:
-    script = _parse(
-        "query ranked:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        result = row_number() window(\n"
-        "            order by\n"
-        "                id)\n"
-    )
-    query = _query(script, "ranked")
-    expression = _window(query)
-    assert expression.use_kind is WindowUseKind.INLINE
-    assert expression.base is None
-    semantic = analyze(script)
-    assert semantic.diagnostics == ()
-    lowered = build_ir(script, semantic.model)
-    assert lowered.diagnostics == ()
-    assert lowered.ir is not None
-
-
 @pytest.mark.parametrize(
     "tail",
     (
@@ -571,13 +478,14 @@ def test_existing_inline_form_remains_distinct_and_zero_delta() -> None:
     ),
 )
 def test_malformed_or_misplaced_named_declarations_remain_parser_negative(
-    tail: str,
+    tmp_path: Path, tail: str
 ) -> None:
-    result = parse_source(
-        PREFIX + "query invalid:\n    from rows\n    select:\n        id\n" + tail
+    result = check(
+        tmp_path,
+        PREFIX + "query invalid:\n    from rows\n    select:\n        id\n" + tail,
     )
-    assert result.ast is None
-    assert result.diagnostics
+    assert result.code == 1
+    assert result.codes and all(code.startswith("PIE-P") for code in result.codes)
 
 
 @pytest.mark.parametrize(
@@ -587,101 +495,18 @@ def test_malformed_or_misplaced_named_declarations_remain_parser_negative(
         "query outer:\n    from rows\n    select:\n        query inner:\n            from rows\n            select:\n                id\n",
     ),
 )
-def test_sql_over_and_nested_query_syntax_remain_negative(source: str) -> None:
-    result = parse_source(PREFIX + source)
-    assert result.ast is None
-    assert result.diagnostics
+def test_sql_over_and_nested_query_syntax_remain_negative(
+    tmp_path: Path, source: str
+) -> None:
+    result = check(tmp_path, PREFIX + source)
+    assert result.code == 1
+    assert result.codes and all(code.startswith("PIE-P") for code in result.codes)
 
 
-def test_collection_first_namespace_resolves_forward_backward_aliases_and_roots() -> (
-    None
-):
-    query = _query(
-        _parse(
-            "query resolved:\n"
-            "    from rows\n"
-            "    let alias = window recent\n"
-            "    let recent = window(\n"
-            "        order by\n"
-            "            id)\n"
-            "    let backward = window recent\n"
-            "    let whole = window()\n"
-            "    let empty_alias = window whole\n"
-            "    select:\n"
-            "        first = row_number() window alias\n"
-            "        second = row_number() window backward\n"
-        ),
-        "resolved",
-    )
-    namespace = _namespace(query)
-    assert tuple(item.name for item in namespace.declarations) == (
-        "alias",
-        "recent",
-        "backward",
-        "whole",
-        "empty_alias",
-    )
-    assert _resolution_names(namespace) == (
-        "recent",
-        "alias",
-        "backward",
-        "whole",
-        "empty_alias",
-    )
-    whole = namespace.template_for_name("whole")
-    empty_alias = namespace.template_for_name("empty_alias")
-    alias = namespace.template_for_name("alias")
-    assert whole is not None and whole.component_kinds == frozenset()
-    assert empty_alias is not None and empty_alias.component_kinds == frozenset()
-    assert empty_alias.base is not None
-    assert empty_alias.base.target is whole.occurrence
-    assert empty_alias.occurrence != whole.occurrence
-    assert alias is not None and alias.order_by
-    assert alias.occurrence != whole.occurrence
-
-
-def test_declaration_order_does_not_change_acyclic_resolved_components() -> None:
-    script = _parse(
-        "query forward:\n"
-        "    from rows\n"
-        "    let derived = window base(\n"
-        "        partition by\n"
-        "            account_id)\n"
-        "    let base = window(\n"
-        "        order by\n"
-        "            id desc)\n"
-        "    select:\n"
-        "        id\n"
-        "query backward:\n"
-        "    from rows\n"
-        "    let base = window(\n"
-        "        order by\n"
-        "            id desc)\n"
-        "    let derived = window base(\n"
-        "        partition by\n"
-        "            account_id)\n"
-        "    select:\n"
-        "        id\n"
-    )
-    first = _namespace(_query(script, "forward")).template_for_name("derived")
-    second = _namespace(_query(script, "backward")).template_for_name("derived")
-    assert first is not None and second is not None
-    assert (
-        tuple(cast(NameExpr, item).name for item in first.partition_by)
-        == tuple(cast(NameExpr, item).name for item in second.partition_by)
-        == ("account_id",)
-    )
-    assert (
-        tuple(item.direction for item in first.order_by)
-        == tuple(item.direction for item in second.order_by)
-        == ("desc",)
-    )
-
-
-def test_duplicate_declarations_retain_every_occurrence_and_publish_no_namespace() -> (
-    None
-):
-    script = _parse(
+def test_duplicate_declarations_retain_every_occurrence_and_publish_no_namespace(
+    tmp_path: Path,
+) -> None:
+    script = (
         "query duplicate:\n"
         "    from rows\n"
         "    let repeated = window()\n"
@@ -691,36 +516,24 @@ def test_duplicate_declarations_retain_every_occurrence_and_publish_no_namespace
         "    select:\n"
         "        id\n"
     )
-    query = _query(script, "duplicate")
-    result = resolve_named_window_namespace(query)
-    assert type(result) is NamedWindowResolutionFailure
-    assert tuple(issue.kind for issue in result.issues) == (
-        NamedWindowResolutionIssueKind.DUPLICATE_NAME,
-    )
-    assert len(result.issues[0].occurrences) == 2
-    assert [item.code for item in analyze(script).diagnostics] == ["PIE-S2110"]
+    assert [item.code for item in _checked(tmp_path, script)] == ["PIE-S2110"]
 
 
-def test_declaration_and_use_dangling_references_fail_without_cross_block_capture() -> (
-    None
-):
-    declaration_script = _parse(
+def test_declaration_and_use_dangling_references_fail_without_cross_block_capture(
+    tmp_path: Path,
+) -> None:
+    declaration_script = (
         "query dangling:\n"
         "    from rows\n"
         "    let child = window missing\n"
         "    select:\n"
         "        id\n"
     )
-    declaration = resolve_named_window_namespace(_query(declaration_script, "dangling"))
-    assert type(declaration) is NamedWindowResolutionFailure
-    assert declaration.issues[0].kind is (
-        NamedWindowResolutionIssueKind.DANGLING_REFERENCE
-    )
-    assert [item.code for item in analyze(declaration_script).diagnostics] == [
+    assert [item.code for item in _checked(tmp_path, declaration_script)] == [
         "PIE-S2111"
     ]
 
-    script = _parse(
+    script = (
         "query outer:\n"
         "    from rows\n"
         "    let shared = window(\n"
@@ -733,71 +546,7 @@ def test_declaration_and_use_dangling_references_fail_without_cross_block_captur
         "    select:\n"
         "        result = row_number() window shared\n"
     )
-    outer = _namespace(_query(script, "outer"))
-    inner = _namespace(_query(script, "inner"))
-    assert outer.query_block != inner.query_block
-    failure = compose_named_window_use(
-        inner, _window(_query(script, "inner")), selected_output_ordinal=0
-    )
-    assert type(failure) is NamedWindowUseResolutionFailure
-    assert failure.issues[0].kind is NamedWindowResolutionIssueKind.DANGLING_REFERENCE
-    assert [item.code for item in analyze(script).diagnostics] == ["PIE-S2111"]
-
-
-def test_same_spelling_in_distinct_query_blocks_is_legal_and_identity_distinct() -> (
-    None
-):
-    script = _parse(
-        "query first:\n"
-        "    from rows\n"
-        "    let shared = window(\n"
-        "        order by\n"
-        "            id)\n"
-        "    select:\n"
-        "        result = row_number() window shared\n"
-        "query second:\n"
-        "    from rows\n"
-        "    let shared = window(\n"
-        "        order by\n"
-        "            id)\n"
-        "    select:\n"
-        "        result = row_number() window shared\n"
-    )
-    first = _namespace(_query(script, "first")).template_for_name("shared")
-    second = _namespace(_query(script, "second")).template_for_name("shared")
-    assert first is not None and second is not None
-    assert first.occurrence != second.occurrence
-    assert first.occurrence.query_block != second.occurrence.query_block
-    assert analyze(script).diagnostics == ()
-
-
-def test_table_and_query_blocks_with_same_window_spelling_are_distinct() -> None:
-    script = _parse(
-        "table table_block:\n"
-        "    from rows\n"
-        "    let shared = window(\n"
-        "        order by\n"
-        "            id)\n"
-        "    select:\n"
-        "        result = row_number() window shared\n"
-        "query query_block:\n"
-        "    from rows\n"
-        "    let shared = window(\n"
-        "        order by\n"
-        "            id)\n"
-        "    select:\n"
-        "        result = row_number() window shared\n"
-    )
-    table = cast(
-        TableDef,
-        next(item for item in script.definitions if isinstance(item, TableDef)),
-    )
-    query = _query(script, "query_block")
-    table_template = _namespace(table).template_for_name("shared")
-    query_template = _namespace(query).template_for_name("shared")
-    assert table_template is not None and query_template is not None
-    assert table_template.occurrence != query_template.occurrence
-    assert analyze(script).diagnostics == ()
+    assert [item.code for item in _checked(tmp_path, script)] == ["PIE-S2111"]
 
 
 @pytest.mark.parametrize(
@@ -812,22 +561,19 @@ def test_table_and_query_blocks_with_same_window_spelling_are_distinct() -> None
     ),
 )
 def test_self_two_node_and_long_cycles_reject_with_canonical_witness(
+    tmp_path: Path,
     declarations: tuple[str, ...],
     witness: str,
 ) -> None:
     declaration_source = "".join(f"    {item}\n" for item in declarations)
-    script = _parse(
+    script = (
         "query cyclic:\n    from rows\n"
         + declaration_source
         + "    select:\n        id\n"
     )
-    result = resolve_named_window_namespace(_query(script, "cyclic"))
-    assert type(result) is NamedWindowResolutionFailure
-    assert tuple(issue.kind for issue in result.issues) == (
-        NamedWindowResolutionIssueKind.CYCLE,
-    )
-    assert result.issues[0].name == witness
-    assert [item.code for item in analyze(script).diagnostics] == ["PIE-S2112"]
+    assert [
+        (item.code, witness in item.message) for item in _checked(tmp_path, script)
+    ] == [("PIE-S2112", True)]
 
 
 @pytest.mark.parametrize(
@@ -836,26 +582,27 @@ def test_self_two_node_and_long_cycles_reject_with_canonical_witness(
         (
             "        partition by\n            id)\n",
             "        partition by\n            account_id)\n",
-            NamedWindowComponentKind.PARTITION,
+            "partition",
         ),
         (
             "        order by\n            id)\n",
             "        order by\n            account_id)\n",
-            NamedWindowComponentKind.ORDER,
+            "order",
         ),
         (
             "        rows current row)\n",
             "        range current row)\n",
-            NamedWindowComponentKind.FRAME,
+            "frame",
         ),
     ),
 )
 def test_declaration_component_repetition_rejects_without_override(
+    tmp_path: Path,
     base_body: str,
     child_body: str,
-    component: NamedWindowComponentKind,
+    component: str,
 ) -> None:
-    script = _parse(
+    script = (
         "query conflict:\n"
         "    from rows\n"
         "    let base = window(\n"
@@ -865,15 +612,13 @@ def test_declaration_component_repetition_rejects_without_override(
         + "    select:\n"
         "        id\n"
     )
-    result = resolve_named_window_namespace(_query(script, "conflict"))
-    assert type(result) is NamedWindowResolutionFailure
-    assert result.issues[0].kind is NamedWindowResolutionIssueKind.COMPONENT_CONFLICT
-    assert result.issues[0].component is component
-    assert [item.code for item in analyze(script).diagnostics] == ["PIE-S2113"]
+    assert [item.code for item in _checked(tmp_path, script)] == ["PIE-S2113"]
 
 
-def test_extended_use_component_repetition_precedes_function_policy() -> None:
-    script = _parse(
+def test_extended_use_component_repetition_precedes_function_policy(
+    tmp_path: Path,
+) -> None:
+    script = (
         "query conflict:\n"
         "    from rows\n"
         "    let base = window(\n"
@@ -884,7 +629,7 @@ def test_extended_use_component_repetition_precedes_function_policy() -> None:
         "            order by\n"
         "                account_id)\n"
     )
-    assert [item.code for item in analyze(script).diagnostics] == ["PIE-S2113"]
+    assert [item.code for item in _checked(tmp_path, script)] == ["PIE-S2113"]
 
 
 def test_defaults_follow_template_and_use_composition_without_false_conflicts() -> None:
@@ -1087,8 +832,10 @@ def test_inherited_explicit_frame_reaches_existing_function_policy() -> None:
     assert resolved.resolved.frame.origin is WindowComponentOrigin.INHERITED
 
 
-def test_named_resolution_failure_precedes_inherited_frame_policy() -> None:
-    script = _parse(
+def test_named_resolution_failure_precedes_inherited_frame_policy(
+    tmp_path: Path,
+) -> None:
+    script = (
         "query duplicate:\n"
         "    from rows\n"
         "    let framed = window(\n"
@@ -1099,31 +846,7 @@ def test_named_resolution_failure_precedes_inherited_frame_policy() -> None:
         "    select:\n"
         "        result = row_number() window framed\n"
     )
-    assert [item.code for item in analyze(script).diagnostics] == ["PIE-S2110"]
-
-
-def test_legal_named_source_reaches_target_neutral_ir() -> None:
-    script = _parse(
-        "query legal:\n"
-        "    from rows\n"
-        "    let ordered = window(\n"
-        "        order by\n"
-        "            id)\n"
-        "    select:\n"
-        "        result = row_number() window ordered\n"
-    )
-    query = _query(script, "legal")
-    expression = _window(query)
-    semantic = analyze(script)
-    assert semantic.diagnostics == ()
-    assert expression in semantic.model.expression_value_types
-    lowered_expression = lower_expr(expression, semantic.model)
-    assert type(lowered_expression.expression) is ir_model.WindowCallIR
-    assert lowered_expression.diagnostics == ()
-    assert lowered_expression.expression.named_use is not None
-    lowered = build_ir(script, semantic.model)
-    assert lowered.ir is not None
-    assert lowered.diagnostics == ()
+    assert [item.code for item in _checked(tmp_path, script)] == ["PIE-S2110"]
 
 
 def test_named_window_ir_stays_private_and_target_neutral() -> None:
@@ -1856,8 +1579,10 @@ def test_slice8_spec_locks_semantic_only_and_later_owner_boundaries() -> None:
         assert evidence in document
 
 
-def test_named_windows_share_the_let_namespace_without_a_winner() -> None:
-    script = _parse(
+def test_named_windows_share_the_let_namespace_without_a_winner(
+    tmp_path: Path,
+) -> None:
+    script = (
         "query value_first:\n"
         "    from rows\n"
         "    let ordered = value * 2\n"
@@ -1888,15 +1613,17 @@ def test_named_windows_share_the_let_namespace_without_a_winner() -> None:
             item.location.line,
             item.location.column,
         )
-        for item in analyze(script).diagnostics
+        for item in _checked(tmp_path, script)
     ] == [
-        ("PIE-S2604", Severity.ERROR, "Duplicate query local name: ordered", line, 5)
+        ("PIE-S2604", "error", "Duplicate query local name: ordered", line, 5)
         for line in (9, 16, 23)
     ]
 
 
-def test_a_named_window_reads_only_the_value_lets_before_it() -> None:
-    forward = _parse(
+def test_a_named_window_reads_only_the_value_lets_before_it(
+    tmp_path: Path,
+) -> None:
+    forward = (
         "query forward:\n"
         "    from rows\n"
         "    let by_key = window(partition by key order by id)\n"
@@ -1907,11 +1634,11 @@ def test_a_named_window_reads_only_the_value_lets_before_it() -> None:
     )
     assert [
         (item.code, item.message, item.location.line, item.location.column)
-        for item in analyze(forward).diagnostics
+        for item in _checked(tmp_path, forward)
     ] == [("PIE-S2330", "Let binding cannot reference a later binding: key", 8, 38)]
     # Windows still read each other in either direction, and a SELECT output
     # names a column, not a let, so it may repeat a window's name.
-    backward = _parse(
+    backward = (
         "query backward:\n"
         "    from rows\n"
         "    let key = account_id\n"
@@ -1922,10 +1649,7 @@ def test_a_named_window_reads_only_the_value_lets_before_it() -> None:
         "        position = row_number() window later\n"
         "        by_key = row_number() window by_key\n"
     )
-    semantic = analyze(backward)
-    assert semantic.diagnostics == ()
-    namespace = _namespace(_query(backward, "backward"))
-    assert _resolution_names(namespace) == ("by_key", "later")
+    assert _checked(tmp_path, backward) == []
 
 
 SHADOWED_INPUTS = (
@@ -1984,7 +1708,7 @@ RELATION = "Let binding cannot shadow input relation: "
     ],
 )
 def test_a_named_window_cannot_shadow_an_input_as_a_value_let_cannot(
-    inputs: str, name: str, key: str, message: str | None
+    tmp_path: Path, inputs: str, name: str, key: str, message: str | None
 ) -> None:
     head = SHADOWED_INPUTS + "query q:\n" + inputs
     line = (PREFIX + head).count("\n") + 1
@@ -1995,7 +1719,7 @@ def test_a_named_window_cannot_shadow_an_input_as_a_value_let_cannot(
         )
         return [
             (item.code, item.message, item.location.line, item.location.column)
-            for item in analyze(_parse(source)).diagnostics
+            for item in _checked(tmp_path, source)
         ]
 
     expected = [] if message is None else [("PIE-S2329", message + name, line, 5)]

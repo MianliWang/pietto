@@ -13,8 +13,7 @@ import json
 
 import pytest
 
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, analyze
+from _pietto_semantic_public import Checked, checked, output_types
 
 PREFIX = """shape Sale:
     id: Int
@@ -51,13 +50,11 @@ def _grouped(call: str, *, where: str = "", key: str = "shop_id") -> str:
     )
 
 
-def _analyze(body: str) -> SemanticResult:
-    parsed = parse_source(PREFIX + body)
-    assert parsed.diagnostics == () and parsed.ast is not None, parsed.diagnostics
-    return analyze(parsed.ast)
+def _analyze(body: str) -> Checked:
+    return checked(PREFIX + body)
 
 
-def _rows(result: SemanticResult) -> list[tuple[str, int, int | None, str, str | None]]:
+def _rows(result: Checked) -> list[tuple[str, int, int | None, str, str | None]]:
     return [
         (
             item.code,
@@ -70,14 +67,8 @@ def _rows(result: SemanticResult) -> list[tuple[str, int, int | None, str, str |
     ]
 
 
-def _output(result: SemanticResult, name: str = "v") -> tuple[str, str]:
-    (schema,) = (
-        schema
-        for definition, schema in result.model.relation_row_schemas.items()
-        if definition.name == "q"
-    )
-    field = schema.fields[name]
-    return field.resolved_type.name, field.nullability.value
+def _output(result: Checked, name: str = "v") -> tuple[str, str]:
+    return output_types(result.source, "q")[name]
 
 
 @pytest.mark.parametrize(
@@ -324,8 +315,6 @@ def test_an_input_whose_fields_are_not_known_is_refused() -> None:
         "query later:\n    from base\n    select:\n"
         "        v = last(plant, order by id)\n"
     )
-    parsed = parse_source(text)
-    assert parsed.ast is not None
     unknown = (
         "The order of {name} reads an input whose fields are not known, so rows "
         "that tie have no promised order"
@@ -338,7 +327,7 @@ def test_an_input_whose_fields_are_not_known_is_refused() -> None:
         "last reads the `unique(...)` keys of a source: read the source with "
         "`from`, not a table or query"
     )
-    assert [row for row in _rows(analyze(parsed.ast)) if row[0] != "PIE-S2303"] == [
+    assert [row for row in _rows(checked(text)) if row[0] != "PIE-S2303"] == [
         (
             "PIE-S2104",
             7,

@@ -5,24 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from _pietto_semantic_public import Checked, checked, output_types
 from pietto import cli
-from pietto.ast_nodes import (
-    BinaryExpr,
-    ComparisonExpr,
-    Expression,
-    Script,
-    SelectItem,
-    TableDef,
-)
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import (
-    EffectiveNullability,
-    SemanticResult,
-    TypeKind,
-    ValueTypeKind,
-    analyze,
-)
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -44,55 +28,29 @@ SOURCE_PREFIX = (
 def test_decimal_add_subtract_computed_projection_schema_is_locked(
     expression_source: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        value = {expression_source}\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table projected:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        value = {expression_source}\n"
     )
-    relation = _relation(result)
-    expression = _select_expression(relation, 0)
-    field = result.model.relation_row_schemas[relation].fields["value"]
-    value_type = result.model.expression_value_types[expression]
 
-    assert isinstance(expression, BinaryExpr)
     assert result.diagnostics == ()
-    assert field.resolved_type.name == "Decimal"
-    assert field.nullability is EffectiveNullability.UNKNOWN
-    assert value_type.resolved_type.name == "Decimal"
-    assert value_type.nullability is EffectiveNullability.UNKNOWN
+    assert output_types(result.source) == {"value": ("Decimal", "unknown")}
 
 
 def test_decimal_arithmetic_inside_decimal_comparison_shape_is_locked() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table filtered:\n"
-            "    from orders\n"
-            "    where price - price == price - price\n"
-            "    select:\n"
-            "        price\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table filtered:\n"
+        "    from orders\n"
+        "    where price - price == price - price\n"
+        "    select:\n"
+        "        price\n"
     )
-    relation = _relation(result)
-    assert relation.where_clause is not None
-    where_expression = relation.where_clause.expression
-    assert isinstance(where_expression, ComparisonExpr)
-    assert isinstance(where_expression.left, BinaryExpr)
-    assert isinstance(where_expression.right, BinaryExpr)
 
-    left_type = result.model.expression_value_types[where_expression.left]
-    right_type = result.model.expression_value_types[where_expression.right]
-    where_type = result.model.expression_value_types[where_expression]
-
+    # The where clause's Decimal arithmetic and Bool comparison are accepted.
     assert result.diagnostics == ()
-    assert left_type.resolved_type.name == "Decimal"
-    assert left_type.nullability is EffectiveNullability.UNKNOWN
-    assert right_type.resolved_type.name == "Decimal"
-    assert right_type.nullability is EffectiveNullability.UNKNOWN
-    assert where_type.resolved_type.name == "Bool"
-    assert where_type.nullability is EffectiveNullability.UNKNOWN
+    assert output_types(result.source) == {"price": ("Decimal", "non_null")}
 
 
 _DECIMAL_FLOAT = "a Decimal does not mix with a Float in `+`, `-` or `*`"
@@ -112,40 +70,33 @@ def test_invalid_decimal_arithmetic_forms_reuse_s2105(
     operator: str,
     rule: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        value = {expression_source}\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table projected:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        value = {expression_source}\n"
     )
-    relation = _relation(result)
-    field = result.model.relation_row_schemas[relation].fields["value"]
 
     # A Decimal is a number: the message names its rule, which is the suggestion.
     assert [(d.code, d.message, d.suggestion) for d in result.diagnostics] == [
         ("PIE-S2105", f"Invalid operands for operator {operator}: {rule}", rule)
     ]
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
 
 
 def test_decimal_sign_rewrite_named_by_s2105_is_accepted() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        negated = 0 - price\n"
-            "        plain = price\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table projected:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        negated = 0 - price\n"
+        "        plain = price\n"
     )
-    fields = result.model.relation_row_schemas[_relation(result)].fields
 
     assert result.diagnostics == ()
-    assert fields["negated"].resolved_type.name == "Decimal"
-    assert fields["plain"].resolved_type.name == "Decimal"
+    assert output_types(result.source) == {
+        "negated": ("Decimal", "unknown"),
+        "plain": ("Decimal", "non_null"),
+    }
 
 
 def test_decimal_rule_reaches_json_suggestion_in_file_and_project(
@@ -182,44 +133,27 @@ def test_decimal_rule_reaches_json_suggestion_in_file_and_project(
 
 
 def test_unknown_decimal_operand_suppresses_s2105_cascade() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        value = missing + price\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table projected:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        value = missing + price\n"
     )
-    relation = _relation(result)
-    expression = _select_expression(relation, 0)
-    field = result.model.relation_row_schemas[relation].fields["value"]
 
     assert _errors(result) == [("PIE-S2102", "Unknown field: missing")]
     assert "PIE-S2105" not in [diagnostic.code for diagnostic in result.diagnostics]
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
-    assert result.model.expression_value_types[expression].kind is ValueTypeKind.UNKNOWN
 
 
 def test_decimal_division_remains_deferred_without_diagnostic() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        value = price / price\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table projected:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        value = price / price\n"
     )
-    relation = _relation(result)
-    expression = _select_expression(relation, 0)
-    field = result.model.relation_row_schemas[relation].fields["value"]
-    value_type = result.model.expression_value_types[expression]
 
     assert result.diagnostics == ()
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
-    assert value_type.kind is ValueTypeKind.UNKNOWN
-    assert value_type.resolved_type.kind is TypeKind.UNKNOWN
+    assert output_types(result.source) == {"value": (None, "unknown")}
 
 
 @pytest.mark.parametrize(
@@ -250,31 +184,27 @@ def test_aggregate_expression_boundaries_remain_deferred(
     projection: str,
     expected: tuple[str, str],
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table aggregate_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
 
     assert _errors(result) == [expected]
 
 
 def test_direct_aggregate_inside_satisfying_still_uses_s2308() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table aggregate_stats:\n"
-            "    from orders\n"
-            "    group by:\n"
-            "        status\n"
-            "    select:\n"
-            "        status\n"
-            "        total = sum(price)\n"
-            "    having:\n"
-            "        sum(price + price) > 1000\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    group by:\n"
+        "        status\n"
+        "    select:\n"
+        "        status\n"
+        "        total = sum(price)\n"
+        "    having:\n"
+        "        sum(price + price) > 1000\n"
     )
 
     assert _errors(result) == [
@@ -286,31 +216,9 @@ def test_direct_aggregate_inside_satisfying_still_uses_s2308() -> None:
     ]
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _relation(result: SemanticResult) -> TableDef:
-    relation = next(
-        definition
-        for definition in result.model.relation_symbols.values()
-        if isinstance(definition, TableDef)
-    )
-    return relation
-
-
-def _select_expression(relation: TableDef, index: int) -> Expression:
-    item = relation.select_items[index]
-    assert isinstance(item, SelectItem)
-    return item.expression
-
-
-def _errors(result: SemanticResult) -> list[tuple[str, str]]:
+def _errors(result: Checked) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]

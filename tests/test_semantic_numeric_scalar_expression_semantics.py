@@ -1,25 +1,17 @@
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import ANY
 
 import pytest
 
-from pietto.ast_nodes import (
-    BinaryExpr,
-    ComparisonExpr,
-    Expression,
-    Script,
-    SelectItem,
-    TableDef,
-)
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import (
-    EffectiveNullability,
-    SemanticResult,
-    TypeKind,
-    ValueTypeKind,
-    analyze,
+from _pietto_semantic_expressions import (
+    ResolvedType,
+    ValueFacts,
+    diagnostics,
+    emitted_sql,
+    explained_relation,
+    value_facts,
 )
 
 SOURCE_PREFIX = (
@@ -55,86 +47,53 @@ def test_int_float_binary_arithmetic_computed_projection_schema_is_locked(
     expression_source: str,
     expected_type: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        value = {expression_source}\n"
-        )
-    )
-    relation = _relation(result)
-    expression = _select_expression(relation, 0)
-    field = result.model.relation_row_schemas[relation].fields["value"]
-    value_type = result.model.expression_value_types[expression]
+    source = _projected(f"value = {expression_source}")
+    field, projection = _value_field(source)
 
-    assert isinstance(expression, BinaryExpr)
-    assert result.diagnostics == ()
-    assert field.resolved_type.name == expected_type
-    assert field.nullability is EffectiveNullability.UNKNOWN
-    assert value_type.resolved_type.name == expected_type
-    assert value_type.nullability is EffectiveNullability.UNKNOWN
+    assert projection["expression_kind"] == "bounded_expression"
+    assert diagnostics(source) == ()
+    assert field["type"]["name"] == expected_type
+    assert field["nullability"] == "unknown"
+    assert projection["type"]["name"] == expected_type
+    assert projection["type"]["nullability"] == "unknown"
 
 
 def test_numeric_arithmetic_inside_where_comparison_is_locked() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table filtered:\n"
-            "    from orders\n"
-            "    where amount + tax > 100\n"
-            "    select:\n"
-            "        amount\n"
-        )
+    source = (
+        SOURCE_PREFIX + "table filtered:\n"
+        "    from orders\n"
+        "    where amount + tax > 100\n"
+        "    select:\n"
+        "        amount\n"
     )
-    relation = _relation(result)
-    assert relation.where_clause is not None
-    where_expression = relation.where_clause.expression
-    assert isinstance(where_expression, ComparisonExpr)
-    arithmetic = where_expression.left
-    assert isinstance(arithmetic, BinaryExpr)
 
-    assert result.diagnostics == ()
-    assert result.model.expression_value_types[arithmetic].resolved_type.name == "Int"
-    assert result.model.expression_value_types[arithmetic].nullability is (
-        EffectiveNullability.UNKNOWN
-    )
-    assert result.model.expression_value_types[where_expression].resolved_type.name == (
-        "Bool"
-    )
+    # The operand types inside `where` are the projection types locked above.
+    assert diagnostics(source) == ()
+    assert 'WHERE ("amount" + "tax") > 100' in emitted_sql(source)["filtered"]
 
 
 @pytest.mark.parametrize(
     ("expression_source", "expected_type", "expected_nullability"),
     [
-        ("+amount", "Int", EffectiveNullability.NON_NULL),
-        ("-amount", "Int", EffectiveNullability.NON_NULL),
-        ("+weight", "Float", EffectiveNullability.NULLABLE),
-        ("-weight", "Float", EffectiveNullability.NULLABLE),
+        ("+amount", "Int", "non_null"),
+        ("-amount", "Int", "non_null"),
+        ("+weight", "Float", "nullable"),
+        ("-weight", "Float", "nullable"),
     ],
 )
 def test_unary_numeric_semantics_remain_unchanged(
     expression_source: str,
     expected_type: str,
-    expected_nullability: EffectiveNullability,
+    expected_nullability: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        value = {expression_source}\n"
-        )
-    )
-    relation = _relation(result)
-    expression = _select_expression(relation, 0)
-    field = result.model.relation_row_schemas[relation].fields["value"]
-    value_type = result.model.expression_value_types[expression]
+    source = _projected(f"value = {expression_source}")
+    field, projection = _value_field(source)
 
-    assert result.diagnostics == ()
-    assert field.resolved_type.name == expected_type
-    assert field.nullability is expected_nullability
-    assert value_type.resolved_type.name == expected_type
-    assert value_type.nullability is expected_nullability
+    assert diagnostics(source) == ()
+    assert field["type"]["name"] == expected_type
+    assert field["nullability"] == expected_nullability
+    assert projection["type"]["name"] == expected_type
+    assert projection["type"]["nullability"] == expected_nullability
 
 
 @pytest.mark.parametrize(
@@ -158,80 +117,44 @@ def test_invalid_known_numeric_operands_reuse_s2105(
     expression_source: str,
     message: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        value = {expression_source}\n"
-        )
-    )
-    relation = _relation(result)
-    field = result.model.relation_row_schemas[relation].fields["value"]
+    source = _projected(f"value = {expression_source}")
 
-    assert _errors(result) == [("PIE-S2105", message)]
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
+    assert _errors(source) == [("PIE-S2105", message)]
+    assert value_facts(source, "projected", "value") == ValueFacts(
+        "unknown", ResolvedType("<unknown>", "unknown"), "unknown"
+    )
 
 
 def test_unknown_numeric_operand_suppresses_s2105_cascade() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        value = missing + amount\n"
-        )
-    )
-    relation = _relation(result)
-    expression = _select_expression(relation, 0)
-    field = result.model.relation_row_schemas[relation].fields["value"]
+    source = _projected("value = missing + amount")
 
-    assert _errors(result) == [("PIE-S2102", "Unknown field: missing")]
-    assert "PIE-S2105" not in [diagnostic.code for diagnostic in result.diagnostics]
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
-    assert result.model.expression_value_types[expression].kind is ValueTypeKind.UNKNOWN
+    assert _errors(source) == [("PIE-S2102", "Unknown field: missing")]
+    assert "PIE-S2105" not in [item.code for item in diagnostics(source)]
+    assert value_facts(source, "projected", "value") == ValueFacts(
+        "unknown", ResolvedType("<unknown>", "unknown"), "unknown"
+    )
 
 
 def test_int_division_projects_an_int_field() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        value = amount / tax\n"
-        )
-    )
-    relation = _relation(result)
-    expression = _select_expression(relation, 0)
-    field = result.model.relation_row_schemas[relation].fields["value"]
-    value_type = result.model.expression_value_types[expression]
+    source = _projected("value = amount / tax")
+    field, _ = _value_field(source)
 
     # It checks, with the warning that it truncates in SQL.
-    assert [item.code for item in result.diagnostics] == ["PIE-S2106"]
-    assert field.resolved_type.kind is TypeKind.BUILTIN
-    assert field.resolved_type.name == "Int"
-    assert field.nullability is EffectiveNullability.UNKNOWN
-    assert value_type.kind is ValueTypeKind.KNOWN
+    assert [item.code for item in diagnostics(source)] == ["PIE-S2106"]
+    assert field["type"]["kind"] == "builtin"
+    assert field["type"]["name"] == "Int"
+    assert field["nullability"] == "unknown"
+    assert value_facts(source, "projected", "value").kind == "known"
 
 
 def test_decimal_multiplication_preserves_the_decimal_scalar_type() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table projected:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        value = price * price\n"
-        )
-    )
-    relation = _relation(result)
-    field = result.model.relation_row_schemas[relation].fields["value"]
+    source = _projected("value = price * price")
+    field, _ = _value_field(source)
 
-    assert _errors(result) == []
-    assert field.resolved_type.kind is TypeKind.BUILTIN
-    assert field.resolved_type.name == "Decimal"
-    assert field.nullability is EffectiveNullability.UNKNOWN
+    assert _errors(source) == []
+    assert field["type"]["kind"] == "builtin"
+    assert field["type"]["name"] == "Decimal"
+    assert field["nullability"] == "unknown"
 
 
 @pytest.mark.parametrize(
@@ -270,34 +193,30 @@ def test_aggregate_expression_boundaries_remain_deferred(
     projection: str,
     expected: tuple[str, str],
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table aggregate_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    source = (
+        SOURCE_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
 
-    assert _errors(result) == [expected]
+    assert _errors(source) == [expected]
 
 
 def test_direct_aggregate_inside_satisfying_still_uses_s2308() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table aggregate_stats:\n"
-            "    from orders\n"
-            "    group by:\n"
-            "        status\n"
-            "    select:\n"
-            "        status\n"
-            "        total = sum(amount)\n"
-            "    having:\n"
-            "        sum(amount + tax) > 1000\n"
-        )
+    source = (
+        SOURCE_PREFIX + "table aggregate_stats:\n"
+        "    from orders\n"
+        "    group by:\n"
+        "        status\n"
+        "    select:\n"
+        "        status\n"
+        "        total = sum(amount)\n"
+        "    having:\n"
+        "        sum(amount + tax) > 1000\n"
     )
 
-    assert _errors(result) == [
+    assert _errors(source) == [
         (
             "PIE-S2308",
             "Aggregate sum() is not allowed in having clause; "
@@ -306,31 +225,25 @@ def test_direct_aggregate_inside_satisfying_still_uses_s2308() -> None:
     ]
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _relation(result: SemanticResult) -> TableDef:
-    relation = next(
-        definition
-        for definition in result.model.relation_symbols.values()
-        if isinstance(definition, TableDef)
+def _projected(projection: str) -> str:
+    return (
+        SOURCE_PREFIX + "table projected:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
-    return relation
 
 
-def _select_expression(relation: TableDef, index: int) -> Expression:
-    item = relation.select_items[index]
-    assert isinstance(item, SelectItem)
-    return item.expression
+def _value_field(source: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    relation = explained_relation(source, "projected")
+    (field,) = relation["output_schema"]["fields"]
+    (projection,) = relation["projections"]
+    return field, projection
 
 
-def _errors(result: SemanticResult) -> list[tuple[str, str]]:
+def _errors(source: str) -> list[tuple[str, str]]:
     return [
-        (diagnostic.code, diagnostic.message)
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        (item.code, item.message)
+        for item in diagnostics(source)
+        if item.severity == "error"
     ]

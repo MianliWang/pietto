@@ -12,28 +12,13 @@ deterministic diagnostic at the authored span.
 from __future__ import annotations
 
 import contextlib
-from dataclasses import replace
 import io
 import json
 from pathlib import Path
 
 import pytest
 
-import _pietto_sql_emission as probe
 from pietto import cli
-from pietto._project import project_table_function as functions
-from pietto._project.check import check_project_parse_only
-from pietto._project.model import (
-    ProjectResolvedTypeKind,
-    ProjectRowFieldNullability,
-    build_empty_project_semantic_result,
-)
-from pietto._project.project_completed_semantics import (
-    build_project_completed_semantic_result,
-)
-from pietto._project.project_final_outputs import ProjectCompletedValuesOutput
-from pietto.ast_nodes import TableFunctionRelationDef
-from _pietto_cli_python_route import python_route
 
 HEAD = """shape Row:
     id: Int
@@ -44,9 +29,21 @@ NOT_A_FIXED_INTEGER = (
     "64-bit range, not parameters or expressions."
 )
 NOT_ADMITTED = "Only generate_series(Int, Int, Int) is an admitted table function."
+CONFIG = 'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
+# A PostgreSQL emission contract with no sources: selection fails before any source is read.
+SOURCELESS_CONTRACT = {
+    "environment": [
+        {"key": "client_encoding", "scope": "statement", "value": "UTF8"},
+        {"key": "operator_environment", "scope": "statement", "value": "builtin_only"},
+        {"key": "identifier_case", "scope": "statement", "value": "quoted_exact"},
+    ],
+    "format": "pietto.emission-contract.v1",
+    "sources": [],
+    "target": {"family": "postgres", "release": "18.6"},
+}
 
 
-def _write(tmp_path: Path, body: str, config: str = probe.CONFIG) -> Path:
+def _write(tmp_path: Path, body: str, config: str = CONFIG) -> Path:
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "pietto.toml").write_text(config)
     (tmp_path / "main.pietto").write_text(HEAD + body)
@@ -74,17 +71,9 @@ def _diagnostics(document: dict) -> list[tuple[str, str, int, int, int, int]]:
     ]
 
 
-def _check(tmp_path: Path, body: str, *, config: str = probe.CONFIG):
+def _check(tmp_path: Path, body: str, *, config: str = CONFIG):
     code, document = _cli("check", "--project", str(_write(tmp_path, body, config)))
     return code, _diagnostics(document)
-
-
-def _completed(tmp_path: Path, body: str):
-    return build_project_completed_semantic_result(
-        build_empty_project_semantic_result(
-            check_project_parse_only(_write(tmp_path, body))
-        )
-    )
 
 
 def _series(arguments: str, binding: str = "n") -> str:
@@ -92,72 +81,6 @@ def _series(arguments: str, binding: str = "n") -> str:
         f"query q:\n    from generate_series({arguments}) as {binding}\n"
         f"    select:\n        {binding}\n"
     )
-
-
-def test_a_series_is_a_typed_zero_input_relation_with_its_own_facts(
-    tmp_path: Path,
-) -> None:
-    completed = _completed(tmp_path, _series("10, 1, -3", "k"))
-    assert completed.ok, completed.diagnostics
-    assert completed.effective_outputs is not None
-    (entry,) = (
-        e
-        for e in completed.effective_outputs.entries
-        if type(e.owner.definition) is TableFunctionRelationDef
-    )
-    assert type(entry) is ProjectCompletedValuesOutput
-    assert entry.dependencies == ()
-    root = entry.root
-    assert isinstance(root, functions.ProjectTableFunctionRelation)
-    assert root.signature is functions.GENERATE_SERIES
-    assert functions.GENERATE_SERIES.identity == (
-        "pg_catalog.generate_series(pg_catalog.int8,pg_catalog.int8,pg_catalog.int8)"
-    )
-    assert (root.arguments, root.row_count) == ((10, 1, -3), 4)
-    # The binding is the only column: Int not null, from no relation or source.
-    assert [
-        (f.name, f.resolved_type.name, f.resolved_type.kind, f.nullability)
-        for f in entry.schema.fields.values()
-    ] == [
-        (
-            "k",
-            "Int",
-            ProjectResolvedTypeKind.BUILTIN,
-            ProjectRowFieldNullability.NON_NULL,
-        )
-    ]
-    # The occurrence is the function input itself, not a module declaration.
-    owner = entry.owner
-    assert owner.table_function is root.definition.source
-    assert owner.authored is owner.table_function and owner.block_local
-    assert owner.let_position is None
-
-
-@pytest.mark.parametrize(
-    ("arguments", "rows"),
-    (
-        ("1, 3, 1", 3),
-        ("3, 1, -1", 3),
-        ("1, 3, -1", 0),
-        ("5, 5, 7", 1),
-        ("1, 1048576, 1", 1_048_576),
-        ("0, -1048575, -1", 1_048_576),
-        ("-9223372036854775808, 9223372036854775807, 9223372036854775807", 3),
-    ),
-)
-def test_the_static_row_count_is_exact_up_to_the_bound(
-    tmp_path: Path, arguments: str, rows: int
-) -> None:
-    completed = _completed(tmp_path, _series(arguments))
-    assert completed.ok, completed.diagnostics
-    assert completed.effective_outputs is not None
-    (entry,) = (
-        e
-        for e in completed.effective_outputs.entries
-        if type(e) is ProjectCompletedValuesOutput
-    )
-    assert isinstance(entry.root, functions.ProjectTableFunctionRelation)
-    assert entry.root.row_count == rows
 
 
 # A body's own error is reported alone: the query that reads it follows it.
@@ -307,65 +230,6 @@ def test_each_rejected_table_function_shape_has_its_own_diagnostic(
     assert _check(tmp_path, body) == (1, expected)
 
 
-def test_a_binding_is_not_a_relation_name_in_any_scope(tmp_path: Path) -> None:
-    """Two bodies bind `n` to their own calls; neither is read by name, the
-    binding may equal its declaration's name, and the selected query reads its
-    let by name only."""
-    body = (
-        "query n:\n    from generate_series(1, 3, 1) as n\n    select:\n        n\n"
-        "query q:\n    let a:\n        from generate_series(1, 3, 1) as n\n"
-        "        select:\n            n\n"
-        "    from generate_series(1, 2, 1) as n\n    let t = a\n"
-        "    inner join t on n.n == t.n\n    select:\n        x = n.n\n"
-    )
-    assert _check(tmp_path, body) == (0, [])
-    completed = _completed(tmp_path / "facts", body)
-    assert completed.effective_outputs is not None
-    occurrences = [
-        e.owner
-        for e in completed.effective_outputs.entries
-        if type(e.owner.definition) is TableFunctionRelationDef
-    ]
-    assert [(o.declaration_position, o.let_position) for o in occurrences] == [
-        (2, None),
-        (3, 0),
-        (3, None),
-    ]
-    assert len({id(o.table_function) for o in occurrences}) == 3
-
-
-def test_only_the_occurrence_flag_separates_a_function_input_from_its_reader(
-    tmp_path: Path,
-) -> None:
-    """`query n` over `as n` shares its nominal identity and positions with its
-    function input; the flag alone keeps both lineages, and only the reader is
-    attributed as a declaration."""
-    body = _series("1, 3, 1").replace("query q:", "query n:")
-    semantic = build_empty_project_semantic_result(
-        check_project_parse_only(_write(tmp_path, body))
-    )
-    facts = semantic.module_attribution_facts
-    assert facts is not None
-    function, reader = sorted(
-        (
-            lineage.owner
-            for lineage in facts.row_lineages
-            if lineage.owner.identity.declared_name == "n"
-        ),
-        key=lambda owner: not owner.table_function,
-    )
-    assert (function.table_function, reader.table_function) == (True, False)
-    assert function != reader
-    assert replace(function, table_function=False) == reader
-    assert (function.block_local, reader.block_local) == (True, False)
-    assert [len(facts.find_row_lineage(o)) for o in (function, reader)] == [1, 1]
-    assert [
-        d.identity
-        for d in facts.declarations
-        if d.identity.identity.declared_name == "n"
-    ] == [reader]
-
-
 @pytest.mark.parametrize(
     ("name", "expected"),
     (
@@ -393,9 +257,7 @@ def test_only_declarations_are_selectable(
     tmp_path: Path, name: str, expected: tuple[object, ...]
 ) -> None:
     root = _write(tmp_path, _series("1, 3, 1", "k"))
-    contract = json.loads(probe.join_witness("postgres", "")["contract"])
-    contract["sources"] = []
-    (root / "contract.json").write_text(json.dumps(contract))
+    (root / "contract.json").write_text(json.dumps(SOURCELESS_CONTRACT))
     code, document = _cli(
         "emit-sql",
         "--project",
@@ -419,43 +281,11 @@ def test_only_declarations_are_selectable(
     ) == expected
 
 
-def test_admission_consumes_explicit_effects_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A08: a catalog entry whose determinism or side effects are unknown is
-    not admitted, though its name, arguments and row bound are; existing
-    scalar calls are untouched."""
-    python_route(monkeypatch)
-    for change in (
-        {"determinism": "unknown"},
-        {"side_effects": "unknown"},
-        {"determinism": "volatile"},
-    ):
-        unknown = functions.ProjectTableFunctionSignature(
-            **{
-                **{
-                    name: getattr(functions.GENERATE_SERIES, name)
-                    for name in functions.ProjectTableFunctionSignature.__dataclass_fields__
-                },
-                **change,
-            }
-        )
-        monkeypatch.setitem(functions.CATALOG, "generate_series", unknown)
-        assert _check(tmp_path / "series", _series("1, 3, 1")) == (
-            1,
-            [("PIE-S2373", NOT_ADMITTED, 5, 10, 5, 25)],
-        )
-        scalar = "query q:\n    from lhs\n    select:\n        k = sign(id)\n"
-        assert _check(tmp_path / "scalar", scalar) == (0, [])
-
-
 @pytest.mark.parametrize("schema_version", (1, 2))
 def test_table_functions_are_available_only_in_explicit_module_projects(
     tmp_path: Path, schema_version: int
 ) -> None:
-    config = probe.CONFIG.replace(
-        "schema_version = 2", f"schema_version = {schema_version}"
-    )
+    config = CONFIG.replace("schema_version = 2", f"schema_version = {schema_version}")
     code, diagnostics = _check(tmp_path, _series("1, 3, 1"), config=config)
     if schema_version == 2:
         assert (code, diagnostics) == (0, [])

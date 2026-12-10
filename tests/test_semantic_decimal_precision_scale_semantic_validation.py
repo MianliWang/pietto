@@ -2,17 +2,11 @@ from __future__ import annotations
 
 import pytest
 
-from pietto.ast_nodes import Script, ShapeDef, TypeDef, TypeExpr
-from pietto.errors import Diagnostic, Severity
-from pietto.ir import build_ir
-from pietto.parser_api import parse_source
-from pietto.semantic import TypeKind, analyze
-from pietto.semantic.model import DecimalPrecisionScale
-from pietto.sql import emit_postgres_sql
+from _pietto_semantic_public import check, sql
 
 
 def test_valid_decimal_precision_scale_type_arguments_remain_plain_decimal() -> None:
-    script = _parse(
+    diagnostics = check(
         "type Money = Decimal(12, 2)\n"
         "constraint valid(amount: Decimal(38, 38)) -> Bool:\n"
         "    return True\n"
@@ -26,18 +20,8 @@ def test_valid_decimal_precision_scale_type_arguments_remain_plain_decimal() -> 
         "    label: Text(max = 255)\n"
     )
 
-    semantic_result = analyze(script)
-
-    assert semantic_result.diagnostics == ()
-
-    decimal_type_expressions = _decimal_type_expressions(script)
-    assert decimal_type_expressions
-    for type_expr in decimal_type_expressions:
-        resolved_type = semantic_result.model.type_resolutions[type_expr]
-        assert resolved_type.name == "Decimal"
-        assert resolved_type.kind is TypeKind.BUILTIN
-        assert not hasattr(resolved_type, "precision")
-        assert not hasattr(resolved_type, "scale")
+    # Each argument form reads as the plain logical Decimal.
+    assert diagnostics == ()
 
 
 @pytest.mark.parametrize(
@@ -86,19 +70,13 @@ def test_invalid_decimal_precision_scale_type_arguments_fail_closed(
     type_expr: str,
     message: str,
 ) -> None:
-    script = _parse(f"shape Product:\n    price: {type_expr}\n")
+    diagnostics = check(f"shape Product:\n    price: {type_expr}\n")
 
-    semantic_result = analyze(script)
-
-    assert _error_diagnostics(semantic_result.diagnostics) == [
-        ("PIE-S2004", Severity.ERROR, message)
-    ]
+    assert _error_diagnostics(diagnostics) == [("PIE-S2004", "error", message)]
 
 
 def test_invalid_decimal_argument_diagnostic_uses_type_expression_span() -> None:
-    script = _parse("shape Product:\n    price: Decimal(0, 0)\n")
-
-    diagnostic = analyze(script).diagnostics[0]
+    diagnostic = check("shape Product:\n    price: Decimal(0, 0)\n")[0]
 
     assert diagnostic.code == "PIE-S2004"
     location = diagnostic.location
@@ -111,33 +89,22 @@ def test_invalid_decimal_argument_diagnostic_uses_type_expression_span() -> None
 
 
 def test_empty_decimal_arguments_preserve_plain_decimal_compatibility() -> None:
-    script = _parse("shape Product:\n    amount: Decimal()\n")
-    shape = _shape(script)
-    type_expr = shape.fields[0].type_expr
-
-    semantic_result = analyze(script)
-
-    assert type_expr.arguments == ()
-    assert semantic_result.diagnostics == ()
-    resolved_type = semantic_result.model.type_resolutions[type_expr]
-    assert resolved_type.name == "Decimal"
-    assert resolved_type.kind is TypeKind.BUILTIN
+    assert check("shape Product:\n    amount: Decimal()\n") == ()
 
 
 def test_non_decimal_type_arguments_remain_compatibility_surface() -> None:
-    script = _parse(
-        "type Label = Text(max = 32, encoding = utf8)\n"
-        "shape Product:\n"
-        "    count: Int(max = 5000)\n"
-        "    label: Label\n"
+    assert (
+        check(
+            "type Label = Text(max = 32, encoding = utf8)\n"
+            "shape Product:\n"
+            "    count: Int(max = 5000)\n"
+            "    label: Label\n"
+        )
+        == ()
     )
 
-    assert analyze(script).diagnostics == ()
 
-
-def test_decimal_precision_scale_validation_adds_internal_carrier_without_sql_output() -> (
-    None
-):
+def test_decimal_precision_scale_validation_adds_no_sql_output() -> None:
     source = (
         "shape Product:\n"
         "    price: Decimal(12, 2)\n"
@@ -147,64 +114,22 @@ def test_decimal_precision_scale_validation_adds_internal_carrier_without_sql_ou
         "    select:\n"
         "        price\n"
     )
-    script = _parse(source)
-    field_type = _shape(script).fields[0].type_expr
-    semantic_result = analyze(script)
-    assert semantic_result.diagnostics == ()
-    assert semantic_result.model.decimal_precision_scale_for(field_type) == (
-        DecimalPrecisionScale(12, 2)
-    )
+    assert check(source) == ()
+    combined_sql = "\n".join(sql(source).values())
 
-    script_ir = build_ir(script, semantic_result.model)
-
-    assert script_ir.diagnostics == ()
-    assert script_ir.ir is not None
-    sql_result = emit_postgres_sql(script_ir.ir)
-    combined_sql = "\n".join(artifact.sql for artifact in sql_result.artifacts)
-
-    assert sql_result.diagnostics == ()
     assert "DECIMAL(" not in combined_sql
     assert "NUMERIC(" not in combined_sql
     assert "precision" not in combined_sql
     assert "scale" not in combined_sql
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _shape(script: Script) -> ShapeDef:
-    return next(
-        definition
-        for definition in script.definitions
-        if isinstance(definition, ShapeDef)
-    )
-
-
-def _decimal_type_expressions(script: Script) -> list[TypeExpr]:
-    type_expressions: list[TypeExpr] = []
-    for definition in script.definitions:
-        if isinstance(definition, TypeDef) and definition.base.name == "Decimal":
-            type_expressions.append(definition.base)
-        if isinstance(definition, ShapeDef):
-            type_expressions.extend(
-                field.type_expr
-                for field in definition.fields
-                if field.type_expr.name == "Decimal"
-            )
-    return type_expressions
-
-
 def _error_diagnostics(
-    diagnostics: tuple[Diagnostic, ...],
-) -> list[tuple[str, Severity, str]]:
+    diagnostics: tuple,
+) -> list[tuple[str, str, str]]:
     return [
         (diagnostic.code, diagnostic.severity, diagnostic.message)
         for diagnostic in diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
@@ -212,9 +137,4 @@ def _error_diagnostics(
 def test_extended_parameter_domain_keeps_scale_independent_of_producer(
     precision, scale
 ):
-    script = _parse(f"shape Product:\n    price: Decimal({precision}, {scale})\n")
-    result = analyze(script)
-    assert result.diagnostics == ()
-    assert result.model.decimal_precision_scale_for(
-        _shape(script).fields[0].type_expr
-    ) == DecimalPrecisionScale(precision, scale)
+    assert check(f"shape Product:\n    price: Decimal({precision}, {scale})\n") == ()

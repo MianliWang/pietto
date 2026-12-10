@@ -1,29 +1,19 @@
 from __future__ import annotations
 
 import json
-from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 import pietto.cli as cli
-from pietto._project.check import check_project_parse_only
-from pietto._project.model import (
-    ProjectCompilationMode,
-    ProjectRelationRowSchemaStatus,
-    build_empty_project_semantic_result,
+from _pietto_semantic_expressions import (
+    Analysis,
+    ValueFacts,
+    analysis,
+    diagnostics,
+    emitted_sql,
 )
-from pietto._project.project_completed_semantics import (
-    build_project_completed_semantic_result,
-)
-from pietto.ast_nodes import QueryDef, TableDef
-from pietto.errors import Severity
-from pietto.ir import FieldRefIR, RelationIR, ScriptIR, build_ir
-from pietto.parser_api import parse_source
-from pietto.semantic import EffectiveNullability, RowField, SemanticResult, analyze
-from pietto.sql import SqlArtifactKind, emit_postgres_sql
-from pietto.sql.mysql import emit_mysql_sql
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -49,13 +39,12 @@ def test_group_by_direct_field_row_let_is_semantically_accepted() -> None:
         "        status\n"
         "        total = count()\n"
     )
-    relation = _relation_ast(semantic)
-    schema = semantic.model.relation_row_schemas[relation]
+    schema = semantic.schema()
 
     assert _errors(semantic) == []
-    assert list(schema.fields) == ["status", "total"]
-    _assert_field(schema.fields["status"], "Text", EffectiveNullability.NON_NULL)
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NON_NULL)
+    assert list(schema) == ["status", "total"]
+    _assert_field(schema["status"], "Text", "non_null")
+    _assert_field(schema["total"], "Int", "non_null")
 
 
 def test_group_by_qualified_and_chained_field_row_lets_are_semantically_accepted() -> (
@@ -72,17 +61,16 @@ def test_group_by_qualified_and_chained_field_row_lets_are_semantically_accepted
         "        region = orders.region\n"
         "        total = count()\n"
     )
-    relation = _relation_ast(semantic)
-    schema = semantic.model.relation_row_schemas[relation]
+    schema = semantic.schema()
 
     assert _errors(semantic) == []
-    assert list(schema.fields) == ["region", "total"]
-    _assert_field(schema.fields["region"], "Text", EffectiveNullability.NULLABLE)
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NON_NULL)
+    assert list(schema) == ["region", "total"]
+    _assert_field(schema["region"], "Text", "nullable")
+    _assert_field(schema["total"], "Int", "non_null")
 
 
 def test_ir_group_keys_inline_expand_row_let_names_to_field_refs() -> None:
-    relation = _relation_ir(
+    sql = _postgres_sql(
         "query grouped_orders:\n"
         "    from orders\n"
         "    let status_key = status\n"
@@ -97,12 +85,17 @@ def test_ir_group_keys_inline_expand_row_let_names_to_field_refs() -> None:
         "        total = count()\n"
     )
 
-    status_key, region_key = relation.group_keys
-    assert isinstance(status_key, FieldRefIR)
-    assert isinstance(region_key, FieldRefIR)
-    assert (status_key.name, status_key.qualifier) == ("status", ())
-    assert (region_key.name, region_key.qualifier) == ("region", ("orders",))
-    assert not _field_refs_named(relation, {"status_key", "region_key", "bucket"})
+    # The row-level let names never reach SQL: each use is inlined.
+    assert sql == (
+        "SELECT\n"
+        '    "status" AS "status",\n'
+        '    "orders"."region" AS "region",\n'
+        '    COUNT(*) AS "total"\n'
+        'FROM "orders" AS "orders"\n'
+        "GROUP BY\n"
+        '    "status",\n'
+        '    "orders"."region"'
+    )
 
 
 @pytest.mark.parametrize(
@@ -330,21 +323,14 @@ COMPUTED_KEY_RELATION = (
 )
 
 
-@pytest.mark.parametrize(
-    ("schema_version", "mode"),
-    (
-        (1, ProjectCompilationMode.LEGACY_FLAT),
-        (2, ProjectCompilationMode.EXPLICIT_MODULES),
-    ),
-)
+@pytest.mark.parametrize("schema_version", (1, 2))
 def test_computed_let_keys_and_let_extrema_follow_their_mode_law(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     schema_version: int,
-    mode: ProjectCompilationMode,
 ) -> None:
-    """A single file and EXPLICIT_MODULES accept the relation; LEGACY_FLAT
-    passes its check without a CONCRETE row schema."""
+    """A single file and EXPLICIT_MODULES accept the relation and list its
+    columns; LEGACY_FLAT passes its check, and explain refuses its schema."""
 
     # Grouping opens, and a single file takes `max` of the numeric `let` key
     # as a project does (PL.48 (3)).
@@ -363,17 +349,26 @@ def test_computed_let_keys_and_let_extrema_follow_their_mode_law(
     captured = capsys.readouterr()
     assert captured.out.startswith("Project check OK: .\n") and captured.err == ""
 
-    semantic_result = build_empty_project_semantic_result(
-        check_project_parse_only(root)
-    )
-    assert semantic_result.compilation_mode is mode
-    if mode is ProjectCompilationMode.LEGACY_FLAT:
-        assert semantic_result.model is not None
-        (state,) = semantic_result.model.relation_row_schema_states.values()
-        assert state.status is not ProjectRelationRowSchemaStatus.CONCRETE
+    code = cli.main(["explain", "--project", str(root), "--format", "json"])
+    document = _read_json(capsys)
+    if schema_version == 1:
+        assert (code, document["format"]) == (2, "pietto.project-explain.v1")
+        assert [item["code"] for item in document["diagnostics"]] == ["config_schema"]
         return
-    completed = build_project_completed_semantic_result(semantic_result)
-    assert completed.ok and completed.diagnostics == ()
+    assert (code, document["format"], document["ok"]) == (
+        0,
+        "pietto.project-relation-columns.v1",
+        True,
+    )
+    (relation,) = document["relations"]
+    assert [
+        (column["name"], column["type"]["name"], column["nullability"])
+        for column in relation["columns"]
+    ] == [
+        ("gross", "Int", "unknown"),
+        ("largest", "Int", "nullable"),
+        ("total", "Int", "non_null"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -445,6 +440,7 @@ def test_computed_let_keys_and_let_extrema_follow_their_mode_law(
 )
 def test_explicit_module_computed_keys_keep_their_documented_refusals(
     tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
     let_lines: str,
     tail: str,
     expected: tuple[str, str],
@@ -460,83 +456,49 @@ def test_explicit_module_computed_keys_keep_their_documented_refusals(
         + tail,
         encoding="utf-8",
     )
-    completed = build_project_completed_semantic_result(
-        build_empty_project_semantic_result(check_project_parse_only(tmp_path))
-    )
+    code = cli.main(["check", "--project", str(tmp_path), "--format", "json"])
+    document = _read_json(capsys)
 
-    assert not completed.ok
-    assert [(d.code, d.message) for d in completed.diagnostics] == [expected]
-
-
-def _semantic_for(source: str) -> SemanticResult:
-    result = parse_source(SOURCE_PREFIX + source, path="phase43-slice4.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return analyze(result.ast)
+    assert (code, document["ok"]) == (1, False)
+    assert [(d["code"], d["message"]) for d in document["diagnostics"]] == [expected]
 
 
-def _relation_ast(semantic: SemanticResult) -> TableDef | QueryDef:
-    for definition in semantic.model.relation_row_schemas:
-        if definition.name == "grouped_orders":
-            return definition
-    raise AssertionError("grouped_orders relation not found")
+def _semantic_for(source: str) -> Analysis:
+    return analysis(SOURCE_PREFIX + source)
 
 
-def _relation_ir(source: str, *, prefix: str = SOURCE_PREFIX) -> RelationIR:
-    script_ir = _script_ir(source, prefix=prefix)
-    relation = script_ir.definitions[-1]
-    assert isinstance(relation, RelationIR)
-    return relation
-
-
-def _script_ir(source: str, *, prefix: str = SOURCE_PREFIX) -> ScriptIR:
-    result = parse_source(prefix + source, path="phase43-slice4.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    semantic = analyze(result.ast)
-    assert semantic.diagnostics == ()
-    assert semantic.script is not None
-    ir_result = build_ir(semantic.script, semantic.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir
+def _postgres_sql(source: str, *, prefix: str = SOURCE_PREFIX) -> str:
+    (sql,) = emitted_sql(prefix + source).values()
+    return sql
 
 
 def _sql_for(source: str, *, prefix: str, dialect: str) -> str:
-    script_ir = _script_ir(source, prefix=prefix)
-    result = (
-        emit_mysql_sql(script_ir)
-        if dialect == "mysql"
-        else emit_postgres_sql(script_ir)
-    )
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].kind is SqlArtifactKind.RELATION
-    return result.artifacts[0].sql
+    (sql,) = emitted_sql(prefix + source, dialect).values()
+    return sql
 
 
 def _assert_field(
-    field: RowField,
+    field: ValueFacts,
     expected_type: str,
-    expected_nullability: EffectiveNullability,
+    expected_nullability: str,
 ) -> None:
     assert field.resolved_type.name == expected_type
-    assert field.nullability is expected_nullability
+    assert field.nullability == expected_nullability
 
 
-def _error_codes(semantic: SemanticResult) -> list[str]:
+def _error_codes(semantic: Analysis) -> list[str]:
     return [
         diagnostic.code
         for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
-def _errors(semantic: SemanticResult) -> list[tuple[str, str]]:
+def _errors(semantic: Analysis) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
@@ -551,23 +513,6 @@ def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
     assert captured.err == ""
     assert captured.out.endswith("\n")
     return cast(dict[str, object], json.loads(captured.out))
-
-
-def _field_refs_named(relation: RelationIR, names: set[str]) -> bool:
-    return any(ref.name in names for ref in _field_refs(relation))
-
-
-def _field_refs(value: object) -> tuple[FieldRefIR, ...]:
-    refs: list[FieldRefIR] = []
-    if isinstance(value, FieldRefIR):
-        refs.append(value)
-    if isinstance(value, tuple):
-        for item in value:
-            refs.extend(_field_refs(item))
-    elif is_dataclass(value) and not isinstance(value, type):
-        for field in fields(value):
-            refs.extend(_field_refs(getattr(value, field.name)))
-    return tuple(refs)
 
 
 _GROUPED_LET = """shape Order:
@@ -643,11 +588,9 @@ _CONFLICT = "Let binding conflicts with projection output name: key; "
 def test_single_file_grouped_let_reads_say_what_to_write(
     value: str, key: str, items: str, expected: list[tuple[str, str, int, int]]
 ) -> None:
-    parsed = parse_source(_GROUPED_LET.format(value=value, key=key, items=items))
-    assert parsed.ast is not None and parsed.diagnostics == ()
+    found = diagnostics(_GROUPED_LET.format(value=value, key=key, items=items))
     assert [
-        (d.code, d.message, d.location.line, d.location.column)
-        for d in analyze(parsed.ast).diagnostics
+        (d.code, d.message, d.location.line, d.location.column) for d in found
     ] == expected
 
 
@@ -686,19 +629,12 @@ def test_a_single_file_selects_a_let_that_renames_a_key_field(
     source = _GROUPED_LET.format(value=value, key=key, items=items) + tail
     if dialect == "mysql":
         source = source.replace("postgres.table", "mysql.table")
-    parsed = parse_source(source)
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    semantic = analyze(parsed.ast)
+    semantic = analysis(source)
     assert semantic.diagnostics == ()
     output = items.split("=")[0].strip()
-    (relation,) = semantic.model.relation_row_schemas.values()
-    assert list(relation.fields) == [output, "n"]
-    _assert_field(relation.fields[output], "Text", EffectiveNullability.NON_NULL)
-    assert semantic.script is not None
-    ir = build_ir(semantic.script, semantic.model)
-    assert ir.diagnostics == () and ir.ir is not None
-    result = (emit_mysql_sql if dialect == "mysql" else emit_postgres_sql)(ir.ir)
-    assert result.diagnostics == ()
+    relation = semantic.schema()
+    assert list(relation) == [output, "n"]
+    _assert_field(relation[output], "Text", "non_null")
     q = "`" if dialect == "mysql" else '"'
     bare, qualified = f"{q}status{q}", f"{q}orders{q}.{q}status{q}"
     # Each read keeps its own spelling, as reads of the field itself do.
@@ -712,7 +648,7 @@ def test_a_single_file_selects_a_let_that_renames_a_key_field(
         + (f"\nHAVING\n    {grouped} = 'open'" if "having" in tail else "")
         + (f"\nORDER BY\n    {grouped} ASC" if "order by" in tail else "")
     )
-    assert [artifact.sql for artifact in result.artifacts] == [expected]
+    assert list(emitted_sql(source, dialect).values()) == [expected]
 
 
 @pytest.mark.parametrize("key", ("key", "status"))
@@ -724,14 +660,11 @@ def test_a_let_that_renames_a_key_field_is_selected_over_an_unknown_row(
     `let`, by its name or as another output's value, as it selects the field.
     Before: PIE-S2329 for `key`, PIE-S2102 with a hint for `k = key`."""
     source = _GROUPED_LET.format(value="status", key=key, items=items)
-    parsed = parse_source(
+    found = diagnostics(
         'source orders = postgres.table("orders")\n'
         + source[source.index("query q:") :]
     )
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    assert [(d.code, d.severity) for d in analyze(parsed.ast).diagnostics] == [
-        ("PIE-S2303", Severity.WARNING)
-    ]
+    assert [(d.code, d.severity) for d in found] == [("PIE-S2303", "warning")]
 
 
 _SCALAR_OF_KEY = """shape Order:
@@ -960,15 +893,14 @@ def test_having_reads_a_joined_let_that_renames_a_key_field_in_both_modes(
 
 
 def test_the_two_query_route_the_computed_key_hint_names_is_accepted() -> None:
-    parsed = parse_source(
+    found = diagnostics(
         "shape Order:\n    id: Int\n    status: Text\n"
         'source orders: Order = postgres.table("orders")\n'
         "query keyed:\n    from orders\n    let key = lower(status)\n"
         "    select id, key\n"
         "query q:\n    from keyed\n    group by key\n    select key, n = count()\n"
     )
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    assert analyze(parsed.ast).diagnostics == ()
+    assert found == ()
 
 
 @pytest.mark.parametrize(
@@ -1003,34 +935,33 @@ def test_an_explicit_module_project_groups_by_and_selects_a_let_key(
     code = cli.main(["check", "--project", str(tmp_path), "--format", "json"])
     assert (code, _read_json(capsys)["diagnostics"]) == (0, [])
     if schema_version == 2:
-        completed = build_project_completed_semantic_result(
-            build_empty_project_semantic_result(check_project_parse_only(tmp_path))
-        )
-        assert completed.ok and completed.diagnostics == ()
+        # The column view reports what the completed project check computed.
+        code = cli.main(["explain", "--project", str(tmp_path), "--format", "json"])
+        assert (code, _read_json(capsys)["ok"]) == (0, True)
 
 
 @pytest.mark.parametrize(
     "value, expected_type, nullable",
     [
-        ("amount + tax", "Int", EffectiveNullability.UNKNOWN),
-        ("lower(region)", "Text", EffectiveNullability.NULLABLE),
-        ("lower(trim(status))", "Text", EffectiveNullability.NON_NULL),
-        ("1", "Int", EffectiveNullability.NON_NULL),
+        ("amount + tax", "Int", "unknown"),
+        ("lower(region)", "Text", "nullable"),
+        ("lower(trim(status))", "Text", "non_null"),
+        ("1", "Int", "non_null"),
     ],
 )
 def test_computed_group_key_preserves_its_type_and_nullable_row(
     value: str,
     expected_type: str,
-    nullable: EffectiveNullability,
+    nullable: str,
 ) -> None:
     semantic = _semantic_for(
         f"query grouped_orders:\n    from orders\n    let bucket = {value}\n"
         "    group by bucket\n    select bucket, n = count()\n"
     )
     assert _errors(semantic) == []
-    schema = semantic.model.relation_row_schemas[_relation_ast(semantic)]
-    assert tuple(schema.fields) == ("bucket", "n")
-    _assert_field(schema.fields["bucket"], expected_type, nullable)
+    schema = semantic.schema()
+    assert tuple(schema) == ("bucket", "n")
+    _assert_field(schema["bucket"], expected_type, nullable)
 
 
 @pytest.mark.parametrize(
@@ -1067,10 +998,9 @@ def test_computed_group_key_does_not_expose_other_inputs_to_qualify() -> None:
 
 
 def test_computed_grouping_requires_a_known_input_row() -> None:
-    parsed = parse_source(
+    found = diagnostics(
         'source rows = postgres.table("rows")\n'
         "query q:\n    from rows\n    let k = 1\n"
         "    group by k\n    select k, n = count()\n"
     )
-    assert parsed.ast is not None
-    assert "PIE-S2102" in _error_codes(analyze(parsed.ast))
+    assert "PIE-S2102" in [d.code for d in found if d.severity == "error"]

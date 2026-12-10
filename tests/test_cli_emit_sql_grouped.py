@@ -9,7 +9,7 @@ from typing import cast
 import pytest
 
 import pietto.cli as cli
-from pietto.errors import Diagnostic, Severity, SourceLocation
+from pietto.errors import Severity
 from pietto.ir import (
     AggregateCallIR,
     FieldId,
@@ -30,7 +30,6 @@ from pietto.parser_api import parse_file
 from pietto.semantic import analyze
 from pietto.sql import SqlResult, emit_postgres_sql
 from pietto.sql.mysql import emit_mysql_sql
-from _pietto_cli_python_route import python_route
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -969,7 +968,6 @@ def test_cli_json_output_writes_file_and_keeps_expression_argument_artifacts(
 )
 def test_unsupported_expression_argument_json_output_does_not_write(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     projection: str,
     expected_code: str,
@@ -980,7 +978,6 @@ def test_unsupported_expression_argument_json_output_does_not_write(
         _expression_argument_source("postgres.table", projection),
     )
     output_path = _write(tmp_path, "unsupported.sql", "old SQL\n")
-    _forbid_ir_and_sql(monkeypatch)
 
     assert (
         cli.main(
@@ -1084,7 +1081,6 @@ def test_cli_text_grouped_satisfying_uses_underlying_aggregate_expression(
 )
 def test_invalid_satisfying_expression_argument_boundaries_do_not_write_output(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     satisfying: str,
     expected_code: str,
@@ -1103,7 +1099,6 @@ def test_invalid_satisfying_expression_argument_boundaries_do_not_write_output(
         ),
     )
     output_path = _write(tmp_path, "invalid-satisfying.sql", "old SQL\n")
-    _forbid_ir_and_sql(monkeypatch)
 
     assert (
         cli.main(
@@ -1365,7 +1360,6 @@ def test_cli_json_output_writes_count_expression_sql_and_keeps_artifacts(
 )
 def test_deferred_count_expression_forms_do_not_write_json_output(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     projection: str,
     expected_code: str,
@@ -1376,7 +1370,6 @@ def test_deferred_count_expression_forms_do_not_write_json_output(
         _count_expression_source("postgres.table", projection),
     )
     output_path = _write(tmp_path, "deferred-count-expression.sql", "old SQL\n")
-    _forbid_ir_and_sql(monkeypatch)
 
     assert (
         cli.main(
@@ -1622,34 +1615,16 @@ def test_cli_json_count_field_backend_error_does_not_write_output(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    python_route(monkeypatch)
     output_path = tmp_path / "backend-error.sql"
     output_path.write_text("original SQL\n", encoding="utf-8")
-    diagnostic = Diagnostic(
-        code="PIE-B1000",
-        severity=Severity.ERROR,
-        message="unsupported backend case",
-        location=SourceLocation(
-            path=COUNT_FIELD_POSTGRES_INPUT.as_posix(),
-            line=1,
-            column=1,
-            end_line=1,
-            end_column=1,
-        ),
-    )
-
-    def emit_backend_error(script_ir: ScriptIR) -> SqlResult:
-        del script_ir
-        return SqlResult(artifacts=(), diagnostics=(diagnostic,))
-
     monkeypatch.chdir(REPO_ROOT)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", emit_backend_error)
 
+    # PostgreSQL cannot emit the count over a MySQL source (PIE-B1000).
     assert (
         cli.main(
             [
                 "emit-sql",
-                COUNT_FIELD_POSTGRES_INPUT.as_posix(),
+                "tests/fixtures/phase19/mysql_count_aggregate.pietto",
                 "--dialect",
                 "postgres",
                 "--format",
@@ -1903,7 +1878,6 @@ def test_invalid_grouped_order_json_fails_without_artifacts(
 
 def test_invalid_grouped_order_json_output_does_not_replace_existing_file(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     path = _write(
@@ -1912,13 +1886,6 @@ def test_invalid_grouped_order_json_output_does_not_replace_existing_file(
         _unsupported_grouped_order_source("postgres.table"),
     )
     output_path = _write(tmp_path, "invalid-grouped-order.sql", "old SQL\n")
-
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("invalid grouped order must stop before IR and SQL")
-
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
 
     assert (
         cli.main(
@@ -2242,7 +2209,6 @@ def test_invalid_numeric_literal_aggregate_json_fails_without_artifacts(
 
 def test_invalid_numeric_literal_aggregate_json_output_does_not_replace_file(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     path = _write(
@@ -2251,7 +2217,6 @@ def test_invalid_numeric_literal_aggregate_json_output_does_not_replace_file(
         _invalid_source("postgres.table", "value = sum(amount / tax)"),
     )
     output_path = _write(tmp_path, "invalid-numeric-literal-aggregate.sql", "old SQL\n")
-    _forbid_ir_and_sql(monkeypatch)
 
     assert (
         cli.main(
@@ -2468,16 +2433,6 @@ def _write(tmp_path: Path, name: str, source: str) -> Path:
     path = tmp_path / name
     path.write_text(source, encoding="utf-8")
     return path
-
-
-def _forbid_ir_and_sql(monkeypatch: pytest.MonkeyPatch) -> None:
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("semantic errors must stop before IR and SQL")
-
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
-    monkeypatch.setattr(cli.mysql_backend, "emit_mysql_sql", unexpected_call)
 
 
 def _count_expression_source(

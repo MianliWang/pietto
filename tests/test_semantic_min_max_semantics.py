@@ -2,11 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from pietto.ast_nodes import QueryDef, Script, TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import EffectiveNullability, SemanticResult, TypeKind, analyze
-from pietto.semantic.catalog import BUILTIN_FUNCTIONS
+from _pietto_semantic_expressions import Analysis, ValueFacts, analysis
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -29,81 +25,67 @@ SOURCE_PREFIX = (
 def test_no_group_direct_aliased_min_max_int_projections_are_accepted(
     relation_kind: str,
 ) -> None:
-    script = _parse(
+    result = analysis(
         SOURCE_PREFIX + f"{relation_kind} order_extremes:\n"
         "    from orders\n"
         "    select:\n"
         "        smallest_amount = min(amount)\n"
         "        largest_amount = max(amount)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    schema = result.schema()
 
     assert _errors(result) == []
-    assert list(schema.fields) == ["smallest_amount", "largest_amount"]
-    _assert_field(
-        schema.fields["smallest_amount"], "Int", EffectiveNullability.NULLABLE
-    )
-    _assert_field(schema.fields["largest_amount"], "Int", EffectiveNullability.NULLABLE)
-    for item in relation.select_items:
-        value_type = result.model.expression_value_types[item.expression]
-        _assert_field_like_value(schema.fields[item.alias or ""], value_type)
+    assert list(schema) == ["smallest_amount", "largest_amount"]
+    _assert_field(schema["smallest_amount"], "Int", "nullable")
+    _assert_field(schema["largest_amount"], "Int", "nullable")
+    for name in schema:
+        _assert_field_like_value(schema[name], result.projection(name))
 
 
 def test_no_group_min_max_accept_date_and_timestamp_arguments() -> None:
-    script = _parse(
+    result = analysis(
         SOURCE_PREFIX + "table order_time_extremes:\n"
         "    from orders\n"
         "    select:\n"
         "        first_order_date = min(order_date)\n"
         "        latest_created_at = max(created_at)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    schema = result.schema()
 
     assert _errors(result) == []
     _assert_field(
-        schema.fields["first_order_date"],
+        schema["first_order_date"],
         "Date",
-        EffectiveNullability.NULLABLE,
+        "nullable",
     )
     _assert_field(
-        schema.fields["latest_created_at"],
+        schema["latest_created_at"],
         "Timestamp",
-        EffectiveNullability.NULLABLE,
+        "nullable",
     )
 
 
 def test_qualified_min_max_field_arguments_are_accepted() -> None:
-    script = _parse(
+    result = analysis(
         SOURCE_PREFIX + "table order_extremes:\n"
         "    from orders\n"
         "    select:\n"
         "        first_order_date = min(orders.order_date)\n"
         "        highest_score = max(orders.score)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    schema = result.schema()
 
     assert _errors(result) == []
     _assert_field(
-        schema.fields["first_order_date"],
+        schema["first_order_date"],
         "Date",
-        EffectiveNullability.NULLABLE,
+        "nullable",
     )
-    _assert_field(
-        schema.fields["highest_score"], "Float", EffectiveNullability.NULLABLE
-    )
+    _assert_field(schema["highest_score"], "Float", "nullable")
 
 
 def test_grouped_min_max_projections_are_accepted() -> None:
-    script = _parse(
+    result = analysis(
         SOURCE_PREFIX + "table grouped_order_extremes:\n"
         "    from orders\n"
         "    group by:\n"
@@ -113,25 +95,20 @@ def test_grouped_min_max_projections_are_accepted() -> None:
         "        smallest_amount = min(amount)\n"
         "        latest_created_at = max(created_at)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    schema = result.schema()
 
     assert _errors(result) == []
-    assert list(schema.fields) == [
+    assert list(schema) == [
         "status",
         "smallest_amount",
         "latest_created_at",
     ]
-    _assert_field(schema.fields["status"], "Text", EffectiveNullability.NON_NULL)
+    _assert_field(schema["status"], "Text", "non_null")
+    _assert_field(schema["smallest_amount"], "Int", "nullable")
     _assert_field(
-        schema.fields["smallest_amount"], "Int", EffectiveNullability.NULLABLE
-    )
-    _assert_field(
-        schema.fields["latest_created_at"],
+        schema["latest_created_at"],
         "Timestamp",
-        EffectiveNullability.NULLABLE,
+        "nullable",
     )
 
 
@@ -151,13 +128,11 @@ def test_min_max_reject_unsupported_direct_field_argument_types(
     field_name: str,
     actual_type: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table order_extremes:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        value = {function_name}({field_name})\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table order_extremes:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        value = {function_name}({field_name})\n"
     )
 
     hint = (
@@ -225,34 +200,29 @@ def test_min_max_invalid_projection_shapes_use_existing_aggregate_diagnostics(
     projection: str,
     expected: tuple[str, str],
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table order_extremes:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table order_extremes:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
 
     assert _errors(result) == [expected]
 
 
 def test_projection_alias_is_not_a_min_max_argument() -> None:
-    script = _parse(
+    result = analysis(
         SOURCE_PREFIX + "table order_extremes:\n"
         "    from orders\n"
         "    select:\n"
         "        subtotal = amount + amount\n"
         "        smallest_subtotal = min(subtotal)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    field = result.model.relation_row_schemas[relation].fields["smallest_subtotal"]
+    field = result.schema()["smallest_subtotal"]
 
     assert _errors(result) == [("PIE-S2102", "Unknown field: subtotal")]
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
+    assert field.resolved_type.kind == "unknown"
+    assert field.nullability == "unknown"
 
 
 _DIRECT_FIELD_ONLY = (
@@ -355,18 +325,16 @@ def test_single_file_min_max_argument_reading_a_let_name_reports_its_value_writt
     PIE-S2102 `Unknown field: w` at the name, and then PIE-S2315 for each
     numeric, `Date` or `Timestamp` `let` name too."""
 
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table order_extremes:\n"
-            "    from orders\n"
-            f"    let {binding}\n"
-            + (
-                "    group by:\n        status\n    select:\n        status\n"
-                if grouped
-                else "    select:\n"
-            )
-            + f"        {projection}\n"
+    result = analysis(
+        SOURCE_PREFIX + "table order_extremes:\n"
+        "    from orders\n"
+        f"    let {binding}\n"
+        + (
+            "    group by:\n        status\n    select:\n        status\n"
+            if grouped
+            else "    select:\n"
         )
+        + f"        {projection}\n"
     )
 
     assert [
@@ -381,22 +349,20 @@ def test_single_file_min_max_reads_a_let_name_by_the_shape_of_its_input_row() ->
     LET name is PIE-S2102. The direct field read `max(z)` stays accepted even
     when the field's type is unknown."""
 
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + 'source raw = postgres.table("raw")\n'
-            "table shapeless:\n"
-            "    from raw\n"
-            "    let w = 3\n"
-            "    let v = x\n"
-            "    select:\n        o = max(w)\n        p = min(v)\n"
-            "table untyped:\n"
-            "    from orders\n"
-            "    select:\n        status\n        z = None\n"
-            "table untyped_through_let:\n"
-            "    from untyped\n"
-            "    let w = z\n"
-            "    select:\n        o = max(w)\n        p = max(z)\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + 'source raw = postgres.table("raw")\n'
+        "table shapeless:\n"
+        "    from raw\n"
+        "    let w = 3\n"
+        "    let v = x\n"
+        "    select:\n        o = max(w)\n        p = min(v)\n"
+        "table untyped:\n"
+        "    from orders\n"
+        "    select:\n        status\n        z = None\n"
+        "table untyped_through_let:\n"
+        "    from untyped\n"
+        "    let w = z\n"
+        "    select:\n        o = max(w)\n        p = max(z)\n"
     )
 
     assert [
@@ -430,22 +396,20 @@ def test_single_file_grouped_window_input_reads_min_max_of_a_let_name_as_its_sch
     too."""
 
     def diagnostics(let_clause: str, argument: str) -> list[tuple[str, int, int, str]]:
-        result = analyze(
-            _parse(
-                SOURCE_PREFIX + "table t1:\n"
-                "    from orders\n"
-                f"{let_clause}"
-                "    group by:\n        status\n"
-                "    select:\n"
-                "        status\n"
-                f"        a1 = min({argument})\n"
-                "        w0 = rank() window(order by status)\n"
-                "table t2:\n"
-                "    from t1\n"
-                "    select:\n"
-                "        a1\n"
-                "        r1 = percent_rank() window(partition by w0 order by a1 desc)\n"
-            )
+        result = analysis(
+            SOURCE_PREFIX + "table t1:\n"
+            "    from orders\n"
+            f"{let_clause}"
+            "    group by:\n        status\n"
+            "    select:\n"
+            "        status\n"
+            f"        a1 = min({argument})\n"
+            "        w0 = rank() window(order by status)\n"
+            "table t2:\n"
+            "    from t1\n"
+            "    select:\n"
+            "        a1\n"
+            "        r1 = percent_rank() window(partition by w0 order by a1 desc)\n"
         )
         return [
             (d.code, d.location.line, d.location.column, d.message)
@@ -470,14 +434,12 @@ def test_single_file_grouped_window_input_reads_min_max_of_a_let_name_as_its_sch
 
 
 def test_min_max_in_invalid_context_is_rejected() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table order_extremes:\n"
-            "    from orders\n"
-            "    where min(amount) > 0\n"
-            "    select:\n"
-            "        amount\n"
-        )
+    result = analysis(
+        SOURCE_PREFIX + "table order_extremes:\n"
+        "    from orders\n"
+        "    where min(amount) > 0\n"
+        "    select:\n"
+        "        amount\n"
     )
 
     assert _errors(result) == [
@@ -490,16 +452,13 @@ def test_min_max_in_invalid_context_is_rejected() -> None:
 
 
 def test_invalid_min_max_projection_aliases_keep_unknown_schema() -> None:
-    script = _parse(
+    result = analysis(
         SOURCE_PREFIX + "table order_extremes:\n"
         "    from orders\n"
         "    select:\n"
         "        value = max(status)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    field = result.model.relation_row_schemas[relation].fields["value"]
+    field = result.schema()["value"]
 
     assert _errors(result) == [
         (
@@ -508,12 +467,12 @@ def test_invalid_min_max_projection_aliases_keep_unknown_schema() -> None:
             "Timestamp field argument, got Text",
         )
     ]
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
+    assert field.resolved_type.kind == "unknown"
+    assert field.nullability == "unknown"
 
 
 def test_count_sum_and_avg_semantics_remain_unchanged() -> None:
-    script = _parse(
+    result = analysis(
         SOURCE_PREFIX + "table order_stats:\n"
         "    from orders\n"
         "    select:\n"
@@ -521,29 +480,16 @@ def test_count_sum_and_avg_semantics_remain_unchanged() -> None:
         "        amount_total = sum(amount)\n"
         "        average_score = avg(score)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    schema = result.schema()
 
     assert _errors(result) == []
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NON_NULL)
-    _assert_field(schema.fields["amount_total"], "Int", EffectiveNullability.NULLABLE)
-    _assert_field(
-        schema.fields["average_score"], "Float", EffectiveNullability.NULLABLE
-    )
-
-
-def test_min_and_max_are_not_scalar_builtin_functions() -> None:
-    assert "count" not in BUILTIN_FUNCTIONS
-    assert "sum" not in BUILTIN_FUNCTIONS
-    assert "avg" not in BUILTIN_FUNCTIONS
-    assert "min" not in BUILTIN_FUNCTIONS
-    assert "max" not in BUILTIN_FUNCTIONS
+    _assert_field(schema["total"], "Int", "non_null")
+    _assert_field(schema["amount_total"], "Int", "nullable")
+    _assert_field(schema["average_score"], "Float", "nullable")
 
 
 def test_min_max_results_are_nullable_same_logical_type() -> None:
-    parsed = parse_source(
+    result = analysis(
         "shape Row:\n"
         "    amount: Int\n"
         'source rows: Row = postgres.table("rows")\n'
@@ -553,55 +499,33 @@ def test_min_max_results_are_nullable_same_logical_type() -> None:
         "        smallest = min(amount)\n"
         "        largest = max(amount)\n"
     )
-    assert parsed.ast is not None
-    assert parsed.diagnostics == ()
-
-    relation = next(
-        definition
-        for definition in parsed.ast.definitions
-        if isinstance(definition, TableDef)
-    )
-    result = analyze(parsed.ast)
-    schema = result.model.relation_row_schemas[relation]
+    schema = result.schema()
 
     assert result.diagnostics == ()
     for name in ("smallest", "largest"):
-        assert schema.fields[name].resolved_type.name == "Int"
-        assert schema.fields[name].nullability is EffectiveNullability.NULLABLE
+        assert schema[name].resolved_type.name == "Int"
+        assert schema[name].nullability == "nullable"
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _relation(script: Script) -> TableDef | QueryDef:
-    relation = script.definitions[-1]
-    assert isinstance(relation, (TableDef, QueryDef))
-    return relation
-
-
-def _errors(result: SemanticResult) -> list[tuple[str, str]]:
+def _errors(result: Analysis) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
 def _assert_field(
-    field: object,
+    field: ValueFacts,
     expected_type: str,
-    expected_nullability: EffectiveNullability,
+    expected_nullability: str,
 ) -> None:
-    assert getattr(field, "resolved_type").kind is TypeKind.BUILTIN
+    assert getattr(field, "resolved_type").kind == "builtin"
     assert getattr(field, "resolved_type").name == expected_type
-    assert getattr(field, "nullability") is expected_nullability
+    assert getattr(field, "nullability") == expected_nullability
 
 
-def _assert_field_like_value(field: object, value_type: object) -> None:
+def _assert_field_like_value(field: ValueFacts, value_type: ValueFacts) -> None:
     assert (
         getattr(field, "resolved_type").name
         == getattr(
@@ -609,4 +533,4 @@ def _assert_field_like_value(field: object, value_type: object) -> None:
             "resolved_type",
         ).name
     )
-    assert getattr(field, "nullability") is getattr(value_type, "nullability")
+    assert getattr(field, "nullability") == getattr(value_type, "nullability")

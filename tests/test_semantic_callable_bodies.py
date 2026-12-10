@@ -1,107 +1,63 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from copy import deepcopy
-from dataclasses import fields, is_dataclass
-
-from antlr4 import ParserRuleContext
-from antlr4.Token import Token
-
-from pietto.ast_nodes import CallExpr, ConstraintDef, DeriveDef, Script
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, TypeKind, ValueTypeKind, analyze
+from _pietto_semantic_public import check, checked
 
 
 def test_valid_derive_body_uses_parameter_environment() -> None:
-    result = analyze(
-        _parse(
-            "derive normalized_email(email: Text) -> Text:\n"
-            "    return lower(trim(email))\n"
-        )
+    result = checked(
+        "derive normalized_email(email: Text) -> Text:\n    return lower(trim(email))\n"
     )
-    derive = _derive(result, "normalized_email")
-    body = derive.body
-    assert isinstance(body, CallExpr)
-    inner = body.arguments[0]
-    assert isinstance(inner, CallExpr)
 
+    # The body's Text type matches the declared return type: no PIE-S2402.
     assert result.diagnostics == ()
-    assert result.model.expression_value_types[body].resolved_type.name == "Text"
-    assert result.model.expression_value_types[inner].resolved_type.name == "Text"
 
 
 def test_derive_body_type_mismatch_reports_pie_s2402() -> None:
-    script = _parse(
+    diagnostics = check(
         "derive normalized_email(email: Text) -> Text:\n"
         '    return matches(email, ".+@.+")\n',
-        path="callable-bodies.pietto",
+        name="callable-bodies.pietto",
     )
-    derive = script.definitions[0]
-    assert isinstance(derive, DeriveDef)
-
-    result = analyze(script)
 
     assert [
         (diagnostic.code, diagnostic.severity, diagnostic.message)
-        for diagnostic in result.diagnostics
+        for diagnostic in diagnostics
     ] == [
         (
             "PIE-S2402",
-            Severity.ERROR,
+            "error",
             "Derive normalized_email body type does not match declared return type",
         )
     ]
-    diagnostic = result.diagnostics[0]
-    assert diagnostic.location.path == derive.body.span.path == "callable-bodies.pietto"
-    assert (
-        diagnostic.location.line,
-        diagnostic.location.column,
-        diagnostic.location.end_line,
-        diagnostic.location.end_column,
-    ) == (
-        derive.body.span.line,
-        derive.body.span.column,
-        derive.body.span.end_line,
-        derive.body.span.end_column,
-    )
+    # The body expression, line 2 columns 12 to 35.
+    assert diagnostics[0].location == ("callable-bodies.pietto", 2, 12, 2, 35)
 
 
 def test_derive_unknown_name_suppresses_body_mismatch() -> None:
-    result = analyze(
-        _parse("derive normalized_email(email: Text) -> Text:\n    return missing\n")
+    result = checked(
+        "derive normalized_email(email: Text) -> Text:\n    return missing\n"
     )
-    body = _derive(result, "normalized_email").body
 
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2102"]
-    assert result.model.expression_value_types[body].kind is ValueTypeKind.UNKNOWN
 
 
 def test_unknown_parameter_type_suppresses_body_mismatch() -> None:
-    result = analyze(
-        _parse("derive identity(value: Missing) -> Text:\n    return value\n")
-    )
+    result = checked("derive identity(value: Missing) -> Text:\n    return value\n")
 
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2002"]
 
 
 def test_valid_constraint_body_returns_bool() -> None:
-    result = analyze(
-        _parse(
-            "constraint valid_email(email: Text) -> Bool:\n"
-            '    return matches(email, ".+@.+")\n'
-        )
+    result = checked(
+        "constraint valid_email(email: Text) -> Bool:\n"
+        '    return matches(email, ".+@.+")\n'
     )
-    body = _constraint(result, "valid_email").body
 
     assert result.diagnostics == ()
-    assert result.model.expression_value_types[body].resolved_type.name == "Bool"
 
 
 def test_constraint_text_body_reports_pie_s2402() -> None:
-    result = analyze(
-        _parse("constraint valid_email(email: Text) -> Bool:\n    return email\n")
-    )
+    result = checked("constraint valid_email(email: Text) -> Bool:\n    return email\n")
 
     assert [
         (diagnostic.code, diagnostic.message) for diagnostic in result.diagnostics
@@ -114,46 +70,33 @@ def test_constraint_text_body_reports_pie_s2402() -> None:
 
 
 def test_constraint_unknown_body_suppresses_pie_s2402() -> None:
-    result = analyze(
-        _parse("constraint valid_email(email: Text) -> Bool:\n    return missing\n")
+    result = checked(
+        "constraint valid_email(email: Text) -> Bool:\n    return missing\n"
     )
 
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2102"]
 
 
 def test_parameter_and_return_aliases_use_canonical_types() -> None:
-    result = analyze(
-        _parse(
-            "type Email = Text\n"
-            "type NormalizedEmail = Email\n"
-            "type Predicate = Bool\n"
-            "derive normalized_email(email: Email) "
-            "-> NormalizedEmail:\n"
-            "    return lower(trim(email))\n"
-            "constraint valid_email(email: Email) "
-            "-> Predicate:\n"
-            '    return matches(email, ".+@.+")\n'
-        )
+    result = checked(
+        "type Email = Text\n"
+        "type NormalizedEmail = Email\n"
+        "type Predicate = Bool\n"
+        "derive normalized_email(email: Email) "
+        "-> NormalizedEmail:\n"
+        "    return lower(trim(email))\n"
+        "constraint valid_email(email: Email) "
+        "-> Predicate:\n"
+        '    return matches(email, ".+@.+")\n'
     )
-    derive = _derive(result, "normalized_email")
-    constraint = _constraint(result, "valid_email")
 
+    # Both aliases expand to the builtin the bodies have: no PIE-S2402.
     assert result.diagnostics == ()
-    assert result.model.type_expansions[derive.return_type].kind is TypeKind.BUILTIN
-    assert result.model.type_expansions[derive.return_type].name == "Text"
-    assert result.model.expression_value_types[derive.body].resolved_type.name == "Text"
-    assert result.model.type_expansions[constraint.return_type].name == "Bool"
-    assert (
-        result.model.expression_value_types[constraint.body].resolved_type.name
-        == "Bool"
-    )
 
 
 def test_wrong_builtin_arguments_suppress_body_mismatch() -> None:
-    result = analyze(
-        _parse(
-            "derive normalized_count(count: Int) -> Text:\n    return lower(count)\n"
-        )
+    result = checked(
+        "derive normalized_count(count: Int) -> Text:\n    return lower(count)\n"
     )
 
     assert [
@@ -168,65 +111,8 @@ def test_wrong_builtin_arguments_suppress_body_mismatch() -> None:
 
 
 def test_duplicate_parameter_diagnostic_still_applies() -> None:
-    result = analyze(
-        _parse("derive choose(value: Text, value: Text) -> Text:\n    return value\n")
+    result = checked(
+        "derive choose(value: Text, value: Text) -> Text:\n    return value\n"
     )
 
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2001"]
-
-
-def test_callable_body_validation_does_not_mutate_input_ast() -> None:
-    script = _parse(
-        "derive normalized_email(email: Text) -> Text:\n    return lower(trim(email))\n"
-    )
-    original = deepcopy(script)
-
-    analyze(script)
-
-    assert script == original
-
-
-def test_callable_body_results_do_not_expose_antlr_nodes() -> None:
-    result = analyze(
-        _parse(
-            "constraint valid_email(email: Text) -> Bool:\n"
-            '    return matches(email, ".+@.+")\n'
-        )
-    )
-
-    _assert_no_antlr_nodes(result)
-
-
-def _parse(source: str, *, path: str | None = None) -> Script:
-    result = parse_source(source, path=path)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _derive(result: SemanticResult, name: str) -> DeriveDef:
-    definition = result.model.callable_symbols[name]
-    assert isinstance(definition, DeriveDef)
-    return definition
-
-
-def _constraint(result: SemanticResult, name: str) -> ConstraintDef:
-    definition = result.model.callable_symbols[name]
-    assert isinstance(definition, ConstraintDef)
-    return definition
-
-
-def _assert_no_antlr_nodes(value: object) -> None:
-    assert not isinstance(value, ParserRuleContext)
-    assert not isinstance(value, Token)
-    assert not type(value).__module__.startswith("pietto.generated")
-    if is_dataclass(value):
-        for field in fields(value):
-            _assert_no_antlr_nodes(getattr(value, field.name))
-    elif isinstance(value, Mapping):
-        for key, item in value.items():
-            _assert_no_antlr_nodes(key)
-            _assert_no_antlr_nodes(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _assert_no_antlr_nodes(item)

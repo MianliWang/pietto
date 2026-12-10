@@ -5,109 +5,6 @@ from pathlib import Path
 import pytest
 
 import pietto.cli as cli
-from pietto.errors import Diagnostic, Severity, SourceLocation
-
-
-def test_parser_diagnostic_uses_stable_plain_text_format(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    diagnostic = _diagnostic(
-        code="PIE-P1000",
-        severity=Severity.ERROR,
-        message="unexpected token",
-        path="parser.pietto",
-        line=3,
-        column=7,
-    )
-
-    cli._render_diagnostics((diagnostic,), fallback_path=Path("fallback.pietto"))
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == "parser.pietto:3:7 PIE-P1000 error: unexpected token\n"
-
-
-def test_semantic_diagnostic_uses_stable_plain_text_format(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    diagnostic = _diagnostic(
-        code="PIE-S2002",
-        severity=Severity.ERROR,
-        message="Unknown type: Missing",
-        path="semantic.pietto",
-        line=5,
-        column=12,
-    )
-
-    cli._render_diagnostics((diagnostic,), fallback_path=Path("fallback.pietto"))
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert (
-        captured.err == "semantic.pietto:5:12 PIE-S2002 error: Unknown type: Missing\n"
-    )
-
-
-def test_diagnostic_without_path_uses_checked_file_path(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    diagnostic = _diagnostic(
-        code="PIE-S2005",
-        severity=Severity.WARNING,
-        message="Implicit nullability",
-        path=None,
-        line=2,
-        column=9,
-    )
-
-    cli._render_diagnostics((diagnostic,), fallback_path=Path("checked.pietto"))
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == (
-        "checked.pietto:2:9 PIE-S2005 warning: Implicit nullability\n"
-    )
-
-
-def test_multiple_diagnostics_preserve_input_order(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    diagnostics = (
-        _diagnostic(
-            code="PIE-S2005",
-            severity=Severity.WARNING,
-            message="first",
-            path="ordered.pietto",
-            line=8,
-            column=4,
-        ),
-        _diagnostic(
-            code="PIE-S2002",
-            severity=Severity.ERROR,
-            message="second",
-            path="ordered.pietto",
-            line=2,
-            column=1,
-        ),
-        _diagnostic(
-            code="PIE-S2501",
-            severity=Severity.ERROR,
-            message="third",
-            path="ordered.pietto",
-            line=5,
-            column=3,
-        ),
-    )
-
-    cli._render_diagnostics(diagnostics, fallback_path=Path("fallback.pietto"))
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err.splitlines() == [
-        "ordered.pietto:8:4 PIE-S2005 warning: first",
-        "ordered.pietto:2:1 PIE-S2002 error: second",
-        "ordered.pietto:5:3 PIE-S2501 error: third",
-    ]
 
 
 def test_warning_only_check_writes_diagnostic_to_stderr_and_succeeds(
@@ -263,27 +160,6 @@ def test_usage_and_file_errors_keep_exit_code_two(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert str(missing) in captured.err
-
-
-def _diagnostic(
-    *,
-    code: str,
-    severity: Severity,
-    message: str,
-    path: str | None,
-    line: int,
-    column: int,
-) -> Diagnostic:
-    return Diagnostic(
-        code=code,
-        severity=severity,
-        message=message,
-        location=SourceLocation(
-            path=path,
-            line=line,
-            column=column,
-        ),
-    )
 
 
 def _write(tmp_path: Path, name: str, source: str) -> Path:

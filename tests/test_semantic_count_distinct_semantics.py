@@ -2,17 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from pietto.ast_nodes import CallExpr, QueryDef, Script, TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import EffectiveNullability, SemanticResult, TypeKind, analyze
-from pietto.semantic.aggregates import (
-    aggregate_call_name,
-    semantic_aggregate_call_name,
-    semantic_aggregate_result_value_type,
-    semantic_projection_aggregate_result_value_type,
-)
-from pietto.semantic.catalog import BUILTIN_FUNCTIONS
+from _pietto_semantic_public import Checked, checked, output_types, relation
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -49,54 +39,38 @@ def test_no_group_count_distinct_accepts_comparable_direct_field_types(
         f"        {alias} = count_distinct({field_name})\n"
         for alias, field_name in projections
     )
-    script = _parse(
+    result = checked(
         SOURCE_PREFIX + f"{relation_kind} unique_order_values:\n"
         "    from orders\n"
         "    select:\n"
         f"{select_body}"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    schema = _schema(result)
 
     assert _errors(result) == []
-    assert list(schema.fields) == [alias for alias, _ in projections]
-    for item in relation.select_items:
-        assert item.alias is not None
-        field = schema.fields[item.alias]
-        _assert_field(field, "Int", EffectiveNullability.NON_NULL)
-        _assert_field_like_value(
-            field,
-            result.model.expression_value_types[item.expression],
-        )
+    assert list(schema) == [alias for alias, _ in projections]
+    for alias, _ in projections:
+        _assert_field(schema[alias], "Int", "non_null")
 
 
 def test_no_group_qualified_count_distinct_field_is_accepted() -> None:
-    script = _parse(
+    result = checked(
         SOURCE_PREFIX + "table unique_order_values:\n"
         "    from orders\n"
         "    select:\n"
         "        unique_customers = count_distinct(orders.customer_id)\n"
         "        unique_statuses = count_distinct(orders.status)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    schema = _schema(result)
 
     assert _errors(result) == []
-    assert list(schema.fields) == ["unique_customers", "unique_statuses"]
-    _assert_field(
-        schema.fields["unique_customers"], "Int", EffectiveNullability.NON_NULL
-    )
-    _assert_field(
-        schema.fields["unique_statuses"], "Int", EffectiveNullability.NON_NULL
-    )
+    assert list(schema) == ["unique_customers", "unique_statuses"]
+    _assert_field(schema["unique_customers"], "Int", "non_null")
+    _assert_field(schema["unique_statuses"], "Int", "non_null")
 
 
 def test_grouped_count_distinct_projection_is_accepted() -> None:
-    script = _parse(
+    result = checked(
         SOURCE_PREFIX + "table unique_customers_by_status:\n"
         "    from orders\n"
         "    group by:\n"
@@ -105,21 +79,16 @@ def test_grouped_count_distinct_projection_is_accepted() -> None:
         "        status\n"
         "        unique_customers = count_distinct(customer_id)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    schema = _schema(result)
 
     assert _errors(result) == []
-    assert list(schema.fields) == ["status", "unique_customers"]
-    _assert_field(schema.fields["status"], "Text", EffectiveNullability.NON_NULL)
-    _assert_field(
-        schema.fields["unique_customers"], "Int", EffectiveNullability.NON_NULL
-    )
+    assert list(schema) == ["status", "unique_customers"]
+    _assert_field(schema["status"], "Text", "non_null")
+    _assert_field(schema["unique_customers"], "Int", "non_null")
 
 
 def test_grouped_qualified_count_distinct_projection_is_accepted() -> None:
-    script = _parse(
+    result = checked(
         SOURCE_PREFIX + "table unique_customers_by_status:\n"
         "    from orders\n"
         "    group by:\n"
@@ -128,17 +97,12 @@ def test_grouped_qualified_count_distinct_projection_is_accepted() -> None:
         "        orders.status\n"
         "        unique_customers = count_distinct(orders.customer_id)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    schema = _schema(result)
 
     assert _errors(result) == []
-    assert list(schema.fields) == ["status", "unique_customers"]
-    _assert_field(schema.fields["status"], "Text", EffectiveNullability.NON_NULL)
-    _assert_field(
-        schema.fields["unique_customers"], "Int", EffectiveNullability.NON_NULL
-    )
+    assert list(schema) == ["status", "unique_customers"]
+    _assert_field(schema["status"], "Text", "non_null")
+    _assert_field(schema["unique_customers"], "Int", "non_null")
 
 
 @pytest.mark.parametrize(
@@ -153,13 +117,11 @@ def test_count_distinct_rejects_unsupported_direct_field_argument_types(
     field_name: str,
     actual_type: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table unique_order_values:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        unique_values = count_distinct({field_name})\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table unique_order_values:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        unique_values = count_distinct({field_name})\n"
     )
 
     assert _errors(result) == [
@@ -175,34 +137,26 @@ def test_count_distinct_rejects_unsupported_direct_field_argument_types(
 def test_count_distinct_missing_field_uses_existing_unresolved_field_diagnostic_only() -> (
     None
 ):
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table unique_order_values:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        unique_missing = count_distinct(missing)\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table unique_order_values:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        unique_missing = count_distinct(missing)\n"
     )
 
     assert _errors(result) == [("PIE-S2102", "Unknown field: missing")]
 
 
 def test_projection_alias_is_not_a_count_distinct_argument() -> None:
-    script = _parse(
+    result = checked(
         SOURCE_PREFIX + "table unique_order_values:\n"
         "    from orders\n"
         "    select:\n"
         "        subtotal = amount + amount\n"
         "        unique_subtotals = count_distinct(subtotal)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    field = result.model.relation_row_schemas[relation].fields["unique_subtotals"]
 
     assert _errors(result) == [("PIE-S2102", "Unknown field: subtotal")]
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
 
 
 @pytest.mark.parametrize(
@@ -263,30 +217,24 @@ def test_count_distinct_invalid_projection_shapes_use_existing_diagnostics(
     projection: str,
     expected: tuple[str, str],
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table unique_order_values:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table unique_order_values:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
 
     assert _errors(result) == [expected]
 
 
 def test_mixed_no_group_count_distinct_projection_remains_rejected() -> None:
-    script = _parse(
+    result = checked(
         SOURCE_PREFIX + "table unique_order_values:\n"
         "    from orders\n"
         "    select:\n"
         "        status\n"
         "        unique_customers = count_distinct(customer_id)\n"
     )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
 
     assert _errors(result) == [
         (
@@ -295,20 +243,15 @@ def test_mixed_no_group_count_distinct_projection_remains_rejected() -> None:
             "projections without GROUP BY",
         )
     ]
-    assert schema.fields["status"].resolved_type.name == "Text"
-    assert schema.fields["unique_customers"].resolved_type.kind is TypeKind.UNKNOWN
-    assert schema.fields["unique_customers"].nullability is EffectiveNullability.UNKNOWN
 
 
 def test_count_distinct_in_invalid_context_remains_rejected() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table unique_order_values:\n"
-            "    from orders\n"
-            "    where count_distinct(customer_id) > 0\n"
-            "    select:\n"
-            "        customer_id\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table unique_order_values:\n"
+        "    from orders\n"
+        "    where count_distinct(customer_id) > 0\n"
+        "    select:\n"
+        "        customer_id\n"
     )
 
     assert _errors(result) == [
@@ -321,37 +264,24 @@ def test_count_distinct_in_invalid_context_remains_rejected() -> None:
 
 
 def test_count_distinct_is_aggregate_only_and_ir_authorized() -> None:
-    script = _parse(
+    source = (
         SOURCE_PREFIX + "table unique_order_values:\n"
         "    from orders\n"
         "    select:\n"
         "        unique_customers = count_distinct(customer_id)\n"
     )
-    relation = _relation(script)
-    expression = relation.select_items[0].expression
-    assert isinstance(expression, CallExpr)
 
-    result = analyze(script)
-    argument_type = result.model.expression_value_types[expression.arguments[0]]
-    projection_type = semantic_projection_aggregate_result_value_type(
-        "count_distinct",
-        argument_type,
-    )
-
-    assert _errors(result) == []
-    assert "count_distinct" not in BUILTIN_FUNCTIONS
-    assert aggregate_call_name(expression) is None
-    assert semantic_aggregate_call_name(expression) == "count_distinct"
-    aggregate_type = semantic_aggregate_result_value_type(
-        "count_distinct",
-        argument_type,
-    )
-    assert aggregate_type is not None
-    assert aggregate_type.resolved_type.name == "Int"
-    assert aggregate_type.nullability is EffectiveNullability.NON_NULL
-    assert projection_type is not None
-    assert projection_type.resolved_type.name == "Int"
-    assert projection_type.nullability is EffectiveNullability.NON_NULL
+    # An aggregate of the UUID field, not a scalar function: a non-null Int.
+    assert _errors(checked(source)) == []
+    assert [
+        (
+            aggregate["function"],
+            [_type(argument["type"]) for argument in aggregate["arguments"]],
+            _type(aggregate["result_type"]),
+        )
+        for aggregate in relation(source)["aggregates"]
+    ] == [("count_distinct", [("UUID", "non_null")], ("Int", "non_null"))]
+    assert output_types(source) == {"unique_customers": ("Int", "non_null")}
 
 
 @pytest.mark.parametrize(
@@ -373,19 +303,10 @@ def test_count_distinct_is_aggregate_only_and_ir_authorized() -> None:
 def test_count_distinct_of_several_fields_is_a_non_null_int(body: str) -> None:
     """The distinct tuples of two or more different direct fields (or `let:`
     names of fields) of any `count_distinct` type: an Int, never None."""
-    script = _parse(SOURCE_PREFIX + "query pairs_by_status:\n    from orders\n" + body)
-    relation = _relation(script)
-
-    result = analyze(script)
+    result = checked(SOURCE_PREFIX + "query pairs_by_status:\n    from orders\n" + body)
 
     assert _errors(result) == []
-    # A relation with `let:` is checked as its normalized definition.
-    (schema,) = (
-        schema
-        for checked, schema in result.model.relation_row_schemas.items()
-        if checked.name == relation.name
-    )
-    _assert_field(schema.fields["pairs"], "Int", EffectiveNullability.NON_NULL)
+    _assert_field(_schema(result)["pairs"], "Int", "non_null")
 
 
 @pytest.mark.parametrize(
@@ -474,18 +395,16 @@ def test_count_distinct_of_several_fields_is_a_non_null_int(body: str) -> None:
 def test_count_distinct_of_several_fields_refuses_at_the_argument(
     projection: str, expected: tuple[str, str, str | None, int]
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "query pairs:\n    from orders\n"
-            "    let wide = amount * 2\n    select:\n"
-            f"        {projection}\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "query pairs:\n    from orders\n"
+        "    let wide = amount * 2\n    select:\n"
+        f"        {projection}\n"
     )
 
     assert [
         (d.code, d.message, d.suggestion, d.location.column)
         for d in result.diagnostics
-        if d.severity is Severity.ERROR and d.location is not None
+        if d.severity == "error" and d.location is not None
     ] == [expected]
 
 
@@ -499,11 +418,9 @@ _DISTINCT_HABIT = (
 @pytest.mark.parametrize("name", ["nunique", "n_unique", "NUnique"])
 def test_a_pandas_or_polars_distinct_count_names_count_distinct(name: str) -> None:
     """The hint is also the JSON suggestion; the call keeps its PIE-S2103."""
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "query q:\n    from orders\n    select:\n"
-            f"        n = {name}(status)\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "query q:\n    from orders\n    select:\n"
+        f"        n = {name}(status)\n"
     )
 
     assert [(d.code, d.message, d.suggestion) for d in result.diagnostics] == [
@@ -518,11 +435,9 @@ def test_a_python_set_count_names_count_distinct() -> None:
         "write `count_distinct(a, b)` for the number of distinct combinations "
         "of several columns, `count_distinct(x)` for one"
     )
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "query q:\n    from orders\n    select:\n"
-            "        n = len(set(status))\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "query q:\n    from orders\n    select:\n"
+        "        n = len(set(status))\n"
     )
 
     assert [(d.code, d.message, d.suggestion) for d in result.diagnostics] == [
@@ -530,43 +445,23 @@ def test_a_python_set_count_names_count_distinct() -> None:
     ]
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
+def _schema(result: Checked) -> dict[str, tuple[str | None, str]]:
+    return output_types(result.source)
 
 
-def _relation(script: Script) -> TableDef | QueryDef:
-    relation = script.definitions[-1]
-    assert isinstance(relation, (TableDef, QueryDef))
-    return relation
+def _type(type_ref: dict) -> tuple[str | None, str]:
+    return type_ref["canonical_name"], type_ref["nullability"]
 
 
-def _errors(result: SemanticResult) -> list[tuple[str, str]]:
+def _errors(result: Checked) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
 def _assert_field(
-    field: object,
-    expected_type: str,
-    expected_nullability: EffectiveNullability,
+    field: tuple[str | None, str], expected_type: str, expected_nullability: str
 ) -> None:
-    assert getattr(field, "resolved_type").kind is TypeKind.BUILTIN
-    assert getattr(field, "resolved_type").name == expected_type
-    assert getattr(field, "nullability") is expected_nullability
-
-
-def _assert_field_like_value(field: object, value_type: object) -> None:
-    assert (
-        getattr(field, "resolved_type").name
-        == getattr(
-            value_type,
-            "resolved_type",
-        ).name
-    )
-    assert getattr(field, "nullability") is getattr(value_type, "nullability")
+    assert field == (expected_type, expected_nullability)

@@ -1,27 +1,17 @@
 from __future__ import annotations
 
 import json
-from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 import pietto.cli as cli
-from pietto.errors import Severity
-from pietto.ir import (
-    AggregateCallIR,
-    BinaryIR,
-    ComparisonIR,
-    FieldRefIR,
-    RelationIR,
-    ScriptIR,
-    build_ir,
+from _pietto_semantic_expressions import (
+    Analysis,
+    analysis,
+    emitted_sql,
 )
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, analyze
-from pietto.sql import SqlArtifactKind, emit_postgres_sql
-from pietto.sql.mysql import emit_mysql_sql
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -56,35 +46,22 @@ def test_satisfying_aggregate_wrapped_row_let_is_semantically_accepted(
 
 
 def test_satisfying_selected_alias_for_aggregate_row_let_still_lowers_inline() -> None:
-    relation = _relation_ir(_grouped_source(satisfying="total > 10"))
+    sql = _postgres_sql(_grouped_source(satisfying="total > 10"))
 
-    predicate = relation.result_predicate
-    assert predicate is not None
-    assert isinstance(predicate.expression, ComparisonIR)
-    aggregate = predicate.expression.left
-    assert isinstance(aggregate, AggregateCallIR)
-    assert aggregate.function == "sum"
-    assert aggregate.arguments
-    assert _field_refs_named(aggregate, {"amount", "tax"})
-    assert not _field_refs_named(aggregate, {"gross", "total"})
-
-
-def test_ir_lowers_satisfying_aggregate_row_let_to_selected_aggregate_expression() -> (
-    None
-):
-    relation = _relation_ir(_grouped_source(satisfying="sum(gross) > 10"))
-
-    predicate = relation.result_predicate
-    assert predicate is not None
-    assert isinstance(predicate.expression, ComparisonIR)
-    aggregate = predicate.expression.left
-    assert isinstance(aggregate, AggregateCallIR)
-    assert aggregate.function == "sum"
-    assert len(aggregate.arguments) == 1
-    argument = aggregate.arguments[0]
-    assert isinstance(argument, BinaryIR)
-    assert _field_refs_named(argument, {"amount", "tax"})
-    assert not _field_refs_named(relation, {"gross", "total"})
+    # The row-level let names never reach SQL: each use is inlined.
+    assert sql == (
+        "SELECT\n"
+        '    "status" AS "status",\n'
+        '    CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
+        '    AVG(("score" * "weight")) AS "average_weighted",\n'
+        '    COUNT(("amount" + "tax")) AS "known_gross",\n'
+        '    COUNT(DISTINCT lower(trim("status"))) AS "unique_normalized"\n'
+        'FROM "orders"\n'
+        "GROUP BY\n"
+        '    "status"\n'
+        "HAVING\n"
+        '    CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) > 10'
+    )
 
 
 @pytest.mark.parametrize(
@@ -269,46 +246,18 @@ def _grouped_source(*, satisfying: str) -> str:
     )
 
 
-def _semantic_for(source: str) -> SemanticResult:
-    result = parse_source(SOURCE_PREFIX + source, path="phase43-slice6.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return analyze(result.ast)
+def _semantic_for(source: str) -> Analysis:
+    return analysis(SOURCE_PREFIX + source)
 
 
-def _relation_ir(source: str, *, prefix: str = SOURCE_PREFIX) -> RelationIR:
-    script_ir = _script_ir(source, prefix=prefix)
-    relation = script_ir.definitions[-1]
-    assert isinstance(relation, RelationIR)
-    return relation
-
-
-def _script_ir(source: str, *, prefix: str = SOURCE_PREFIX) -> ScriptIR:
-    result = parse_source(prefix + source, path="phase43-slice6.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    semantic = analyze(result.ast)
-    assert semantic.diagnostics == ()
-    # IR lowers the analyzed script, whose `let name = value` lines are
-    # already the relation's row lets, as the CLI lowers it.
-    assert semantic.script is not None
-    ir_result = build_ir(semantic.script, semantic.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir
+def _postgres_sql(source: str, *, prefix: str = SOURCE_PREFIX) -> str:
+    (sql,) = emitted_sql(prefix + source).values()
+    return sql
 
 
 def _sql_for(source: str, *, prefix: str, dialect: str) -> str:
-    script_ir = _script_ir(source, prefix=prefix)
-    result = (
-        emit_mysql_sql(script_ir)
-        if dialect == "mysql"
-        else emit_postgres_sql(script_ir)
-    )
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].kind is SqlArtifactKind.RELATION
-    return result.artifacts[0].sql
+    (sql,) = emitted_sql(prefix + source, dialect).values()
+    return sql
 
 
 def _write_source(tmp_path: Path, filename: str, relation_source: str) -> Path:
@@ -328,34 +277,17 @@ def _having_clause(sql: str) -> str:
     return sql.split("HAVING\n", maxsplit=1)[1].split("\nORDER BY", maxsplit=1)[0]
 
 
-def _field_refs_named(value: object, names: set[str]) -> bool:
-    return any(ref.name in names for ref in _field_refs(value))
-
-
-def _field_refs(value: object) -> tuple[FieldRefIR, ...]:
-    refs: list[FieldRefIR] = []
-    if isinstance(value, FieldRefIR):
-        refs.append(value)
-    if isinstance(value, tuple):
-        for item in value:
-            refs.extend(_field_refs(item))
-    elif is_dataclass(value) and not isinstance(value, type):
-        for field in fields(value):
-            refs.extend(_field_refs(getattr(value, field.name)))
-    return tuple(refs)
-
-
-def _error_codes(semantic: SemanticResult) -> list[str]:
+def _error_codes(semantic: Analysis) -> list[str]:
     return [
         diagnostic.code
         for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
-def _errors(semantic: SemanticResult) -> list[tuple[str, str]]:
+def _errors(semantic: Analysis) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]

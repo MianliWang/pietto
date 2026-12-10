@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import pytest
 
+from _pietto_cli_public import check
 import pietto
 import pietto.semantic as semantic_package
 import pietto.semantic.window_analysis as window_analysis
@@ -24,8 +25,6 @@ from pietto.ast_nodes import (
     WindowExpr,
     WindowSpec,
 )
-from pietto.errors import Diagnostic, Severity
-from pietto.parser_api import parse_source
 from pietto.semantic.aggregates import contains_semantic_aggregate
 from pietto.semantic.window_semantics import (
     AuthoredWindowFrame,
@@ -686,19 +685,24 @@ def test_validation_rejects_untyped_inputs_without_partial_results() -> None:
 _SIGNED64_MAX = 9223372036854775807
 
 
-def _checked_window(call: str, *, frame: str = "", lets: str = "") -> list[str]:
-    """Single-file check diagnostics of one selected window call."""
+def _checked_window(
+    directory: Path, call: str, *, frame: str = "", lets: str = ""
+) -> list[str]:
+    """`pietto check` diagnostics of one selected window call: code and message."""
 
     return [
-        f"{diagnostic.code} {diagnostic.message}"
-        for diagnostic in _window_diagnostics(call, frame=frame, lets=lets)
+        f"{code} {message}"
+        for code, _, message, _, _ in _window_diagnostics(
+            directory, call, frame=frame, lets=lets
+        )
     ]
 
 
 def _window_diagnostics(
-    call: str, *, frame: str = "", lets: str = ""
-) -> list[Diagnostic]:
-    """Single-file diagnostics of one selected window call."""
+    directory: Path, call: str, *, frame: str = "", lets: str = ""
+) -> list[tuple[str, str, str, int, int]]:
+    """`pietto check --format json` diagnostics of one selected window call:
+    code, severity, message, line and column."""
 
     source = (
         "shape Row:\n    id: Int\n    value: Int\n"
@@ -715,24 +719,28 @@ def _window_diagnostics(
         + (f"\n            {frame}" if frame else "")
         + ")\n"
     )
-    parsed = parse_source(source, path="frame.pietto")
-    assert parsed.diagnostics == () and parsed.ast is not None
-    return list(semantic_package.analyze(parsed.ast).diagnostics)
+    return [
+        (
+            item["code"],
+            item["severity"],
+            item["message"],
+            item["location"]["line"],
+            item["location"]["column"],
+        )
+        for item in check(directory, source).json["diagnostics"]
+    ]
 
 
 def _located_window_diagnostics(
-    call: str, *, frame: str = "", lets: str = ""
+    directory: Path, call: str, *, frame: str = "", lets: str = ""
 ) -> list[tuple[str, str, int, int]]:
-    """Code, message, line and column of each `_checked_window` diagnostic."""
+    """Code, message, line and column of each `_window_diagnostics` diagnostic."""
 
     return [
-        (
-            diagnostic.code,
-            diagnostic.message,
-            diagnostic.location.line,
-            diagnostic.location.column,
+        (code, message, line, column)
+        for code, _, message, line, column in _window_diagnostics(
+            directory, call, frame=frame, lets=lets
         )
-        for diagnostic in _window_diagnostics(call, frame=frame, lets=lets)
     ]
 
 
@@ -756,6 +764,7 @@ def _located_window_diagnostics(
     ),
 )
 def test_single_file_check_judges_frame_offsets_after_let_inlining(
+    tmp_path: Path,
     unit: str,
     offset: str,
     lets: str,
@@ -765,6 +774,7 @@ def test_single_file_check_judges_frame_offsets_after_let_inlining(
     # let-bound `n = 2` offset was refused although emission inlines it; a
     # RANGE offset was not checked at all.
     diagnostics = _window_diagnostics(
+        tmp_path,
         "first_value(value)",
         frame=f"{unit} between {offset} preceding and current row",
         lets=lets,
@@ -782,22 +792,13 @@ def test_single_file_check_judges_frame_offsets_after_let_inlining(
         f"{_SIGNED64_MAX}"
     )
     expected: list[tuple[object, ...]] = (
-        [("PIE-S2385", Severity.WARNING, warning, location_line, 18)]
+        [("PIE-S2385", "warning", warning, location_line, 18)]
         if accepted and unit == "range"
         else []
         if accepted
-        else [("PIE-S2104", Severity.ERROR, message, location_line, 18)]
+        else [("PIE-S2104", "error", message, location_line, 18)]
     )
-    assert [
-        (
-            diagnostic.code,
-            diagnostic.severity,
-            diagnostic.message,
-            diagnostic.location.line,
-            diagnostic.location.column,
-        )
-        for diagnostic in diagnostics
-    ] == expected
+    assert diagnostics == expected
 
 
 @pytest.mark.parametrize(
@@ -824,12 +825,14 @@ def test_single_file_check_judges_frame_offsets_after_let_inlining(
     ),
 )
 def test_frame_offset_reading_a_let_with_its_own_error_reports_only_that_error(
+    tmp_path: Path,
     lets: str,
     offset: str,
     expected: list[tuple[str, str]],
 ) -> None:
     # Before: each case also reported PIE-S2104 at the window call.
     diagnostics = _located_window_diagnostics(
+        tmp_path,
         "first_value(value)",
         frame=f"rows between {offset} preceding and current row",
         lets=lets,
@@ -838,9 +841,12 @@ def test_frame_offset_reading_a_let_with_its_own_error_reports_only_that_error(
     assert diagnostics == [(code, message, 8, 13) for code, message in expected]
 
 
-def test_field_frame_offset_named_like_a_refused_let_is_still_refused() -> None:
+def test_field_frame_offset_named_like_a_refused_let_is_still_refused(
+    tmp_path: Path,
+) -> None:
     # Before: the refused `value` let hid the PIE-S2104 of the `value` field.
     diagnostics = _located_window_diagnostics(
+        tmp_path,
         "first_value(value)",
         frame="rows between value preceding and current row",
         lets="value = 1",
@@ -862,17 +868,19 @@ def test_field_frame_offset_named_like_a_refused_let_is_still_refused() -> None:
     "call",
     ("ntile({n})", "lag(value, {n})", "lead(value, {n})", "nth_value(value, {n})"),
 )
-def test_window_count_literal_above_signed64_is_refused_at_check(call: str) -> None:
+def test_window_count_literal_above_signed64_is_refused_at_check(
+    tmp_path: Path, call: str
+) -> None:
     name = call.split("(", 1)[0]
 
     # PostgreSQL takes a 32-bit count; check warns of it (PIE-S2385).
-    assert _checked_window(call.format(n=_SIGNED64_MAX)) == [
+    assert _checked_window(tmp_path, call.format(n=_SIGNED64_MAX)) == [
         "PIE-S2385 Single-file SQL emission is unavailable because this "
         f"{name} integer argument is outside PostgreSQL's 32-bit integer range; "
         "this warning does not change check's exit status, but emit-sql will "
         "refuse this relation."
     ]
-    assert _checked_window(call.format(n=_SIGNED64_MAX + 1)) == [
+    assert _checked_window(tmp_path, call.format(n=_SIGNED64_MAX + 1)) == [
         f"PIE-S2104 Invalid arguments for function {name}: integer literal must "
         f"not exceed {_SIGNED64_MAX}"
     ]

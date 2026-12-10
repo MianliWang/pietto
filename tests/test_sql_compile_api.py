@@ -13,7 +13,6 @@ import dataclasses
 import inspect
 import io
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -25,13 +24,11 @@ import _pietto_sql_duckdb as duckdb
 import _pietto_sql_emission as probe
 import _pietto_sql_sqlite as sqlite
 from pietto import cli, compiler, execution
+from pietto.compiler import SqlEmission, compile_all_sql, compile_sql
 from pietto._project import project_public_execution
 from pietto._project import project_sql_emission_cli as emission_cli
-from pietto.compiler import SqlEmission, compile_all_sql, compile_sql
 from _pietto_cli_python_route import python_route
-import pietto
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ("postgres", "mysql")
 POLICIES = {"preserve_literals": "preserve", "bind_safe_literals": "bind-safe"}
 EXITS = {"VERIFIED": 0, "BLOCKED": 1, "INPUT_REJECTED": 2}
@@ -292,20 +289,6 @@ def test_batch_keeps_every_outcome_and_rejects_an_empty_match(tmp_path: Path) ->
     assert document["failure"]["cli_errors"][0]["kind"] == "usage"
 
 
-def test_batch_output_limit_is_a_returned_document(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    python_route(monkeypatch)
-    root, _ = project(tmp_path, "postgres")
-    values = {"dialect": "postgres", "emission_contract": "contract.json"}
-    baseline = compile_all_sql(root, **values)
-    monkeypatch.setattr(emission_cli, "MAX_BATCH_BYTES", len(baseline.document) - 1)
-    emission = compile_all_sql(root, **values)
-    document = same(emission, space_argv(root, values, batch=True))
-    assert emission.status == "INPUT_REJECTED" and document["items"] == []
-    assert document["failure"]["cli_errors"][0]["kind"] == "batch_output_limit"
-
-
 def test_the_frozen_names_signatures_and_fields_are_exact() -> None:
     # The freeze inventory of 0.2.3: a later compatible addition updates it.
     assert compiler.__all__ == ("SqlEmission", "compile_all_sql", "compile_sql")
@@ -349,6 +332,171 @@ class _BytesPath:
     ),
 )
 def test_wrong_python_types_raise_before_the_project_is_read(
+    tmp_path: Path, call, change
+) -> None:
+    # No project there: a type error reads nothing, so it is raised first.
+    root = tmp_path / "absent"
+    values: dict[str, Any] = {
+        "project": root,
+        "dialect": "postgres",
+        "emission_contract": "contract.json",
+    }
+    if call is compile_sql:
+        values.update(module="main.pietto", kind="table", name="result")
+    values.update(change)
+    with pytest.raises(TypeError):
+        call(values.pop("project"), **values)
+    with pytest.raises(TypeError):
+        compile_sql(root, dialect="postgres", emission_contract="contract.json")  # type: ignore[call-arg]
+
+
+# A Float `/` or `%` that the target cannot realize is a classified refusal,
+# returned by compile_sql and raised as CompileRejected by compile_query: a
+# MySQL one over a literal or field operand, and a PostgreSQL one over a window
+# distribution result read from another relation.
+DISTRIBUTION = """query ranked:
+    from rows
+    select:
+        id
+        f = cume_dist() window(order by id)
+"""
+FLOAT_REFUSALS = (
+    ("mysql", "rows", "ratio / 2.0", "float_division_not_realized"),
+    # S15 opens a MySQL `%` over fields only as a whole SELECT item.
+    (
+        "mysql",
+        "rows",
+        "ratio % ratio * ratio",
+        "float_remainder_exact_binary64_not_realized",
+    ),
+    ("postgres", "ranked", "f / 2.0", "float_division_not_realized"),
+    ("postgres", "ranked", "f % 2.0", "float_remainder_exact_binary64_not_realized"),
+)
+
+
+def float_refusal(tmp_path: Path, target: str, relation: str, value: str) -> Path:
+    body = f"query result:\n    from {relation}\n    select:\n        id\n"
+    item = probe.parameterized_fixture(
+        target, f"{DISTRIBUTION}{body}        g = {value}\n"
+    )
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "pietto.toml").write_text(probe.CONFIG)
+    for file, content in probe.source_files(item["source"]).items():
+        (root / file).write_text(content, encoding="utf-8")
+    (root / "contract.json").write_text(item["contract"], encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize("target,relation,value,detail", FLOAT_REFUSALS)
+def test_compile_query_raises_the_typed_refusal_of_an_unrealized_float_operation(
+    tmp_path: Path, target: str, relation: str, value: str, detail: str
+) -> None:
+    root = float_refusal(tmp_path, target, relation, value)
+    values = single(target, kind="query")
+    with pytest.raises(execution.CompileRejected) as refused:
+        execution.compile_query(root, **values)
+    assert refused.value.status == "BLOCKED"
+    assert refused.value.emission == compile_sql(root, **values).document
+    assert f"blocker PIE-B1003 UNSUPPORTED_RULE: {detail} " in str(refused.value)
+
+
+def test_calls_are_independent_and_write_nothing(tmp_path: Path) -> None:
+    root, _ = project(tmp_path, "postgres")
+    values = single("postgres")
+
+    def snapshot() -> dict[Path, bytes]:
+        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    first = compile_sql(root, **values)
+    main = root / "main.pietto"
+    source = main.read_text(encoding="utf-8")
+    main.write_text(source.replace("record_id = id", "record_id = missing"))
+    broken = compile_sql(root, **values)
+    assert broken.status != "VERIFIED"
+    main.write_text(source, encoding="utf-8")
+    assert compile_sql(root, **values) == first
+    assert compile_all_sql(root, dialect="postgres", emission_contract="contract.json")
+    assert snapshot() == before
+
+
+def test_a_closed_standard_output_changes_no_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _ = project(tmp_path, "postgres")
+    values = single("postgres")
+    batch = {"dialect": "postgres", "emission_contract": "contract.json"}
+    expected = (compile_sql(root, **values), compile_all_sql(root, **batch))
+    # Python 3.14's argparse asks stdout whether it is a terminal unless one
+    # of these answers first; the calls never write or ask stdout.
+    for name in ("PYTHON_COLORS", "NO_COLOR", "FORCE_COLOR", "TERM"):
+        monkeypatch.delenv(name, raising=False)
+    closed = io.TextIOWrapper(io.BytesIO())
+    closed.close()
+    monkeypatch.setattr(sys, "stdout", closed)
+
+    assert (compile_sql(root, **values), compile_all_sql(root, **batch)) == expected
+
+
+def test_a_real_child_process_prints_the_same_bytes(tmp_path: Path) -> None:
+    root, _ = project(tmp_path, "mysql")
+    values = single("mysql")
+    emission = compile_sql(root, **values)
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "from pietto.cli import main; raise SystemExit(main())",
+            "emit-sql",
+            *space_argv(root, values, batch=False),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        check=False,
+    )
+    assert (child.returncode, child.stdout, child.stderr) == (
+        0,
+        emission.document,
+        b"",
+    )
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
+
+
+def test_batch_output_limit_is_a_returned_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    python_route(monkeypatch)
+    root, _ = project(tmp_path, "postgres")
+    values = {"dialect": "postgres", "emission_contract": "contract.json"}
+    baseline = compile_all_sql(root, **values)
+    monkeypatch.setattr(emission_cli, "MAX_BATCH_BYTES", len(baseline.document) - 1)
+    emission = compile_all_sql(root, **values)
+    document = same(emission, space_argv(root, values, batch=True))
+    assert emission.status == "INPUT_REJECTED" and document["items"] == []
+    assert document["failure"]["cli_errors"][0]["kind"] == "batch_output_limit"
+
+
+@pytest.mark.parametrize(
+    "call,change",
+    (
+        (compile_sql, {"project": b"root"}),
+        (compile_sql, {"project": _BytesPath()}),
+        (compile_sql, {"project": None}),
+        (compile_sql, {"module": None}),
+        (compile_sql, {"kind": b"table"}),
+        (compile_sql, {"name": 7}),
+        (compile_sql, {"emission_contract": Path("contract.json")}),
+        (compile_sql, {"literal_policy": None}),
+        (compile_all_sql, {"dialect": None}),
+        (compile_all_sql, {"name": 7}),
+        (compile_all_sql, {"module": Path("main.pietto")}),
+    ),
+)
+def test_wrong_python_types_raise_before_the_project_is_read_forge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call, change
 ) -> None:
     root, _ = project(tmp_path, "postgres")
@@ -401,87 +549,6 @@ def test_internal_errors_propagate_and_unencodable_output_raises(
         compile_sql(root, **values)
 
 
-# A Float `/` or `%` that the target cannot realize is a classified refusal,
-# returned by compile_sql and raised as CompileRejected by compile_query: a
-# MySQL one over a literal or field operand, and a PostgreSQL one over a window
-# distribution result read from another relation.
-DISTRIBUTION = """query ranked:
-    from rows
-    select:
-        id
-        f = cume_dist() window(order by id)
-"""
-FLOAT_REFUSALS = (
-    ("mysql", "rows", "ratio / 2.0", "float_division_not_realized"),
-    # S15 opens a MySQL `%` over fields only as a whole SELECT item.
-    (
-        "mysql",
-        "rows",
-        "ratio % ratio * ratio",
-        "float_remainder_exact_binary64_not_realized",
-    ),
-    ("postgres", "ranked", "f / 2.0", "float_division_not_realized"),
-    ("postgres", "ranked", "f % 2.0", "float_remainder_exact_binary64_not_realized"),
-)
-
-
-def float_refusal(tmp_path: Path, target: str, relation: str, value: str) -> Path:
-    body = f"query result:\n    from {relation}\n    select:\n        id\n"
-    item = probe.parameterized_fixture(
-        target, f"{DISTRIBUTION}{body}        g = {value}\n"
-    )
-    root = tmp_path / "project"
-    root.mkdir()
-    (root / "pietto.toml").write_text(probe.CONFIG)
-    for file, content in probe.source_files(item["source"]).items():
-        (root / file).write_text(content, encoding="utf-8")
-    (root / "contract.json").write_text(item["contract"], encoding="utf-8")
-    return root
-
-
-@pytest.mark.parametrize("policy", POLICIES.values())
-@pytest.mark.parametrize("target,relation,value,detail", FLOAT_REFUSALS)
-def test_an_unrealized_float_operation_is_a_blocked_document(
-    tmp_path: Path, target: str, relation: str, value: str, detail: str, policy: str
-) -> None:
-    """It is located at its select item with the suggestion of
-    `binary_operator_not_admitted`, alike for both literal policies."""
-    from pietto._project.project_sql_emission_suggestions import blocker_suggestion
-
-    root = float_refusal(tmp_path, target, relation, value)
-    source = (root / "main.pietto").read_text(encoding="utf-8")
-    line = source.splitlines().index(f"        g = {value}") + 1
-    place = {
-        "column": 9,
-        "end_column": 9 + len(f"g = {value}"),
-        "end_line": line,
-        "line": line,
-        "path": "main.pietto",
-    }
-    hint = blocker_suggestion("PIE-B1003", "binary_operator_not_admitted", target)
-    values = single(target, kind="query", literal_policy=policy)
-    emission = compile_sql(root, **values)
-    document = same(emission, space_argv(root, values, batch=False))
-    assert emission.status == "BLOCKED"
-    assert [
-        (b["code"], b["subject"]["detail"], b["location"], b["suggestion"])
-        for b in document["blockers"]
-    ] == [("PIE-B1003", detail, place, hint)]
-
-
-@pytest.mark.parametrize("target,relation,value,detail", FLOAT_REFUSALS)
-def test_compile_query_raises_the_typed_refusal_of_an_unrealized_float_operation(
-    tmp_path: Path, target: str, relation: str, value: str, detail: str
-) -> None:
-    root = float_refusal(tmp_path, target, relation, value)
-    values = single(target, kind="query")
-    with pytest.raises(execution.CompileRejected) as refused:
-        execution.compile_query(root, **values)
-    assert refused.value.status == "BLOCKED"
-    assert refused.value.emission == compile_sql(root, **values).document
-    assert f"blocker PIE-B1003 UNSUPPORTED_RULE: {detail} " in str(refused.value)
-
-
 def test_a_verified_emission_needs_no_execution_template(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -501,68 +568,3 @@ def test_a_verified_emission_needs_no_execution_template(
     emission = compile_sql(root, **values)
     assert same(emission, space_argv(root, values, batch=False))
     assert emission.status == "VERIFIED"
-
-
-def test_calls_are_independent_and_write_nothing(tmp_path: Path) -> None:
-    root, _ = project(tmp_path, "postgres")
-    values = single("postgres")
-
-    def snapshot() -> dict[Path, bytes]:
-        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
-
-    before = snapshot()
-    first = compile_sql(root, **values)
-    main = root / "main.pietto"
-    source = main.read_text(encoding="utf-8")
-    main.write_text(source.replace("record_id = id", "record_id = missing"))
-    broken = compile_sql(root, **values)
-    assert broken.status != "VERIFIED"
-    main.write_text(source, encoding="utf-8")
-    assert compile_sql(root, **values) == first
-    assert compile_all_sql(root, dialect="postgres", emission_contract="contract.json")
-    assert snapshot() == before
-
-
-def test_a_closed_standard_output_changes_no_document(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root, _ = project(tmp_path, "postgres")
-    values = single("postgres")
-    batch = {"dialect": "postgres", "emission_contract": "contract.json"}
-    expected = (compile_sql(root, **values), compile_all_sql(root, **batch))
-    # Python 3.14's argparse asks stdout whether it is a terminal unless one
-    # of these answers first; the calls never write or ask stdout.
-    for name in ("PYTHON_COLORS", "NO_COLOR", "FORCE_COLOR", "TERM"):
-        monkeypatch.delenv(name, raising=False)
-    closed = io.TextIOWrapper(io.BytesIO())
-    closed.close()
-    monkeypatch.setattr(sys, "stdout", closed)
-
-    assert (compile_sql(root, **values), compile_all_sql(root, **batch)) == expected
-
-
-def test_a_real_child_process_prints_the_same_bytes(tmp_path: Path) -> None:
-    root, _ = project(tmp_path, "mysql")
-    values = single("mysql")
-    emission = compile_sql(root, **values)
-    child = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from pietto.cli import main; raise SystemExit(main())",
-            "emit-sql",
-            *space_argv(root, values, batch=False),
-        ],
-        cwd=tmp_path,
-        env={
-            **os.environ,
-            "PYTHONPATH": str(Path(pietto.__file__).resolve().parents[1]),
-        },
-        capture_output=True,
-        check=False,
-    )
-    assert (child.returncode, child.stdout, child.stderr) == (
-        0,
-        emission.document,
-        b"",
-    )

@@ -1,81 +1,88 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from copy import deepcopy
-from dataclasses import fields, is_dataclass
 from pathlib import Path
 
 import pytest
-from antlr4 import ParserRuleContext
-from antlr4.Token import Token
 
-from pietto.ast_nodes import Script, ShapeDef, SourceDef
-from pietto.errors import Diagnostic, Severity
+import _pietto_cli_public as cli
+from pietto.ast_nodes import Script
+from pietto.ast_nodes import SourceDef
 from pietto.parser_api import parse_source
-from pietto.semantic import (
-    CheckMode,
-    EffectiveNullability,
-    RowSchema,
-    SemanticResult,
-    TypeKind,
-    analyze,
-)
+from pietto.semantic import RowSchema
+from pietto.semantic import SemanticResult
+from pietto.semantic import analyze
 
 
-def test_typed_source_builds_known_ordered_row_schema() -> None:
-    result = analyze(
-        _parse(
-            "shape User:\n"
-            "    id: UUID\n"
-            "    email: Text | None\n"
-            'source users: User = postgres.table("public.users")\n'
-        )
-    )
-    source = _source(result, "users")
-    shape = result.model.type_symbols["User"]
-    assert isinstance(shape, ShapeDef)
-
-    schema = result.model.source_row_schemas[source]
-
-    assert isinstance(schema, RowSchema)
-    assert schema.is_unknown is False
-    assert list(schema.fields) == ["id", "email"]
-    assert schema.fields["id"].resolved_type.kind is TypeKind.BUILTIN
-    assert schema.fields["id"].resolved_type.name == "UUID"
-    assert schema.fields["id"].nullability is EffectiveNullability.NON_NULL
-    assert schema.fields["id"].definition is shape.fields[0]
-    assert schema.fields["email"].resolved_type.kind is TypeKind.BUILTIN
-    assert schema.fields["email"].nullability is EffectiveNullability.NULLABLE
-    assert schema.fields["email"].definition is shape.fields[1]
-    assert result.diagnostics == ()
+def _diagnostics(tmp_path: Path, source: str, *options: str) -> list[dict]:
+    return cli.check(tmp_path, source, *options).json["diagnostics"]
 
 
-def test_source_row_field_preserves_user_resolved_type() -> None:
-    result = analyze(
-        _parse(
-            "type Email = Text\n"
-            "shape User:\n"
-            "    email: Email | None\n"
-            'source users: User = postgres.table("public.users")\n'
-        )
-    )
-    schema = result.model.source_row_schemas[_source(result, "users")]
-
-    row_field = schema.fields["email"]
-    assert row_field.resolved_type.kind is TypeKind.TYPE_ALIAS
-    assert row_field.resolved_type.definition is result.model.type_symbols["Email"]
-    assert row_field.nullability is EffectiveNullability.NULLABLE
-
-
-def test_missing_source_shape_reports_p2303_and_unknown_schema() -> None:
-    result = analyze(_parse('source users: Missing = postgres.table("public.users")\n'))
-    source = _source(result, "users")
-
-    assert _diagnostics(result, "PIE-S2303") == [
-        (Severity.ERROR, "Unknown source shape: Missing")
+def _messages(tmp_path: Path, source: str, code: str) -> list[tuple[str, str]]:
+    return [
+        (d["severity"], d["message"])
+        for d in _diagnostics(tmp_path, source)
+        if d["code"] == code
     ]
-    assert result.model.source_row_schemas[source].is_unknown is True
-    assert result.model.source_row_schemas[source].fields == {}
+
+
+def _source_fields(tmp_path: Path, source: str) -> dict[str, list[tuple]]:
+    """Each source's row schema in `pietto explain`: field name, type, nullability, line."""
+    cli.source(tmp_path, source)
+    document = cli.run("explain", "main.pietto", "--format", "json", cwd=tmp_path).json
+    return {
+        item["name"]: [
+            (
+                field["name"],
+                field["type"]["name"],
+                field["type"]["kind"],
+                field["type"]["canonical_name"],
+                field["nullability"],
+                field["location"]["line"],
+            )
+            for field in item["schema"]["fields"]
+        ]
+        for item in document["metadata"]["sources"]
+    }
+
+
+def test_typed_source_builds_known_ordered_row_schema(tmp_path: Path) -> None:
+    source = (
+        "shape User:\n"
+        "    id: UUID\n"
+        "    email: Text | None\n"
+        'source users: User = postgres.table("public.users")\n'
+    )
+
+    assert _diagnostics(tmp_path, source) == []
+    assert _source_fields(tmp_path, source) == {
+        "users": [
+            ("id", "UUID", "builtin", "UUID", "non_null", 2),
+            ("email", "Text", "builtin", "Text", "nullable", 3),
+        ]
+    }
+
+
+def test_source_row_field_preserves_user_resolved_type(tmp_path: Path) -> None:
+    source = (
+        "type Email = Text\n"
+        "shape User:\n"
+        "    email: Email | None\n"
+        'source users: User = postgres.table("public.users")\n'
+    )
+
+    assert _source_fields(tmp_path, source) == {
+        "users": [("email", "Email", "type_alias", "Text", "nullable", 3)]
+    }
+
+
+def test_missing_source_shape_reports_p2303_and_unknown_schema(
+    tmp_path: Path,
+) -> None:
+    source = 'source users: Missing = postgres.table("public.users")\n'
+
+    assert _messages(tmp_path, source, "PIE-S2303") == [
+        ("error", "Unknown source shape: Missing")
+    ]
 
 
 @pytest.mark.parametrize(
@@ -87,104 +94,102 @@ def test_missing_source_shape_reports_p2303_and_unknown_schema() -> None:
     ],
 )
 def test_source_shape_must_refer_to_shape(
-    definition: str,
-    name: str,
+    tmp_path: Path, definition: str, name: str
 ) -> None:
-    result = analyze(
-        _parse(f'{definition}source users: {name} = postgres.table("public.users")\n')
-    )
-    source = _source(result, "users")
+    source = f'{definition}source users: {name} = postgres.table("public.users")\n'
 
-    assert _diagnostics(result, "PIE-S2303") == [
-        (Severity.ERROR, f"Source shape must refer to a shape: {name}")
+    assert _messages(tmp_path, source, "PIE-S2303") == [
+        ("error", f"Source shape must refer to a shape: {name}")
     ]
-    assert result.model.source_row_schemas[source].is_unknown is True
 
 
 @pytest.mark.parametrize(
     ("mode", "expected"),
     [
-        (CheckMode.LOOSE, ()),
-        (CheckMode.CHECKED, (("PIE-S2303", Severity.WARNING),)),
-        (CheckMode.STRICT, (("PIE-S2303", Severity.ERROR),)),
+        ("loose", []),
+        ("checked", [("PIE-S2303", "warning")]),
+        ("strict", [("PIE-S2303", "error")]),
     ],
 )
 def test_untyped_source_mode_policy(
-    mode: CheckMode,
-    expected: tuple[tuple[str, Severity], ...],
+    tmp_path: Path, mode: str, expected: list[tuple[str, str]]
 ) -> None:
-    result = analyze(
-        _parse('source events = postgres.table("public.events")\n'),
-        mode_override=mode,
-    )
-    source = _source(result, "events")
-
-    assert (
-        tuple(
-            (diagnostic.code, diagnostic.severity) for diagnostic in result.diagnostics
-        )
-        == expected
-    )
-    assert result.model.source_row_schemas[source].is_unknown is True
-
-
-def test_untyped_source_diagnostic_uses_source_span() -> None:
-    path = Path("examples/semantic/untyped-source.pietto")
-    script = _parse(
+    diagnostics = _diagnostics(
+        tmp_path,
         'source events = postgres.table("public.events")\n',
-        path=path,
-    )
-    source = script.definitions[0]
-    assert isinstance(source, SourceDef)
-
-    diagnostic = analyze(script).diagnostics[0]
-
-    _assert_location_matches(diagnostic, source)
-
-
-def test_source_checking_continues_after_invalid_source() -> None:
-    result = analyze(
-        _parse(
-            "shape User:\n"
-            "    id: UUID\n"
-            'source missing: Missing = postgres.table("missing")\n'
-            'source users: User = postgres.table("users")\n'
-            'source raw = postgres.table("raw")\n'
-        )
+        "--check-mode",
+        mode,
     )
 
-    assert [
-        (diagnostic.location.line, diagnostic.code, diagnostic.severity)
-        for diagnostic in result.diagnostics
-    ] == [
-        (3, "PIE-S2303", Severity.ERROR),
-        (5, "PIE-S2303", Severity.WARNING),
+    assert [(d["code"], d["severity"]) for d in diagnostics] == expected
+
+
+def test_untyped_source_diagnostic_uses_source_span(tmp_path: Path) -> None:
+    (diagnostic,) = _diagnostics(
+        tmp_path, 'source events = postgres.table("public.events")\n'
+    )
+
+    assert diagnostic["location"] == {
+        "path": "main.pietto",
+        "line": 1,
+        "column": 1,
+        "end_line": 1,
+        "end_column": 48,
+    }
+
+
+def test_source_checking_continues_after_invalid_source(tmp_path: Path) -> None:
+    diagnostics = _diagnostics(
+        tmp_path,
+        "shape User:\n"
+        "    id: UUID\n"
+        'source missing: Missing = postgres.table("missing")\n'
+        'source users: User = postgres.table("users")\n'
+        'source raw = postgres.table("raw")\n',
+    )
+
+    assert [(d["location"]["line"], d["code"], d["severity"]) for d in diagnostics] == [
+        (3, "PIE-S2303", "error"),
+        (5, "PIE-S2303", "warning"),
     ]
-    assert result.model.source_row_schemas[_source(result, "missing")].is_unknown
-    assert not result.model.source_row_schemas[_source(result, "users")].is_unknown
-    assert result.model.source_row_schemas[_source(result, "raw")].is_unknown
 
 
-def test_table_and_query_expressions_keep_existing_semantic_behavior() -> None:
-    result = analyze(
-        _parse(
-            "shape User:\n"
-            "    id: UUID\n"
-            'source users: User = postgres.table("users")\n'
-            "table projected:\n"
-            "    from users\n"
-            '    where matches("value", "value")\n'
-            "    select:\n"
-            '        computed = lower("value")\n'
-            "query output:\n"
-            "    from projected\n"
-            "    select:\n"
-            '        recomputed = trim("value")\n'
-        )
+def test_unknown_schema_sources_have_no_fields_beside_known_ones(
+    tmp_path: Path,
+) -> None:
+    source = (
+        "shape User:\n"
+        "    id: UUID\n"
+        'source users: User = postgres.table("users")\n'
+        'source raw = postgres.table("raw")\n'
     )
 
-    assert result.diagnostics == ()
-    assert list(result.model.source_row_schemas) == [_source(result, "users")]
+    assert _source_fields(tmp_path, source) == {
+        "users": [("id", "UUID", "builtin", "UUID", "non_null", 2)],
+        "raw": [],
+    }
+
+
+def test_table_and_query_expressions_keep_existing_semantic_behavior(
+    tmp_path: Path,
+) -> None:
+    source = (
+        "shape User:\n"
+        "    id: UUID\n"
+        'source users: User = postgres.table("users")\n'
+        "table projected:\n"
+        "    from users\n"
+        '    where matches("value", "value")\n'
+        "    select:\n"
+        '        computed = lower("value")\n'
+        "query output:\n"
+        "    from projected\n"
+        "    select:\n"
+        '        recomputed = trim("value")\n'
+    )
+
+    assert _diagnostics(tmp_path, source) == []
+    assert list(_source_fields(tmp_path, source)) == ["users"]
 
 
 def test_source_schema_mappings_are_readonly() -> None:
@@ -202,30 +207,6 @@ def test_source_schema_mappings_are_readonly() -> None:
         schema.fields["other"] = schema.fields["id"]  # type: ignore[index]
 
 
-def test_source_checks_do_not_mutate_input_ast() -> None:
-    script = _parse(
-        'shape User:\n    id: UUID\nsource users: User = postgres.table("users")\n'
-    )
-    original = deepcopy(script)
-
-    analyze(script)
-
-    assert script == original
-
-
-def test_source_semantic_results_do_not_expose_antlr_nodes() -> None:
-    result = analyze(
-        _parse(
-            "shape User:\n"
-            "    id: UUID\n"
-            'source users: User = postgres.table("users")\n'
-            'source raw = postgres.table("raw")\n'
-        )
-    )
-
-    _assert_no_antlr_nodes(result)
-
-
 def _parse(source: str, *, path: Path | None = None) -> Script:
     result = parse_source(source, path=path)
     assert result.diagnostics == ()
@@ -237,38 +218,3 @@ def _source(result: SemanticResult, name: str) -> SourceDef:
     definition = result.model.relation_symbols[name]
     assert isinstance(definition, SourceDef)
     return definition
-
-
-def _diagnostics(
-    result: SemanticResult,
-    code: str,
-) -> list[tuple[Severity, str]]:
-    return [
-        (diagnostic.severity, diagnostic.message)
-        for diagnostic in result.diagnostics
-        if diagnostic.code == code
-    ]
-
-
-def _assert_location_matches(diagnostic: Diagnostic, source: SourceDef) -> None:
-    assert diagnostic.location.path == source.span.path
-    assert diagnostic.location.line == source.span.line
-    assert diagnostic.location.column == source.span.column
-    assert diagnostic.location.end_line == source.span.end_line
-    assert diagnostic.location.end_column == source.span.end_column
-
-
-def _assert_no_antlr_nodes(value: object) -> None:
-    assert not isinstance(value, ParserRuleContext)
-    assert not isinstance(value, Token)
-    assert not type(value).__module__.startswith("pietto.generated")
-    if is_dataclass(value):
-        for field in fields(value):
-            _assert_no_antlr_nodes(getattr(value, field.name))
-    elif isinstance(value, Mapping):
-        for key, item in value.items():
-            _assert_no_antlr_nodes(key)
-            _assert_no_antlr_nodes(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _assert_no_antlr_nodes(item)

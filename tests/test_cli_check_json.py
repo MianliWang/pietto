@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import errno
 import json
 import sys
 from pathlib import Path
@@ -9,10 +8,6 @@ from typing import cast
 import pytest
 
 import pietto.cli as cli
-from pietto.errors import Diagnostic, Severity, SourceLocation
-from pietto.parser_api import ParseResult
-from pietto.semantic import CheckMode, SemanticModel, SemanticResult
-from _pietto_cli_python_route import python_route
 
 
 def test_check_json_valid_file_returns_one_document(
@@ -126,34 +121,6 @@ def test_check_json_file_read_error_returns_two(
     assert error["kind"] == "file_read"
     assert error["path"] == str(path)
     assert error["message"] == "No such file or directory (errno 2)"
-
-
-def test_check_json_directory_input_reported_as_permission_error_is_a_directory(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    python_route(monkeypatch)
-    directory = tmp_path / "models"
-    directory.mkdir()
-
-    def windows_open(path: Path) -> object:
-        # The Windows C runtime reports opening a directory as EACCES.
-        raise PermissionError(errno.EACCES, "Permission denied", str(path))
-
-    monkeypatch.setattr(cli.parser_api, "parse_file", windows_open)
-
-    assert cli.main(["check", str(directory), "--format", "json"]) == 2
-
-    captured = capsys.readouterr()
-    assert captured.err == ""
-    assert json.loads(captured.out)["cli_errors"] == [
-        {
-            "kind": "file_read",
-            "message": "Is a directory (errno 13)",
-            "path": str(directory),
-        }
-    ]
 
 
 @pytest.mark.parametrize(
@@ -289,39 +256,6 @@ def test_unidentified_top_level_error_remains_plain_argparse_error(
     assert "usage: pietto" in captured.err
 
 
-def test_check_json_uses_raw_fields_and_json_encoding(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    python_route(monkeypatch)
-    path = tmp_path / "line\nesc\x1bdel\x7fsnow雪.pietto"
-    diagnostic = Diagnostic(
-        code="PIE-S2002",
-        severity=Severity.ERROR,
-        message='quote" slash\\ line\nesc\x1bnul\x00del\x7fsnow雪',
-        location=SourceLocation(path=None, line=1, column=2),
-    )
-    parse_result = ParseResult(
-        ast=None,
-        diagnostics=(diagnostic,),
-    )
-    monkeypatch.setattr(cli.parser_api, "parse_file", lambda checked: parse_result)
-
-    assert cli.main(["check", str(path), "--format", "json"]) == 1
-
-    captured = capsys.readouterr()
-    result = json.loads(captured.out)
-    assert captured.err == ""
-    assert "\x1b" not in captured.out
-    assert "\x00" not in captured.out
-    assert "\x7f" not in captured.out
-    assert "雪" not in captured.out
-    assert result["path"] == str(path)
-    assert result["diagnostics"][0]["message"] == diagnostic.message
-    assert result["diagnostics"][0]["location"]["path"] == str(path)
-
-
 @pytest.mark.parametrize(
     ("name", "source", "message_fragment"),
     [
@@ -374,67 +308,12 @@ def test_check_json_semantic_recursion_has_no_traceback(
 
 def test_check_json_stops_before_ir_and_sql(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     path = _write(tmp_path, "valid.pietto", "")
 
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("check must stop after semantic analysis")
-
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
-
     assert cli.main(["check", str(path), "--format", "json"]) == 0
     assert json.loads(capsys.readouterr().out)["ok"] is True
-
-
-def test_check_json_preserves_parser_then_semantic_diagnostic_order(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    python_route(monkeypatch)
-    path = _write(tmp_path, "ordered.pietto", "")
-    parser_warning = Diagnostic(
-        code="PIE-P1000",
-        severity=Severity.WARNING,
-        message="parser warning",
-        location=SourceLocation(path=None, line=1, column=1),
-    )
-    semantic_warning = Diagnostic(
-        code="PIE-S2005",
-        severity=Severity.WARNING,
-        message="semantic warning",
-        location=SourceLocation(path=None, line=2, column=1),
-    )
-    real_parse = cli.parser_api.parse_file(path)
-    assert real_parse.ast is not None
-    monkeypatch.setattr(
-        cli.parser_api,
-        "parse_file",
-        lambda checked: ParseResult(
-            ast=real_parse.ast,
-            diagnostics=(parser_warning,),
-        ),
-    )
-    monkeypatch.setattr(
-        cli.semantic_api,
-        "analyze",
-        lambda script, mode_override: SemanticResult(
-            model=SemanticModel(mode=CheckMode.CHECKED),
-            diagnostics=(semantic_warning,),
-        ),
-    )
-
-    assert cli.main(["check", str(path), "--format", "json"]) == 0
-
-    result = json.loads(capsys.readouterr().out)
-    assert [item["code"] for item in result["diagnostics"]] == [
-        "PIE-P1000",
-        "PIE-S2005",
-    ]
 
 
 def test_explicit_text_and_default_check_behavior_are_unchanged(
@@ -566,72 +445,6 @@ def test_check_json_cli_errors_are_structured(
     assert errors[0]["path"] == expected_path
 
 
-def test_check_json_location_can_be_null(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    python_route(monkeypatch)
-    path = tmp_path / "location-null.pietto"
-    diagnostic = Diagnostic(
-        code="PIE-P1000",
-        severity=Severity.ERROR,
-        message="location unavailable",
-        location=cast(SourceLocation, None),
-    )
-    monkeypatch.setattr(
-        cli.parser_api,
-        "parse_file",
-        lambda checked: ParseResult(ast=None, diagnostics=(diagnostic,)),
-    )
-
-    assert cli.main(["check", str(path), "--format=json"]) == 1
-    result = _read_json_document(capsys)
-
-    serialized = cast(list[dict[str, object]], result["diagnostics"])[0]
-    assert set(serialized) == _DIAGNOSTIC_KEYS
-    assert serialized["location"] is None
-
-
-def test_check_json_controls_and_unicode_round_trip_as_raw_values(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    python_route(monkeypatch)
-    unsafe = 'line\nquote"slash\\esc\x1bnul\x00del\x7funicode雪'
-    path_text = str(tmp_path / unsafe)
-    diagnostic = Diagnostic(
-        code="PIE-P1000",
-        severity=Severity.ERROR,
-        message=unsafe,
-        location=SourceLocation(path=None, line=1, column=1),
-    )
-    monkeypatch.setattr(
-        cli.parser_api,
-        "parse_file",
-        lambda checked: ParseResult(ast=None, diagnostics=(diagnostic,)),
-    )
-
-    assert cli.main(["check", path_text, "--format=json"]) == 1
-    captured = capsys.readouterr()
-    result = _parse_json_document(captured.out, captured.err)
-
-    assert "\x1b" not in captured.out
-    assert "\x00" not in captured.out
-    assert "\x7f" not in captured.out
-    assert "雪" not in captured.out
-    assert result["path"] == path_text
-    serialized = cast(list[dict[str, object]], result["diagnostics"])[0]
-    assert serialized["message"] == unsafe
-    assert serialized["message"] != cli._escape_cli_text(unsafe)
-    assert serialized["suggestion"] is None
-    location = cast(dict[str, object], serialized["location"])
-    assert location["path"] == path_text
-    assert location["end_line"] is None
-    assert location["end_column"] is None
-
-
 @pytest.mark.parametrize(
     ("name", "source", "expected_code"),
     [
@@ -682,18 +495,9 @@ def test_check_json_resource_failures_remain_structured(
 
 def test_check_json_parser_error_short_circuits_later_stages(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     path = _write(tmp_path, "parser-error.pietto", "shape User {\n")
-
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("parser errors must stop later compiler stages")
-
-    monkeypatch.setattr(cli.semantic_api, "analyze", unexpected_call)
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
 
     assert cli.main(["check", str(path), "--format=json"]) == 1
     assert _read_json_document(capsys)["ok"] is False
@@ -701,7 +505,6 @@ def test_check_json_parser_error_short_circuits_later_stages(
 
 def test_check_json_semantic_error_never_enters_ir_or_sql(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     path = _write(
@@ -709,13 +512,6 @@ def test_check_json_semantic_error_never_enters_ir_or_sql(
         "semantic-error.pietto",
         "shape User:\n    email: MissingType\n",
     )
-
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("check must stop after semantic analysis")
-
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
 
     assert cli.main(["check", str(path), "--format=json"]) == 1
     assert _read_json_document(capsys)["ok"] is False

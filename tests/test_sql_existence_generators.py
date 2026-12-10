@@ -4,16 +4,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 import pytest
 
-from pietto.ir import build_ir
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
-from pietto.sql.mysql import emit_mysql_sql
-from pietto.sql.postgres import emit_postgres_sql
-from pietto.sql.model import SqlResult
+import _pietto_cli_public as cli_public
 
 _PREFIX = """shape Row:
     id: Int
@@ -29,62 +25,81 @@ relationship Matches(left: Row, right: Other):
 """
 
 
-def _sql(body: str, warned: tuple[int, ...] = ()) -> SqlResult:
-    """`warned` holds the line of each PIE-S2385 that check reports."""
+def _sql(tmp_path: Path, body: str, warned: tuple[int, ...] = ()) -> Any:
+    """`pietto emit-sql --dialect postgres --format json` of the program; `warned`
+    holds the line of each PIE-S2385 that check reports, and the result keeps
+    the other diagnostics and the artifacts."""
 
-    parsed = parse_source(_PREFIX + body, path="any-sql.pietto")
-    assert parsed.diagnostics == () and parsed.ast is not None, parsed.diagnostics
-    semantic = analyze(parsed.ast)
-    assert [
-        (item.code, item.severity, item.location.line) for item in semantic.diagnostics
-    ] == [("PIE-S2385", Severity.WARNING, line) for line in warned], (
-        semantic.diagnostics
+    cli_public.source(tmp_path, _PREFIX + body, "any-sql.pietto")
+    run = cli_public.run(
+        "emit-sql",
+        "any-sql.pietto",
+        "--dialect",
+        "postgres",
+        "--format",
+        "json",
+        cwd=tmp_path,
     )
-    assert semantic.script is not None
-    lowered = build_ir(semantic.script, semantic.model)
-    assert lowered.diagnostics == () and lowered.ir is not None, lowered.diagnostics
-    return emit_postgres_sql(lowered.ir)
+    assert run.err == b""
+    result = run.json
+    warnings = [item for item in result["diagnostics"] if item["code"] == "PIE-S2385"]
+    assert [
+        (item["code"], item["severity"], item["location"]["line"]) for item in warnings
+    ] == [("PIE-S2385", "warning", line) for line in warned], result["diagnostics"]
+    result["diagnostics"] = [
+        item for item in result["diagnostics"] if item not in warnings
+    ]
+    return result
 
 
 @pytest.mark.parametrize("negative", (False, True))
 def test_any_tail_sql_preserves_true_only_nullable_body(
-    negative: bool,
+    negative: bool, tmp_path: Path
 ) -> None:
     predicate = (
         "not " if negative else ""
     ) + "any(Matches(rows, candidate) for candidate in others)"
     generated = _sql(
+        tmp_path,
         "query q:\n    from rows\n    where "
         + predicate
-        + "\n    select:\n        id = rows.id\n"
+        + "\n    select:\n        id = rows.id\n",
     )
-    assert generated.diagnostics == ()
-    text = generated.artifacts[0].sql
+    assert generated["diagnostics"] == []
+    text = generated["artifacts"][0]["sql"]
     assert "EXISTS (" in text
     assert "\nWHERE" in text
     assert '."active"' in text
     assert ("NOT" in text) is negative
 
 
-def test_any_before_right_join_is_placed_in_right_on_not_final_where() -> None:
-    result = _sql("""query q:
+def test_any_before_right_join_is_placed_in_right_on_not_final_where(
+    tmp_path: Path,
+) -> None:
+    result = _sql(
+        tmp_path,
+        """query q:
     from rows
     where any(Matches(rows, candidate) for candidate in others)
     let after = others
     right join after on rows.id == after.id
     select:
         id = after.id
-""")
-    assert result.diagnostics == ()
-    text = result.artifacts[0].sql
+""",
+    )
+    assert result["diagnostics"] == []
+    text = result["artifacts"][0]["sql"]
     right = text.index("RIGHT JOIN")
     exists = text.index("EXISTS (")
     assert right < exists
     assert "\nWHERE" not in text
 
 
-def test_any_before_full_join_retains_the_existing_backend_boundary() -> None:
+def test_any_before_full_join_retains_the_existing_backend_boundary(
+    tmp_path: Path,
+) -> None:
     result = _sql(
+        tmp_path,
         """query q:
     from rows
     where any(Matches(rows, candidate) for candidate in others)
@@ -95,60 +110,81 @@ def test_any_before_full_join_retains_the_existing_backend_boundary() -> None:
 """,
         (16,),
     )
-    assert result.artifacts == ()
-    assert [item.code for item in result.diagnostics] == ["PIE-B1000"]
-    assert "A SEMI or ANTI JOIN before FULL JOIN after" in result.diagnostics[0].message
+    assert result["artifacts"] == []
+    assert [item["code"] for item in result["diagnostics"]] == ["PIE-B1000"]
+    assert (
+        "A SEMI or ANTI JOIN before FULL JOIN after"
+        in result["diagnostics"][0]["message"]
+    )
 
 
-def test_any_tail_let_capture_renders_outer_value_not_local_same_named_field() -> None:
-    result = _sql("""query q:
+def test_any_tail_let_capture_renders_outer_value_not_local_same_named_field(
+    tmp_path: Path,
+) -> None:
+    result = _sql(
+        tmp_path,
+        """query q:
     from rows
     let threshold = rows.id
     where any(candidate.id > threshold for candidate in others)
     select:
         id = rows.id
-""")
-    assert result.diagnostics == ()
-    assert '."id" > "rows"."id"' in result.artifacts[0].sql
+""",
+    )
+    assert result["diagnostics"] == []
+    assert '."id" > "rows"."id"' in result["artifacts"][0]["sql"]
 
 
-def test_not_any_and_any_of_not_keep_distinct_sql_three_valued_meanings() -> None:
-    negative_any = _sql("""query q:
+def test_not_any_and_any_of_not_keep_distinct_sql_three_valued_meanings(
+    tmp_path: Path,
+) -> None:
+    negative_any = _sql(
+        tmp_path,
+        """query q:
     from rows
     where not any(Matches(rows, candidate) for candidate in others)
     select:
         id = rows.id
-""")
-    negative_body = _sql("""query q:
+""",
+    )
+    negative_body = _sql(
+        tmp_path,
+        """query q:
     from rows
     where any(not Matches(rows, candidate) for candidate in others)
     select:
         id = rows.id
-""")
-    assert negative_any.diagnostics == negative_body.diagnostics == ()
-    assert (
-        "NOT" in negative_any.artifacts[0].sql
-        and "EXISTS (" in negative_any.artifacts[0].sql
+""",
     )
-    assert "NOT EXISTS (" not in negative_body.artifacts[0].sql
-    assert "EXISTS (" in negative_body.artifacts[0].sql
-    assert "NOT " in negative_body.artifacts[0].sql
-    assert negative_any.artifacts != negative_body.artifacts
+    assert negative_any["diagnostics"] == negative_body["diagnostics"] == []
+    assert (
+        "NOT" in negative_any["artifacts"][0]["sql"]
+        and "EXISTS (" in negative_any["artifacts"][0]["sql"]
+    )
+    assert "NOT EXISTS (" not in negative_body["artifacts"][0]["sql"]
+    assert "EXISTS (" in negative_body["artifacts"][0]["sql"]
+    assert "NOT " in negative_body["artifacts"][0]["sql"]
+    assert negative_any["artifacts"] != negative_body["artifacts"]
 
 
-def test_any_select_and_tail_or_preserve_row_count_and_two_valued_truth() -> None:
+def test_any_select_and_tail_or_preserve_row_count_and_two_valued_truth(
+    tmp_path: Path,
+) -> None:
     import sqlite3
 
-    result = _sql("""query q:
+    result = _sql(
+        tmp_path,
+        """query q:
     from rows
     where rows.id == 1 or any(Matches(rows, candidate) for candidate in others)
     select:
         id = rows.id
         matched = any(Matches(rows, candidate) for candidate in others)
         absent = not any(Matches(rows, candidate) for candidate in others)
-""")
-    assert result.diagnostics == ()
-    sql = result.artifacts[0].sql
+""",
+    )
+    assert result["diagnostics"] == []
+    sql = result["artifacts"][0]["sql"]
     assert sql.count("EXISTS (") == 3
     with sqlite3.connect(":memory:") as database:
         database.execute("attach database ':memory:' as shop")
@@ -166,25 +202,34 @@ def test_any_select_and_tail_or_preserve_row_count_and_two_valued_truth() -> Non
         assert sorted(database.execute(sql).fetchall()) == [(1, 0, 1), (2, 1, 0)]
 
 
-def test_any_on_is_scalar_and_keeps_current_target_inside_join_scope() -> None:
-    result = _sql("""query q:
+def test_any_on_is_scalar_and_keeps_current_target_inside_join_scope(
+    tmp_path: Path,
+) -> None:
+    result = _sql(
+        tmp_path,
+        """query q:
     from rows
     let target = others
     left join target on any(candidate.id == target.id and candidate.id == rows.id for candidate in others)
     select:
         id = rows.id
-""")
-    assert result.diagnostics == ()
-    sql = result.artifacts[0].sql
+""",
+    )
+    assert result["diagnostics"] == []
+    sql = result["artifacts"][0]["sql"]
     assert sql.index("LEFT JOIN") < sql.index("EXISTS (")
     assert '"target"."id"' in sql and '"rows"."id"' in sql
     assert "\nWHERE" not in sql[: sql.index("EXISTS (")]
 
 
-def test_nested_any_let_capture_and_shadow_keep_exact_sql_aliases() -> None:
+def test_nested_any_let_capture_and_shadow_keep_exact_sql_aliases(
+    tmp_path: Path,
+) -> None:
     import sqlite3
 
-    result = _sql("""query q:
+    result = _sql(
+        tmp_path,
+        """query q:
     let base = rows
     from base
     let floor = base.id + 1
@@ -192,9 +237,10 @@ def test_nested_any_let_capture_and_shadow_keep_exact_sql_aliases() -> None:
         id = base.id
         matched = any(any(nested_row.id == parent_row.id and nested_row.threshold >= floor for nested_row in others) for parent_row in others)
         shadowed = any(base.threshold >= floor for base in others)
-""")
-    assert result.diagnostics == ()
-    sql = result.artifacts[0].sql
+""",
+    )
+    assert result["diagnostics"] == []
+    sql = result["artifacts"][0]["sql"]
     assert 'AS "base"' in sql and '"base"."id"' in sql
     with sqlite3.connect(":memory:") as database:
         database.execute("attach database ':memory:' as shop")
@@ -209,18 +255,23 @@ def test_nested_any_let_capture_and_shadow_keep_exact_sql_aliases() -> None:
         assert sorted(database.execute(sql).fetchall()) == [(1, 1, 1), (4, 0, 0)]
 
 
-def test_any_unknown_predicate_and_not_any_have_distinct_sql_truth() -> None:
+def test_any_unknown_predicate_and_not_any_have_distinct_sql_truth(
+    tmp_path: Path,
+) -> None:
     import sqlite3
 
-    result = _sql("""query q:
+    result = _sql(
+        tmp_path,
+        """query q:
     from rows
     select:
         unknown_value = any(candidate.active for candidate in others)
         absent = not any(candidate.active for candidate in others)
         negated_body = any(not candidate.active for candidate in others)
         literal_unknown = any(None for candidate in others)
-""")
-    assert result.diagnostics == ()
+""",
+    )
+    assert result["diagnostics"] == []
     with sqlite3.connect(":memory:") as database:
         database.execute("attach database ':memory:' as shop")
         database.execute("create table shop.rows(id integer, active boolean)")
@@ -229,11 +280,17 @@ def test_any_unknown_predicate_and_not_any_have_distinct_sql_truth() -> None:
         )
         database.execute("insert into shop.rows values (1, NULL)")
         database.execute("insert into shop.others values (1, NULL, 0)")
-        assert database.execute(result.artifacts[0].sql).fetchall() == [(0, 1, 0, 0)]
+        assert database.execute(result["artifacts"][0]["sql"]).fetchall() == [
+            (0, 1, 0, 0)
+        ]
 
 
-def test_any_derived_iterator_cte_dependency_is_emitted_before_reader() -> None:
-    result = _sql("""query q:
+def test_any_derived_iterator_cte_dependency_is_emitted_before_reader(
+    tmp_path: Path,
+) -> None:
+    result = _sql(
+        tmp_path,
+        """query q:
     from rows
     select:
         matched = any(candidate.id == rows.id for candidate in later)
@@ -241,22 +298,26 @@ table later:
     from others
     select:
         id = others.id
-""")
-    assert result.diagnostics == ()
-    sql = result.artifacts[0].sql
+""",
+    )
+    assert result["diagnostics"] == []
+    sql = result["artifacts"][0]["sql"]
     assert '"later" AS (' in sql and 'FROM "later" AS' in sql
 
 
-def test_scalar_wrapper_duplicates_each_any_sql_occurrence() -> None:
-    result = _sql("""def Twice(value: Bool) -> Bool | None:
+def test_scalar_wrapper_duplicates_each_any_sql_occurrence(tmp_path: Path) -> None:
+    result = _sql(
+        tmp_path,
+        """def Twice(value: Bool) -> Bool | None:
     return value and value
 query q:
     from rows
     select:
         duplicated = Twice(any(Matches(rows, candidate) for candidate in others))
-""")
-    assert result.diagnostics == ()
-    assert result.artifacts[0].sql.count("EXISTS (") == 2
+""",
+    )
+    assert result["diagnostics"] == []
+    assert result["artifacts"][0]["sql"].count("EXISTS (") == 2
 
 
 _LATER = """table later:
@@ -365,22 +426,23 @@ def test_any_dependency_cte_never_hides_a_table_read_without_a_schema(
     body: str,
     refused: tuple[tuple[str, int, str, str], ...],
     emitted: tuple[str, ...],
+    tmp_path: Path,
 ) -> None:
-    result = _sql(body, tuple(line for _name, line, _cte, _table in refused))
+    result = _sql(tmp_path, body, tuple(line for _name, line, _cte, _table in refused))
     assert [
         (
-            item.code,
-            item.message,
-            item.location.path,
-            item.location.line,
-            item.location.column,
+            item["code"],
+            item["message"],
+            item["location"]["path"],
+            item["location"]["line"],
+            item["location"]["column"],
         )
-        for item in result.diagnostics
+        for item in result["diagnostics"]
     ] == [
         ("PIE-B1000", _hiding(name, cte, table), "any-sql.pietto", line, 1)
         for name, line, cte, table in refused
     ]
-    assert tuple(artifact.name for artifact in result.artifacts) == emitted
+    assert tuple(artifact["name"] for artifact in result["artifacts"]) == emitted
 
 
 # The CTE's own body and a table named with its schema still read the table.
@@ -434,27 +496,31 @@ FROM "shop"."later" AS "shadowed"''',
         ),
     ),
 )
-def test_any_dependency_cte_keeps_reads_it_cannot_hide(body: str, sql: str) -> None:
-    result = _sql(body)
-    assert result.diagnostics == ()
-    assert [artifact.name for artifact in result.artifacts] == ["later", "q"]
-    assert result.artifacts[1].sql == sql
+def test_any_dependency_cte_keeps_reads_it_cannot_hide(
+    body: str, sql: str, tmp_path: Path
+) -> None:
+    result = _sql(tmp_path, body)
+    assert result["diagnostics"] == []
+    assert [artifact["name"] for artifact in result["artifacts"]] == ["later", "q"]
+    assert result["artifacts"][1]["sql"] == sql
 
 
-def test_an_any_chain_operand_emits_the_exists_of_each_comparison() -> None:
+def test_an_any_chain_operand_emits_the_exists_of_each_comparison(
+    tmp_path: Path,
+) -> None:
     """``a == any(...) == c`` reads its inner ANY in both comparisons, each its
     own occurrence, so it emits the SQL of the comparisons written out."""
     test = "any(Matches(rows, candidate) for candidate in others)"
     chain, written = (
-        _sql(f"query q:\n    from rows\n    select:\n        x = {value}\n")
+        _sql(tmp_path, f"query q:\n    from rows\n    select:\n        x = {value}\n")
         for value in (
             f"False == {test} == True",
             f"False == {test} and {test} == True",
         )
     )
-    assert chain.diagnostics == written.diagnostics == ()
-    assert chain.artifacts[0].sql == written.artifacts[0].sql
-    assert chain.artifacts[0].sql.count("EXISTS (") == 2
+    assert chain["diagnostics"] == written["diagnostics"] == []
+    assert chain["artifacts"][0]["sql"] == written["artifacts"][0]["sql"]
+    assert chain["artifacts"][0]["sql"].count("EXISTS (") == 2
 
 
 _SOURCES = (
@@ -509,27 +575,23 @@ _GENERATORS = {
 @pytest.mark.parametrize("spelling", (str, str.upper, str.title))
 @pytest.mark.parametrize("generated", tuple(_GENERATORS))
 def test_no_generated_name_equals_a_user_name_in_any_case(
-    generated: str, spelling: Callable[[str], str], dialect: str
+    generated: str, spelling: Callable[[str], str], dialect: str, tmp_path: Path
 ) -> None:
     """MySQL compares aliases and column names without case, so a name Pietto
     generates that a user name spells in another case would capture it."""
 
     user = spelling(generated)
     program, own = _GENERATORS[generated]
-    parsed = parse_source(
-        (_SOURCES + program).format(u=user, d=dialect), path="generated-names.pietto"
-    )
-    assert parsed.diagnostics == () and parsed.ast is not None, parsed.diagnostics
-    semantic = analyze(parsed.ast)
-    assert semantic.diagnostics == () and semantic.script is not None
-    lowered = build_ir(semantic.script, semantic.model)
-    assert lowered.diagnostics == () and lowered.ir is not None, lowered.diagnostics
-    if dialect == "postgres":
-        result, quote = emit_postgres_sql(lowered.ir), '"'
-    else:
-        result, quote = emit_mysql_sql(lowered.ir), "`"
-    assert result.diagnostics == (), result.diagnostics
-    sql = result.artifacts[-1].sql
+    result = cli_public.emit_sql(
+        tmp_path,
+        (_SOURCES + program).format(u=user, d=dialect),
+        dialect,
+        "--format",
+        "json",
+    ).json
+    quote = '"' if dialect == "postgres" else "`"
+    assert (result["ok"], result["diagnostics"]) == (True, []), result
+    sql = result["artifacts"][-1]["sql"]
     names = set(re.findall(f"{quote}([^{quote}]+){quote}", sql)) - {user}
     assert any(re.fullmatch(own, name) for name in names), sql
     assert not any(
@@ -562,26 +624,22 @@ query self_any_ungrouped:
 
 
 @pytest.mark.parametrize(
-    ("target", "emit", "quote"),
-    [("postgres", emit_postgres_sql, '"'), ("mysql", emit_mysql_sql, "`")],
+    ("target", "quote"),
+    [("postgres", '"'), ("mysql", "`")],
 )
 def test_relation_any_sql_is_unchanged_beside_generator_calls(
-    target: str, emit: Callable[..., SqlResult], quote: str
+    target: str, quote: str, tmp_path: Path
 ) -> None:
     """`for o in orders` in `any(...)` is still the whole relation, with the
     bytes of the Gate 0 probe that preceded the generator grammar."""
 
-    parsed = parse_source(_RELATION_ANY.format(target=target))
-    assert parsed.ast is not None
-    semantic = analyze(parsed.ast)
-    assert semantic.diagnostics == () and semantic.script is not None
-    lowered = build_ir(semantic.script, semantic.model)
-    assert lowered.ir is not None
-    result = emit(lowered.ir)
+    result = cli_public.emit_sql(
+        tmp_path, _RELATION_ANY.format(target=target), target, "--format", "json"
+    ).json
 
     q = quote
-    assert result.diagnostics == ()
-    assert [artifact.sql for artifact in result.artifacts] == [
+    assert (result["ok"], result["diagnostics"]) == (True, [])
+    assert [artifact["sql"] for artifact in result["artifacts"]] == [
         f"SELECT\n    {q}id{q} AS {q}id{q}\nFROM {q}shop{q}.{q}customers{q} AS "
         f"{q}customers{q}\nWHERE EXISTS (SELECT 1 FROM {q}shop{q}.{q}orders{q} AS "
         f"{q}_pietto_value_1{q} WHERE {q}_pietto_value_1{q}.{q}customer_id{q} = "

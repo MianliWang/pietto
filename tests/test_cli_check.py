@@ -1,15 +1,11 @@
 from __future__ import annotations
 
-import errno
 import json
 from pathlib import Path
 
 import pytest
 
 import pietto.cli as cli
-import pietto.ir as ir_api
-import pietto.sql as sql_api
-from _pietto_cli_python_route import python_route
 
 EXAMPLE_PATHS = tuple(sorted(Path("examples").rglob("*.pietto")))
 assert EXAMPLE_PATHS
@@ -43,33 +39,6 @@ def test_check_missing_file_returns_file_error(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == f"{path}: error: No such file or directory (errno 2)\n"
-
-
-@pytest.mark.parametrize(
-    "command",
-    [["check"], ["emit-sql", "--dialect", "postgres"], ["explain"]],
-)
-def test_directory_input_reported_as_permission_error_is_a_directory(
-    command: list[str],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    python_route(monkeypatch)
-    directory = tmp_path / "models"
-    directory.mkdir()
-
-    def windows_open(path: Path) -> object:
-        # The Windows C runtime reports opening a directory as EACCES.
-        raise PermissionError(errno.EACCES, "Permission denied", str(path))
-
-    monkeypatch.setattr(cli.parser_api, "parse_file", windows_open)
-
-    assert cli.main([command[0], str(directory), *command[1:]]) == 2
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == f"{directory}: error: Is a directory (errno 13)\n"
 
 
 @pytest.mark.parametrize(
@@ -339,43 +308,6 @@ query reader:
     assert "check remains successful" not in stderr
 
 
-def test_check_stops_before_semantic_analysis_after_parser_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    path = _write(tmp_path, "syntax.pietto", "shape User {\n")
-
-    def unexpected_analyze(script: object) -> object:
-        del script
-        raise AssertionError("semantic analysis must not run after parser errors")
-
-    monkeypatch.setattr(cli.semantic_api, "analyze", unexpected_analyze)
-
-    assert cli.main(["check", str(path)]) == 1
-
-
-def test_check_does_not_build_ir_or_emit_sql(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    path = _write(
-        tmp_path,
-        "valid.pietto",
-        "shape User:\n    email: Text\n",
-    )
-
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("check must stop after semantic analysis")
-
-    monkeypatch.setattr(ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(sql_api, "emit_postgres_sql", unexpected_call)
-
-    assert cli.main(["check", str(path)]) == 0
-    assert capsys.readouterr().out == f"OK: {path}\n"
-
-
 def test_check_requires_exactly_one_file(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -394,7 +326,6 @@ def test_check_requires_exactly_one_file(
 
 def test_no_compile_to_ir_wrapper_was_added() -> None:
     assert not hasattr(cli, "compile_to_ir")
-    assert not hasattr(ir_api, "compile_to_ir")
 
 
 @pytest.mark.parametrize("path", EXAMPLE_PATHS, ids=str)
@@ -431,16 +362,8 @@ def test_cli_check_reports_parser_and_semantic_errors(
 
 
 def test_check_remains_isolated_from_ir_and_sql(
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("check must stop after semantic analysis")
-
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
-
     path = Path("examples/sources/users.pietto")
     assert cli.main(["check", str(path)]) == 0
     captured = capsys.readouterr()

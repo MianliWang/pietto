@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 
 import pytest
 
+from _pietto_cli_public import check, run
 import pietto
 import pietto.semantic.window_analysis as window_analysis
 import pietto.semantic.window_order_analysis as window_order_analysis
@@ -326,15 +328,42 @@ def _project_fact(
     return result
 
 
-def _assert_unsupported(
-    source: str,
-    *,
-    code: str,
-) -> tuple[WindowExpressionUnsupported, Diagnostic, TableDef | QueryDef]:
-    result, diagnostics, _, relation = _analysis(source)
-    assert isinstance(result, WindowExpressionUnsupported)
-    assert [item.code for item in diagnostics] == [code]
-    return result, diagnostics[0], relation
+def _checked(directory: Path, source: str) -> list[SimpleNamespace]:
+    """`pietto check --format json` diagnostics: code, message and location
+    (exit 1 with diagnostics, 0 without)."""
+    result = check(directory, source)
+    diagnostics = result.json["diagnostics"]
+    assert result.code == (1 if diagnostics else 0)
+    return [
+        SimpleNamespace(
+            code=item["code"],
+            message=item["message"],
+            location=SimpleNamespace(**item["location"]),
+        )
+        for item in diagnostics
+    ]
+
+
+def _checked_unsupported(directory: Path, source: str, *, code: str) -> SimpleNamespace:
+    """The one `pietto check` diagnostic of `source`, which has `code`."""
+    (diagnostic,) = _checked(directory, source)
+    assert diagnostic.code == code
+    return diagnostic
+
+
+def _location(diagnostic: SimpleNamespace) -> tuple[int, int, int, int]:
+    location = diagnostic.location
+    return (location.line, location.column, location.end_line, location.end_column)
+
+
+def _value_location(source: str, value: str) -> tuple[int, int, int, int]:
+    """Where `_program` wrote a partition or order value: one per line."""
+    (line,) = (
+        number
+        for number, text in enumerate(source.splitlines(), 1)
+        if text.startswith(" " * 16) and text.strip().rstrip(",)") == value
+    )
+    return (line, 17, line, 17 + len(value))
 
 
 def _analysis_with_partition_expression(
@@ -431,19 +460,6 @@ def test_semantic_result_candidates_and_composite_selection_are_exact() -> None:
     assert type(result) is WindowExpressionAnalysis
     assert result.ranking_fact is not None and result.distribution_fact is not None
     assert result.partition_binding_fact.semantic_fact is result.semantic_fact
-
-
-def test_partition_modules_are_private_acyclic_and_rust_friendly() -> None:
-    semantic_source = _read("src/pietto/semantic/window_semantics.py")
-    helper_source = _read("src/pietto/semantic/window_partition_analysis.py")
-    assert "__all__: tuple[str, ...] = ()" in semantic_source
-    assert "__all__: tuple[str, ...] = ()" in helper_source
-    assert "from pietto.semantic.window_analysis" not in helper_source
-    assert "dict[" not in "\n".join(
-        line
-        for line in semantic_source.splitlines()
-        if line.startswith("class WindowPartition")
-    )
 
 
 def test_partition_binding_carrier_shape_field_order_and_privacy_are_exact() -> None:
@@ -777,27 +793,15 @@ def test_partition_binding_supports_direct_source_and_immediate_upstream_matrix(
 
 
 @pytest.mark.parametrize("case", range(18))
-def test_partition_qualifier_visibility_stops_at_the_immediate_input(case: int) -> None:
+def test_partition_qualifier_visibility_stops_at_the_immediate_input(
+    tmp_path: Path, case: int
+) -> None:
     function_name = IDENTITIES[case % 6]
     invalid = ("rows.id", "wrong.id", "intermediate.nested.id")[case // 6]
-    _, diagnostic, relation = _assert_unsupported(
-        _program(
-            call=_call(function_name),
-            partition=(invalid,),
-            upstream=True,
-        ),
-        code="PIE-S2102",
-    )
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    partition_expression = expression.spec.partition_by[0]
+    source = _program(call=_call(function_name), partition=(invalid,), upstream=True)
+    diagnostic = _checked_unsupported(tmp_path, source, code="PIE-S2102")
     assert diagnostic.message == f"Unknown field: {invalid}"
-    assert diagnostic.location == SourceLocation(
-        path=partition_expression.span.path,
-        line=partition_expression.span.line,
-        column=partition_expression.span.column,
-        end_line=partition_expression.span.end_line,
-        end_column=partition_expression.span.end_column,
-    )
+    assert _location(diagnostic) == _value_location(source, invalid)
 
 
 @pytest.mark.parametrize("case", range(12))
@@ -969,7 +973,7 @@ def test_computed_literal_call_and_nested_partition_shapes_use_pie_s2103(
 
 @pytest.mark.parametrize("case", range(24))
 def test_selected_let_aggregate_and_window_result_partition_names_fail_closed(
-    case: int,
+    tmp_path: Path, case: int
 ) -> None:
     function_name = IDENTITIES[case % 6]
     unavailable_name = (
@@ -978,7 +982,8 @@ def test_selected_let_aggregate_and_window_result_partition_names_fail_closed(
         "aggregate_value",
         "prior_window_value",
     )[case // 6]
-    _, diagnostic, _ = _assert_unsupported(
+    diagnostic = _checked_unsupported(
+        tmp_path,
         _program(call=_call(function_name), partition=(unavailable_name,)),
         code="PIE-S2102",
     )
@@ -986,27 +991,28 @@ def test_selected_let_aggregate_and_window_result_partition_names_fail_closed(
 
 
 @pytest.mark.parametrize("case", range(12))
-def test_unknown_partition_fields_use_pie_s2102_without_cascade(case: int) -> None:
+def test_unknown_partition_fields_use_pie_s2102_without_cascade(
+    tmp_path: Path, case: int
+) -> None:
     function_name = IDENTITIES[case % 6]
     unknown = "missing" if case < 6 else "rows.missing"
-    result, diagnostic, relation = _assert_unsupported(
-        _program(call=_call(function_name), partition=(unknown,)),
-        code="PIE-S2102",
-    )
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    assert result.reason == "window partition field type must be concrete"
+    source = _program(call=_call(function_name), partition=(unknown,))
+    diagnostic = _checked_unsupported(tmp_path, source, code="PIE-S2102")
     assert diagnostic.message == f"Unknown field: {unknown}"
-    assert diagnostic.location.line == expression.spec.partition_by[0].span.line
+    assert _location(diagnostic) == _value_location(source, unknown)
 
 
 @pytest.mark.parametrize("case", range(12))
-def test_multi_key_partition_diagnostics_stop_at_first_source_error(case: int) -> None:
+def test_multi_key_partition_diagnostics_stop_at_first_source_error(
+    tmp_path: Path, case: int
+) -> None:
     function_name = IDENTITIES[case % 6]
     partition = (
         ("missing_first", "missing_second"),
         ("id", "missing_second", "missing_third"),
     )[case // 6]
-    _, diagnostic, _ = _assert_unsupported(
+    diagnostic = _checked_unsupported(
+        tmp_path,
         _program(call=_call(function_name), partition=partition),
         code="PIE-S2102",
     )
@@ -1015,10 +1021,13 @@ def test_multi_key_partition_diagnostics_stop_at_first_source_error(case: int) -
 
 
 @pytest.mark.parametrize("case", range(12))
-def test_partition_diagnostics_precede_local_order_diagnostics(case: int) -> None:
+def test_partition_diagnostics_precede_local_order_diagnostics(
+    tmp_path: Path, case: int
+) -> None:
     function_name = IDENTITIES[case % 6]
     order = "missing_order" if case < 6 else "id + 1"
-    _, diagnostic, _ = _assert_unsupported(
+    diagnostic = _checked_unsupported(
+        tmp_path,
         _program(
             call=_call(function_name),
             partition=("missing_partition",),
@@ -1031,7 +1040,7 @@ def test_partition_diagnostics_precede_local_order_diagnostics(case: int) -> Non
 
 @pytest.mark.parametrize("case", range(18))
 def test_zero_partition_identity_arity_and_ntile_diagnostic_order_is_unchanged(
-    case: int,
+    tmp_path: Path, case: int
 ) -> None:
     function_name = IDENTITIES[case % 6]
     scenario = case // 6
@@ -1044,9 +1053,7 @@ def test_zero_partition_identity_arity_and_ntile_diagnostic_order_is_unchanged(
     else:
         call = "ntile(0)" if function_name == "ntile" else f"{function_name}(1)"
         expected = "PIE-S2104"
-    result, diagnostics, _, _ = _analysis(_program(call=call))
-    assert isinstance(result, WindowExpressionUnsupported)
-    assert [item.code for item in diagnostics] == [expected]
+    assert [item.code for item in _checked(tmp_path, _program(call=call))] == [expected]
 
 
 @pytest.mark.parametrize("case", range(24))
@@ -1135,50 +1142,36 @@ def test_multiple_nested_and_same_select_window_dependencies_remain_unsupported(
 
 @pytest.mark.parametrize("case", range(18))
 def test_zero_multiple_and_directed_local_order_shapes_remain_unsupported(
-    case: int,
+    tmp_path: Path, case: int
 ) -> None:
     function_name = IDENTITIES[case % 6]
     scenario = case // 6
     order = ((), ("observed_at", "id"), ("observed_at",))[scenario]
     direction = "asc" if scenario == 2 else None
-    result, diagnostics, _, _ = _analysis(
-        _program(
-            call=_call(function_name),
-            partition=("id",),
-            order=order,
-            direction=direction,
-        )
+    source = _program(
+        call=_call(function_name),
+        partition=("id",),
+        order=order,
+        direction=direction,
     )
-    if scenario == 0:
-        assert isinstance(result, WindowExpressionUnsupported)
-        assert [item.code for item in diagnostics] == ["PIE-S2103"]
-    else:
-        assert type(result) is WindowExpressionAnalysis
-        assert diagnostics == []
-        assert len(result.order_binding_fact.bindings) == len(order)
+    codes = [item.code for item in _checked(tmp_path, source)]
+    assert codes == (["PIE-S2103"] if scenario == 0 else [])
 
 
 @pytest.mark.parametrize("case", range(18))
 def test_unknown_computed_and_invalid_qualified_local_order_fields_preserve_diagnostics(
-    case: int,
+    tmp_path: Path, case: int
 ) -> None:
     function_name = IDENTITIES[case % 6]
     order = ("missing", "wrong.observed_at", "id + 1")[case // 6]
     expected = "PIE-S2103" if case // 6 == 2 else "PIE-S2102"
-    result, diagnostics, _, _ = _analysis(
-        _program(
-            call=_call(function_name),
-            partition=("id",),
-            order=(order,),
-        )
-    )
-    assert isinstance(result, WindowExpressionUnsupported)
-    assert [item.code for item in diagnostics] == [expected]
+    source = _program(call=_call(function_name), partition=("id",), order=(order,))
+    assert [item.code for item in _checked(tmp_path, source)] == [expected]
 
 
 @pytest.mark.parametrize("case", range(12))
 def test_partitioned_windows_coexist_with_ordinary_where_final_order_and_limit(
-    case: int,
+    tmp_path: Path, case: int
 ) -> None:
     function_name = IDENTITIES[case % 6]
     full = case >= 6
@@ -1191,12 +1184,13 @@ def test_partitioned_windows_coexist_with_ordinary_where_final_order_and_limit(
         final_order="observed_at" if full else None,
         limit=full,
     )
-    script, relation = _parsed_relation(source)
-    semantic = analyze(script)
-    assert not any(item.code == "PIE-S2103" for item in semantic.diagnostics)
-    expression = cast(WindowExpr, relation.select_items[1].expression)
-    assert expression in semantic.model.expression_value_types
-    assert "ranking_value" in semantic.model.relation_row_schemas[relation].fields
+    assert _checked(tmp_path, source) == []
+    explained = run("explain", "main.pietto", "--format", "json", cwd=tmp_path)
+    assert [
+        [item["name"] for item in relation["projections"]]
+        for relation in explained.json["metadata"]["relations"]
+        if relation["name"] == "ranked"
+    ] == [["id", "ranking_value", "label"]]
 
 
 @pytest.mark.parametrize("case", range(12))

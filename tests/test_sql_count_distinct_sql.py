@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import importlib.util
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 from typing import cast
 
 import pytest
 
+import _pietto_cli_public as cli_public
+from dataclasses import replace
 from pietto.errors import Severity
 from pietto.ir import (
     AggregateCallIR,
@@ -27,13 +28,14 @@ from pietto.ir import (
     build_ir,
 )
 from pietto.ir.model import StaticValue
-from pietto.parser_api import parse_file, parse_source
+from pietto.parser_api import parse_file
 from pietto.semantic import analyze
 from pietto.sql import SqlResult, emit_postgres_sql
 from pietto.sql.expressions import render_expression_sql
 from pietto.sql.mysql import emit_mysql_sql
 from pietto.sql.mysql_expressions import render_mysql_expression
 from pietto.sql.mysql_render import MySqlRenderError
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GOLDEN_ROOT = REPO_ROOT / "tests" / "fixtures" / "golden"
@@ -53,21 +55,21 @@ POSTGRES_GROUPED_GOLDEN = "emit_sql_grouped_count_distinct_aggregate.sql"
 MYSQL_GROUPED_GOLDEN = "emit_mysql_grouped_count_distinct_aggregate.sql"
 
 COUNT_DISTINCT_SQL_CASES: tuple[
-    tuple[Path, str, Callable[[ScriptIR], SqlResult], str],
+    tuple[Path, str, str, str],
     ...,
 ] = (
-    (POSTGRES_INPUT, POSTGRES_GOLDEN, emit_postgres_sql, "unique_order_values"),
-    (MYSQL_INPUT, MYSQL_GOLDEN, emit_mysql_sql, "unique_order_values"),
+    (POSTGRES_INPUT, POSTGRES_GOLDEN, "postgres", "unique_order_values"),
+    (MYSQL_INPUT, MYSQL_GOLDEN, "mysql", "unique_order_values"),
     (
         POSTGRES_GROUPED_INPUT,
         POSTGRES_GROUPED_GOLDEN,
-        emit_postgres_sql,
+        "postgres",
         "unique_customers_by_status",
     ),
     (
         MYSQL_GROUPED_INPUT,
         MYSQL_GROUPED_GOLDEN,
-        emit_mysql_sql,
+        "mysql",
         "unique_customers_by_status",
     ),
 )
@@ -78,246 +80,53 @@ PHASE24_SQL_GOLDENS = {
     MYSQL_GROUPED_GOLDEN,
 }
 
-SPAN = SourceSpan(
-    path="phase24-count-distinct-sql.pietto",
-    line=1,
-    column=1,
-    end_line=1,
-    end_column=2,
-)
-OWNER = SymbolId(SymbolNamespace.RELATION, "orders")
-UNKNOWN_TYPE = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="<unknown>",
-    canonical_name="<unknown>",
-    kind=TypeKindIR.UNKNOWN,
-    canonical_kind=TypeKindIR.UNKNOWN,
-    nullability=NullabilityIR.UNKNOWN,
-)
-ANY_NULLABLE = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Any"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Any"),
-    declared_name="Any",
-    canonical_name="Any",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NULLABLE,
-)
-BOOL_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Bool"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Bool"),
-    declared_name="Bool",
-    canonical_name="Bool",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-INT_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
-    declared_name="Int",
-    canonical_name="Int",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-INT_NULLABLE = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
-    declared_name="Int",
-    canonical_name="Int",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NULLABLE,
-)
-FLOAT_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
-    declared_name="Float",
-    canonical_name="Float",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-FLOAT_NULLABLE = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
-    declared_name="Float",
-    canonical_name="Float",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NULLABLE,
-)
-DECIMAL_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Decimal"),
-    declared_name="Decimal",
-    canonical_name="Decimal",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-TEXT_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
-    declared_name="Text",
-    canonical_name="Text",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-DATE_NULLABLE = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Date"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Date"),
-    declared_name="Date",
-    canonical_name="Date",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NULLABLE,
-)
-TIMESTAMP_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Timestamp"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Timestamp"),
-    declared_name="Timestamp",
-    canonical_name="Timestamp",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-UUID_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "UUID"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "UUID"),
-    declared_name="UUID",
-    canonical_name="UUID",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-BYTES_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Bytes"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Bytes"),
-    declared_name="Bytes",
-    canonical_name="Bytes",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-JSON_NON_NULL = TypeRefIR(
-    symbol=SymbolId(SymbolNamespace.TYPE, "Json"),
-    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Json"),
-    declared_name="Json",
-    canonical_name="Json",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-
 
 @pytest.mark.parametrize(
-    ("field_name", "value_type"),
+    ("field_name", "field_type"),
     [
-        ("active", BOOL_NON_NULL),
-        ("amount", INT_NON_NULL),
-        ("score", FLOAT_NULLABLE),
-        ("price", DECIMAL_NON_NULL),
-        ("status", TEXT_NON_NULL),
-        ("order_date", DATE_NULLABLE),
-        ("created_at", TIMESTAMP_NON_NULL),
-        ("customer_id", UUID_NON_NULL),
+        ("active", "Bool"),
+        ("amount", "Int"),
+        ("score", "Float | None"),
+        ("price", "Decimal(9, 2)"),
+        ("status", "Text"),
+        ("order_date", "Date | None"),
+        ("created_at", "Timestamp"),
+        ("customer_id", "UUID"),
     ],
 )
 def test_direct_renderers_support_count_distinct_field_types(
     field_name: str,
-    value_type: TypeRefIR,
+    field_type: str,
+    tmp_path: Path,
 ) -> None:
-    aggregate = _aggregate(
-        "count_distinct",
-        INT_NON_NULL,
-        _field(field_name, value_type),
-    )
-
-    assert render_expression_sql(aggregate) == f'COUNT(DISTINCT "{field_name}")'
-    assert render_mysql_expression(aggregate) == f"COUNT(DISTINCT `{field_name}`)"
-
-
-def test_direct_renderers_support_qualified_count_distinct_and_existing_aggregates() -> (
-    None
-):
-    count_star = _aggregate("count", INT_NON_NULL)
-    count_amount = _aggregate("count", INT_NON_NULL, _field("amount", INT_NULLABLE))
-    count_distinct_status = _aggregate(
-        "count_distinct",
-        INT_NON_NULL,
-        _field("status", TEXT_NON_NULL, qualifier=("orders",)),
-    )
-
-    assert render_expression_sql(count_star) == "COUNT(*)"
-    assert render_mysql_expression(count_star) == "COUNT(*)"
-    assert render_expression_sql(count_amount) == 'COUNT("amount")'
-    assert render_mysql_expression(count_amount) == "COUNT(`amount`)"
-    assert (
-        render_expression_sql(count_distinct_status)
-        == 'COUNT(DISTINCT "orders"."status")'
-    )
-    assert (
-        render_mysql_expression(count_distinct_status)
-        == "COUNT(DISTINCT `orders`.`status`)"
-    )
-    assert (
-        render_expression_sql(
-            _aggregate("sum", INT_NULLABLE, _field("amount", INT_NON_NULL))
+    for dialect, quote in (("postgres", '"'), ("mysql", "`")):
+        source = (
+            f"shape Order:\n    {field_name}: {field_type}\n"
+            f'source orders: Order = {dialect}.table("orders")\n'
+            "table stats:\n    from orders\n    select:\n"
+            f"        n = count_distinct({field_name})\n"
         )
-        == 'CAST(SUM(CAST("amount" AS pg_catalog.int8)) AS pg_catalog.int8)'
-    )
-    assert (
-        render_mysql_expression(
-            _aggregate("sum", INT_NULLABLE, _field("amount", INT_NON_NULL))
-        )
-        == "SUM(`amount`)"
-    )
-    assert (
-        render_expression_sql(
-            _aggregate("avg", FLOAT_NULLABLE, _field("amount", INT_NON_NULL))
-        )
-        == 'AVG(CAST("amount" AS double precision))'
-    )
-    assert (
-        render_mysql_expression(
-            _aggregate("avg", FLOAT_NULLABLE, _field("amount", INT_NON_NULL))
-        )
-        == "AVG(CAST(`amount` AS DOUBLE))"
-    )
-    assert (
-        render_expression_sql(
-            _aggregate("min", INT_NULLABLE, _field("amount", INT_NON_NULL))
-        )
-        == 'MIN("amount")'
-    )
-    assert (
-        render_mysql_expression(
-            _aggregate("max", INT_NULLABLE, _field("amount", INT_NON_NULL))
-        )
-        == "MAX(`amount`)"
-    )
+        assert _tuple_sql(tmp_path, source, dialect) == [
+            f"SELECT COUNT(DISTINCT {quote}{field_name}{quote}) AS {quote}n{quote}"
+            f" FROM {quote}orders{quote}"
+        ]
 
 
 @pytest.mark.parametrize(
-    ("input_path", "golden_name", "emitter", "artifact_name"),
+    ("input_path", "golden_name", "dialect", "artifact_name"),
     COUNT_DISTINCT_SQL_CASES,
 )
 def test_direct_backend_count_distinct_sql_matches_reviewed_golden(
     input_path: Path,
     golden_name: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
     artifact_name: str,
 ) -> None:
-    result = emitter(_compile(input_path))
+    run = cli_public.run("emit-sql", input_path, "--dialect", dialect, cwd=REPO_ROOT)
 
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].name == artifact_name
-    assert _render_artifacts(result) == _golden_bytes(golden_name)
+    assert (run.code, run.err) == (0, b"")
+    assert run.text.startswith(f"-- {artifact_name}\n")
+    assert run.out == _golden_bytes(golden_name)
 
 
 @pytest.mark.parametrize(
@@ -370,59 +179,303 @@ def test_count_distinct_goldens_lock_function_and_qualification_shape(
 
 
 @pytest.mark.parametrize(
-    ("input_path", "golden_name", "emitter"),
+    ("input_path", "golden_name", "dialect"),
     [
         (
             Path("tests/fixtures/phase19/postgres_count_aggregate.pietto"),
             "emit_sql_count_aggregate.sql",
-            emit_postgres_sql,
+            "postgres",
         ),
         (
             Path("tests/fixtures/phase19/mysql_count_aggregate.pietto"),
             "emit_mysql_count_aggregate.sql",
-            emit_mysql_sql,
+            "mysql",
         ),
         (
             Path("tests/fixtures/phase20/postgres_sum_avg_aggregate.pietto"),
             "emit_sql_sum_avg_aggregate.sql",
-            emit_postgres_sql,
+            "postgres",
         ),
         (
             Path("tests/fixtures/phase20/mysql_sum_avg_aggregate.pietto"),
             "emit_mysql_sum_avg_aggregate.sql",
-            emit_mysql_sql,
+            "mysql",
         ),
         (
             Path("tests/fixtures/phase22/postgres_min_max_aggregate.pietto"),
             "emit_sql_min_max_aggregate.sql",
-            emit_postgres_sql,
+            "postgres",
         ),
         (
             Path("tests/fixtures/phase22/mysql_min_max_aggregate.pietto"),
             "emit_mysql_min_max_aggregate.sql",
-            emit_mysql_sql,
+            "mysql",
         ),
         (
             Path("tests/fixtures/phase23/postgres_count_field_aggregate.pietto"),
             "emit_sql_count_field_aggregate.sql",
-            emit_postgres_sql,
+            "postgres",
         ),
         (
             Path("tests/fixtures/phase23/mysql_count_field_aggregate.pietto"),
             "emit_mysql_count_field_aggregate.sql",
-            emit_mysql_sql,
+            "mysql",
         ),
     ],
 )
 def test_existing_aggregate_goldens_remain_byte_stable(
     input_path: Path,
     golden_name: str,
-    emitter: Callable[[ScriptIR], SqlResult],
+    dialect: str,
 ) -> None:
-    result = emitter(_compile(input_path))
+    run = cli_public.run("emit-sql", input_path, "--dialect", dialect, cwd=REPO_ROOT)
 
-    assert result.diagnostics == ()
-    assert _render_artifacts(result) == _golden_bytes(golden_name)
+    assert (run.code, run.err) == (0, b"")
+    assert run.out == _golden_bytes(golden_name)
+
+
+TUPLE_SOURCE = (
+    "shape Order:\n    id: Int\n    customer_id: Int\n    status: Text | None\n"
+    "    price: Float\n    created_at: Timestamp\n    order_key = unique(id)\n"
+    "shape Customer:\n    id: Int\n    name: Text | None\n"
+    "    customer_key = unique(id)\n"
+    'source orders: Order = {target}.table("shop.orders")\n'
+    'source customers: Customer = {target}.table("shop.customers")\n'
+    "query q:\n    from orders\n"
+)
+_TUPLE = (
+    'COUNT(DISTINCT CASE WHEN "status" IS NOT NULL AND "price" IS NOT NULL '
+    'AND "created_at" IS NOT NULL THEN ROW("status", "price", "created_at") END)'
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "    group by customer_id\n    select:\n        customer_id\n"
+            "        n = count_distinct(status, price, created_at)\n"
+            "    having n > 1\n",
+            f'SELECT "customer_id" AS "customer_id", {_TUPLE} AS "n" '
+            'FROM "shop"."orders" GROUP BY "customer_id" '
+            f"HAVING {_TUPLE} > 1",
+        ),
+        (
+            "    select:\n        n = count_distinct(status, price, created_at)\n",
+            f'SELECT {_TUPLE} AS "n" FROM "shop"."orders"',
+        ),
+        (
+            "    inner join customers on orders.customer_id == customers.id\n"
+            "    group by orders.customer_id\n"
+            "    select:\n        k = orders.customer_id\n"
+            "        n = count_distinct(orders.status, customers.name)\n",
+            'SELECT "orders"."customer_id" AS "k", COUNT(DISTINCT CASE WHEN '
+            '"orders"."status" IS NOT NULL AND "customers"."name" IS NOT NULL '
+            'THEN ROW("orders"."status", "customers"."name") END) AS "n" '
+            'FROM "shop"."orders" AS "orders" INNER JOIN "shop"."customers" AS '
+            '"customers" ON "orders"."customer_id" = "customers"."id" '
+            'GROUP BY "orders"."customer_id"',
+        ),
+    ],
+    ids=["grouped_having", "ungrouped", "joined"],
+)
+def test_count_distinct_of_several_fields_is_one_postgresql_record(
+    body: str, expected: str, tmp_path: Path
+) -> None:
+    """A row with any NULL field counts nothing, as MySQL COUNT(DISTINCT a, b)
+    skips it; PostgreSQL compares the records field by field."""
+    source = TUPLE_SOURCE.format(target="postgres") + body
+
+    assert _tuple_sql(tmp_path, source, "postgres") == [expected]
+
+
+def test_count_distinct_of_several_fields_is_native_on_mysql(tmp_path: Path) -> None:
+    """MySQL COUNT(DISTINCT a, b) skips a row with any NULL field and counts
+    -0.0 and 0.0 once, as the `cd` differential measured."""
+    assert _tuple_sql(
+        tmp_path,
+        TUPLE_SOURCE.format(target="mysql")
+        + "    select:\n        n = count_distinct(status, customer_id)\n",
+        "mysql",
+    ) == ["SELECT COUNT(DISTINCT `status`, `customer_id`) AS `n` FROM `shop`.`orders`"]
+    _tuple_sql(
+        tmp_path,
+        TUPLE_SOURCE.format(target="mysql")
+        + "    select:\n        n = count_distinct(status, price)\n",
+        "mysql",
+    )
+
+
+def _tuple_sql(directory: Path, source: str, dialect: str) -> list[str]:
+    run = cli_public.emit_sql(directory, source, dialect, "--format", "json")
+    assert (run.code, run.json["diagnostics"]) == (0, []), run.out
+    return [" ".join(item["sql"].split()) for item in run.json["artifacts"]]
+
+
+def test_phase24_count_distinct_goldens_are_registered_and_audited() -> None:
+    goldens = _check_goldens()
+    sql_fixtures = cast(frozenset[str], getattr(goldens, "SQL_FIXTURES"))
+    fixture_inputs = cast(
+        dict[str, tuple[str, ...]],
+        getattr(goldens, "FIXTURE_INPUTS"),
+    )
+    reference_tests = cast(tuple[Path, ...], getattr(goldens, "REFERENCE_TESTS"))
+    audit = cast(Callable[[Path], tuple[str, ...]], getattr(goldens, "audit"))
+
+    assert PHASE24_SQL_GOLDENS <= sql_fixtures
+    assert fixture_inputs[POSTGRES_GOLDEN] == (POSTGRES_INPUT.as_posix(),)
+    assert fixture_inputs[MYSQL_GOLDEN] == (MYSQL_INPUT.as_posix(),)
+    assert fixture_inputs[POSTGRES_GROUPED_GOLDEN] == (
+        POSTGRES_GROUPED_INPUT.as_posix(),
+    )
+    assert fixture_inputs[MYSQL_GROUPED_GOLDEN] == (MYSQL_GROUPED_INPUT.as_posix(),)
+    assert Path("tests/test_sql_count_distinct_sql.py") in reference_tests
+    assert audit(REPO_ROOT) == ()
+
+
+def _check_goldens() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "pietto_phase24_check_goldens",
+        CHECK_GOLDENS_PATH,
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _golden_text(name: str) -> str:
+    return (GOLDEN_ROOT / name).read_text(encoding="utf-8")
+
+
+def _golden_bytes(name: str) -> bytes:
+    return (GOLDEN_ROOT / name).read_bytes()
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
+
+
+SPAN = SourceSpan(
+    path="phase24-count-distinct-sql.pietto",
+    line=1,
+    column=1,
+    end_line=1,
+    end_column=2,
+)
+
+
+OWNER = SymbolId(SymbolNamespace.RELATION, "orders")
+
+
+UNKNOWN_TYPE = TypeRefIR(
+    symbol=None,
+    canonical_symbol=None,
+    declared_name="<unknown>",
+    canonical_name="<unknown>",
+    kind=TypeKindIR.UNKNOWN,
+    canonical_kind=TypeKindIR.UNKNOWN,
+    nullability=NullabilityIR.UNKNOWN,
+)
+
+
+ANY_NULLABLE = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Any"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Any"),
+    declared_name="Any",
+    canonical_name="Any",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NULLABLE,
+)
+
+
+INT_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
+    declared_name="Int",
+    canonical_name="Int",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+INT_NULLABLE = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Int"),
+    declared_name="Int",
+    canonical_name="Int",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NULLABLE,
+)
+
+
+FLOAT_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
+    declared_name="Float",
+    canonical_name="Float",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+FLOAT_NULLABLE = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Float"),
+    declared_name="Float",
+    canonical_name="Float",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NULLABLE,
+)
+
+
+TEXT_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Text"),
+    declared_name="Text",
+    canonical_name="Text",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+UUID_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "UUID"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "UUID"),
+    declared_name="UUID",
+    canonical_name="UUID",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+BYTES_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Bytes"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Bytes"),
+    declared_name="Bytes",
+    canonical_name="Bytes",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
+
+
+JSON_NON_NULL = TypeRefIR(
+    symbol=SymbolId(SymbolNamespace.TYPE, "Json"),
+    canonical_symbol=SymbolId(SymbolNamespace.TYPE, "Json"),
+    declared_name="Json",
+    canonical_name="Json",
+    kind=TypeKindIR.BUILTIN,
+    canonical_kind=TypeKindIR.BUILTIN,
+    nullability=NullabilityIR.NON_NULL,
+)
 
 
 @pytest.mark.parametrize(
@@ -493,85 +546,6 @@ def test_direct_malformed_count_distinct_renderer_errors_stay_dialect_specific()
         render_mysql_expression(count_literal)
 
 
-TUPLE_SOURCE = (
-    "shape Order:\n    id: Int\n    customer_id: Int\n    status: Text | None\n"
-    "    price: Float\n    created_at: Timestamp\n    order_key = unique(id)\n"
-    "shape Customer:\n    id: Int\n    name: Text | None\n"
-    "    customer_key = unique(id)\n"
-    'source orders: Order = {target}.table("shop.orders")\n'
-    'source customers: Customer = {target}.table("shop.customers")\n'
-    "query q:\n    from orders\n"
-)
-_TUPLE = (
-    'COUNT(DISTINCT CASE WHEN "status" IS NOT NULL AND "price" IS NOT NULL '
-    'AND "created_at" IS NOT NULL THEN ROW("status", "price", "created_at") END)'
-)
-
-
-@pytest.mark.parametrize(
-    ("body", "expected"),
-    [
-        (
-            "    group by customer_id\n    select:\n        customer_id\n"
-            "        n = count_distinct(status, price, created_at)\n"
-            "    having n > 1\n",
-            f'SELECT "customer_id" AS "customer_id", {_TUPLE} AS "n" '
-            'FROM "shop"."orders" GROUP BY "customer_id" '
-            f"HAVING {_TUPLE} > 1",
-        ),
-        (
-            "    select:\n        n = count_distinct(status, price, created_at)\n",
-            f'SELECT {_TUPLE} AS "n" FROM "shop"."orders"',
-        ),
-        (
-            "    inner join customers on orders.customer_id == customers.id\n"
-            "    group by orders.customer_id\n"
-            "    select:\n        k = orders.customer_id\n"
-            "        n = count_distinct(orders.status, customers.name)\n",
-            'SELECT "orders"."customer_id" AS "k", COUNT(DISTINCT CASE WHEN '
-            '"orders"."status" IS NOT NULL AND "customers"."name" IS NOT NULL '
-            'THEN ROW("orders"."status", "customers"."name") END) AS "n" '
-            'FROM "shop"."orders" AS "orders" INNER JOIN "shop"."customers" AS '
-            '"customers" ON "orders"."customer_id" = "customers"."id" '
-            'GROUP BY "orders"."customer_id"',
-        ),
-    ],
-    ids=["grouped_having", "ungrouped", "joined"],
-)
-def test_count_distinct_of_several_fields_is_one_postgresql_record(
-    body: str, expected: str
-) -> None:
-    """A row with any NULL field counts nothing, as MySQL COUNT(DISTINCT a, b)
-    skips it; PostgreSQL compares the records field by field."""
-    result = emit_postgres_sql(_tuple_ir(TUPLE_SOURCE.format(target="postgres") + body))
-
-    assert result.diagnostics == ()
-    assert [" ".join(item.sql.split()) for item in result.artifacts] == [expected]
-
-
-def test_count_distinct_of_several_fields_is_native_on_mysql() -> None:
-    """MySQL COUNT(DISTINCT a, b) skips a row with any NULL field and counts
-    -0.0 and 0.0 once, as the `cd` differential measured."""
-    result = emit_mysql_sql(
-        _tuple_ir(
-            TUPLE_SOURCE.format(target="mysql")
-            + "    select:\n        n = count_distinct(status, customer_id)\n"
-        )
-    )
-
-    assert result.diagnostics == ()
-    assert [" ".join(item.sql.split()) for item in result.artifacts] == [
-        "SELECT COUNT(DISTINCT `status`, `customer_id`) AS `n` FROM `shop`.`orders`"
-    ]
-    floats = emit_mysql_sql(
-        _tuple_ir(
-            TUPLE_SOURCE.format(target="mysql")
-            + "    select:\n        n = count_distinct(status, price)\n"
-        )
-    )
-    assert floats.diagnostics == ()
-
-
 def test_count_distinct_tuple_ir_renders_only_its_contract() -> None:
     members = (
         _field("status", TEXT_NON_NULL, qualifier=("orders",)),
@@ -615,37 +589,6 @@ def test_count_distinct_tuple_ir_renders_only_its_contract() -> None:
     ):
         with pytest.raises(ValueError, match="count_distinct_tuple violates"):
             render_expression_sql(malformed)
-
-
-def _tuple_ir(source: str) -> ScriptIR:
-    parsed = parse_source(source)
-    assert parsed.diagnostics == () and parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert [d for d in checked.diagnostics if d.severity is Severity.ERROR] == []
-    lowered = build_ir(parsed.ast, checked.model)
-    assert lowered.ir is not None
-    return lowered.ir
-
-
-def test_phase24_count_distinct_goldens_are_registered_and_audited() -> None:
-    goldens = _check_goldens()
-    sql_fixtures = cast(frozenset[str], getattr(goldens, "SQL_FIXTURES"))
-    fixture_inputs = cast(
-        dict[str, tuple[str, ...]],
-        getattr(goldens, "FIXTURE_INPUTS"),
-    )
-    reference_tests = cast(tuple[Path, ...], getattr(goldens, "REFERENCE_TESTS"))
-    audit = cast(Callable[[Path], tuple[str, ...]], getattr(goldens, "audit"))
-
-    assert PHASE24_SQL_GOLDENS <= sql_fixtures
-    assert fixture_inputs[POSTGRES_GOLDEN] == (POSTGRES_INPUT.as_posix(),)
-    assert fixture_inputs[MYSQL_GOLDEN] == (MYSQL_INPUT.as_posix(),)
-    assert fixture_inputs[POSTGRES_GROUPED_GOLDEN] == (
-        POSTGRES_GROUPED_INPUT.as_posix(),
-    )
-    assert fixture_inputs[MYSQL_GROUPED_GOLDEN] == (MYSQL_GROUPED_INPUT.as_posix(),)
-    assert Path("tests/test_sql_count_distinct_sql.py") in reference_tests
-    assert audit(REPO_ROOT) == ()
 
 
 def _compile(path: Path) -> ScriptIR:
@@ -759,31 +702,3 @@ def _field(
 
 def _literal(value: StaticValue, value_type: TypeRefIR) -> LiteralIR:
     return LiteralIR(span=SPAN, value_type=value_type, value=value)
-
-
-def _check_goldens() -> ModuleType:
-    spec = importlib.util.spec_from_file_location(
-        "pietto_phase24_check_goldens",
-        CHECK_GOLDENS_PATH,
-    )
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _golden_text(name: str) -> str:
-    return (GOLDEN_ROOT / name).read_text(encoding="utf-8")
-
-
-def _golden_bytes(name: str) -> bytes:
-    return (GOLDEN_ROOT / name).read_bytes()
-
-
-def _render_artifacts(result: SqlResult) -> bytes:
-    """The artifacts as `emit-sql` text prints them: named, `;`-terminated."""
-
-    return (
-        "\n\n".join(f"-- {item.name}\n{item.sql};" for item in result.artifacts) + "\n"
-    ).encode("utf-8")

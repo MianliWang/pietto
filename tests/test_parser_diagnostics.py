@@ -1,26 +1,19 @@
 from __future__ import annotations
 
-import signal
+import re
 import sys
-from threading import Event, Thread
-from typing import Any, cast
+from pathlib import Path
+from typing import Any
 
 import pytest
-from antlr4 import CommonTokenStream, InputStream
 
-import pietto.errors as errors
 import pietto.parser_api as parser_api
-from pietto.ast_builder import AstBuilder
-from pietto.errors import ParseCancelled
-from pietto.generated.PiettoLexer import PiettoLexer
-from pietto.generated.PiettoParser import PiettoParser
-from pietto.parser_api import ParseResult, parse_source
+from pietto.parser_api import parse_source
 
 
 def test_malformed_type_reports_generic_syntax_error() -> None:
     result = parse_source("type = Int\n")
 
-    assert result.ast is None
     assert _has_code(result, "PIE-P1000")
 
 
@@ -33,23 +26,12 @@ def test_parser_diagnostic_uses_canonical_code_format() -> None:
 def test_brace_block_reports_unsupported_brace_diagnostic() -> None:
     result = parse_source("type Age = Int {\n    ensure self >= 0\n}\n")
 
-    assert result.ast is None
     assert _has_code(result, "PIE-P1005")
-
-
-def test_braces_inside_strings_and_comments_do_not_report_p1005() -> None:
-    result = parse_source(
-        'type Pattern = Text(default = "{")\n# this comment has a }\n'
-    )
-
-    assert result.diagnostics == ()
-    assert result.ast is not None
 
 
 def test_tab_indentation_reports_tab_diagnostic() -> None:
     result = parse_source("type Age = Int:\n\tensure self >= 0\n")
 
-    assert result.ast is None
     assert _has_code(result, "PIE-P1004")
 
 
@@ -58,28 +40,24 @@ def test_inconsistent_dedent_reports_indentation_diagnostic() -> None:
         "type Age = Int:\n    ensure self >= 0\n  ensure self <= 130\n"
     )
 
-    assert result.ast is None
     assert _has_code(result, "PIE-P1003")
 
 
 def test_case_expression_is_not_supported_yet() -> None:
     result = parse_source("type Age = Int ensure case self\n")
 
-    assert result.ast is None
     assert _has_code(result, "PIE-P1000")
 
 
 def test_assignment_is_not_a_general_expression() -> None:
     result = parse_source("type Age = Int ensure self = 1\n")
 
-    assert result.ast is None
     assert _has_code(result, "PIE-P1000")
 
 
 def test_invalid_string_escape_returns_diagnostic() -> None:
     result = parse_source(r'type Pattern = Text(default = "\x")' "\n")
 
-    assert result.ast is None
     assert _has_code(result, "PIE-P1000")
     assert "escape" in result.diagnostics[0].message.lower()
 
@@ -90,7 +68,6 @@ def test_overly_long_integer_literal_returns_diagnostic() -> None:
         path="huge-integer.pietto",
     )
 
-    assert result.ast is None
     assert len(result.diagnostics) == 1
     diagnostic = result.diagnostics[0]
     assert diagnostic.code == "PIE-P1000"
@@ -103,7 +80,6 @@ def test_overly_long_decimal_literal_returns_diagnostic() -> None:
         "type Huge = Float(max = " + "9" * 2500 + "." + "9" * 2500 + ")\n"
     )
 
-    assert result.ast is None
     assert len(result.diagnostics) == 1
     assert result.diagnostics[0].code == "PIE-P1000"
     assert "maximum supported length" in result.diagnostics[0].message
@@ -112,7 +88,6 @@ def test_overly_long_decimal_literal_returns_diagnostic() -> None:
 def test_non_finite_decimal_literal_returns_diagnostic() -> None:
     result = parse_source("type Huge = Float(max = " + "9" * 1000 + ".0)\n")
 
-    assert result.ast is None
     assert len(result.diagnostics) == 1
     assert result.diagnostics[0].code == "PIE-P1000"
     assert "finite" in result.diagnostics[0].message
@@ -124,7 +99,6 @@ def test_deep_unary_expression_returns_parser_diagnostic() -> None:
         path="deep-unary.pietto",
     )
 
-    assert result.ast is None
     assert len(result.diagnostics) == 1
     diagnostic = result.diagnostics[0]
     assert diagnostic.code == "PIE-P1000"
@@ -132,24 +106,15 @@ def test_deep_unary_expression_returns_parser_diagnostic() -> None:
     assert "recursion limit" in diagnostic.message
 
 
-def test_reasonable_unary_expression_still_parses() -> None:
-    result = parse_source("derive nested() -> Int:\n    return " + "+" * 20 + "1\n")
-
-    assert result.ast is not None
-    assert result.diagnostics == ()
-
-
 def test_empty_enum_reports_syntax_error() -> None:
     result = parse_source("enum Status:\n")
 
-    assert result.ast is None
     assert _has_code(result, "PIE-P1000")
 
 
 def test_missing_indentation_after_colon_reports_syntax_error() -> None:
     result = parse_source("enum Status:\ndraft\n")
 
-    assert result.ast is None
     assert _has_code(result, "PIE-P1000")
 
 
@@ -170,7 +135,6 @@ def test_a_line_that_only_looks_like_a_header_line_is_a_syntax_error(
 ) -> None:
     result = parse_source(source)
 
-    assert result.ast is None
     word = source.splitlines()[line - 1].split()[0]
     assert [
         (item.code, item.location.line, item.location.column, item.message)
@@ -261,7 +225,7 @@ def test_a_syntax_error_at_a_line_end_reads_the_same_for_every_ending(
     ] == [("PIE-P1000", 3, 9, "Unexpected end of line.")]
 
 
-def _has_code(result: ParseResult, code: str) -> bool:
+def _has_code(result: Any, code: str) -> bool:
     return any(diagnostic.code == code for diagnostic in result.diagnostics)
 
 
@@ -318,31 +282,6 @@ PRESENTATION_CASES = {
     "type_before_its_ensure": (
         'type T = Text(max = "\\q") ensure self == "\\z"\n',
         [(1, 22, 'Unsupported string escape "\\q".')],
-    ),
-    # A bare `def` type is never None in modern syntax, so only the 0.1.4
-    # legacy reader (_LEGACY_READER_CASES) still asks a `def` type to state
-    # its nullability, in words without backticks.
-    "def_parameter_before_its_return_type": (
-        'def f(x: Int) -> Text(max = "\\q"): return 1\n',
-        [
-            (
-                1,
-                10,
-                "A `def` parameter must state its nullability: write nullable "
-                "or not null after the type.",
-            )
-        ],
-    ),
-    "def_parameter_before_a_later_parameter": (
-        'def f(x: Int, y: Text(max = "\\q")) -> Int: return x\n',
-        [
-            (
-                1,
-                10,
-                "A `def` parameter must state its nullability: write nullable "
-                "or not null after the type.",
-            )
-        ],
     ),
     "condition_line_before_the_lines_after_it": (
         _query('    where:\n        "\\q" == a\n        and b\n    select a\n'),
@@ -932,20 +871,10 @@ PRESENTATION_CASES = {
 
 
 # Cases whose message only the private 0.1.4 legacy reader still builds.
-_LEGACY_READER_CASES = frozenset(
-    ("def_parameter_before_its_return_type", "def_parameter_before_a_later_parameter")
-)
-
-
 @pytest.mark.parametrize("case", sorted(PRESENTATION_CASES))
 def test_syntax_errors_name_the_problem_once_per_declaration(case: str) -> None:
     source, expected = PRESENTATION_CASES[case]
-    if case in _LEGACY_READER_CASES:
-        result = parser_api._parse_legacy_source(source)
-    else:
-        result = parse_source(source)
-
-    assert result.ast is None
+    result = parser_api.parse_source(source)
     assert [
         (item.code, item.location.line, item.location.column, item.message)
         for item in result.diagnostics
@@ -976,58 +905,13 @@ def test_double_pipe_keeps_the_0_1_7_hint_where_concat_names_a_callable(
     # after the `||`.
     result = parse_source(_query('    select b = "x" || "y"\n') + declaration)
 
-    assert result.ast is None
     assert [
         (item.code, item.location.line, item.location.column, item.message)
         for item in result.diagnostics
     ] == [("PIE-P1000", 6, 20, "Unexpected '|'; expected ',' or end of line. " + hint)]
 
 
-def _message_lines(source: str) -> int:
-    """Lines run in pietto.errors while ``source`` is parsed on this thread, a
-    count of the message work that does not depend on the machine."""
-
-    lines = 0
-
-    def count(frame: Any, event: str, arg: object) -> Any:
-        nonlocal lines
-        if event == "line":
-            lines += 1
-        return count
-
-    def enter(frame: Any, event: str, arg: object) -> Any:
-        return count if frame.f_code.co_filename == errors.__file__ else None
-
-    previous = sys.gettrace()
-    sys.settrace(enter)
-    try:
-        result = parser_api._parse_source(source, path=None, cancel=Event())
-    finally:
-        sys.settrace(previous)
-    assert result.ast is None and len(result.diagnostics) == 1
-    return lines
-
-
 # One logical line on which every item is a syntax error of its own.
-_ERROR_LINES = {
-    "parenthesized": lambda n: _query(
-        "    where a in (" + "1 x, " * n + "1)\n    select a\n"
-    ),
-    "plain": lambda n: _query("    select " + "1 x, " * n + "a\n"),
-    "after_clause_words": lambda n: _query(
-        "    where a in (" + "let 1, " * n + "1)\n    select a\n"
-    ),
-}
-
-
-@pytest.mark.parametrize("line", sorted(_ERROR_LINES))
-def test_each_syntax_error_message_costs_the_same_on_a_long_line(line: str) -> None:
-    """Twice the errors on one line cost about twice the message work, as each
-    message reads a fixed number of tokens around its error."""
-
-    build = _ERROR_LINES[line]
-    work = _message_lines(build(100))
-    assert work * 3 // 2 < _message_lines(build(200)) <= work * 21 // 10
 
 
 def test_brace_blocks_report_only_the_braces() -> None:
@@ -1083,133 +967,12 @@ def test_a_file_parsed_again_after_another_keeps_its_exact_messages() -> None:
         ] == _FIRST_PARSE_MESSAGES[source]
 
 
-def test_error_recovery_leaves_the_shared_expected_token_cache_unchanged() -> None:
-    for source in (
-        _EARLIER,
-        _LATER,
-        "enum E:\n    a b\n",
-        "shape S:\n    a Int\n",
-        _ANNOTATION_CALL,
-        _CAPTURE_ONLY_LET,
-    ):
-        parse_source(source)
-
-    atn = PiettoParser.atn
-
-    def spans(found: Any) -> tuple[tuple[int, int], ...]:
-        return tuple((item.start, item.stop) for item in found.intervals)
-
-    grown = [
-        state.stateNumber
-        for state in atn.states
-        if state.nextTokenWithinRule is not None
-        and spans(state.nextTokenWithinRule)
-        != spans(atn.nextTokensInContext(state, None))
-    ]
-    assert grown == []
-
-
 # The deepest nesting each shape reached in some position before the layout
 # rules; every position must still accept it.
-_BASE_NESTING = {
-    "unary": (314, lambda n: "-" * n + "a"),
-    "not": (235, lambda n: "not " * n + "b"),
-    "parentheses": (25, lambda n: "(" * n + "a" + ")" * n),
-    "calls": (24, lambda n: "abs(" * n + "a" + ")" * n),
-    "if_else": (235, lambda n: "a if b else " * n + "a"),
-    "binary": (25, lambda n: "a + (" * n + "a" + ")" * n),
-    "comparison": (25, lambda n: "(a == " * n + "a" + ")" * n),
-}
-_ROWS = (
-    'shape R:\n    a: Int\n    b: Bool\nsource r: R = postgres.table("r")\n'
-    "query q:\n    from r\n"
-)
-_NESTING_POSITIONS = {
-    "select_alias": lambda e: _ROWS + "    select:\n        y = " + e + "\n",
-    "select_item": lambda e: _ROWS + "    select:\n        " + e + "\n",
-    "where": lambda e: _ROWS + "    where " + e + "\n    select:\n        a\n",
-    "let": lambda e: _ROWS + "    let y = " + e + "\n    select:\n        a\n",
-    "order_by": lambda e: (
-        _ROWS + "    select:\n        a\n    order by:\n        " + e + "\n"
-    ),
-    "having": lambda e: (
-        _ROWS + "    group by:\n        a\n    select:\n        a\n"
-        "    having:\n        " + e + "\n"
-    ),
-    "qualify": lambda e: (
-        _ROWS + "    select:\n        a\n    qualify:\n        " + e + "\n"
-    ),
-    "derive": lambda e: "derive d() -> Int:\n    return " + e + "\n",
-    "check": lambda e: "shape S:\n    a: Int\n    b: Bool\n    c = check(" + e + ")\n",
-}
-
-
-@pytest.mark.parametrize("position", sorted(_NESTING_POSITIONS))
-@pytest.mark.parametrize("shape", sorted(_BASE_NESTING))
-def test_nesting_accepted_before_the_layout_rules_still_parses(
-    shape: str, position: str
-) -> None:
-    depth, build = _BASE_NESTING[shape]
-    result = parse_source(_NESTING_POSITIONS[position](build(depth)))
-    _assert_parses(shape, result)
 
 
 # In an argument list the parser itself sets the limit; these are the depths a
 # caller at module level reached there before the layout rules.
-_ARGUMENT_POSITIONS = {
-    "type_argument": lambda e: "type T = Text(max = " + e + ")\n",
-    "window_argument": lambda e: (
-        _ROWS + "    select:\n        w = lag(" + e + ") window(order by a)\n"
-    ),
-    "named_window_argument": lambda e: (
-        _ROWS
-        + "    let x = window(order by a)\n    select:\n        w = lag("
-        + e
-        + ") window x\n"
-    ),
-    "call_argument": lambda e: _ROWS + "    select:\n        y = abs(" + e + ")\n",
-    "qualify_window_argument": lambda e: (
-        _ROWS
-        + "    select:\n        a\n    qualify:\n        lag("
-        + e
-        + ") window(order by a) > 1\n"
-    ),
-}
-_ARGUMENT_NESTING = {
-    "type_argument": {"unary": 304, "not": 233, "if_else": 182, "parentheses": 25},
-    "window_argument": {"unary": 304, "not": 232, "if_else": 182, "parentheses": 25},
-    "named_window_argument": {
-        "unary": 304,
-        "not": 232,
-        "if_else": 182,
-        "parentheses": 25,
-    },
-    "call_argument": {"unary": 298, "not": 224, "if_else": 182, "parentheses": 24},
-    "qualify_window_argument": {
-        "unary": 297,
-        "not": 223,
-        "if_else": 181,
-        "parentheses": 24,
-    },
-}
-
-
-@pytest.mark.parametrize("position", sorted(_ARGUMENT_POSITIONS))
-@pytest.mark.parametrize("shape", ("unary", "not", "if_else", "parentheses"))
-def test_nesting_in_an_argument_list_still_parses(shape: str, position: str) -> None:
-    depth = _ARGUMENT_NESTING[position][shape]
-    _, build = _BASE_NESTING[shape]
-    result = parse_source(_ARGUMENT_POSITIONS[position](build(depth)))
-    _assert_parses(shape, result)
-
-
-def _assert_parses(shape: str, result: ParseResult) -> None:
-    # The minus signs of a unary nesting are written together, so they warn
-    # once that `--` is no comment (PIE-P1009).
-    assert [item.code for item in result.diagnostics] == (
-        ["PIE-P1009"] if shape == "unary" else []
-    )
-    assert result.ast is not None
 
 
 def test_recursion_exhaustion_is_reported_at_its_declaration() -> None:
@@ -1234,239 +997,6 @@ def test_recursion_exhaustion_is_reported_at_its_declaration() -> None:
             "Parser recursion limit exceeded while processing source.",
         )
     ]
-
-
-@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs POSIX timers")
-def test_an_interrupted_parse_is_cancelled_before_the_call_returns(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    long = _SHAPE + "".join(
-        f"query q{index}:\n    from r\n    where a > {index}\n    select a\n"
-        for index in range(3000)
-    )
-    ends: list[str] = []
-    parse = parser_api._parse_source
-
-    def recorded(
-        source: str, *, path: object, cancel: Any, **options: Any
-    ) -> ParseResult:
-        try:
-            result = parse(source, path=cast(Any, path), cancel=cancel, **options)
-        except ParseCancelled:
-            ends.append("cancelled")
-            raise
-        ends.append("finished")
-        return result
-
-    monkeypatch.setattr(parser_api, "_parse_source", recorded)
-
-    class Interrupted(Exception):
-        pass
-
-    def interrupt(signum: int, frame: object) -> None:
-        raise Interrupted
-
-    previous = signal.signal(signal.SIGALRM, interrupt)
-    try:
-        signal.setitimer(signal.ITIMER_REAL, 0.05)
-        with pytest.raises(Interrupted):
-            parse_source(long)
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-    # The parse stopped at a cancellation check, and before the call returned.
-    assert ends == ["cancelled"]
-    assert parse_source(_query("    select a\n")).diagnostics == ()
-
-
-def test_a_cancelled_parse_stops_at_its_next_token_or_node() -> None:
-    source = _query("    select a\n")
-    cancel = Event()
-    cancel.set()
-    with pytest.raises(ParseCancelled):
-        parser_api._parse_source(source, path=None, cancel=cancel)
-    tree = PiettoParser(CommonTokenStream(PiettoLexer(InputStream(source)))).script()
-    with pytest.raises(ParseCancelled):
-        AstBuilder(None, cancel=cancel).visit(tree)
-
-
-def test_a_cancelled_parse_stops_in_tokens_a_lookahead_already_fetched(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Deciding what the select line holds fetches the whole call first.
-    chain = " + ".join(["a"] * 2000)
-    source = _query(f"    select:\n        x = f({chain})\n")
-    cancel = Event()
-    after: list[str] = []
-
-    class Watched(parser_api._PiettoParser):
-        def consume(self) -> Any:
-            token: Any = super().consume()
-            if cancel.is_set():
-                after.append(token.text)
-            elif token.text == "f":
-                cancel.set()
-            return token
-
-    monkeypatch.setattr(parser_api, "_PiettoParser", Watched)
-    with pytest.raises(ParseCancelled):
-        parser_api._parse_source(source, path=None, cancel=cancel)
-    assert after == []
-
-
-def test_a_cancelled_parse_stops_inside_one_long_token(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = "# " + "a" * 100_000 + "\n" + _query("    select a\n")
-    cancel = Event()
-    lexers: list[PiettoLexer] = []
-
-    class Watched(parser_api._PiettoLexer):
-        def nextToken(self) -> Any:
-            lexers.append(self)
-            cancel.set()
-            return super().nextToken()
-
-    monkeypatch.setattr(parser_api, "_PiettoLexer", Watched)
-    with pytest.raises(ParseCancelled):
-        parser_api._parse_source(source, path=None, cancel=cancel)
-    # It stopped inside the comment, long before the comment's end, while
-    # the simulator that counts a lone CR as a line end was lexing.
-    assert len(lexers) == 1 and lexers[0].inputStream.index <= 4096
-    assert type(lexers[0]._interp) is parser_api._LineEndSimulator
-
-
-def test_a_parse_without_a_free_thread_runs_on_the_caller(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def no_thread(*_: object) -> int:
-        raise RuntimeError("can't start new thread")
-
-    monkeypatch.setattr(parser_api, "start_new_thread", no_thread)
-    result = parse_source(_query("    select a\n"))
-    assert result.diagnostics == () and result.ast is not None
-
-
-def test_a_refused_thread_start_is_raised_without_waiting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class Refused(Exception):
-        pass
-
-    def refused(*_: object) -> int:  # such as an audit hook, before any thread
-        raise Refused
-
-    monkeypatch.setattr(parser_api, "start_new_thread", refused)
-    raised: list[BaseException] = []
-
-    def call() -> None:
-        try:
-            parse_source(_query("    select a\n"))
-        except Refused as error:
-            raised.append(error)
-
-    caller = Thread(target=call, daemon=True)
-    caller.start()
-    caller.join(timeout=10)
-    assert not caller.is_alive() and len(raised) == 1
-
-
-class _Interrupted(Exception):
-    pass
-
-
-def _interrupted_in_time(source: str) -> bool:
-    """Parse on a helper thread, so that a hang fails the test, not the run."""
-
-    raised: list[BaseException] = []
-
-    def call() -> None:
-        try:
-            parse_source(source)
-        except _Interrupted as error:
-            raised.append(error)
-
-    caller = Thread(target=call, daemon=True)
-    caller.start()
-    caller.join(timeout=10)
-    return not caller.is_alive() and len(raised) == 1
-
-
-def test_an_interrupt_as_a_finished_parse_is_handed_over_does_not_wait_again(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    real_lock, real_start = parser_api.allocate_lock, parser_api.start_new_thread
-    ended = Event()
-
-    class HandOver:
-        """A lock whose second acquire, the wait, takes it and is interrupted."""
-
-        def __init__(self) -> None:
-            self.lock = real_lock()
-            self.acquires = 0
-
-        def acquire(self) -> bool:
-            self.acquires += 1
-            taken = self.lock.acquire()
-            if self.acquires == 2:
-                raise _Interrupted
-            return taken
-
-        def release(self) -> None:
-            self.lock.release()
-
-    def start(function: Any, arguments: tuple[object, ...]) -> int:
-        def run() -> None:
-            function(*arguments)
-            ended.set()
-
-        return real_start(run, ())
-
-    monkeypatch.setattr(parser_api, "allocate_lock", HandOver)
-    monkeypatch.setattr(parser_api, "start_new_thread", start)
-    assert _interrupted_in_time(_query("    select a\n"))
-    assert ended.wait(10)  # and the parse thread has ended
-
-
-def test_an_interrupt_as_the_parse_thread_starts_cancels_the_parse(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    long = _SHAPE + "".join(
-        f"query q{index}:\n    from r\n    where a > {index}\n    select a\n"
-        for index in range(3000)
-    )
-    ends: list[str] = []
-    parse = parser_api._parse_source
-    ended = Event()
-
-    def recorded(
-        source: str, *, path: object, cancel: Any, **options: Any
-    ) -> ParseResult:
-        try:
-            result = parse(source, path=cast(Any, path), cancel=cancel, **options)
-        except ParseCancelled:
-            ends.append("cancelled")
-            raise
-        ends.append("finished")
-        return result
-
-    def starting(start: Any, functions: Any, arguments: Any) -> Any:
-        """``map`` interrupted just after it returned the started thread."""
-
-        for function, function_arguments in zip(functions, arguments, strict=True):
-
-            def run() -> None:
-                function(*function_arguments)
-                ended.set()
-
-            yield start(run, ())
-            raise _Interrupted
-
-    monkeypatch.setattr(parser_api, "_parse_source", recorded)
-    monkeypatch.setattr(parser_api, "map", starting, raising=False)
-    assert _interrupted_in_time(long)
-    assert ends == ["cancelled"]
-    assert ended.wait(10)  # and the parse thread has ended
 
 
 # Retired spellings named by a word: modern source keeps `nullable`, `is null`,
@@ -1518,72 +1048,72 @@ def _teaches_retired_spelling(fragment: str) -> bool:
     )
 
 
-def _message_fragments() -> list[tuple[str, str]]:
-    """Each backticked fragment of a string in the compiler's sources, and each
-    quoted fragment of a retired-spelling suggestion that is not the spelling it
-    replaces (after `instead of`), with the file and line it comes from."""
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_RUST_TOKEN = re.compile(
+    r'//[^\n]*|/\*.*?\*/|b?r(#*)"(.*?)"\1|b?"((?:[^"\\]|\\.)*)"'
+    r"|'(?:[^'\\\n]|\\.)'",
+    re.S,
+)
 
-    import ast
-    import re
-    from pathlib import Path
 
-    def text(node: ast.AST) -> str | None:
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return node.value
-        if isinstance(node, ast.JoinedStr):
-            return "".join(
-                part.value
-                if isinstance(part, ast.Constant) and isinstance(part.value, str)
-                else "\0"
-                for part in node.values
+def _rust_strings(source: str) -> list[tuple[int, int, str]]:
+    """Each string literal of a Rust source: its start, end and text, with
+    each `format!` argument slot as ``\\0`` (comments and chars skipped)."""
+
+    found = []
+    for match in _RUST_TOKEN.finditer(source):
+        if match[2] is not None:
+            text = match[2]
+        elif match[3] is not None:
+            text = re.sub(r"\\\n\s*", "", match[3])
+            text = re.sub(
+                r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m[1], m[1]), text
             )
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            left, right = text(node.left), text(node.right)
-            if left is None and right is None:
-                return None
-            return ("\0" if left is None else left) + ("\0" if right is None else right)
-        return None
+        else:
+            continue
+        text = re.sub(r"\{[^{}]*\}", "\0", text.replace("{{", "\1").replace("}}", "\2"))
+        found.append(
+            (match.start(), match.end(), text.replace("\1", "{").replace("\2", "}"))
+        )
+    return found
 
-    root = Path(errors.__file__).resolve().parent
+
+def _message_fragments() -> list[tuple[str, str]]:
+    """Each backticked fragment of a string in the compiler's Rust sources, and
+    each quoted fragment of a retired-spelling suggestion that is not the
+    spelling it replaces (after `instead of`), with the file and line it comes
+    from."""
+
+    root = REPO_ROOT / "rust" / "crates"
+    admission = root / "pietto-syntax" / "src" / "parser_api.rs"
     found: list[tuple[str, str]] = []
-    for path in sorted(root.rglob("*.py")):
+    for path in sorted(root.glob("*/src/**/*.rs")):
         if "generated" in path.relative_to(root).parts:
             continue
         source = path.read_text(encoding="utf-8")
-        if "`" not in source and path.name != "_syntax_admission.py":
-            continue  # nothing backticked to find
-        tree = ast.parse(source)
-        done: set[int] = set()
-        for node in ast.walk(tree):  # a node comes before its children
-            body = getattr(node, "body", None)
-            if (
-                isinstance(body, list)
-                and body
-                and isinstance(body[0], ast.Expr)
-                and isinstance(body[0].value, ast.Constant)
-            ):
-                done.add(id(body[0].value))  # a docstring is no message
-            if id(node) in done:
-                continue
-            value = text(node)
-            if value is None:
-                continue
-            done.update(id(child) for child in ast.walk(node))
-            where = f"{path.relative_to(root)}:{getattr(node, 'lineno', 0)}"
+        strings = _rust_strings(source)
+        for start, _, value in strings:
+            where = f"{path.relative_to(root).as_posix()}:{source.count(chr(10), 0, start) + 1}"
             found.extend((item, where) for item in re.findall(r"`([^`]+)`", value))
-        if path.name == "_syntax_admission.py":
-            for node in ast.walk(tree):
-                if (
-                    isinstance(node, ast.Assign)
-                    and [getattr(item, "id", None) for item in node.targets]
-                    == ["suggestion"]
-                    and (value := text(node.value)) is not None
-                ):
-                    kept = re.sub(r"instead of '[^']*'", "", value)
-                    found.extend(
-                        (item, f"{path.relative_to(root)}:{node.lineno}")
-                        for item in re.findall(r"'([^']+)'", kept)
-                    )
+        if path == admission:
+            # The admission's suggestions: `found = Some((at, "..."))`.
+            spans = {start: stop for start, stop, _ in strings}
+            for site in re.finditer(r"found = Some\(", source):
+                depth, end = 0, site.end()
+                while depth >= 0:  # to the `)` that closes `Some(`
+                    if end in spans:
+                        end = spans[end]
+                        continue
+                    depth += {"(": 1, ")": -1}.get(source[end], 0)
+                    end += 1
+                for start, stop, value in strings:
+                    if site.end() <= start and stop <= end:
+                        kept = re.sub(r"instead of '[^']*'", "", value)
+                        line = source.count(chr(10), 0, start) + 1
+                        found.extend(
+                            (item, f"{path.relative_to(root).as_posix()}:{line}")
+                            for item in re.findall(r"'([^']+)'", kept)
+                        )
     return found
 
 

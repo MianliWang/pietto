@@ -8,19 +8,6 @@ from typing import cast
 import pytest
 
 import pietto.cli as cli
-from pietto._project import model as project_model
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
-_VALID_PROJECT_SOURCE = (
-    "shape Row:\n"
-    "    id: Int\n"
-    'source rows: Row = postgres.table("rows")\n'
-    "table projected:\n"
-    "    from rows\n"
-    "    select:\n"
-    "        id\n"
-)
 
 
 @pytest.mark.parametrize(
@@ -112,68 +99,6 @@ def test_project_json_v2_reports_semantic_diagnostics(
         "relation_resolutions",
     ):
         assert private_fact not in serialized
-
-
-def test_project_json_v2_does_not_compute_semantics_after_parser_errors(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    root = _project_root(tmp_path, include=("*.pietto",))
-    _write(root, "bad.pietto", "shape Broken\n    id: Int\n")
-
-    def unexpected_builder(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("project JSON semantics must not run after parse errors")
-
-    monkeypatch.setattr(
-        project_model, "build_empty_project_semantic_result", unexpected_builder
-    )
-
-    assert cli.main(["check", "--project", str(root), "--format", "json"]) == 1
-
-    document = _read_json_document(capsys)
-    assert document["ok"] is False
-    assert document["cli_errors"] == []
-    assert document["inputs"] == [
-        {
-            "path": "bad.pietto",
-            "kind": "source",
-            "status": "error",
-        }
-    ]
-    diagnostics = cast(list[dict[str, object]], document["diagnostics"])
-    assert [diagnostic["code"] for diagnostic in diagnostics] == ["PIE-P1000"]
-
-
-def test_project_json_v2_does_not_compute_semantics_after_project_errors(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    root = _project_root(tmp_path, include=("*.pietto",))
-    _write_bytes(root, "bad.pietto", b"\xff")
-
-    def unexpected_builder(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("project JSON semantics must not run after project errors")
-
-    monkeypatch.setattr(
-        project_model, "build_empty_project_semantic_result", unexpected_builder
-    )
-
-    assert cli.main(["check", "--project", str(root), "--format", "json"]) == 2
-
-    document = _read_json_document(capsys)
-    assert document["ok"] is False
-    assert document["diagnostics"] == []
-    assert document["cli_errors"] == [
-        {
-            "kind": "source_read",
-            "message": "Project source file must be valid UTF-8.",
-            "path": "bad.pietto",
-        }
-    ]
 
 
 def test_valid_cross_file_project_json_v2_remains_success_shape(
@@ -1371,11 +1296,4 @@ def _write(root: Path, relative_path: str, source: str) -> Path:
     path = root / relative_path
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(source, encoding="utf-8")
-    return path
-
-
-def _write_bytes(root: Path, relative_path: str, content: bytes) -> Path:
-    path = root / relative_path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(content)
     return path

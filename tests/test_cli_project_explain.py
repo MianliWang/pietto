@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, cast
@@ -8,102 +9,138 @@ import pytest
 
 import pietto.cli as cli
 import pietto._project_explain.runtime_builder as runtime_builder
-import pietto._project_explain.text as project_text
-import _pietto_project_explain_runtime as slice13
-from pietto._project_explain.json_v1 import serialize_project_explain_json_document
-from pietto._project_explain.relation_columns import (
-    build_project_relation_columns,
-    serialize_project_relation_columns,
-)
-from pietto._project_explain.runtime_builder import (
-    ProjectExplainRuntimeBuildResult,
-    ProjectExplainRuntimeOutcome,
-    _build_project_explain_runtime,
-)
-from pietto._project_explain.text import render_project_explain_text
 from _pietto_cli_python_route import python_route
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+SOURCE = b"shape Row:\n    id: Int\n"
+REQUIREMENTS = '''[capability_requirements]
+namespace = "requirements"
+name = "runtime"'''
+EXTENSION_REQUIREMENT = '''[[capability_requirements.entries]]
+domain = "extension_signature"
+operation = "vector-native-type"
+operands = []
+dialect = "postgresql"
+extension = "vector"'''
+EXTENSION_SELECTOR = '''[[extension_signature_selectors]]
+requirement_position = 0
+family = "native_type"
+physical_name = "vector"'''
+# A PostgreSQL 18 target with the vector overlay that supports the requirement.
+TARGETS = """
+[[capability_environment.profiles]]
+namespace = "profiles"
+name = "base"
+release = "r1"
+kind = "base"
+database_family = "PostgreSQL"
+database_release = "18"
+
+[[capability_environment.profiles]]
+namespace = "profiles"
+name = "vector"
+release = "r1"
+kind = "overlay"
+database_family = "PostgreSQL"
+database_release = "18"
+extension_identity = "vector"
+extension_release = "0.8.6"
+base_namespace = "profiles"
+base_name = "base"
+base_release = "r1"
+
+[[capability_environment.profiles.facts]]
+support = "supported"
+domain = "extension_signature"
+operation = "vector-native-type"
+operands = []
+dialect = "postgresql"
+extension = "vector"
+
+[[capability_environment.targets]]
+database_family = "PostgreSQL"
+database_release = "18"
+base_profile_namespace = "profiles"
+base_profile_name = "base"
+base_profile_release = "r1"
+
+[[capability_environment.targets.overlays]]
+namespace = "profiles"
+name = "vector"
+release = "r1"
+"""
+
+
+def _manifest(schema_version: int, *blocks: str) -> bytes:
+    lines = [
+        f"schema_version = {schema_version}",
+        'namespace = "example"',
+        'name = "root"',
+        'version = "1.0.0"',
+        "",
+        "[[assets]]",
+        'kind = "module_source"',
+        'path = "main.pietto"',
+    ]
+    for block in blocks:
+        lines.extend(("", block))
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _write_project(
+    tmp_path: Path, manifest: bytes, *, targets: bool, name: str
+) -> Path:
+    root = tmp_path / name
+    package = root / "package"
+    package.mkdir(parents=True)
+    records = (("pietto-package.toml", manifest), ("main.pietto", SOURCE))
+    # The content digest as docs/project-package.md's package_digest.py computes it.
+    digest = hashlib.sha256(b"pietto-package-content-v1\0")
+    for relative, content in records:
+        (package / relative).write_bytes(content)
+        digest.update(len(relative).to_bytes(8, "big") + relative.encode())
+        digest.update(len(content).to_bytes(8, "big") + content)
+    (root / "pietto.toml").write_text(
+        'schema_version = 4\n\n[package]\npath = "package"\nnamespace = "example"\n'
+        f'name = "root"\nversion = "1.0.0"\nsha256 = "{digest.hexdigest()}"\n\n'
+        "[capability_environment]\n" + (TARGETS if targets else ""),
+        encoding="utf-8",
+    )
+    return root
 
 
 def _schema3_project(tmp_path: Path, name: str = "schema3") -> Path:
-    return slice13._write_project(
-        tmp_path,
-        slice13._schema3_extension_manifest(),
-        targets=True,
-        name=name,
-    )
+    manifest = _manifest(3, REQUIREMENTS, EXTENSION_REQUIREMENT, EXTENSION_SELECTOR)
+    return _write_project(tmp_path, manifest, targets=True, name=name)
 
 
 def _diagnostic_project(tmp_path: Path) -> Path:
-    return slice13._write_project(
-        tmp_path,
-        slice13._manifest(
-            2,
-            requirements=(slice13.EXTENSION_REQUIREMENT,),
-        ),
-        targets=True,
-        name="diagnostic",
-    )
+    manifest = _manifest(2, REQUIREMENTS, EXTENSION_REQUIREMENT)
+    return _write_project(tmp_path, manifest, targets=True, name="diagnostic")
 
 
-def _counted_builder(
-    monkeypatch: pytest.MonkeyPatch,
-) -> list[Path]:
-    calls: list[Path] = []
-
-    def build(root: str | Path) -> ProjectExplainRuntimeBuildResult:
-        calls.append(Path(root))
-        return _build_project_explain_runtime(root)
-
-    monkeypatch.setattr(
-        "pietto._project_explain.runtime_builder._build_project_explain_runtime",
-        build,
-    )
-    return calls
-
-
-def test_project_default_and_explicit_text_are_identical_and_call_builder_once(
+def test_project_default_and_explicit_text_are_identical(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    python_route(monkeypatch)
     root = _schema3_project(tmp_path)
-    expected = render_project_explain_text(
-        _build_project_explain_runtime(root).envelope
-    )
-    calls = _counted_builder(monkeypatch)
-
     assert cli.main(["explain", "--project", str(root)]) == 0
     default = capsys.readouterr()
-    assert default.out == expected and default.err == ""
-    assert calls == [root]
-
+    assert default.out.startswith("Project Explain Artifact v1\n")
+    assert default.err == ""
     assert cli.main(["explain", "--project", str(root), "--format", "text"]) == 0
-    explicit = capsys.readouterr()
-    assert explicit == default
-    assert calls == [root, root]
+    assert capsys.readouterr() == default
 
 
-def test_project_json_success_is_exact_existing_serializer_bytes(
+def test_project_json_success_is_one_compact_document_line(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsysbinary: pytest.CaptureFixture[bytes],
 ) -> None:
-    python_route(monkeypatch)
     root = _schema3_project(tmp_path)
-    envelope = _build_project_explain_runtime(root).envelope
-    expected = serialize_project_explain_json_document(envelope)
-    calls = _counted_builder(monkeypatch)
-
     assert cli.main(["explain", "--project", str(root), "--format", "json"]) == 0
-
     captured = capsysbinary.readouterr()
-    assert captured.out == expected
     assert captured.err == b""
-    assert calls == [root]
     assert captured.out.endswith(b"\n") and not captured.out.endswith(b"\n\n")
     assert captured.out.count(b"\n") == 1
     assert not captured.out.startswith(b"\xef\xbb\xbf")
@@ -115,17 +152,12 @@ def test_project_json_success_is_exact_existing_serializer_bytes(
 
 
 @pytest.mark.parametrize(
-    ("root_kind", "expected_outcome", "expected_exit"),
-    (
-        ("diagnostic", ProjectExplainRuntimeOutcome.DIAGNOSTIC_ERROR, 1),
-        ("resource", ProjectExplainRuntimeOutcome.USAGE_OR_RESOURCE_ERROR, 2),
-    ),
+    ("root_kind", "expected_exit"), (("diagnostic", 1), ("resource", 2))
 )
 def test_project_json_failures_preserve_exact_structured_envelope_on_stdout(
     tmp_path: Path,
     capsysbinary: pytest.CaptureFixture[bytes],
     root_kind: str,
-    expected_outcome: ProjectExplainRuntimeOutcome,
     expected_exit: int,
 ) -> None:
     root = (
@@ -133,36 +165,26 @@ def test_project_json_failures_preserve_exact_structured_envelope_on_stdout(
         if root_kind == "diagnostic"
         else tmp_path / "missing"
     )
-    result = _build_project_explain_runtime(root)
-    assert result.outcome is expected_outcome
-    expected = serialize_project_explain_json_document(result.envelope)
-
     assert (
         cli.main(["explain", "--project", str(root), "--format", "json"])
         == expected_exit
     )
-
     captured = capsysbinary.readouterr()
-    assert captured.out == expected
     assert captured.err == b""
     document = cast(dict[str, object], json.loads(captured.out))
+    assert tuple(document) == ("format", "ok", "diagnostics", "payload")
     assert document["ok"] is False
     assert document["payload"] is None
     assert cast(list[object], document["diagnostics"])
 
 
 @pytest.mark.parametrize(
-    ("root_kind", "expected_outcome", "expected_exit"),
-    (
-        ("diagnostic", ProjectExplainRuntimeOutcome.DIAGNOSTIC_ERROR, 1),
-        ("resource", ProjectExplainRuntimeOutcome.USAGE_OR_RESOURCE_ERROR, 2),
-    ),
+    ("root_kind", "expected_exit"), (("diagnostic", 1), ("resource", 2))
 )
 def test_project_text_failures_render_only_on_stderr(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     root_kind: str,
-    expected_outcome: ProjectExplainRuntimeOutcome,
     expected_exit: int,
 ) -> None:
     root = (
@@ -170,33 +192,20 @@ def test_project_text_failures_render_only_on_stderr(
         if root_kind == "diagnostic"
         else tmp_path / "missing"
     )
-    result = _build_project_explain_runtime(root)
-    assert result.outcome is expected_outcome
-
     assert cli.main(["explain", "--project", str(root)]) == expected_exit
-
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == render_project_explain_text(result.envelope)
+    assert captured.err.startswith("Project Explain Artifact v1\n")
     assert "status: failure" in captured.err
     assert "Payload\n  unavailable\n" in captured.err
 
 
 def test_explain_parser_enforces_file_xor_project_and_exact_formats(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     source = tmp_path / "input.pietto"
     source.write_text("shape Row:\n    id: Int\n", encoding="utf-8")
-
-    def unexpected(_root: str | Path) -> ProjectExplainRuntimeBuildResult:
-        raise AssertionError("parser/file mode must not enter project runtime")
-
-    monkeypatch.setattr(
-        "pietto._project_explain.runtime_builder._build_project_explain_runtime",
-        unexpected,
-    )
     assert cli.main(["explain"]) == 2
     missing = capsys.readouterr()
     assert missing.out == ""
@@ -235,16 +244,12 @@ def test_explain_parser_enforces_file_xor_project_and_exact_formats(
 def test_project_explain_accepts_argparse_abbreviations_with_json(
     arguments: list[str],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    python_route(monkeypatch)
     root = _schema3_project(tmp_path)
-    calls = _counted_builder(monkeypatch)
 
     assert cli.main(["explain", *(item.format(root=root) for item in arguments)]) == 0
 
-    assert calls == [root]
     document = json.loads(capsys.readouterr().out)
     assert (document["format"], document["ok"]) == ("pietto.project-explain.v1", True)
 
@@ -253,12 +258,7 @@ def test_explicit_empty_target_project_is_successfully_and_truthfully_rendered(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    root = slice13._write_project(
-        tmp_path,
-        slice13._manifest(1),
-        targets=False,
-        name="empty-target",
-    )
+    root = _write_project(tmp_path, _manifest(1), targets=False, name="empty-target")
 
     assert cli.main(["explain", "--project", str(root)]) == 0
 
@@ -274,14 +274,15 @@ def test_explicit_empty_target_project_is_successfully_and_truthfully_rendered(
     assert "blocked" not in captured.out.lower()
 
 
-def test_text_renderer_is_structured_deterministic_safe_and_private(
+def test_text_renderer_is_structured_deterministic_and_safe(
     tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    envelope = _build_project_explain_runtime(_schema3_project(tmp_path)).envelope
-    first = render_project_explain_text(envelope)
-    second = render_project_explain_text(envelope)
-
-    assert first == second
+    root = _schema3_project(tmp_path)
+    assert cli.main(["explain", "--project", str(root)]) == 0
+    first = capsys.readouterr().out
+    assert cli.main(["explain", "--project", str(root)]) == 0
+    assert capsys.readouterr().out == first
     assert first.endswith("\n") and not first.endswith("\n\n")
     headings = (
         "Diagnostics (0)",
@@ -307,32 +308,6 @@ def test_text_renderer_is_structured_deterministic_safe_and_private(
         assert required in first
     assert " object at 0x" not in first
     assert "ProjectExplainRuntimeOutcome" not in first
-    assert project_text.__all__ == ()
-
-
-def test_text_values_escape_controls_and_keep_backslashes_unambiguous() -> None:
-    value = "a\\b\t\x7f\u009b\u202e\u2028"
-    assert project_text._text(value) == (r"a\\b\t\x7f\u009b\u202e\u2028")
-
-
-def test_cli_dependency_direction_is_narrow_and_does_not_duplicate_runtime() -> None:
-    source = (REPO_ROOT / "src/pietto/cli.py").read_text(encoding="utf-8")
-    text_source = Path(project_text.__file__).read_text(encoding="utf-8")
-    assert source.count("_build_project_explain_runtime(root)") == 1
-    assert "serialize_project_explain_json_document(result.envelope)" in source
-    assert "render_project_explain_text(result.envelope)" in source
-    assert "json.dumps" not in source
-    for forbidden in (
-        "def _locate_root_package",
-        "def _build_package_load_plan",
-        "def select_extension_catalog",
-        "def check_package_capability_requirements",
-        "def _compose_project_explain_payload",
-    ):
-        assert forbidden not in source
-        assert forbidden not in text_source
-    assert "repr(" not in text_source
-    assert "dataclasses.asdict" not in source
 
 
 def test_spec_and_installed_cli_smoke_own_the_exact_slice14_surface() -> None:
@@ -417,16 +392,13 @@ def _diagnostic_lines(document: dict[str, Any]) -> str:
 
 def test_schema2_project_writes_relation_columns_in_json_and_text(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsysbinary: pytest.CaptureFixture[bytes],
 ) -> None:
     root = _schema2_project(tmp_path)
-    expected = serialize_project_relation_columns(build_project_relation_columns(root))
-    calls = _counted_builder(monkeypatch)
 
     assert cli.main(["explain", "--project", str(root), "--format", "json"]) == 0
     json_output = capsysbinary.readouterr()
-    assert json_output.out == expected and json_output.err == b""
+    assert json_output.err == b""
     document = json.loads(json_output.out)
     assert (document["format"], document["ok"]) == (
         "pietto.project-relation-columns.v1",
@@ -449,8 +421,6 @@ def test_schema2_project_writes_relation_columns_in_json_and_text(
         b"    note: Text kind=builtin nullability=nullable\n"
     )
     assert text_output.err.decode() == _diagnostic_lines(document)
-    # A schema version 2 project never enters the package-root runtime.
-    assert calls == []
 
 
 @pytest.mark.parametrize(

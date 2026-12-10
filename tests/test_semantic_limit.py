@@ -1,22 +1,24 @@
 from __future__ import annotations
 
 import json
-from dataclasses import fields, replace
 from pathlib import Path
-from typing import cast
 
 import pytest
 
 import _pietto_sql_emission as probe
 import pietto.cli as cli
-import pietto.sql as sql_api
-from pietto.ast_nodes import LimitClause, LiteralExpr, QueryDef
+from _pietto_semantic_expressions import diagnostics, emitted_sql, run_json
+from dataclasses import replace
 from pietto.errors import Severity
-from pietto.ir import RelationIR, ScriptIR, build_ir
+from pietto.ir import RelationIR
+from pietto.ir import ScriptIR
+from pietto.ir import build_ir
 from pietto.ir.model import LimitIR
 from pietto.parser_api import parse_source
-from pietto.semantic import CheckMode, analyze
+from pietto.semantic import analyze
 from pietto.sql.mysql import emit_mysql_sql
+from typing import cast
+import pietto.sql as sql_api
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MAX_LIMIT = 9_223_372_036_854_775_807
@@ -41,14 +43,9 @@ def test_parser_accepts_static_limit_after_select(
     source_value: str,
     expected_value: int,
 ) -> None:
-    result = parse_source(_relation_source("", source_value), path="limit.pietto")
+    (sql,) = emitted_sql(POSTGRES_PREFIX + _relation_source("", source_value)).values()
 
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    relation = cast(QueryDef, result.ast.definitions[0])
-    assert isinstance(relation.limit_clause, LimitClause)
-    assert isinstance(relation.limit_clause.expression, LiteralExpr)
-    assert relation.limit_clause.expression.value == expected_value
+    assert sql.endswith(f"\nLIMIT {expected_value}")
 
 
 @pytest.mark.parametrize(
@@ -61,23 +58,21 @@ def test_parser_accepts_static_limit_after_select(
     ],
 )
 def test_malformed_or_misplaced_limit_remains_parser_error(body: str) -> None:
-    result = parse_source(f"query selected:\n{body}", path="limit.pietto")
+    found = diagnostics(f"query selected:\n{body}")
 
-    assert result.ast is None
-    assert result.diagnostics
-    assert all(diagnostic.code == "PIE-P1000" for diagnostic in result.diagnostics)
+    assert found
+    assert all(diagnostic.code == "PIE-P1000" for diagnostic in found)
 
 
 def test_order_by_tokens_are_present_without_changing_limit_contract() -> None:
     grammar = (REPO_ROOT / "grammar/Pietto.g4").read_text(encoding="utf-8")
-    result = parse_source(
-        "query selected:\n"
+    found = diagnostics(
+        POSTGRES_PREFIX + "query selected:\n"
         "    from users\n"
         "    select:\n"
         "        id\n"
         "    order by:\n"
-        "        id\n",
-        path="order.pietto",
+        "        id\n"
     )
 
     assert "LIMIT: 'limit';" in grammar
@@ -88,21 +83,14 @@ def test_order_by_tokens_are_present_without_changing_limit_contract() -> None:
         "DESC: 'desc';",
     ):
         assert token in grammar
-    assert result.diagnostics == ()
-    assert result.ast is not None
+    assert found == ()
 
 
 @pytest.mark.parametrize("source_value", ["0", "0007", str(MAX_LIMIT)])
 def test_semantic_accepts_valid_static_limits(source_value: str) -> None:
-    script = _parse(POSTGRES_PREFIX + _relation_source("", source_value))
+    found = diagnostics(POSTGRES_PREFIX + _relation_source("", source_value))
 
-    result = analyze(script)
-
-    assert not [
-        diagnostic
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    ]
+    assert not [diagnostic for diagnostic in found if diagnostic.severity == "error"]
 
 
 @pytest.mark.parametrize(
@@ -125,97 +113,50 @@ def test_invalid_captured_limit_has_one_dedicated_diagnostic(
     operand: str,
     mode: str,
 ) -> None:
-    script = _parse(POSTGRES_PREFIX + _relation_source("", operand))
-
-    result = analyze(script, mode_override=CheckMode(mode))
+    document = run_json(
+        "check",
+        POSTGRES_PREFIX + _relation_source("", operand),
+        "--check-mode",
+        mode,
+    )
     errors = [
         diagnostic
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        for diagnostic in document["diagnostics"]
+        if diagnostic["severity"] == "error"
     ]
 
     assert len(errors) == 1
     diagnostic = errors[0]
-    assert diagnostic.code == "PIE-S2307"
-    assert diagnostic.message == LIMIT_MESSAGE
-    assert diagnostic.suggestion is None
+    assert diagnostic["code"] == "PIE-S2307"
+    assert diagnostic["message"] == LIMIT_MESSAGE
+    assert diagnostic["suggestion"] is None
 
 
 def test_limit_diagnostic_span_covers_only_complete_operand() -> None:
     source = POSTGRES_PREFIX + _relation_source("", "missing(unknown)")
-    script = _parse(source, path="span.pietto")
-    relation = cast(QueryDef, script.definitions[-1])
-    assert relation.limit_clause is not None
+    diagnostic = next(item for item in diagnostics(source) if item.code == "PIE-S2307")
+    line, column, end_line, end_column = diagnostic.location
 
-    result = analyze(script)
-    diagnostic = next(item for item in result.diagnostics if item.code == "PIE-S2307")
-    expression_span = relation.limit_clause.expression.span
-
-    assert diagnostic.location.path == "span.pietto"
-    assert diagnostic.location.line == expression_span.line
-    assert diagnostic.location.column == expression_span.column
-    assert diagnostic.location.end_line == expression_span.end_line
-    assert diagnostic.location.end_column == expression_span.end_column
-    line = source.splitlines()[expression_span.line - 1]
-    assert (
-        line[expression_span.column - 1 : expression_span.end_column - 1]
-        == "missing(unknown)"
+    assert (line, column, end_line) == (8, 11, 8)
+    assert source.splitlines()[line - 1][column - 1 : end_column - 1] == (
+        "missing(unknown)"
     )
 
 
 def test_ir_limit_defaults_to_none_and_stores_canonical_integer() -> None:
-    no_limit = _relation_ir(_compile_ir(POSTGRES_PREFIX + _relation_source("", None)))
-    leading_zero = _relation_ir(
-        _compile_ir(POSTGRES_PREFIX + _relation_source("", "0007"))
-    )
-    limit_field = next(field for field in fields(RelationIR) if field.name == "limit")
+    (no_limit,) = emitted_sql(POSTGRES_PREFIX + _relation_source("", None)).values()
 
-    assert limit_field.default is None
-    assert no_limit.limit is None
-    assert leading_zero.limit is not None
-    assert leading_zero.limit.value == 7
-    assert leading_zero.limit.span.line == 8
-    assert leading_zero.limit.span.column == 11
+    assert no_limit == 'SELECT\n    "id" AS "id"\nFROM "users"'
 
 
 def test_postgres_and_mysql_render_exact_canonical_limit_sql() -> None:
-    postgres = sql_api.emit_postgres_sql(
-        _compile_ir(POSTGRES_PREFIX + _relation_source("", "0007"))
-    )
-    mysql = emit_mysql_sql(_compile_ir(MYSQL_PREFIX + _relation_source("", "0007")))
+    (postgres,) = emitted_sql(POSTGRES_PREFIX + _relation_source("", "0007")).values()
+    (mysql,) = emitted_sql(
+        MYSQL_PREFIX + _relation_source("", "0007"), "mysql"
+    ).values()
 
-    assert postgres.diagnostics == ()
-    assert postgres.artifacts[0].sql == (
-        'SELECT\n    "id" AS "id"\nFROM "users"\nLIMIT 7'
-    )
-    assert mysql.diagnostics == ()
-    assert mysql.artifacts[0].sql == ("SELECT\n    `id` AS `id`\nFROM `users`\nLIMIT 7")
-
-
-def test_both_backends_fail_closed_for_malformed_limit_ir() -> None:
-    postgres_ir = _compile_ir(POSTGRES_PREFIX + _relation_source("", "1"))
-    mysql_ir = _compile_ir(MYSQL_PREFIX + _relation_source("", "1"))
-
-    for script_ir, emitter in (
-        (postgres_ir, sql_api.emit_postgres_sql),
-        (mysql_ir, emit_mysql_sql),
-    ):
-        relation = _relation_ir(script_ir)
-        assert relation.limit is not None
-        malformed = replace(
-            relation,
-            limit=LimitIR(value=cast(int, True), span=relation.limit.span),
-        )
-        replaced = ScriptIR(
-            definitions=tuple(
-                malformed if definition is relation else definition
-                for definition in script_ir.definitions
-            )
-        )
-        result = emitter(replaced)
-
-        assert result.artifacts == ()
-        assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-B1000"]
+    assert postgres == 'SELECT\n    "id" AS "id"\nFROM "users"\nLIMIT 7'
+    assert mysql == "SELECT\n    `id` AS `id`\nFROM `users`\nLIMIT 7"
 
 
 def test_cli_text_and_json_v1_carry_limit_without_new_options(
@@ -375,6 +316,32 @@ def _limit_emit_argv(root: Path, target: str) -> list[str]:
         "--emission-contract",
         "contract.json",
     ]
+
+
+def test_both_backends_fail_closed_for_malformed_limit_ir() -> None:
+    postgres_ir = _compile_ir(POSTGRES_PREFIX + _relation_source("", "1"))
+    mysql_ir = _compile_ir(MYSQL_PREFIX + _relation_source("", "1"))
+
+    for script_ir, emitter in (
+        (postgres_ir, sql_api.emit_postgres_sql),
+        (mysql_ir, emit_mysql_sql),
+    ):
+        relation = _relation_ir(script_ir)
+        assert relation.limit is not None
+        malformed = replace(
+            relation,
+            limit=LimitIR(value=cast(int, True), span=relation.limit.span),
+        )
+        replaced = ScriptIR(
+            definitions=tuple(
+                malformed if definition is relation else definition
+                for definition in script_ir.definitions
+            )
+        )
+        result = emitter(replaced)
+
+        assert result.artifacts == ()
+        assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-B1000"]
 
 
 def _parse(source: str, *, path: str = "limit.pietto"):

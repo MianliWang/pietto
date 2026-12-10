@@ -1,75 +1,566 @@
+"""RANK and DENSE_RANK windows as `pietto check`, `explain` and `emit-sql` report them.
+
+The ranking fact's advance policy and peer posture are public as the SQL
+window function that emit-sql writes; the analyzer's other facts only as
+explain's relation input and projections and the project relation column view.
+"""
+
 from __future__ import annotations
 
-import dataclasses
-from typing import Any, cast
-
+from pathlib import Path
+from typing import Any
 
 import pytest
 
-import pietto.semantic.window_analysis as window_analysis
-from pietto._project.model import (
-    ProjectResolvedType,
-    ProjectResolvedTypeKind,
-    ProjectRowField,
-    ProjectRowFieldNullability,
-    ProjectRowFieldProvenanceKind,
-    ProjectRowResultRole,
-    ProjectRowSchema,
-    ProjectSymbol,
-    ProjectSymbolKind,
-    ProjectSymbolNamespace,
-)
-from pietto._project.row_dependency_graph import ProjectRowDependencyNodeKind
-from pietto._project.window_semantics import (
-    WindowDependencyRole,
-    WindowResultProjectFact,
-    build_window_result_project_fact,
-)
-from pietto.ast_nodes import (
-    CallExpr,
-    DottedNameExpr,
-    Expression,
-    GroupByClause,
-    GroupByItem,
-    LetBinding,
-    LetClause,
-    NameExpr,
-    QueryDef,
-    Script,
-    SatisfyingClause,
-    SelectItem,
-    SourceDef,
-    TableDef,
-    WindowExpr,
-    WindowSpec,
-)
-from pietto.errors import Diagnostic, SourceLocation
+from _pietto_cli_public import Run, check, emit_sql, project, run
+from pietto.ast_nodes import Expression
+from pietto.ast_nodes import NameExpr
+from pietto.ast_nodes import QueryDef
+from pietto.ast_nodes import Script
+from pietto.ast_nodes import SourceDef
+from pietto.ast_nodes import TableDef
+from pietto.ast_nodes import WindowExpr
+from pietto.ast_nodes import WindowSpec
+from pietto.errors import Diagnostic
 from pietto.parser_api import parse_source
 from pietto.semantic import analyze
-from pietto.semantic.generic_compatibility import (
-    ConcreteTypeExpression,
-    SignatureMatch,
-    bind_signature,
-)
-from pietto.semantic.model import EffectiveNullability, TypeKind, ValueType
-from pietto.semantic.nullability_formulas import (
-    NonNullFormula,
-    NullabilityEvaluationContext,
-    NullabilityEvaluationMatch,
-    evaluate_signature_result_nullability,
-)
-from pietto.semantic.window_semantics import (
-    RankingAdvancePolicy,
-    RankingWindowSemanticFact,
-    WindowExpressionAnalysis,
-    WindowExpressionSemanticFact,
-    WindowExpressionStage,
-    WindowExpressionUnsupported,
-    WindowResultAvailabilityKind,
+from pietto.semantic.model import ValueType
+from pietto.semantic.window_semantics import RankingAdvancePolicy
+from pietto.semantic.window_semantics import RankingWindowSemanticFact
+from pietto.semantic.window_semantics import WindowExpressionAnalysis
+from pietto.semantic.window_semantics import WindowExpressionUnsupported
+from typing import cast
+import dataclasses
+import pietto.semantic.window_analysis as window_analysis
+
+FUNCTIONS = ("rank", "dense_rank")
+LET_HINT = "; compute it in a `let` and name that `let` in the window"
+MATRIX = (
+    ("query", False, False),
+    ("query", True, False),
+    ("table", False, False),
+    ("table", True, False),
+    ("query", False, True),
+    ("query", True, True),
+    ("table", False, True),
+    ("table", True, True),
 )
 
 
 def _program(
+    *,
+    kind: str = "query",
+    call: str = "rank()",
+    order: tuple[str, ...] = ("observed_at",),
+    partition: tuple[str, ...] = (),
+    direction: str | None = None,
+    upstream: bool = False,
+    before: tuple[str, ...] = (),
+    after: tuple[str, ...] = (),
+    clause: str = "",
+    where: bool = False,
+    final_order: bool = False,
+    limit: bool = False,
+) -> str:
+    prefix = (
+        "shape Row:\n"
+        "    id: Int\n"
+        "    observed_at: Timestamp\n"
+        "    label: Text\n"
+        'source rows: Row = postgres.table("rows")\n'
+    )
+    input_name = "rows"
+    if upstream:
+        prefix += (
+            "table intermediate:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        observed_at\n"
+            "        label\n"
+        )
+        input_name = "intermediate"
+    lines = [f"{kind} ranked:", f"    from {input_name}"]
+    if clause == "let":
+        lines.append("    let local_id = id")
+    if where:
+        lines.append("    where id > 0")
+    if clause.startswith("group by "):
+        lines.append(f"    {clause}")
+    lines.append("    select:")
+    lines.extend(f"        {value}" for value in before)
+    lines.append(f"        ranking_value = {call} window(")
+    if partition:
+        lines.append("            partition by")
+        lines.extend(
+            ",\n".join(f"                {value}" for value in partition).splitlines()
+        )
+    if order:
+        lines.append("            order by")
+        suffix = f" {direction}" if direction is not None else ""
+        lines.extend(
+            ",\n".join(
+                f"                {value}{suffix}" for value in order
+            ).splitlines()
+        )
+    lines[-1] += ")"
+    lines.extend(f"        {value}" for value in after)
+    if clause == "having":
+        lines.append("    having id")
+    if final_order:
+        lines.extend(("    order by:", "        observed_at"))
+    if limit:
+        lines.append("    limit 10")
+    return prefix + "\n".join(lines) + "\n"
+
+
+def _diagnostics(result: Run) -> list[tuple[Any, ...]]:
+    """Code, message, line, column, end line and end column of each diagnostic."""
+    assert result.code == 1
+    return [
+        (
+            item["code"],
+            item["message"],
+            *(
+                item["location"][key]
+                for key in ("line", "column", "end_line", "end_column")
+            ),
+        )
+        for item in result.json["diagnostics"]
+    ]
+
+
+def _call_diagnostic(code: str, message: str, call: str) -> tuple[Any, ...]:
+    """A diagnostic on the window call of the `ranking_value` line."""
+    return (code, message, 9, 25, 9, 25 + len(call))
+
+
+def _ranked(directory: Path) -> dict[str, Any]:
+    """The `ranked` relation of `pietto explain main.pietto --format json`."""
+    explained = run("explain", "main.pietto", "--format", "json", cwd=directory)
+    assert explained.code == 0
+    (relation,) = (
+        item
+        for item in explained.json["metadata"]["relations"]
+        if item["name"] == "ranked"
+    )
+    return relation
+
+
+def _accepted(
+    directory: Path, text: str
+) -> list[tuple[str, str, str, tuple[int, ...]]]:
+    """Check is clean; explain's projections (name, type, nullability, location)."""
+    result = check(directory, text)
+    assert (result.code, result.json["diagnostics"]) == (0, [])
+    return [
+        (
+            item["name"],
+            item["type"]["name"],
+            item["type"]["nullability"],
+            tuple(
+                item["location"][key]
+                for key in ("line", "column", "end_line", "end_column")
+            ),
+        )
+        for item in _ranked(directory)["projections"]
+    ]
+
+
+RANKING_VALUE = ("ranking_value", "Int", "non_null", (9, 9, 11, 29))
+
+
+@pytest.mark.parametrize(
+    ("call", "function", "type_name"),
+    (
+        ("row_number()", "ROW_NUMBER", "Int"),
+        ("rank()", "RANK", "Int"),
+        ("dense_rank()", "DENSE_RANK", "Int"),
+        ("percent_rank()", "PERCENT_RANK", "Float"),
+    ),
+)
+def test_ranking_policy_is_the_emitted_window_function(
+    tmp_path: Path, call: str, function: str, type_name: str
+) -> None:
+    source = _program(call=call)
+    assert _accepted(tmp_path, source) == [
+        ("ranking_value", type_name, "non_null", (9, 9, 11, 29))
+    ]
+    emitted = emit_sql(tmp_path, source, "postgres", "--format", "json")
+    assert emitted.code == 0
+    assert [
+        item["sql"] for item in emitted.json["artifacts"] if item["name"] == "ranked"
+    ] == [
+        f"SELECT\n    {function}() OVER "
+        '(ORDER BY "observed_at" ASC) AS "ranking_value"\nFROM "rows"'
+    ]
+
+
+@pytest.mark.parametrize(
+    ("call", "outcome"),
+    (
+        ("row_number()", None),
+        ("dense_rank()", None),
+        ("Rank()", ("PIE-S2103", "Unknown function: Rank")),
+        ("RANK()", ("PIE-S2103", "Unknown function: RANK")),
+        ("Dense_Rank()", ("PIE-S2103", "Unknown function: Dense_Rank")),
+        ("ext.rank()", ("PIE-S2103", "Unknown function: ext.rank")),
+        (
+            "first_value()",
+            (
+                "PIE-S2104",
+                "Invalid arguments for function first_value: expected 1, got 0",
+            ),
+        ),
+        (
+            "last_value()",
+            (
+                "PIE-S2104",
+                "Invalid arguments for function last_value: expected 1, got 0",
+            ),
+        ),
+        (
+            "nth_value()",
+            (
+                "PIE-S2104",
+                "Invalid arguments for function nth_value: expected 2, got 0",
+            ),
+        ),
+        (
+            "lag()",
+            (
+                "PIE-S2104",
+                "Invalid arguments for function lag: expected 1 through 3, got 0",
+            ),
+        ),
+        (
+            "lead()",
+            (
+                "PIE-S2104",
+                "Invalid arguments for function lead: expected 1 through 3, got 0",
+            ),
+        ),
+    ),
+)
+def test_exact_ranking_identity_legality_case_namespace_and_later_functions(
+    tmp_path: Path, call: str, outcome: tuple[str, str] | None
+) -> None:
+    source = _program(call=call)
+    if outcome is None:
+        assert _accepted(tmp_path, source) == [RANKING_VALUE]
+    else:
+        assert _diagnostics(check(tmp_path, source)) == [
+            _call_diagnostic(*outcome, call)
+        ]
+
+
+@pytest.mark.parametrize(
+    ("function_name", "kind", "qualified", "upstream"),
+    tuple(
+        (function_name, *case)
+        for function_name in ("row_number", *FUNCTIONS)
+        for case in MATRIX
+    ),
+)
+def test_ranking_result_is_int_non_null_in_explain_and_project_columns(
+    tmp_path: Path, function_name: str, kind: str, qualified: bool, upstream: bool
+) -> None:
+    input_name = "intermediate" if upstream else "rows"
+    order = f"{input_name}.observed_at" if qualified else "observed_at"
+    source = _program(
+        kind=kind, call=f"{function_name}()", order=(order,), upstream=upstream
+    )
+    first = 15 if upstream else 9
+    assert _accepted(tmp_path, source) == [
+        (
+            "ranking_value",
+            "Int",
+            "non_null",
+            (first, 9, first + 2, 29 + len(order) - 11),
+        )
+    ]
+    relation = _ranked(tmp_path)
+    assert (relation["kind"], relation["input"]) == (
+        kind,
+        {"name": input_name, "kind": "table" if upstream else "source"},
+    )
+    root = project(tmp_path, {"main.pietto": source})
+    columns = run("explain", "--project", root, "--format", "json")
+    assert columns.code == 0
+    assert [
+        (item["kind"], item["columns"])
+        for item in columns.json["relations"]
+        if item["name"] == "ranked"
+    ] == [
+        (
+            kind,
+            [
+                {
+                    "name": "ranking_value",
+                    "nullability": "non_null",
+                    "type": {"kind": "builtin", "name": "Int"},
+                }
+            ],
+        )
+    ]
+
+
+@pytest.mark.parametrize("function_name", FUNCTIONS)
+@pytest.mark.parametrize(
+    ("ordinary", "first"),
+    (
+        ("id", ("id", "Int", "non_null", (9, 9, 9, 11))),
+        ("renamed = id", ("renamed", "Int", "non_null", (9, 9, 9, 21))),
+        ("literal = 1", ("literal", "Int", "non_null", (9, 9, 9, 20))),
+        ("text = label", ("text", "Text", "non_null", (9, 9, 9, 21))),
+        ("sum_id = id + 1", ("sum_id", "Int", "unknown", (9, 9, 9, 24))),
+        ("lowered = lower(label)", ("lowered", "Text", "non_null", (9, 9, 9, 31))),
+    ),
+)
+def test_rank_dense_rank_coexist_with_ordinary_outputs(
+    tmp_path: Path,
+    function_name: str,
+    ordinary: str,
+    first: tuple[str, str, str, tuple[int, ...]],
+) -> None:
+    source = _program(call=f"{function_name}()", before=(ordinary,))
+    assert _accepted(tmp_path, source) == [
+        first,
+        ("ranking_value", "Int", "non_null", (10, 9, 12, 29)),
+    ]
+
+
+@pytest.mark.parametrize("function_name", FUNCTIONS)
+@pytest.mark.parametrize("arguments", ("id", "id, observed_at", "label", "id, label"))
+def test_wrong_rank_dense_rank_arity_uses_pie_s2104(
+    tmp_path: Path, function_name: str, arguments: str
+) -> None:
+    call = f"{function_name}({arguments})"
+    message = (
+        f"Invalid arguments for function {function_name}: expected 0, got "
+        f"{len(arguments.split(', '))}"
+    )
+    assert _diagnostics(check(tmp_path, _program(call=call))) == [
+        _call_diagnostic("PIE-S2104", message, call)
+    ]
+
+
+@pytest.mark.parametrize("function_name", FUNCTIONS)
+@pytest.mark.parametrize(
+    "partition", (("id",), ("id", "label"), ("rows.id",), ("id + 1",))
+)
+def test_ranking_partition_shapes_remain_unsupported(
+    tmp_path: Path, function_name: str, partition: tuple[str, ...]
+) -> None:
+    call = f"{function_name}()"
+    source = _program(call=call, partition=partition)
+    if partition != ("id + 1",):
+        assert [item[0] for item in _accepted(tmp_path, source)] == ["ranking_value"]
+        return
+    message = (
+        f"Unsupported window computation for function {function_name}: "
+        f"window partition expression must be a direct field{LET_HINT}"
+    )
+    assert _diagnostics(check(tmp_path, source)) == [
+        _call_diagnostic("PIE-S2103", message, call)
+    ]
+
+
+@pytest.mark.parametrize("function_name", FUNCTIONS)
+@pytest.mark.parametrize(
+    ("order", "direction"),
+    (
+        ((), None),
+        (("observed_at", "id"), None),
+        (("observed_at", "id", "label"), None),
+        (("observed_at",), "asc"),
+        (("observed_at",), "desc"),
+        (("rows.observed_at",), "asc"),
+    ),
+)
+def test_ranking_order_cardinality_and_direction_remain_unsupported(
+    tmp_path: Path,
+    function_name: str,
+    order: tuple[str, ...],
+    direction: str | None,
+) -> None:
+    call = f"{function_name}()"
+    source = _program(
+        call=call,
+        order=order,
+        partition=("id",) if not order else (),
+        direction=direction,
+    )
+    if order:
+        assert [item[0] for item in _accepted(tmp_path, source)] == ["ranking_value"]
+        return
+    message = (
+        f"Unsupported window computation for function {function_name}: "
+        "requires at least one window order field"
+    )
+    assert _diagnostics(check(tmp_path, source)) == [
+        _call_diagnostic("PIE-S2103", message, call)
+    ]
+
+
+@pytest.mark.parametrize("function_name", FUNCTIONS)
+@pytest.mark.parametrize(
+    ("order", "hint"),
+    (("id + 1", LET_HINT), ("lower(label)", LET_HINT), ("1", "")),
+)
+def test_ranking_computed_order_fields_fail_closed(
+    tmp_path: Path, function_name: str, order: str, hint: str
+) -> None:
+    call = f"{function_name}()"
+    message = (
+        f"Unsupported window computation for function {function_name}: "
+        f"window order expression must be a direct field{hint}"
+    )
+    result = check(tmp_path, _program(call=call, order=(order,)))
+    assert _diagnostics(result) == [_call_diagnostic("PIE-S2103", message, call)]
+
+
+@pytest.mark.parametrize("function_name", FUNCTIONS)
+@pytest.mark.parametrize(
+    "order",
+    (
+        "missing",
+        "other.observed_at",
+        "rows.missing",
+        "rows.extra.observed_at",
+        "ranking_value",
+    ),
+)
+def test_ranking_unknown_and_invalid_qualified_order_fields_fail_closed(
+    tmp_path: Path, function_name: str, order: str
+) -> None:
+    result = check(tmp_path, _program(call=f"{function_name}()", order=(order,)))
+    assert _diagnostics(result) == [
+        ("PIE-S2102", f"Unknown field: {order}", 11, 17, 11, 17 + len(order))
+    ]
+
+
+@pytest.mark.parametrize("function_name", FUNCTIONS)
+@pytest.mark.parametrize("kind", ("table", "query"))
+def test_ranking_original_source_qualifier_does_not_cross_upstream(
+    tmp_path: Path, function_name: str, kind: str
+) -> None:
+    source = _program(
+        kind=kind,
+        call=f"{function_name}()",
+        upstream=True,
+        order=("rows.observed_at",),
+    )
+    assert _diagnostics(check(tmp_path, source)) == [
+        ("PIE-S2102", "Unknown field: rows.observed_at", 17, 17, 17, 33)
+    ]
+
+
+MIXED_AGGREGATE = (
+    "PIE-S2312",
+    "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY",
+    12,
+    27,
+    12,
+    34,
+)
+GROUPED_WITHOUT_AGGREGATE = "Grouped output without an aggregate is not supported yet"
+
+
+@pytest.mark.parametrize("function_name", FUNCTIONS)
+@pytest.mark.parametrize(
+    ("clause", "after", "diagnostics"),
+    (
+        (
+            "group by id",
+            (),
+            [("PIE-S2320", GROUPED_WITHOUT_AGGREGATE, 8, 5, 8, 16)],
+        ),
+        (
+            "group by label",
+            (),
+            [("PIE-S2320", GROUPED_WITHOUT_AGGREGATE, 8, 5, 8, 19)],
+        ),
+        ("", ("aggregate_value = count()",), [MIXED_AGGREGATE]),
+        ("", ("aggregate_value = sum(id)",), [MIXED_AGGREGATE]),
+        ("having", (), [("PIE-S2323", "`having` requires GROUP BY", 12, 5, 12, 14)]),
+        ("let", (), []),
+    ),
+)
+def test_ranking_group_aggregate_satisfying_and_let_contexts_fail_closed(
+    tmp_path: Path,
+    function_name: str,
+    clause: str,
+    after: tuple[str, ...],
+    diagnostics: list[tuple[Any, ...]],
+) -> None:
+    source = _program(call=f"{function_name}()", clause=clause, after=after)
+    if diagnostics:
+        assert _diagnostics(check(tmp_path, source)) == diagnostics
+    else:
+        assert _accepted(tmp_path, source) == [
+            ("ranking_value", "Int", "non_null", (10, 9, 12, 29))
+        ]
+
+
+@pytest.mark.parametrize("function_name", FUNCTIONS)
+def test_ranking_windows_in_one_select_are_separate_occurrences(
+    tmp_path: Path, function_name: str
+) -> None:
+    second = f"ranking_value_0 = {function_name}() window(order by observed_at)"
+    source = _program(call=f"{function_name}()", after=(second,))
+    assert _accepted(tmp_path, source) == [
+        RANKING_VALUE,
+        ("ranking_value_0", "Int", "non_null", (12, 9, 12, 9 + len(second))),
+    ]
+
+
+@pytest.mark.parametrize("function_name", FUNCTIONS)
+@pytest.mark.parametrize(
+    ("where", "final_order", "limit"),
+    (
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (True, True, False),
+        (True, True, True),
+    ),
+)
+def test_ranking_where_final_order_and_limit_coexist_without_alias_visibility(
+    tmp_path: Path,
+    function_name: str,
+    where: bool,
+    final_order: bool,
+    limit: bool,
+) -> None:
+    source = _program(
+        call=f"{function_name}()",
+        where=where,
+        final_order=final_order,
+        limit=limit,
+    )
+    line = 10 if where else 9
+    assert _accepted(tmp_path, source) == [
+        ("ranking_value", "Int", "non_null", (line, 9, line + 2, 29))
+    ]
+
+
+@pytest.mark.parametrize("function_name", FUNCTIONS)
+def test_ranking_diagnostic_code_message_location_and_order_are_exact(
+    tmp_path: Path, function_name: str
+) -> None:
+    unknown = check(tmp_path, _program(call=f"{function_name}()", order=("missing",)))
+    assert _diagnostics(unknown) == [
+        ("PIE-S2102", "Unknown field: missing", 11, 17, 11, 24)
+    ]
+    call = f"X{function_name}()"
+    identity = check(tmp_path, _program(call=call))
+    assert _diagnostics(identity) == [
+        _call_diagnostic("PIE-S2103", f"Unknown function: X{function_name}", call)
+    ]
+
+
+def _forge_program(
     *,
     kind: str = "query",
     call: str = "rank()",
@@ -197,7 +688,7 @@ def _canonical_ranking_fact(
     input_name = "intermediate" if upstream else "rows"
     order = f"{input_name}.observed_at" if qualified else "observed_at"
     result, diagnostics, _, relation = _direct_analysis(
-        _program(
+        _forge_program(
             kind=kind,
             call=f"{function_name}()",
             order=(order,),
@@ -208,117 +699,6 @@ def _canonical_ranking_fact(
     assert diagnostics == []
     assert isinstance(result, RankingWindowSemanticFact)
     return result, relation
-
-
-def _row_number_core_fact(
-    *, qualified: bool = False, upstream: bool = False
-) -> WindowExpressionSemanticFact:
-    ranking_fact, relation = _canonical_ranking_fact(
-        function_name="row_number",
-        qualified=qualified,
-        upstream=upstream,
-    )
-    script, parsed_relation = _parsed_relation(
-        _program(
-            call="row_number()",
-            order=(
-                f"{'intermediate' if upstream else 'rows'}.observed_at"
-                if qualified
-                else "observed_at",
-            ),
-            upstream=upstream,
-        )
-    )
-    semantic = analyze(script)
-    target = semantic.model.from_resolutions[parsed_relation.from_clause]
-    input_schema = (
-        semantic.model.source_row_schemas[cast(SourceDef, target)]
-        if isinstance(target, SourceDef)
-        else semantic.model.relation_row_schemas[cast(TableDef | QueryDef, target)]
-    )
-    diagnostics: list[Diagnostic] = []
-    result = window_analysis.analyze_window_expression(
-        definition=parsed_relation,
-        item=parsed_relation.select_items[-1],
-        selected_output_ordinal=len(parsed_relation.select_items) - 1,
-        source_id="slice8.pietto",
-        input_schema=input_schema,
-        field_qualifier=parsed_relation.from_clause.source_name,
-        value_types={},
-        diagnostics=diagnostics,
-    )
-    assert diagnostics == []
-    assert isinstance(result, WindowExpressionAnalysis)
-    assert result.semantic_fact == ranking_fact.semantic_fact
-    assert relation == parsed_relation
-    return result.semantic_fact
-
-
-def _project_fact(
-    *,
-    function_name: str = "rank",
-    kind: str = "query",
-    qualified: bool = False,
-    upstream: bool = False,
-) -> WindowResultProjectFact:
-    source = _program(
-        kind=kind,
-        call=f"{function_name}()",
-        order=(
-            f"{'intermediate' if upstream else 'rows'}.observed_at"
-            if qualified
-            else "observed_at",
-        ),
-        upstream=upstream,
-    )
-    script, relation = _parsed_relation(source)
-    upstream_definition = next(
-        definition
-        for definition in script.definitions
-        if getattr(definition, "name", None) == ("intermediate" if upstream else "rows")
-    )
-    assert isinstance(upstream_definition, (SourceDef, TableDef, QueryDef))
-    symbol = ProjectSymbol(
-        namespace=ProjectSymbolNamespace.RELATION,
-        kind=ProjectSymbolKind.TABLE if upstream else ProjectSymbolKind.SOURCE,
-        name=upstream_definition.name,
-        path="slice8.pietto",
-        location=SourceLocation(path="slice8.pietto", line=1, column=1),
-        definition=upstream_definition,
-    )
-    schema = ProjectRowSchema(
-        fields={
-            "observed_at": ProjectRowField(
-                name="observed_at",
-                resolved_type=ProjectResolvedType(
-                    name="Timestamp",
-                    kind=ProjectResolvedTypeKind.BUILTIN,
-                ),
-                nullability=ProjectRowFieldNullability.NON_NULL,
-            )
-        }
-    )
-    result = build_window_result_project_fact(
-        definition=relation,
-        item=relation.select_items[-1],
-        selected_output_ordinal=len(relation.select_items) - 1,
-        source_id="slice8.pietto",
-        input_schema=schema,
-        upstream_symbol=symbol,
-    )
-    assert isinstance(result, WindowResultProjectFact)
-    return result
-
-
-def test_ranking_window_semantic_fact_shape_is_frozen_and_exact() -> None:
-    params = getattr(RankingWindowSemanticFact, "__dataclass_params__")
-    assert params.frozen and hasattr(RankingWindowSemanticFact, "__slots__")
-    assert tuple(
-        field.name for field in dataclasses.fields(RankingWindowSemanticFact)
-    ) == ("semantic_fact", "advance_policy")
-    for function_name in ("row_number", "rank", "dense_rank"):
-        fact, _ = _canonical_ranking_fact(function_name=function_name)
-        assert fact.identity == fact.semantic_fact.identity
 
 
 @pytest.mark.parametrize("case", range(12))
@@ -361,231 +741,6 @@ def test_ranking_window_semantic_fact_malformed_matrix_fails_closed(
         RankingWindowSemanticFact(semantic_fact=core, advance_policy=policy)
 
 
-@pytest.mark.parametrize("case", range(6))
-def test_identity_to_ranking_policy_mapping_is_exact_and_ordered(case: int) -> None:
-    expected = (
-        ("row_number", RankingAdvancePolicy.PER_ROW),
-        ("rank", RankingAdvancePolicy.GAPPED_PEER_RANK),
-        ("dense_rank", RankingAdvancePolicy.DENSE_PEER_RANK),
-    )
-    assert (
-        tuple(
-            (identity.name, policy)
-            for identity, policy in window_analysis._RANKING_POLICIES
-        )
-        == expected
-    )
-    if case < 3:
-        _, relation = _parsed_relation(_program(call=f"{expected[case][0]}()"))
-        expression = cast(WindowExpr, relation.select_items[-1].expression)
-        assert window_analysis._ranking_policy(expression) is expected[case][1]
-    else:
-        call = ("Rank()", "ext.rank()", "percent_rank()")[case - 3]
-        _, relation = _parsed_relation(_program(call=call))
-        expression = cast(WindowExpr, relation.select_items[-1].expression)
-        assert window_analysis._ranking_policy(expression) is None
-
-
-@pytest.mark.parametrize("function_name", ("row_number", "rank", "dense_rank"))
-def test_peer_sensitivity_and_gap_posture_are_exact(function_name: str) -> None:
-    fact, _ = _canonical_ranking_fact(function_name=function_name)
-    expected = {
-        "row_number": (False, False, RankingAdvancePolicy.PER_ROW),
-        "rank": (True, True, RankingAdvancePolicy.GAPPED_PEER_RANK),
-        "dense_rank": (True, False, RankingAdvancePolicy.DENSE_PEER_RANK),
-    }[function_name]
-    assert (
-        fact.peer_sensitive,
-        fact.gaps_after_multirow_peer_group,
-        fact.advance_policy,
-    ) == expected
-
-
-@pytest.mark.parametrize(
-    "call",
-    (
-        "row_number()",
-        "dense_rank()",
-        "Rank()",
-        "RANK()",
-        "Dense_Rank()",
-        "first_value()",
-        "last_value()",
-        "nth_value()",
-        "lag()",
-        "lead()",
-    ),
-)
-def test_exact_ranking_identity_legality_case_namespace_and_later_functions(
-    call: str,
-) -> None:
-    script, relation = _parsed_relation(_program(call=call))
-    semantic = analyze(script)
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    matching = [item for item in semantic.diagnostics if item.code == "PIE-S2103"]
-    if call in {"row_number()", "rank()", "dense_rank()"}:
-        assert matching == []
-        assert expression in semantic.model.expression_value_types
-    elif call in {
-        "lag()",
-        "lead()",
-        "first_value()",
-        "last_value()",
-        "nth_value()",
-    }:
-        argument_errors = [
-            item for item in semantic.diagnostics if item.code == "PIE-S2104"
-        ]
-        assert matching == []
-        assert len(argument_errors) == 1
-        name = call.removesuffix("()")
-        expected = 2 if name == "nth_value" else 1
-        assert argument_errors[0].message == (
-            f"Invalid arguments for function {name}: "
-            + (
-                "expected 1 through 3, got 0"
-                if name in {"lag", "lead"}
-                else f"expected {expected}, got 0"
-            )
-        )
-    else:
-        assert len(matching) == 1
-        assert matching[0].message == f"Unknown function: {call.removesuffix('()')}"
-
-
-def test_ranking_zero_argument_shared_signature_is_exact() -> None:
-    signature = window_analysis._RANKING_SIGNATURE
-    assert signature is window_analysis._ROW_NUMBER_SIGNATURE
-    assert window_analysis._RANKING_RESULT_FORMULA is (
-        window_analysis._ROW_NUMBER_RESULT_FORMULA
-    )
-    assert signature.type_variables == signature.parameters == ()
-    result_expression = signature.result
-    assert isinstance(result_expression, ConcreteTypeExpression)
-    assert (
-        result_expression.logical_type.name,
-        result_expression.logical_type.kind,
-    ) == ("Int", TypeKind.BUILTIN)
-
-
-def test_ranking_signature_binding_returns_builtin_int() -> None:
-    result = bind_signature(window_analysis._RANKING_SIGNATURE, ())
-    assert isinstance(result, SignatureMatch)
-    assert (
-        result.bindings,
-        result.constraint_evidence,
-        result.omitted_positions,
-    ) == ((), (), ())
-    assert (result.result_type.name, result.result_type.kind) == (
-        "Int",
-        TypeKind.BUILTIN,
-    )
-
-
-def test_ranking_non_null_formula_evaluates_exactly() -> None:
-    formula = window_analysis._RANKING_RESULT_FORMULA
-    assert isinstance(formula.nullability, NonNullFormula)
-    result = evaluate_signature_result_nullability(
-        formula,
-        NullabilityEvaluationContext(argument_nullabilities=(), omitted_positions=()),
-    )
-    assert isinstance(result, NullabilityEvaluationMatch)
-    assert result.value is EffectiveNullability.NON_NULL
-
-
-@pytest.mark.parametrize(
-    ("function_name", "kind", "qualified", "upstream"),
-    tuple(
-        (function_name, kind, qualified, upstream)
-        for function_name in ("rank", "dense_rank")
-        for kind, qualified, upstream in (
-            ("query", False, False),
-            ("query", True, False),
-            ("table", False, False),
-            ("table", True, False),
-            ("query", False, True),
-            ("query", True, True),
-            ("table", False, True),
-        )
-    ),
-)
-def test_rank_dense_rank_supported_result_shape_is_exact(
-    function_name: str, kind: str, qualified: bool, upstream: bool
-) -> None:
-    fact, relation = _canonical_ranking_fact(
-        function_name=function_name,
-        kind=kind,
-        qualified=qualified,
-        upstream=upstream,
-    )
-    core = fact.semantic_fact
-    value_type = core.result.value_type
-    order = core.expression.spec.order_by[0].expression
-    assert isinstance(relation, QueryDef if kind == "query" else TableDef)
-    assert core.identity.name == function_name
-    assert core.occurrence.relation_name == "ranked"
-    assert core.stage is WindowExpressionStage.WINDOW
-    assert core.result.kind is WindowResultAvailabilityKind.CONCRETE
-    assert value_type is not None
-    assert (value_type.resolved_type.name, value_type.resolved_type.kind) == (
-        "Int",
-        TypeKind.BUILTIN,
-    )
-    assert value_type.nullability is EffectiveNullability.NON_NULL
-    assert isinstance(order, DottedNameExpr if qualified else NameExpr)
-    assert fact.peer_key == (order,)
-
-
-@pytest.mark.parametrize(
-    ("function_name", "ordinary"),
-    (
-        ("rank", "id"),
-        ("rank", "renamed = id"),
-        ("rank", "literal = 1"),
-        ("rank", "text = label"),
-        ("rank", "sum_id = id + 1"),
-        ("rank", "lowered = lower(label)"),
-        ("dense_rank", "id"),
-        ("dense_rank", "renamed = id"),
-        ("dense_rank", "literal = 1"),
-        ("dense_rank", "text = label"),
-        ("dense_rank", "sum_id = id + 1"),
-        ("dense_rank", "lowered = lower(label)"),
-    ),
-)
-def test_rank_dense_rank_coexist_with_ordinary_outputs(
-    function_name: str, ordinary: str
-) -> None:
-    script, relation = _parsed_relation(
-        _program(call=f"{function_name}()", before=(ordinary,))
-    )
-    semantic = analyze(script)
-    assert not any(item.code == "PIE-S2103" for item in semantic.diagnostics)
-    expression = cast(WindowExpr, relation.select_items[1].expression)
-    assert expression in semantic.model.expression_value_types
-    assert "ranking_value" in semantic.model.relation_row_schemas[relation].fields
-
-
-@pytest.mark.parametrize(
-    ("qualified", "upstream"),
-    ((False, False), (True, False), (False, True), (True, True)),
-)
-def test_row_number_peer_insensitive_per_row_regression_is_exact(
-    qualified: bool, upstream: bool
-) -> None:
-    ranking_fact, _ = _canonical_ranking_fact(
-        function_name="row_number",
-        qualified=qualified,
-        upstream=upstream,
-    )
-    core = _row_number_core_fact(qualified=qualified, upstream=upstream)
-    assert ranking_fact.semantic_fact == core
-    assert ranking_fact.advance_policy is RankingAdvancePolicy.PER_ROW
-    assert not ranking_fact.peer_sensitive
-    assert ranking_fact.peer_key == ()
-    assert not ranking_fact.gaps_after_multirow_peer_group
-
-
 @pytest.mark.parametrize(
     ("function_name", "qualified"),
     (
@@ -610,447 +765,3 @@ def test_ranking_analysis_is_structurally_repeatable(
     )
     assert first == second
     assert hash(first) == hash(second)
-
-
-@pytest.mark.parametrize(
-    ("function_name", "arguments"),
-    (
-        ("rank", "id"),
-        ("rank", "id, observed_at"),
-        ("rank", "label"),
-        ("rank", "id, label"),
-        ("dense_rank", "id"),
-        ("dense_rank", "id, observed_at"),
-        ("dense_rank", "label"),
-        ("dense_rank", "id, label"),
-    ),
-)
-def test_wrong_rank_dense_rank_arity_uses_pie_s2104(
-    function_name: str, arguments: str
-) -> None:
-    result, diagnostics, _, relation = _direct_analysis(
-        _program(call=f"{function_name}({arguments})")
-    )
-    assert isinstance(result, WindowExpressionUnsupported)
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    assert [item.code for item in diagnostics] == ["PIE-S2104"]
-    assert diagnostics[0].message == (
-        f"Invalid arguments for function {function_name}: expected 0, got "
-        f"{len(expression.call.arguments)}"
-    )
-    assert diagnostics[0].location == SourceLocation(
-        path=expression.call.span.path,
-        line=expression.call.span.line,
-        column=expression.call.span.column,
-        end_line=expression.call.span.end_line,
-        end_column=expression.call.span.end_column,
-    )
-
-
-@pytest.mark.parametrize(
-    ("function_name", "partition"),
-    (
-        ("rank", ("id",)),
-        ("rank", ("id", "label")),
-        ("rank", ("rows.id",)),
-        ("rank", ("id + 1",)),
-        ("dense_rank", ("id",)),
-        ("dense_rank", ("id", "label")),
-        ("dense_rank", ("rows.id",)),
-        ("dense_rank", ("id + 1",)),
-    ),
-)
-def test_ranking_partition_shapes_remain_unsupported(
-    function_name: str, partition: tuple[str, ...]
-) -> None:
-    result, diagnostics, _, _ = _direct_analysis(
-        _program(call=f"{function_name}()", partition=partition)
-    )
-    if partition == ("id + 1",):
-        assert isinstance(result, WindowExpressionUnsupported)
-        assert [item.code for item in diagnostics] == ["PIE-S2103"]
-    else:
-        assert isinstance(result, RankingWindowSemanticFact)
-        assert diagnostics == []
-
-
-@pytest.mark.parametrize(
-    ("function_name", "order", "direction"),
-    (
-        ("rank", (), None),
-        ("rank", ("observed_at", "id"), None),
-        ("rank", ("observed_at", "id", "label"), None),
-        ("rank", ("observed_at",), "asc"),
-        ("rank", ("observed_at",), "desc"),
-        ("rank", ("rows.observed_at",), "asc"),
-        ("dense_rank", (), None),
-        ("dense_rank", ("observed_at", "id"), None),
-        ("dense_rank", ("observed_at", "id", "label"), None),
-        ("dense_rank", ("observed_at",), "asc"),
-        ("dense_rank", ("observed_at",), "desc"),
-        ("dense_rank", ("rows.observed_at",), "asc"),
-    ),
-)
-def test_ranking_order_cardinality_and_direction_remain_unsupported(
-    function_name: str,
-    order: tuple[str, ...],
-    direction: str | None,
-) -> None:
-    result, diagnostics, _, _ = _direct_analysis(
-        _program(
-            call=f"{function_name}()",
-            order=order,
-            partition=("id",) if not order else (),
-            direction=direction,
-        )
-    )
-    if not order:
-        assert isinstance(result, WindowExpressionUnsupported)
-        assert [item.code for item in diagnostics] == ["PIE-S2103"]
-    else:
-        assert isinstance(result, RankingWindowSemanticFact)
-        assert diagnostics == []
-
-
-@pytest.mark.parametrize(
-    ("function_name", "order", "code"),
-    (
-        ("rank", "id + 1", "PIE-S2103"),
-        ("rank", "lower(label)", "PIE-S2103"),
-        ("rank", "1", "PIE-S2103"),
-        ("rank", "other.observed_at", "PIE-S2102"),
-        ("rank", "rows.missing", "PIE-S2102"),
-        ("rank", "rows.extra.observed_at", "PIE-S2102"),
-        ("rank", "ranking_value", "PIE-S2102"),
-        ("dense_rank", "id + 1", "PIE-S2103"),
-        ("dense_rank", "lower(label)", "PIE-S2103"),
-        ("dense_rank", "1", "PIE-S2103"),
-        ("dense_rank", "other.observed_at", "PIE-S2102"),
-        ("dense_rank", "rows.missing", "PIE-S2102"),
-        ("dense_rank", "rows.extra.observed_at", "PIE-S2102"),
-        ("dense_rank", "ranking_value", "PIE-S2102"),
-    ),
-)
-def test_ranking_computed_unknown_and_invalid_qualified_order_fields_fail_closed(
-    function_name: str, order: str, code: str
-) -> None:
-    result, diagnostics, _, _ = _direct_analysis(
-        _program(call=f"{function_name}()", order=(order,))
-    )
-    assert isinstance(result, WindowExpressionUnsupported)
-    assert [item.code for item in diagnostics] == [code]
-
-
-@pytest.mark.parametrize(
-    ("function_name", "kind"),
-    (
-        ("rank", "table"),
-        ("rank", "query"),
-        ("dense_rank", "table"),
-        ("dense_rank", "query"),
-    ),
-)
-def test_ranking_original_source_qualifier_does_not_cross_upstream(
-    function_name: str, kind: str
-) -> None:
-    result, diagnostics, _, _ = _direct_analysis(
-        _program(
-            kind=kind,
-            call=f"{function_name}()",
-            upstream=True,
-            order=("rows.observed_at",),
-        )
-    )
-    assert isinstance(result, WindowExpressionUnsupported)
-    assert [item.code for item in diagnostics] == ["PIE-S2102"]
-
-
-@pytest.mark.parametrize(
-    ("function_name", "case"),
-    (
-        ("rank", 0),
-        ("rank", 1),
-        ("rank", 2),
-        ("rank", 3),
-        ("rank", 4),
-        ("rank", 5),
-        ("dense_rank", 0),
-        ("dense_rank", 1),
-        ("dense_rank", 2),
-        ("dense_rank", 3),
-        ("dense_rank", 4),
-        ("dense_rank", 5),
-    ),
-)
-def test_ranking_group_aggregate_satisfying_and_let_contexts_fail_closed(
-    function_name: str, case: int
-) -> None:
-    script, relation = _parsed_relation(_program(call=f"{function_name}()"))
-    span = relation.span
-    if case in {0, 1}:
-        key_name = "id" if case == 0 else "label"
-        relation = dataclasses.replace(
-            relation,
-            group_by_clause=GroupByClause(
-                span=span,
-                items=(
-                    GroupByItem(
-                        span=span,
-                        key=NameExpr(span=span, name=key_name),
-                    ),
-                ),
-            ),
-        )
-    elif case in {2, 3}:
-        argument = () if case == 2 else (NameExpr(span=span, name="id"),)
-        relation = dataclasses.replace(
-            relation,
-            select_items=(
-                *relation.select_items,
-                SelectItem(
-                    span=span,
-                    alias="aggregate_value",
-                    expression=CallExpr(
-                        span=span,
-                        callee=NameExpr(
-                            span=span,
-                            name="count" if case == 2 else "sum",
-                        ),
-                        arguments=argument,
-                    ),
-                ),
-            ),
-        )
-    elif case == 4:
-        relation = dataclasses.replace(
-            relation,
-            satisfying_clause=SatisfyingClause(
-                span=span,
-                expression=NameExpr(span=span, name="id"),
-            ),
-        )
-    else:
-        relation = dataclasses.replace(
-            relation,
-            let_clause=LetClause(
-                span=span,
-                bindings=(
-                    LetBinding(
-                        span=span,
-                        name="local_id",
-                        expression=NameExpr(span=span, name="id"),
-                    ),
-                ),
-            ),
-        )
-    semantic = analyze(script)
-    source = cast(
-        SourceDef,
-        semantic.model.from_resolutions[
-            cast(QueryDef, script.definitions[-1]).from_clause
-        ],
-    )
-    diagnostics: list[Diagnostic] = []
-    result = window_analysis.analyze_window_expression(
-        definition=relation,
-        item=relation.select_items[0],
-        selected_output_ordinal=0,
-        source_id="slice8.pietto",
-        input_schema=semantic.model.source_row_schemas[source],
-        field_qualifier=relation.from_clause.source_name,
-        value_types={},
-        diagnostics=diagnostics,
-    )
-    assert isinstance(result, WindowExpressionUnsupported)
-    assert [item.code for item in diagnostics] == ["PIE-S2103"]
-
-
-@pytest.mark.parametrize(
-    ("function_name", "case"),
-    (
-        ("rank", 0),
-        ("rank", 1),
-        ("dense_rank", 0),
-        ("dense_rank", 1),
-    ),
-)
-def test_ranking_multiple_nested_and_same_select_windows_fail_closed(
-    function_name: str, case: int
-) -> None:
-    script, relation = _parsed_relation(_program(call=f"{function_name}()"))
-    first = relation.select_items[0]
-    relation = dataclasses.replace(
-        relation,
-        select_items=(
-            first,
-            dataclasses.replace(first, alias=f"ranking_value_{case}"),
-        ),
-    )
-    semantic = analyze(script)
-    source = cast(
-        SourceDef,
-        semantic.model.from_resolutions[
-            cast(QueryDef, script.definitions[-1]).from_clause
-        ],
-    )
-    diagnostics: list[Diagnostic] = []
-    result = window_analysis.analyze_window_expression(
-        definition=relation,
-        item=relation.select_items[case % 2],
-        selected_output_ordinal=case % 2,
-        source_id="slice8.pietto",
-        input_schema=semantic.model.source_row_schemas[source],
-        field_qualifier="rows",
-        value_types={},
-        diagnostics=diagnostics,
-    )
-    assert isinstance(result, WindowExpressionAnalysis)
-    assert diagnostics == []
-    assert result.semantic_fact.occurrence.selected_output_ordinal == case % 2
-
-
-@pytest.mark.parametrize(
-    ("function_name", "where", "final_order", "limit"),
-    (
-        ("rank", True, False, False),
-        ("rank", False, True, False),
-        ("rank", False, False, True),
-        ("rank", True, True, False),
-        ("rank", True, True, True),
-        ("dense_rank", True, False, False),
-        ("dense_rank", False, True, False),
-        ("dense_rank", False, False, True),
-        ("dense_rank", True, True, False),
-        ("dense_rank", True, True, True),
-    ),
-)
-def test_ranking_where_final_order_and_limit_coexist_without_alias_visibility(
-    function_name: str,
-    where: bool,
-    final_order: bool,
-    limit: bool,
-) -> None:
-    script, relation = _parsed_relation(
-        _program(
-            call=f"{function_name}()",
-            where=where,
-            final_order=final_order,
-            limit=limit,
-        )
-    )
-    semantic = analyze(script)
-    assert not any(item.code == "PIE-S2103" for item in semantic.diagnostics)
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    assert expression in semantic.model.expression_value_types
-    assert "ranking_value" in semantic.model.relation_row_schemas[relation].fields
-
-
-@pytest.mark.parametrize(
-    ("function_name", "kind", "qualified", "upstream"),
-    (
-        ("rank", "query", False, False),
-        ("rank", "query", False, True),
-        ("rank", "query", True, False),
-        ("rank", "query", True, True),
-        ("rank", "table", False, False),
-        ("rank", "table", False, True),
-        ("rank", "table", True, False),
-        ("rank", "table", True, True),
-        ("dense_rank", "query", False, False),
-        ("dense_rank", "query", False, True),
-        ("dense_rank", "query", True, False),
-        ("dense_rank", "query", True, True),
-        ("dense_rank", "table", False, False),
-        ("dense_rank", "table", False, True),
-        ("dense_rank", "table", True, False),
-        ("dense_rank", "table", True, True),
-    ),
-)
-def test_project_ranking_fact_supports_function_relation_and_upstream_matrix(
-    function_name: str,
-    kind: str,
-    qualified: bool,
-    upstream: bool,
-) -> None:
-    fact = _project_fact(
-        function_name=function_name,
-        kind=kind,
-        qualified=qualified,
-        upstream=upstream,
-    )
-    occurrences = fact.dependency_occurrences
-    assert fact.semantic_fact.identity.name == function_name
-    assert fact.result_identity.definition.name == "ranked"
-    assert fact.result_identity.output_name == "ranking_value"
-    assert fact.result_identity.role is ProjectRowResultRole.WINDOW_RESULT
-    assert fact.provenance.kind is ProjectRowFieldProvenanceKind.DERIVED_EXPRESSION
-    assert fact.provenance.location is not None
-    assert tuple(item.global_ordinal for item in occurrences) == (0, 1)
-    assert tuple(item.role_ordinal for item in occurrences) == (0, 0)
-    assert tuple(item.role for item in occurrences) == (
-        WindowDependencyRole.RELATION_INPUT,
-        WindowDependencyRole.WINDOW_ORDER,
-    )
-    assert tuple(item.target.kind for item in occurrences) == (
-        ProjectRowDependencyNodeKind.RELATION_INPUT,
-        ProjectRowDependencyNodeKind.UPSTREAM_FIELD,
-    )
-    assert tuple(item.role for item in fact.dependency_edges) == (
-        WindowDependencyRole.RELATION_INPUT,
-        WindowDependencyRole.WINDOW_ORDER,
-    )
-    assert tuple(item.target for item in fact.dependency_edges) == tuple(
-        item.target for item in occurrences
-    )
-
-
-@pytest.mark.parametrize("function_name", ("rank", "dense_rank"))
-def test_ranking_alias_is_not_row_schema_downstream_or_final_order_visible(
-    function_name: str,
-) -> None:
-    script, relation = _parsed_relation(_program(call=f"{function_name}()"))
-    semantic = analyze(script)
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    field = semantic.model.relation_row_schemas[relation].fields["ranking_value"]
-    assert expression in semantic.model.expression_value_types
-    assert field.resolved_type.name == "Int"
-    assert field.nullability is EffectiveNullability.NON_NULL
-
-
-@pytest.mark.parametrize(
-    ("function_name", "case"),
-    (
-        ("rank", "unknown"),
-        ("rank", "identity"),
-        ("dense_rank", "unknown"),
-        ("dense_rank", "identity"),
-    ),
-)
-def test_ranking_diagnostic_code_message_location_and_order_are_exact(
-    function_name: str, case: str
-) -> None:
-    if case == "unknown":
-        source = _program(call=f"{function_name}()", order=("missing",))
-        expected_code = "PIE-S2102"
-    else:
-        source = _program(call=f"X{function_name}()")
-        expected_code = "PIE-S2103"
-    result, diagnostics, _, relation = _direct_analysis(source)
-    assert isinstance(result, WindowExpressionUnsupported)
-    assert [item.code for item in diagnostics] == [expected_code]
-    expression = cast(WindowExpr, relation.select_items[-1].expression)
-    expected_span = (
-        expression.spec.order_by[0].expression.span
-        if case == "unknown"
-        else expression.call.span
-    )
-    assert diagnostics[0].location == SourceLocation(
-        path=expected_span.path,
-        line=expected_span.line,
-        column=expected_span.column,
-        end_line=expected_span.end_line,
-        end_column=expected_span.end_column,
-    )
-
-
-# Phase 53 Slice 13 reader migration.

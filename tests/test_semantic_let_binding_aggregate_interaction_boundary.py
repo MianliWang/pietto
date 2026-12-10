@@ -1,26 +1,18 @@
 from __future__ import annotations
 
 import json
-from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 import pietto.cli as cli
-from pietto.errors import Severity
-from pietto.ir import BinaryIR, ComparisonIR, FieldRefIR, RelationIR, build_ir
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, analyze
-from pietto.sql import SqlArtifactKind, emit_postgres_sql
-
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-IR_SURFACE_PATHS = (
-    REPO_ROOT / "src/pietto/ir/model.py",
-    REPO_ROOT / "src/pietto/ir/builder.py",
-    REPO_ROOT / "src/pietto/ir/lowering.py",
+from _pietto_semantic_expressions import (
+    Analysis,
+    analysis,
+    emitted_sql,
 )
+
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -131,27 +123,8 @@ def test_unsupported_min_max_aggregate_let_never_reaches_successful_ir() -> None
     assert semantic.diagnostics != ()
 
 
-def test_grouped_row_level_where_still_inlines_before_aggregate() -> None:
-    relation = _relation_ir(
-        "query grouped_orders:\n"
-        "    from orders\n"
-        "    let gross = amount + tax\n"
-        "    where gross > 0\n"
-        "    group by:\n"
-        "        status\n"
-        "    select:\n"
-        "        status\n"
-        "        total = sum(amount)\n"
-    )
-
-    assert relation.filter is not None
-    assert isinstance(relation.filter.expression, ComparisonIR)
-    assert isinstance(relation.filter.expression.left, BinaryIR)
-    assert not _field_refs_named(relation, {"gross"})
-
-
 def test_no_group_select_and_order_by_still_inline_row_level_let() -> None:
-    relation = _relation_ir(
+    sql = _postgres_sql(
         "query enriched_orders:\n"
         "    from orders\n"
         "    let gross = amount + tax\n"
@@ -161,9 +134,14 @@ def test_no_group_select_and_order_by_still_inline_row_level_let() -> None:
         "        gross\n"
     )
 
-    assert isinstance(relation.projections[0].expression, BinaryIR)
-    assert isinstance(relation.order_by[0].expression, BinaryIR)
-    assert not _field_refs_named(relation, {"gross"})
+    # The row-level let names never reach SQL: each use is inlined.
+    assert sql == (
+        "SELECT\n"
+        '    "amount" + "tax" AS "gross_value"\n'
+        'FROM "orders"\n'
+        "ORDER BY\n"
+        '    "amount" + "tax" ASC'
+    )
 
 
 def test_unsupported_aggregate_let_emit_sql_json_and_output_fail_closed(
@@ -245,15 +223,6 @@ def test_supported_grouped_row_level_where_still_emits_inline_sql() -> None:
     assert "FROM (SELECT" not in sql.upper()
 
 
-def test_no_let_ir_or_hidden_layer_surface_is_authorized() -> None:
-    combined_ir = "\n".join(
-        path.read_text(encoding="utf-8") for path in IR_SURFACE_PATHS
-    )
-
-    assert "LetBindingIR" not in combined_ir
-    assert "RelationLayerIR" not in combined_ir
-
-
 def test_supported_row_level_explain_json_still_hides_let_scopes(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -302,50 +271,20 @@ def test_unsupported_aggregate_let_explain_json_fails_without_metadata(
     assert "let_scopes" not in json.dumps(document)
 
 
-def _semantic_for(source: str) -> SemanticResult:
-    result = parse_source(SOURCE_PREFIX + source, path="aggregate_boundary.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return analyze(result.ast)
-
-
-def _relation_ir(source: str) -> RelationIR:
-    result = parse_source(SOURCE_PREFIX + source, path="aggregate_boundary.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    semantic = analyze(result.ast)
-    assert semantic.diagnostics == ()
-    assert semantic.script is not None
-    ir_result = build_ir(semantic.script, semantic.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    relation = ir_result.ir.definitions[-1]
-    assert isinstance(relation, RelationIR)
-    return relation
+def _semantic_for(source: str) -> Analysis:
+    return analysis(SOURCE_PREFIX + source)
 
 
 def _postgres_sql(source: str) -> str:
-    result = parse_source(SOURCE_PREFIX + source, path="aggregate_boundary.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    semantic = analyze(result.ast)
-    assert semantic.diagnostics == ()
-    assert semantic.script is not None
-    ir_result = build_ir(semantic.script, semantic.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    sql_result = emit_postgres_sql(ir_result.ir)
-    assert sql_result.diagnostics == ()
-    assert len(sql_result.artifacts) == 1
-    assert sql_result.artifacts[0].kind is SqlArtifactKind.RELATION
-    return sql_result.artifacts[0].sql
+    (sql,) = emitted_sql(SOURCE_PREFIX + source).values()
+    return sql
 
 
-def _error_codes(semantic: SemanticResult) -> list[str]:
+def _error_codes(semantic: Analysis) -> list[str]:
     return [
         diagnostic.code
         for diagnostic in semantic.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
@@ -361,20 +300,3 @@ def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
     assert captured.out.endswith("\n")
     assert not captured.out.endswith("\n\n")
     return cast(dict[str, object], json.loads(captured.out))
-
-
-def _field_refs_named(relation: RelationIR, names: set[str]) -> bool:
-    return any(ref.name in names for ref in _field_refs(relation))
-
-
-def _field_refs(value: object) -> tuple[FieldRefIR, ...]:
-    refs: list[FieldRefIR] = []
-    if isinstance(value, FieldRefIR):
-        refs.append(value)
-    if isinstance(value, tuple):
-        for item in value:
-            refs.extend(_field_refs(item))
-    elif is_dataclass(value) and not isinstance(value, type):
-        for field in fields(value):
-            refs.extend(_field_refs(getattr(value, field.name)))
-    return tuple(refs)

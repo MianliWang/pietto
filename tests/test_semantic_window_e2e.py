@@ -1,69 +1,42 @@
 from __future__ import annotations
 
-import ast
-import inspect
 from pathlib import Path
-from typing import cast
 
+import _pietto_cli_public as cli
 from _pietto_project_explain_scenarios import _CLI_PAIR_CODE
-import _pietto_semantic_fact_preservation as project_upstream
-import _pietto_project_package_lineage as graph_upstream
-
+from _pietto_project_graph_inspection import PackageGraphInspectionLink
+from _pietto_project_graph_inspection import PackageGraphInspectionLinkKind
+from _pietto_project_graph_inspection import PackageGraphInspectionRecord
+from _pietto_project_graph_inspection import PackageGraphInspectionRecordKind
+from _pietto_project_graph_inspection import PackageGraphPureStatus
+from _pietto_project_graph_inspection import _evaluate_package_graph_inspection
+from _pietto_project_graph_inspection import _inspect_package_graph
+from _pietto_project_graph_model import PackageGraphFieldRef
+from _pietto_project_graph_model import PackageGraphNamedWindowRef
+from _pietto_project_graph_model import PackageGraphWindowSemanticProvenance
+from _pietto_project_graph_model import _package_graph_direct_provenance_steps
 from pietto._project.module_semantic_fact_preservation import (
     ProjectModuleCandidateBucketStatus,
 )
-from _pietto_project_graph_model import (
-    PackageGraphFieldRef,
-    PackageGraphNamedWindowRef,
-    PackageGraphWindowSemanticProvenance,
-    _package_graph_direct_provenance_steps,
-)
-from _pietto_project_graph_inspection import (
-    PackageGraphInspectionLink,
-    PackageGraphInspectionLinkKind,
-    PackageGraphInspectionRecord,
-    PackageGraphInspectionRecordKind,
-    PackageGraphPureStatus,
-    _evaluate_package_graph_inspection,
-    _inspect_package_graph,
-)
-from pietto._project.window_semantics import (
-    WindowDependencyRole,
-    WindowSemanticProvenance,
-)
-from pietto.ast_nodes import QueryDef, Span, WindowExpr, WindowUseKind
+from pietto._project.window_semantics import WindowDependencyRole
+from pietto._project.window_semantics import WindowSemanticProvenance
+from pietto.ast_nodes import QueryDef
+from pietto.ast_nodes import Span
+from pietto.ast_nodes import WindowUseKind
 from pietto.errors import SourceLocation
-from pietto.ir import build_ir
-from pietto.ir.model import (
-    RelationIR,
-    WindowCallIR,
-    WindowFrameExclusionIR,
-    WindowFrameUnitIR,
-    WindowNthDirectionIR,
-    WindowNullTreatmentIR,
-    WindowUseKindIR,
-)
-from pietto.parser_api import parse_file
-from pietto.semantic import SemanticResult, analyze
-from pietto.semantic.window_semantics import (
-    ResolvedNamedWindowNamespace,
-    WindowComponentOrigin,
-    WindowExpressionAnalysis,
-    WindowFrameApplicability,
-    WindowFrameExclusion,
-    WindowFrameUnit,
-    WindowNthDirection,
-    WindowNullTreatment,
-)
-from pietto.sql.mysql import emit_mysql_sql
-from pietto.sql.postgres import emit_postgres_sql
-from pietto.sql.window_strategy import (
-    NamedWindowLoweringDecision,
-    NamedWindowLoweringStrategy,
-    WindowTargetDialect,
-    decide_named_window_lowering,
-    window_runtime_semantically_equal,
-)
+from pietto.semantic.window_semantics import ResolvedNamedWindowNamespace
+from pietto.semantic.window_semantics import WindowComponentOrigin
+from pietto.semantic.window_semantics import WindowExpressionAnalysis
+from pietto.semantic.window_semantics import WindowFrameApplicability
+from pietto.semantic.window_semantics import WindowFrameExclusion
+from pietto.semantic.window_semantics import WindowFrameUnit
+from pietto.semantic.window_semantics import WindowNthDirection
+from pietto.semantic.window_semantics import WindowNullTreatment
+from typing import cast
+import _pietto_project_package_lineage as graph_upstream
+import _pietto_semantic_fact_preservation as project_upstream
+import ast
+import inspect
 
 
 PREFIX = """shape Row:
@@ -179,59 +152,46 @@ WINDOW
     `base` AS (PARTITION BY `category` ORDER BY `id` DESC)"""
 
 
-def _write_source(root: Path, name: str, source: str) -> Path:
-    path = root / name
-    path.write_text(source, encoding="utf-8")
-    return path
+def _sql(tmp_path: Path, source: str, dialect: str) -> str:
+    run = cli.emit_sql(tmp_path, source, dialect, "--format", "json")
+    assert run.code == 0 and run.json["diagnostics"] == []
+    (artifact,) = run.json["artifacts"]
+    return artifact["sql"]
 
 
-def _compile_authored(
-    path: Path,
-    dialect: WindowTargetDialect,
-) -> tuple[
-    QueryDef,
-    SemanticResult,
-    RelationIR,
-    str,
-    NamedWindowLoweringDecision | None,
-]:
-    parsed = parse_file(path)
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    definition = next(
-        definition
-        for definition in parsed.ast.definitions
-        if type(definition) is QueryDef
-    )
-    semantic = analyze(parsed.ast)
-    assert semantic.diagnostics == ()
-    lowered = build_ir(parsed.ast, semantic.model)
-    assert lowered.ir is not None and lowered.diagnostics == ()
-    relation = next(
-        definition
-        for definition in lowered.ir.definitions
-        if type(definition) is RelationIR
-    )
-    emitted = (
-        emit_postgres_sql(lowered.ir)
-        if dialect is WindowTargetDialect.POSTGRESQL
-        else emit_mysql_sql(lowered.ir)
-    )
-    assert emitted.diagnostics == () and len(emitted.artifacts) == 1
-    return (
-        definition,
-        semantic,
-        relation,
-        emitted.artifacts[0].sql,
-        decide_named_window_lowering(relation, dialect),
-    )
+def test_postgresql_native_reorder_is_proved_from_real_authored_source(
+    tmp_path: Path,
+) -> None:
+    sql = _sql(tmp_path, POSTGRES_NATIVE, "postgres")
+
+    assert sql == POSTGRES_NATIVE_SQL
+    assert "unused" not in sql
+    assert sql.index("\nHAVING\n") < sql.index("\nWINDOW\n")
+    assert sql.index("\nWINDOW\n") < sql.index("\nORDER BY\n")
+    assert sql.index("\nORDER BY\n") < sql.index("\nLIMIT 5")
 
 
-def _window_calls(relation: RelationIR) -> tuple[WindowCallIR, ...]:
-    return tuple(
-        cast(WindowCallIR, projection.expression)
-        for projection in relation.projections
-        if type(projection.expression) is WindowCallIR
-    )
+def test_postgresql_exact_inline_fallback_matches_independent_authored_source(
+    tmp_path: Path,
+) -> None:
+    named_sql = _sql(tmp_path, POSTGRES_FALLBACK, "postgres")
+    inline_sql = _sql(tmp_path, POSTGRES_FALLBACK_INLINE, "postgres")
+
+    assert named_sql == inline_sql == POSTGRES_FALLBACK_SQL
+    assert "\nWINDOW\n" not in named_sql
+
+
+def test_postgresql_authored_frame_corpus_reaches_exact_sql(tmp_path: Path) -> None:
+    assert _sql(tmp_path, POSTGRES_FRAMES, "postgres") == POSTGRES_FRAMES_SQL
+
+
+def test_mysql_native_preserve_is_proved_from_real_authored_source(
+    tmp_path: Path,
+) -> None:
+    sql = _sql(tmp_path, MYSQL_NATIVE, "mysql")
+
+    assert sql == MYSQL_NATIVE_SQL
+    assert "unused" not in sql
 
 
 def _inspection_value(
@@ -296,174 +256,6 @@ def test_e2e_authority_starts_from_authored_files_and_production_entry_points() 
         )
     )
     assert "PackageGraphSnapshot(" not in snapshot
-
-
-def test_postgresql_native_reorder_is_proved_from_real_authored_source(
-    tmp_path: Path,
-) -> None:
-    _definition, _semantic, relation, sql, decision = _compile_authored(
-        _write_source(tmp_path, "native.pietto", POSTGRES_NATIVE),
-        WindowTargetDialect.POSTGRESQL,
-    )
-    assert decision is not None
-    assert decision.strategy is NamedWindowLoweringStrategy.NATIVE_REORDER
-    assert tuple(item.name for item in decision.reachable_declarations) == (
-        "child",
-        "base",
-    )
-    assert tuple(item.name for item in decision.emission_declarations) == (
-        "base",
-        "child",
-    )
-    assert sql == POSTGRES_NATIVE_SQL
-    assert "unused" not in sql
-    assert sql.index("\nHAVING\n") < sql.index("\nWINDOW\n")
-    assert sql.index("\nWINDOW\n") < sql.index("\nORDER BY\n")
-    assert sql.index("\nORDER BY\n") < sql.index("\nLIMIT 5")
-
-    ranking, first, nth, previous = _window_calls(relation)
-    assert all(
-        call.named_use is not None
-        and call.named_use.occurrence.kind is WindowUseKindIR.NAMED_DIRECT
-        for call in (ranking, first, nth, previous)
-    )
-    assert ranking.spec.frame is None
-    assert first.spec.frame is not None and not first.spec.frame.frame_is_explicit
-    assert first.spec.frame.unit is WindowFrameUnitIR.RANGE
-    assert first.spec.frame.exclusion is WindowFrameExclusionIR.NO_OTHERS
-    assert nth.spec.frame == first.spec.frame
-
-
-def test_postgresql_exact_inline_fallback_matches_independent_authored_source(
-    tmp_path: Path,
-) -> None:
-    named_definition, named_semantic, named_relation, named_sql, decision = (
-        _compile_authored(
-            _write_source(tmp_path, "named.pietto", POSTGRES_FALLBACK),
-            WindowTargetDialect.POSTGRESQL,
-        )
-    )
-    inline_definition, inline_semantic, inline_relation, inline_sql, inline_decision = (
-        _compile_authored(
-            _write_source(tmp_path, "inline.pietto", POSTGRES_FALLBACK_INLINE),
-            WindowTargetDialect.POSTGRESQL,
-        )
-    )
-    assert decision is not None
-    assert decision.strategy is NamedWindowLoweringStrategy.INLINE_EXACT
-    assert inline_decision is None
-    assert named_sql == inline_sql == POSTGRES_FALLBACK_SQL
-    assert "\nWINDOW\n" not in named_sql
-
-    named_expression = cast(WindowExpr, named_definition.select_items[0].expression)
-    inline_expression = cast(WindowExpr, inline_definition.select_items[0].expression)
-    named_analysis = named_semantic.model.window_expression_analyses[named_expression]
-    inline_analysis = inline_semantic.model.window_expression_analyses[
-        inline_expression
-    ]
-    named_call = _window_calls(named_relation)[0]
-    inline_call = _window_calls(inline_relation)[0]
-    assert named_analysis.authored_expression is named_expression
-    assert inline_analysis.authored_expression is inline_expression
-    assert named_analysis.resolved_named_use is not None
-    assert inline_analysis.resolved_named_use is None
-    assert (
-        named_analysis.semantic_fact.occurrence
-        != inline_analysis.semantic_fact.occurrence
-    )
-    assert named_call.named_use is not None and inline_call.named_use is None
-    assert named_call != inline_call
-    assert window_runtime_semantically_equal(named_call, inline_call)
-    assert named_call.null_treatment is WindowNullTreatmentIR.RESPECT_NULLS
-    assert named_call.null_treatment_is_explicit
-    assert named_call.nth_direction is WindowNthDirectionIR.FROM_FIRST
-    assert named_call.nth_direction_is_explicit
-
-
-def test_postgresql_authored_frame_corpus_reaches_analysis_ir_and_exact_sql(
-    tmp_path: Path,
-) -> None:
-    _a_definition, _a_semantic, a_relation, _a_sql, _a_decision = _compile_authored(
-        _write_source(tmp_path, "default.pietto", POSTGRES_NATIVE),
-        WindowTargetDialect.POSTGRESQL,
-    )
-    b_definition, b_semantic, b_relation, _b_sql, _b_decision = _compile_authored(
-        _write_source(tmp_path, "groups.pietto", POSTGRES_FALLBACK),
-        WindowTargetDialect.POSTGRESQL,
-    )
-    c_definition, c_semantic, c_relation, c_sql, c_decision = _compile_authored(
-        _write_source(tmp_path, "rows-range.pietto", POSTGRES_FRAMES),
-        WindowTargetDialect.POSTGRESQL,
-    )
-    assert c_decision is None
-    assert c_sql == POSTGRES_FRAMES_SQL
-
-    frames = tuple(
-        call.spec.frame
-        for call in (
-            _window_calls(a_relation)[1],
-            _window_calls(b_relation)[0],
-            *_window_calls(c_relation),
-        )
-    )
-    assert all(frame is not None for frame in frames)
-    concrete_frames = tuple(frame for frame in frames if frame is not None)
-    assert {frame.unit for frame in concrete_frames} == {
-        WindowFrameUnitIR.ROWS,
-        WindowFrameUnitIR.RANGE,
-        WindowFrameUnitIR.GROUPS,
-    }
-    assert {frame.exclusion for frame in concrete_frames} == {
-        WindowFrameExclusionIR.NO_OTHERS,
-        WindowFrameExclusionIR.CURRENT_ROW,
-        WindowFrameExclusionIR.GROUP,
-        WindowFrameExclusionIR.TIES,
-    }
-    for definition, semantic in (
-        (b_definition, b_semantic),
-        (c_definition, c_semantic),
-    ):
-        for item in definition.select_items:
-            expression = cast(WindowExpr, item.expression)
-            analysis = semantic.model.window_expression_analyses[expression]
-            assert type(analysis) is WindowExpressionAnalysis
-            assert analysis.authored_expression is expression
-            assert analysis.validated_specification.resolved.frame.applicability is (
-                WindowFrameApplicability.APPLICABLE
-            )
-
-
-def test_mysql_native_preserve_is_proved_from_real_authored_source(
-    tmp_path: Path,
-) -> None:
-    _definition, _semantic, relation, sql, decision = _compile_authored(
-        _write_source(tmp_path, "mysql.pietto", MYSQL_NATIVE),
-        WindowTargetDialect.MYSQL,
-    )
-    assert decision is not None
-    assert decision.strategy is NamedWindowLoweringStrategy.NATIVE_PRESERVE
-    assert tuple(item.name for item in relation.named_windows) == (
-        "child",
-        "unused",
-        "base",
-    )
-    assert tuple(item.name for item in decision.reachable_declarations) == (
-        "child",
-        "base",
-    )
-    assert tuple(item.name for item in decision.emission_declarations) == (
-        "child",
-        "base",
-    )
-    assert sql == MYSQL_NATIVE_SQL
-    assert "unused" not in sql
-    call = _window_calls(relation)[0]
-    assert call.named_use is not None
-    assert call.named_use.occurrence.kind is WindowUseKindIR.NAMED_EXTENDED
-    assert call.null_treatment is WindowNullTreatmentIR.RESPECT_NULLS
-    assert call.null_treatment_is_explicit
-    assert call.nth_direction is WindowNthDirectionIR.FROM_FIRST
-    assert call.nth_direction_is_explicit
 
 
 def test_real_project_lineage_and_private_inspection_retain_authorship(

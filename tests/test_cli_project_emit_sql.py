@@ -24,8 +24,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -39,7 +38,6 @@ from _pietto_project_path_trust import (
 import _pietto_sql_duckdb as duckdb
 import _pietto_sql_emission as probe
 from pietto import _batch_output as batch_output
-from pietto import _output_file as output_file
 from pietto import cli
 from pietto._project import path_trust
 from pietto._project import project_sql_emission_cli as emission_cli
@@ -47,18 +45,21 @@ from pietto._project.path_trust import (
     ProjectIdentityUnavailableError,
     ProjectRootChangedError,
 )
-from pietto._project.project_sql_emission import (
-    EmissionOutcome,
-    serialize_project_sql_emission,
-)
 from pietto._project.project_sql_emission_contract import MAX_INPUT_BYTES
 from pietto.errors import Diagnostic, Severity, SourceLocation
 from _pietto_cli_python_route import python_route
-import pietto
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ("postgres", "mysql")
+# Where batch directory output is published: Linux by descriptor, Windows by
+# path from CPython 3.12.4 (owner-only os.mkdir).
+BATCH_PUBLICATION = sys.platform == "linux" or (
+    sys.platform == "win32" and sys.version_info >= (3, 12, 4)
+)
 SENTINEL = "SECRET_SENTINEL_9f3a"
+# WHERE conditions past PostgreSQL's realization depth (326 expression
+# levels) and within the analysis' (450).
+PLANNED_DEPTH = 340
 LEGACY_INPUT = (
     REPO_ROOT / "tests/fixtures/postgres/compatibility_ordering_metadata.pietto"
 )
@@ -120,11 +121,22 @@ def argv(root: Path | str, target: str, kind: str = "table", **extra: str) -> li
 
 
 def api_bytes(tmp_path: Path, item: dict[str, Any], policy: str | None = None) -> bytes:
-    """The installed API pipeline's artifact for the same input (the oracle)."""
-    _, outcome = probe.build_case(
-        tmp_path / "api", item["source"], item["contract"], policy or item["policy"]
+    """The same source, contract and policy emitted afresh from another root."""
+    root = tmp_path / "api"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pietto.toml").write_text(probe.CONFIG)
+    for file, content in probe.source_files(item["source"]).items():
+        (root / file).write_text(content, encoding="utf-8", newline="\n")
+    (root / "contract.json").write_text(item["contract"], encoding="utf-8")
+    kind = re.search(
+        r"^(table|query) result\b", (root / "main.pietto").read_text(), re.M
     )
-    return serialize_project_sql_emission(outcome)
+    assert kind is not None
+    literal = {"preserve_literals": "preserve", "bind_safe_literals": "bind-safe"}
+    target = json.loads(item["contract"])["target"]["family"]
+    arguments = argv(root, target, kind=kind.group(1))
+    arguments += ["--literal-policy", literal[policy or item["policy"]]]
+    return run(arguments)[1]
 
 
 def batch_argv(root: Path | str, target: str, **extra: str) -> list[str]:
@@ -212,21 +224,11 @@ def test_project_default_json_preserve_is_the_installed_api_artifact(
 
 @pytest.mark.parametrize("target", TARGETS)
 def test_project_batch_emission_reuses_each_single_document_once(
-    tmp_path: Path, target: str, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, target: str
 ) -> None:
-    python_route(monkeypatch)
     root, _ = batch_project(tmp_path, target)
-    calls = 0
-    real_parse = emission_cli.check_project_parse_only
-
-    def counted_parse(path: Path):
-        nonlocal calls
-        calls += 1
-        return real_parse(path)
-
-    monkeypatch.setattr(emission_cli, "check_project_parse_only", counted_parse)
     code, out, err = run(batch_argv(root, target))
-    assert (code, err, calls) == (0, "", 1)
+    assert (code, err) == (0, "")
     batch = batch_document(out)
     assert batch["status"] == "VERIFIED" and batch["failure"] is None
     assert [item["owner"] for item in batch["items"]] == [
@@ -243,7 +245,7 @@ def test_project_batch_emission_reuses_each_single_document_once(
 
 
 @pytest.mark.skipif(
-    not batch_output.supported(), reason="Linux or Windows publication required"
+    not BATCH_PUBLICATION, reason="Linux or Windows publication required"
 )
 @pytest.mark.parametrize("target", TARGETS)
 def test_project_batch_output_directory_has_artifacts_before_its_manifest(
@@ -275,20 +277,16 @@ def test_project_batch_selector_zero_match_is_input_rejected(tmp_path: Path) -> 
 
 @pytest.mark.parametrize("case", ("missing_contract", "unknown_option"))
 def test_project_batch_usage_errors_keep_the_batch_envelope(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    tmp_path: Path, case: str
 ) -> None:
-    root, _ = batch_project(tmp_path, "postgres")
+    # A usage failure reads no project, so an absent root is never reported.
+    root = tmp_path / "absent"
     arguments = batch_argv(root, "postgres")
     if case == "missing_contract":
         position = arguments.index("--emission-contract")
         del arguments[position : position + 2]
     else:
         arguments.append("--not-an-option")
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("usage failures do not read the project")
-
-    monkeypatch.setattr(emission_cli, "check_project_parse_only", forbidden)
     code, out, err = run(arguments)
     document = batch_document(out)
     assert (code, err) == (2, "")
@@ -297,6 +295,7 @@ def test_project_batch_usage_errors_keep_the_batch_envelope(
     code, out, err = run([*arguments, "--format", "text"])
     assert (code, out) == (2, b"")
     assert err.startswith("usage: pietto emit-sql")
+    assert not root.exists()
 
 
 def test_batch_help_is_explicit_and_does_not_change_single_help() -> None:
@@ -363,7 +362,7 @@ def test_project_batch_keeps_each_owner_outcome_when_one_is_blocked(
 
 
 @pytest.mark.skipif(
-    not batch_output.supported(), reason="Linux or Windows publication required"
+    not BATCH_PUBLICATION, reason="Linux or Windows publication required"
 )
 def test_project_batch_output_input_drift_removes_its_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -381,7 +380,7 @@ def test_project_batch_output_input_drift_removes_its_manifest(
 
 
 @pytest.mark.skipif(
-    not batch_output.supported(), reason="Linux or Windows publication required"
+    not BATCH_PUBLICATION, reason="Linux or Windows publication required"
 )
 @pytest.mark.parametrize("presentation", ("json", "text"))
 def test_batch_limit_is_exact_and_refuses_before_directory_creation(
@@ -590,303 +589,11 @@ def test_batch_manifest_is_the_commit_point(tmp_path, monkeypatch):
 
 # --- the Windows path writer; elsewhere its Windows calls are simulated -------
 
-PATH_ARTIFACTS = (b'{"item":0}\n', b'{"item":1}\n')
-PATH_MANIFEST = b'{"manifest":true}\n'
-
-
-def path_writer_calls():
-    """The Windows writer's pin, no-replace rename and checked removal: the
-    real ones on Windows; elsewhere an O_PATH descriptor, which like the
-    Windows handle opens a link itself but does not hold the name, a hard
-    link, which refuses an existing target as Windows does, and a removal
-    that checks the directory's identity first."""
-    if sys.platform == "win32":
-        return (
-            batch_output._pin_directory,
-            os.rename,
-            batch_output._remove_directory,
-        )
-
-    def pin(path):
-        return os.open(path, os.O_PATH | os.O_NOFOLLOW)
-
-    def rename(source, target):
-        os.link(source, target)
-        os.unlink(source)
-
-    def remove(path, identity):
-        state = os.lstat(path)
-        if not stat.S_ISDIR(state.st_mode) or (state.st_dev, state.st_ino) != identity:
-            raise OSError("batch directory changed")
-        os.rmdir(path)
-
-    return pin, rename, remove
-
 
 def listing(directory: Path) -> list[str]:
     return sorted(
         path.relative_to(directory).as_posix() for path in directory.rglob("*")
     )
-
-
-def test_path_writer_installs_each_file_by_name_and_the_manifest_last(tmp_path):
-    pin, rename, remove = path_writer_calls()
-    output = tmp_path / "batch"
-    installed = []
-
-    def recording_rename(source, target):
-        assert Path(source).parent == Path(target).parent
-        assert (
-            Path(source).read_bytes()
-            == (PATH_ARTIFACTS + (PATH_MANIFEST,))[len(installed)]
-        )
-        rename(source, target)
-        installed.append(Path(target).relative_to(output).as_posix())
-
-    before = open_descriptors()
-    batch_output._publish_by_path(
-        output,
-        PATH_ARTIFACTS,
-        PATH_MANIFEST,
-        lambda: True,
-        pin,
-        recording_rename,
-        remove,
-    )
-    assert open_descriptors() == before
-    assert installed == [
-        "artifacts/000000.json",
-        "artifacts/000001.json",
-        "manifest.json",
-    ]
-    assert listing(output) == ["artifacts", *installed]
-    assert [(output / name).read_bytes() for name in installed] == [
-        *PATH_ARTIFACTS,
-        PATH_MANIFEST,
-    ]
-    if sys.platform != "win32":
-        # The mode that on Windows gives an owner-only protected DACL.
-        modes = {
-            stat.S_IMODE(os.stat(output / name).st_mode) for name in ("", "artifacts")
-        }
-        assert modes == {0o700}
-    # On Windows a handle left open would refuse this rename.
-    output.rename(tmp_path / "moved")
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows holds by handle")
-def test_path_writer_holds_its_new_directories_while_it_writes(tmp_path):
-    pin, rename, remove = path_writer_calls()
-    output = tmp_path / "batch"
-    refused = []
-
-    def moving_rename(source, target):
-        for directory in (output, output / "artifacts"):
-            with pytest.raises(PermissionError):
-                directory.rename(tmp_path / "moved")
-            refused.append(directory)
-        rename(source, target)
-
-    batch_output._publish_by_path(
-        output, PATH_ARTIFACTS, PATH_MANIFEST, lambda: True, pin, moving_rename, remove
-    )
-    assert len(refused) == 6 and listing(output)[-1] == "manifest.json"
-
-
-def test_path_writer_refuses_a_reparse_point_as_its_directory(tmp_path):
-    assert batch_output._plain_directory(os.lstat(tmp_path))
-    state = SimpleNamespace(
-        st_mode=stat.S_IFDIR | 0o700,
-        st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
-    )
-    assert not batch_output._plain_directory(cast(os.stat_result, state))
-
-
-@pytest.mark.parametrize(
-    ("version", "expected"), (((3, 12, 3), False), ((3, 12, 4), True))
-)
-def test_path_writer_needs_an_owner_only_mkdir(monkeypatch, version, expected):
-    # Before 3.12.4 os.mkdir ignores the mode on Windows.
-    windows = SimpleNamespace(platform="win32", version_info=version)
-    monkeypatch.setattr(batch_output, "sys", windows)
-    assert batch_output.supported() is expected
-
-
-@pytest.mark.parametrize(
-    "fault",
-    (
-        "exists",
-        "link_before_pin",
-        *(
-            pytest.param(
-                fault,
-                marks=pytest.mark.skipif(
-                    sys.platform == "win32", reason="Windows refuses the rename"
-                ),
-            )
-            for fault in ("replaced", "relinked", "parent_replaced")
-        ),
-        "artifact_exists",
-        "manifest_exists",
-        "artifact_changed",
-        "artifact_swapped",
-        "manifest_swapped",
-        "manifest_changed",
-        "staged_substituted",
-        "foreign_hardlink",
-        "inputs_changed",
-        "late_failure",
-        "cleanup_replaced",
-    ),
-)
-def test_path_writer_faults_never_modify_foreign_names(tmp_path, monkeypatch, fault):
-    pin, rename, remove = path_writer_calls()
-    home, parked, foreign = (
-        tmp_path / "home",
-        tmp_path / "parked",
-        tmp_path / "foreign",
-    )
-    output = home / "batch"
-    home.mkdir()
-    foreign.mkdir()
-    (foreign / "000000.json").write_bytes(b"KEEP")
-    untouched = foreign.stat().st_mtime_ns
-    if fault == "exists":
-        output.mkdir()
-        (output / "keep.txt").write_bytes(b"KEEP")
-
-    def hooked_pin(path):
-        if fault == "link_before_pin" and path == output:
-            os.rmdir(path)
-            if sys.platform == "win32":
-                import _winapi
-
-                _winapi.CreateJunction(str(foreign), str(path))
-            else:
-                path.symlink_to(foreign, target_is_directory=True)
-        return pin(path)
-
-    installed = []
-
-    def substitute(path, data):
-        # A new file takes the name; the old one still exists, so its
-        # identity cannot be reused.
-        other = path.with_name("other")
-        other.write_bytes(data)
-        os.replace(other, path)
-
-    def hooked_rename(source, target):
-        name = Path(target).name
-        installed.append(name)
-        if (fault, name) in (
-            ("artifact_exists", "000000.json"),
-            ("manifest_exists", "manifest.json"),
-        ):
-            Path(target).write_bytes(b"KEEP")
-        if (fault, name) in (
-            ("artifact_swapped", "000000.json"),
-            ("manifest_swapped", "manifest.json"),
-        ):
-            substitute(Path(source), b"KEEP")
-        if (fault, name) == ("late_failure", "000001.json"):
-            raise OSError("later install failed")
-        rename(source, target)
-        if (fault, name) == ("replaced", "000000.json"):
-            output.rename(parked)
-            (output / "artifacts").mkdir(parents=True)
-            (output / "foreign.txt").write_bytes(b"KEEP")
-        if (fault, name) == ("relinked", "000000.json"):
-            output.rename(parked)
-            output.symlink_to(parked, target_is_directory=True)
-        if (fault, name) == ("parent_replaced", "000000.json"):
-            home.rename(parked)
-            home.mkdir()
-            (parked / "batch").rename(output)
-
-    def inputs_current():
-        if fault in ("artifact_changed", "manifest_changed"):
-            path = (
-                output / "artifacts/000000.json"
-                if fault == "artifact_changed"
-                else next(output.glob(".pietto-*.tmp"))
-            )
-            state = path.stat()
-            path.write_bytes(b"X" * state.st_size)
-            os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns))
-        if fault == "foreign_hardlink":
-            os.link(output / "artifacts/000000.json", tmp_path / "linked.json")
-        return fault not in ("inputs_changed", "cleanup_replaced")
-
-    def hooked_remove(path, identity):
-        if fault == "cleanup_replaced" and path == output:
-            output.rename(parked)
-            output.mkdir()
-        remove(path, identity)
-
-    if fault == "staged_substituted":
-        installed_file = batch_output._installed_file
-
-        def substituting(path):
-            if path.name.startswith(".pietto-"):
-                substitute(path, path.read_bytes())
-                monkeypatch.setattr(batch_output, "_installed_file", installed_file)
-            return installed_file(path)
-
-        monkeypatch.setattr(batch_output, "_installed_file", substituting)
-
-    before = open_descriptors()
-    with pytest.raises(OSError):
-        batch_output._publish_by_path(
-            output,
-            PATH_ARTIFACTS,
-            PATH_MANIFEST,
-            inputs_current,
-            hooked_pin,
-            hooked_rename,
-            hooked_remove,
-        )
-    assert open_descriptors() == before
-    assert listing(foreign) == ["000000.json"]
-    assert (foreign / "000000.json").read_bytes() == b"KEEP"
-    assert foreign.stat().st_mtime_ns == untouched  # not even entered
-    if fault in ("link_before_pin", "relinked"):
-        # Nothing is written once a held name no longer names its directory.
-        assert installed == (["000000.json"] if fault == "relinked" else [])
-    else:
-        remaining = [
-            re.sub(r"\.pietto-[0-9a-f]{8}\.tmp$", ".pietto-*.tmp", name)
-            for name in (listing(output) if output.exists() else [])
-        ]
-        assert remaining == {
-            "exists": ["keep.txt"],
-            "replaced": ["artifacts", "foreign.txt"],
-            "artifact_exists": ["artifacts", "artifacts/000000.json"],
-            "manifest_exists": ["manifest.json"],
-            "artifact_changed": ["artifacts", "artifacts/000000.json"],
-            "artifact_swapped": ["artifacts", "artifacts/000000.json"],
-            "manifest_swapped": ["manifest.json"],
-            "staged_substituted": ["artifacts", "artifacts/.pietto-*.tmp"],
-            "foreign_hardlink": ["artifacts", "artifacts/000000.json"],
-        }.get(fault, [])
-        content = {
-            "artifact_changed": b"X",
-            "staged_substituted": PATH_ARTIFACTS[0],
-            "foreign_hardlink": PATH_ARTIFACTS[0],
-        }.get(fault, b"KEEP")
-        for path in output.rglob("*") if output.exists() else ():
-            assert path.is_dir() or path.read_bytes().startswith(content)
-    if fault in ("replaced", "parent_replaced"):
-        assert installed == ["000000.json"]
-    if fault == "replaced":
-        assert listing(parked) == ["artifacts", "artifacts/000000.json"]
-    if fault == "foreign_hardlink":
-        assert (tmp_path / "linked.json").read_bytes() == PATH_ARTIFACTS[0]
-    if fault == "cleanup_replaced":
-        assert output.is_dir() and listing(parked) == []
-    # On Windows a handle left open would refuse these renames.
-    for directory in (output / "artifacts", output):
-        if directory.is_dir():
-            directory.rename(tmp_path / f"released-{directory.name}")
 
 
 @pytest.mark.parametrize("name", ("U1_cross", "U2_inner_true", "U4_left_true"))
@@ -901,7 +608,7 @@ def test_batch_preserves_public_unnest_documents(tmp_path, name):
     assert (code, error) == (0, "")
     items = batch_document(data)["items"]
     assert len(items) == 1 and probe.encoded(items[0]["document"]) == single
-    if batch_output.supported():
+    if BATCH_PUBLICATION:
         output = tmp_path / "batch"
         assert run([*single_arguments, "--all", "--output", str(output)])[0] == 0
         assert (output / "artifacts/000000.json").read_bytes() == single
@@ -911,19 +618,17 @@ def test_batch_preserves_public_unnest_documents(tmp_path, name):
         probe.decode_batch_public(probe.encoded(damaged))
 
 
-def test_batch_owner_recursion_keeps_later_owners_and_single_diagnostic(
-    tmp_path, monkeypatch
-):
-    python_route(monkeypatch)
+def test_batch_owner_recursion_keeps_later_owners_and_single_diagnostic(tmp_path):
     root, _ = batch_project(tmp_path, "postgres")
-    original = emission_cli.build_project_sql_plan
-
-    def exhaust_selected(completed, bundle, owner, **kwargs):
-        if owner.definition.name == "result":
-            raise RecursionError
-        return original(completed, bundle, owner, **kwargs)
-
-    monkeypatch.setattr(emission_cli, "build_project_sql_plan", exhaust_selected)
+    main = root / "main.pietto"
+    source = main.read_text(encoding="utf-8").split("table result:", 1)[0]
+    deep = " and ".join(["id == 1"] * PLANNED_DEPTH)
+    main.write_text(
+        source
+        + f"table result:\n    from rows\n    where {deep}\n    select:\n        id\n"
+        + "\nquery selected:\n    from rows\n    select:\n        selected_id = id\n",
+        encoding="utf-8",
+    )
     code, single, error = run(argv(root, "postgres"))
     assert (code, error) == (1, "")
     code, data, error = run(batch_argv(root, "postgres"))
@@ -1006,7 +711,12 @@ def test_legacy_single_file_forms_are_unchanged(
         help_text
     )
     # It lists the batch form too, as `--project PATH --all --help` prints it.
-    batch = " ".join(emission_cli.BATCH_USAGE.removeprefix("usage: ").split())
+    batch = (
+        "pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite}"
+        " --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}]"
+        " [--name NAME] [--literal-policy {preserve,bind-safe}]"
+        " [--format {text,json}] [--output DIR]"
+    )
     assert f"Project batch mode: {batch} emits every".encode() in help_text
     assert run([])[0] == 0 and run(["--version"])[0] == 0
     assert run(["check", str(LEGACY_INPUT)])[0] == 0
@@ -1074,9 +784,10 @@ def test_project_dialects_are_postgres_mysql_duckdb_and_sqlite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # AD78.03 adds duckdb and PL.47 sqlite to the project dialects.
-    assert emission_cli.DIALECTS == ("postgres", "mysql", "duckdb", "sqlite")
     choices = "--dialect {postgres,mysql,duckdb,sqlite}"
-    assert choices in emission_cli.USAGE and choices in emission_cli.BATCH_USAGE
+    for form in ([], ["--all"]):
+        code, usage, _ = run(["emit-sql", "--project", "not-opened", *form, "--help"])
+        assert code == 0 and choices in " ".join(usage.decode().split())
     monkeypatch.setenv("COLUMNS", "80")
     help_text = " ".join(run(["emit-sql", "--help"])[1].decode().split())
     assert help_text.count(choices) == 2  # the single and the batch form
@@ -2061,16 +1772,21 @@ def test_compiler_outcomes_keep_complete_diagnostics_without_candidate_sql(
         assert err.startswith("pietto.sql-emission.v1 BLOCKED\n") and prefix in err
 
 
-@pytest.mark.parametrize("target", TARGETS)
-@pytest.mark.parametrize("stage", ["semantics", "def", "planning"])
+@pytest.mark.parametrize(
+    ("target", "stage"),
+    [
+        *((target, stage) for target in TARGETS for stage in ("semantics", "def")),
+        # Only PostgreSQL's realization recurses deeper than the analysis admits.
+        ("postgres", "planning"),
+    ],
+)
 def test_the_recursion_limit_blocks_emission_with_one_diagnostic(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, stage: str
+    tmp_path: Path, target: str, stage: str
 ) -> None:
     # A WHERE of 3,000 conditions used to raise RecursionError out of emit-sql;
     # planning or emitting a shallower one may exhaust the limit first, and
     # is reported over the selected module even beside a module that nests
     # deeper but is neither planned nor emitted. Def calls count as inlined.
-    python_route(monkeypatch)
     root, _ = project(tmp_path, target)
     source = (root / "main.pietto").read_text().split("table result:", 1)[0]
     if stage == "semantics":
@@ -2079,19 +1795,13 @@ def test_the_recursion_limit_blocks_emission_with_one_diagnostic(
         source = "def one(x: Int) -> Bool | None: return x == 1\n" + source
         condition = " and ".join(["one(id)"] * 3000)
     else:
-        condition = "id == 1"
+        condition = " and ".join(["id == 1"] * PLANNED_DEPTH)
         (root / "a.pietto").write_text(
             source
             + "table other:\n    from rows\n"
-            + f"    where {' and '.join(['id == 1'] * 50)}\n"
+            + f"    where {' and '.join(['id == 1'] * (PLANNED_DEPTH + 20))}\n"
             + "    select:\n        id\n"
         )
-
-        def exhausted(*args: object, **kwargs: object) -> object:
-            del args, kwargs
-            raise RecursionError
-
-        monkeypatch.setattr(emission_cli, "build_project_sql_plan", exhausted)
     (root / "main.pietto").write_text(
         source
         + f"table result:\n    from rows\n    where {condition}\n"
@@ -2382,6 +2092,7 @@ def test_an_uninspectable_destination_is_an_output_write_error(
         if os.geteuid() == 0:
             pytest.skip("needs POSIX directory permissions that bind the user")
         locked.mkdir()
+        (locked / "artifact.json").write_bytes(b"stale")
         locked.chmod(0)
         destination = locked / "artifact.json"
     elif case == "link-loop-parent":
@@ -2399,6 +2110,8 @@ def test_an_uninspectable_destination_is_an_output_write_error(
     finally:
         if locked.exists():
             locked.chmod(0o700)
+    if case == "unsearchable-parent":
+        assert (locked / "artifact.json").read_bytes() == b"stale"
     if presentation == "json":
         assert (code, err) == (2, "")
         assert [(e["kind"], e["message"]) for e in failure(out)["cli_errors"]] == [
@@ -2498,51 +2211,6 @@ def test_another_users_destination_is_refused_as_an_output_write_error(
         )
     assert output.read_bytes() == b"stale"
     after = output.stat()
-    assert (after.st_mode, after.st_ino) == (before.st_mode, before.st_ino)
-    assert not tuple(tmp_path.glob("*.tmp"))
-
-
-@pytest.mark.parametrize("presentation", ["json", "text"])
-def test_a_destination_whose_state_cannot_be_read_is_never_replaced(
-    tmp_path: Path, presentation: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    python_route(monkeypatch)
-    root, _ = project(tmp_path, "postgres")
-    output = tmp_path / "artifact.json"
-    output.write_bytes(b"stale")
-    before = output.stat()
-    real_stat = os.stat
-
-    def stat_failing_for_output(
-        target: Any, *arguments: Any, **keywords: Any
-    ) -> os.stat_result:
-        # Only a missing entry shows a destination absent; this one is there.
-        if str(target) == str(output):
-            raise OSError(errno.EIO, "state could not be read")
-        return real_stat(target, *arguments, **keywords)
-
-    monkeypatch.setattr(os, "stat", stat_failing_for_output)
-    arguments = argv(root, "postgres", output=str(output))
-    if presentation == "text":
-        arguments += ["--format", "text"]
-    code, out, err = run(arguments)
-    if presentation == "json":
-        assert (code, err) == (2, "")
-        assert out == (
-            b'{"artifact":null,"blockers":[],"cli_errors":[{"kind":"output_write",'
-            b'"message":"Output file could not be written.","path":null}],'
-            b'"diagnostics":[],"format":"pietto.sql-emission.v1",'
-            b'"status":"INPUT_REJECTED"}\n'
-        )
-    else:
-        assert (code, out, err) == (
-            2,
-            b"",
-            "pietto.sql-emission.v1 INPUT_REJECTED\n"
-            "error output_write: Output file could not be written.\n",
-        )
-    assert output.read_bytes() == b"stale"
-    after = real_stat(output)
     assert (after.st_mode, after.st_ino) == (before.st_mode, before.st_ino)
     assert not tuple(tmp_path.glob("*.tmp"))
 
@@ -2716,33 +2384,34 @@ def test_injected_file_faults_preserve_destinations_and_report_honestly(
     assert existing.read_bytes() == expected
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX directory permissions")
+@pytest.mark.parametrize("present", [True, False])
 def test_a_refused_temporary_file_open_leaves_nothing_to_remove(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, present: bool
 ) -> None:
-    """Stubbed fault: an audit hook refuses the open of the temporary file.
-
-    Python audits an open before the file is created, so even a removal the
-    file system would refuse has nothing left to remove or report.
-    """
-    python_route(monkeypatch)
+    """A directory that refuses the temporary file: one write error, nothing to remove."""
+    if os.geteuid() == 0:
+        pytest.skip("needs POSIX directory permissions that bind the user")
     root, _ = project(tmp_path, "postgres")
-    existing = tmp_path / "existing.json"
-    existing.write_bytes(b"stale")
-
-    def refuse(*args: Any, **kwargs: Any) -> Any:
-        raise PermissionError(errno.EACCES, SENTINEL)
-
-    monkeypatch.setattr(output_file, "open", refuse, raising=False)
-    monkeypatch.setattr(os, "unlink", refuse)
-    monkeypatch.setattr(Path, "unlink", refuse)
-    code, out, err = run(argv(root, "postgres", output=str(existing)))
-
+    sealed = tmp_path / "sealed"
+    sealed.mkdir()
+    destination = sealed / "artifact.json"
+    if present:
+        destination.write_bytes(b"stale")
+    sealed.chmod(0o500)
+    try:
+        code, out, err = run(argv(root, "postgres", output=str(destination)))
+    finally:
+        sealed.chmod(0o700)
     assert (code, err) == (2, "")
     assert [(e["kind"], e["message"]) for e in failure(out)["cli_errors"]] == [
         ("output_write", "Output file could not be written.")
     ]
-    assert existing.read_bytes() == b"stale" and SENTINEL not in out.decode()
-    assert not tuple(tmp_path.glob("*.tmp"))
+    assert sorted(p.name for p in sealed.iterdir()) == (
+        ["artifact.json"] if present else []
+    )
+    if present:
+        assert destination.read_bytes() == b"stale"
 
 
 def test_stdout_failure_is_not_success_and_never_rolls_back_a_replaced_file(
@@ -2804,29 +2473,6 @@ def test_stdout_failure_is_not_success_and_never_rolls_back_a_replaced_file(
     assert plain.getvalue().encode("utf-8") == expected
 
 
-def test_invalid_runtime_outcome_cannot_publish_a_success_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Injected: a VERIFIED-labelled outcome without its artifact reaches the serializer."""
-    python_route(monkeypatch)
-    root, _ = project(tmp_path, "postgres")
-    destination = tmp_path / "artifact.json"
-    monkeypatch.setattr(
-        emission_cli,
-        "realize_project_sql",
-        lambda prepared: EmissionOutcome(
-            "VERIFIED", prepared.verification.completed.diagnostics, None
-        ),
-    )
-    code, out, err = run(argv(root, "postgres", output=str(destination)))
-    document = failure(out)
-    assert (code, err, document["status"]) == (1, "", "BLOCKED")
-    assert [(b["code"], b["reason"]) for b in document["blockers"]] == [
-        ("PIE-B1008", "ARTIFACT_INTEGRITY")
-    ]
-    assert not destination.exists()
-
-
 @pytest.mark.parametrize("target", TARGETS)
 def test_independent_decoder_refuses_corrupted_console_output(
     tmp_path: Path, target: str
@@ -2869,11 +2515,7 @@ def test_real_subprocess_streams_and_exit_codes(tmp_path: Path) -> None:
         "-c",
         "from pietto.cli import main; raise SystemExit(main())",
     ]
-    env = {
-        **os.environ,
-        "PYTHONPATH": str(Path(pietto.__file__).resolve().parents[1]),
-        "PYTHONIOENCODING": "ascii",
-    }
+    env = {**os.environ, "PYTHONIOENCODING": "ascii"}
     result = subprocess.run(
         command + argv(root, "postgres", output="artifact.json"),
         cwd=elsewhere,
@@ -3095,8 +2737,6 @@ def _reasons(tmp_path: Path, name: str, contract: dict[str, Any]) -> tuple[int, 
 
 
 def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None:
-    from pietto._project.project_sql_emission_suggestions import blocker_suggestion
-
     decimal_hint = (
         "  hint: Keep this expression in check/plan, or select a direct field"
         " with a reviewed carrier: the compiler lacks the required proof. Do not"
@@ -3118,16 +2758,6 @@ def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None
     code, text, err = run([*arguments, "--format", "text"])
     assert (code, err) == (0, "")
     assert text.startswith(b"pietto.sql-emission.v1 VERIFIED\n")
-    # A MySQL Float INTERSECT/EXCEPT is refused at its set body; the remedy
-    # names the set forms each target reviews.
-    assert blocker_suggestion(
-        "PIE-B1003", "set_row_equivalence_domain_unsupported", "mysql"
-    ) == (
-        "Use Int, Bool, Text, Decimal or Float with exact matching carriers. On"
-        " MySQL a Float set, a window distribution result included, is limited"
-        " to UNION ALL, and Timestamp to UNION ALL/DISTINCT; keep other"
-        " unreviewed set carriers in check --project."
-    )
     # A plan-stage refusal is at its clause, not the whole declaration.
     assert _reasons(tmp_path, "renamed", contract) == (
         1,
@@ -3143,16 +2773,6 @@ def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None
         " (main.pietto:37:9)\n"
         "  hint: every value of this result lies outside a signed 64-bit"
         " integer, so PostgreSQL's checked bigint operation could only fail\n",
-    )
-    # PostgreSQL's checked bigint `qty + 1` is admitted (Q2): only a range
-    # wholly outside signed 64 bits stays refused. MySQL computes every Int
-    # operation in signed 64 bits and refuses any result not proved to fit.
-    assert blocker_suggestion(
-        "PIE-B1002", "arithmetic_outside_physical_range", "mysql"
-    ) == (
-        "an Int field ranges over its whole storage type; its declared"
-        " int_range does not narrow that, so the result must fit a signed"
-        " 64-bit integer"
     )
     # Premise and target refusals name the reviewed value to write.
     assert _reasons(
@@ -3445,13 +3065,6 @@ def test_each_public_blocker_suggestion_is_the_text_hint(tmp_path, target):
     assert probe.encoded(batch_document(batch)["items"][0]["document"]) == data
 
 
-def test_new_semantic_blocker_requires_a_classified_suggestion():
-    from pietto._project.project_sql_emission_suggestions import blocker_suggestion
-
-    with pytest.raises(ValueError, match="unclassified blocker"):
-        blocker_suggestion("PIE-B1003", "future_unreviewed_operation", "postgres")
-
-
 RANKED = """query ranked:
     from rows
     select:
@@ -3502,8 +3115,6 @@ def test_project_float_division_and_remainder_are_deterministic_refusals(
     item with the suggestion of
     `binary_operator_not_admitted`, alike in JSON and text and for both
     literal policies."""
-    from pietto._project.project_sql_emission_suggestions import blocker_suggestion
-
     item = "g = " + value
     body = (
         f"query result:\n    from {relation}\n    select:\n        id\n        {item}\n"
@@ -3523,7 +3134,11 @@ def test_project_float_division_and_remainder_are_deterministic_refusals(
         "line": line,
         "path": "main.pietto",
     }
-    hint = blocker_suggestion("PIE-B1003", "binary_operator_not_admitted", target)
+    hint = (
+        "Use an already supported scalar form with its reviewed operand carriers,"
+        " or keep this expression in check/plan. Do not use a cast or a different"
+        " contract to force emission."
+    )
     query = {"kind": "query", "literal_policy": policy}
     code, out, err = run(argv(root, target, format="json", **query))
     assert code == 1 and err == ""

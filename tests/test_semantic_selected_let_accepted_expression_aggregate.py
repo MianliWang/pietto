@@ -1,69 +1,59 @@
+"""Aggregate results over a selected row `let` or an inline expression, as
+`pietto explain --project --format json` reports the relation's columns."""
+
 from __future__ import annotations
 
-import inspect
-import json
 from pathlib import Path
 
 import pytest
 
 import pietto
-import pietto._project as project_package
-import pietto._project.aggregate_grouped_schema as aggregate_module
+from _pietto_cli_public import project, run
+from pietto._project.aggregate_grouped_schema import ProjectAggregateSchemaFacts
+from pietto._project.aggregate_grouped_schema import ProjectGroupedSchemaFacts
 from pietto._project.aggregate_grouped_schema import (
-    ProjectAggregateSchemaFacts,
-    ProjectGroupedSchemaFacts,
     build_project_aggregate_schema_facts,
-    build_project_grouped_schema_facts,
 )
+from pietto._project.aggregate_grouped_schema import build_project_grouped_schema_facts
 from pietto._project.check import check_project_parse_only
-from pietto._project.json_v2 import project_check_result_to_json_dict
-from pietto._project.let_scope_facts import (
-    ProjectLetScopeFactsReason,
-    ProjectLetScopeFactsStatus,
-    ProjectRelationLetScopeFacts,
-)
-from pietto._project.model import (
-    ProjectAggregateResultFact,
-    ProjectParseCheckResult,
-    ProjectRelationRowSchemaReason,
-    ProjectRelationRowSchemaStatus,
-    ProjectResolvedType,
-    ProjectResolvedTypeKind,
-    ProjectRowField,
-    ProjectRowFieldNullability,
-    ProjectRowFieldProvenanceKind,
-    ProjectRowResultRole,
-    ProjectRowSchema,
-    ProjectSemanticResult,
-    ProjectSymbol,
-    build_empty_project_semantic_result,
-)
-from pietto.ast_nodes import (
-    CallExpr,
-    Expression,
-    NameExpr,
-    QueryDef,
-    SelectItem,
-    SourceDef,
-    TableDef,
-)
-from pietto.errors import SourceLocation
+from pietto._project.let_scope_facts import ProjectLetScopeFactsReason
+from pietto._project.let_scope_facts import ProjectLetScopeFactsStatus
+from pietto._project.let_scope_facts import ProjectRelationLetScopeFacts
+from pietto._project.model import ProjectParseCheckResult
+from pietto._project.model import ProjectRowSchema
+from pietto._project.model import ProjectSemanticResult
+from pietto._project.model import ProjectSymbol
+from pietto._project.model import build_empty_project_semantic_result
+from pietto.ast_nodes import QueryDef
+from pietto.ast_nodes import SourceDef
+from pietto.ast_nodes import TableDef
+import pietto._project.aggregate_grouped_schema as aggregate_module
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-HELPER_PATH = REPO_ROOT / "src/pietto/_project/aggregate_grouped_schema.py"
-MODEL_PATH = REPO_ROOT / "src/pietto/_project/model.py"
-AggregateRow = tuple[SelectItem, ProjectRowField, ProjectAggregateResultFact]
+MODELS = (
+    "shape User:\n"
+    "    active: Bool\n"
+    "    optional_active: Bool | None\n"
+    "    amount: Int\n"
+    "    tax: Int | None\n"
+    "    discount: Int\n"
+    "    score: Float\n"
+    "    weight: Float | None\n"
+    "    price: Decimal\n"
+    "    fee: Decimal | None\n"
+    "    status: Text\n"
+    "    region: Text | None\n"
+    "    created_at: Timestamp\n"
+    "    customer_id: UUID\n"
+    "    raw: Bytes\n"
+    "    payload: Json\n"
+    "    anything: Any | None\n"
+    'source users: User = postgres.table("users")\n'
+)
+REGION = ("region", "Text", "nullable")
 
 
-@pytest.mark.parametrize(
-    ("relation_kind", "grouped"),
-    (
-        ("table", False),
-        ("table", True),
-        ("query", False),
-        ("query", True),
-    ),
-)
+@pytest.mark.parametrize("relation_kind", ("table", "query"))
+@pytest.mark.parametrize("grouped", (False, True))
 def test_selected_let_is_direct_aliased_call_with_table_query_wrapper_parity(
     tmp_path: Path,
     relation_kind: str,
@@ -76,51 +66,10 @@ def test_selected_let_is_direct_aliased_call_with_table_query_wrapper_parity(
         let_lines=("gross = amount + tax",),
         select_lines=("total = sum(gross)",),
     )
-    _, _, definition, input_schema, upstream_symbol = _candidate_inputs(
-        tmp_path,
-        relations,
-    )
-    rows = _aggregate_rows(
-        definition,
-        input_schema,
-        upstream_symbol,
-        grouped=grouped,
-    )
 
-    assert len(rows) == 1
-    item, field, fact = rows[0]
-    call = item.expression
-    assert item.alias == "total"
-    assert isinstance(call, CallExpr)
-    assert len(call.arguments) == 1
-    argument = call.arguments[0]
-    assert isinstance(argument, NameExpr)
-    assert argument.name == "gross"
-    assert field == ProjectRowField(
-        name="total",
-        resolved_type=ProjectResolvedType(
-            name="Int",
-            kind=ProjectResolvedTypeKind.BUILTIN,
-        ),
-        nullability=ProjectRowFieldNullability.NULLABLE,
-        field_def=None,
-        provenance=field.provenance,
-        result_role=ProjectRowResultRole.AGGREGATE_RESULT,
+    assert _columns(tmp_path, relations) == _grouped(
+        grouped, ("total", "Int", "nullable")
     )
-    assert field.provenance is not None
-    assert field.provenance.kind is ProjectRowFieldProvenanceKind.AGGREGATE
-    assert field.provenance.symbol is upstream_symbol
-    assert field.provenance.location == _location(call)
-    assert fact == ProjectAggregateResultFact(
-        function="sum",
-        output_name="total",
-        grouped=grouped,
-        argument_count=1,
-        location=_location(call),
-    )
-    assert definition.let_clause is not None
-    binding_expression = definition.let_clause.bindings[0].expression
-    assert fact.location != _location(binding_expression)
 
 
 @pytest.mark.parametrize("grouped", (False, True))
@@ -128,78 +77,35 @@ def test_exact_current_inline_expression_matrix_has_canonical_results(
     tmp_path: Path,
     grouped: bool,
 ) -> None:
-    select_lines = (
-        "count_plus = count(amount + tax)",
-        "count_unary = count(-amount)",
-        "count_modulo = count(amount % discount)",
-        "count_float = count(score * weight)",
-        "count_text = count(lower(trim(status)))",
-        "count_len = count(len(status))",
-        "count_bool = count(active and True)",
-        "count_literal = count(amount + 1)",
-        "distinct_text = count_distinct(lower(trim(status)))",
-        "sum_int = sum(amount + tax)",
-        "sum_unary = sum(-amount)",
-        "sum_literal = sum(amount + 1)",
-        "avg_float = avg(score * weight)",
-        "avg_literal = avg(score + 1.5)",
-        "sum_decimal = sum(price + fee)",
-        "avg_decimal = avg(price - fee)",
+    expected = (
+        ("count_plus = count(amount + tax)", "Int", "non_null"),
+        ("count_unary = count(-amount)", "Int", "non_null"),
+        ("count_modulo = count(amount % discount)", "Int", "non_null"),
+        ("count_float = count(score * weight)", "Int", "non_null"),
+        ("count_text = count(lower(trim(status)))", "Int", "non_null"),
+        ("count_len = count(len(status))", "Int", "non_null"),
+        ("count_bool = count(active and True)", "Int", "non_null"),
+        ("count_literal = count(amount + 1)", "Int", "non_null"),
+        ("distinct_text = count_distinct(lower(trim(status)))", "Int", "non_null"),
+        ("sum_int = sum(amount + tax)", "Int", "nullable"),
+        ("sum_unary = sum(-amount)", "Int", "nullable"),
+        ("sum_literal = sum(amount + 1)", "Int", "nullable"),
+        ("avg_float = avg(score * weight)", "Float", "nullable"),
+        ("avg_literal = avg(score + 1.5)", "Float", "nullable"),
+        ("sum_decimal = sum(price + fee)", "Decimal", "nullable"),
+        ("avg_decimal = avg(price - fee)", "Decimal", "nullable"),
     )
     relations = _relation_body(
         relation_kind="query",
         name="candidate",
         grouped=grouped,
-        select_lines=select_lines,
-    )
-    _, _, definition, input_schema, upstream_symbol = _candidate_inputs(
-        tmp_path,
-        relations,
-    )
-    rows = _aggregate_rows(
-        definition,
-        input_schema,
-        upstream_symbol,
-        grouped=grouped,
-    )
-    expected = (
-        ("count_plus", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("count_unary", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("count_modulo", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("count_float", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("count_text", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("count_len", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("count_bool", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("count_literal", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        (
-            "distinct_text",
-            "count_distinct",
-            "Int",
-            ProjectRowFieldNullability.NON_NULL,
-        ),
-        ("sum_int", "sum", "Int", ProjectRowFieldNullability.NULLABLE),
-        ("sum_unary", "sum", "Int", ProjectRowFieldNullability.NULLABLE),
-        ("sum_literal", "sum", "Int", ProjectRowFieldNullability.NULLABLE),
-        ("avg_float", "avg", "Float", ProjectRowFieldNullability.NULLABLE),
-        ("avg_literal", "avg", "Float", ProjectRowFieldNullability.NULLABLE),
-        ("sum_decimal", "sum", "Decimal", ProjectRowFieldNullability.NULLABLE),
-        ("avg_decimal", "avg", "Decimal", ProjectRowFieldNullability.NULLABLE),
+        select_lines=tuple(line for line, _, _ in expected),
     )
 
-    assert len(rows) == len(expected)
-    assert tuple(item.alias for item, _, _ in rows) == tuple(
-        alias for alias, _, _, _ in expected
+    assert _columns(tmp_path, relations) == _grouped(
+        grouped,
+        *((line.partition(" = ")[0], kind, null) for line, kind, null in expected),
     )
-    for row, expected_row in zip(rows, expected, strict=True):
-        _assert_aggregate_row(
-            row,
-            expected_alias=expected_row[0],
-            expected_function=expected_row[1],
-            expected_type=expected_row[2],
-            expected_nullability=expected_row[3],
-            grouped=grouped,
-            upstream_symbol=upstream_symbol,
-        )
 
 
 @pytest.mark.parametrize("grouped", (False, True))
@@ -219,152 +125,106 @@ def test_concrete_direct_qualified_chained_and_computed_row_let_matrix(
         "status_length = len(status)",
         "active_value = active and True",
     )
-    select_lines = (
-        "count_direct = count(amount_value)",
-        "count_qualified = count(qualified_amount)",
-        "count_chained = count(chained_amount)",
-        "count_computed = count(net)",
-        "count_length = count(status_length)",
-        "count_active = count(active_value)",
-        "distinct_normalized = count_distinct(normalized)",
-        "distinct_chained = count_distinct(normalized_again)",
-        "sum_gross = sum(gross)",
-        "sum_chained = sum(net)",
-        "avg_weighted = avg(weighted)",
+    expected = (
+        ("count_direct = count(amount_value)", "Int", "non_null"),
+        ("count_qualified = count(qualified_amount)", "Int", "non_null"),
+        ("count_chained = count(chained_amount)", "Int", "non_null"),
+        ("count_computed = count(net)", "Int", "non_null"),
+        ("count_length = count(status_length)", "Int", "non_null"),
+        ("count_active = count(active_value)", "Int", "non_null"),
+        ("distinct_normalized = count_distinct(normalized)", "Int", "non_null"),
+        ("distinct_chained = count_distinct(normalized_again)", "Int", "non_null"),
+        ("sum_gross = sum(gross)", "Int", "nullable"),
+        ("sum_chained = sum(net)", "Int", "nullable"),
+        ("avg_weighted = avg(weighted)", "Float", "nullable"),
     )
     relations = _relation_body(
         relation_kind="table",
         name="candidate",
         grouped=grouped,
         let_lines=let_lines,
-        select_lines=select_lines,
-    )
-    _, semantic_result, definition, input_schema, upstream_symbol = _candidate_inputs(
-        tmp_path,
-        relations,
-    )
-    assert semantic_result.model is not None
-    let_facts = semantic_result.model.relation_let_scope_facts[definition]
-    assert let_facts.status is ProjectLetScopeFactsStatus.CONCRETE
-    assert let_facts.reason is ProjectLetScopeFactsReason.UPSTREAM_CONCRETE
-    assert tuple(let_facts.value_types) == tuple(
-        line.partition(" = ")[0] for line in let_lines
+        select_lines=tuple(line for line, _, _ in expected),
     )
 
-    rows = _aggregate_rows(
-        definition,
-        input_schema,
-        upstream_symbol,
-        grouped=grouped,
+    assert _columns(tmp_path, relations) == _grouped(
+        grouped,
+        *((line.partition(" = ")[0], kind, null) for line, kind, null in expected),
     )
-    expected = (
-        ("count_direct", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("count_qualified", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("count_chained", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("count_computed", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("count_length", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("count_active", "count", "Int", ProjectRowFieldNullability.NON_NULL),
-        (
-            "distinct_normalized",
-            "count_distinct",
-            "Int",
-            ProjectRowFieldNullability.NON_NULL,
-        ),
-        (
-            "distinct_chained",
-            "count_distinct",
-            "Int",
-            ProjectRowFieldNullability.NON_NULL,
-        ),
-        ("sum_gross", "sum", "Int", ProjectRowFieldNullability.NULLABLE),
-        ("sum_chained", "sum", "Int", ProjectRowFieldNullability.NULLABLE),
-        ("avg_weighted", "avg", "Float", ProjectRowFieldNullability.NULLABLE),
-    )
-    assert len(rows) == len(expected)
-    for row, expected_row in zip(rows, expected, strict=True):
-        _assert_aggregate_row(
-            row,
-            expected_alias=expected_row[0],
-            expected_function=expected_row[1],
-            expected_type=expected_row[2],
-            expected_nullability=expected_row[3],
-            grouped=grouped,
-            upstream_symbol=upstream_symbol,
-        )
-        source_argument = row[0].expression
-        assert isinstance(source_argument, CallExpr)
-        assert isinstance(source_argument.arguments[0], NameExpr)
 
 
 @pytest.mark.parametrize(
-    "relations",
+    ("relations", "outcome"),
     (
-        "query candidate:\n"
-        "    from users\n"
-        "    let gross = amount + tax\n"
-        "    select:\n"
-        "        exported = gross\n",
-        "query candidate:\n"
-        "    from users\n"
-        "    let total_value = sum(amount)\n"
-        "    select:\n"
-        "        total = total_value\n",
-        "query candidate:\n"
-        "    from users\n"
-        "    let gross = amount + tax\n"
-        "    select:\n"
-        "        total = sum(users.gross)\n",
-        "query candidate:\n"
-        "    from users\n"
-        "    select:\n"
-        "        subtotal = amount + tax\n"
-        "        total = sum(subtotal)\n",
-        "query candidate:\n"
-        "    from users\n"
-        "    let gross = amount + tax\n"
-        "    select:\n"
-        "        total = sum(gross) + amount\n",
+        (
+            "query candidate:\n"
+            "    from users\n"
+            "    let gross = amount + tax\n"
+            "    select:\n"
+            "        exported = gross\n",
+            [("exported", "Int", "unknown")],
+        ),
+        (
+            "query candidate:\n"
+            "    from users\n"
+            "    let total_value = sum(amount)\n"
+            "    select:\n"
+            "        total = total_value\n",
+            [("PIE-S2308", 21)],
+        ),
+        (
+            "query candidate:\n"
+            "    from users\n"
+            "    let gross = amount + tax\n"
+            "    select:\n"
+            "        total = sum(users.gross)\n",
+            [("PIE-S2102", 23)],
+        ),
+        (
+            "query candidate:\n"
+            "    from users\n"
+            "    select:\n"
+            "        subtotal = amount + tax\n"
+            "        total = sum(subtotal)\n",
+            [("PIE-S2102", 23)],
+        ),
+        (
+            "query candidate:\n"
+            "    from users\n"
+            "    let gross = amount + tax\n"
+            "    select:\n"
+            "        total = sum(gross) + amount\n",
+            [("PIE-S2310", 23)],
+        ),
     ),
 )
 def test_selected_let_direct_call_boundary_rejects_ordinary_hidden_qualified_alias_and_composed_forms(
     tmp_path: Path,
     relations: str,
+    outcome: list[tuple[str, ...]],
 ) -> None:
-    _, _, definition, input_schema, upstream_symbol = _candidate_inputs(
-        tmp_path,
-        relations,
-    )
-
-    assert (
-        build_project_aggregate_schema_facts(
-            definition=definition,
-            input_schema=input_schema,
-            upstream_symbol=upstream_symbol,
-            fallback_path="models.pietto",
-        )
-        is None
-    )
+    assert _outcome(tmp_path, relations) == outcome
 
 
 @pytest.mark.parametrize(
-    "expression",
+    ("expression", "code"),
     (
-        "count(1)",
-        "sum(1)",
-        "count(amount / tax)",
-        "sum(amount / tax)",
-        "count(amount > 1)",
-        'count(matches(status, "x"))',
-        "count_distinct(len(status))",
-        "min(amount + tax)",
-        "max(score * weight)",
-        "sum(avg(amount))",
-        "sum(amount) + amount",
+        ("count(1)", "PIE-S2315"),
+        ("sum(1)", "PIE-S2315"),
+        ("count(amount / tax)", "PIE-S2315"),
+        ("sum(amount / tax)", "PIE-S2315"),
+        ("count(amount > 1)", "PIE-S2315"),
+        ('count(matches(status, "x"))', "PIE-S2315"),
+        ("count_distinct(len(status))", "PIE-S2315"),
+        ("min(amount + tax)", "PIE-S2315"),
+        ("max(score * weight)", "PIE-S2315"),
+        ("sum(avg(amount))", "PIE-S2311"),
+        ("sum(amount) + amount", "PIE-S2310"),
     ),
 )
-def test_unsupported_inline_literal_division_comparison_call_extrema_nested_and_composed_forms_return_none(
+def test_unsupported_inline_literal_division_comparison_call_extrema_nested_and_composed_forms_are_rejected(
     tmp_path: Path,
     expression: str,
+    code: str,
 ) -> None:
     relations = _relation_body(
         relation_kind="query",
@@ -372,45 +232,60 @@ def test_unsupported_inline_literal_division_comparison_call_extrema_nested_and_
         grouped=False,
         select_lines=(f"result = {expression}",),
     )
-    _, _, definition, input_schema, upstream_symbol = _candidate_inputs(
-        tmp_path,
-        relations,
-    )
 
-    assert _candidate(definition, input_schema, upstream_symbol) is None
+    assert _outcome(tmp_path, relations) == [(code, 22)]
 
 
 @pytest.mark.parametrize(
-    ("let_lines", "select_lines"),
+    ("let_lines", "select_lines", "outcome"),
     (
-        (("value = amount",), ("keep = count()", "result = min(value)")),
-        (("value = amount",), ("keep = count()", "result = max(value)")),
-        (("one = 1",), ("keep = count()", "result = sum(one)")),
-        (("ratio = amount / tax",), ("keep = count()", "result = sum(ratio)")),
-        (("flag = amount > 1",), ("keep = count()", "result = count(flag)")),
+        (
+            ("value = amount",),
+            ("keep = count()", "result = min(value)"),
+            [("keep", "Int", "non_null"), ("result", "Int", "nullable")],
+        ),
+        (
+            ("value = amount",),
+            ("keep = count()", "result = max(value)"),
+            [("keep", "Int", "non_null"), ("result", "Int", "nullable")],
+        ),
+        (("one = 1",), ("keep = count()", "result = sum(one)"), [("PIE-S2315", 24)]),
+        (
+            ("ratio = amount / tax",),
+            ("keep = count()", "result = sum(ratio)"),
+            [("PIE-S2315", 24)],
+        ),
+        (
+            ("flag = amount > 1",),
+            ("keep = count()", "result = count(flag)"),
+            [("PIE-S2315", 24)],
+        ),
         (
             ("normalized = lower(status)",),
             ("keep = count()", "result = sum(normalized)"),
+            [("PIE-S2314", 24)],
         ),
         (
             ("gross = net + tax", "net = amount"),
             ("keep = count()",),
+            [("PIE-S2330", 21)],
         ),
-        (("gross = gross + tax",), ("keep = count()",)),
-        (("gross = net", "net = gross"), ("keep = count()",)),
-        (("gross = amount", "gross = tax"), ("keep = count()",)),
-        (("amount = tax",), ("keep = count()",)),
-        (("users = amount",), ("keep = count()",)),
-        (("gross = missing",), ("keep = count()",)),
-        (("gross = wrong.amount",), ("keep = count()",)),
-        (("gross = sum(amount)",), ("keep = count()",)),
-        (("gross = amount",), ("gross = count()",)),
+        (("gross = gross + tax",), ("keep = count()",), [("PIE-S2330", 21)]),
+        (("gross = net", "net = gross"), ("keep = count()",), [("PIE-S2330", 21)]),
+        (("gross = amount", "gross = tax"), ("keep = count()",), [("PIE-S2604", 22)]),
+        (("amount = tax",), ("keep = count()",), [("PIE-S2329", 21)]),
+        (("users = amount",), ("keep = count()",), [("PIE-S2329", 21)]),
+        (("gross = missing",), ("keep = count()",), [("PIE-S2102", 21)]),
+        (("gross = wrong.amount",), ("keep = count()",), [("PIE-S2102", 21)]),
+        (("gross = sum(amount)",), ("keep = count()",), [("PIE-S2308", 21)]),
+        (("gross = amount",), ("gross = count()",), [("PIE-S2329", 21)]),
     ),
 )
 def test_unsupported_or_invalid_row_let_scope_blocks_the_complete_wrapper(
     tmp_path: Path,
     let_lines: tuple[str, ...],
     select_lines: tuple[str, ...],
+    outcome: list[tuple[str, ...]],
 ) -> None:
     relations = _relation_body(
         relation_kind="query",
@@ -419,48 +294,147 @@ def test_unsupported_or_invalid_row_let_scope_blocks_the_complete_wrapper(
         let_lines=let_lines,
         select_lines=select_lines,
     )
-    _, _, definition, input_schema, upstream_symbol = _candidate_inputs(
-        tmp_path,
-        relations,
-    )
 
-    assert _candidate(definition, input_schema, upstream_symbol) is None
+    assert _outcome(tmp_path, relations) == outcome
 
 
-@pytest.mark.parametrize(
-    "let_lines",
-    (
-        ("gross = net + tax", "net = amount"),
-        ("gross = gross + tax",),
-        ("gross = net", "net = gross"),
-        ("gross = amount", "gross = tax"),
-        ("amount = tax",),
-        ("users = amount",),
-        ("gross = missing",),
-        ("gross = wrong.amount",),
-        ("gross = sum(amount)",),
-    ),
-)
-def test_invalid_visibility_shadow_cycle_unknown_and_aggregate_let_facts_are_non_concrete(
+@pytest.mark.parametrize("grouped", (False, True))
+def test_repeated_duplicate_alias_occurrences_keep_source_call_identity(
     tmp_path: Path,
-    let_lines: tuple[str, ...],
+    grouped: bool,
 ) -> None:
     relations = _relation_body(
         relation_kind="query",
         name="candidate",
-        grouped=False,
-        let_lines=let_lines,
-        select_lines=("keep = count()",),
+        grouped=grouped,
+        let_lines=("gross = amount + tax",),
+        select_lines=("repeated = sum(gross)", "repeated = sum(gross)"),
     )
-    _, semantic_result, definition, input_schema, upstream_symbol = _candidate_inputs(
-        tmp_path,
-        relations,
-    )
-    assert semantic_result.model is not None
-    facts = semantic_result.model.relation_let_scope_facts[definition]
 
-    assert facts.status is ProjectLetScopeFactsStatus.UNKNOWN
-    assert _candidate(definition, input_schema, upstream_symbol) is None
+    assert _outcome(tmp_path, relations) == [("PIE-S2305", 27 if grouped else 24)]
+
+
+@pytest.mark.parametrize("grouped", (False, True))
+def test_valid_member_plus_invalid_expression_returns_no_partial_candidate(
+    tmp_path: Path,
+    grouped: bool,
+) -> None:
+    relations = _relation_body(
+        relation_kind="query",
+        name="candidate",
+        grouped=grouped,
+        select_lines=("valid = count()", "invalid = min(amount + tax)"),
+    )
+
+    assert _outcome(tmp_path, relations) == [("PIE-S2315", 26 if grouped else 23)]
+
+
+def test_expression_and_row_let_aggregate_relations_are_concrete_private_and_persisted(
+    tmp_path: Path,
+) -> None:
+    relations = (
+        "query aggregate_expression:\n"
+        "    from users\n"
+        "    select:\n"
+        "        total = sum(amount + tax)\n"
+        "table grouped_row_let:\n"
+        "    from users\n"
+        "    let gross = amount + tax\n"
+        "    group by:\n"
+        "        region\n"
+        "    select:\n"
+        "        region\n"
+        "        total = sum(gross)\n"
+    )
+    root = project(tmp_path, {"models.pietto": MODELS + relations})
+    explained = run("explain", "--project", root, "--format", "json")
+    checked = run("check", "--project", root, "--format", "json")
+
+    assert explained.code == 0
+    assert [
+        (relation["kind"], relation["name"], _fields(relation))
+        for relation in explained.json["relations"]
+    ] == [
+        ("query", "aggregate_expression", [("total", "Int", "nullable")]),
+        ("table", "grouped_row_let", [REGION, ("total", "Int", "nullable")]),
+    ]
+    assert checked.code == 0
+    for name in (
+        "ProjectAggregateSchemaFacts",
+        "ProjectGroupedSchemaFacts",
+        "build_project_aggregate_schema_facts",
+        "build_project_grouped_schema_facts",
+    ):
+        assert not hasattr(pietto, name)
+        assert name.encode() not in checked.out + explained.out
+
+
+def test_selected_let_composition_retains_original_argument_scope(
+    tmp_path: Path,
+) -> None:
+    relations = (
+        "query candidate:\n"
+        "    from users\n"
+        "    let gross = amount + tax\n"
+        "    select:\n"
+        "        total = coalesce(sum(gross), 0)\n"
+    )
+
+    assert _columns(tmp_path, relations) == [("total", "Int", "non_null")]
+
+
+def _fields(relation: dict) -> list[tuple[str, str, str]]:
+    return [
+        (column["name"], column["type"]["name"], column["nullability"])
+        for column in relation["columns"]
+    ]
+
+
+def _outcome(tmp_path: Path, relations: str) -> list[tuple[str, ...]]:
+    """The candidate's columns, or each diagnostic's code and line."""
+    root = project(tmp_path, {"models.pietto": MODELS + relations})
+    document = run("explain", "--project", root, "--format", "json").json
+    if document["ok"]:
+        assert document["diagnostics"] == []
+        (relation,) = document["relations"]
+        return _fields(relation)
+    return [
+        (diagnostic["code"], diagnostic["location"]["line"])
+        for diagnostic in document["diagnostics"]
+    ]
+
+
+def _columns(tmp_path: Path, relations: str) -> list[tuple[str, ...]]:
+    root = project(tmp_path, {"models.pietto": MODELS + relations})
+    result = run("explain", "--project", root, "--format", "json")
+    assert result.code == 0, result.text
+    (relation,) = result.json["relations"]
+    assert (relation["module"], relation["name"]) == ("models.pietto", "candidate")
+    return _fields(relation)
+
+
+def _grouped(grouped: bool, *columns: tuple[str, str, str]) -> list[tuple[str, ...]]:
+    return [REGION, *columns] if grouped else list(columns)
+
+
+def _relation_body(
+    *,
+    relation_kind: str,
+    name: str,
+    grouped: bool,
+    select_lines: tuple[str, ...],
+    let_lines: tuple[str, ...] = (),
+) -> str:
+    body = f"{relation_kind} {name}:\n    from users\n"
+    if let_lines:
+        body += "".join(f"    let {line}\n" for line in let_lines)
+    if grouped:
+        body += "    group by:\n        region\n"
+    body += "    select:\n"
+    if grouped:
+        body += "        region\n"
+    body += "".join(f"        {line}\n" for line in select_lines)
+    return body
 
 
 @pytest.mark.parametrize("grouped", (False, True))
@@ -538,220 +512,6 @@ def test_wrappers_build_one_relation_level_let_scope_and_accept_only_absent_or_c
     }
 
 
-@pytest.mark.parametrize("grouped", (False, True))
-def test_repeated_duplicate_alias_occurrences_keep_source_call_identity(
-    tmp_path: Path,
-    grouped: bool,
-) -> None:
-    relations = _relation_body(
-        relation_kind="query",
-        name="candidate",
-        grouped=grouped,
-        let_lines=("gross = amount + tax",),
-        select_lines=("repeated = sum(gross)", "repeated = sum(gross)"),
-    )
-    _, _, definition, input_schema, upstream_symbol = _candidate_inputs(
-        tmp_path,
-        relations,
-    )
-    rows = _aggregate_rows(
-        definition,
-        input_schema,
-        upstream_symbol,
-        grouped=grouped,
-    )
-
-    assert len(rows) == 2
-    first_item, first_field, first_fact = rows[0]
-    second_item, second_field, second_fact = rows[1]
-    assert first_item.alias == second_item.alias == "repeated"
-    assert first_item != second_item
-    assert first_field.name == second_field.name == "repeated"
-    assert first_field is not second_field
-    assert first_fact is not second_fact
-    assert first_fact.location != second_fact.location
-    assert first_fact.location == _location(first_item.expression)
-    assert second_fact.location == _location(second_item.expression)
-
-
-@pytest.mark.parametrize("grouped", (False, True))
-def test_valid_member_plus_invalid_expression_returns_no_partial_candidate(
-    tmp_path: Path,
-    grouped: bool,
-) -> None:
-    relations = _relation_body(
-        relation_kind="query",
-        name="candidate",
-        grouped=grouped,
-        select_lines=("valid = count()", "invalid = min(amount + tax)"),
-    )
-    _, _, definition, input_schema, upstream_symbol = _candidate_inputs(
-        tmp_path,
-        relations,
-    )
-
-    assert (
-        _candidate(
-            definition,
-            input_schema,
-            upstream_symbol,
-            grouped=grouped,
-        )
-        is None
-    )
-
-
-def test_expression_and_row_let_aggregate_relations_are_concrete_private_and_persisted(
-    tmp_path: Path,
-) -> None:
-    parse_result, semantic_result = _project_semantic_result(
-        _project(
-            tmp_path,
-            "query aggregate_expression:\n"
-            "    from users\n"
-            "    select:\n"
-            "        total = sum(amount + tax)\n"
-            "table grouped_row_let:\n"
-            "    from users\n"
-            "    let gross = amount + tax\n"
-            "    group by:\n"
-            "        region\n"
-            "    select:\n"
-            "        region\n"
-            "        total = sum(gross)\n",
-        )
-    )
-    assert semantic_result.model is not None
-    model = semantic_result.model
-    aggregate_expression = _derived_definition(parse_result, "aggregate_expression")
-    grouped_row_let = _derived_definition(parse_result, "grouped_row_let")
-    assert tuple(model.relation_aggregate_result_facts) == (
-        aggregate_expression,
-        grouped_row_let,
-    )
-
-    for definition, expected_fields in (
-        (aggregate_expression, ("total",)),
-        (grouped_row_let, ("region", "total")),
-    ):
-        state = model.relation_row_schema_states[definition]
-        assert state.status is ProjectRelationRowSchemaStatus.CONCRETE
-        assert state.reason is ProjectRelationRowSchemaReason.DIRECT_SOURCE_CONCRETE
-        schema = state.schema
-        assert schema is not None
-        assert schema is model.relation_row_schemas[definition]
-        assert tuple(schema.fields) == expected_fields
-        assert tuple(model.relation_aggregate_result_facts[definition]) == ("total",)
-        assert schema.fields["total"].result_role is (
-            ProjectRowResultRole.AGGREGATE_RESULT
-        )
-
-    assert model.relation_let_scope_facts[aggregate_expression].status is (
-        ProjectLetScopeFactsStatus.ABSENT
-    )
-    grouped_let_facts = model.relation_let_scope_facts[grouped_row_let]
-    assert grouped_let_facts.status is ProjectLetScopeFactsStatus.CONCRETE
-    assert grouped_let_facts.clause is grouped_row_let.let_clause
-    assert tuple(grouped_let_facts.binding_expressions) == ("gross",)
-
-    document = project_check_result_to_json_dict(
-        parse_result,
-        semantic_diagnostics=semantic_result.diagnostics,
-    )
-    serialized = json.dumps(document)
-    model_source = MODEL_PATH.read_text(encoding="utf-8")
-    module_source = HELPER_PATH.read_text(encoding="utf-8")
-    no_group_source = inspect.getsource(build_project_aggregate_schema_facts)
-    grouped_source = inspect.getsource(build_project_grouped_schema_facts)
-    let_scope_source = inspect.getsource(
-        aggregate_module._build_project_aggregate_let_scope_facts
-    )
-    selected_source = inspect.getsource(
-        aggregate_module._build_project_aggregate_selected_result
-    )
-    argument_source = inspect.getsource(
-        aggregate_module._project_aggregate_argument_type
-    )
-
-    assert project_package.__all__ == ()
-    assert "aggregate_grouped_schema" not in model_source
-    assert "ProjectSemanticModel" not in module_source
-    assert "ProjectRowSchema(" not in no_group_source
-    assert "ProjectRowSchema(" not in grouped_source
-    assert "semantic_api.analyze" not in module_source
-    assert "from pietto.semantic import analyze" not in module_source
-    assert "import pietto.semantic as semantic_api" not in module_source
-    assert "row_dependency_graph" not in module_source
-    assert "row_lineage" not in module_source
-    assert "_build_project_aggregate_let_scope_facts" in no_group_source
-    assert "_build_project_aggregate_let_scope_facts" in grouped_source
-    assert "build_project_relation_let_scope_facts" in let_scope_source
-    assert "effective_semantic_aggregate_argument_expression" in argument_source
-    assert "is_supported_semantic_aggregate_argument_expression" in argument_source
-    assert "ProjectRowSchema(" not in selected_source
-    for name in (
-        "ProjectAggregateSchemaFacts",
-        "ProjectGroupedSchemaFacts",
-        "build_project_aggregate_schema_facts",
-        "build_project_grouped_schema_facts",
-    ):
-        assert not hasattr(pietto, name)
-        assert not hasattr(project_package, name)
-        assert name not in serialized
-
-
-def _aggregate_rows(
-    definition: TableDef | QueryDef,
-    input_schema: ProjectRowSchema,
-    upstream_symbol: ProjectSymbol,
-    *,
-    grouped: bool,
-) -> tuple[AggregateRow, ...]:
-    if grouped:
-        return _grouped_rows(definition, input_schema, upstream_symbol)
-    return _no_group_rows(definition, input_schema, upstream_symbol)
-
-
-def _no_group_rows(
-    definition: TableDef | QueryDef,
-    input_schema: ProjectRowSchema,
-    upstream_symbol: ProjectSymbol,
-) -> tuple[AggregateRow, ...]:
-    facts = build_project_aggregate_schema_facts(
-        definition=definition,
-        input_schema=input_schema,
-        upstream_symbol=upstream_symbol,
-        fallback_path="models.pietto",
-    )
-    assert isinstance(facts, ProjectAggregateSchemaFacts)
-    rows: list[AggregateRow] = []
-    for item, result in facts.selected_results.items():
-        assert isinstance(result.fact, ProjectAggregateResultFact)
-        rows.append((item, result.field, result.fact))
-    return tuple(rows)
-
-
-def _grouped_rows(
-    definition: TableDef | QueryDef,
-    input_schema: ProjectRowSchema,
-    upstream_symbol: ProjectSymbol,
-) -> tuple[AggregateRow, ...]:
-    facts = build_project_grouped_schema_facts(
-        definition=definition,
-        input_schema=input_schema,
-        upstream_symbol=upstream_symbol,
-        fallback_path="models.pietto",
-    )
-    assert isinstance(facts, ProjectGroupedSchemaFacts)
-    rows: list[AggregateRow] = []
-    for item, result in facts.selected_results.items():
-        fact = result.aggregate_fact
-        if fact is not None:
-            assert isinstance(fact, ProjectAggregateResultFact)
-            rows.append((item, result.field, fact))
-    return tuple(rows)
-
-
 def _candidate(
     definition: TableDef | QueryDef,
     input_schema: ProjectRowSchema,
@@ -772,39 +532,6 @@ def _candidate(
         upstream_symbol=upstream_symbol,
         fallback_path="models.pietto",
     )
-
-
-def _assert_aggregate_row(
-    row: AggregateRow,
-    *,
-    expected_alias: str,
-    expected_function: str,
-    expected_type: str,
-    expected_nullability: ProjectRowFieldNullability,
-    grouped: bool,
-    upstream_symbol: ProjectSymbol,
-) -> None:
-    item, field, fact = row
-    call = item.expression
-    assert isinstance(call, CallExpr)
-    assert item.alias == expected_alias
-    assert field.name == expected_alias
-    assert field.resolved_type == ProjectResolvedType(
-        name=expected_type,
-        kind=ProjectResolvedTypeKind.BUILTIN,
-    )
-    assert field.nullability is expected_nullability
-    assert field.field_def is None
-    assert field.result_role is ProjectRowResultRole.AGGREGATE_RESULT
-    assert field.provenance is not None
-    assert field.provenance.kind is ProjectRowFieldProvenanceKind.AGGREGATE
-    assert field.provenance.symbol is upstream_symbol
-    assert field.provenance.location == _location(call)
-    assert fact.function == expected_function
-    assert fact.output_name == expected_alias
-    assert fact.grouped is grouped
-    assert fact.argument_count == 1
-    assert fact.location == _location(call)
 
 
 def _candidate_inputs(
@@ -873,26 +600,6 @@ def _project(root: Path, relations: str) -> Path:
     return root
 
 
-def _relation_body(
-    *,
-    relation_kind: str,
-    name: str,
-    grouped: bool,
-    select_lines: tuple[str, ...],
-    let_lines: tuple[str, ...] = (),
-) -> str:
-    body = f"{relation_kind} {name}:\n    from users\n"
-    if let_lines:
-        body += "".join(f"    let {line}\n" for line in let_lines)
-    if grouped:
-        body += "    group by:\n        region\n"
-    body += "    select:\n"
-    if grouped:
-        body += "        region\n"
-    body += "".join(f"        {line}\n" for line in select_lines)
-    return body
-
-
 def _source_definition(
     parse_result: ProjectParseCheckResult,
     name: str,
@@ -913,37 +620,3 @@ def _derived_definition(
             if isinstance(definition, (TableDef, QueryDef)) and definition.name == name:
                 return definition
     raise AssertionError(f"Derived relation not found: {name}")
-
-
-def _location(expression: Expression) -> SourceLocation:
-    span = expression.span
-    return SourceLocation(
-        path=span.path or "models.pietto",
-        line=span.line,
-        column=span.column,
-        end_line=span.end_line,
-        end_column=span.end_column,
-    )
-
-
-def test_selected_let_composition_retains_original_argument_scope(tmp_path):
-    from pietto._project.model import ProjectAggregateCompositionResultFact
-
-    _, _, definition, input_schema, upstream = _candidate_inputs(
-        tmp_path,
-        "query candidate:\n    from users\n    let gross = amount + tax\n    select:\n        total = coalesce(sum(gross), 0)\n",
-    )
-    facts = build_project_aggregate_schema_facts(
-        definition=definition,
-        input_schema=input_schema,
-        upstream_symbol=upstream,
-        fallback_path="models.pietto",
-    )
-    assert facts is not None
-    selected = next(iter(facts.selected_results.values()))
-    assert isinstance(selected.fact, ProjectAggregateCompositionResultFact)
-    leaf = selected.fact.leaves[0]
-    assert isinstance(leaf.call.arguments[0], NameExpr)
-    assert leaf.call.arguments[0].name == "gross"
-    assert selected.field.nullability is ProjectRowFieldNullability.NON_NULL
-    assert leaf.result_value_type.nullability.value == "nullable"

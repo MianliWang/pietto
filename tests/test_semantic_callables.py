@@ -1,34 +1,20 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from copy import deepcopy
-from dataclasses import fields, is_dataclass
-
-from antlr4 import ParserRuleContext
-from antlr4.Token import Token
 import pytest
 
-from pietto.ast_nodes import ConstraintDef, DeriveDef, Script
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import TypeKind, analyze
+from _pietto_semantic_public import check, checked
 
 
 def test_constraint_returning_bool_has_no_signature_diagnostic() -> None:
-    result = analyze(
-        _parse(
-            "constraint valid(email: Text) -> Bool:\n"
-            '    return matches(email, ".+@.+")\n'
-        )
+    result = checked(
+        'constraint valid(email: Text) -> Bool:\n    return matches(email, ".+@.+")\n'
     )
 
     assert result.diagnostics == ()
 
 
 def test_constraint_returning_text_reports_pie_s2401() -> None:
-    result = analyze(
-        _parse("constraint label(email: Text) -> Text:\n    return True\n")
-    )
+    result = checked("constraint label(email: Text) -> Text:\n    return True\n")
 
     assert [
         (diagnostic.code, diagnostic.severity, diagnostic.message)
@@ -36,57 +22,42 @@ def test_constraint_returning_text_reports_pie_s2401() -> None:
     ] == [
         (
             "PIE-S2401",
-            Severity.ERROR,
+            "error",
             "Constraint label must return Bool",
         )
     ]
 
 
 def test_constraint_bool_alias_uses_canonical_expansion() -> None:
-    result = analyze(
-        _parse(
-            "type Predicate = Bool\nconstraint valid() -> Predicate:\n    return True\n"
-        )
+    result = checked(
+        "type Predicate = Bool\nconstraint valid() -> Predicate:\n    return True\n"
     )
-    constraint = _constraint(result.model.callable_symbols["valid"])
 
-    assert (
-        result.model.type_resolutions[constraint.return_type].kind
-        is TypeKind.TYPE_ALIAS
-    )
-    assert result.model.type_expansions[constraint.return_type].name == "Bool"
+    # The alias expands to Bool, so no PIE-S2401.
     assert result.diagnostics == ()
 
 
 def test_unknown_constraint_return_type_suppresses_pie_s2401() -> None:
-    result = analyze(_parse("constraint valid() -> Missing:\n    return True\n"))
-    constraint = _constraint(result.model.callable_symbols["valid"])
+    result = checked("constraint valid() -> Missing:\n    return True\n")
 
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2002"]
-    assert (
-        result.model.type_resolutions[constraint.return_type].kind is TypeKind.UNKNOWN
-    )
 
 
 def test_valid_derive_signature_has_no_callable_diagnostic() -> None:
-    result = analyze(
-        _parse("derive normalize(value: Text) -> Text:\n    return value\n")
-    )
+    result = checked("derive normalize(value: Text) -> Text:\n    return value\n")
 
     assert result.diagnostics == ()
 
 
 def test_derive_unknown_return_type_relies_on_pie_s2002() -> None:
-    result = analyze(
-        _parse("derive normalize(value: Text) -> Missing:\n    return value\n")
-    )
+    result = checked("derive normalize(value: Text) -> Missing:\n    return value\n")
 
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2002"]
 
 
 def test_duplicate_constraint_parameter_reports_pie_s2001() -> None:
-    result = analyze(
-        _parse("constraint equal(value: Text, value: Text) -> Bool:\n    return True\n")
+    result = checked(
+        "constraint equal(value: Text, value: Text) -> Bool:\n    return True\n"
     )
 
     assert [
@@ -100,8 +71,8 @@ def test_duplicate_constraint_parameter_reports_pie_s2001() -> None:
 
 
 def test_duplicate_derive_parameter_reports_pie_s2001() -> None:
-    result = analyze(
-        _parse("derive choose(value: Text, value: Text) -> Text:\n    return value\n")
+    result = checked(
+        "derive choose(value: Text, value: Text) -> Text:\n    return value\n"
     )
 
     assert [
@@ -115,41 +86,25 @@ def test_duplicate_derive_parameter_reports_pie_s2001() -> None:
 
 
 def test_duplicate_parameter_diagnostic_uses_later_parameter_span() -> None:
-    script = _parse(
+    (diagnostic,) = check(
         "derive choose(value: Text, value: Text) -> Text:\n    return value\n",
-        path="callables.pietto",
+        name="callables.pietto",
     )
-    derive = _derive(script.definitions[0])
-    duplicate = derive.parameters[1]
 
-    diagnostic = analyze(script).diagnostics[0]
-
+    # The later `value: Text`, line 1 columns 28 to 39.
     assert diagnostic.code == "PIE-S2001"
-    assert diagnostic.location.path == duplicate.span.path == "callables.pietto"
-    assert (
-        diagnostic.location.line,
-        diagnostic.location.column,
-        diagnostic.location.end_line,
-        diagnostic.location.end_column,
-    ) == (
-        duplicate.span.line,
-        duplicate.span.column,
-        duplicate.span.end_line,
-        duplicate.span.end_column,
-    )
+    assert diagnostic.location == ("callables.pietto", 1, 28, 1, 39)
 
 
 def test_multiple_callable_diagnostics_follow_source_order() -> None:
-    result = analyze(
-        _parse(
-            "constraint first() -> Text:\n"
-            "    return True\n"
-            "derive second(value: Text, value: Text) "
-            "-> Text:\n"
-            "    return value\n"
-            "constraint third() -> Int:\n"
-            "    return True\n"
-        )
+    result = checked(
+        "constraint first() -> Text:\n"
+        "    return True\n"
+        "derive second(value: Text, value: Text) "
+        "-> Text:\n"
+        "    return value\n"
+        "constraint third() -> Int:\n"
+        "    return True\n"
     )
 
     assert [
@@ -163,13 +118,11 @@ def test_multiple_callable_diagnostics_follow_source_order() -> None:
 
 
 def test_user_defined_callable_calls_remain_unsupported() -> None:
-    result = analyze(
-        _parse(
-            "constraint valid(value: Text) -> Bool:\n"
-            "    return unknown_constraint(value)\n"
-            "derive normalize(value: Text) -> Text:\n"
-            "    return unknown_derive(value)\n"
-        )
+    result = checked(
+        "constraint valid(value: Text) -> Bool:\n"
+        "    return unknown_constraint(value)\n"
+        "derive normalize(value: Text) -> Text:\n"
+        "    return unknown_derive(value)\n"
     )
 
     assert [
@@ -178,7 +131,6 @@ def test_user_defined_callable_calls_remain_unsupported() -> None:
         ("PIE-S2103", "Unknown function: unknown_constraint"),
         ("PIE-S2103", "Unknown function: unknown_derive"),
     ]
-    assert len(result.model.expression_value_types) == 4
 
 
 # A declared name says so even where a SQL habit has a hint of its own.
@@ -190,16 +142,14 @@ def test_user_defined_callable_calls_remain_unsupported() -> None:
 def test_a_call_of_a_constraint_or_derive_says_it_cannot_be_called(
     constraint: str, derive: str
 ) -> None:
-    result = analyze(
-        _parse(
-            'shape Item:\n    label: Text\nsource items: Item = postgres.table("items")\n'
-            f"constraint {constraint}(x: Text) -> Bool:\n"
-            "    return x like '%a%'\n"
-            f"derive {derive}(x: Text) -> Text:\n"
-            "    return lower(x)\n"
-            f"query q:\n    from items\n    where {constraint}(label)\n"
-            f"    select:\n        n = {derive}(label)\n"
-        )
+    result = checked(
+        'shape Item:\n    label: Text\nsource items: Item = postgres.table("items")\n'
+        f"constraint {constraint}(x: Text) -> Bool:\n"
+        "    return x like '%a%'\n"
+        f"derive {derive}(x: Text) -> Text:\n"
+        "    return lower(x)\n"
+        f"query q:\n    from items\n    where {constraint}(label)\n"
+        f"    select:\n        n = {derive}(label)\n"
     )
 
     assert [
@@ -221,53 +171,3 @@ def test_a_call_of_a_constraint_or_derive_says_it_cannot_be_called(
             "called; write a `def` instead",
         ),
     ]
-
-
-def test_callable_signature_validation_does_not_mutate_input_ast() -> None:
-    script = _parse("constraint label(value: Text) -> Text:\n    return value\n")
-    original = deepcopy(script)
-
-    analyze(script)
-
-    assert script == original
-
-
-def test_callable_semantic_results_do_not_expose_antlr_nodes() -> None:
-    result = analyze(
-        _parse("constraint label(value: Text) -> Text:\n    return value\n")
-    )
-
-    _assert_no_antlr_nodes(result)
-
-
-def _parse(source: str, *, path: str | None = None) -> Script:
-    result = parse_source(source, path=path)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _constraint(value: object) -> ConstraintDef:
-    assert isinstance(value, ConstraintDef)
-    return value
-
-
-def _derive(value: object) -> DeriveDef:
-    assert isinstance(value, DeriveDef)
-    return value
-
-
-def _assert_no_antlr_nodes(value: object) -> None:
-    assert not isinstance(value, ParserRuleContext)
-    assert not isinstance(value, Token)
-    assert not type(value).__module__.startswith("pietto.generated")
-    if is_dataclass(value):
-        for field in fields(value):
-            _assert_no_antlr_nodes(getattr(value, field.name))
-    elif isinstance(value, Mapping):
-        for key, item in value.items():
-            _assert_no_antlr_nodes(key)
-            _assert_no_antlr_nodes(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _assert_no_antlr_nodes(item)

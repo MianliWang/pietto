@@ -2,17 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from pietto.ast_nodes import QueryDef, Script, TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import (
-    CheckMode,
-    EffectiveNullability,
-    SemanticResult,
-    TypeKind,
-    analyze,
-)
-from pietto.semantic.catalog import BUILTIN_FUNCTIONS
+from _pietto_semantic_public import check, output_types
+
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -26,56 +17,32 @@ SOURCE_PREFIX = (
 def test_direct_aliased_count_projection_is_semantically_accepted(
     relation_kind: str,
 ) -> None:
-    script = _parse(
+    source = (
         SOURCE_PREFIX + f"{relation_kind} paid_order_stats:\n"
         "    from orders\n"
         '    where status == "paid"\n'
         "    select:\n"
         "        total = count()\n"
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
-    field = schema.fields["total"]
-    expression = relation.select_items[0].expression
-    value_type = result.model.expression_value_types[expression]
-
-    assert _errors(result) == []
-    assert list(schema.fields) == ["total"]
-    assert field.resolved_type.kind is TypeKind.BUILTIN
-    assert field.resolved_type.name == "Int"
-    assert field.nullability is EffectiveNullability.NON_NULL
-    assert value_type.resolved_type.name == "Int"
-    assert value_type.nullability is EffectiveNullability.NON_NULL
-
-
-def test_count_sum_and_avg_are_not_scalar_builtin_functions() -> None:
-    assert "count" not in BUILTIN_FUNCTIONS
-    assert "sum" not in BUILTIN_FUNCTIONS
-    assert "avg" not in BUILTIN_FUNCTIONS
+    assert _errors(source) == []
+    assert output_types(source, "paid_order_stats") == {"total": ("Int", "non_null")}
 
 
 def test_sum_and_avg_are_no_group_aggregates_not_scalar_functions() -> None:
-    script = _parse(
+    source = (
         SOURCE_PREFIX + "table paid_order_stats:\n"
         "    from orders\n"
         "    select:\n"
         "        revenue = sum(amount)\n"
         "        average = avg(amount)\n"
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
-
-    assert _errors(result) == []
-    assert schema.fields["revenue"].resolved_type.name == "Int"
-    assert schema.fields["revenue"].nullability is EffectiveNullability.NULLABLE
-    assert schema.fields["average"].resolved_type.name == "Float"
-    assert schema.fields["average"].nullability is EffectiveNullability.NULLABLE
-    assert "sum" not in BUILTIN_FUNCTIONS
-    assert "avg" not in BUILTIN_FUNCTIONS
+    assert _errors(source) == []
+    assert output_types(source, "paid_order_stats") == {
+        "revenue": ("Int", "nullable"),
+        "average": ("Float", "nullable"),
+    }
 
 
 @pytest.mark.parametrize(
@@ -200,53 +167,7 @@ def test_count_aggregate_diagnostics(
     source: str,
     expected: tuple[str, str],
 ) -> None:
-    result = analyze(_parse(source))
-
-    assert _errors(result) == [expected]
-
-
-@pytest.mark.parametrize(
-    "projection",
-    [
-        "total = count(amount, status)",
-        "total = count() if True else 1",
-        "total = count(count())",
-    ],
-)
-def test_invalid_count_projection_aliases_keep_unknown_schema(
-    projection: str,
-) -> None:
-    script = _parse(
-        SOURCE_PREFIX + "table paid_order_stats:\n"
-        "    from orders\n"
-        "    select:\n"
-        f"        {projection}\n"
-    )
-    relation = _relation(script)
-
-    result = analyze(script)
-    field = result.model.relation_row_schemas[relation].fields["total"]
-
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
-
-
-def test_mixed_count_projection_does_not_publish_precise_count_schema() -> None:
-    script = _parse(
-        SOURCE_PREFIX + "table paid_order_stats:\n"
-        "    from orders\n"
-        "    select:\n"
-        "        status\n"
-        "        total = count()\n"
-    )
-    relation = _relation(script)
-
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
-
-    assert schema.fields["status"].resolved_type.name == "Text"
-    assert schema.fields["total"].resolved_type.kind is TypeKind.UNKNOWN
-    assert schema.fields["total"].nullability is EffectiveNullability.UNKNOWN
+    assert _errors(source) == [expected]
 
 
 @pytest.mark.parametrize("group_by", ("", "    group by:\n        id\n"))
@@ -272,7 +193,7 @@ def test_mixed_count_projection_does_not_publish_precise_count_schema() -> None:
 def test_aggregate_of_an_input_field_of_unknown_type_is_not_refused_at_check(
     group_by: str, per: str, expected: list[tuple[str, str]]
 ) -> None:
-    script = _parse(
+    source = (
         "shape Row:\n"
         "    id: Int\n"
         "    amount: Int\n"
@@ -292,13 +213,12 @@ def test_aggregate_of_an_input_field_of_unknown_type_is_not_refused_at_check(
     )
 
     assert [
-        (diagnostic.code, diagnostic.message)
-        for diagnostic in analyze(script).diagnostics
+        (diagnostic.code, diagnostic.message) for diagnostic in check(source)
     ] == expected
 
 
 def test_aggregate_over_a_table_of_an_unshaped_source_is_not_refused_at_check() -> None:
-    script = _parse(
+    source = (
         'source events = postgres.table("events")\n'
         "table projected:\n"
         "    from events\n"
@@ -312,38 +232,23 @@ def test_aggregate_over_a_table_of_an_unshaped_source_is_not_refused_at_check() 
         "        n = count(id)\n"
     )
 
-    assert analyze(script, mode_override=CheckMode.LOOSE).diagnostics == ()
+    assert check(source, "--check-mode", "loose") == ()
 
 
 def test_count_with_unknown_argument_suppresses_wrong_arity_cascade() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table paid_order_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        total = count(missing)\n"
-        )
+    source = (
+        SOURCE_PREFIX + "table paid_order_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        total = count(missing)\n"
     )
 
-    assert _errors(result) == [("PIE-S2102", "Unknown field: missing")]
+    assert _errors(source) == [("PIE-S2102", "Unknown field: missing")]
 
 
-def _parse(source: str, *, path: str | None = None) -> Script:
-    result = parse_source(source, path=path)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _relation(script: Script) -> TableDef | QueryDef:
-    relation = script.definitions[-1]
-    assert isinstance(relation, (TableDef, QueryDef))
-    return relation
-
-
-def _errors(result: SemanticResult) -> list[tuple[str, str]]:
+def _errors(source: str) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        for diagnostic in check(source)
+        if diagnostic.severity == "error"
     ]

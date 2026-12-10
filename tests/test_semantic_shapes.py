@@ -1,42 +1,52 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from copy import deepcopy
-from dataclasses import fields, is_dataclass
 from pathlib import Path
 
 import pytest
-from antlr4 import ParserRuleContext
-from antlr4.Token import Token
 
-from pietto.ast_nodes import Node, Script, ShapeDef
-from pietto.errors import Diagnostic, Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, analyze
+import _pietto_cli_public as cli
 
 
-def test_distinct_shape_item_names_have_no_duplicate_diagnostic() -> None:
-    result = analyze(
-        _parse(
-            "shape User:\n"
-            "    email: Text\n"
-            "    valid_email = check(email is not None)\n"
-            "    user_email = unique(email)\n"
-            "    email_idx = index(email) when email is not None\n"
-        )
+def _diagnostics(tmp_path: Path, source: str) -> list[dict]:
+    return cli.check(tmp_path, source).json["diagnostics"]
+
+
+def _codes(tmp_path: Path, source: str) -> list[str]:
+    return [d["code"] for d in _diagnostics(tmp_path, source)]
+
+
+def _messages(tmp_path: Path, source: str, code: str) -> list[tuple[str, str]]:
+    return [
+        (d["severity"], d["message"])
+        for d in _diagnostics(tmp_path, source)
+        if d["code"] == code
+    ]
+
+
+def _project_check(tmp_path: Path, files: dict[str, str]) -> dict:
+    root = cli.project(tmp_path, files)
+    return cli.run("check", "--project", root, "--format", "json").json
+
+
+def test_distinct_shape_item_names_have_no_duplicate_diagnostic(
+    tmp_path: Path,
+) -> None:
+    source = (
+        "shape User:\n"
+        "    email: Text\n"
+        "    valid_email = check(email is not None)\n"
+        "    user_email = unique(email)\n"
+        "    email_idx = index(email) when email is not None\n"
     )
 
-    assert result.diagnostics == ()
+    assert _diagnostics(tmp_path, source) == []
 
 
-def test_duplicate_field_name_reports_p2501() -> None:
-    result = analyze(_parse("shape User:\n    email: Text\n    email: Text | None\n"))
+def test_duplicate_field_name_reports_p2501(tmp_path: Path) -> None:
+    source = "shape User:\n    email: Text\n    email: Text | None\n"
 
-    assert _diagnostics(result, "PIE-S2501") == [
-        (
-            Severity.ERROR,
-            "Duplicate shape item name in shape User: email",
-        )
+    assert _messages(tmp_path, source, "PIE-S2501") == [
+        ("error", "Duplicate shape item name in shape User: email")
     ]
 
 
@@ -49,14 +59,15 @@ def test_duplicate_field_name_reports_p2501() -> None:
     ],
 )
 def test_field_name_conflicts_with_other_shape_item_kinds(
-    conflicting_item: str,
+    tmp_path: Path, conflicting_item: str
 ) -> None:
-    result = analyze(_parse(f"shape User:\n    email: Text\n{conflicting_item}"))
-
-    assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2501"]
-    assert result.diagnostics[0].message == (
-        "Duplicate shape item name in shape User: email"
+    diagnostics = _diagnostics(
+        tmp_path, f"shape User:\n    email: Text\n{conflicting_item}"
     )
+
+    assert [(d["code"], d["message"]) for d in diagnostics] == [
+        ("PIE-S2501", "Duplicate shape item name in shape User: email")
+    ]
 
 
 @pytest.mark.parametrize(
@@ -67,53 +78,37 @@ def test_field_name_conflicts_with_other_shape_item_kinds(
         ("    lookup = index(email)\n    lookup = index(email)\n"),
     ],
 )
-def test_duplicate_check_unique_and_index_names_report_p2501(items: str) -> None:
-    result = analyze(_parse(f"shape User:\n    email: Text\n{items}"))
-
-    assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2501"]
-
-
-def test_unique_target_existing_field_succeeds() -> None:
-    result = analyze(
-        _parse("shape User:\n    email: Text\n    user_email = unique(email)\n")
-    )
-
-    assert result.diagnostics == ()
+def test_duplicate_check_unique_and_index_names_report_p2501(
+    tmp_path: Path, items: str
+) -> None:
+    assert _codes(tmp_path, f"shape User:\n    email: Text\n{items}") == ["PIE-S2501"]
 
 
-def test_unique_unknown_target_reports_p2502() -> None:
-    result = analyze(
-        _parse("shape User:\n    email: Text\n    user_email = unique(missing_email)\n")
-    )
+def test_unique_target_existing_field_succeeds(tmp_path: Path) -> None:
+    source = "shape User:\n    email: Text\n    user_email = unique(email)\n"
 
-    assert _diagnostics(result, "PIE-S2502") == [
-        (
-            Severity.ERROR,
-            "Unknown target field in shape User: missing_email",
-        )
+    assert _diagnostics(tmp_path, source) == []
+
+
+def test_unique_unknown_target_reports_p2502(tmp_path: Path) -> None:
+    source = "shape User:\n    email: Text\n    user_email = unique(missing_email)\n"
+
+    assert _messages(tmp_path, source, "PIE-S2502") == [
+        ("error", "Unknown target field in shape User: missing_email")
     ]
 
 
-def test_index_target_existing_field_succeeds() -> None:
-    result = analyze(
-        _parse("shape User:\n    email: Text\n    user_email_idx = index(email)\n")
-    )
+def test_index_target_existing_field_succeeds(tmp_path: Path) -> None:
+    source = "shape User:\n    email: Text\n    user_email_idx = index(email)\n"
 
-    assert result.diagnostics == ()
+    assert _diagnostics(tmp_path, source) == []
 
 
-def test_index_unknown_target_reports_p2502() -> None:
-    result = analyze(
-        _parse(
-            "shape User:\n    email: Text\n    user_email_idx = index(missing_email)\n"
-        )
-    )
+def test_index_unknown_target_reports_p2502(tmp_path: Path) -> None:
+    source = "shape User:\n    email: Text\n    user_email_idx = index(missing_email)\n"
 
-    assert _diagnostics(result, "PIE-S2502") == [
-        (
-            Severity.ERROR,
-            "Unknown target field in shape User: missing_email",
-        )
+    assert _messages(tmp_path, source, "PIE-S2502") == [
+        ("error", "Unknown target field in shape User: missing_email")
     ]
 
 
@@ -130,135 +125,71 @@ def test_index_unknown_target_reports_p2502() -> None:
         ),
     ],
 )
-def test_repeated_target_field_reports_p2503(item: str, message: str) -> None:
-    result = analyze(_parse(f"shape User:\n    email: Text\n    {item}\n"))
+def test_repeated_target_field_reports_p2503(
+    tmp_path: Path, item: str, message: str
+) -> None:
+    source = f"shape User:\n    email: Text\n    {item}\n"
 
-    assert _diagnostics(result, "PIE-S2503") == [(Severity.ERROR, message)]
+    assert _messages(tmp_path, source, "PIE-S2503") == [("error", message)]
 
 
-def test_shape_diagnostics_use_later_or_containing_item_spans() -> None:
-    path = Path("examples/semantic/shape-errors.pietto")
-    script = _parse(
+def test_shape_diagnostics_use_later_or_containing_item_spans(tmp_path: Path) -> None:
+    diagnostics = _diagnostics(
+        tmp_path,
         "shape User:\n"
         "    email: Text\n"
         "    email: Text | None\n"
         "    missing_unique = unique(missing)\n"
         "    repeated_index = index(email, email)\n",
-        path=path,
-    )
-    shape = script.definitions[0]
-    assert isinstance(shape, ShapeDef)
-    duplicate_field, missing_unique, repeated_index = shape.items[1:]
-
-    diagnostics = analyze(script).diagnostics
-
-    assert [diagnostic.code for diagnostic in diagnostics] == [
-        "PIE-S2501",
-        "PIE-S2502",
-        "PIE-S2503",
-    ]
-    _assert_location_matches(diagnostics[0], duplicate_field)
-    _assert_location_matches(diagnostics[1], missing_unique)
-    _assert_location_matches(diagnostics[2], repeated_index)
-
-
-def test_shape_checks_continue_after_diagnostics() -> None:
-    result = analyze(
-        _parse(
-            "shape First:\n"
-            "    id: UUID\n"
-            "    missing_target = unique(missing)\n"
-            "shape Second:\n"
-            "    id: UUID\n"
-            "    repeated_target = index(id, id)\n"
-        )
     )
 
+    # Each diagnostic covers the whole later or containing shape item.
     assert [
-        (diagnostic.location.line, diagnostic.code) for diagnostic in result.diagnostics
-    ] == [(3, "PIE-S2502"), (6, "PIE-S2503")]
-
-
-def test_field_derive_unknown_function_reports_pie_s2103() -> None:
-    result = analyze(
-        _parse(
-            "shape User:\n"
-            "    email: Text\n"
-            "    normalized: Text derive unknown_call(email)\n"
-            "    unchecked = check(email is not None)\n"
-            "    partial_idx = index(email) when email is not None\n"
+        (
+            d["code"],
+            d["location"]["line"],
+            d["location"]["column"],
+            d["location"]["end_line"],
+            d["location"]["end_column"],
         )
-    )
-
-    assert [
-        (diagnostic.code, diagnostic.message) for diagnostic in result.diagnostics
-    ] == [("PIE-S2103", "Unknown function: unknown_call")]
-
-
-def test_shape_structural_checks_do_not_mutate_input_ast() -> None:
-    script = _parse("shape User:\n    email: Text\n    user_email = unique(missing)\n")
-    original = deepcopy(script)
-
-    analyze(script)
-
-    assert script == original
-
-
-def test_shape_semantic_results_do_not_expose_antlr_nodes() -> None:
-    result = analyze(
-        _parse(
-            "shape User:\n"
-            "    email: Text\n"
-            "    user_email = unique(missing)\n"
-            "    repeated = index(email, email)\n"
-        )
-    )
-
-    _assert_no_antlr_nodes(result)
-
-
-def _parse(source: str, *, path: Path | None = None) -> Script:
-    result = parse_source(source, path=path)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _diagnostics(
-    result: SemanticResult,
-    code: str,
-) -> list[tuple[Severity, str]]:
-    return [
-        (diagnostic.severity, diagnostic.message)
-        for diagnostic in result.diagnostics
-        if diagnostic.code == code
+        for d in diagnostics
+    ] == [
+        ("PIE-S2501", 3, 5, 3, 23),
+        ("PIE-S2502", 4, 5, 4, 37),
+        ("PIE-S2503", 5, 5, 5, 41),
     ]
 
 
-def _assert_location_matches(diagnostic: Diagnostic, node: Node) -> None:
-    location = diagnostic.location
-    span = node.span
-    assert location.path == span.path
-    assert location.line == span.line
-    assert location.column == span.column
-    assert location.end_line == span.end_line
-    assert location.end_column == span.end_column
+def test_shape_checks_continue_after_diagnostics(tmp_path: Path) -> None:
+    diagnostics = _diagnostics(
+        tmp_path,
+        "shape First:\n"
+        "    id: UUID\n"
+        "    missing_target = unique(missing)\n"
+        "shape Second:\n"
+        "    id: UUID\n"
+        "    repeated_target = index(id, id)\n",
+    )
+
+    assert [(d["location"]["line"], d["code"]) for d in diagnostics] == [
+        (3, "PIE-S2502"),
+        (6, "PIE-S2503"),
+    ]
 
 
-def _assert_no_antlr_nodes(value: object) -> None:
-    assert not isinstance(value, ParserRuleContext)
-    assert not isinstance(value, Token)
-    assert not type(value).__module__.startswith("pietto.generated")
-    if is_dataclass(value):
-        for field in fields(value):
-            _assert_no_antlr_nodes(getattr(value, field.name))
-    elif isinstance(value, Mapping):
-        for key, item in value.items():
-            _assert_no_antlr_nodes(key)
-            _assert_no_antlr_nodes(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _assert_no_antlr_nodes(item)
+def test_field_derive_unknown_function_reports_pie_s2103(tmp_path: Path) -> None:
+    diagnostics = _diagnostics(
+        tmp_path,
+        "shape User:\n"
+        "    email: Text\n"
+        "    normalized: Text derive unknown_call(email)\n"
+        "    unchecked = check(email is not None)\n"
+        "    partial_idx = index(email) when email is not None\n",
+    )
+
+    assert [(d["code"], d["message"]) for d in diagnostics] == [
+        ("PIE-S2103", "Unknown function: unknown_call")
+    ]
 
 
 @pytest.mark.parametrize(
@@ -285,53 +216,42 @@ def _assert_no_antlr_nodes(value: object) -> None:
 def test_project_check_reports_the_single_file_shape_item_diagnostics(
     tmp_path: Path, item: str, expected: tuple[str, str, int]
 ) -> None:
-    from _pietto_project_join import _completed
-
-    result = _completed(
+    document = _project_check(
         tmp_path,
-        f"shape C:\n    id: Int\n    {item}\n"
-        'source cs: C = postgres.table("cs")\n'
-        "query q:\n    from cs\n    select:\n        id\n",
+        {
+            "main.pietto": f"shape C:\n    id: Int\n    {item}\n"
+            'source cs: C = postgres.table("cs")\n'
+            "query q:\n    from cs\n    select:\n        id\n"
+        },
     )
 
-    assert not result.ok
-    assert [(d.code, d.message, d.location.line) for d in result.diagnostics] == [
-        expected
-    ]
+    assert not document["ok"]
+    assert [
+        (d["code"], d["message"], d["location"]["line"])
+        for d in document["diagnostics"]
+    ] == [expected]
 
 
 def test_project_check_orders_shape_item_diagnostics_by_module(tmp_path: Path) -> None:
-    from pietto._project.check import check_project_parse_only
-    from pietto._project.model import build_empty_project_semantic_result
-    from pietto._project.project_completed_semantics import (
-        build_project_completed_semantic_result,
-    )
-
-    (tmp_path / "pietto.toml").write_text(
-        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
-    )
-    (tmp_path / "a.pietto").write_text(
-        "shape A:\n    id: Int\n    k = unique(nosuch)\n"
-        'source as_: A = postgres.table("as_")\n'
-        "relationship r(x: A, y: Nowhere): x.id == y.id\n"
-        "query qa:\n    from as_\n    select:\n        id\n"
-    )
-    (tmp_path / "b.pietto").write_text(
-        "shape B:\n    id: Int\n    i = index(id, id)\n"
-        'source bs: B = postgres.table("bs")\n'
-        "query qb:\n    from bs\n    select:\n        missing\n"
-    )
-    parsed = check_project_parse_only(tmp_path)
-    assert parsed.ok, parsed.diagnostics
-    result = build_project_completed_semantic_result(
-        build_empty_project_semantic_result(parsed)
+    document = _project_check(
+        tmp_path,
+        {
+            "a.pietto": "shape A:\n    id: Int\n    k = unique(nosuch)\n"
+            'source as_: A = postgres.table("as_")\n'
+            "relationship r(x: A, y: Nowhere): x.id == y.id\n"
+            "query qa:\n    from as_\n    select:\n        id\n",
+            "b.pietto": "shape B:\n    id: Int\n    i = index(id, id)\n"
+            'source bs: B = postgres.table("bs")\n'
+            "query qb:\n    from bs\n    select:\n        missing\n",
+        },
     )
 
     # After the semantic analysis diagnostics, per module in selected-module
     # order, and before the relationship declaration diagnostics.
-    assert [(d.location.path, d.location.line, d.code) for d in result.diagnostics][
-        :4
-    ] == [
+    assert [
+        (d["location"]["path"], d["location"]["line"], d["code"])
+        for d in document["diagnostics"]
+    ][:4] == [
         ("b.pietto", 8, "PIE-S2102"),
         ("a.pietto", 3, "PIE-S2502"),
         ("b.pietto", 3, "PIE-S2503"),

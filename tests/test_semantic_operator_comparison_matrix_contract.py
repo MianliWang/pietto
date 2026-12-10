@@ -1,41 +1,36 @@
 from __future__ import annotations
 
-from pietto.ast_nodes import QueryDef, TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import EffectiveNullability, TypeKind, ValueTypeKind, analyze
-
-from _pietto_semantic_expressions import expression_facts
+from _pietto_semantic_expressions import diagnostics, expression_facts, value_facts
 
 
 def test_unary_numeric_matrix_preserves_current_behavior() -> None:
     for field, type_name, nullability in (
-        ("amount", "Int", EffectiveNullability.NON_NULL),
-        ("optional_amount", "Int", EffectiveNullability.NULLABLE),
-        ("score", "Float", EffectiveNullability.NON_NULL),
-        ("weight", "Float", EffectiveNullability.NULLABLE),
-        ("price", "Decimal", EffectiveNullability.NON_NULL),
-        ("discount", "Decimal", EffectiveNullability.NULLABLE),
+        ("amount", "Int", "non_null"),
+        ("optional_amount", "Int", "nullable"),
+        ("score", "Float", "non_null"),
+        ("weight", "Float", "nullable"),
+        ("price", "Decimal", "non_null"),
+        ("discount", "Decimal", "nullable"),
     ):
         for operator in ("+", "-"):
             value, diagnostics = expression_facts(operator + field)
-            assert value.kind is ValueTypeKind.KNOWN
-            assert value.resolved_type.kind is TypeKind.BUILTIN
+            assert value.kind == "known"
+            assert value.resolved_type.kind == "builtin"
             assert value.resolved_type.name == type_name
-            assert value.nullability is nullability
+            assert value.nullability == nullability
             assert diagnostics == ()
 
     for operator in ("+", "-"):
         for field in ("status", "active"):
             value, diagnostics = expression_facts(operator + field)
-            assert value.kind is ValueTypeKind.UNKNOWN
-            assert value.nullability is EffectiveNullability.UNKNOWN
+            assert value.kind == "unknown"
+            assert value.nullability == "unknown"
             detail = "expected numeric operand"
             assert diagnostics == (
                 ("PIE-S2105", f"Invalid operands for operator {operator}: {detail}"),
             )
         value, diagnostics = expression_facts(operator + "None")
-        assert value.kind is ValueTypeKind.UNKNOWN
+        assert value.kind == "unknown"
         # Check passes it; PostgreSQL cannot type `-NULL` (PIE-S2385).
         assert diagnostics == (
             (
@@ -64,16 +59,16 @@ def test_binary_numeric_decimal_modulo_and_division_matrix_preserves_behavior() 
     ):
         for operator in operators:
             value, diagnostics = expression_facts(f"{left} {operator} {right}")
-            assert value.kind is ValueTypeKind.KNOWN
-            assert value.resolved_type.kind is TypeKind.BUILTIN
+            assert value.kind == "known"
+            assert value.resolved_type.kind == "builtin"
             assert value.resolved_type.name == type_name
-            assert value.nullability is EffectiveNullability.UNKNOWN
+            assert value.nullability == "unknown"
             assert diagnostics == ()
 
     value, diagnostics = expression_facts("amount % tax")
-    assert value.kind is ValueTypeKind.KNOWN
+    assert value.kind == "known"
     assert value.resolved_type.name == "Int"
-    assert value.nullability is EffectiveNullability.UNKNOWN
+    assert value.nullability == "unknown"
     assert diagnostics == ()
 
     for expression, operator, detail in (
@@ -111,7 +106,7 @@ def test_binary_numeric_decimal_modulo_and_division_matrix_preserves_behavior() 
         ("price % price", "%", "expected Int operands"),
     ):
         value, diagnostics = expression_facts(expression)
-        assert value.kind is ValueTypeKind.UNKNOWN
+        assert value.kind == "unknown"
         assert diagnostics == (
             ("PIE-S2105", f"Invalid operands for operator {operator}: {detail}"),
         )
@@ -119,10 +114,10 @@ def test_binary_numeric_decimal_modulo_and_division_matrix_preserves_behavior() 
     for left in ("amount", "score", "price", "status", "active"):
         for right in ("amount", "score", "price", "status", "active"):
             value, diagnostics = expression_facts(f"{left} / {right}")
-            assert value.nullability is EffectiveNullability.UNKNOWN
+            assert value.nullability == "unknown"
             if {left, right} <= {"amount", "score"}:
                 # SQL division: Int / Int truncates to Int; a Float gives Float.
-                assert value.kind is ValueTypeKind.KNOWN
+                assert value.kind == "known"
                 assert value.resolved_type.name == (
                     "Int" if left == right == "amount" else "Float"
                 )
@@ -131,10 +126,10 @@ def test_binary_numeric_decimal_modulo_and_division_matrix_preserves_behavior() 
                 )
             elif {left, right} <= {"amount", "score", "price"}:
                 # Decimal division keeps its deferred unknown result.
-                assert value.kind is ValueTypeKind.UNKNOWN
+                assert value.kind == "unknown"
                 assert diagnostics == ()
             else:
-                assert value.kind is ValueTypeKind.UNKNOWN
+                assert value.kind == "unknown"
                 assert diagnostics == (
                     (
                         "PIE-S2105",
@@ -164,13 +159,13 @@ _NONE_NOT_IN_OPTION = (
 def test_bool_operator_matrix_preserves_current_behavior() -> None:
     for operator in ("and", "or"):
         value, diagnostics = expression_facts(f"active {operator} active")
-        assert value.kind is ValueTypeKind.KNOWN
+        assert value.kind == "known"
         assert value.resolved_type.name == "Bool"
-        assert value.nullability is EffectiveNullability.UNKNOWN
+        assert value.nullability == "unknown"
         assert diagnostics == ()
         for left, right in (("active", "amount"), ("amount", "active")):
             value, diagnostics = expression_facts(f"{left} {operator} {right}")
-            assert value.kind is ValueTypeKind.UNKNOWN
+            assert value.kind == "unknown"
             assert diagnostics == (
                 (
                     "PIE-S2105",
@@ -182,7 +177,7 @@ def test_bool_operator_matrix_preserves_current_behavior() -> None:
             ("None", "active"),
         ):
             value, diagnostics = expression_facts(f"{left} {operator} {right}")
-            assert value.kind is ValueTypeKind.UNKNOWN
+            assert value.kind == "unknown"
             assert diagnostics == ()
 
 
@@ -200,7 +195,7 @@ def test_comparison_between_and_is_null_boundaries_preserve_behavior() -> None:
     ):
         value, diagnostics = expression_facts(expression)
         assert value.resolved_type.name == "Bool"
-        assert value.nullability is EffectiveNullability.UNKNOWN
+        assert value.nullability == "unknown"
         assert diagnostics == ()
 
     for expression, operator in (
@@ -210,7 +205,7 @@ def test_comparison_between_and_is_null_boundaries_preserve_behavior() -> None:
         ('1 <= amount <= "z"', "between"),
     ):
         value, diagnostics = expression_facts(expression)
-        assert value.kind is ValueTypeKind.UNKNOWN
+        assert value.kind == "unknown"
         assert diagnostics == (
             (
                 "PIE-S2105",
@@ -223,7 +218,7 @@ def test_comparison_between_and_is_null_boundaries_preserve_behavior() -> None:
         ("None <= amount <= None", "between", ""),
     ):
         value, diagnostics = expression_facts(expression)
-        assert value.kind is ValueTypeKind.UNKNOWN
+        assert value.kind == "unknown"
         assert diagnostics == (
             (
                 "PIE-S2105",
@@ -235,11 +230,11 @@ def test_comparison_between_and_is_null_boundaries_preserve_behavior() -> None:
     # One null bound may be FALSE: the test is a Bool the other bound decides.
     value, diagnostics = expression_facts("None <= amount <= 5")
     assert value.resolved_type.name == "Bool"
-    assert value.nullability is EffectiveNullability.UNKNOWN
+    assert value.nullability == "unknown"
     assert diagnostics == ()
     value, diagnostics = expression_facts("created_at is None")
     assert value.resolved_type.name == "Bool"
-    assert value.nullability is EffectiveNullability.NON_NULL
+    assert value.nullability == "non_null"
     assert diagnostics == ()
 
 
@@ -259,9 +254,9 @@ def test_a_null_arithmetic_operand_takes_the_type_of_the_other_operand() -> None
     ):
         value, diagnostics = expression_facts(expression)
         assert (value.kind, value.resolved_type.name, value.nullability) == (
-            ValueTypeKind.KNOWN,
+            "known",
             type_name,
-            EffectiveNullability.NULLABLE,
+            "nullable",
         ), expression
         assert diagnostics == (), expression
     for expression, operator in (
@@ -270,7 +265,7 @@ def test_a_null_arithmetic_operand_takes_the_type_of_the_other_operand() -> None
         ("-None", "-"),
     ):
         value, diagnostics = expression_facts(expression)
-        assert value.kind is ValueTypeKind.UNKNOWN
+        assert value.kind == "unknown"
         # Check passes an operator over None only; PostgreSQL cannot type it.
         assert diagnostics == (
             ()
@@ -297,7 +292,7 @@ def test_a_null_arithmetic_operand_takes_the_type_of_the_other_operand() -> None
         ("None / status", "/", "numeric operands"),
     ):
         value, diagnostics = expression_facts(expression)
-        assert value.kind is ValueTypeKind.UNKNOWN
+        assert value.kind == "unknown"
         assert diagnostics == (
             (
                 "PIE-S2105",
@@ -310,22 +305,22 @@ def test_membership_mixes_decimal_with_int_as_its_comparisons_do() -> None:
     # `v in (a, b)` tests `v == a` and `v == b`: one canonical type, or Decimal
     # with Int (a null option then reads as Decimal); every other mix is refused.
     for expression, nullability, warnings in (
-        ("price in (1, 2)", EffectiveNullability.NON_NULL, ()),
-        ("price not in (amount, -2)", EffectiveNullability.NON_NULL, ()),
-        ("amount in (price, discount)", EffectiveNullability.NULLABLE, ()),
-        ("discount in (1)", EffectiveNullability.NULLABLE, ()),
-        ("price in (1, None)", EffectiveNullability.NULLABLE, (_NONE_OPTION,)),
+        ("price in (1, 2)", "non_null", ()),
+        ("price not in (amount, -2)", "non_null", ()),
+        ("amount in (price, discount)", "nullable", ()),
+        ("discount in (1)", "nullable", ()),
+        ("price in (1, None)", "nullable", (_NONE_OPTION,)),
         (
             "amount not in (None, price)",
-            EffectiveNullability.NULLABLE,
+            "nullable",
             (_NONE_NOT_IN_OPTION,),
         ),
-        ("price in (amount + 1)", EffectiveNullability.UNKNOWN, ()),
+        ("price in (amount + 1)", "unknown", ()),
     ):
         value, diagnostics = expression_facts(expression)
-        assert value.kind is ValueTypeKind.KNOWN, expression
+        assert value.kind == "known", expression
         assert value.resolved_type.name == "Bool"
-        assert value.nullability is nullability, expression
+        assert value.nullability == nullability, expression
         assert diagnostics == warnings, expression
 
     for expression, operator in (
@@ -337,7 +332,7 @@ def test_membership_mixes_decimal_with_int_as_its_comparisons_do() -> None:
         ("price in (amount, score)", "in"),
     ):
         value, diagnostics = expression_facts(expression)
-        assert value.kind is ValueTypeKind.UNKNOWN
+        assert value.kind == "unknown"
         assert diagnostics == (
             (
                 "PIE-S2105",
@@ -370,13 +365,9 @@ def test_a_null_option_hides_no_option_the_value_does_not_compare_with() -> None
         "        f = amount in (1, None)\n"
         "        g = id in (k, 2)\n"
     )
-    script = parse_source(source).ast
-    assert script is not None
-    result = analyze(script)
-
     assert [
         (d.code, d.message, d.location.line, d.location.column)
-        for d in result.diagnostics
+        for d in diagnostics(source)
     ] == [
         (
             *(
@@ -429,31 +420,25 @@ def test_a_text_literal_option_is_the_enum_label_or_constant_it_compares_as() ->
         '        h = status in ("paid", label)\n'
         '        i = id in ("1")\n'
     )
-    script = parse_source(source).ast
-    assert script is not None
-    result = analyze(script)
-    relation = script.definitions[-1]
-    assert isinstance(relation, QueryDef)
-    types = {
-        item.alias: result.model.expression_value_types[item.expression]
-        for item in relation.select_items
-    }
+    # Explain types a program without errors: the source without the refused g, h, i.
+    accepted = "".join(source.splitlines(keepends=True)[:-3])
+    types = {alias: value_facts(accepted, "q", alias) for alias in "abcdef"}
 
     assert {
         alias: (value.resolved_type.name, value.nullability)
         for alias, value in types.items()
-        if value.kind is ValueTypeKind.KNOWN
+        if value.kind == "known"
     } == {
-        "a": ("Bool", EffectiveNullability.NON_NULL),
-        "b": ("Bool", EffectiveNullability.NON_NULL),
-        "c": ("Bool", EffectiveNullability.NULLABLE),
-        "d": ("Bool", EffectiveNullability.NULLABLE),
-        "e": ("Bool", EffectiveNullability.NON_NULL),
-        "f": ("Bool", EffectiveNullability.NULLABLE),
+        "a": ("Bool", "non_null"),
+        "b": ("Bool", "non_null"),
+        "c": ("Bool", "nullable"),
+        "d": ("Bool", "nullable"),
+        "e": ("Bool", "non_null"),
+        "f": ("Bool", "nullable"),
     }
     assert [
         (d.code, d.message, d.location.line, d.location.column)
-        for d in result.diagnostics
+        for d in diagnostics(source)
     ] == [
         (*_NONE_OPTION, 16, 13),
         *(
@@ -491,16 +476,13 @@ def test_a_division_of_two_ints_warns_that_it_truncates() -> None:
         "        f = qty / None\n"
         "    order by:\n        id / 3\n"
     )
-    script = parse_source(source).ast
-    assert script is not None
-
     assert [
         (d.code, d.severity, d.message, d.location.line, d.location.column)
-        for d in analyze(script).diagnostics
+        for d in diagnostics(source)
     ] == [
         (
             "PIE-S2106",
-            Severity.WARNING,
+            "warning",
             "`/` of two Int values truncates in SQL (`7 / 2` is 3, not 3.5); "
             "write `Float(x) / y` for a fractional result",
             line,
@@ -528,8 +510,6 @@ def test_a_none_option_of_an_in_list_warns_that_it_never_matches() -> None:
         '        c = id in (1, "x", None)\n'
         "        d = open_or_none(status)\n"
     )
-    script = parse_source(source).ast
-    assert script is not None
     never_matches = (
         "A `None` option never matches: SQL tests `x == None`, which is never "
         'true; to match None too, write `x == "a" or x is None`'
@@ -537,13 +517,13 @@ def test_a_none_option_of_an_in_list_warns_that_it_never_matches() -> None:
 
     assert [
         (d.code, d.severity, d.message, d.location.line, d.location.column)
-        for d in analyze(script).diagnostics
+        for d in diagnostics(source)
     ] == [
-        ("PIE-S2107", Severity.WARNING, never_matches, 2, 12),
-        ("PIE-S2107", Severity.WARNING, never_matches, 9, 11),
+        ("PIE-S2107", "warning", never_matches, 2, 12),
+        ("PIE-S2107", "warning", never_matches, 9, 11),
         (
             "PIE-S2107",
-            Severity.WARNING,
+            "warning",
             "A `None` option makes `not in` never true: SQL tests `x != None`, "
             'which is never true; write `x != "a" and x is not None`',
             12,
@@ -551,7 +531,7 @@ def test_a_none_option_of_an_in_list_warns_that_it_never_matches() -> None:
         ),
         (
             "PIE-S2105",
-            Severity.ERROR,
+            "error",
             "Invalid operands for operator in: "
             "expected same canonical membership operands",
             14,
@@ -582,9 +562,7 @@ _ALIAS_FIELDS = (
 
 def _alias_operand_facts(
     expression: str, *, aliased: bool
-) -> tuple[
-    tuple[str, str, EffectiveNullability], tuple[tuple[str, str, int, int], ...]
-]:
+) -> tuple[tuple[str, str, str], tuple[tuple[str, str, int | None, int | None], ...]]:
     # The base-typed program keeps the alias lines blank, so both programs
     # report at the same line and column.
     source = (
@@ -598,17 +576,16 @@ def _alias_operand_facts(
         + "table projected:\n    from rows\n    select:\n"
         + f"        value = {expression}\n"
     )
-    script = parse_source(source).ast
-    assert script is not None
-    relation = script.definitions[-1]
-    assert isinstance(relation, TableDef)
-    result = analyze(script)
-    value = result.model.expression_value_types[relation.select_items[0].expression]
+    value = value_facts(source, "projected", "value")
     return (
-        (value.resolved_type.kind.name, value.resolved_type.name, value.nullability),
+        (
+            value.kind,
+            value.resolved_type.name,
+            value.nullability,
+        ),
         tuple(
             (d.code, d.message, d.location.line, d.location.column)
-            for d in result.diagnostics
+            for d in diagnostics(source)
         ),
     )
 
@@ -617,38 +594,38 @@ def test_type_alias_operands_read_as_their_base_type() -> None:
     # Arithmetic, unary +/-, and/or and in read an alias (alias chains included)
     # as the builtin type it expands to; the result is that base type (Bool for
     # in), and every pair the base types refuse stays refused alike.
-    unknown = EffectiveNullability.UNKNOWN
-    non_null = EffectiveNullability.NON_NULL
+    unknown = "unknown"
+    non_null = "non_null"
     for expression, expected in (
-        ("age + 1", ("BUILTIN", "Int", unknown)),
-        ("1 + age", ("BUILTIN", "Int", unknown)),
-        ("age - bonus", ("BUILTIN", "Int", unknown)),
-        ("age * 2", ("BUILTIN", "Int", unknown)),
-        ("age % 7", ("BUILTIN", "Int", unknown)),
-        ("-age", ("BUILTIN", "Int", non_null)),
-        ("+age", ("BUILTIN", "Int", non_null)),
-        ("amount + fee", ("BUILTIN", "Decimal", unknown)),
-        ("amount - 1", ("BUILTIN", "Decimal", unknown)),
-        ("1 + amount", ("BUILTIN", "Decimal", unknown)),
-        ("amount * fee", ("BUILTIN", "Decimal", unknown)),
-        ("amount * 2", ("BUILTIN", "Decimal", unknown)),
-        ("-amount", ("BUILTIN", "Decimal", non_null)),
-        ("cash + amount", ("BUILTIN", "Decimal", unknown)),
-        ("ratio * 2.5", ("BUILTIN", "Float", unknown)),
-        ("age + ratio", ("BUILTIN", "Float", unknown)),
-        ("flag and flag", ("BUILTIN", "Bool", unknown)),
-        ("flag or flag", ("BUILTIN", "Bool", unknown)),
-        ("amount in (age, 1)", ("BUILTIN", "Bool", non_null)),
-        ("cash not in (bonus)", ("BUILTIN", "Bool", non_null)),
-        ("age in (fee, cash)", ("BUILTIN", "Bool", non_null)),
-        ("amount in (age, None)", ("BUILTIN", "Bool", EffectiveNullability.NULLABLE)),
+        ("age + 1", ("known", "Int", unknown)),
+        ("1 + age", ("known", "Int", unknown)),
+        ("age - bonus", ("known", "Int", unknown)),
+        ("age * 2", ("known", "Int", unknown)),
+        ("age % 7", ("known", "Int", unknown)),
+        ("-age", ("known", "Int", non_null)),
+        ("+age", ("known", "Int", non_null)),
+        ("amount + fee", ("known", "Decimal", unknown)),
+        ("amount - 1", ("known", "Decimal", unknown)),
+        ("1 + amount", ("known", "Decimal", unknown)),
+        ("amount * fee", ("known", "Decimal", unknown)),
+        ("amount * 2", ("known", "Decimal", unknown)),
+        ("-amount", ("known", "Decimal", non_null)),
+        ("cash + amount", ("known", "Decimal", unknown)),
+        ("ratio * 2.5", ("known", "Float", unknown)),
+        ("age + ratio", ("known", "Float", unknown)),
+        ("flag and flag", ("known", "Bool", unknown)),
+        ("flag or flag", ("known", "Bool", unknown)),
+        ("amount in (age, 1)", ("known", "Bool", non_null)),
+        ("cash not in (bonus)", ("known", "Bool", non_null)),
+        ("age in (fee, cash)", ("known", "Bool", non_null)),
+        ("amount in (age, None)", ("known", "Bool", "nullable")),
     ):
         facts = _alias_operand_facts(expression, aliased=True)
         warnings = ((*_NONE_OPTION, 20, 17),) if "None" in expression else ()
         assert facts == (expected, warnings), expression
         assert facts == _alias_operand_facts(expression, aliased=False), expression
 
-    refused = ("UNKNOWN", "<unknown>", unknown)
+    refused = ("unknown", "<unknown>", unknown)
     for expression, operator, detail in (
         ("amount % 2", "%", "expected Int operands"),
         ("1.0 + amount", "+", _DECIMAL_FLOAT),

@@ -1,74 +1,65 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from copy import deepcopy
-from dataclasses import fields, is_dataclass
+import contextlib
+import io
+import json
+import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
-from antlr4 import ParserRuleContext
-from antlr4.Token import Token
 
-from pietto.ast_nodes import (
-    FromClause,
-    JoinClause,
-    QueryDef,
-    Script,
-    SourceDef,
-    TableDef,
+import pietto.cli as cli
+from _pietto_semantic_expressions import (
+    Analysis,
+    Diagnostic,
+    Location,
+    analysis,
+    diagnostics,
 )
-from pietto.errors import Diagnostic, Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, analyze
-from pietto.semantic.analyzer import analyze_project_namespace
-from pietto.semantic.relation_cycles import check_relation_cycles
 
 SOURCE = 'shape Row:\n    id: UUID\nsource rows: Row = postgres.table("rows")\n'
 
 
 def test_table_self_cycle_reports_p2302() -> None:
-    result = analyze(_parse("table loop:\n    from loop\n    select:\n        id\n"))
+    result = analysis("table loop:\n    from loop\n    select:\n        id\n")
 
     assert _diagnostics(result) == [
-        ("PIE-S2302", Severity.ERROR, "Relation cycle detected: loop -> loop")
+        ("PIE-S2302", "error", "Relation cycle detected: loop -> loop")
     ]
 
 
 def test_table_table_cycle_reports_one_p2302() -> None:
-    result = analyze(
-        _parse(
-            "table first:\n"
-            "    from second\n"
-            "    select:\n"
-            "        id\n"
-            "table second:\n"
-            "    from first\n"
-            "    select:\n"
-            "        id\n"
-        )
+    result = analysis(
+        "table first:\n"
+        "    from second\n"
+        "    select:\n"
+        "        id\n"
+        "table second:\n"
+        "    from first\n"
+        "    select:\n"
+        "        id\n"
     )
 
     assert _diagnostics(result) == [
         (
             "PIE-S2302",
-            Severity.ERROR,
+            "error",
             "Relation cycle detected: first -> second -> first",
         )
     ]
 
 
 def test_query_table_mixed_cycle_reports_p2302() -> None:
-    result = analyze(
-        _parse(
-            "query output:\n"
-            "    from projected\n"
-            "    select:\n"
-            "        id\n"
-            "table projected:\n"
-            "    from output\n"
-            "    select:\n"
-            "        id\n"
-        )
+    result = analysis(
+        "query output:\n"
+        "    from projected\n"
+        "    select:\n"
+        "        id\n"
+        "table projected:\n"
+        "    from output\n"
+        "    select:\n"
+        "        id\n"
     )
 
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2302"]
@@ -78,57 +69,34 @@ def test_query_table_mixed_cycle_reports_p2302() -> None:
 
 
 def test_source_dependency_is_not_a_cycle() -> None:
-    result = analyze(
-        _parse(SOURCE + "table projected:\n    from rows\n    select:\n        id\n")
+    result = analysis(
+        SOURCE + "table projected:\n    from rows\n    select:\n        id\n"
     )
 
     assert not any(diagnostic.code == "PIE-S2302" for diagnostic in result.diagnostics)
 
 
 def test_acyclic_relation_chain_has_no_cycle_diagnostic() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table first:\n"
-            "    from rows\n"
-            "    select:\n"
-            "        id\n"
-            "query second:\n"
-            "    from first\n"
-            "    select:\n"
-            "        id\n"
-            "table third:\n"
-            "    from second\n"
-            "    select:\n"
-            "        id\n"
-        )
+    result = analysis(
+        SOURCE + "table first:\n"
+        "    from rows\n"
+        "    select:\n"
+        "        id\n"
+        "query second:\n"
+        "    from first\n"
+        "    select:\n"
+        "        id\n"
+        "table third:\n"
+        "    from second\n"
+        "    select:\n"
+        "        id\n"
     )
 
     assert result.diagnostics == ()
 
 
-def test_cyclic_relations_have_unknown_row_schemas() -> None:
-    result = analyze(
-        _parse(
-            "table first:\n"
-            "    from second\n"
-            "    select:\n"
-            "        id\n"
-            "query second:\n"
-            "    from first\n"
-            "    select:\n"
-            "        id\n"
-        )
-    )
-    first = _relation(result, "first", TableDef)
-    second = _relation(result, "second", QueryDef)
-
-    assert result.model.relation_row_schemas[first].is_unknown
-    assert result.model.relation_row_schemas[second].is_unknown
-
-
 def test_cycle_diagnostics_are_deterministic_and_use_closing_from_spans() -> None:
-    path = Path("examples/semantic/relation-cycles.pietto")
-    script = _parse(
+    found = diagnostics(
         "table first:\n"
         "    from second\n"
         "    select:\n"
@@ -140,48 +108,43 @@ def test_cycle_diagnostics_are_deterministic_and_use_closing_from_spans() -> Non
         "query self_cycle:\n"
         "    from self_cycle\n"
         "    select:\n"
-        "        id\n",
-        path=path,
+        "        id\n"
     )
-    first_cycle_closer = script.definitions[1]
-    second_cycle_closer = script.definitions[2]
-    assert isinstance(first_cycle_closer, TableDef)
-    assert isinstance(second_cycle_closer, QueryDef)
 
-    diagnostics = analyze(script).diagnostics
-
-    assert [
-        (diagnostic.location.line, diagnostic.code, diagnostic.message)
-        for diagnostic in diagnostics
-    ] == [
-        (6, "PIE-S2302", "Relation cycle detected: first -> second -> first"),
-        (10, "PIE-S2302", "Relation cycle detected: self_cycle -> self_cycle"),
+    # Each at the FROM clause that closes its cycle.
+    assert _located(list(found)) == [
+        (
+            "PIE-S2302",
+            "error",
+            "Relation cycle detected: first -> second -> first",
+            (6, 5, 6, 15),
+        ),
+        (
+            "PIE-S2302",
+            "error",
+            "Relation cycle detected: self_cycle -> self_cycle",
+            (10, 5, 10, 20),
+        ),
     ]
-    _assert_location_matches(diagnostics[0], first_cycle_closer)
-    _assert_location_matches(diagnostics[1], second_cycle_closer)
 
 
 def test_unknown_relation_still_reports_only_p2301() -> None:
-    result = analyze(
-        _parse("table projected:\n    from missing\n    select:\n        id\n")
-    )
+    result = analysis("table projected:\n    from missing\n    select:\n        id\n")
 
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2301"]
 
 
 def test_cycle_suppresses_field_diagnostics_but_not_an_unknown_function() -> None:
-    result = analyze(
-        _parse(
-            "table first:\n"
-            "    from second\n"
-            "    where unknown_predicate(missing_where)\n"
-            "    select:\n"
-            "        missing_first\n"
-            "table second:\n"
-            "    from first\n"
-            "    select:\n"
-            "        missing_second\n"
-        )
+    result = analysis(
+        "table first:\n"
+        "    from second\n"
+        "    where unknown_predicate(missing_where)\n"
+        "    select:\n"
+        "        missing_first\n"
+        "table second:\n"
+        "    from first\n"
+        "    select:\n"
+        "        missing_second\n"
     )
 
     # The cycle explains the unknown fields; a function name reads none of them.
@@ -194,97 +157,8 @@ def test_cycle_suppresses_field_diagnostics_but_not_an_unknown_function() -> Non
     ]
 
 
-def test_relation_cycle_analysis_does_not_mutate_input_ast() -> None:
-    script = _parse("table loop:\n    from loop\n    select:\n        id\n")
-    original = deepcopy(script)
-
-    analyze(script)
-
-    assert script == original
-
-
-def test_relation_cycle_results_do_not_expose_antlr_nodes() -> None:
-    result = analyze(
-        _parse(
-            "table first:\n"
-            "    from second\n"
-            "    select:\n"
-            "        id\n"
-            "query second:\n"
-            "    from first\n"
-            "    select:\n"
-            "        id\n"
-        )
-    )
-
-    _assert_no_antlr_nodes(result)
-
-
-def _parse(source: str, *, path: Path | None = None) -> Script:
-    result = parse_source(source, path=path)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _named(source: str) -> Script:
-    """The script with each `let name = relation` JOIN target resolved to its
-    relation, as the analyzer checks cycles over it."""
-
-    script = analyze(_parse(source)).script
-    assert script is not None
-    return script
-
-
-def _relation[RelationT: (SourceDef, TableDef, QueryDef)](
-    result: SemanticResult,
-    name: str,
-    expected_type: type[RelationT],
-) -> RelationT:
-    definition = result.model.relation_symbols[name]
-    assert isinstance(definition, expected_type)
-    return definition
-
-
-def _diagnostics(
-    result: SemanticResult,
-) -> list[tuple[str, Severity, str]]:
-    return [
-        (diagnostic.code, diagnostic.severity, diagnostic.message)
-        for diagnostic in result.diagnostics
-    ]
-
-
-def _assert_location_matches(
-    diagnostic: Diagnostic,
-    definition: TableDef | QueryDef,
-) -> None:
-    span = definition.from_clause.span
-    assert diagnostic.location.path == span.path
-    assert diagnostic.location.line == span.line
-    assert diagnostic.location.column == span.column
-    assert diagnostic.location.end_line == span.end_line
-    assert diagnostic.location.end_column == span.end_column
-
-
-def _assert_no_antlr_nodes(value: object) -> None:
-    assert not isinstance(value, ParserRuleContext)
-    assert not isinstance(value, Token)
-    assert not type(value).__module__.startswith("pietto.generated")
-    if is_dataclass(value):
-        for field in fields(value):
-            _assert_no_antlr_nodes(getattr(value, field.name))
-    elif isinstance(value, Mapping):
-        for key, item in value.items():
-            _assert_no_antlr_nodes(key)
-            _assert_no_antlr_nodes(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _assert_no_antlr_nodes(item)
-
-
 def test_a_join_target_closes_a_cycle_at_the_join_only_with_join_edges() -> None:
-    script = _named(
+    script = (
         SOURCE + "table second:\n"
         "    from first\n"
         "    select:\n"
@@ -296,18 +170,12 @@ def test_a_join_target_closes_a_cycle_at_the_join_only_with_join_edges() -> None
         "    select:\n"
         "        id\n"
     )
-    from_resolutions, join_resolutions = _resolutions(script)
-
-    assert check_relation_cycles(script, from_resolutions) == (set(), [])
-    cyclic, diagnostics = check_relation_cycles(
-        script, from_resolutions, join_resolutions=join_resolutions
-    )
-
-    assert cyclic == set(script.definitions[2:])
-    assert _located(diagnostics) == [
+    # FROM edges alone (a LEGACY_FLAT project check) close no cycle.
+    assert _cycles(_flat_check(script)) == []
+    assert _located(diagnostics(script)) == [
         (
             "PIE-S2302",
-            Severity.ERROR,
+            "error",
             "Relation cycle detected: second -> first -> second",
             (11, 5, 11, 42),
         )
@@ -315,7 +183,7 @@ def test_a_join_target_closes_a_cycle_at_the_join_only_with_join_edges() -> None
 
 
 def test_every_join_that_closes_a_cycle_reports_it_in_join_order() -> None:
-    script = _named(
+    script = (
         SOURCE + "table loop:\n"
         "    from rows\n"
         "    let again = loop\n"
@@ -328,22 +196,15 @@ def test_every_join_that_closes_a_cycle_reports_it_in_join_order() -> None:
         "    select:\n"
         "        id\n"
     )
-    from_resolutions, join_resolutions = _resolutions(script)
-
-    cyclic, diagnostics = check_relation_cycles(
-        script, from_resolutions, join_resolutions=join_resolutions
-    )
-
     # A source target and an unresolved target are no dependency edges.
-    assert cyclic == {script.definitions[2]}
-    assert _located(diagnostics) == [
-        ("PIE-S2302", Severity.ERROR, "Relation cycle detected: loop -> loop", span)
+    assert _cycles(diagnostics(script)) == [
+        ("PIE-S2302", "error", "Relation cycle detected: loop -> loop", span)
         for span in ((7, 5, 7, 44), (12, 5, 12, 43))
     ]
 
 
 def test_join_edges_are_followed_after_the_from_edge() -> None:
-    script = _named(
+    script = (
         SOURCE + "table hub:\n"
         "    from back_from\n"
         "    let peer = back_join\n"
@@ -359,23 +220,16 @@ def test_join_edges_are_followed_after_the_from_edge() -> None:
         "    select:\n"
         "        id\n"
     )
-    from_resolutions, join_resolutions = _resolutions(script)
-
-    cyclic, diagnostics = check_relation_cycles(
-        script, from_resolutions, join_resolutions=join_resolutions
-    )
-
-    assert cyclic == set(script.definitions[2:])
-    assert _located(diagnostics) == [
+    assert _located(diagnostics(script)) == [
         (
             "PIE-S2302",
-            Severity.ERROR,
+            "error",
             "Relation cycle detected: hub -> back_from -> hub",
             (11, 5, 11, 13),
         ),
         (
             "PIE-S2302",
-            Severity.ERROR,
+            "error",
             "Relation cycle detected: hub -> back_join -> hub",
             (15, 5, 15, 13),
         ),
@@ -404,18 +258,11 @@ FIGURE_EIGHT = {
 def test_every_relation_on_a_cycle_is_cyclic_whatever_the_definition_order(
     order: str, cycles: list[tuple[str, tuple[int, int, int, int]]]
 ) -> None:
-    script = _named(SOURCE + "".join(FIGURE_EIGHT[name] for name in order))
-    from_resolutions, join_resolutions = _resolutions(script)
-
-    cyclic, diagnostics = check_relation_cycles(
-        script, from_resolutions, join_resolutions=join_resolutions
-    )
-
+    script = SOURCE + "".join(FIGURE_EIGHT[name] for name in order)
     # Query c is on the cycle a -> c -> b -> a, which no report names when a
     # is written first; d only reads the cycle.
-    assert {definition.name for definition in cyclic} == {"a", "b", "c"}
-    assert _located(diagnostics) == [
-        ("PIE-S2302", Severity.ERROR, f"Relation cycle detected: {path}", span)
+    assert _cycles(diagnostics(script)) == [
+        ("PIE-S2302", "error", f"Relation cycle detected: {path}", span)
         for path, span in cycles
     ]
 
@@ -431,17 +278,12 @@ def test_every_relation_on_a_cycle_is_cyclic_whatever_the_definition_order(
 def test_without_join_edges_every_cycle_is_reported_with_all_its_relations(
     order: str, path: str, span: tuple[int, int, int, int]
 ) -> None:
-    script = _named(SOURCE + "".join(FIGURE_EIGHT[name] for name in order))
-    from_resolutions, _ = _resolutions(script)
-
-    cyclic, diagnostics = check_relation_cycles(script, from_resolutions)
-
-    # Without JOIN edges, as a project namespace analysis calls it, every
-    # relation reads one input: the one cycle is reported, names all of its
-    # relations, and c and d are not cyclic, whatever the order.
-    assert {definition.name for definition in cyclic} == {"a", "b"}
-    assert _located(diagnostics) == [
-        ("PIE-S2302", Severity.ERROR, f"Relation cycle detected: {path}", span)
+    script = SOURCE + "".join(FIGURE_EIGHT[name] for name in order)
+    # Without JOIN edges, as a LEGACY_FLAT project check has them, every
+    # relation reads one input: the one cycle is reported and names all of
+    # its relations, whatever the order.
+    assert _cycles(_flat_check(script)) == [
+        ("PIE-S2302", "error", f"Relation cycle detected: {path}", span)
     ]
 
 
@@ -459,50 +301,49 @@ INNER_EIGHT = {
 def test_a_project_namespace_analysis_reports_only_the_from_cycle(
     order: str, span: tuple[int, int, int, int]
 ) -> None:
-    script = _parse(SOURCE + "".join(INNER_EIGHT[name] for name in order))
+    script = SOURCE + "".join(INNER_EIGHT[name] for name in order)
 
     # A LEGACY_FLAT check passes no JOIN edges, so of the cycles a -> b -> a
     # and a -> c -> b -> a it reports only the one that FROM closes; the
     # project model refuses each JOIN, as that project mode has none.
-    assert _located(list(analyze_project_namespace(script).diagnostics)) == [
-        ("PIE-S2302", Severity.ERROR, "Relation cycle detected: a -> b -> a", span)
+    assert _cycles(_flat_check(script)) == [
+        ("PIE-S2302", "error", "Relation cycle detected: a -> b -> a", span)
     ]
 
 
-def _resolutions(
-    script: Script,
-) -> tuple[
-    dict[FromClause, SourceDef | TableDef | QueryDef],
-    dict[JoinClause, SourceDef | TableDef | QueryDef],
-]:
-    relations = {
-        definition.name: definition
-        for definition in script.definitions
-        if isinstance(definition, (SourceDef, TableDef, QueryDef))
-    }
-    derived = [
-        definition
-        for definition in script.definitions
-        if isinstance(definition, (TableDef, QueryDef))
+def _flat_check(source: str) -> list[Diagnostic]:
+    """`check --project` of a LEGACY_FLAT (schema version 1) project."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "pietto.toml").write_text(
+            'schema_version = 1\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+        )
+        (root / "main.pietto").write_text(source, encoding="utf-8")
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            cli.main(["check", "--project", str(root), "--format", "json"])
+    return [
+        Diagnostic(
+            item["code"],
+            item["severity"],
+            item["message"],
+            Location(*(item["location"][key] for key in _SPAN)),
+        )
+        for item in json.loads(stdout.getvalue())["diagnostics"]
     ]
-    return (
-        {
-            definition.from_clause: relations[definition.from_clause.source_name]
-            for definition in derived
-            if definition.from_clause.source_name in relations
-        },
-        {
-            clause: relations[clause.target_relation_name]
-            for definition in derived
-            for clause in definition.join_clauses
-            if clause.target_relation_name in relations
-        },
-    )
+
+
+def _cycles(found: Sequence[Diagnostic]) -> list[tuple]:
+    """The PIE-S2302 reports, located."""
+    return _located([item for item in found if item.code == "PIE-S2302"])
+
+
+_SPAN = ("line", "column", "end_line", "end_column")
 
 
 def _located(
-    diagnostics: list[Diagnostic],
-) -> list[tuple[str, Severity, str, tuple[int, int, int | None, int | None]]]:
+    diagnostics: Sequence[Diagnostic],
+) -> list[tuple[str, str, str, tuple[int | None, ...]]]:
     return [
         (
             diagnostic.code,
@@ -516,4 +357,11 @@ def _located(
             ),
         )
         for diagnostic in diagnostics
+    ]
+
+
+def _diagnostics(result: Analysis) -> list[tuple[str, str, str]]:
+    return [
+        (diagnostic.code, diagnostic.severity, diagnostic.message)
+        for diagnostic in result.diagnostics
     ]

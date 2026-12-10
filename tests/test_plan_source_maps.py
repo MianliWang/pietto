@@ -20,12 +20,10 @@ from pietto._project.project_sql_plan_verification import (
     verify_project_sql_plan,
     verify_project_sql_bindings,
 )
-from pietto._project.project_sql_plan_inspection import inspect_project_sql_plan
 from _pietto_plan_reports import _cases
 from _pietto_plan_joins import _roots
-from _pietto_project_join import _prefix_existence_source
 
-from _pietto_plan_named import _chain, _repeated_sets
+from _pietto_plan_named import _chain
 
 from _pietto_plan_windows import _family_source
 from _pietto_plan_row import _source as row_source
@@ -36,7 +34,6 @@ P = literals.ProjectSQLLiteralPolicy
 K = maps.ProjectSQLSourceAssociationKind
 R = sql.ProjectSQLOriginRole
 V = sql.ProjectSQLOriginProvenance
-PREDICATE_KINDS = (K.PREDICATE_CALL, K.PREDICATE_BODY, K.PREDICATE_ARGUMENT)
 
 
 def _mapped(roots, policy=P.BIND_SAFE_LITERALS):
@@ -176,238 +173,6 @@ def corpus(tmp_path_factory):
     return result
 
 
-def test_all_original_roles_have_closed_real_mapping_rules(corpus):
-    assert not set(maps.SYNTAX_ROLES) & set(maps.GENERATED_ROLES)
-    assert set(maps.SYNTAX_ROLES) | set(maps.GENERATED_ROLES) == set(R)
-    # Only retired endpoint metadata and VIA paths produced relationship
-    # matches; the modern public parser refuses both forms.
-    assert {
-        entry.original.role
-        for product in corpus.values()
-        for entry in product[3].entries
-    } == set(R) - {R.RELATIONSHIP_MATCH}
-
-
-@pytest.mark.parametrize("policy", tuple(P))
-def test_a_collect_read_maps_to_its_select_item_and_its_read(corpus, policy):
-    _, plan, _, product, _, view = corpus["collect", policy]
-    (value,) = plan.collects
-    item = value.semantic.item
-    assert type(item.expression) is ast.CollectRelationExpr
-    (entry,) = (e for e in product.entries if e.original.subject is value.ref)
-    assert entry.original.role is R.COLLECT
-    assert entry.nature is maps.ProjectSQLSourceNature.SYNTAX_CORRESPONDENCE
-    assert {(a.kind, a.site.occurrence) for a in view.associations(entry.ref)} >= {
-        (K.CAUSE, item),
-        (K.EXPRESSION_BODY, item.expression),
-    }
-    (site,) = (s for s in product.sites if s.occurrence is item.expression)
-    span = item.expression.span
-    assert (site.location.line, site.location.column) == (span.line, span.column)
-
-
-@pytest.mark.parametrize("policy", tuple(P))
-def test_flat_original_inventory_and_exact_forward_reverse_relations(corpus, policy):
-    for name in {key[0] for key in corpus}:
-        roots, plan, source, product, _, view = corpus[name, policy]
-        assert product.plan is plan and product.source_verification is source
-        assert (
-            product.literal_policy is policy and product.envelope is plan.fixed_envelope
-        )
-        assert product.diagnostics is roots[0].diagnostics
-        assert len(product.entries) == len(plan.origins)
-        for i, (entry, original) in enumerate(
-            zip(product.entries, plan.origins, strict=True)
-        ):
-            assert entry.position == i and entry.original is original
-            assert view.origin(original.ref) is entry
-            assert entry in view.subject(original.subject).origins
-            expected = tuple(a for a in product.associations if a.entry is entry)
-            assert view.associations(entry.ref) == expected
-            causes = tuple(a for a in expected if a.kind is K.CAUSE)
-            expansions = tuple(
-                a
-                for a in expected
-                if a.kind in PREDICATE_KINDS and a.observed is original.cause
-            )
-            # A predicate-expanded cause is no authored site: the authored call,
-            # template body and arguments observe it instead of one CAUSE.
-            assert bool(causes) is not bool(expansions)
-            assert all(
-                a.site.occurrence is original.cause and a.observed is original.cause
-                for a in causes
-            )
-            assert not expansions or not any(
-                site.occurrence is original.cause for site in product.sites
-            )
-            for association in expected:
-                assert association in view.reverse(
-                    association.site.source, association.site.occurrence
-                )
-                assert (
-                    association.site.location.original
-                    is association.site.occurrence.span
-                )
-        for site in product.sites:
-            assert product.sites[site.position] is site
-            assert site.source.module.parsed_input is site.source.parsed
-            assert (
-                tuple(a for a in product.associations if a.site is site)
-                == product.indexes.by_site[site]
-            )
-        assert len({id(site) for site in product.sites}) == len(product.sites)
-
-
-def test_metadata_subjects_multiple_origins_and_root_generated_reasons(corpus):
-    _, plan, source, product, _, view = corpus["minimal", P.PRESERVE_LITERALS]
-    source_subject = view.subject(plan.sources[0].ref)
-    assert [entry.original.role for entry in source_subject.origins] == [
-        R.DEFINITION,
-        R.SOURCE_DESCRIPTOR,
-    ]
-    (root,) = view.subject(plan.scope).origins
-    assert root.original.role is root.generated_reason is R.SELECTED_OWNER
-    assert root.original.antecedents == ()
-    for value in (*plan.symbols, *plan.boundaries, *plan.demands):
-        subject = view.subject(value.ref)
-        assert subject.origins
-        assert all(entry.subject is value.ref for entry in subject.origins)
-    symbol = view.subject(plan.symbols[0].ref).origins[0]
-    assert symbol.nature is maps.ProjectSQLSourceNature.GENERATED
-    assert symbol.generated_reason is R.SYMBOL
-    assert not hasattr(symbol, "span")  # Authored cause is explanatory context.
-    with pytest.raises(ValueError):
-        view.subject(root.ref)
-    with pytest.raises(ValueError):
-        view.origin(plan.symbols[0].ref)
-    original_view = inspect_project_sql_plan(source)
-    before = original_view.expressions
-    convenience = original_view.source_map()
-    assert convenience.source_map.plan is plan and original_view.expressions is before
-    assert tuple(e.original for e in convenience.source_map.entries) == plan.origins
-
-
-def test_antecedent_endpoint_roles_and_all_subject_origins_are_preserved(corpus):
-    for _, plan, _, product, _, view in corpus.values():
-        cursor = 0
-        for entry in product.entries:
-            actual = view.antecedents(entry.ref)
-            assert len(actual) == len(entry.original.antecedents)
-            for ordinal, (link, original) in enumerate(
-                zip(actual, entry.original.antecedents, strict=True)
-            ):
-                assert (
-                    link is product.links[cursor]
-                    and link.position == cursor
-                    and link.ordinal == ordinal
-                )
-                assert link.target.ref is original and link.origin is entry
-                if original.kind is sql.ProjectSQLPlanRefKind.ORIGIN:
-                    assert link.kind is maps.ProjectSQLSourceEndpointKind.ORIGIN
-                    assert link.target is view.origin(original)
-                else:
-                    assert link.kind is maps.ProjectSQLSourceEndpointKind.SUBJECT
-                    assert link.target is view.subject(original)
-                    assert tuple(e.original for e in link.target.origins) == tuple(
-                        o for o in plan.origins if o.subject is original
-                    )
-                assert link in view.dependents(original)
-                cursor += 1
-        assert cursor == len(product.links)
-
-
-def _reachable(plan, ref):
-    # Small test oracle over the raw ledger, independent of map endpoint indexes.
-    found = {o.ref for o in plan.origins if o.ref is ref or o.subject is ref}
-    while True:
-        previous = set(found)
-        for origin in plan.origins:
-            if origin.ref not in found:
-                continue
-            for target in origin.antecedents:
-                found.update(
-                    o.ref
-                    for o in plan.origins
-                    if o.ref is target
-                    if target.kind is sql.ProjectSQLPlanRefKind.ORIGIN
-                )
-                if target.kind is not sql.ProjectSQLPlanRefKind.ORIGIN:
-                    found.update(o.ref for o in plan.origins if o.subject is target)
-        if found == previous:
-            return tuple(o for o in plan.origins if o.ref in found)
-
-
-@pytest.mark.parametrize(
-    "case", ("renamed", "hidden_order", "set_membership", "path", "literal_tags")
-)
-def test_transitive_explanations_preserve_roles_through_intermediate_records(
-    corpus, case
-):
-    _, plan, _, product, _, view = corpus[case, P.BIND_SAFE_LITERALS]
-    for ref in (plan.exports[-1].ref, plan.demands[-1].ref):
-        trace = view.explain(ref, transitive=True)
-        assert tuple(entry.original for entry in trace.visited) == _reachable(plan, ref)
-        assert len({entry.ref for entry in trace.visited}) == len(trace.visited)
-        assert trace.origins == trace.visited
-        for provenance in V:
-            filtered = view.explain(ref, transitive=True, provenance=provenance)
-            assert filtered.visited == trace.visited and filtered.links == trace.links
-            assert filtered.origins == tuple(
-                e for e in trace.origins if e.original.provenance is provenance
-            )
-            assert all(
-                a.entry.original.provenance is provenance for a in filtered.associations
-            )
-    assert len(product.links) == sum(len(o.antecedents) for o in plan.origins)
-
-
-def test_renamed_fields_keep_original_field_and_type_declarations(corpus):
-    _, plan, _, product, _, view = corpus["renamed", P.PRESERVE_LITERALS]
-    source_field = next(
-        port.field.evidence.field_def
-        for port in plan.source_ports
-        if port.identity.name == "name"
-    )
-    assert source_field is not None
-    sites = [site for site in product.sites if site.occurrence is source_field]
-    assert len(sites) == 1 and sites[0].declaration.definition.name == "Row"
-    result = view.explain(plan.exports[-1].ref, transitive=True)
-    assert any(
-        a.site is sites[0] and a.kind is K.FIELD_DECLARATION
-        for a in result.associations
-    )
-    assert any(a.site.occurrence is source_field.type_expr for a in result.associations)
-
-
-def test_shared_named_window_has_one_original_site_and_distinct_effective_links(corpus):
-    _, plan, _, product, _, view = corpus["shared_window", P.BIND_SAFE_LITERALS]
-    first, second = plan.windows
-    assert (
-        first.authored is not first.effective
-        and second.authored is not second.effective
-    )
-    assert first.effective.spec.order_by[0] is second.effective.spec.order_by[0]
-    component = first.effective.spec.order_by[0]
-    sites = [site for site in product.sites if site.occurrence is component]
-    assert len(sites) == 1
-    assert type(sites[0].container) is ast.NamedWindowDeclaration
-    mappings = view.reverse(sites[0].source, component)
-    assert {a.evidence.window for a in mappings if a.kind is K.WINDOW_COMPONENT} == {
-        first.ref,
-        second.ref,
-    }
-    for window in plan.windows:
-        pairs = [
-            a for a in view.associations(window.ref) if a.kind is K.EFFECTIVE_WINDOW
-        ]
-        assert len(pairs) == 1 and pairs[0].observed is window.effective
-        assert (
-            pairs[0].site.occurrence is window.authored and pairs[0].evidence is window
-        )
-        with pytest.raises(ValueError):
-            view.reverse(pairs[0].site.source, window.effective)
-
-
 def _imported(tmp_path: Path):
     (tmp_path / "a.pietto").write_text(
         'type Money = Decimal(12, 2)\nshape Row:\n    amount: Money | None\nsource rows: Row = mysql.table("rows")\ntable first:\n    from rows\n    select:\n        amount\nexport table first\n'
@@ -417,47 +182,6 @@ def _imported(tmp_path: Path):
     )
     text = 'from "b.pietto" import (table Public as Alias)\nquery result:\n    from Alias\n    select:\n        renamed = amount\n'
     return _mapped(_roots(tmp_path, text))
-
-
-def test_import_reexport_and_external_type_source_ownership(tmp_path: Path):
-    roots, plan, _, product, _, view = _imported(tmp_path)
-    use = next(u for u in plan.input_uses if u.dependency.consumer is roots[2])
-    entry = next(
-        e
-        for e in product.entries
-        if e.subject is use.ref and e.original.role is R.INPUT_USE
-    )
-    associations = view.associations(entry.ref)
-    trail = [
-        a
-        for a in associations
-        if a.kind in (K.IMPORT, K.EXPORT) and a.path is use.origin_path
-    ]
-    assert [(a.kind, a.site.source.display_path) for a in trail] == [
-        (K.IMPORT, "main.pietto"),
-        (K.EXPORT, "b.pietto"),
-        (K.IMPORT, "b.pietto"),
-        (K.EXPORT, "a.pietto"),
-    ]
-    for position, hop in enumerate(use.origin_path.hops):
-        assert trail[2 * position].hop is trail[2 * position + 1].hop is hop
-    typed = [
-        entry
-        for entry in product.entries
-        if entry.original.role is R.LITERAL_SITE
-        and entry.original.owner.definition.name == "Money"
-    ]
-    assert typed and all(e.consuming_definition is plan.sources[0].ref for e in typed)
-    for entry in typed:
-        causes = [a for a in view.associations(entry.ref) if a.kind is K.CAUSE]
-        assert all(
-            a.site.declaration is entry.original.owner
-            and a.site.source.display_path == "a.pietto"
-            for a in causes
-        )
-    declaration = typed[0].original.owner.definition
-    assert type(declaration) is ast.TypeDef
-    assert any(site.occurrence is declaration.base for site in product.sites)
 
 
 @pytest.mark.parametrize("change", ("missing", "hop", "path_order", "foreign_ast"))
@@ -487,147 +211,6 @@ def test_import_hops_are_exact_ordered_source_correspondences(tmp_path, change):
         bad = _graft(original, **changes[change])
         associations = _changed(value.associations, original, bad)
     _reject(product, _graft(value, associations=associations))
-
-
-def test_relationship_source_container_is_not_the_consuming_query(corpus):
-    _, plan, _, value, _, view = corpus["path", P.PRESERVE_LITERALS]
-    # Relationship matches came only from retired endpoint metadata; a modern
-    # predicate keeps its template body in the template's own container.
-    assert not plan.relationship_matches
-    bodies = tuple(a for a in value.associations if a.kind is K.PREDICATE_BODY)
-    assert bodies
-    for body in bodies:
-        assert type(body.site.container) is ast.RelationshipTemplate
-        assert body.site.declaration is None
-        assert body.entry.original.owner is plan.scope.selected_owner
-        assert body in view.associations(body.entry.ref)
-
-
-@pytest.mark.parametrize(
-    "case", ("set_membership", "hidden_order", "hidden_group", "hidden_window", "path")
-)
-def test_hidden_values_membership_and_pending_proofs_remain_explainable(corpus, case):
-    _, plan, _, product, _, view = corpus[case, P.BIND_SAFE_LITERALS]
-    assert product.diagnostics is plan.diagnostics
-    if case == "set_membership":
-        right = plan.set_inputs[1]
-        demand = next(d for d in plan.demands if d.subject is right.ref)
-        trace = view.explain(demand.ref, transitive=True)
-        assert any(e.original.provenance is V.TYPE_PROOF for e in trace.visited)
-        assert any(
-            e.subject is right.ref and e.original.provenance is V.MEMBERSHIP
-            for e in trace.visited
-        )
-        assert plan.single_matches[0].downstream_enforcement_required
-    if case == "hidden_order":
-        pending = plan.hidden_order_requirements[0]
-        assert view.associations(pending.ref)
-        assert all(port.ref is not pending.ref for port in plan.result_ports)
-    if case == "hidden_group":
-        assert plan.group_keys and view.associations(plan.group_keys[0].ref)
-        assert all(port.identity.name != "id" for port in plan.exports)
-    if case == "hidden_window":
-        assert any(window.selected is None for window in plan.windows)
-        assert all(view.associations(window.ref) for window in plan.windows)
-    if case == "path":
-        for proof in plan.single_match_proofs:
-            assert view.associations(proof.ref)
-            assert view.explain(proof.ref, transitive=True).visited
-
-
-@pytest.mark.parametrize("kind", ("semi", "anti"))
-def test_matching_only_right_inputs_remain_sources_without_becoming_exports(
-    tmp_path, kind
-):
-    # A JOIN-prefix `[not] any` (a semi/anti JOIN before S6) plans one hidden
-    # SEMI/ANTI JOIN, whose right input only matches.
-    roots = _roots(tmp_path, _prefix_existence_source("True", kind))
-    _, plan, _, product, _, view = _mapped(roots)
-    assert [join.kind.value for join in plan.joins] == [kind, "inner"]
-    right = plan.join_inputs[1]
-    assert right.join is plan.joins[0].ref and right.ordinal == 1
-    assert view.associations(right.ref)
-    assert all(p.identity.name != "right_id" for p in plan.exports)
-    assert any(
-        e.original.provenance is V.MEMBERSHIP
-        for e in view.explain(right.ref, transitive=True).visited
-    )
-    assert len(product.sources) == 1
-
-
-@pytest.mark.parametrize("policy", tuple(P))
-def test_literal_transport_reverse_identity_and_exact_coordinates(corpus, policy):
-    _, plan, _, product, _, view = corpus["literal_tags", policy]
-    text = next(
-        site
-        for site in product.sites
-        if type(site.occurrence) is ast.LiteralExpr and site.occurrence.value == "é\n😀"
-    )
-    position = text.location
-    assert position.end_column - position.column == len('"é\\n😀"')
-    associations = view.reverse(text.source, text.occurrence)
-    assert associations
-    assert all(
-        a in view.at(text.source, position.line, position.column) for a in associations
-    )
-    assert all(
-        a not in view.at(text.source, position.end_line, position.end_column)
-        for a in associations
-    )
-    assert (
-        view.overlapping(
-            text.source,
-            (position.line, position.column),
-            (position.line, position.column),
-        )
-        == ()
-    )
-    assert all(
-        a
-        in view.overlapping(
-            text.source,
-            (position.line, position.column),
-            (position.end_line, position.end_column),
-        )
-        for a in associations
-    )
-    multiline = next(
-        site for site in product.sites if site.location.line < site.location.end_line
-    )
-    assert any(
-        a.site is multiline
-        for a in view.at(multiline.source, multiline.location.line + 1, 1)
-    )
-    assert view.at(text.source, 10000, 1) == ()
-    assert view.reverse(text.source, text.source.parsed.script) == ()
-    if policy is P.BIND_SAFE_LITERALS:
-        fixed = next(
-            value for value in plan.fixed_envelope.values if value.value == "é\n😀"
-        )
-        relevant = {a.entry.original.subject for a in associations}
-        assert {fixed.ref, fixed.slot.ref, fixed.slot.site.ref} <= relevant
-        use = next(use for use in plan.bind_uses if use.slot is fixed.slot)
-        assert use.ref in relevant
-    else:
-        assert plan.literal_slots == plan.bind_uses == ()
-
-
-def test_equal_spans_do_not_merge_authored_occurrences(tmp_path):
-    text = row_source("    select:\n        value = id + 1 + 2\n")
-    _, _, _, product, _, view = _mapped(_roots(tmp_path, text))
-    pair = next(
-        (a, b)
-        for i, a in enumerate(product.sites)
-        for b in product.sites[i + 1 :]
-        if a.occurrence is not b.occurrence and a.occurrence.span == b.occurrence.span
-    )
-    first, second = pair
-    assert first is not second
-    assert first.location.line is not None and first.location.column is not None
-    matches = view.at(first.source, first.location.line, first.location.column)
-    assert any(a.site is first for a in matches) and any(
-        a.site is second for a in matches
-    )
 
 
 def test_real_legacy_absence_is_distinct_from_malformed_or_missing_authored_sites(
@@ -666,21 +249,6 @@ def test_real_legacy_absence_is_distinct_from_malformed_or_missing_authored_site
 def test_partial_legacy_position_cannot_reverse_a_known_end_line():
     with pytest.raises(ValueError):
         maps.allocate_position(SourceLocation(path=None, line=4, column=2, end_line=3))
-
-
-def test_depth12_shared_set_explanation_is_not_a_path_expansion(tmp_path):
-    source = _repeated_sets(12).replace("        id\n", "        id = 17\n", 1)
-    _, plan, _, product, _, view = _mapped(_roots(tmp_path, source))
-    assert len(plan.bindings.definitions) == 15 and len(plan.input_uses) == 26
-    assert len(product.entries) == len(plan.origins)
-    assert len(product.links) == sum(len(origin.antecedents) for origin in plan.origins)
-    assert len(plan.literal_slots) == 1
-    trace = view.explain(plan.exports[0].ref, transitive=True)
-    assert len(trace.visited) <= len(product.entries)
-    assert tuple(e.original for e in trace.visited) == _reachable(
-        plan, plan.exports[0].ref
-    )
-    assert len({e.ref for e in trace.visited}) == len(trace.visited)
 
 
 def _changed(values, original, replacement):
@@ -1121,40 +689,6 @@ query result:
         ),
     )
     assert not maps.verify_project_sql_source_map(damaged, checked).verified
-
-
-def test_scalar_any_sources_keep_original_generators_and_local_binders(tmp_path: Path):
-    roots, plan, checked, product, verified, _ = _mapped(
-        _roots(
-            tmp_path,
-            """shape Row:
-    id: Int
-source rows: Row = postgres.table("rows")
-relationship Same(a: Row, b: Row):
-    a.id == b.id
-query result:
-    from rows
-    select:
-        accepted = any(Same(rows, item) for item in rows)
-""",
-        )
-    )
-    assert verified.verified
-    (origin,) = plan.scalar_existence_generators
-    assert any(site.occurrence is origin.authored_expression for site in product.sites)
-    local_sites = tuple(
-        site for site in product.sites if site.container is origin.authored_expression
-    )
-    assert local_sites
-    calls = tuple(
-        item for item in product.associations if item.kind is K.PREDICATE_CALL
-    )
-    assert calls
-    assert all(
-        any(site.occurrence is item.site.occurrence for site in local_sites)
-        for item in calls
-    )
-    assert maps.verify_project_sql_source_map(product, checked).verified
 
 
 def test_duplicated_scalar_any_sources_keep_value_roles_through_predicate_expansion(

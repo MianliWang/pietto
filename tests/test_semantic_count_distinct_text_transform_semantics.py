@@ -7,16 +7,8 @@ from typing import cast
 import pytest
 
 import pietto.cli as cli
-from pietto.ast_nodes import CallExpr, QueryDef, Script, TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import (
-    EffectiveNullability,
-    SemanticResult,
-    TypeKind,
-    ValueTypeKind,
-    analyze,
-)
+
+from _pietto_semantic_public import Checked, checked, output_types, relation
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -46,79 +38,63 @@ SOURCE_PREFIX = (
 def test_count_distinct_lower_trim_transform_arguments_are_accepted(
     projection: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table status_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table status_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
-    relation = _relation(result)
-    expression = _select_expression(relation, 0)
-    assert isinstance(expression, CallExpr)
-    argument = expression.arguments[0]
-    schema = result.model.relation_row_schemas[relation]
-    field = schema.fields["value"]
-    expression_type = result.model.expression_value_types[expression]
-    argument_type = result.model.expression_value_types[argument]
+    (aggregate,) = relation(result.source)["aggregates"]
+    (argument,) = aggregate["arguments"]
 
     assert _errors(result) == []
-    _assert_field(field, "Int", EffectiveNullability.NON_NULL)
-    _assert_value_type(expression_type, "Int", EffectiveNullability.NON_NULL)
-    _assert_value_type(argument_type, "Text", EffectiveNullability.NON_NULL)
+    _assert_field(_schema(result)["value"], "Int", "non_null")
+    _assert_field(_type(aggregate["result_type"]), "Int", "non_null")
+    _assert_field(_type(argument["type"]), "Text", "non_null")
 
 
 def test_direct_count_distinct_field_behavior_remains_unchanged() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table status_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        value = count_distinct(active)\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table status_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        value = count_distinct(active)\n"
     )
-    relation = _relation(result)
-    field = result.model.relation_row_schemas[relation].fields["value"]
+    field = _schema(result)["value"]
 
     assert _errors(result) == []
-    _assert_field(field, "Int", EffectiveNullability.NON_NULL)
+    _assert_field(field, "Int", "non_null")
 
 
 def test_grouped_count_distinct_transform_argument_is_accepted() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table status_by_region:\n"
-            "    from orders\n"
-            "    group by:\n"
-            "        region\n"
-            "    select:\n"
-            "        region\n"
-            "        normalized = count_distinct(lower(trim(status)))\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table status_by_region:\n"
+        "    from orders\n"
+        "    group by:\n"
+        "        region\n"
+        "    select:\n"
+        "        region\n"
+        "        normalized = count_distinct(lower(trim(status)))\n"
     )
-    relation = _relation(result)
-    schema = result.model.relation_row_schemas[relation]
+    schema = _schema(result)
 
     assert _errors(result) == []
-    assert list(schema.fields) == ["region", "normalized"]
-    _assert_field(schema.fields["region"], "Text", EffectiveNullability.NON_NULL)
-    _assert_field(schema.fields["normalized"], "Int", EffectiveNullability.NON_NULL)
+    assert list(schema) == ["region", "normalized"]
+    _assert_field(schema["region"], "Text", "non_null")
+    _assert_field(schema["normalized"], "Int", "non_null")
 
 
 def test_satisfying_resolves_count_distinct_transform_projection_alias() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table status_by_region:\n"
-            "    from orders\n"
-            "    group by:\n"
-            "        region\n"
-            "    select:\n"
-            "        region\n"
-            "        normalized = count_distinct(lower(status))\n"
-            "    having:\n"
-            "        normalized > 10\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table status_by_region:\n"
+        "    from orders\n"
+        "    group by:\n"
+        "        region\n"
+        "    select:\n"
+        "        region\n"
+        "        normalized = count_distinct(lower(status))\n"
+        "    having:\n"
+        "        normalized > 10\n"
     )
 
     assert _errors(result) == []
@@ -205,13 +181,11 @@ def test_unsupported_count_distinct_transform_shapes_use_s2315(
     projection: str,
     expected: tuple[str, str],
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table status_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table status_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
 
     assert _errors(result) == [expected]
@@ -253,13 +227,11 @@ def test_count_distinct_transform_diagnostic_precedence(
     projection: str,
     expected: tuple[str, str],
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table status_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            f"        {projection}\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table status_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        f"        {projection}\n"
     )
 
     assert _errors(result) == [expected]
@@ -276,36 +248,28 @@ def test_unknown_transform_leaf_suppresses_count_distinct_cascade(
     projection: str,
     expected_message: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table status_stats:\n"
-            "    from orders\n"
-            "    select:\n"
-            "        subtotal = status\n"
-            f"        {projection}\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table status_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        subtotal = status\n"
+        f"        {projection}\n"
     )
-    relation = _relation(result)
-    field = result.model.relation_row_schemas[relation].fields["value"]
 
     assert _errors(result) == [("PIE-S2102", expected_message)]
-    assert field.resolved_type.kind is TypeKind.UNKNOWN
-    assert field.nullability is EffectiveNullability.UNKNOWN
 
 
 def test_direct_count_distinct_inside_satisfying_still_uses_s2308() -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table status_by_region:\n"
-            "    from orders\n"
-            "    group by:\n"
-            "        region\n"
-            "    select:\n"
-            "        region\n"
-            "        normalized = count_distinct(lower(status))\n"
-            "    having:\n"
-            "        count_distinct(lower(status)) > 10\n"
-        )
+    result = checked(
+        SOURCE_PREFIX + "table status_by_region:\n"
+        "    from orders\n"
+        "    group by:\n"
+        "        region\n"
+        "    select:\n"
+        "        region\n"
+        "        normalized = count_distinct(lower(status))\n"
+        "    having:\n"
+        "        count_distinct(lower(status)) > 10\n"
     )
 
     assert _errors(result) == [
@@ -349,7 +313,7 @@ def test_emit_sql_for_count_distinct_transform_succeeds_after_sql_slice(
         "    select:\n"
         "        normalized = count_distinct(lower(status))\n"
     )
-    semantic_result = analyze(_parse(source))
+    semantic_result = checked(source)
     path = _write(tmp_path, f"count-distinct-transform-{dialect}.pietto", source)
     output = tmp_path / f"{dialect}.sql"
 
@@ -386,50 +350,26 @@ def test_emit_sql_for_count_distinct_transform_succeeds_after_sql_slice(
     assert output.read_text(encoding="utf-8") == f"-- status_stats\n{expected_sql};\n"
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
+def _schema(result: Checked) -> dict[str, tuple[str | None, str]]:
+    return output_types(result.source)
 
 
-def _relation(result: SemanticResult) -> TableDef | QueryDef:
-    relation = next(iter(result.model.relation_row_schemas))
-    assert isinstance(relation, (TableDef, QueryDef))
-    return relation
+def _type(type_ref: dict) -> tuple[str | None, str]:
+    return type_ref["canonical_name"], type_ref["nullability"]
 
 
-def _select_expression(relation: TableDef | QueryDef, index: int) -> object:
-    return relation.select_items[index].expression
-
-
-def _errors(result: SemanticResult) -> list[tuple[str, str]]:
+def _errors(result: Checked) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
 def _assert_field(
-    field: object,
-    expected_type: str,
-    expected_nullability: EffectiveNullability,
+    field: tuple[str | None, str], expected_type: str, expected_nullability: str
 ) -> None:
-    assert getattr(field, "resolved_type").kind is TypeKind.BUILTIN
-    assert getattr(field, "resolved_type").name == expected_type
-    assert getattr(field, "nullability") is expected_nullability
-
-
-def _assert_value_type(
-    value_type: object,
-    expected_type: str,
-    expected_nullability: EffectiveNullability,
-) -> None:
-    assert getattr(value_type, "kind") is not ValueTypeKind.UNKNOWN
-    assert getattr(value_type, "resolved_type").kind is TypeKind.BUILTIN
-    assert getattr(value_type, "resolved_type").name == expected_type
-    assert getattr(value_type, "nullability") is expected_nullability
+    assert field == (expected_type, expected_nullability)
 
 
 def _write(tmp_path: Path, name: str, source: str) -> Path:

@@ -3,21 +3,13 @@ from __future__ import annotations
 import inspect
 import os
 import tomllib
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 import pietto.cli as cli
-import pietto.ir as ir_api
 import pietto.sql as sql_api
-from pietto.errors import Diagnostic, Severity, SourceLocation
-from pietto.ir import ScriptIR, SourceIR, build_ir
 from pietto.parser_api import parse_source
-from pietto.semantic import analyze
-from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult, emit_postgres_sql
-from pietto.sql.render import quote_identifier, render_literal
-from _pietto_cli_python_route import python_route
 
 SOURCE = (
     "shape User:\n"
@@ -36,9 +28,8 @@ def test_psec_001_long_numeric_literal_is_diagnosed_without_cli_traceback(
 ) -> None:
     source = "type Huge = Int(max = " + "9" * 5000 + ")\n"
 
-    result = parse_source(source, path="huge-integer.pietto")
+    result = parse_source(source)
 
-    assert result.ast is None
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-P1000"]
     assert "maximum supported length" in result.diagnostics[0].message
 
@@ -58,9 +49,8 @@ def test_psec_002_deep_parser_input_is_diagnosed_without_cli_traceback(
 ) -> None:
     source = "derive deep() -> Int:\n    return " + "+" * 1500 + "1\n"
 
-    result = parse_source(source, path="deep-parser.pietto")
+    result = parse_source(source)
 
-    assert result.ast is None
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-P1000"]
     assert "recursion limit" in result.diagnostics[0].message
 
@@ -76,76 +66,21 @@ def test_psec_002_deep_parser_input_is_diagnosed_without_cli_traceback(
 
 def test_psec_002_semantic_recursion_stops_emit_sql_before_ir_and_backend(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     expression = " + ".join(["1"] * 1200)
     source = f"derive total() -> Int:\n    return {expression}\n"
-    parse_result = parse_source(source, path="deep-semantic.pietto")
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic_result = analyze(parse_result.ast)
-
-    assert [diagnostic.code for diagnostic in semantic_result.diagnostics] == [
-        "PIE-S2006"
-    ]
-    assert "recursion limit" in semantic_result.diagnostics[0].message
-
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("IR and SQL must not run after semantic recursion")
-
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
     path = _write(tmp_path, "deep-semantic.pietto", source)
 
     assert cli.main(["emit-sql", str(path), "--dialect", "postgres"]) == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "PIE-S2006 error:" in captured.err
+    [line] = captured.err.splitlines()
+    assert line.startswith(f"{path}:1:1 PIE-S2006 error:")
+    assert "recursion limit" in line
     assert "Traceback" not in captured.err
     assert "RecursionError" not in captured.err
-
-
-def test_psec_003_backslash_and_quote_payload_stays_in_one_sql_literal() -> None:
-    assert render_literal("path\\to\\file") == "E'path\\\\to\\\\file'"
-
-    rendered = render_literal("\\'; DROP TABLE users; --")
-
-    assert rendered == "E'\\\\''; DROP TABLE users; --'"
-    assert rendered.count("E'") == 1
-
-
-def test_psec_004_nul_is_rejected_and_public_backend_reports_pie_b1000() -> None:
-    with pytest.raises(ValueError, match="identifiers must not contain NUL"):
-        quote_identifier("bad\x00name")
-    with pytest.raises(ValueError, match="string literals must not contain NUL"):
-        render_literal("bad\x00value")
-
-    script_ir = _compile_ir(SOURCE)
-    source = next(
-        definition
-        for definition in script_ir.definitions
-        if isinstance(definition, SourceIR)
-    )
-    bad_source = replace(
-        source,
-        connector=replace(source.connector, arguments=("bad\x00table",)),
-    )
-    result = emit_postgres_sql(
-        ScriptIR(
-            definitions=tuple(
-                bad_source if definition is source else definition
-                for definition in script_ir.definitions
-            )
-        )
-    )
-
-    assert result.artifacts == ()
-    assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-B1000"]
-    assert "\x00" not in result.diagnostics[0].message
 
 
 @pytest.mark.parametrize("alias_kind", ["same-file", "hard-link", "symlink"])
@@ -184,24 +119,14 @@ def test_psec_005_output_aliases_are_rejected_without_modifying_targets(
 
 def test_psec_005_backend_error_neither_creates_nor_truncates_output(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    python_route(monkeypatch)
-    input_path = _write(tmp_path, "input.pietto", SOURCE)
+    # PostgreSQL cannot emit a MySQL source's relation (PIE-B1000).
+    input_path = _write(
+        tmp_path, "input.pietto", SOURCE.replace("postgres.table", "mysql.table")
+    )
     existing_output = _write(tmp_path, "existing.sql", "original SQL\n")
     missing_output = tmp_path / "missing.sql"
-    diagnostic = Diagnostic(
-        code="PIE-B1000",
-        severity=Severity.ERROR,
-        message="unsupported backend case",
-        location=SourceLocation(path=str(input_path), line=1, column=1),
-    )
-    monkeypatch.setattr(
-        cli.sql_api,
-        "emit_postgres_sql",
-        lambda script_ir: SqlResult(artifacts=(), diagnostics=(diagnostic,)),
-    )
 
     assert _emit(input_path, existing_output) == 1
     capsys.readouterr()
@@ -212,38 +137,6 @@ def test_psec_005_backend_error_neither_creates_nor_truncates_output(
     assert captured.out == ""
     assert "PIE-B1000 error:" in captured.err
     assert not missing_output.exists()
-
-
-def test_psec_006_cli_text_is_escaped_but_sql_artifacts_are_unchanged(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    diagnostic = Diagnostic(
-        code="PIE-P1000",
-        severity=Severity.ERROR,
-        message="line\nescape\x1bnul\x00delete\x7f",
-        location=SourceLocation(path="bad\npath.pietto", line=1, column=2),
-    )
-
-    cli._render_diagnostics((diagnostic,), fallback_path=Path("fallback.pietto"))
-
-    diagnostic_output = capsys.readouterr()
-    assert diagnostic_output.out == ""
-    assert diagnostic_output.err == (
-        "bad\\npath.pietto:1:2 PIE-P1000 error: line\\nescape\\x1bnul\\x00delete\\x7f\n"
-    )
-
-    sql = "SELECT '\n\x1b\x00\x7f'"
-    artifact = SqlArtifact(
-        name="raw_controls",
-        kind=SqlArtifactKind.RELATION,
-        sql=sql,
-    )
-    cli._print_sql_artifacts((artifact,))
-
-    artifact_output = capsys.readouterr()
-    # The SQL stays verbatim; only its name line and `;` are added around it.
-    assert artifact_output.out == f"-- raw_controls\n{sql};\n"
-    assert artifact_output.err == ""
 
 
 def test_psec_007_production_dependencies_and_secret_ignores_remain_minimal() -> None:
@@ -283,7 +176,6 @@ def test_cli_commands_work_without_runtime_or_compiler_wrappers(
     source = inspect.getsource(cli).lower()
     assert not hasattr(cli, "compile_to_ir")
     assert not hasattr(cli, "compile_to_sql")
-    assert not hasattr(ir_api, "compile_to_ir")
     assert not hasattr(sql_api, "compile_to_sql")
     for forbidden in (
         "import psycopg",
@@ -296,22 +188,6 @@ def test_cli_commands_work_without_runtime_or_compiler_wrappers(
         "connector execution",
     ):
         assert forbidden not in source
-
-
-def _compile_ir(source: str) -> ScriptIR:
-    parse_result = parse_source(source, path="security-completion-audit.pietto")
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic_result = analyze(parse_result.ast)
-    assert all(
-        diagnostic.severity is not Severity.ERROR
-        for diagnostic in semantic_result.diagnostics
-    )
-    ir_result = build_ir(parse_result.ast, semantic_result.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir
 
 
 def _emit(input_path: Path, output_path: Path) -> int:

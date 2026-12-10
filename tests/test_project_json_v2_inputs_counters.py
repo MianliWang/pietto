@@ -180,12 +180,23 @@ def test_project_json_v2_reports_source_read_errors_as_cli_errors(
     assert str(tmp_path) not in json.dumps(document)
 
 
+@pytest.mark.parametrize(
+    ("config_is_directory", "message"),
+    [
+        (False, "Project configuration file is required."),
+        (True, "Project configuration path must be a regular file."),
+    ],
+)
 def test_project_json_v2_keeps_pre_selection_failures_empty(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    config_is_directory: bool,
+    message: str,
 ) -> None:
     root = tmp_path / "missing-config"
     root.mkdir()
+    if config_is_directory:
+        (root / "pietto.toml").mkdir()
 
     assert cli.main(["check", "--project", str(root), "--format", "json"]) == 2
 
@@ -201,10 +212,9 @@ def test_project_json_v2_keeps_pre_selection_failures_empty(
             "files_with_errors": 0,
         }
     }
-    cli_errors = cast(list[dict[str, object]], document["cli_errors"])
-    assert len(cli_errors) == 1
-    assert cli_errors[0]["kind"] == "config_read"
-    assert cli_errors[0]["path"] == "pietto.toml"
+    assert document["cli_errors"] == [
+        {"kind": "config_read", "message": message, "path": "pietto.toml"}
+    ]
 
 
 def _read_json_document(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:

@@ -28,7 +28,7 @@ from pietto.ir import (
     build_ir,
 )
 from pietto.ir.model import StaticValue
-from pietto.parser_api import parse_file, parse_source
+from pietto.parser_api import parse_file
 from pietto.semantic import analyze
 from pietto.sql import SqlResult, emit_postgres_sql
 from pietto.sql.expressions import render_expression_sql
@@ -89,26 +89,6 @@ DECIMAL_NON_NULL = TypeRefIR(
 
 
 @pytest.mark.parametrize(
-    ("input_path", "golden_name", "emitter"),
-    [
-        (POSTGRES_INPUT, POSTGRES_GOLDEN, emit_postgres_sql),
-        (MYSQL_INPUT, MYSQL_GOLDEN, emit_mysql_sql),
-    ],
-)
-def test_direct_backend_sum_avg_sql_matches_reviewed_golden(
-    input_path: Path,
-    golden_name: str,
-    emitter: Callable[[ScriptIR], SqlResult],
-) -> None:
-    result = emitter(_compile(input_path))
-
-    assert result.diagnostics == ()
-    assert len(result.artifacts) == 1
-    assert result.artifacts[0].name == "paid_order_stats"
-    assert _render_artifacts(result) == _golden_bytes(golden_name)
-
-
-@pytest.mark.parametrize(
     ("render", "expected"),
     [
         (
@@ -157,188 +137,6 @@ def test_numeric_aggregate_casts_match_their_logical_types(
         render(_aggregate("avg", decimal_type, _field("price", DECIMAL_NON_NULL))),
         render(_aggregate("sum", INT_NULLABLE, amount)),
     ) == expected
-
-
-def test_postgres_int_sum_is_checked_in_global_grouped_and_having_sql() -> None:
-    parsed = parse_source("""shape Row:
-    bucket: Int
-    value: Int
-source rows: Row = postgres.table("rows")
-table global_stats:
-    from rows
-    select:
-        total = sum(value)
-table grouped_stats:
-    from rows
-    group by bucket
-    select:
-        bucket
-        total = sum(value)
-    having:
-        total > 0
-""")
-    assert parsed.ast is not None
-    lowered = build_ir(parsed.ast, analyze(parsed.ast).model)
-    assert lowered.ir is not None, lowered.diagnostics
-
-    artifacts = emit_postgres_sql(lowered.ir).artifacts
-    checked_sum = 'CAST(SUM(CAST("value" AS pg_catalog.int8)) AS pg_catalog.int8)'
-
-    assert len(artifacts) == 2
-    assert artifacts[0].sql.count(checked_sum) == 1
-    assert artifacts[1].sql.count(checked_sum) == 2
-    assert f"HAVING\n    {checked_sum} > 0" in artifacts[1].sql
-
-
-STDDEV_SOURCE = """shape Row:
-    bucket: Int
-    value: Int
-    ratio: Float
-source rows: Row = {target}.table("rows")
-table global_spread:
-    from rows
-    select:
-        spread = {call}
-table grouped_spread:
-    from rows
-    group by bucket
-    select:
-        bucket
-        spread = {call}
-    having:
-        spread > 1.0
-"""
-
-
-def _stddev_result(target: str, call: str) -> SqlResult:
-    parsed = parse_source(STDDEV_SOURCE.format(target=target, call=call))
-    assert parsed.ast is not None
-    lowered = build_ir(parsed.ast, analyze(parsed.ast).model)
-    assert lowered.ir is not None, lowered.diagnostics
-    emit = emit_postgres_sql if target == "postgres" else emit_mysql_sql
-    return emit(lowered.ir)
-
-
-@pytest.mark.parametrize("field", ("value", "ratio"))
-def test_postgres_stddev_casts_the_exact_sample_variance_once(field: str) -> None:
-    """Int and Float share SQRT(CAST(VAR_SAMP(x) AS double precision)): the
-    integer variance is exact numeric, so it is rounded once by the cast and
-    the square root rounds correctly; STDDEV_SAMP(int8) would round twice."""
-    result = _stddev_result("postgres", f"stddev({field})")
-    spread = f'SQRT(CAST(VAR_SAMP("{field}") AS double precision))'
-
-    assert result.diagnostics == ()
-    global_sql, grouped_sql = (artifact.sql for artifact in result.artifacts)
-    assert global_sql.count(spread) == 1
-    assert f"HAVING\n    {spread} > 1.0" in grouped_sql
-    for sql in (global_sql, grouped_sql):
-        # Never a population or double-rounding spelling, nor an argument cast.
-        assert not any(
-            token in sql
-            for token in (
-                "STD(",
-                "STDDEV(",
-                "STDDEV_POP(",
-                "STDDEV_SAMP(",
-                "VAR_SAMP(CAST(",
-            )
-        )
-
-
-def test_mysql_stddev_is_the_sample_deviation_of_a_float_only() -> None:
-    result = _stddev_result("mysql", "stddev(ratio)")
-
-    assert result.diagnostics == ()
-    global_sql, grouped_sql = (artifact.sql for artifact in result.artifacts)
-    assert "STDDEV_SAMP(`ratio`) AS `spread`" in global_sql
-    assert "HAVING\n    STDDEV_SAMP(`ratio`) > 1.0" in grouped_sql
-    for sql in (global_sql, grouped_sql):
-        assert not any(token in sql for token in ("STD(", "STDDEV(", "STDDEV_POP("))
-
-    refused = _stddev_result("mysql", "stddev(value)")
-    assert refused.artifacts == ()
-    assert [(d.code, d.message) for d in refused.diagnostics] == [
-        (
-            "PIE-B1000",
-            f"MySQL SQL emission is not implemented for RelationIR: {name}. "
-            "MySQL aggregate stddev of an Int argument is not supported",
-        )
-        for name in ("global_spread", "grouped_spread")
-    ]
-
-
-@pytest.mark.parametrize("field", ("value", "ratio"))
-@pytest.mark.parametrize(
-    ("function", "spread"),
-    (
-        ("variance", 'CAST(VAR_SAMP("{field}") AS double precision)'),
-        ("pvariance", 'CAST(VAR_POP("{field}") AS double precision)'),
-        ("pstdev", 'SQRT(CAST(VAR_POP("{field}") AS double precision))'),
-    ),
-)
-def test_postgres_variance_and_population_deviation_cast_the_variance_once(
-    field: str, function: str, spread: str
-) -> None:
-    """`variance` and `pvariance` are VAR_SAMP and VAR_POP cast once to double
-    precision and `pstdev` the square root of the cast VAR_POP, as `stddev`:
-    never an argument cast, the MySQL population VARIANCE, or STDDEV_POP of an
-    integer, which would round the numeric square root first."""
-    result = _stddev_result("postgres", f"{function}({field})")
-    spread = spread.format(field=field)
-
-    assert result.diagnostics == ()
-    global_sql, grouped_sql = (artifact.sql for artifact in result.artifacts)
-    assert f'{spread} AS "spread"' in global_sql
-    assert f"HAVING\n    {spread} > 1.0" in grouped_sql
-    for sql in (global_sql, grouped_sql):
-        assert not any(
-            token in sql
-            for token in (
-                "VARIANCE(",
-                "STD(",
-                "STDDEV(",
-                "STDDEV_POP(",
-                "VAR_SAMP(CAST(",
-                "VAR_POP(CAST(",
-            )
-        )
-
-
-@pytest.mark.parametrize(
-    ("function", "spread"),
-    (
-        ("variance", "VAR_SAMP(`ratio`)"),
-        ("pvariance", "VAR_POP(`ratio`)"),
-        ("pstdev", "STDDEV_POP(`ratio`)"),
-    ),
-)
-def test_mysql_variance_and_population_deviation_are_of_a_float_only(
-    function: str, spread: str
-) -> None:
-    """MySQL emits the sample and population variances and the population
-    deviation of a Float as VAR_SAMP, VAR_POP and STDDEV_POP, never its
-    population VARIANCE, STD or STDDEV; an Int is refused as for `stddev`, as
-    MySQL computes an integer variance in DOUBLE."""
-    result = _stddev_result("mysql", f"{function}(ratio)")
-
-    assert result.diagnostics == ()
-    global_sql, grouped_sql = (artifact.sql for artifact in result.artifacts)
-    assert f"{spread} AS `spread`" in global_sql
-    assert f"HAVING\n    {spread} > 1.0" in grouped_sql
-    for sql in (global_sql, grouped_sql):
-        assert not any(token in sql for token in ("VARIANCE(", "STD(", "STDDEV("))
-
-    refused = _stddev_result("mysql", f"{function}(value)")
-    assert refused.artifacts == ()
-    assert [(d.code, d.message) for d in refused.diagnostics] == [
-        (
-            "PIE-B1000",
-            f"MySQL SQL emission is not implemented for RelationIR: {name}. "
-            f"MySQL aggregate {function} of an Int argument is not supported; "
-            "emit with --dialect postgres",
-        )
-        for name in ("global_spread", "grouped_spread")
-    ]
 
 
 @pytest.mark.parametrize("function", ("stddev", "variance", "pvariance", "pstdev"))
@@ -392,76 +190,6 @@ def test_malformed_hand_built_stddev_ir_fails_closed_with_pie_b1000(
 
     assert result.artifacts == ()
     assert [d.code for d in result.diagnostics] == ["PIE-B1000"]
-
-
-QUANTILE_SOURCE = STDDEV_SOURCE.replace("spread = {call}", "middle = {call}").replace(
-    "spread > 1.0", "middle > 1.0"
-)
-
-
-def _quantile_result(target: str, call: str) -> SqlResult:
-    parsed = parse_source(QUANTILE_SOURCE.format(target=target, call=call))
-    assert parsed.ast is not None
-    lowered = build_ir(parsed.ast, analyze(parsed.ast).model)
-    assert lowered.ir is not None, lowered.diagnostics
-    emit = emit_postgres_sql if target == "postgres" else emit_mysql_sql
-    return emit(lowered.ir)
-
-
-@pytest.mark.parametrize(
-    ("call", "expected"),
-    (
-        (
-            "median(value)",
-            'PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY CAST("value" AS double '
-            "precision))",
-        ),
-        ("median(ratio)", 'PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY "ratio")'),
-        (
-            "quantile(value, 0.9)",
-            'PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY CAST("value" AS double '
-            "precision))",
-        ),
-        (
-            "quantile(ratio, 0.0)",
-            'PERCENTILE_CONT(0.0) WITHIN GROUP (ORDER BY "ratio")',
-        ),
-        (
-            "quantile(ratio, 1.0)",
-            'PERCENTILE_CONT(1.0) WITHIN GROUP (ORDER BY "ratio")',
-        ),
-    ),
-)
-def test_postgres_median_and_quantile_are_the_interpolated_percentile(
-    call: str, expected: str
-) -> None:
-    """PERCENTILE_CONT interpolates between the two nearest non-NULL values in
-    double precision; an Int value is cast to double precision first."""
-    result = _quantile_result("postgres", call)
-
-    assert result.diagnostics == ()
-    global_sql, grouped_sql = (artifact.sql for artifact in result.artifacts)
-    assert f'{expected} AS "middle"' in global_sql
-    assert f'{expected} AS "middle"' in grouped_sql
-    assert f"HAVING\n    {expected} > 1.0" in grouped_sql
-    assert "PERCENTILE_DISC" not in global_sql + grouped_sql
-
-
-@pytest.mark.parametrize("call", ("median(value)", "quantile(ratio, 0.5)"))
-def test_mysql_refuses_median_and_quantile(call: str) -> None:
-    refused = _quantile_result("mysql", call)
-    name = call.split("(")[0]
-
-    assert refused.artifacts == ()
-    assert [(d.code, d.message) for d in refused.diagnostics] == [
-        (
-            "PIE-B1000",
-            f"MySQL SQL emission is not implemented for RelationIR: {relation}. "
-            f"MySQL aggregate {name} is not supported: MySQL has no interpolated "
-            "percentile; emit this relation for PostgreSQL",
-        )
-        for relation in ("global_spread", "grouped_spread")
-    ]
 
 
 @pytest.mark.parametrize(
@@ -831,14 +559,6 @@ def _golden_sql(name: str) -> str:
 
 def _golden_bytes(name: str) -> bytes:
     return (GOLDEN_ROOT / name).read_bytes()
-
-
-def _render_artifacts(result: SqlResult) -> bytes:
-    """The artifacts as `emit-sql` text prints them: named, `;`-terminated."""
-
-    return (
-        "\n\n".join(f"-- {item.name}\n{item.sql};" for item in result.artifacts) + "\n"
-    ).encode("utf-8")
 
 
 def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:

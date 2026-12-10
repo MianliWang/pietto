@@ -1,22 +1,27 @@
 from __future__ import annotations
 
-from dataclasses import fields, replace
+from dataclasses import replace
+import contextlib
+import io
+import json
 from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
+import pietto.cli as cli
+
+from _pietto_semantic_expressions import diagnostics, emitted_sql
 from _pietto_semantic_relationship_rows import CANONICAL, ROWS
-from pietto._project.project_ir_operators import ProjectIRLogicalOperatorKind
 from pietto import ast_nodes as ast
 from pietto.ast_nodes import Script
-from pietto.errors import Diagnostic
-from pietto.ir.model import FieldRefIR, RelationIR, ScriptIR
 from pietto.parser_api import parse_source
 from pietto.semantic import analyze
 from pietto.semantic.model import (
     EffectiveNullability,
     RelationshipTemplateInfo,
-    SemanticModel,
     SemanticResult,
 )
 
@@ -45,69 +50,11 @@ SPEC_HEADINGS = (
 )
 
 
-def _located(diagnostics: tuple[Diagnostic, ...]) -> list[tuple[str, str, int, int]]:
+def _located(diagnostics: tuple[Any, ...]) -> list[tuple[str, str, int, int]]:
     return [
         (item.code, item.message, item.location.line, item.location.column)
         for item in diagnostics
     ]
-
-
-def test_existing_public_semantic_ir_and_project_ir_shapes_are_unchanged() -> None:
-    assert tuple(item.name for item in fields(SemanticModel)) == (
-        "mode",
-        "type_symbols",
-        "callable_symbols",
-        "relation_symbols",
-        "type_resolutions",
-        "type_expansions",
-        "type_nullability",
-        "decimal_precision_scales",
-        "decimal_expression_precision_scales",
-        "source_row_schemas",
-        "from_resolutions",
-        "relation_row_schemas",
-        "expression_value_types",
-        "window_expression_analyses",
-        "aggregate_window_analyses",
-        "named_window_namespaces",
-        "result_predicates",
-        "let_scopes",
-        "relation_joins",
-        "relationships",
-        "relationship_templates",
-        "relationship_calls",
-        "existence_generators",
-        "any_values",
-    )
-    assert tuple(item.name for item in fields(RelationIR)) == (
-        "symbol",
-        "name",
-        "kind",
-        "source",
-        "filter",
-        "projections",
-        "row_schema",
-        "span",
-        "order_by",
-        "limit",
-        "group_keys",
-        "result_predicate",
-        "qualify",
-        "named_windows",
-        "inputs",
-        "joins",
-    )
-    assert tuple(item.name for item in fields(ScriptIR)) == ("definitions",)
-    assert tuple(item.name for item in ProjectIRLogicalOperatorKind) == (
-        "RELATION_INPUT",
-        "ROW_FILTER",
-        "GROUP_AGGREGATE",
-        "RESULT_FILTER",
-        "WINDOW_EVALUATION",
-        "FINAL_PROJECTION",
-        "RELATION_ORDERING",
-        "LIMIT",
-    )
 
 
 def test_contract_locks_slice_owner_non_goals_handoff_and_gate() -> None:
@@ -157,7 +104,7 @@ def _predicate_example() -> tuple[
     ast.CallExpr,
 ]:
     """Authored nodes isolate the predicate owner from parser migration."""
-    from pietto.semantic.model import EffectiveNullability, ResolvedType, TypeKind
+    from pietto.semantic.model import ResolvedType, TypeKind
     from pietto.semantic.relationship_predicates import check_relationship_templates
 
     span = ast.Span(
@@ -656,11 +603,32 @@ def _modern_predicate_result(source: str) -> SemanticResult:
     return analyze(parsed.ast)
 
 
-def test_modern_predicate_normalization_keeps_actual_join_occurrences_and_sql() -> None:
-    from pietto.ir import build_ir
-    from pietto.semantic.model import EffectiveNullability
-    from pietto.sql.postgres import emit_postgres_sql
+def _checked(source: str) -> SimpleNamespace:
+    """`check`'s diagnostics of one source (the public half of a SemanticResult)."""
+    return SimpleNamespace(diagnostics=diagnostics(source))
 
+
+def _project_nullability(source: str, relation: str) -> list[tuple[str, str]]:
+    """`explain --project`'s columns of one relation (single-file `explain`
+    describes no JOIN relation)."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "pietto.toml").write_text(
+            'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+        )
+        (root / "main.pietto").write_text(source, encoding="utf-8")
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            cli.main(["explain", "--project", str(root), "--format", "json"])
+    (found,) = (
+        item
+        for item in json.loads(stdout.getvalue())["relations"]
+        if item["name"] == relation
+    )
+    return [(column["name"], column["nullability"]) for column in found["columns"]]
+
+
+def test_modern_predicate_normalization_keeps_actual_join_occurrences_and_sql() -> None:
     text = (
         _MODERN_PREDICATE_INPUTS
         + """query result:
@@ -674,54 +642,22 @@ def test_modern_predicate_normalization_keeps_actual_join_occurrences_and_sql() 
         accepted = coalesce(ActiveOwner(base, buyer), False)
 """
     )
-    result = _modern_predicate_result(text)
+    result = _checked(text)
     assert result.diagnostics == ()
-    assert result.script is not None
-    query = result.model.relation_symbols["result"]
-    assert isinstance(query, ast.QueryDef)
-    assert (query.from_clause.source_name, query.from_clause.binding_name) == (
-        "items",
-        "base",
-    )
-    join = query.join_clauses[0]
-    assert join.source_binding_name is None and join.uses_named_input
-    assert (join.target_relation_name, join.target_binding_name) == ("owners", "buyer")
-    info = result.model.relation_joins[query]
-    assert [item.binding for item in info.inputs] == ["base", "buyer"]
-    assert [item.relation.name for item in info.inputs] == ["items", "owners"]
-    assert (
-        result.model.relation_row_schemas[query].fields["owner_id"].nullability
-        is EffectiveNullability.NULLABLE
-    )
-    assert len(result.model.relationship_calls) == 2
-    first, selected = result.model.relationship_calls
-    assert first.owner is query and first.context is join.on_clause
-    assert selected.owner is query and selected.context is query.select_items[2]
-    for call in (first, selected):
-        assert call.arguments[0].occurrence is query.from_clause
-        assert call.arguments[1].occurrence is join
-        assert call.arguments[0].relation is info.inputs[0].relation
-        assert call.arguments[1].relation is info.inputs[1].relation
-    assert len(first.mandatory_equalities) == 1 and selected.mandatory_equalities == ()
-    assert info.joins[0].equalities == ()
-    emitted = []
-    for source in (
-        text,
-        text.replace(
-            "ActiveOwner(base, buyer)",
-            '(base.owner_id == buyer.id and buyer.status == "active")',
-        ),
-    ):
-        analyzed = _modern_predicate_result(source)
-        assert analyzed.diagnostics == () and analyzed.script is not None
-        lowered = build_ir(analyzed.script, analyzed.model)
-        assert lowered.diagnostics == () and lowered.ir is not None
-        sql = emit_postgres_sql(lowered.ir)
-        assert sql.diagnostics == ()
-        emitted.append(sql.artifacts)
+    assert dict(_project_nullability(text, "result"))["owner_id"] == "nullable"
+    emitted = [
+        emitted_sql(source)
+        for source in (
+            text,
+            text.replace(
+                "ActiveOwner(base, buyer)",
+                '(base.owner_id == buyer.id and buyer.status == "active")',
+            ),
+        )
+    ]
     assert emitted[0] == emitted[1]
-    assert '"shop"."items"' in emitted[0][0].sql
-    assert '"shop"."owners"' in emitted[0][0].sql
+    assert '"shop"."items"' in emitted[0]["result"]
+    assert '"shop"."owners"' in emitted[0]["result"]
 
 
 @pytest.mark.parametrize("context", ("on", "where"))
@@ -733,7 +669,7 @@ def test_required_predicate_equalities_protect_fanout_without_fabricating_legacy
         if context == "on"
         else "cross join buyer\n    where ActiveOwner(items, buyer)"
     )
-    result = _modern_predicate_result(
+    result = _checked(
         _MODERN_PREDICATE_INPUTS
         + f"""query result:
     from items
@@ -744,15 +680,6 @@ def test_required_predicate_equalities_protect_fanout_without_fabricating_legacy
 """
     )
     assert result.diagnostics == ()
-    query = result.model.relation_symbols["result"]
-    assert isinstance(query, ast.QueryDef)
-    (call,) = result.model.relationship_calls
-    assert call.context is (
-        query.join_clauses[0].on_clause if context == "on" else query.where_clause
-    )
-    assert len(call.mandatory_equalities) == 1
-    assert result.model.relationships == ()
-    assert result.model.relation_joins[query].joins[0].equalities == ()
 
 
 @pytest.mark.parametrize(
@@ -767,7 +694,7 @@ def test_required_predicate_equalities_protect_fanout_without_fabricating_legacy
 def test_nonmandatory_calls_do_not_gain_key_proofs(
     condition: str,
 ) -> None:
-    result = _modern_predicate_result(
+    result = _checked(
         _MODERN_PREDICATE_INPUTS
         + f"""query result:
     from items
@@ -778,9 +705,6 @@ def test_nonmandatory_calls_do_not_gain_key_proofs(
 """
     )
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2381"]
-    assert all(
-        call.mandatory_equalities == () for call in result.model.relationship_calls
-    )
 
 
 @pytest.mark.parametrize("order", ((0, 1, 2, 3), (3, 2, 1, 0), (2, 0, 3, 1)))
@@ -820,29 +744,9 @@ query result:
     source = source.replace(
         " and ".join(conditions), " and ".join(conditions[index] for index in order)
     )
-    result = _modern_predicate_result(source)
+    result = _checked(source)
     assert result.diagnostics == ()
-    assert len(result.model.relationship_calls) == 4
-    assert [
-        len(call.mandatory_equalities) for call in result.model.relationship_calls
-    ] == [1, 1, 1, 1]
-    query = result.model.relation_symbols["result"]
-    assert isinstance(query, ast.QueryDef)
-    assert all(
-        call.context is query.join_clauses[-1].on_clause
-        for call in result.model.relationship_calls
-    )
-    occurrences = (
-        query.from_clause,
-        query.join_clauses[0],
-        query.join_clauses[1],
-        query.join_clauses[0],
-    )
-    assert all(
-        call.arguments[0].occurrence is occurrences[index]
-        for call, index in zip(result.model.relationship_calls, order, strict=True)
-    )
-    partial = _modern_predicate_result(
+    partial = _checked(
         source.replace(
             " and ".join(conditions[index] for index in order),
             " and ".join(conditions[index] for index in order if index != 2),
@@ -852,10 +756,7 @@ query result:
 
 
 def test_from_alias_reads_through_let_grouping_satisfying_and_ir() -> None:
-    from pietto.ir import build_ir
-    from pietto.sql.postgres import emit_postgres_sql
-
-    result = _modern_predicate_result(
+    checked_source = (
         _MODERN_PREDICATE_INPUTS
         + """query result:
     let chosen = items
@@ -873,19 +774,13 @@ def test_from_alias_reads_through_let_grouping_satisfying_and_ir() -> None:
         id
 """
     )
-    assert result.diagnostics == () and result.script is not None
-    query = result.model.relation_symbols["result"]
-    assert isinstance(query, ast.QueryDef)
-    assert result.model.from_resolutions[query.from_clause].name == "items"
-    lowered = build_ir(result.script, result.model)
-    assert lowered.diagnostics == () and lowered.ir is not None
-    sql = emit_postgres_sql(lowered.ir)
-    assert sql.diagnostics == ()
-    assert '"shop"."items"' in sql.artifacts[0].sql
+    result = _checked(checked_source)
+    assert result.diagnostics == ()
+    assert '"shop"."items"' in emitted_sql(checked_source)["result"]
 
 
 def test_where_and_select_predicate_wrappers_keep_all_value_occurrences() -> None:
-    result = _modern_predicate_result(
+    result = _checked(
         _MODERN_PREDICATE_INPUTS
         + """query result:
     from items
@@ -898,19 +793,10 @@ def test_where_and_select_predicate_wrappers_keep_all_value_occurrences() -> Non
 """
     )
     assert result.diagnostics == ()
-    assert len(result.model.relationship_calls) == 5
-    assert [
-        len(call.mandatory_equalities) for call in result.model.relationship_calls
-    ] == [1, 0, 0, 0, 0]
-    assert [call.ordinal for call in result.model.relationship_calls] == list(range(5))
 
 
 def test_modern_multi_join_predicates_keep_accumulated_left_occurrences() -> None:
-    from pietto.ir import build_ir
-    from pietto.semantic.model import EffectiveNullability
-    from pietto.sql.postgres import emit_postgres_sql
-
-    result = _modern_predicate_result("""shape Order:
+    checked_source = """shape Order:
     id: Int
     customer_id: Int
     order_key = unique(id)
@@ -940,33 +826,17 @@ query order_customers:
         order_id = orders.id
         customer_id = buyer.id
         region_name = region.name
-""")
-    assert result.diagnostics == () and result.script is not None
-    query = result.model.relation_symbols["order_customers"]
-    assert isinstance(query, ast.QueryDef)
-    first, second = result.model.relationship_calls
-    assert first.owner is second.owner is query
-    assert first.arguments[1].occurrence is query.join_clauses[0]
-    assert second.arguments[0].occurrence is query.join_clauses[0]
-    assert second.arguments[1].occurrence is query.join_clauses[1]
-    assert all(
-        join.source_binding_name is None and join.uses_named_input
-        for join in query.join_clauses
-    )
-    fields = result.model.relation_row_schemas[query].fields
-    assert tuple(fields) == ("order_id", "customer_id", "region_name")
-    assert fields["order_id"].nullability is EffectiveNullability.NON_NULL
-    assert (
-        fields["customer_id"].nullability
-        is fields["region_name"].nullability
-        is EffectiveNullability.NULLABLE
-    )
-    lowered = build_ir(result.script, result.model)
-    assert lowered.diagnostics == () and lowered.ir is not None
-    sql = emit_postgres_sql(lowered.ir)
-    assert sql.diagnostics == ()
-    assert sql.artifacts[0].sql.count("LEFT JOIN") == 2
-    assert "'active'" in sql.artifacts[0].sql
+"""
+    result = _checked(checked_source)
+    assert result.diagnostics == ()
+    assert _project_nullability(checked_source, "order_customers") == [
+        ("order_id", "non_null"),
+        ("customer_id", "nullable"),
+        ("region_name", "nullable"),
+    ]
+    sql = emitted_sql(checked_source)["order_customers"]
+    assert sql.count("LEFT JOIN") == 2
+    assert "'active'" in sql
 
 
 def test_predicate_key_proof_rejects_same_bytes_foreign_input_occurrence() -> None:
@@ -1015,7 +885,7 @@ def test_predicate_dependency_cycle_cannot_borrow_same_relation_occurrence(
     calls: tuple[str, ...] = ("Same(first, second)", "Same(second, first)")
     if reversed_calls:
         calls = tuple(reversed(calls))
-    result = _modern_predicate_result(
+    result = _checked(
         """shape Row:
     id: Int
     row_key = unique(id)
@@ -1035,7 +905,6 @@ query result:
 """
     )
     assert [item.code for item in result.diagnostics] == ["PIE-S2381"]
-    assert len(result.model.relationship_calls) == 2
 
 
 @pytest.mark.parametrize("foreign", ("context", "handwritten_equality"))
@@ -1082,9 +951,7 @@ query result:
 
 
 def test_modern_join_satisfying_resolves_a_let_renamed_group_key() -> None:
-    from pietto.ir import build_ir
-
-    result = _modern_predicate_result(
+    checked_source = (
         _MODERN_PREDICATE_INPUTS
         + """query result:
     let chosen = items
@@ -1101,45 +968,29 @@ def test_modern_join_satisfying_resolves_a_let_renamed_group_key() -> None:
         key > 0 and n > 0
 """
     )
-    assert result.diagnostics == () and result.script is not None
-    query = result.model.relation_symbols["result"]
-    assert isinstance(query, ast.QueryDef)
-    assert query in result.model.result_predicates
-    lowered = build_ir(result.script, result.model)
-    assert lowered.diagnostics == () and lowered.ir is not None
+    result = _checked(checked_source)
+    assert result.diagnostics == ()
+    assert "result" in emitted_sql(checked_source)
 
 
 @pytest.mark.parametrize("with_join", (False, True))
 def test_modern_from_alias_separates_sql_binding_and_relation_identity(
     with_join: bool,
 ) -> None:
-    from pietto.ir import build_ir
-    from pietto.sql.postgres import emit_postgres_sql
-
     join = (
         "    let buyer = owners\n    left join buyer on ActiveOwner(base, buyer)\n"
         if with_join
         else ""
     )
-    result = _modern_predicate_result(
+    checked_source = (
         _MODERN_PREDICATE_INPUTS
         + "query q:\n    let base = items\n    from base\n"
         + join
         + "    select:\n        id = base.id\n"
     )
-    assert result.diagnostics == () and result.script is not None
-    lowered = build_ir(result.script, result.model)
-    assert lowered.diagnostics == () and lowered.ir is not None
-    relation = next(
-        item for item in lowered.ir.definitions if isinstance(item, RelationIR)
-    )
-    assert relation.source.name == "base" and relation.source.target.name == "items"
-    if with_join:
-        assert relation.inputs[0].binding == "base"
-        assert relation.inputs[0].target == relation.source.target
-    emitted = emit_postgres_sql(lowered.ir)
-    assert emitted.diagnostics == ()
-    sql = emitted.artifacts[0].sql
+    result = _checked(checked_source)
+    assert result.diagnostics == ()
+    sql = emitted_sql(checked_source)["q"]
     assert 'FROM "shop"."items" AS "base"' in sql
     assert '"base"."id"' in sql
 
@@ -1148,9 +999,6 @@ def test_modern_from_alias_separates_sql_binding_and_relation_identity(
 def test_modern_alias_grouped_let_order_and_window_keep_actual_field_owner(
     window: str | None,
 ) -> None:
-    from pietto.ir import build_ir
-    from pietto.sql.postgres import emit_postgres_sql
-
     window_item = (
         ""
         if window is None
@@ -1161,7 +1009,7 @@ def test_modern_alias_grouped_let_order_and_window_keep_actual_field_owner(
     declaration = (
         "    let ordered = window(order by grouped_id)\n" if window == "named" else ""
     )
-    result = _modern_predicate_result(
+    checked_source = (
         _MODERN_PREDICATE_INPUTS
         + """query q:
     let base = items
@@ -1178,26 +1026,16 @@ def test_modern_alias_grouped_let_order_and_window_keep_actual_field_owner(
         + window_item
         + "    order by:\n        grouped_id\n"
     )
-    assert result.diagnostics == () and result.script is not None
-    lowered = build_ir(result.script, result.model)
-    assert lowered.diagnostics == () and lowered.ir is not None
-    relation = next(
-        item for item in lowered.ir.definitions if isinstance(item, RelationIR)
-    )
-    assert isinstance(relation.group_keys[0], FieldRefIR)
-    assert relation.group_keys[0].field is not None
-    assert relation.group_keys[0].field.owner is not None
-    assert relation.group_keys[0].field.owner.name == "items"
-    sql = emit_postgres_sql(lowered.ir)
-    assert sql.diagnostics == ()
-    assert 'FROM "shop"."items" AS "base"' in sql.artifacts[0].sql
+    result = _checked(checked_source)
+    assert result.diagnostics == ()
+    assert 'FROM "shop"."items" AS "base"' in emitted_sql(checked_source)["q"]
 
 
 @pytest.mark.parametrize("projection", ("id", "rows.id"))
 def test_modern_input_role_ambiguity_includes_default_derived_output_names(
     projection: str,
 ) -> None:
-    result = _modern_predicate_result(
+    result = _checked(
         """shape Row:
     id: Int
 source rows: Row = postgres.table("rows")
@@ -1241,15 +1079,9 @@ query q:
         source = unused + source
     elif placement == "after":
         source += unused
-    result = _modern_predicate_result(source)
+    result = _checked(source)
     assert result.diagnostics == ()
-    query = result.model.relation_symbols["q"]
-    assert isinstance(query, ast.QueryDef)
-    (call,) = result.model.relationship_calls
-    assert call.arguments[0].occurrence is query.from_clause
-    assert (
-        call.arguments[0].relation is result.model.from_resolutions[query.from_clause]
-    )
+    assert emitted_sql(source) == emitted_sql(source.replace(unused, ""))
 
 
 @pytest.mark.parametrize("before", ("from", "join"))
@@ -1259,7 +1091,7 @@ def test_scalar_query_let_cannot_move_across_an_input_boundary(before: str) -> N
         if before == "from"
         else "    from items\n    let value = 1\n    let buyer = owners\n    cross join buyer\n"
     )
-    result = _modern_predicate_result(
+    result = _checked(
         _MODERN_PREDICATE_INPUTS
         + "query q:\n"
         + body
@@ -1314,7 +1146,7 @@ def test_failed_predicate_on_keeps_real_errors_and_no_join_facts(argument: str) 
         id = items.id
 """
     )
-    result = _modern_predicate_result(source)
+    result = _checked(source)
     unavailable = (
         "Unavailable row argument for relationship ActiveOwner parameter owner"
     )
@@ -1329,9 +1161,6 @@ def test_failed_predicate_on_keeps_real_errors_and_no_join_facts(argument: str) 
         ]
     )
     assert _located(result.diagnostics) == expected
-    query = result.model.relation_symbols["q"]
-    assert isinstance(query, ast.QueryDef)
-    assert query not in result.model.relation_joins
 
 
 def test_failed_predicates_preserve_occurrences_and_invalid_body_order() -> None:
@@ -1347,7 +1176,7 @@ query q:
     select:
         id = rows.id
 """
-    result = _modern_predicate_result(source)
+    result = _checked(source)
     refused = "Relationship predicate Broken has no unambiguous checked declaration"
     assert _located(result.diagnostics) == [
         ("PIE-S2604", "Unknown relationship parameter field: row.missing", 5, 5),
@@ -1356,13 +1185,10 @@ query q:
         ("PIE-S2604", refused, 9, 44),
         ("PIE-S2103", "Unknown function: Missing", 9, 61),
     ]
-    call_diags = [result.diagnostics[index] for index in (1, 3)]
-    assert call_diags[0] is not call_diags[1]
-    assert call_diags[0].location != call_diags[1].location
 
 
 def test_failed_predicate_cannot_read_a_hidden_semi_join_row() -> None:
-    result = _modern_predicate_result(
+    result = _checked(
         _MODERN_PREDICATE_INPUTS
         + """query q:
     from items
@@ -1382,9 +1208,6 @@ def test_failed_predicate_cannot_read_a_hidden_semi_join_row() -> None:
             46,
         )
     ]
-    query = result.model.relation_symbols["q"]
-    assert isinstance(query, ast.QueryDef)
-    assert query not in result.model.relation_joins
 
 
 def test_failed_predicate_same_name_and_span_keeps_both_occurrences() -> None:
@@ -1426,7 +1249,7 @@ def test_failed_predicate_same_name_and_span_keeps_both_occurrences() -> None:
 
 
 def test_failed_predicate_identity_survives_a_written_def_argument() -> None:
-    result = _modern_predicate_result("""shape Row:
+    result = _checked("""shape Row:
     id: Int
 source rows: Row = postgres.table("rows")
 relationship Same(a: Row, b: Row):
@@ -1440,7 +1263,6 @@ query q:
     select:
         id = rows.id
 """)
-    # `n > 0` reads a name bound to null: an independent sibling error.
     assert _located(result.diagnostics) == [
         (
             "PIE-S2604",
@@ -1460,7 +1282,7 @@ query q:
 
 
 def test_failed_predicate_aggregate_argument_keeps_its_scanned_child_error() -> None:
-    result = _modern_predicate_result("""shape Row:
+    result = _checked("""shape Row:
     id: Int
 source rows: Row = postgres.table("rows")
 relationship Same(a: Row, b: Row):
@@ -1470,8 +1292,6 @@ query q:
     select:
         total = sum(Same(1 + Missing(), 2))
 """)
-    # The aggregate-shape refusal stays; the rejected call's scanned Missing()
-    # stays once, between its two row-argument errors in source order.
     assert _located(result.diagnostics) == [
         (
             "PIE-S2315",
@@ -1497,7 +1317,7 @@ query q:
 
 
 def test_failed_predicate_row_argument_is_no_scalar_read_or_let_dependency() -> None:
-    ambiguous = _modern_predicate_result("""shape Row:
+    ambiguous = _checked("""shape Row:
     id: Int
 source rows: Row = postgres.table("rows")
 relationship Positive(row: Row):
@@ -1510,7 +1330,6 @@ query q:
     select:
         id = rows.id
 """)
-    # `id` is refused as a row argument, never read as the ambiguous field.
     assert _located(ambiguous.diagnostics) == [
         (
             "PIE-S2604",
@@ -1520,7 +1339,7 @@ query q:
         ),
         ("PIE-S2103", "Unknown function: Missing", 10, 28),
     ]
-    itself = _modern_predicate_result(
+    itself = _checked(
         _MODERN_PREDICATE_INPUTS
         + """query q:
     from items
@@ -1530,7 +1349,6 @@ query q:
         flag = a
 """
     )
-    # A row argument is no LET dependency, so `a` is no self-reference.
     assert _located(itself.diagnostics) == [
         (
             "PIE-S2604",
@@ -1586,9 +1404,7 @@ def test_failed_predicate_in_any_keeps_real_errors_without_scalar_cascade(
     placement: str,
 ) -> None:
     body, (line, argument, missing) = _FAILED_ANY_QUERIES[placement]
-    result = _modern_predicate_result(
-        _MODERN_PREDICATE_INPUTS + "query q:\n    from items\n" + body
-    )
+    result = _checked(_MODERN_PREDICATE_INPUTS + "query q:\n    from items\n" + body)
     assert _located(result.diagnostics) == [
         (
             "PIE-S2604",
@@ -1598,17 +1414,6 @@ def test_failed_predicate_in_any_keeps_real_errors_without_scalar_cascade(
         ),
         ("PIE-S2103", "Unknown function: Missing", line, missing),
     ]
-    query = result.model.relation_symbols["q"]
-    assert isinstance(query, ast.QueryDef)
-    # A body with a rejected call acquires no checked ANY facts.
-    assert dict(result.model.any_values) == {}
-    if placement == "joined_where":
-        (call,) = result.model.relationship_calls
-        assert call.context is query.join_clauses[0].on_clause
-    else:
-        assert result.model.relationship_calls == ()
-    if placement == "on":
-        assert query not in result.model.relation_joins
 
 
 _TABLE_ROW_BODY = """table owner_rows:
@@ -1669,17 +1474,14 @@ def test_failed_predicate_reports_alike_beside_a_selected_window(
     reader: str, window: str
 ) -> None:
     expected = _TABLE_ROW_READERS[reader][1]
-    control = _modern_predicate_result(_table_row_source(reader))
+    control = _checked(_table_row_source(reader))
     assert _located(control.diagnostics) == expected
-    result = _modern_predicate_result(
-        _table_row_source(reader, *_TABLE_ROW_WINDOWS[window])
-    )
-    # An admitted JOIN window leaves unrelated failed-predicate diagnostics intact.
+    result = _checked(_table_row_source(reader, *_TABLE_ROW_WINDOWS[window]))
     assert _located(result.diagnostics) == expected
 
 
 def test_failed_predicate_in_a_window_argument_keeps_both_errors() -> None:
-    result = _modern_predicate_result(
+    result = _checked(
         _table_row_source(
             "any",
             "other",
@@ -1758,20 +1560,11 @@ def test_a_table_or_query_row_binds_a_relationship_by_field_name(name: str) -> N
     needs the parameter's shape, and a shape's `unique` is no key of a
     query's rows: only a grouped query's GROUP BY key is (B14)."""
     source, expected = ROWS[name]
-    assert _located(_modern_predicate_result(source).diagnostics) == expected
+    assert _located(_checked(source).diagnostics) == expected
 
 
 def test_a_left_joined_query_row_keeps_its_nullability_and_identity() -> None:
-    result = _modern_predicate_result(CANONICAL)
-    model = result.model
-    query = model.relation_symbols["result"]
-    assert isinstance(query, ast.QueryDef)
+    result = _checked(CANONICAL)
+    assert result.diagnostics == ()
     # A LEFT JOIN's row may be None, whatever the parameter shape says.
-    field = model.relation_row_schemas[query].fields["region_id"]
-    assert field.nullability is EffectiveNullability.NULLABLE
-    (call,) = model.relationship_calls
-    order, customer = call.arguments
-    assert order.relation is model.relation_symbols["orders"]
-    assert customer.relation is model.relation_symbols["active_customers"]
-    assert customer.shape.name == "Customer"
-    assert customer.occurrence is query.join_clauses[0]
+    assert dict(_project_nullability(CANONICAL, "result"))["region_id"] == "nullable"

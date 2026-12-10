@@ -3,23 +3,15 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
-
 import pytest
 
-from _pietto_semantic_constants import CONSTANTS, FIRST, QUERY, SHAPE, parsed
-from pietto.ast_nodes import LiteralExpr
-from pietto.errors import Severity
-from pietto.ir import build_ir
-from pietto.ir.model import RelationIR
-from pietto.semantic import analyze
-from pietto.semantic.constants import override_constants
-from pietto.semantic.inline_functions import _tree_nodes
+from _pietto_semantic_constants import CONSTANTS, FIRST, QUERY, SHAPE
+from _pietto_semantic_public import check, relation, run, sql
 
 
 def _errors(source: str) -> list[tuple[str, int, int, str]]:
-    result = analyze(parsed(SHAPE.format(dialect="postgres") + source))
-    assert {item.severity for item in result.diagnostics} <= {Severity.ERROR}
+    diagnostics = check(SHAPE.format(dialect="postgres") + source)
+    assert {item.severity for item in diagnostics} <= {"error"}
     return [
         (
             item.code,
@@ -27,36 +19,26 @@ def _errors(source: str) -> list[tuple[str, int, int, str]]:
             item.location.column,
             item.message,
         )
-        for item in result.diagnostics
+        for item in diagnostics
     ]
 
 
 def test_a_date_or_timestamp_read_is_typed_as_declared() -> None:
     source = SHAPE.format(dialect="postgres") + CONSTANTS + QUERY
-    result = analyze(parsed(source))
-    assert result.script is not None and result.script.constants == ()
-    assert {
-        node.value
-        for node in _tree_nodes(result.script)
-        if type(node) is LiteralExpr and isinstance(node.value, date)
-    } == {date(2024, 1, 31), datetime(2024, 1, 31, 8, 30, 0, 250000)}
-    lowered = build_ir(result.script, result.model)
-    assert lowered.ir is not None
-    (query,) = (
-        item
-        for item in lowered.ir.definitions
-        if isinstance(item, RelationIR) and item.name == "q"
-    )
     types = {
-        item.name: item.type_ref.canonical_name
-        for item in query.projections
-        if item.type_ref is not None
+        item["name"]: item["type"]["canonical_name"]
+        for item in relation(source, "q")["projections"]
     }
+    (text,) = sql(source).values()
+
     assert (types["as_of"], types["stamped"], types["same_day"]) == (
         "Date",
         "Timestamp",
         "Bool",
     )
+    # Each read is the one civil date or timestamp literal declared.
+    assert "DATE '2024-01-31' AS \"as_of\"" in text
+    assert "TIMESTAMP '2024-01-31 08:30:00.250000' AS \"stamped\"" in text
 
 
 @pytest.mark.parametrize(
@@ -98,12 +80,7 @@ def test_a_date_or_timestamp_read_is_typed_as_declared() -> None:
 def test_a_set_value_is_one_literal_of_a_declared_constant(
     setting: tuple[str, str], message: str
 ) -> None:
-    script = parsed(SHAPE.format(dialect="postgres") + CONSTANTS + QUERY)
-
-    with pytest.raises(ValueError) as raised:
-        override_constants(script, (setting,))
-
-    assert str(raised.value) == message
+    assert _set(setting) == (2, [message])
 
 
 @pytest.mark.parametrize(
@@ -161,12 +138,24 @@ def test_an_int_constant_or_set_value_is_signed_64_bit(
         "        id\n        v = n\n"
     )
     assert [code for code, *_ in errors] == ([] if accepted else ["PIE-S2391"])
-    script = parsed(SHAPE.format(dialect="postgres") + CONSTANTS + QUERY)
+    code, messages = _set(("limit_n", value))
     if accepted:
-        override_constants(script, (("limit_n", value),))
+        # The value is set; a negative `limit` is then the query's own error.
+        assert (code in (0, 1), messages) == (True, [])
     else:
-        with pytest.raises(ValueError, match="^--set limit_n: constant limit_n"):
-            override_constants(script, (("limit_n", value),))
+        assert code == 2
+        assert messages[0].startswith("--set limit_n: constant limit_n")
+
+
+def _set(setting: tuple[str, str]) -> tuple[int, list[str]]:
+    """``check --set NAME=VALUE`` of the constants file: exit code and usage errors."""
+    code, document = run(
+        "check",
+        SHAPE.format(dialect="postgres") + CONSTANTS + QUERY,
+        "--set",
+        "=".join(setting),
+    )
+    return code, [error["message"] for error in document["cli_errors"]]
 
 
 TYPE_ERROR = (

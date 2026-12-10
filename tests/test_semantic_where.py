@@ -1,19 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from copy import deepcopy
-from dataclasses import fields, is_dataclass
+from pathlib import Path
 
 import pytest
-from antlr4 import ParserRuleContext
-from antlr4.Token import Token
 
-from pietto.ast_nodes import Expression, QueryDef, Script, TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import CheckMode, SemanticResult, ValueTypeKind, analyze
-
-from _pietto_semantic_expressions import expression_facts
+import _pietto_cli_public as cli
 
 SOURCE = (
     "shape Row:\n"
@@ -22,181 +13,99 @@ SOURCE = (
     "    optional_text: Text | None\n"
     'source rows: Row = postgres.table("rows")\n'
 )
-
-
-@pytest.mark.parametrize("operator", ["is None", "is not None"])
-def test_is_null_where_expression_is_bool(operator: str) -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table filtered:\n"
-            "    from rows\n"
-            f"    where optional_text {operator}\n"
-            "    select:\n"
-            "        text\n"
-        )
-    )
-    expression = _table_where_expression(result)
-
-    assert result.diagnostics == ()
-    assert result.model.expression_value_types[expression].resolved_type.name == "Bool"
-
-
-def test_simple_comparison_where_expression_is_bool() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table filtered:\n"
-            "    from rows\n"
-            "    where count >= 1\n"
-            "    select:\n"
-            "        text\n"
-        )
-    )
-    expression = _table_where_expression(result)
-
-    assert result.diagnostics == ()
-    assert result.model.expression_value_types[expression].resolved_type.name == "Bool"
-
-
-@pytest.mark.parametrize(
-    ("field_name", "type_name"), [("text", "Text"), ("count", "Int")]
-)
-def test_known_non_bool_table_where_reports_pie_s2202(
-    field_name: str,
-    type_name: str,
-) -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table filtered:\n"
-            "    from rows\n"
-            f"    where {field_name}\n"
-            "    select:\n"
-            "        text\n"
-        )
-    )
-    expression = _table_where_expression(result)
-
-    assert [
-        (diagnostic.code, diagnostic.severity, diagnostic.message)
-        for diagnostic in result.diagnostics
-    ] == [
-        (
-            "PIE-S2202",
-            Severity.ERROR,
-            "Expected Bool expression in where clause",
-        )
-    ]
-    assert (
-        result.model.expression_value_types[expression].resolved_type.name == type_name
-    )
-
-
-def test_non_bool_where_diagnostic_uses_expression_span() -> None:
-    script = _parse(
-        SOURCE + "table filtered:\n"
-        "    from rows\n"
-        "    where text\n"
-        "    select:\n"
-        "        text\n",
-        path="where.pietto",
-    )
-    result = analyze(script)
-    expression = _table_where_expression(result)
-    diagnostic = result.diagnostics[0]
-
-    assert diagnostic.code == "PIE-S2202"
-    assert diagnostic.location.path == expression.span.path == "where.pietto"
-    assert (
-        diagnostic.location.line,
-        diagnostic.location.column,
-        diagnostic.location.end_line,
-        diagnostic.location.end_column,
-    ) == (
-        expression.span.line,
-        expression.span.column,
-        expression.span.end_line,
-        expression.span.end_column,
-    )
-
-
-def test_unknown_field_suppresses_bool_cascade() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table filtered:\n"
-            "    from rows\n"
-            "    where missing\n"
-            "    select:\n"
-            "        text\n"
-        )
-    )
-    expression = _table_where_expression(result)
-
-    assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2102"]
-    assert result.model.expression_value_types[expression].kind is ValueTypeKind.UNKNOWN
-
-
-def test_unknown_input_schema_suppresses_field_and_bool_diagnostics() -> None:
-    result = analyze(
-        _parse(
-            'source raw = postgres.table("raw")\n'
-            "table filtered:\n"
-            "    from raw\n"
-            "    where missing\n"
-            "    select:\n"
-            "        missing\n"
-        ),
-        mode_override=CheckMode.LOOSE,
-    )
-    expression = _table_where_expression(result)
-
-    assert result.diagnostics == ()
-    assert result.model.expression_value_types[expression].kind is ValueTypeKind.UNKNOWN
-
-
-def test_known_non_bool_query_where_reports_pie_s2202() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "query filtered:\n"
-            "    from rows\n"
-            "    where text\n"
-            "    select:\n"
-            "        text\n"
-        )
-    )
-    expression = _query_where_expression(result)
-
-    assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2202"]
-    assert result.model.expression_value_types[expression].resolved_type.name == "Text"
-
-
-def test_unknown_function_suppresses_bool_diagnostic() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table filtered:\n"
-            "    from rows\n"
-            "    where unknown_call(text)\n"
-            "    select:\n"
-            "        text\n"
-        )
-    )
-    expression = _table_where_expression(result)
-
-    assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2103"]
-    assert result.model.expression_value_types[expression].kind is ValueTypeKind.UNKNOWN
-
-
-def _errors(source: str) -> list[tuple[str, int, int, str]]:
-    return [
-        (d.code, d.location.line, d.location.column, d.message)
-        for d in analyze(_parse(source, path="m.pietto")).diagnostics
-    ]
-
-
 EXPECTED_BOOL = "Expected Bool expression in where clause"
 
 
-def test_a_built_in_call_over_an_unknown_row_is_a_condition_of_its_result_type() -> (
-    None
-):
+def _diagnostics(tmp_path: Path, source: str, *options: str) -> list[dict]:
+    return cli.check(tmp_path, source, *options).json["diagnostics"]
+
+
+def _errors(tmp_path: Path, source: str) -> list[tuple[str, int, int, str]]:
+    return [
+        (d["code"], d["location"]["line"], d["location"]["column"], d["message"])
+        for d in _diagnostics(tmp_path, source)
+    ]
+
+
+def _filtered(where: str, kind: str = "table") -> str:
+    return (
+        SOURCE + f"{kind} filtered:\n"
+        "    from rows\n"
+        f"    where {where}\n"
+        "    select:\n"
+        "        text\n"
+    )
+
+
+@pytest.mark.parametrize("operator", ["is None", "is not None"])
+def test_is_null_where_expression_is_bool(tmp_path: Path, operator: str) -> None:
+    assert _diagnostics(tmp_path, _filtered(f"optional_text {operator}")) == []
+
+
+def test_simple_comparison_where_expression_is_bool(tmp_path: Path) -> None:
+    assert _diagnostics(tmp_path, _filtered("count >= 1")) == []
+
+
+@pytest.mark.parametrize("field_name", ["text", "count"])
+def test_known_non_bool_table_where_reports_pie_s2202(
+    tmp_path: Path, field_name: str
+) -> None:
+    diagnostics = _diagnostics(tmp_path, _filtered(field_name))
+
+    assert [(d["code"], d["severity"], d["message"]) for d in diagnostics] == [
+        ("PIE-S2202", "error", EXPECTED_BOOL)
+    ]
+
+
+def test_non_bool_where_diagnostic_uses_expression_span(tmp_path: Path) -> None:
+    (diagnostic,) = _diagnostics(tmp_path, _filtered("text"))
+
+    assert diagnostic["code"] == "PIE-S2202"
+    assert diagnostic["location"] == {
+        "path": "main.pietto",
+        "line": 8,
+        "column": 11,
+        "end_line": 8,
+        "end_column": 15,
+    }
+
+
+def test_unknown_field_suppresses_bool_cascade(tmp_path: Path) -> None:
+    diagnostics = _diagnostics(tmp_path, _filtered("missing"))
+
+    assert [d["code"] for d in diagnostics] == ["PIE-S2102"]
+
+
+def test_unknown_input_schema_suppresses_field_and_bool_diagnostics(
+    tmp_path: Path,
+) -> None:
+    source = (
+        'source raw = postgres.table("raw")\n'
+        "table filtered:\n"
+        "    from raw\n"
+        "    where missing\n"
+        "    select:\n"
+        "        missing\n"
+    )
+
+    assert _diagnostics(tmp_path, source, "--check-mode", "loose") == []
+
+
+def test_known_non_bool_query_where_reports_pie_s2202(tmp_path: Path) -> None:
+    diagnostics = _diagnostics(tmp_path, _filtered("text", kind="query"))
+
+    assert [d["code"] for d in diagnostics] == ["PIE-S2202"]
+
+
+def test_unknown_function_suppresses_bool_diagnostic(tmp_path: Path) -> None:
+    diagnostics = _diagnostics(tmp_path, _filtered("unknown_call(text)"))
+
+    assert [d["code"] for d in diagnostics] == ["PIE-S2103"]
+
+
+def test_a_built_in_call_over_an_unknown_row_is_a_condition_of_its_result_type(
+    tmp_path: Path,
+) -> None:
     """Over a source without a shape a built-in call whose signature fixes its
     result type has that type to a condition whatever its arguments are, also
     as a `let:` value: `where len(t)` and `where lower(t)` are PIE-S2202, as
@@ -219,7 +128,7 @@ def test_a_built_in_call_over_an_unknown_row_is_a_condition_of_its_result_type()
         "        contains(t, 'x')\n        matches(t, 'y')\n    select:\n        id\n"
     )
 
-    assert _errors(source) == [
+    assert _errors(tmp_path, source) == [
         ("PIE-S2303", 1, 1, "Source raw has no bound shape; row schema is unknown"),
         ("PIE-S2202", 4, 11, EXPECTED_BOOL),
         ("PIE-S2202", 9, 11, EXPECTED_BOOL),
@@ -245,7 +154,9 @@ def test_a_built_in_call_over_an_unknown_row_is_a_condition_of_its_result_type()
     ]
 
 
-def test_a_built_in_call_of_null_values_is_a_condition_of_its_result_type() -> None:
+def test_a_built_in_call_of_null_values_is_a_condition_of_its_result_type(
+    tmp_path: Path,
+) -> None:
     """A built-in call is a condition of its result type also where an
     always-null argument leaves its type unknown, written by hand or through
     a `let:` name (before: accepted). An error of its own explains an unknown
@@ -261,7 +172,7 @@ def test_a_built_in_call_of_null_values_is_a_condition_of_its_result_type() -> N
         "    select:\n        text\n"
     )
 
-    assert _errors(source) == [
+    assert _errors(tmp_path, source) == [
         ("PIE-S2202", 8, 11, EXPECTED_BOOL),
         ("PIE-S2202", 15, 11, EXPECTED_BOOL),
         ("PIE-S2102", 20, 15, "Unknown field: missing"),
@@ -276,7 +187,9 @@ def test_a_built_in_call_of_null_values_is_a_condition_of_its_result_type() -> N
     ]
 
 
-def test_a_built_in_call_over_an_unknown_row_has_its_result_type_everywhere() -> None:
+def test_a_built_in_call_over_an_unknown_row_has_its_result_type_everywhere(
+    tmp_path: Path,
+) -> None:
     """Over a source without a shape a built-in call whose signature fixes its
     result type has that type wherever it is read, and each of its arguments
     of known type is checked. Before, the call was of unknown type outside a
@@ -309,10 +222,13 @@ def test_a_built_in_call_over_an_unknown_row_has_its_result_type_everywhere() ->
         "table d:\n    from raw\n    let j = lower(k)\n    let k = t\n"
         "    select:\n        p = j + 1\n"
     )
+    # The `+` message of a Text + Int.
+    plus = (
+        "Invalid operands for operator +: expected numeric operands; "
+        "use `concat(...)` with `Text(n)` to join Text values"
+    )
 
-    # The operator matrix owns the `+` message: here the one of a Text + Int.
-    ((_, plus),) = expression_facts("status + amount")[1]
-    assert _errors(source) == [
+    assert _errors(tmp_path, source) == [
         ("PIE-S2303", 1, 1, "Source raw has no bound shape; row schema is unknown"),
         ("PIE-S2202", 4, 11, EXPECTED_BOOL),
         ("PIE-S2105", 10, 13, plus),
@@ -354,81 +270,3 @@ def test_a_built_in_call_over_an_unknown_row_has_its_result_type_everywhere() ->
         ),
         ("PIE-S2330", 30, 19, "Let binding cannot reference a later binding: k"),
     ]
-
-
-def test_where_validation_does_not_mutate_input_ast() -> None:
-    script = _parse(
-        SOURCE + "table filtered:\n"
-        "    from rows\n"
-        "    where text\n"
-        "    select:\n"
-        "        text\n"
-    )
-    original = deepcopy(script)
-
-    analyze(script)
-
-    assert script == original
-
-
-def test_where_semantic_results_do_not_expose_antlr_nodes() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "query filtered:\n"
-            "    from rows\n"
-            "    where text\n"
-            "    select:\n"
-            "        text\n"
-        )
-    )
-
-    _assert_no_antlr_nodes(result)
-
-
-def _parse(source: str, *, path: str | None = None) -> Script:
-    result = parse_source(source, path=path)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _table(result: SemanticResult) -> TableDef:
-    definition = result.model.relation_symbols["filtered"]
-    assert isinstance(definition, TableDef)
-    assert definition.where_clause is not None
-    return definition
-
-
-def _query(result: SemanticResult) -> QueryDef:
-    definition = result.model.relation_symbols["filtered"]
-    assert isinstance(definition, QueryDef)
-    assert definition.where_clause is not None
-    return definition
-
-
-def _table_where_expression(result: SemanticResult) -> Expression:
-    table = _table(result)
-    assert table.where_clause is not None
-    return table.where_clause.expression
-
-
-def _query_where_expression(result: SemanticResult) -> Expression:
-    query = _query(result)
-    assert query.where_clause is not None
-    return query.where_clause.expression
-
-
-def _assert_no_antlr_nodes(value: object) -> None:
-    assert not isinstance(value, ParserRuleContext)
-    assert not isinstance(value, Token)
-    assert not type(value).__module__.startswith("pietto.generated")
-    if is_dataclass(value):
-        for field in fields(value):
-            _assert_no_antlr_nodes(getattr(value, field.name))
-    elif isinstance(value, Mapping):
-        for key, item in value.items():
-            _assert_no_antlr_nodes(key)
-            _assert_no_antlr_nodes(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _assert_no_antlr_nodes(item)

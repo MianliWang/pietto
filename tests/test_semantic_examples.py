@@ -2,9 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from pietto.errors import Diagnostic, Severity
-from pietto.parser_api import parse_file
-from pietto.semantic import analyze
+from _pietto_semantic_public import Diagnostic, check
 
 
 EXAMPLE_PATHS = tuple(sorted(Path("examples").rglob("*.pietto")))
@@ -14,7 +12,7 @@ EXPECTED_WARNINGS = {
     Path("examples/sources/users.pietto"): (
         (
             "PIE-S2303",
-            Severity.WARNING,
+            "warning",
             6,
             1,
             "Source raw_events has no bound shape; row schema is unknown",
@@ -27,20 +25,9 @@ EXPECTED_WARNINGS = {
 def test_committed_example_parses_and_analyzes_with_only_its_expected_warnings(
     path: Path,
 ) -> None:
-    parse_result = parse_file(path)
-
-    assert parse_result.diagnostics == (), _format_diagnostics(
-        path,
-        "parser",
-        parse_result.diagnostics,
-    )
-    assert parse_result.ast is not None
-
-    diagnostics = analyze(parse_result.ast).diagnostics
+    diagnostics = check(path.read_text(encoding="utf-8"), name=path.name)
     errors = tuple(
-        diagnostic
-        for diagnostic in diagnostics
-        if diagnostic.severity is Severity.ERROR
+        diagnostic for diagnostic in diagnostics if diagnostic.severity == "error"
     )
     warnings = tuple(
         (
@@ -51,10 +38,10 @@ def test_committed_example_parses_and_analyzes_with_only_its_expected_warnings(
             diagnostic.message,
         )
         for diagnostic in diagnostics
-        if diagnostic.severity is Severity.WARNING
+        if diagnostic.severity == "warning"
     )
 
-    assert errors == (), _format_diagnostics(path, "semantic", errors)
+    assert errors == (), _format_diagnostics(path, "check", errors)
     assert warnings == EXPECTED_WARNINGS.get(path, ())
 
 
@@ -72,7 +59,7 @@ def _format_diagnostics(
 
     details = "\n".join(
         (
-            f"{diagnostic.severity.value} {diagnostic.code} "
+            f"{diagnostic.severity} {diagnostic.code} "
             f"{diagnostic.location.line}:{diagnostic.location.column} "
             f"{diagnostic.message}"
         )

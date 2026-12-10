@@ -4,15 +4,7 @@ from pathlib import Path
 
 import pytest
 
-import pietto.cli as cli
-import pietto.sql as sql_api
-from pietto.errors import Severity
-from pietto.ir import ScriptIR, build_ir
-from pietto.parser_api import parse_file
-from pietto.semantic import analyze
-from pietto.sql import SqlResult, emit_postgres_sql
-from pietto.sql.mysql import emit_mysql_sql
-from pietto.sql.sqlite import emit_sqlite_sql
+import _pietto_cli_public as cli_public
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GOLDEN_ROOT = REPO_ROOT / "tests" / "fixtures" / "golden"
@@ -78,82 +70,65 @@ def test_private_mysql_output_matches_byte_exact_golden(
     golden_name: str,
     artifact_names: tuple[str, ...],
 ) -> None:
-    result = emit_mysql_sql(_compile(source_path))
+    run = cli_public.run("emit-sql", source_path, "--dialect", "mysql", cwd=REPO_ROOT)
 
-    assert tuple(artifact.name for artifact in result.artifacts) == artifact_names
-    assert result.diagnostics == ()
-    assert _render_artifacts(result) == (GOLDEN_ROOT / golden_name).read_bytes()
+    # stderr carries only the warnings of a successful check (PIE-S2106).
+    assert (run.code, b" error: " in run.err) == (0, False)
+    assert run.out == (GOLDEN_ROOT / golden_name).read_bytes()
+    names = run.text.split("-- ")[1:]
+    assert tuple(name.split("\n", 1)[0] for name in names) == artifact_names
 
 
 @pytest.mark.parametrize(("source_path", "golden_name"), POSTGRES_CASES)
 def test_postgres_output_still_matches_every_existing_sql_golden(
     source_path: str, golden_name: str
 ) -> None:
-    result = emit_postgres_sql(_compile(source_path))
+    run = cli_public.run(
+        "emit-sql", source_path, "--dialect", "postgres", cwd=REPO_ROOT
+    )
 
-    assert result.diagnostics == ()
-    assert _render_artifacts(result) == (GOLDEN_ROOT / golden_name).read_bytes()
+    assert (run.code, b" error: " in run.err) == (0, False)
+    assert run.out == (GOLDEN_ROOT / golden_name).read_bytes()
 
 
-def test_postgres_public_backend_and_private_backends_remain_distinct() -> None:
-    assert set(sql_api.__all__) == {
-        "SqlArtifact",
-        "SqlArtifactKind",
-        "SqlResult",
-        "emit_postgres_sql",
-    }
-    assert not hasattr(sql_api, "emit_mysql_sql")
-    assert not hasattr(sql_api, "emit_sqlite_sql")
-    assert "return mysql_backend.emit_mysql_sql" in _read("src/pietto/cli.py")
-    # D78.01: the CLI dispatches the SQLite backend, which pietto.sql does not
-    # export.
-    assert cli._select_sql_emitter("sqlite") is emit_sqlite_sql
-    assert cli.main(["emit-sql", "missing.pietto", "--dialect", "oracle"]) == 2
+def test_postgres_public_backend_and_private_backends_remain_distinct(
+    tmp_path: Path,
+) -> None:
+    source = (
+        "shape R:\n    id: Int\n"
+        'source r: R = {connector}("r")\n'
+        "table t:\n    from r\n    select:\n        id\n"
+    )
+    # Each enabled dialect reaches its own backend; SQLite quotes as MySQL does.
+    for dialect, quote in (("postgres", '"'), ("mysql", "`"), ("sqlite", "`")):
+        run = cli_public.emit_sql(
+            tmp_path, source.format(connector=f"{dialect}.table"), dialect
+        )
+        assert (run.code, run.err) == (0, b""), run.out
+        assert run.text.endswith(f"\nFROM {quote}r{quote};\n")
+    assert cli_public.run("emit-sql", "missing.pietto", "--dialect", "oracle").code == 2
 
 
 def test_mysql_failures_preserve_artifact_and_diagnostic_order() -> None:
-    result = emit_mysql_sql(
-        _compile("tests/fixtures/mysql/compatibility_failures.pietto")
+    run = cli_public.run(
+        "emit-sql",
+        "tests/fixtures/mysql/compatibility_failures.pietto",
+        "--dialect",
+        "mysql",
+        "--format",
+        "json",
+        cwd=REPO_ROOT,
     )
 
-    assert [artifact.name for artifact in result.artifacts] == [
+    assert run.code == 1
+    assert [artifact["name"] for artifact in run.json["artifacts"]] == [
         "first_ok",
         "second_bad",
         "second_ok",
     ]
+    errors = [item for item in run.json["diagnostics"] if item["severity"] == "error"]
     assert [
-        diagnostic.message.split(": ", maxsplit=1)[1].split(".", maxsplit=1)[0]
-        for diagnostic in result.diagnostics
+        item["message"].split(": ", maxsplit=1)[1].split(".", maxsplit=1)[0]
+        for item in errors
     ] == ["first_bad"]
-    assert all(diagnostic.code == "PIE-B1000" for diagnostic in result.diagnostics)
-
-
-def _compile(path: str) -> ScriptIR:
-    parse_result = parse_file(REPO_ROOT / path)
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic_result = analyze(parse_result.ast)
-    assert all(
-        diagnostic.severity is not Severity.ERROR
-        for diagnostic in semantic_result.diagnostics
-    )
-
-    # The analyzed script, which carries the JOIN facts that lowering reads.
-    assert semantic_result.script is not None
-    ir_result = build_ir(semantic_result.script, semantic_result.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir
-
-
-def _render_artifacts(result: SqlResult) -> bytes:
-    """The artifacts as `emit-sql` text prints them: named, `;`-terminated."""
-
-    return (
-        "\n\n".join(f"-- {item.name}\n{item.sql};" for item in result.artifacts) + "\n"
-    ).encode("utf-8")
-
-
-def _read(path: str) -> str:
-    return (REPO_ROOT / path).read_text(encoding="utf-8")
+    assert all(item["code"] == "PIE-B1000" for item in errors)

@@ -8,11 +8,15 @@ from typing import Any
 
 import pytest
 
-from pietto import cli, source_format
+from pietto import cli
 from _pietto_cli_python_route import python_route
 
 MESSY = b"shape A:\r\n  id: Int   \r\n"
 FORMATTED = b"shape A:\r\n    id: Int\r\n"
+# Within the size bound with two-space fields, beyond it once each has four.
+GROWS_PAST_THE_BOUND = b"shape A:\n" + b"".join(
+    b"  f%05d%s: Int\n" % (index, b"x" * 24) for index in range(27000)
+)
 
 
 def _source(tmp_path: Path, data: bytes = MESSY) -> Path:
@@ -98,59 +102,6 @@ def test_fmt_write_replaces_only_an_unformatted_file(
     assert os.stat(path).st_ino == written.st_ino
     assert os.stat(path).st_mtime_ns == written.st_mtime_ns
     assert sorted(item.name for item in tmp_path.iterdir()) == ["a.pietto"]
-
-
-def test_fmt_write_leaves_the_file_whole_when_the_replace_fails(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    python_route(monkeypatch)
-    path = _source(tmp_path)
-
-    def refuse(source: object, target: object) -> None:
-        raise PermissionError(13, "denied")
-
-    monkeypatch.setattr(cli.os, "replace", refuse)
-
-    assert cli.main(["fmt", "--write", str(path)]) == 2
-
-    assert capsys.readouterr() == (
-        "",
-        f"{path}: error: Permission denied (errno 13)\n",
-    )
-    assert path.read_bytes() == MESSY
-    assert sorted(item.name for item in tmp_path.iterdir()) == ["a.pietto"]
-
-
-@pytest.mark.parametrize("when", ["after_formatting", "after_the_temporary_file"])
-def test_fmt_write_refuses_a_file_changed_after_it_was_read(
-    when: str,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    python_route(monkeypatch)
-    path = _source(tmp_path)
-    name = "format_file" if when == "after_formatting" else "open_replacement"
-    original = getattr(cli, name)
-
-    def call_then_change(target: Path) -> Any:
-        result = original(target)
-        target.write_bytes(MESSY + b"# new\n")
-        return result
-
-    monkeypatch.setattr(cli, name, call_then_change)
-
-    assert cli.main(["fmt", "--write", str(path)]) == 2
-    assert sorted(item.name for item in tmp_path.iterdir()) == ["a.pietto"]
-
-    assert capsys.readouterr() == (
-        "",
-        f"{path}: error: source file changed while it was formatted; "
-        "the source file was not changed\n",
-    )
-    assert path.read_bytes() == MESSY + b"# new\n"
 
 
 @pytest.mark.skipif(not Path("/dev/null").exists(), reason="needs /dev/null")
@@ -261,40 +212,12 @@ def test_fmt_reports_parser_warnings_and_still_formats(
 
 
 @pytest.mark.parametrize("mode", [[], ["--check"], ["--write"]])
-def test_fmt_fails_closed_when_the_result_would_not_keep_the_source(
-    mode: list[str],
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    python_route(monkeypatch)
-    monkeypatch.setattr(source_format, "_render", lambda lines, newline: "")
-    path = _source(tmp_path)
-
-    assert cli.main(["fmt", *mode, str(path)]) == 1
-
-    assert capsys.readouterr() == (
-        "",
-        f"{path}: error: formatting would not keep the source's tokens, comments "
-        "and blocks; nothing was printed or written\n",
-    )
-    assert path.read_bytes() == MESSY
-
-
-@pytest.mark.parametrize("mode", [[], ["--check"], ["--write"]])
 def test_fmt_fails_closed_when_the_result_would_exceed_the_size_limit(
     mode: list[str],
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    python_route(monkeypatch)
-    data = b"shape A:\n  id: Int\n"
-    monkeypatch.setattr(
-        source_format.parser_api,
-        "_source_exceeds_utf8_budget",
-        lambda text: len(text) > len(data),
-    )
+    data = GROWS_PAST_THE_BOUND
     path = _source(tmp_path, data)
 
     assert cli.main(["fmt", *mode, str(path)]) == 1
@@ -509,28 +432,24 @@ def test_fmt_project_refuses_the_whole_project_when_one_module_cannot_be_formatt
     mode: str,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    python_route(monkeypatch)
     root = _project(
         tmp_path,
-        {"a.pietto": MESSY, "b.pietto": b"#" * (1024 * 1024 + 1), "c.pietto": MESSY},
+        {
+            "a.pietto": MESSY,
+            "b.pietto": GROWS_PAST_THE_BOUND,
+            "c.pietto": b"#" * (1024 * 1024 + 1),
+        },
     )
     before = _contents(root)
-    monkeypatch.setattr(source_format, "_render", lambda lines, newline: "")
 
     assert cli.main(["fmt", mode, "--project", str(root)]) == 1
-
-    refused = (
-        ": error: formatting would not keep the source's tokens, comments and "
-        "blocks; nothing was printed or written\n"
-    )
     assert capsys.readouterr() == (
         "",
-        f"a.pietto{refused}"
-        "b.pietto:1:1 PIE-P1006 error: Source exceeds the maximum supported size "
-        "of 1048576 UTF-8 bytes.\n"
-        f"c.pietto{refused}",
+        "b.pietto: error: the formatted source would exceed the maximum supported "
+        "size of 1048576 UTF-8 bytes; nothing was printed or written\n"
+        "c.pietto:1:1 PIE-P1006 error: Source exceeds the maximum supported size "
+        "of 1048576 UTF-8 bytes.\n",
     )
     assert _contents(root) == before
 

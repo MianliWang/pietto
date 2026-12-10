@@ -5,10 +5,6 @@ from pathlib import Path
 import pytest
 
 import pietto.cli as cli
-from pietto.errors import Diagnostic, Severity, SourceLocation
-from pietto.ir import IrResult
-from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult
-from _pietto_cli_python_route import python_route
 
 SOURCE = (
     "shape User:\n"
@@ -16,6 +12,17 @@ SOURCE = (
     "    email: Text\n"
     "    active: Bool\n"
     'source users: User = postgres.table("users")\n'
+)
+MYSQL_ONLY = (
+    'source orders: User = mysql.table("orders")\n'
+    "table order_count:\n"
+    "    from orders\n"
+    "    select:\n"
+    "        total = count()\n"
+)
+UNSUPPORTED = (
+    "PostgreSQL SQL emission is not implemented for RelationIR: order_count. "
+    "PostgreSQL relation emission requires postgres.table(Text)"
 )
 
 SQL_EXAMPLES = (
@@ -91,11 +98,9 @@ def test_emit_sql_preserves_multiple_artifact_order(
 
 def test_emit_sql_parser_error_stops_before_later_stages(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     path = _write(tmp_path, "syntax.pietto", "shape User {\n")
-    _forbid_later_stages(monkeypatch)
 
     assert cli.main(["emit-sql", str(path), "--dialect", "postgres"]) == 1
 
@@ -126,7 +131,6 @@ def test_emit_sql_overly_long_integer_returns_parser_error_without_traceback(
 
 def test_emit_sql_semantic_error_stops_before_ir(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     path = _write(
@@ -134,13 +138,6 @@ def test_emit_sql_semantic_error_stops_before_ir(
         "semantic.pietto",
         "shape User:\n    email: MissingType\n",
     )
-
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("IR and SQL must not run after semantic errors")
-
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
 
     assert cli.main(["emit-sql", str(path), "--dialect", "postgres"]) == 1
 
@@ -175,7 +172,6 @@ def test_emit_sql_rejects_comparison_between_type_families(
 
 def test_emit_sql_deep_expression_stops_before_ir_without_traceback(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     expression = " + ".join(["1"] * 1200)
@@ -184,13 +180,6 @@ def test_emit_sql_deep_expression_stops_before_ir_without_traceback(
         "deep-expression.pietto",
         f"derive total() -> Int:\n    return {expression}\n",
     )
-
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("IR and SQL must not run after semantic errors")
-
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
 
     assert cli.main(["emit-sql", str(path), "--dialect", "postgres"]) == 1
 
@@ -204,80 +193,62 @@ def test_emit_sql_deep_expression_stops_before_ir_without_traceback(
 
 def test_emit_sql_ir_error_stops_before_backend(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    python_route(monkeypatch)
-    path = _write(tmp_path, "ir-error.pietto", SOURCE)
-    diagnostic = _diagnostic(path, "PIE-I1000", "missing semantic fact")
-
-    monkeypatch.setattr(
-        cli.ir_api,
-        "build_ir",
-        lambda script, model: IrResult(ir=None, diagnostics=(diagnostic,)),
+    # Lowering a grouped window over a source without a shape fails closed.
+    path = _write(
+        tmp_path,
+        "ir-error.pietto",
+        'source items = postgres.table("shop.items")\n'
+        "query q:\n"
+        "    from items\n"
+        "    group by kind\n"
+        "    select:\n"
+        "        kind\n"
+        "        n = count()\n"
+        "        r = rank() window(order by kind)\n",
     )
-
-    def unexpected_emit(script_ir: object) -> object:
-        del script_ir
-        raise AssertionError("SQL backend must not run after IR errors")
-
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_emit)
 
     assert cli.main(["emit-sql", str(path), "--dialect", "postgres"]) == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert f"{path}:1:1 PIE-I1000 error: missing semantic fact\n" == captured.err
+    assert captured.err.splitlines()[1:] == [
+        f"{path}:8:13 PIE-I1000 error: Missing semantic fact required for IR "
+        "lowering: expression value type"
+    ]
 
 
 def test_emit_sql_backend_error_returns_one_and_stays_on_stderr(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    python_route(monkeypatch)
-    path = _write(tmp_path, "backend-error.pietto", SOURCE)
-    diagnostic = _diagnostic(path, "PIE-B1000", "unsupported backend case")
-    monkeypatch.setattr(
-        cli.sql_api,
-        "emit_postgres_sql",
-        lambda script_ir: SqlResult(artifacts=(), diagnostics=(diagnostic,)),
-    )
+    path = _write(tmp_path, "backend-error.pietto", SOURCE + MYSQL_ONLY)
 
     assert cli.main(["emit-sql", str(path), "--dialect", "postgres"]) == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert f"{path}:1:1 PIE-B1000 error: unsupported backend case\n" == captured.err
+    assert f"{path}:7:1 PIE-B1000 error: {UNSUPPORTED}\n" == captured.err
 
 
 def test_emit_sql_can_print_artifacts_and_backend_diagnostics_together(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    python_route(monkeypatch)
-    path = _write(tmp_path, "mixed-result.pietto", SOURCE)
-    diagnostic = _diagnostic(path, "PIE-B1000", "one relation unsupported")
-    artifact = SqlArtifact(
-        name="supported",
-        kind=SqlArtifactKind.RELATION,
-        sql='SELECT "id" AS "id"\nFROM "users"',
-    )
-    monkeypatch.setattr(
-        cli.sql_api,
-        "emit_postgres_sql",
-        lambda script_ir: SqlResult(
-            artifacts=(artifact,),
-            diagnostics=(diagnostic,),
-        ),
+    path = _write(
+        tmp_path,
+        "mixed-result.pietto",
+        SOURCE
+        + "table supported:\n    from users\n    select:\n        id\n"
+        + MYSQL_ONLY,
     )
 
     assert cli.main(["emit-sql", str(path), "--dialect", "postgres"]) == 1
 
     captured = capsys.readouterr()
-    assert captured.out == '-- supported\nSELECT "id" AS "id"\nFROM "users";\n'
-    assert "PIE-B1000 error: one relation unsupported" in captured.err
+    assert captured.out == '-- supported\nSELECT\n    "id" AS "id"\nFROM "users";\n'
+    assert captured.err == f"{path}:11:1 PIE-B1000 error: {UNSUPPORTED}\n"
 
 
 def test_emit_sql_warning_does_not_prevent_later_stages(
@@ -310,16 +281,9 @@ def test_emit_sql_warning_does_not_prevent_later_stages(
 
 def test_emit_sql_unsupported_dialect_is_usage_error(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    path = _write(tmp_path, "valid.pietto", SOURCE)
-
-    def unexpected_parse(path: Path) -> object:
-        del path
-        raise AssertionError("unsupported dialect must stop before parsing")
-
-    monkeypatch.setattr(cli.parser_api, "parse_file", unexpected_parse)
+    path = _write(tmp_path, "valid.pietto", "shape User {\n")
 
     assert cli.main(["emit-sql", str(path), "--dialect", "oracle"]) == 2
 
@@ -357,17 +321,10 @@ def test_emit_sql_missing_file_returns_two(
 
 def test_check_still_does_not_build_ir_or_emit_sql(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    path = _write(tmp_path, "valid-check.pietto", SOURCE)
-
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("check must stop after semantic analysis")
-
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
+    # PostgreSQL cannot emit a MySQL source's relation; check never asks it to.
+    path = _write(tmp_path, "valid-check.pietto", SOURCE + MYSQL_ONLY)
 
     assert cli.main(["check", str(path)]) == 0
     captured = capsys.readouterr()
@@ -444,29 +401,6 @@ def test_committed_query_example_emits_ordered_sql_to_file(
     assert sql.startswith("-- active_users\nSELECT\n")
     assert ';\n\n-- active_user_emails\nWITH "active_users" AS (\nSELECT\n' in sql
     assert sql.endswith('FROM "active_users";\n')
-
-
-def _forbid_later_stages(monkeypatch: pytest.MonkeyPatch) -> None:
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("later compiler stages must not run")
-
-    monkeypatch.setattr(cli.semantic_api, "analyze", unexpected_call)
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
-
-
-def _diagnostic(path: Path, code: str, message: str) -> Diagnostic:
-    return Diagnostic(
-        code=code,
-        severity=Severity.ERROR,
-        message=message,
-        location=SourceLocation(
-            path=str(path),
-            line=1,
-            column=1,
-        ),
-    )
 
 
 def _write(tmp_path: Path, name: str, source: str) -> Path:

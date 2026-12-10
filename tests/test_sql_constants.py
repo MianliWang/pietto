@@ -3,15 +3,13 @@ and for a `--set` value."""
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import pytest
 
-from _pietto_semantic_constants import CONSTANTS, QUERY, SHAPE, parsed
-from pietto.ast_nodes import Script, UnaryExpr
-from pietto.ir import build_ir
-from pietto.semantic import analyze
-from pietto.semantic.constants import override_constants
-from pietto.sql import emit_postgres_sql
-from pietto.sql.mysql import emit_mysql_sql
+import _pietto_cli_public as cli_public
+from _pietto_semantic_constants import CONSTANTS, QUERY, SHAPE
 
 SELECT = {
     "postgres": (
@@ -35,21 +33,25 @@ SELECT = {
 }
 
 
-def _sql(script: Script, dialect: str) -> str:
-    semantic = analyze(script)
-    assert semantic.diagnostics == ()
-    lowered = build_ir(semantic.script or script, semantic.model)
-    assert lowered.diagnostics == () and lowered.ir is not None
-    emit = emit_postgres_sql if dialect == "postgres" else emit_mysql_sql
-    result = emit(lowered.ir)
-    assert result.diagnostics == ()
-    (artifact,) = result.artifacts
-    return artifact.sql
+def _emit(directory: Path, source: str, dialect: str, *settings: str) -> Any:
+    options = [option for setting in settings for option in ("--set", setting)]
+    run = cli_public.emit_sql(directory, source, dialect, "--format", "json", *options)
+    assert run.err == b""
+    return run.json
+
+
+def _sql(directory: Path, source: str, dialect: str, *settings: str) -> str:
+    result = _emit(directory, source, dialect, *settings)
+    assert (result["ok"], result["diagnostics"]) == (True, []), result
+    (artifact,) = result["artifacts"]
+    return artifact["sql"]
 
 
 @pytest.mark.parametrize("dialect", ["postgres", "mysql"])
-def test_each_read_emits_its_literal_of_the_declared_type(dialect: str) -> None:
-    sql = _sql(parsed(SHAPE.format(dialect=dialect) + CONSTANTS + QUERY), dialect)
+def test_each_read_emits_its_literal_of_the_declared_type(
+    dialect: str, tmp_path: Path
+) -> None:
+    sql = _sql(tmp_path, SHAPE.format(dialect=dialect) + CONSTANTS + QUERY, dialect)
 
     assert sql.startswith(SELECT[dialect])
     quote = '"' if dialect == "postgres" else "`"
@@ -63,7 +65,9 @@ def test_each_read_emits_its_literal_of_the_declared_type(dialect: str) -> None:
 
 
 @pytest.mark.parametrize("dialect", ["postgres", "mysql"])
-def test_set_values_emit_the_bytes_of_the_same_source_values(dialect: str) -> None:
+def test_set_values_emit_the_bytes_of_the_same_source_values(
+    dialect: str, tmp_path: Path
+) -> None:
     source = SHAPE.format(dialect=dialect) + CONSTANTS + QUERY
     written = (
         source.replace('"2024-01-31"', '"2024-02-29"')
@@ -74,38 +78,41 @@ def test_set_values_emit_the_bytes_of_the_same_source_values(dialect: str) -> No
         .replace("= -1.5", "= 2.0")
     )
     settings = (
-        ("cutoff", "2024-02-29"),
-        ("stamp", "2024-02-29 23:59:59"),
-        ("label", "EU"),
-        ("flag", "false"),
-        ("limit_n", "1_000"),
-        ("lo", "2.0"),
+        "cutoff=2024-02-29",
+        "stamp=2024-02-29 23:59:59",
+        "label=EU",
+        "flag=false",
+        "limit_n=1_000",
+        "lo=2.0",
     )
 
-    overridden = _sql(override_constants(parsed(source), settings), dialect)
+    overridden = _sql(tmp_path, source, dialect, *settings)
 
-    assert overridden == _sql(parsed(written), dialect)
+    assert overridden == _sql(tmp_path, written, dialect)
     assert "DATE '2024-02-29'" in overridden and "LIMIT 1000" in overridden
     # A MySQL Timestamp literal always has six digits, so it is DATETIME(6).
     fraction = ".000000" if dialect == "mysql" else ""
     assert f"TIMESTAMP '2024-02-29 23:59:59{fraction}'" in overridden
-    negative = override_constants(parsed(source), (("limit_n", "-7"),))
-    (limit_n,) = (item for item in negative.constants if item.name == "limit_n")
-    assert type(limit_n.value) is UnaryExpr
-    assert limit_n.value.span == parsed(source).constants[4].value.span
+    # A negative value reads as the same source value, down to its diagnostics.
+    negative = _emit(tmp_path, source, dialect, "limit_n=-7")
+    assert (
+        negative["diagnostics"]
+        == _emit(tmp_path, source.replace("= 3\n", "= -7\n"), dialect)["diagnostics"]
+    )
+    assert [item["code"] for item in negative["diagnostics"]] == ["PIE-S2307"]
 
 
 @pytest.mark.parametrize("dialect", ["postgres", "mysql"])
-def test_a_negative_zero_reads_as_written(dialect: str) -> None:
+def test_a_negative_zero_reads_as_written(dialect: str, tmp_path: Path) -> None:
     query = (
         "query q:\n    from events\n    select:\n        id\n"
         "        flipped = -{v}\n        scaled = amount * {v}\n"
     )
     shape = SHAPE.format(dialect=dialect)
-    written = _sql(parsed(shape + query.format(v="(-0.0)")), dialect)
+    written = _sql(tmp_path, shape + query.format(v="(-0.0)"), dialect)
 
-    for constant, settings in (("-0.0", ()), ("1.0", (("flip", "-0.0"),))):
+    for constant, settings in (("-0.0", ()), ("1.0", ("flip=-0.0",))):
         source = shape + f"flip: Float = {constant}\n\n" + query.format(v="flip")
-        sql = _sql(override_constants(parsed(source), settings), dialect)
+        sql = _sql(tmp_path, source, dialect, *settings)
         # PostgreSQL would read `--0.0` as a comment and drop the column.
         assert sql == written and "--" not in sql

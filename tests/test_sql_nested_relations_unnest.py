@@ -9,24 +9,17 @@ are the flat JOIN's own. Every expected statement is written out.
 from __future__ import annotations
 
 from dataclasses import replace
-from collections import Counter
-from copy import deepcopy
-import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import _pietto_sql_nested_collect as collecting
-import _pietto_sql_emission as public
-import _pietto_execution_nested_oracle as oracle
 import _pietto_sql_nested_unnest as unnesting_cases
-from _pietto_plan_nested import nested_plan, sources
 from pietto._project import project_sql_emission_joins as joining
 from pietto._project import project_sql_emission_results as resulting
 from pietto._project import project_sql_emission_unnest as unnesting
 from pietto._project.project_sql_emission_ast import SQLSymbol
-from pietto._project.project_sql_emission import emit_project_sql
 from pietto._project.project_sql_emission_rendering import render_join_sql
 from pietto._project.project_sql_emission_verification import (
     _unnest_problems,
@@ -179,49 +172,12 @@ EXPECTED = {
 }
 
 
-@pytest.mark.parametrize("shape", ("unnest_cross", "unnest_inner", "unnest_left"))
-def test_real_source_unnest_emits_the_admitted_flat_postgres_path(
-    tmp_path: Path, shape: str
-) -> None:
-    """The source plan, rather than a graft, owns S13 admission and emission."""
-    outcome = emit_project_sql(
-        nested_plan(tmp_path / shape, sources(shape)),
-        collecting.contract("postgres").encode(),
-    )
-    assert outcome.status == "VERIFIED" and outcome.artifact is not None, [
-        (blocker.code, blocker.detail) for blocker in outcome.blockers
-    ]
-    sql = outcome.artifact.rendered.sql.decode()
-    assert sql.count("JOIN LATERAL ROWS FROM (") == 1
-    assert sql.count("pg_catalog.unnest(") == 2
-    assert "ARRAY_AGG(" in sql and "ORDINALITY" not in sql
-
-
 def _build(tmp_path: Path, case: str):
     return unnesting_cases.build(tmp_path / case, case)
 
 
 def _rows(grafted):
     return grafted.unit.inputs[1].producer
-
-
-def test_unnest_nodes_are_private_frozen_values() -> None:
-    assert unnesting.__all__ == ()
-    for node in (
-        unnesting.NestedRead,
-        unnesting.UnnestColumn,
-        unnesting.UnnestRows,
-        unnesting.WithheldPort,
-    ):
-        params = getattr(node, "__dataclass_params__")
-        assert (params.frozen, params.eq) == (True, False)
-        assert "__slots__" in vars(node)
-    assert unnesting.FUNCTION == "pg_catalog.unnest"
-    assert unnesting.KINDS == {
-        AuthoredJoinKind.CROSS,
-        AuthoredJoinKind.INNER,
-        AuthoredJoinKind.LEFT,
-    }
 
 
 @pytest.mark.parametrize("case", sorted(EXPECTED))
@@ -660,184 +616,3 @@ def test_nested_read_refuses_a_column_without_a_group(tmp_path: Path) -> None:
     read = left.columns[1]
     assert type(read.group) is resulting.ResultGroupColumn
     assert (read.count, read.arrays) == ("c1", ("c1_0",))
-
-
-@pytest.fixture(scope="module")
-def public_unnest_documents(tmp_path_factory):
-    from pietto._project.project_sql_emission import serialize_project_sql_emission
-
-    root = tmp_path_factory.mktemp("public-unnest")
-    result = {}
-    for name in ("U1_cross", "U2_inner_true", "U4_left_true"):
-        program = oracle.program(name)
-        outcome = collecting.wired_outcome(
-            root / name, dict(program.files), collecting.oracle_contract()
-        )
-        assert outcome.status == "VERIFIED", [
-            (b.code, b.detail) for b in outcome.blockers
-        ]
-        result[name] = json.loads(serialize_project_sql_emission(outcome))
-    return result
-
-
-@pytest.mark.parametrize("name", ("U1_cross", "U2_inner_true", "U4_left_true"))
-def test_real_unnest_public_document_is_independently_decoded(
-    public_unnest_documents, name
-):
-    document = public_unnest_documents[name]
-    assert public.decode_public(json.dumps(document).encode()) == document
-    assert [column["label"] for column in document["columns"]] == [
-        "id",
-        "v",
-        "k",
-        "flag",
-        "note",
-    ]
-    assert all(
-        column["logical_type"]["kind"] == "builtin" for column in document["columns"]
-    )
-
-
-@pytest.mark.parametrize("name", ("U1_cross", "U2_inner_true", "U4_left_true"))
-@pytest.mark.parametrize(
-    "damage",
-    ("array", "scope", "function", "child_export", "hidden_header", "final_origin"),
-)
-def test_real_unnest_public_reader_rejects_correspondence_damage(
-    public_unnest_documents, name, damage
-):
-    original = public_unnest_documents[name]
-    document = deepcopy(original)
-    if damage in {"array", "scope", "function"}:
-        role = {
-            "array": "unnest_array",
-            "scope": "unnest_scope",
-            "function": "unnest_function",
-        }[damage]
-        interval = next(item for item in document["ranges"] if item["role"] == role)
-        raw = document["sql"].encode()
-        old = raw[interval["start"] : interval["end"]]
-        new = {"array": b'"c1_1"', "scope": b'"m1"', "function": b"pg_catalog.abs___("}[
-            damage
-        ]
-        assert len(old) == len(new)
-        document["sql"] = (
-            raw[: interval["start"]] + new + raw[interval["end"] :]
-        ).decode()
-    elif damage == "child_export":
-        interval = next(
-            item for item in document["ranges"] if item["role"] == "unnest_column"
-        )
-        interval["subject"] = {"kind": "export", "position": 1}
-    elif damage == "hidden_header":
-        interval = next(
-            item
-            for item in document["ranges"]
-            if item["role"] == "terminal_column"
-            and item["subject"]["kind"] == "join_port"
-        )
-        interval["subject"] = {
-            "kind": "join_port",
-            "position": interval["subject"]["position"] + 1,
-        }
-    else:
-        document["columns"][1]["correspondence"]["computed_origin"]["field"] = 0
-    assert document != original
-    with pytest.raises(ValueError):
-        public.decode_public(json.dumps(document).encode())
-
-
-def test_unnest_left_public_reader_requires_null_extension(public_unnest_documents):
-    document = deepcopy(public_unnest_documents["U4_left_true"])
-    removed = next(
-        item
-        for item in document["requirements"]
-        if item["denominator"] == "generated" and item["kind"] == "null_extension"
-    )
-    document["requirements"].remove(removed)
-    generated = [
-        item for item in document["requirements"] if item["denominator"] == "generated"
-    ]
-    for ordinal, item in enumerate(generated):
-        if item["subject"] == {"kind": item["kind"], "position": item["ordinal"]}:
-            item["subject"]["position"] = ordinal
-        item["ordinal"] = ordinal
-    with pytest.raises(ValueError):
-        public.decode_public(json.dumps(document).encode())
-
-
-@pytest.mark.parametrize(
-    "on,narrowed",
-    (
-        ("o.flag", ["flag"]),
-        ("o.note is not None", ["note"]),
-        ("o.v > 10 and o.flag", ["v", "flag"]),
-        ("o.flag is None", []),
-    ),
-)
-def test_an_unnest_inner_join_on_narrows_its_null_tests(tmp_path, on, narrowed):
-    """An Unnest INNER JOIN's `on` narrows a nullable Bool conjunct and the
-    field of an `is not None` conjunct as a flat INNER JOIN's does."""
-    from pietto._project.project_sql_emission import serialize_project_sql_emission
-
-    files = dict(oracle.program("U3_inner_v_gt_10").files)
-    files["main.pietto"] = files["main.pietto"].replace("on o.v > 10", f"on {on}")
-    outcome = collecting.wired_outcome(
-        tmp_path / "u", files, collecting.oracle_contract()
-    )
-    assert outcome.status == "VERIFIED", [(b.code, b.detail) for b in outcome.blockers]
-    document = json.loads(serialize_project_sql_emission(outcome))
-    assert public.decode_public(json.dumps(document).encode()) == document
-    assert " INNER JOIN LATERAL ROWS FROM (" in document["sql"]
-    assert [c["label"] for c in document["columns"] if not c["nullable"]] == narrowed
-
-
-def test_real_unnest_preserves_each_authored_collection_inventory(tmp_path):
-    program = oracle.program("U1_cross")
-    files = dict(program.files)
-    text = files["main.pietto"]
-    start = text.index("    let recent:")
-    stop = text.index("    from customers", start)
-    extra = text[start:stop].replace("let recent:", "let extra:", 1)
-    text = text[:stop] + extra + text[stop:]
-    text = text.replace(
-        "        recent = collect recent\n",
-        "        recent = collect recent\n        extra = collect extra\n",
-        1,
-    )
-    files["main.pietto"] = text
-    outcome = collecting.wired_outcome(
-        tmp_path / "extra", files, collecting.oracle_contract()
-    )
-    assert outcome.status == "VERIFIED" and outcome.artifact is not None
-    assert len(outcome.artifact.request.plan.collects) == 2
-    from pietto._project.project_sql_emission import serialize_project_sql_emission
-
-    document = public.decode_public(serialize_project_sql_emission(outcome))
-    assert all(
-        column["logical_type"]["kind"] == "builtin" for column in document["columns"]
-    )
-    demands = [
-        item
-        for item in document["requirements"]
-        if item["denominator"] == "original" and item["kind"] == "collection"
-    ]
-    laterals = [
-        item
-        for item in document["requirements"]
-        if item["denominator"] == "generated" and item["kind"] == "collect_lateral"
-    ]
-    expected = {}
-    for item in outcome.artifact.request.plan.collects:
-        expected[("collect", item.ref.position)] = 2
-        expected[("export", item.export.position)] = 1
-    for item in outcome.artifact.request.plan.unnests:
-        expected[("unnest", item.ref.position)] = 2
-    assert (
-        Counter(
-            (item["subject"]["kind"], item["subject"]["position"]) for item in demands
-        )
-        == expected
-    )
-    assert len(laterals) == 2
-    assert len({item["evidence"][0]["use"]["position"] for item in laterals}) == 2

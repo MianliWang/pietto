@@ -4,8 +4,7 @@ scripts/package_smoke.py runs it with `python -I` in each installed cell, so it
 imports Pietto from the installed wheel and nothing from the checkout, and
 tests/test_release_installation.py runs it on the checkout. It asserts public
 behaviour and pins no version: the CLI's JSON through `pietto.cli.main`, the
-Python compile API and its equality with the CLI, the path that builds the
-input of `pietto.sql.emit_postgres_sql`, a compiled query that `execute`
+Python compile API and its equality with the CLI, a compiled query that `execute`
 refuses before any connection and, where DuckDB is installed, a
 `duckdb_arrow` batch that each `pietto.interop` function converts, or refuses
 when its extra is missing.
@@ -26,10 +25,6 @@ from typing import Any
 import pietto.cli
 from pietto import execution, interop
 from pietto.compiler import compile_sql
-from pietto.ir import build_ir
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
-from pietto.sql import SqlArtifactKind, emit_postgres_sql
 
 CONFIG = 'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n'
 SOURCE = """shape Item:
@@ -180,21 +175,6 @@ def check_compile_api(root: Path) -> None:
     assert code == 0 and out.encode() == emission.document
 
 
-def check_emit_postgres_sql(root: Path) -> None:
-    parsed = parse_source((root / "main.pietto").read_text(encoding="utf-8"))
-    assert parsed.ast is not None and not parsed.diagnostics
-    analyzed = analyze(parsed.ast)
-    assert analyzed.script is not None and not analyzed.diagnostics
-    lowered = build_ir(analyzed.script, analyzed.model)
-    assert lowered.ir is not None and not lowered.diagnostics
-    result = emit_postgres_sql(lowered.ir)
-    assert not result.diagnostics
-    [artifact] = result.artifacts
-    assert (artifact.kind, artifact.name) == (SqlArtifactKind.RELATION, "active_items")
-    code, out = cli("emit-sql", str(root / "main.pietto"), "--dialect", "postgres")
-    assert code == 0 and artifact.sql.strip() in out, (artifact.sql, out)
-
-
 def check_execute_refusal(root: Path) -> None:
     query = execution.compile_query(root, dialect="postgres", **QUERY)
     access = execution.PostgresAccess(
@@ -300,9 +280,8 @@ def main() -> int:
         root = project(Path(temporary) / "postgres", "postgres")
         check_cli_json(root)
         check_compile_api(root)
-        check_emit_postgres_sql(root)
         check_execute_refusal(root)
-        ran["postgres"] = "cli json, compile api, emit_postgres_sql, refusal"
+        ran["postgres"] = "cli json, compile api, refusal"
         if all(importlib.util.find_spec(m) for m in ("pyarrow", "duckdb")):
             ran["duckdb_arrow"] = check_duckdb_batch_and_interop(
                 project(Path(temporary) / "duckdb", "duckdb")

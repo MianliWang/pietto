@@ -6,7 +6,6 @@ import sys
 from typing import Any
 
 import pytest
-import _pietto_sql_emission as probe
 
 from _pietto_mysql_native_prepared import (
     BINARY_CHARSET,
@@ -48,24 +47,6 @@ def test_fixed_transaction_purpose_cannot_bypass_native_queries():
     with pytest.raises(ObserverFailure, match="UNREVIEWED_TRANSACTION_CONTROL"):
         observer.capture("BEGIN", rows=False, native=True, transaction_control=True)
     assert connection._socket is None and observer.submission_count == 0
-
-
-@pytest.mark.parametrize("target", ("postgres", "mysql"))
-@pytest.mark.parametrize("variant", probe.VARIANTS["P_native_identifiers"])
-def test_real_field_origin_identifier_documents(tmp_path, target, variant):
-    from pietto._project.project_sql_emission import serialize_project_sql_emission
-
-    item = probe.fixture(target, "P_native_identifiers", variant)
-    checked, outcome = probe.build_case(
-        tmp_path, item["source"], item["contract"], item["policy"]
-    )
-    assert checked.verified and outcome.status == "VERIFIED"
-    document = probe.decode_public(serialize_project_sql_emission(outcome))
-    assert document["fixed_values"] == document["parameter_uses"] == []
-    assert len(document["request"]["contract"]["sources"][0]["fields"]) == 4
-    assert document["columns"][0]["correspondence"]["field"] == (
-        2 if variant.startswith("plain") else 0
-    )
 
 
 def test_unmodified_pinned_cursor_rewrites_a_legal_identifier():
