@@ -6,7 +6,8 @@ fixture's rows, the documented examples' output over TLS and on loopback, the
 PIE-R codes and terminal states each case must reach, the 10 second statement
 limit, the effects an attempt leaves, query bundles and their records, the
 refusals of changed bytes, foreign records, values and a code change, the
-steps of one loaded bundle, and the absence of every password.
+steps of one loaded bundle, the TLS cells of both PostgreSQL routes, and the
+absence of every password.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from collections import Counter
 from datetime import date, datetime
 from decimal import Decimal
 import json
+import re
 from typing import Any, cast
 from uuid import UUID
 
@@ -2196,12 +2198,154 @@ def check_adbc_active(
     )
 
 
+# The TLS cells (the probe's TLS_CELLS): the certificate the server presents,
+# the caller's sslmode and its CA file; `tls_material` makes them at run time.
+TLS_CELLS = {
+    "require": ("server", "require", None),
+    "verified": ("server", "require", "ca"),
+    "wrong_ca": ("server", "require", "other_ca"),
+    "disable": ("server", "disable", None),
+    "mismatch": ("elsewhere", "require", "ca"),
+    "common_name": ("common", "require", "ca"),
+}
+TLS_MATERIAL = [
+    "ca",
+    "common",
+    "elsewhere",
+    "localhost",
+    "other_ca",
+    "other_ip",
+    "server",
+]
+# Per route: the cleanup word of an attempt that ended, and the reader's
+# sessions per attempt as the server logs them (the ADBC driver opens two).
+TLS_ROUTES = {
+    "postgres_rows": ("CLOSED", 1),
+    "postgres_adbc": ("LOCAL_CLOSED_REMOTE_UNOBSERVED", 2),
+}
+TLS_PROTOCOL = re.compile(r" SSL enabled \(protocol=([^,)]+)")
+# The cells that connect on 0.2.3 (CPython 3.13.13, psycopg 3.3.9 and the ADBC
+# driver over libpq, PostgreSQL 18.6; captured 2026-12-08); every other cell is
+# refused with PIE-R2004 before any startup message reaches the server.
+TLS_CONNECTS = {"require", "verified", "disable", "common_name"}
+# Registered differences of the native build: the cell, its register row, and
+# the cell whose facts it has instead (the same refusal).
+TLS_REGISTERED = {"common_name/postgres_rows": ("RG-SW-23", "mismatch/postgres_rows")}
+
+
+def tls_expected(cell: str, route: str) -> Any:
+    """0.2.3's facts of one cell."""
+    cleanup, sessions = TLS_ROUTES[route]
+    if cell in TLS_CONNECTS:
+        outcome = {
+            "batches": 1,
+            "cleanup": cleanup,
+            "cleanup_failures": [],
+            "delivery": "COMPLETE",
+            "end": "COMPLETE",
+            "primary": None,
+            "remote": "TRANSACTION_ACK",
+            "rows": 4,
+            "source": "EOF",
+            "transaction": "COMMIT_ACK",
+        }
+        protocol = None if TLS_CELLS[cell][1] == "disable" else "TLSv1.3"
+        result = {"outcome": outcome, "route": route, "rows": ROWS}
+        return {"result": result, "readers": [protocol] * sessions}
+    primary = ["PIE-R2004", None, "admission", None, "OperationalError"]
+    outcome = {
+        "batches": 0,
+        "cleanup": cleanup,
+        "cleanup_failures": [],
+        "delivery": "FAILED",
+        "end": "FAILED",
+        "primary": primary,
+        "remote": "REMOTE_QUIESCENCE_UNCONFIRMED",
+        "rows": 0,
+        "source": "FAILED",
+        "transaction": "NOT_STARTED",
+    }
+    refused = {
+        "cause": "OperationalError",
+        "chained": False,
+        "code": "PIE-R2004",
+        "detail": None,
+        "outcome": outcome,
+        "shown": False,
+        "sqlstate": None,
+    }
+    return {"result": {"refused": refused, "route": route}, "readers": []}
+
+
+def tls_facts(record: Any, reason: str) -> Any:
+    """The worker's public result and, from the server log, the TLS protocol
+    of each reader session (None without TLS); no other user's session."""
+    value = result(record, reason)
+    log = (record.get("witness") or {}).get("log")
+    need(type(log) is list, reason)
+    readers = []
+    for user, entries in cast(list[Any], log):
+        need(user in ("pietto_reader", "[unknown]"), reason + "_SESSION")
+        if user == "pietto_reader":
+            authorized = [
+                m for _s, m in entries if m.startswith("connection authorized:")
+            ]
+            need(len(authorized) == 1, reason + "_SESSION")
+            protocol = TLS_PROTOCOL.search(authorized[0])
+            readers.append(protocol and protocol.group(1))
+    return {"result": value, "readers": readers}
+
+
+def check_postgres_tls(report: Any) -> Any:
+    """Both routes' TLS profiles against the server's real certificates: the
+    cells equal 0.2.3's facts but the registered ones; a refused cell never
+    reaches the startup message, so no user name or password leaves."""
+    check_install(
+        report.get("install", {}), ("execute-postgres", "execute-postgres-adbc")
+    )
+    check_server(report.get("server") or {})
+    certificates = report.get("certificates") or {}
+    need(sorted(certificates) == TLS_MATERIAL, "TLS_MATERIAL")
+    need(all(hex64(value) for value in certificates.values()), "TLS_MATERIAL")
+    need(
+        report.get("served")
+        == {name: certificates[name] for name in ("server", "elsewhere", "common")},
+        "TLS_SERVED",
+    )
+    cells = report.get("cells") or {}
+    names = [cell + "/" + route for cell in TLS_CELLS for route in TLS_ROUTES]
+    need(sorted(cells) == sorted(names), "TLS_CELLS")
+    native = not str((report.get("context") or {}).get("wheel")).endswith(
+        "-py3-none-any.whl"
+    )
+    registered = []
+    for name in names:
+        reason = "TLS_" + name.replace("/", "_").upper()
+        need(cells[name].get("cell") == list(TLS_CELLS[name.split("/")[0]]), reason)
+        facts = tls_facts(cells[name], reason)
+        if native and name in TLS_REGISTERED:
+            row, instead = TLS_REGISTERED[name]
+            need(facts == tls_facts(cells[instead], reason), reason + "_" + row)
+            registered.append(row)
+            continue
+        need(facts == tls_expected(*name.split("/")), reason)
+    need((report.get("cleanup") or {}).get("status") == "success", "RESOURCE_CLEANUP")
+    return {"family": "postgres_tls", "verdict": "ACCEPTED", "registered": registered}
+
+
 def check(report: Any) -> Any:
     need(type(report) is dict and report.get("format") == FORMAT, "ENVELOPE")
     family = report.get("family")
     need(
         family
-        in ("consumer", "mysql", "postgres", "postgres_adbc", "postgres_adbc_native"),
+        in (
+            "consumer",
+            "mysql",
+            "postgres",
+            "postgres_adbc",
+            "postgres_adbc_native",
+            "postgres_tls",
+        ),
         "ENVELOPE",
     )
     family = cast(str, family)
@@ -2223,4 +2367,5 @@ def check(report: Any) -> Any:
         "postgres": check_postgres,
         "postgres_adbc": check_postgres_adbc,
         "postgres_adbc_native": check_postgres_adbc_native,
+        "postgres_tls": check_postgres_tls,
     }[family](report)

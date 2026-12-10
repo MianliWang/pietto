@@ -1587,7 +1587,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.family == "worker":
         raise SystemExit(worker())
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "src")]
+    sys.path[:0] = [str(ROOT / "tests")]
     import _pietto_execution_joint_acceptance_check as check
 
     if args.family == "check":

@@ -99,16 +99,14 @@ def check(report: Any) -> dict[str, str]:
     need(identity.get("server") == "8.4.12", "SERVER")
     need(identity.get("wheel_sha256") == report.get("wheel_sha256"), "WHEEL")
     origins = document(identity.get("origins"), "ORIGINS")
+    # The client is built into the wheel (l5depsdrop): the prefix holds no
+    # mysql-connector-python, and pyarrow is the one driver dependency.
     need(
-        set(origins) >= {"pietto", "mysql.connector.connection"}
+        set(origins) == {"pietto"}
         and all(type(value) is str and len(value) == 64 for value in origins.values()),
         "ORIGINS",
     )
-    need(
-        identity.get("drivers")
-        == {"mysql-connector-python": "26.10.0", "pyarrow": "26.0.1"},
-        "DRIVER_PINS",
-    )
+    need(identity.get("drivers") == {"pyarrow": "26.0.1"}, "DRIVER_PINS")
     telemetry = document(report.get("telemetry"), "OTEL")
     witness_wheels = document(report.get("otel_wheels"), "OTEL_WHEELS")
     need(
@@ -386,8 +384,8 @@ with trace.get_tracer("pietto.s06.witness").start_as_current_span("mysql-public"
 result["telemetry"]={"versions":{name:importlib.metadata.version(name) for name in ("opentelemetry-api","opentelemetry-sdk","wrapt")},
  "recording":True,"exporters":[],"selected_wheel":config["selected_wheel"]}
 result["identity"]={"interpreter":[platform.python_implementation(),platform.python_version(),platform.system()],
- "origins":{name:hashlib.sha256(Path(__import__(name,fromlist=["*"]).__file__).read_bytes()).hexdigest() for name in ("pietto","mysql.connector.connection")},
- "drivers":{name:importlib.metadata.version(name) for name in ("mysql-connector-python","pyarrow")}}
+ "origins":{name:hashlib.sha256(Path(__import__(name,fromlist=["*"]).__file__).read_bytes()).hexdigest() for name in ("pietto",)},
+ "drivers":{name:importlib.metadata.version(name) for name in ("pyarrow",)}}
 print(json.dumps(result),flush=True)
 """
 

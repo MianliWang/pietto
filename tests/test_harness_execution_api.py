@@ -2547,6 +2547,154 @@ def test_the_checker_refuses_each_damaged_postgres_adbc_native_fact(damage, reas
         check.check(report)
 
 
+def postgres_tls_report(wheel="pietto-0.2.3-cp313-abi3-manylinux_2_28_x86_64.whl"):
+    """Literal raw facts of the TLS cells as `wheel` records them: 0.2.3's
+    facts, and for a native wheel RG-SW-23's cell refused like `mismatch`."""
+    native = not wheel.endswith("-py3-none-any.whl")
+    digests = {
+        name: format(i, "x") * 64 for i, name in enumerate(check.TLS_MATERIAL, 1)
+    }
+    cells = {}
+    for cell in check.TLS_CELLS:
+        for route in check.TLS_ROUTES:
+            name = cell + "/" + route
+            source = "mismatch" if native and name in check.TLS_REGISTERED else cell
+            facts = check.tls_expected(source, route)
+            log = [
+                [
+                    "pietto_reader",
+                    [
+                        [
+                            "LOG",
+                            "connection authorized: user=pietto_reader database=phase66"
+                            " application_name=pietto_private_execution"
+                            + (
+                                ""
+                                if protocol is None
+                                else f" SSL enabled (protocol={protocol},"
+                                " cipher=TLS_AES_256_GCM_SHA384, bits=256)"
+                            ),
+                        ],
+                        ["LOG", "statement: COMMIT"],
+                    ],
+                ]
+                for protocol in facts["readers"]
+            ]
+            if source == "wrong_ca":
+                alert = "could not accept SSL connection: tlsv1 alert unknown ca"
+                log = [["[unknown]", [["LOG", alert]]]]
+            cells[name] = {
+                "returncode": 0,
+                "result": facts["result"],
+                "witness": {"log": log},
+                "cell": list(check.TLS_CELLS[cell]),
+            }
+    return {
+        "format": check.FORMAT,
+        "family": "postgres_tls",
+        "context": {"wheel": wheel},
+        "install": _install("execute-postgres", "execute-postgres-adbc"),
+        "server": copy.deepcopy(postgres_report()["server"]),
+        "certificates": digests,
+        "served": {name: digests[name] for name in ("server", "elsewhere", "common")},
+        "cells": cells,
+        "cleanup": {"status": "success"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("wheel", "registered"),
+    (
+        ("pietto-0.2.3-cp313-abi3-manylinux_2_28_x86_64.whl", ["RG-SW-23"]),
+        ("pietto-0.2.3-py3-none-any.whl", []),
+    ),
+)
+def test_the_checker_accepts_the_tls_cells_of_both_builds(wheel, registered):
+    assert check.check(postgres_tls_report(wheel)) == {
+        "family": "postgres_tls",
+        "verdict": "ACCEPTED",
+        "registered": registered,
+    }
+
+
+def _reader(record, protocol):
+    record["witness"]["log"][0][1][0][1] = (
+        "connection authorized: user=pietto_reader database=phase66"
+        + ("" if protocol is None else f" SSL enabled (protocol={protocol}, bits=256)")
+    )
+
+
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    (
+        # RG-SW-23 is the native build's: on 0.2.3 that cell connects.
+        (
+            lambda r: r["context"].update(wheel="pietto-0.2.3-py3-none-any.whl"),
+            "TLS_COMMON_NAME_POSTGRES_ROWS",
+        ),
+        # A refusal that reached the server's startup is no TLS refusal.
+        (
+            lambda r: r["cells"]["wrong_ca/postgres_rows"]["witness"].update(
+                log=[["pietto_reader", [["LOG", "connection authorized: user=x"]]]]
+            ),
+            "TLS_WRONG_CA_POSTGRES_ROWS",
+        ),
+        (
+            lambda r: r["cells"]["mismatch/postgres_adbc"]["result"].update(
+                rows=[[2, "two"]]
+            ),
+            "TLS_MISMATCH_POSTGRES_ADBC",
+        ),
+        (
+            lambda r: r["cells"]["wrong_ca/postgres_adbc"]["result"]["refused"].update(
+                shown=True
+            ),
+            "TLS_WRONG_CA_POSTGRES_ADBC",
+        ),
+        (
+            lambda r: _reader(r["cells"]["verified/postgres_rows"], "TLSv1.2"),
+            "TLS_VERIFIED_POSTGRES_ROWS",
+        ),
+        (
+            lambda r: _reader(r["cells"]["require/postgres_adbc"], None),
+            "TLS_REQUIRE_POSTGRES_ADBC",
+        ),
+        (
+            lambda r: _reader(r["cells"]["disable/postgres_rows"], "TLSv1.3"),
+            "TLS_DISABLE_POSTGRES_ROWS",
+        ),
+        (
+            lambda r: r["cells"]["common_name/postgres_adbc"]["result"][
+                "outcome"
+            ].update(end="FAILED"),
+            "TLS_COMMON_NAME_POSTGRES_ADBC",
+        ),
+        (
+            lambda r: r["cells"]["require/postgres_rows"]["witness"]["log"].append(
+                ["pietto_manager", []]
+            ),
+            "TLS_REQUIRE_POSTGRES_ROWS_SESSION",
+        ),
+        (lambda r: r["cells"].pop("disable/postgres_adbc"), "TLS_CELLS"),
+        # The cell ran with another CA file than its table names.
+        (
+            lambda r: r["cells"]["wrong_ca/postgres_rows"].update(
+                cell=["server", "require", "ca"]
+            ),
+            "TLS_WRONG_CA_POSTGRES_ROWS",
+        ),
+        (lambda r: r["served"].update(common=r["certificates"]["ca"]), "TLS_SERVED"),
+        (lambda r: r["certificates"].pop("other_ca"), "TLS_MATERIAL"),
+        (lambda r: r["cleanup"].update(status="failed"), "RESOURCE_CLEANUP"),
+    ),
+)
+def test_the_checker_refuses_each_damaged_tls_fact(damage, reason):
+    report = postgres_tls_report()
+    damage(report)
+    with pytest.raises(check.Rejected, match="^" + reason + "$"):
+        check.check(report)
+
+
 def test_the_fixture_is_the_documented_setup_and_hides_every_password():
     """The fixture runs the documented relation and role statements (database
     `app` replaced), its rows are the oracle's, the reader's password reaches

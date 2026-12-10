@@ -24,11 +24,8 @@ def report():
             "interpreter": ["CPython", "3.13.13", "Linux"],
             "server": "8.4.12",
             "wheel_sha256": origin,
-            "origins": {"pietto": origin, "mysql.connector.connection": origin},
-            "drivers": {
-                "mysql-connector-python": "26.10.0",
-                "pyarrow": "26.0.1",
-            },
+            "origins": {"pietto": origin},
+            "drivers": {"pyarrow": "26.0.1"},
         },
         "telemetry": {
             "versions": {

@@ -8,6 +8,8 @@ for both families; row 4, Docker with the pinned image, for `postgres`):
         --wheel WHEEL --interpreter CPYTHON [--house DIR] [--cache DIR]
     python tests/_pietto_execution_api_probe.py postgres --directory NEW \\
         --wheel WHEEL --interpreter CPYTHON [--house DIR] [--cache DIR]
+    python tests/_pietto_execution_api_probe.py postgres_tls --directory NEW \\
+        --wheel WHEEL --interpreter CPYTHON [--house DIR] [--cache DIR]
     python tests/_pietto_execution_api_probe.py check --report REPORT
 
 Each family materializes fresh prefixes of the exact wheel from the verified
@@ -2486,6 +2488,210 @@ def postgres_adbc_native(directory, *, wheel, interpreter, house_root=None, cach
     return finish(directory, report)
 
 
+TLS_WORKER = r"""
+import json, sys
+config = json.loads(sys.stdin.readline())
+import pietto.execution as pe
+password = config["password"]
+def facts(outcome):
+    p = outcome.primary
+    return {"end": outcome.end, "source": outcome.source,
+        "transaction": outcome.transaction, "delivery": outcome.delivery,
+        "cleanup": outcome.cleanup, "remote": outcome.remote_source_use_end,
+        "rows": outcome.rows, "batches": outcome.batches,
+        "primary": None if p is None else [p.code, p.detail, p.phase, p.sqlstate, p.cause],
+        "cleanup_failures": [[f.code, f.phase, f.cause] for f in outcome.cleanup_failures]}
+query = pe.compile_query(config["project"], module="main.pietto", kind="table",
+    name="active_items", dialect="postgres", emission_contract="contract.json",
+    literal_policy="bind-safe")
+access = pe.PostgresAccess("127.0.0.1", config["port"], "phase66", "pietto_reader",
+    password, config["sslmode"], config["ca_file"])
+premise = pe.PostgresDeploymentPremise(schemas=("fixture", "pg_catalog"))
+handle = pe.execute(query, route=config["route"], access=access, premise=premise)
+result = {"route": handle.route}
+try:
+    import pyarrow as pa
+    rows = []
+    with handle:
+        for batch in handle:
+            with batch:
+                rows.extend(pa.record_batch(batch).to_pylist())
+    result.update(rows=sorted([r["id"], r["label"]] for r in rows),
+        outcome=facts(handle.outcome))
+except pe.AttemptFailed as error:
+    result["refused"] = {"code": error.code, "detail": error.detail,
+        "cause": error.failure.cause, "sqlstate": error.failure.sqlstate,
+        "shown": password in str(error) + repr(error),
+        "chained": error.__cause__ is not None or error.__context__ is not None,
+        "outcome": None if error.outcome is None else facts(error.outcome)}
+print(json.dumps(result))
+"""
+# The TLS cells, in serving order: the certificate the server presents (made by
+# `tls_material`), the caller's sslmode and its CA file.
+TLS_CELLS = (
+    ("require", "server", "require", None),
+    ("verified", "server", "require", "ca"),
+    ("wrong_ca", "server", "require", "other_ca"),
+    ("disable", "server", "disable", None),
+    ("mismatch", "elsewhere", "require", "ca"),
+    ("common_name", "common", "require", "ca"),
+)
+TLS_ROUTES = {
+    "postgres_rows": "execute-postgres",
+    "postgres_adbc": "execute-postgres-adbc",
+}
+
+
+def certificate_digest(pem):
+    import ssl
+
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+
+
+def presented(port):
+    """The sha256 of the certificate the server presents after an SSLRequest."""
+    import ssl
+    import struct
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+        raw.sendall(struct.pack("!ii", 8, 80877103))
+        if raw.recv(1) != b"S":
+            raise ValueError("TLS_NOT_OFFERED")
+        with context.wrap_socket(raw) as channel:
+            certificate = channel.getpeercert(binary_form=True) or b""
+            return hashlib.sha256(certificate).hexdigest()
+
+
+def serve_certificate(resources, material, name):
+    """The server presents certificate `name` to new connections from now on;
+    returns the digest of what it presents (checked against the file)."""
+    target = "/tmp/pietto-tls-" + name
+    paths = (material[name], material[name].with_name(name + "-key.pem"))
+    for path, suffix in zip(paths, ("-cert.pem", "-key.pem")):
+        resources.docker(
+            "cp", str(path), resources.container_id + ":" + target + suffix
+        )
+    root = ("exec", "--user", "root", resources.container_id)
+    resources.docker(
+        *root, "chown", "postgres:postgres", target + "-cert.pem", target + "-key.pem"
+    )
+    resources.docker(*root, "chmod", "600", target + "-key.pem")
+    with resources.manager.cursor() as cursor:
+        cursor.execute(f"ALTER SYSTEM SET ssl_cert_file = '{target}-cert.pem'")
+        cursor.execute(f"ALTER SYSTEM SET ssl_key_file = '{target}-key.pem'")
+        cursor.execute("SELECT pg_reload_conf()")
+    wanted = certificate_digest(paths[0].read_text())
+    end = time.monotonic() + 10
+    while (served := presented(resources.port)) != wanted:
+        if time.monotonic() > end:
+            raise ValueError("TLS_CERTIFICATE_NOT_SERVED " + name)
+        time.sleep(0.1)
+    return served
+
+
+def tls_case(python, cwd, config):
+    """One fresh TLS worker between two server-log markers, never through the
+    relay (it presents its own certificate): the server log of every session
+    but the manager's, a handshake the server failed under `[unknown]`."""
+    import _pietto_execution_pg_witness as pg_witness
+
+    witness = WITNESS
+    assert witness is not None
+    since = time.time() - 2
+    begin = witness._mark("begin")
+    record = run(python, ["-c", TLS_WORKER], cwd=cwd, stdin=json.dumps(config) + "\n")
+    end = witness._mark("end")
+    lines = witness.log_since(since, begin, end)
+    out = record.pop("stdout").strip().splitlines()
+    record["result"] = (
+        json.loads(out[-1]) if record["returncode"] == 0 and out else None
+    )
+    record["witness"] = {"log": pg_witness.parse_log(lines, "pietto_manager")}
+    return record
+
+
+def postgres_tls(directory, *, wheel, interpreter, house_root=None, cache=None):
+    """The PostgreSQL TLS cells of both routes against the fixture: two CAs
+    and the server certificates are made at run time and served in turn; each
+    cell runs one fresh worker per route (`require` with no CA, a CA with the
+    chain and the address matching, a wrong CA, a name mismatch, a certificate
+    that names the address only in its common name, and `disable`)."""
+    global WITNESS
+    import _pietto_execution_pg_witness as pg_witness
+    import _pietto_target_conformance_resources as resources_module
+    from _pietto_execution_api import tls_material, write_example
+
+    directory.mkdir(mode=0o700)
+    started = time.monotonic()
+    pythons, install = prefixes(
+        directory,
+        {recipe: (recipe,) for recipe in TLS_ROUTES.values()},
+        wheel=wheel,
+        interpreter=interpreter,
+        house_root=house_root or directory,
+        cache=cache,
+    )
+    report = {
+        "format": FORMAT,
+        "family": "postgres_tls",
+        "context": context(wheel),
+        "install": install,
+    }
+    work = directory / "work"
+    work.mkdir()
+    project = write_example(work)
+    (directory / "tls").mkdir(mode=0o700)
+    material = tls_material(directory / "tls")
+    report["certificates"] = {
+        name: certificate_digest(path.read_text()) for name, path in material.items()
+    }
+    pins = json.loads((ROOT / "tests/phase66_target_pins.json").read_text())
+    (directory / "resources").mkdir()
+    resources = resources_module.Resources(
+        "postgres", pins["targets"]["postgres"], directory / "resources"
+    )
+    passwords = {role: secrets.token_hex(16) for role in ROLES}
+    try:
+        resources.acquire()
+        report["server"] = prepare_server(resources, passwords)
+        report["image"] = resources.runtime_image_id
+        WITNESS = pg_witness.Witness(resources)
+        report["served"], report["cells"] = {}, {}
+        for name, served, sslmode, ca in TLS_CELLS:
+            if served not in report["served"]:
+                report["served"][served] = serve_certificate(
+                    resources, material, served
+                )
+            for route, recipe in TLS_ROUTES.items():
+                report["cells"][name + "/" + route] = record = tls_case(
+                    pythons[recipe],
+                    work,
+                    {
+                        "project": str(project),
+                        "password": passwords["pietto_reader"],
+                        "port": resources.port,
+                        "route": route,
+                        "sslmode": sslmode,
+                        "ca_file": None if ca is None else str(material[ca]),
+                    },
+                )
+                record["cell"] = [served, sslmode, ca]
+    finally:
+        if WITNESS is not None:
+            WITNESS.close()
+            WITNESS = None
+        report["cleanup"] = resources.cleanup()
+        if resources.offline:
+            report["offline_resources"] = resources.events
+        for path in (directory / "tls").glob("*-key.pem"):
+            path.unlink()
+    report["seconds"] = time.monotonic() - started
+    return finish(directory, report)
+
+
 def main():
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument(
@@ -2496,6 +2702,7 @@ def main():
             "postgres",
             "postgres_adbc",
             "postgres_adbc_native",
+            "postgres_tls",
             "check",
         ),
     )
@@ -2520,6 +2727,7 @@ def main():
             "postgres": postgres,
             "postgres_adbc": postgres_adbc,
             "postgres_adbc_native": postgres_adbc_native,
+            "postgres_tls": postgres_tls,
         }[args.family]
         verdict = run_family(
             args.directory,
