@@ -80,7 +80,8 @@ name = "adbc_faults"
 [[test]]
 name = "sqlite_oracle"
 
-# These set the process's working directory, so each keeps a process of its own.
+# The slowest oracle cells, each a binary of its own so they run side by side; compile_oracle
+# sets the process's working directory per input.
 [[test]]
 name = "checked_oracle"
 

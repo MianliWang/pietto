@@ -25,10 +25,6 @@ use pietto_project_core::ports::{DecimalValue, PyValue};
 use pyvalue::json::{Key, Value as Json};
 use pyvalue::{PyInt, PyStr};
 
-/// Both tests set the process's working directory per input and compile relative to it, so they
-/// take turns: side by side, one could compile in the directory the other just set.
-static CWD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 thread_local! {
     /// Set while a case of `checked_requests_` runs under `catch_unwind`: that panic is counted
     /// as waiting, so it alone is not printed.
@@ -57,6 +53,13 @@ fn items(json: &Json) -> &[Json] {
         Json::Array(items) => items,
         other => panic!("not a list: {other:?}"),
     }
+}
+
+/// The project as the oracle named it, relative to the input directory it ran in: joined here
+/// rather than set as the process's working directory, so the two tests run side by side.
+fn project(input: &std::path::Path, args: &Json) -> Value {
+    let root = input.join(text(get(args, "project")));
+    Value::Str(PyStr::from(root.to_str().expect("a UTF-8 fixture path")))
 }
 
 fn s(text: &str) -> Json {
@@ -306,9 +309,6 @@ fn checked(result: &_saved::CheckedRequest) -> Json {
 
 #[test]
 fn checked_requests_match_the_oracle() {
-    let _cwd = CWD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = std::env::var("PIETTO_CHECKED_VECTORS").unwrap_or_else(|_| {
         concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -352,9 +352,8 @@ fn checked_requests_match_the_oracle() {
             }
             _ => Value::Str(PyStr::from("preserve")),
         };
-        std::env::set_current_dir(projects.join(&input)).unwrap();
         let query = _query::compile_query(
-            &arg("project"),
+            &project(projects.join(&input), args),
             &arg("module"),
             &arg("kind"),
             &arg("name"),
@@ -505,9 +504,6 @@ fn operation_reply(r: &pietto_execution::execution::_workspace::OperationReply) 
 fn save_registrations_match_the_oracle() {
     use pietto_execution::execution::_workspace;
     use std::ops::ControlFlow;
-    let _cwd = CWD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = std::env::var("PIETTO_SAVE_VECTORS").unwrap_or_else(|_| {
         concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/save.vectors").to_owned()
     });
@@ -548,9 +544,8 @@ fn save_registrations_match_the_oracle() {
             }
             _ => Value::Str(PyStr::from("preserve")),
         };
-        std::env::set_current_dir(projects.join(&input)).unwrap();
         let query = _query::compile_query(
-            &arg("project"),
+            &project(projects.join(&input), args),
             &arg("module"),
             &arg("kind"),
             &arg("name"),
