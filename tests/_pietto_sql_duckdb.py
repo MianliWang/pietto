@@ -171,13 +171,6 @@ JOINED = """query result(least: Int):
         rate = buyers.rate
         buyer = buyers.id
 """
-JOINED_SQL = (
-    'SELECT "c0" AS "id", "c6" AS "name", "c10" AS "rate", "c8" AS "buyer"'
-    ' FROM temp.main."pietto_arrow_0"'
-    ' INNER JOIN temp.main."pietto_arrow_1" ON "c1" = "c5" AND "c6" = "c2"'
-    ' LEFT JOIN temp.main."pietto_arrow_2" ON "c8" = "c0"'
-    ' WHERE "c1" >= CAST($1 AS BIGINT)'
-)
 # Aggregates over JOIN rows, each orders row matching one customer by its
 # declared key; each qualified read names its own input.
 JOINED_GROUPED = """query result(least: Int):
@@ -193,14 +186,6 @@ JOINED_GROUPED = """query result(least: Int):
     order by:
         total desc
 """
-JOINED_GROUPED_SQL = (
-    'SELECT "c6" AS "name", count(*) AS "n", CAST(sum("c1") AS BIGINT) AS "total",'
-    ' max("c4") AS "top" FROM temp.main."pietto_arrow_0"'
-    ' INNER JOIN temp.main."pietto_arrow_1" ON "c1" = "c5"'
-    ' GROUP BY "pietto_arrow_1"."c6"'
-    ' HAVING CAST(sum("pietto_arrow_0"."c1") AS BIGINT) >= CAST($1 AS BIGINT)'
-    ' ORDER BY CAST(sum("pietto_arrow_0"."c1") AS BIGINT) DESC NULLS FIRST'
-)
 
 
 # `orders` read twice through a row-input alias: each order left-joined to
@@ -244,14 +229,6 @@ SELF_GROUPED = """query result(least: Int):
     order by:
         total desc
 """
-SELF_GROUPED_SQL = (
-    'SELECT "c8" AS "ok", count(*) AS "n", CAST(sum("c1") AS BIGINT) AS "total",'
-    ' max("c9") AS "top" FROM temp.main."pietto_arrow_0"'
-    ' LEFT JOIN temp.main."pietto_arrow_1" ON "c5" = "c1"'
-    ' GROUP BY "pietto_arrow_1"."c8"'
-    ' HAVING CAST(sum("pietto_arrow_0"."c1") AS BIGINT) >= CAST($1 AS BIGINT)'
-    ' ORDER BY CAST(sum("pietto_arrow_0"."c1") AS BIGINT) DESC NULLS FIRST'
-)
 # Each order joined to the orders of its note, a nullable key, filtered by a
 # field of the second read.
 TWIN_JOINED = """table result:
@@ -263,11 +240,6 @@ TWIN_JOINED = """table result:
         id = orders.id
         other = twin.id
 """
-TWIN_JOINED_SQL = (
-    'SELECT "c0" AS "id", "c5" AS "other" FROM temp.main."pietto_arrow_0"'
-    ' INNER JOIN temp.main."pietto_arrow_1" ON "c7" = "c2"'
-    " WHERE \"c9\" >= CAST('0.0' AS DOUBLE)"
-)
 
 
 def joined_contract() -> dict[str, Any]:

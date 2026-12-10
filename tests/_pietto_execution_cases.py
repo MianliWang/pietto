@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-from decimal import Decimal
-from uuid import UUID
 
 ROUTES = ("postgres_rows", "mysql_rows", "postgres_adbc")
 CASES = {
@@ -63,23 +60,6 @@ def parameters(target, index):
     )
 
 
-def fixture_rows(target):
-    uid = UUID("00112233-4455-6677-8899-aabbccddeeff")
-    value = (
-        9007199254740993,
-        True if target == "postgres" else 1,
-        -0.0,
-        "雪e\u0301😀",
-        Decimal("12.30"),
-        datetime(2001, 2, 3, 4, 5, 6, 123456),
-        uid if target == "postgres" else uid.bytes,
-    )
-    return [(1, *value), (2, *value), (3, *([None] * 7))]
-
-
-SCALAR_SELECT = (
-    "SELECT v_int, v_bool, v_float, v_text, v_decimal, v_time, v_uuid FROM p68_values"
-)
 LABELS = ("v_int", "v_bool", "v_float", "v_text", "v_decimal", "v_time", "v_uuid")
 FAMILIES = {
     "direct/projection": "S03/S06: preserve current direct-field producer correspondence",

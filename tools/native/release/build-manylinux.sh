@@ -22,7 +22,7 @@ curl --proto '=https' --tlsv1.2 -sSf -o /tmp/rustup-init \
     "https://static.rust-lang.org/rustup/archive/1.29.3/$arch-unknown-linux-gnu/rustup-init"
 echo "$rustup_sha256  /tmp/rustup-init" | sha256sum -c --quiet -
 chmod +x /tmp/rustup-init
-/tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.100.0
+/tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.100.0 --component clippy,rustfmt
 export PATH="$HOME/.cargo/bin:$PATH"
 
 py=/opt/python/cp313-cp313/bin/python  # the abi3 floor; maturin only reads its tag

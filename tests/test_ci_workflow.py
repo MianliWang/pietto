@@ -5,7 +5,9 @@ from copy import deepcopy
 import fnmatch
 import importlib.util
 import json
+import os
 import re
+import subprocess
 import sys
 import tomllib
 from typing import Any, cast
@@ -15,7 +17,7 @@ import pytest
 from pathlib import Path
 
 from _pietto_ci_workflow import job as _job
-from scripts import publish_release
+from scripts import ci_rust_cache, publish_release
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = REPO_ROOT / ".github/workflows/ci.yml"
@@ -38,6 +40,9 @@ RELEASE_IMAGES = {
     "linux-x86_64": "quay.io/pypa/manylinux_2_28_x86_64@sha256:d086f64cddcace250ef0f0073583c51b8298159303290a730c9f59bd91edfd2c",
     "linux-aarch64": "quay.io/pypa/manylinux_2_28_aarch64@sha256:34a5e614a4eb26f73f8bf44cbbf2acf8011620453d03ea35a58537bb3cde44de",
 }
+# The recipe that builds a Linux wheel in its image: the release's, Gate 2's and, since
+# its SQLite is the qualified build, the push's Linux wheel (PL.138 (8)).
+RECIPE = "tools/native/release/build-manylinux.sh"
 WINDOWS_SHARDS = ("sql-a-f-and-areas", "sql-g-and-semantic", "sql-h-z")
 PYTHON_VERSION_PATH = REPO_ROOT / ".python-version"
 PRIMARY = (("3.13", "thirteen"), ("3.14", "fourteen"))
@@ -56,23 +61,35 @@ EXPECTED_JOBS = (
     "qualified_thirteen",
     *(
         NATIVE_JOBS := (
-            "native_checks",
+            "native_lint",
+            "native_duckdb",
+            "native_oracle",
             "native_wheel_linux",
             "native_ab_linux",
             "native_wheel",
+            "native_ab",
             "native_tests",
         )
     ),
     "target_conformance",
     "target_conformance_aggregate",
 )
-# The native Rust jobs run on the pinned images of the wheel platforms, since
-# the compiler enters the bundled SQLite's identity.
-NATIVE_RUNNERS = {
-    "native_checks": "ubuntu-24.04",
+# The native jobs that build rust/, each on the build cache, run on the pinned images
+# of the wheel platforms, since the compiler enters the bundled SQLite's identity; each
+# other platform's A/B job runs on that platform's.
+BUILDS = {
+    "native_lint": "ubuntu-24.04",
+    "native_duckdb": "ubuntu-24.04",
+    "native_oracle": "ubuntu-24.04",
     "native_wheel_linux": "ubuntu-24.04",
     "native_wheel": "${{ matrix.os }}",
     "native_tests": "${{ matrix.os }}",
+}
+NATIVE_RUNNERS = BUILDS | {"native_ab": "${{ matrix.os }}"}
+# The build cache's two composite actions (PL.153 (4)).
+CACHE_ACTIONS = {
+    step: REPO_ROOT / f".github/actions/rust-cache/{step}/action.yml"
+    for step in ("restore", "save")
 }
 # The target jobs run on 3.13; the qualified job's CPython comes from uv. The wheel
 # jobs build with 3.13 one abi3 wheel that every Python installs.
@@ -81,6 +98,8 @@ EXPECTED_PINS = {
     for job in (*EXPECTED_JOBS, *DAILY_JOBS)
 } | {
     "qualified_thirteen": [],
+    "native_lint": [],
+    "native_duckdb": [],
     "native_tests": [],
 }
 ACTIONS = {
@@ -143,23 +162,24 @@ def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
         ]
         assert "fail-fast: false" in runtime
         assert "include:" not in runtime and "exclude:" not in runtime
-    # Three seven-way runtime matrices and the two-target matrix: 34 Python jobs
-    # once topology 5 took the nine Windows jobs off the push, and the 9 native
-    # Rust jobs that topology 6 left on it. From topology 7 (SW-05) each Python
-    # job installs the run's Linux wheel, and the A/B has a job of its own: 6
-    # native jobs start, the 19 that install the wheel and the A/B start once the
-    # wheel's job ends, the three other wheels once the A/B ends, beside 24 others
-    # at most (27, within the account's 40 concurrent hosted jobs, so no job waits
-    # for queue order, PL.146), and the completions and the aggregate wait for theirs.
+    # Two six-way runtime matrices and the two-target matrix: 22 Python jobs once
+    # topology 7 (SW-05) retired 3.12. Each installs the run's Linux wheel, and the
+    # A/B has a job of its own. PL.153 (4) split the Rust checks in three, each
+    # platform's tests in three shards and each other platform's wheel from its A/B
+    # job: 23 native jobs. 19 native jobs start; the 19 that install the wheel and
+    # the Linux A/B start once the wheel's job ends, beside the other 18 (38, within
+    # the account's 40 concurrent hosted jobs, so no job waits for queue order,
+    # PL.146); the other A/B jobs once their four jobs end, and the completions and
+    # the aggregate wait for theirs.
     realized = _realized_job_names(workflow)
     assert sorted(realized) == sorted(ci.workloads.natural_jobs(ci.POLICY))
-    assert len(realized) == 32
+    assert len(realized) == 45
     needs = {
         job: re.findall(r"(?m)^    needs: (.*)$", _job(workflow, job))
         for job in EXPECTED_JOBS
     }
     first = [job for job in EXPECTED_JOBS if not needs[job]]
-    assert first == ["native_checks", "native_wheel_linux", "native_tests"]
+    assert first == [*BUILDS]
     installing = [
         j
         for j in EXPECTED_JOBS
@@ -174,15 +194,15 @@ def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
         "qualified_thirteen",
         "target_conformance",
     ]
-    assert len(_realized_job_names(workflow, first)) == 6
+    started = len(_realized_job_names(workflow, first))
+    assert started == 19
     assert needs["native_ab_linux"] == ["native_wheel_linux"]
-    assert needs["native_wheel"] == ["native_ab_linux"]
-    platforms = len(_realized_job_names(workflow, ["native_wheel"]))
-    assert len(_realized_job_names(workflow, installing)) + 6 - 1 + platforms == 27
+    assert needs["native_ab"] == ["[native_wheel, native_ab_linux]"]
+    assert len(_realized_job_names(workflow, installing)) + 1 + started - 1 == 38
     waiting = [
         job
         for job in EXPECTED_JOBS
-        if job not in first + installing + ["native_ab_linux", "native_wheel"]
+        if job not in first + installing + ["native_ab_linux", "native_ab"]
     ]
     assert waiting == [
         "python_thirteen",
@@ -202,52 +222,75 @@ def test_native_jobs_install_the_toolchain_the_repository_pins() -> None:
         f"{pinned['profile']} --component {','.join(pinned['components'])} "
         "--no-self-update\n"
     )
-    for job in NATIVE_RUNNERS:
-        assert _job(workflow, job).count(install) == 1
-    assert workflow.count("rustup toolchain install") == len(NATIVE_RUNNERS)
+    # The Linux wheel's toolchain is the release recipe's, in its container.
+    for job in BUILDS:
+        assert _job(workflow, job).count(install) == (job != "native_wheel_linux")
+    assert workflow.count("rustup toolchain install") == len(BUILDS) - 1
+    # Every install brings the pinned components: rustup otherwise adds them inside maturin's
+    # `cargo metadata`, where a failed install fails the release build.
+    recipe = (REPO_ROOT / RECIPE).read_text(encoding="utf-8")
+    components = ",".join(pinned["components"])
+    assert (
+        f" --default-toolchain {pinned['channel']} --component {components}\n" in recipe
+    )
+    release = RELEASE_PATH.read_text(encoding="utf-8")
+    assert release.count(install.removeprefix("run: ").removesuffix("\n") + " && ") == 1
     windows = WINDOWS_PATH.read_text(encoding="utf-8")
     assert _job(windows, "windows_wheel").count(install) == 1
     assert windows.count("rustup toolchain install") == 1
 
 
-def test_native_checks_regenerate_the_parser_tables_and_run_the_parse_oracle() -> None:
+def test_native_checks_lint_test_duckdb_and_run_the_parse_oracle() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-    checks = _job(workflow, "native_checks")
-    for command in (
-        "run: uv run python scripts/gen_parser_tables.py --check\n",
-        "run: uv run python scripts/gen_vocabulary.py --check\n",
-        "run: python3 -I scripts/vendor_duckdb.py --check\n",
-        "run: cargo clippy --locked --workspace --all-targets "
-        "--features pietto-native/duckdb -- -D warnings\n",
-        "cargo test --locked -p pietto-drivers --features duckdb --test duckdb_pending\n",
-        "cargo test --locked -p pietto-execution --features duckdb --test duckdb_oracle\n",
-        "cargo test --locked -p pietto-execution --features duckdb --lib\n",
-        "run: cargo test --locked -p pietto-cli-core --test portable_paths\n",
-        "rustup target add x86_64-pc-windows-msvc --toolchain 1.100.0\n",
-        "cargo clippy --locked --target x86_64-pc-windows-msvc -p pietto-winfs "
-        "-p pietto-cli-text -p pietto-project-base --all-targets -- -D warnings\n",
-        'uv run python scripts/dump_parse.py "$RUNNER_TEMP/parse-oracle.jsonl"\n',
-        'PIETTO_PARSE_ORACLE="$RUNNER_TEMP/parse-oracle.jsonl" '
-        'PIETTO_PARSE_TREES="$RUNNER_TEMP/parse-trees.jsonl" cargo test --locked '
-        "-p pietto-syntax --test oracle_parse -- --ignored\n",
-        'uv run python scripts/dump_parse.py --check "$RUNNER_TEMP/parse-trees.jsonl"\n',
-    ):
-        assert workflow.count(command) == checks.count(command) == 1
-    assert checks.index("uv sync --locked") < checks.index(
+    # Lane ciperf's split of the Rust checks (PL.153 (4)): each command in one job.
+    owners = {
+        "native_lint": (
+            "run: python3 -I scripts/vendor_duckdb.py --check\n",
+            "run: python3 -I scripts/gen_native_notices.py --check\n",
+            "run: cargo fmt --manifest-path rust/Cargo.toml --all --check\n",
+            "run: cargo clippy --locked --workspace --all-targets "
+            "--features pietto-native/duckdb -- -D warnings\n",
+            "rustup target add x86_64-pc-windows-msvc --toolchain 1.100.0\n",
+            "cargo clippy --locked --target x86_64-pc-windows-msvc -p pietto-winfs "
+            "-p pietto-cli-text -p pietto-project-base --all-targets -- -D warnings\n",
+            "run: python3 -I scripts/crate_graph.py rust\n",
+        ),
+        "native_duckdb": (
+            "cargo test --locked -p pietto-drivers --features duckdb --test duckdb_pending\n",
+            "cargo test --locked -p pietto-execution --features duckdb --test duckdb_oracle\n",
+            "cargo test --locked -p pietto-execution --features duckdb --lib\n",
+        ),
+        "native_oracle": (
+            "run: cargo test --locked -p pietto-cli-core --test portable_paths\n",
+            "run: uv run python scripts/gen_parser_tables.py --check\n",
+            "run: uv run python scripts/gen_vocabulary.py --check\n",
+            'uv run python scripts/dump_parse.py "$RUNNER_TEMP/parse-oracle.jsonl"\n',
+            'PIETTO_PARSE_ORACLE="$RUNNER_TEMP/parse-oracle.jsonl" '
+            'PIETTO_PARSE_TREES="$RUNNER_TEMP/parse-trees.jsonl" cargo test --locked '
+            "-p pietto-syntax --test oracle_parse -- --ignored\n",
+            'uv run python scripts/dump_parse.py --check "$RUNNER_TEMP/parse-trees.jsonl"\n',
+        ),
+    }
+    for job, commands in owners.items():
+        for command in commands:
+            assert workflow.count(command) == _job(workflow, job).count(command) == 1
+    oracle = _job(workflow, "native_oracle")
+    assert oracle.index("uv sync --locked") < oracle.index(
         "scripts/gen_parser_tables.py"
     )
     # The vendored duckdb's check fetches the index entry whose publication time G6
-    # reads, which a cold cargo home lacks; the DuckDB tests reuse clippy's engine.
-    at = checks.index
+    # reads, which a cold cargo home lacks.
+    at = _job(workflow, "native_lint").index
     assert (
         at("run: cargo fetch --locked\n")
         < at("scripts/vendor_duckdb.py --check")
         < at("scripts/crate_graph.py rust")
     )
-    assert at("cargo clippy --locked") < at("--test duckdb_oracle")
-    # Only the test jobs optimize their builds.
+    # Only the DuckDB and test jobs optimize their builds.
     opt = '      CARGO_PROFILE_DEV_OPT_LEVEL: "1"\n'
-    assert workflow.count(opt) == _job(workflow, "native_tests").count(opt) == 1
+    assert workflow.count(opt) == 2
+    for job in ("native_duckdb", "native_tests"):
+        assert _job(workflow, job).count(opt) == 1
 
 
 def test_linux_runs_the_scripted_postgres_cases_with_the_locked_driver() -> None:
@@ -257,7 +300,9 @@ def test_linux_runs_the_scripted_postgres_cases_with_the_locked_driver() -> None
     assert step.startswith(
         "        # postgres_scripted's cases that load the driver are ignored without\n"
     )
-    assert "        if: matrix.platform == 'linux-x86_64'\n" in step
+    assert (
+        "        if: matrix.platform == 'linux-x86_64' && matrix.shard == 'exec'\n"
+    ) in step
     assert (
         "python3 -m pip install --disable-pip-version-check --require-hashes "
         '--no-deps --only-binary :all: --target "$RUNNER_TEMP/adbc" '
@@ -265,10 +310,16 @@ def test_linux_runs_the_scripted_postgres_cases_with_the_locked_driver() -> None
     ) in step
     assert (
         'PIETTO_ADBC_LIBRARY="$RUNNER_TEMP/adbc/adbc_driver_postgresql/'
-        'libadbc_driver_postgresql.so" cargo test --locked --workspace '
-        "--test postgres_scripted -- --include-ignored\n"
+        'libadbc_driver_postgresql.so" cargo test --locked -p pietto-exec '
+        "--test integration -- --include-ignored postgres_scripted::\n"
     ) in step
     assert workflow.count(name) == workflow.count("--include-ignored") == 1
+    # The target and the filter are the crate's integration binary and its module.
+    crate = REPO_ROOT / "rust/crates/pietto-exec"
+    manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
+    assert {"name": "integration", "path": "tests/main.rs"} in manifest["test"]
+    main = (crate / "tests/main.rs").read_text(encoding="utf-8")
+    assert '\n#[path = "postgres_scripted.rs"]\nmod postgres_scripted;\n' in main
     # The driver is the wheel uv.lock locks for the execute-postgres-adbc extra.
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     (driver,) = (p for p in lock["package"] if p["name"] == "adbc-driver-postgresql")
@@ -300,75 +351,313 @@ def test_each_native_wheel_smoke_checks_the_build_identity() -> None:
         assert "import _dispatch" not in text and "project_compiled_loading" not in text
 
 
-def test_native_caches_follow_the_tree_and_every_push_wheel_compares() -> None:
+def test_every_push_wheel_compares() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
     windows = WINDOWS_PATH.read_text(encoding="utf-8")
     # The Linux wheel's A/B job compares it with the stored 0.2.3 outcomes, each other
-    # wheel of a push with that job's outcomes; the daily Windows wheel's jobs run the
-    # platform-neutral areas instead.
+    # wheel of a push with that job's outcomes or, off Linux, with 0.2.3 on its runner
+    # (below); the daily Windows wheel's jobs run the platform-neutral areas instead.
     compare = "python -I tests/_pietto_harness_conformance_ab.py "
-    for job in ("native_ab_linux", "native_wheel"):
+    for job in ("native_ab_linux", "native_ab"):
         assert _job(workflow, job).count(compare) == 1
     assert workflow.count(compare) == 2 and compare not in windows
     # With the duckdb_arrow route's engine in each comparison's CPython 3.13.13
     # environment, the comparison runs the exec cells, on Windows not yet.
     extra = '"$wheel[execute-duckdb]"; done\n'
-    for job in ("native_ab_linux", "native_wheel"):
+    for job in ("native_ab_linux", "native_ab"):
         assert _job(workflow, job).count(extra) == 1
     assert workflow.count(extra) == 2 and extra not in windows
     assert _job(workflow, "native_ab_linux").count("--ci-subset --exec ") == 1
     assert workflow.count("uv python install --no-bin 3.13.13\n") == 3
     outcomes = '"$RUNNER_TEMP/ab-outcomes/ab-outcomes.json"'
     assert _job(workflow, "native_ab_linux").count("--outcomes " + outcomes) == 1
-    assert _job(workflow, "native_wheel").count("--against " + outcomes) == 1
-    assert "\n    needs: native_ab_linux\n" in _job(workflow, "native_wheel")
+    assert _job(workflow, "native_ab").count("--against " + outcomes) == 1
     exec_flag = "EXEC: ${{ runner.os != 'Windows' && '--exec' || '' }}\n"
-    assert exec_flag in _job(workflow, "native_wheel")
-    # Each native cache is keyed by rust/ and restores the job's latest one for the same
-    # lock, else any, so a push rebuilds only the crates it changed. rust/ is hashed in a
-    # step before the cache's: the cache's post step evaluates its key again after the
-    # build, and hashFiles fails on a dangling symbolic link a test leaves under
-    # rust/target. On an exact hit rust/ is that build's own, so its files are dated
-    # back for cargo to reuse it.
-    hash_rust = (
-        "      - name: Hash rust/ before the build\n"
-        "(?:        #.*\n)+"
-        "        id: key\n"
-        + re.escape(
-            '        run: echo "rust=${{ hashFiles(\'rust/**\') }}" >> "$GITHUB_OUTPUT"\n'
-        )
-        + "      - name: Restore the dependency build cache\n"
+    assert exec_flag in _job(workflow, "native_ab")
+    # Each other platform's wheel builds at once and goes up for its A/B job, which
+    # alone waits for the Linux A/B job (PL.153 (4)).
+    wheel = "native-wheel-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}\n"
+    assert _job(workflow, "native_wheel").count("          name: " + wheel) == 1
+    assert _job(workflow, "native_ab").count("          name: " + wheel) == 1
+    assert workflow.count(wheel) == 2
+
+
+def test_macos_and_windows_compare_with_0_2_3_on_their_runner() -> None:
+    """0.2.3's own output on macOS and Windows is not Linux's (Windows' CRLF on stderr,
+    backslash paths and code page, macOS' batch output), so there, by the lead's ruling
+    under PL.153 (4), the native wheel is compared with 0.2.3 on the same runner: its pure
+    wheel and its one runtime dependency, the two files rust-release.yml's installs job
+    fetches and checks by sha256, in a second clean environment. aarch64 keeps this run's
+    Linux outcomes and Linux x86-64 the stored ones."""
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    installs = _job(RELEASE_PATH.read_text(encoding="utf-8"), "installs")
+    start, end = installs.index("          curl -fsSLO "), "| sha256sum -c -\n"
+    fetch = installs[start : installs.index(end, start) + len(end)]
+    assert fetch.count("curl -fsSLO https://files.pythonhosted.org/") == 2
+    job = _job(workflow, "native_ab")
+    reference = (
+        "        if: runner.os != 'Linux'\n"
+        "        run: |\n"
+        '          mkdir "$RUNNER_TEMP/reference" && cd "$RUNNER_TEMP/reference"\n'
+        + fetch
     )
-    viii = (
-        "      - name: Date rust/ back on an exact cache hit\n"
-        "(?:        #.*\n)+"
-        "        if: steps.cache.outputs.cache-hit == 'true'\n"
-        "        run: find rust -path rust/target -prune -o -exec touch -t 200001010000 \\{\\} \\+\n"
+    assert job.count(reference) == 1 and workflow.count(fetch) == 1
+    compare = (
+        '          if [ "$RUNNER_OS" != Linux ]; then\n'
+        '            uv venv --python "$(uv python find --system --managed-python 3.13.13)"'
+        ' "$RUNNER_TEMP/ref-venv"\n'
+        '            uv pip install --python "$RUNNER_TEMP/ref-venv" --no-deps'
+        ' "$RUNNER_TEMP"/reference/*.whl\n'
+        '            set -- --reference "$RUNNER_TEMP/ref-venv/$BIN/python"\n'
+        "          fi\n"
     )
-    for text, jobs in (
-        (workflow, ("checks", "wheel", "wheel", "tests")),
-        (windows, ("wheel",)),
+    assert job.count(compare) == 1 and workflow.count("--reference ") == 1
+    against = '--against "$RUNNER_TEMP/ab-outcomes/ab-outcomes.json" "$@"\n'
+    assert job.index(reference) < job.index(compare) < job.index(against)
+
+
+def test_the_linux_wheel_is_built_by_the_release_recipe() -> None:
+    """PL.138 (8): Qualified 3.13 and the Linux A/B need the qualified SQLite build,
+    whose compiler is the release image's, so the push's Linux wheel, which every Linux
+    job installs, is built as rust-release.yml builds it: by its recipe in its image.
+    Only the cache's two mounts, the target directory's owner and a fixed epoch differ."""
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    job = _job(workflow, "native_wheel_linux")
+    assert f"\n      IMAGE: {RELEASE_IMAGES['linux-x86_64']}\n" in job
+    steps = (
+        'mv rust/target "$RUNNER_TEMP/target"\n',
+        'docker run --rm -e SOURCE_DATE_EPOCH=946684800 -e HOST_UID="$(id -u)" \\\n'
+        '            -v "$PWD:/io:ro" -v "$RUNNER_TEMP/wheel:/out" \\\n'
+        '            -v "$RUNNER_TEMP/target:/build/target" '
+        '-v "$HOME/.cargo/registry:/root/.cargo/registry" \\\n'
+        f'            "$IMAGE" bash -c \'bash /io/{RECIPE} '
+        '&& chown -R "$HOST_UID" /build/target\'\n',
+        'mv "$RUNNER_TEMP/target" rust/target\n',
+        "Save the build cache\n",
+    )
+    assert sorted(steps, key=job.index) == list(steps)
+    assert workflow.count("docker run") == 1
+    assert "maturin" not in job and "cargo " not in job
+
+
+def test_native_builds_restore_two_cache_layers_that_only_a_push_saves() -> None:
+    """Lane ciperf's build cache (PL.153 (4)): a third-party layer keyed by what builds
+    those crates and the month, and a layer of Pietto's crates keyed by the rust/ tree
+    on top of it, saved by a push only, never from a pull request."""
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    windows = WINDOWS_PATH.read_text(encoding="utf-8")
+    restore = (
+        "      - name: Restore the build cache\n"
+        "        uses: ./.github/actions/rust-cache/restore\n"
+        "        with:\n"
+        "          name: "
+    )
+    save = (
+        "      - name: Save the build cache\n"
+        "        uses: ./.github/actions/rust-cache/save\n"
+    )
+    names = {}
+    for text, job in (
+        *((workflow, job) for job in BUILDS),
+        (windows, "windows_wheel"),
     ):
-        keys = re.findall(
-            r"(?m)^"
-            + hash_rust
-            + r"        id: cache\n        uses: actions/cache@.*\n        with:\n"
-            r"(?:          .*\n)+?"
-            r"          key: (native-[a-z]+-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-)"
-            r"(\$\{\{ hashFiles\('rust-toolchain\.toml', 'rust/Cargo\.lock'\) \}\}-)"
-            r"\$\{\{ steps\.key\.outputs\.rust \}\}\n"
-            r"          restore-keys: \|\n            (.*)\n            (.*)\n" + viii,
-            text,
+        block = _job(text, job)
+        assert block.count(restore) == 1
+        names[job] = block.split(restore, 1)[1].split("\n", 1)[0]
+        # After the toolchain (the Linux wheel's recipe brings its own) and before any
+        # build; the save last, after any upload.
+        at = block.index
+        builds = [at(c) for c in ("cargo ", "maturin build", RECIPE) if c in block]
+        assert at(restore) < min(builds)
+        if job != "native_wheel_linux":
+            assert at("rustup toolchain install") < at(restore)
+        assert block.endswith(save) == (text is workflow)
+    # A job's cache name names its build: one whose cargo commands, features or
+    # profile change takes a new one, as does the Linux wheel's image. The daily
+    # Windows wheel restores the push's.
+    assert names == {
+        "native_lint": "lint",
+        "native_duckdb": "duckdb-o1",
+        "native_oracle": "oracle",
+        "native_wheel_linux": "wheel-${{ env.IMAGE }}",
+        "native_wheel": "wheel",
+        "native_tests": "tests-${{ matrix.shard }}",
+        "windows_wheel": "wheel",
+    }
+    assert workflow.count("rust-cache/") == 2 * len(BUILDS)
+    assert windows.count("rust-cache/") == 1
+    release = RELEASE_PATH.read_text(encoding="utf-8")
+    for text in (workflow, windows, release):
+        assert "actions/cache" not in text and "hashFiles" not in text
+    assert "rust-cache" not in release
+    restore_action, save_action = (
+        path.read_text(encoding="utf-8") for path in CACHE_ACTIONS.values()
+    )
+    # The third-party key: the job's name, the runner, the month (a cold start each
+    # month bounds the builds that changes leave unused) and what builds those crates;
+    # the Pietto layer's adds the rust/ tree.
+    for fragment in (
+        'prefix="rust-${{ inputs.name }}-$RUNNER_OS-$RUNNER_ARCH-$(date -u +%Y-%m)-"\n',
+        "deps=\"${prefix}${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', "
+        "'rust/Cargo.toml', 'rust/.cargo/config.toml', 'rust/vendor/**') }}\"\n",
+        'own="$deps-own-$(git rev-parse HEAD:rust)"\n',
+        "        restore-keys: ${{ steps.key.outputs.prefix }}\n",
+        "        restore-keys: |\n"
+        "          ${{ steps.key.outputs.deps }}-own-\n"
+        "          ${{ steps.key.outputs.prefix }}\n",
+        '"$PY" -I scripts/ci_rust_cache.py '
+        '"${DEPS:+rust/target/rust-cache-deps.manifest}" '
+        '"${OWN:+rust/target/rust-cache-own.manifest}"\n',
+    ):
+        assert restore_action.count(fragment) == 1
+    # The Pietto layer restores first, so a job's stale one is evicted (least recent
+    # use) before the third-party layer under it.
+    order = [s.split("\n", 1)[0] for s in restore_action.split("\n    - name: ")[1:]]
+    assert order[1:3] == ["Restore the Pietto layer", "Restore the third-party layer"]
+    deps_paths = (
+        "        path: |\n"
+        "          ~/.cargo/registry/index\n"
+        "          ~/.cargo/registry/cache\n"
+        "          rust/target\n"
+    )
+    own = (
+        "rust/target/*/build/pietto-*",
+        "rust/target/*/build/pyvalue",
+        "rust/target/*/*/build/pietto-*",
+        "rust/target/*/*/build/pyvalue",
+        "rust/target/rust-cache-own.manifest",
+    )
+    own_paths = "        path: |\n" + "".join(f"          {p}\n" for p in own)
+    for text in (restore_action, save_action):
+        assert text.count(deps_paths) == text.count(own_paths) == 1
+    # The Pietto layer holds every crate of the workspace, and the third-party layer
+    # is saved without them.
+    members = [
+        tomllib.loads(path.read_text(encoding="utf-8"))["package"]["name"]
+        for path in (REPO_ROOT / "rust/crates").glob("*/Cargo.toml")
+    ]
+    assert members
+    assert all(fnmatch.fnmatchcase(m, "pietto-*") or m == "pyvalue" for m in members)
+    # scripts/ci_rust_cache.py finds a path crate's builds by its directory's name.
+    for path in REPO_ROOT.glob("rust/*/*/Cargo.toml"):
+        manifest = tomllib.loads(path.read_text(encoding="utf-8"))
+        assert manifest["package"]["name"] == path.parent.name
+    assert f"rm -rf {' '.join(own)}\n" in save_action
+    for manifest in ("own", "deps"):
+        assert (
+            f"git ls-files --stage -z -- rust > rust/target/rust-cache-{manifest}.manifest\n"
+            in save_action
         )
-        assert [prefix for prefix, *_ in keys] == [
-            f"native-{job}-${{{{ runner.os }}}}-${{{{ runner.arch }}}}-" for job in jobs
-        ]
-        assert all(
-            same == prefix + lock and other == prefix
-            for prefix, lock, same, other in keys
+    steps = save_action.split("\n    - name: ")[1:]
+    assert len(steps) == 4
+    for step, layer in zip(steps, ("OWN", "OWN", "DEPS", "DEPS")):
+        assert (
+            f"      if: github.event_name == 'push' && env.RUST_CACHE_{layer}_HIT != 'true'\n"
+            in step
         )
-        assert text.count("actions/cache@") == text.count("cache-hit") == len(keys)
-        assert text.count("rust/**") == len(keys)
+    # The tests' scratch under rust/target/tmp leaves before the third-party layer is saved.
+    assert "\n        rm -rf rust/target/tmp  #" in steps[2]
+    for text in (restore_action, save_action):
+        lowered = text.lower()
+        assert not [f for f in FORBIDDEN if f in lowered] and "token" not in lowered
+
+
+def test_rust_cache_dates_back_each_layers_files_and_deletes_stale_builds(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for name in (
+        "rust/crates/pietto-a/Cargo.toml",
+        "rust/crates/pietto-a/src/lib.rs",
+        "rust/crates/pietto-a/src/b.rs",
+        "rust/vendor/duckdb/Cargo.toml",
+        "rust/vendor/duckdb/src/lib.rs",
+    ):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(name + "\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], check=True)
+    subprocess.run(["git", "add", "rust"], check=True)
+    listing = subprocess.run(
+        ["git", "ls-files", "--stage", "-z", "--", "rust"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    # Each layer read this tree but for files of the other layer's crates, which it
+    # does not vouch for, and the Pietto layer read an older lib.rs.
+    target = tmp_path / "rust/target"
+    target.mkdir()
+    deps, own = target / "rust-cache-deps.manifest", target / "rust-cache-own.manifest"
+
+    def older(*names: str) -> bytes:
+        return b"\0".join(
+            entry[:7] + b"1" * 40 + entry[47:]
+            if entry and os.fsdecode(entry.split(b"\t", 1)[1]) in names
+            else entry
+            for entry in listing.split(b"\0")
+        )
+
+    deps.write_bytes(older("rust/crates/pietto-a/src/b.rs"))
+    own.write_bytes(
+        older("rust/crates/pietto-a/src/lib.rs", "rust/vendor/duckdb/src/lib.rs")
+    )
+    built = 978307200  # 2001-01-01: an earlier run's builds
+
+    def unit(path: str, *sources: str) -> Path:
+        out = target / path / "out"
+        out.mkdir(parents=True)
+        info = out / "unit.d"
+        info.write_text(f"{out / 'unit.rlib'}: {' '.join(sources)}\n\n", "utf-8")
+        os.utime(info, (built, built))
+        return out.parent
+
+    kept = {
+        "sources dated back": unit(
+            "debug/build/pietto-a/1", "crates/pietto-a/src/b.rs"
+        ),
+        "vendored, by its layer": unit(
+            "debug/build/duckdb/2", "vendor/duckdb/src/lib.rs"
+        ),
+        "a registry crate": unit("debug/build/libc/3", "/gone/libc/src/lib.rs"),
+    }
+    dropped = {
+        "a newer source": unit(
+            "debug/build/pietto-a/4",
+            "crates/pietto-a/src/b.rs",
+            "crates/pietto-a/src/lib.rs",
+        ),
+        "a target's": unit(
+            "x86_64-pc-windows-msvc/debug/build/pietto-a/5",
+            "crates/pietto-a/src/lib.rs",
+        ),
+        "a source gone": unit("debug/build/pietto-a/6", "crates/pietto-a/src/c.rs"),
+        "a vendored source gone": unit(
+            "debug/build/duckdb/9", "vendor/duckdb/src/c.rs"
+        ),
+        "a build script's run": unit(
+            "debug/build/pietto-a/7", "crates/pietto-a/src/b.rs"
+        ),
+        "no dep-info": target / "debug/build/pietto-a/8",
+    }
+    (target / "debug/build/pietto-a/7/run").mkdir()
+    (target / "debug/build/pietto-a/8").mkdir()
+    ci_rust_cache.main(*(path.relative_to(tmp_path).as_posix() for path in (deps, own)))
+    assert capsys.readouterr().out == (
+        "dated back 4 of 5 tracked rust/ files\ndeleted 6 stale builds of path crates\n"
+    )
+
+    def dated(name: str) -> bool:
+        return os.stat(name).st_mtime == ci_rust_cache.OLD
+
+    assert dated("rust/crates/pietto-a/src/b.rs")
+    assert dated("rust/vendor/duckdb/src/lib.rs")
+    assert not dated("rust/crates/pietto-a/src/lib.rs")
+    assert [why for why, path in kept.items() if not path.is_dir()] == []
+    assert [why for why, path in dropped.items() if path.exists()] == []
+    # A layer not restored dates none of its files back.
+    manifests = (deps.as_posix(), own.as_posix())
+    assert ci_rust_cache.date_back(manifests[0], "") == (2, 5)
+    assert ci_rust_cache.date_back("", manifests[1]) == (2, 5)
+    assert ci_rust_cache.date_back("", "") == (0, 5)
 
 
 def _realized_job_names(workflow: str, jobs=EXPECTED_JOBS) -> list[str]:
@@ -377,18 +666,18 @@ def _realized_job_names(workflow: str, jobs=EXPECTED_JOBS) -> list[str]:
         block = _job(workflow, job)
         name = re.search(r"(?m)^    name: (.*)$", block)
         assert name is not None
-        key = re.search(r"\$\{\{ matrix\.([a-z]+) \}\}", name[1])
-        if key is None:
-            names.append(name[1])
-            continue
-        values = re.search(
-            rf"(?m)^        {key[1]}:\n((?:          - [\w-]+\n)+)", block
-        )
-        assert values is not None
-        names += [
-            name[1].replace(key[0], value)
-            for value in re.findall(r"- ([\w-]+)", values[1])
-        ]
+        realized = [name[1]]
+        for key in re.findall(r"\$\{\{ matrix\.([a-z]+) \}\}", name[1]):
+            values = re.search(
+                rf"(?m)^        {key}:\n((?:          - [\w-]+\n)+)", block
+            )
+            assert values is not None
+            realized = [
+                each.replace(f"${{{{ matrix.{key} }}}}", value)
+                for each in realized
+                for value in re.findall(r"- ([\w-]+)", values[1])
+            ]
+        names += realized
     return names
 
 
@@ -559,8 +848,9 @@ def test_daily_jobs_run_each_day_and_on_dispatch_but_on_no_push() -> None:
     assert wheel[-2].startswith("Smoke the native wheel in a clean environment\n")
     assert wheel[-1].startswith("Upload the native wheel for the Windows jobs\n")
     push = _job(workflow, "native_wheel_linux").split("\n      - name: ")
-    assert push[-2].startswith("Smoke the native wheel in a clean environment\n")
-    assert push[-1].startswith("Upload the native wheel for the A/B and Python jobs\n")
+    assert push[-3].startswith("Smoke the native wheel in a clean environment\n")
+    assert push[-2].startswith("Upload the native wheel for the A/B and Python jobs\n")
+    assert push[-1].startswith("Save the build cache\n")
     ab = _job(workflow, "native_ab_linux").split("\n      - name: ")
     assert ab[-2].startswith(
         "Compare the native wheel with the stored 0.2.3 outcomes on the conformance subset\n"
@@ -652,8 +942,8 @@ def test_every_python_job_installs_the_run_wheel_never_the_project() -> None:
             frozen = block.index('echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"\n')
             assert download < sync < install < frozen < block.index("uv run ")
             assert block.count("uv sync --locked") == 1
-    # The Rust checks install no wheel and no project: their Python steps run tools.
-    checks = _job(texts[WORKFLOW_PATH], "native_checks")
+    # The parser oracle installs no wheel and no project: its Python steps run tools.
+    checks = _job(texts[WORKFLOW_PATH], "native_oracle")
     assert "-artifact@" not in checks
     assert checks.count("uv sync --locked --no-install-project\n") == 1
     # One job of each workflow uploads the wheel that its other jobs download.
@@ -706,18 +996,29 @@ def test_ci_invokes_only_the_accepted_release_readiness_commands() -> None:
         assert forbidden not in workflow
 
 
-@pytest.mark.parametrize("path", (WORKFLOW_PATH, WINDOWS_PATH), ids=("ci", "windows"))
+@pytest.mark.parametrize(
+    "path",
+    (WORKFLOW_PATH, WINDOWS_PATH, *CACHE_ACTIONS.values()),
+    ids=("ci", "windows", *CACHE_ACTIONS),
+)
 def test_every_action_is_pinned_to_a_reviewed_full_sha(path: Path) -> None:
     workflow = path.read_text(encoding="utf-8")
     uses = re.findall(
-        r"(?m)^        uses: ([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)@([0-9a-f]{40}) # (v[0-9.]+)$",
+        r"(?m)^ +uses: ([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)(?:/[a-z]+)?"
+        r"@([0-9a-f]{40}) # (v[0-9.]+)$",
         workflow,
     )
-    assert len(uses) == workflow.count("uses:")
+    # The build cache is the repository's own two actions, on actions/cache's
+    # restore and save; no other step uses actions/cache.
+    local = re.findall(r"(?m)^ +uses: \./\.github/actions/rust-cache/[a-z]+$", workflow)
+    assert len(uses) + len(local) == workflow.count("uses:")
     used = {repository for repository, _, _ in uses}
     # The Windows jobs need no Java.
     java = {"actions/setup-java"} if path == WINDOWS_PATH else set()
-    assert used == set(ACTIONS) - java
+    if path in CACHE_ACTIONS.values():
+        assert used == {"actions/cache"} and not local
+    else:
+        assert used == set(ACTIONS) - java - {"actions/cache"}
     for repository, sha, version in uses:
         assert (sha, version) == ACTIONS[repository]
     assert not re.search(
@@ -822,6 +1123,21 @@ def test_ci_does_not_rewrite_repository_outputs(path: Path) -> None:
         "run: uv build",
     ):
         assert forbidden not in workflow
+
+
+def test_no_run_script_puts_an_expression_right_after_a_bare_variable() -> None:
+    # Actions substitutes ${{ }} before the shell runs, so `$name${{ x }}` reads as one
+    # unset variable `$name<value>` (it once emptied every cache key): write `${name}`.
+    paths = [
+        *(REPO_ROOT / ".github/workflows").glob("*.yml"),
+        *(REPO_ROOT / ".github/actions").glob("**/*.yml"),
+    ]
+    assert {WORKFLOW_PATH, WINDOWS_PATH, RELEASE_PATH, *CACHE_ACTIONS.values()} <= {
+        *paths
+    }
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        assert not re.search(r"\$[A-Za-z_][A-Za-z_0-9]*\$\{\{", text), path
 
 
 @pytest.mark.parametrize(
@@ -1469,9 +1785,11 @@ def test_qualified_job_runs_on_uv_cpython_under_both_qualified_classes() -> None
     assert "qualified_" not in "".join(re.findall(r"(?m)^    needs: .*$", workflow))
     # The arrow extra is this job's alone; the coverage environments stay core.
     assert workflow.count("--extra ") == 1
-    # The PostgreSQL image is pulled by the pin file's digest at run time.
-    for absent in ("sha256:", "postgres@"):
-        assert absent not in workflow
+    # The PostgreSQL image is pulled by the pin file's digest at run time; the one
+    # digest here is the Linux wheel's image, the release recipe's (PL.138 (8)).
+    assert "postgres@" not in workflow
+    wheel = _job(workflow, "native_wheel_linux")
+    assert workflow.count("sha256:") == wheel.count("sha256:") == 1
     # Only a failed joint step uploads its raw report, for seven days.
     condition = "if: failure() && steps.joint.outcome == 'failure'"
     assert job.count("if:") == job.count(condition) == 2
@@ -1537,6 +1855,20 @@ def test_qualified_job_keeps_its_temporary_roots_on_an_ext4_of_its_own() -> None
         'df -T "$RUNNER_TEMP"\n',
     ):
         assert steps[0].count(fragment) == 1, fragment
+    mount = _ext4_mount(job, f'"{QUALIFIED_MOUNT}/tmp" "{QUALIFIED_MOUNT}/joint-house"')
+    # The mounts are the workflow's only privileged commands: this one and the
+    # Linux Rust tests'.
+    native = _ext4_mount(_job(workflow, "native_tests"), f'"{QUALIFIED_MOUNT}/tmp"')
+    assert workflow.count("sudo") == mount.count("sudo ") + native.count("sudo ") == 2
+    assert _roots_off_the_mount(job) == []
+    # The pre-check would read this variable instead of TMPDIR.
+    assert "PYTEST_DEBUG_TEMPROOT" not in workflow
+
+
+def _ext4_mount(job: str, directories: str) -> str:
+    """The job's step that mounts an ext4 of its own, with `directories`
+    made on it and TMPDIR set to its tmp directory."""
+    steps = job.split("\n      - name: ")[1:]
     (mount,) = [s for s in steps if s.startswith("Mount an ext4 filesystem ")]
     image = f'"{QUALIFIED_MOUNT}.img"'
     assert re.search(
@@ -1547,15 +1879,21 @@ def test_qualified_job_keeps_its_temporary_roots_on_an_ext4_of_its_own() -> None
         f'mkdir -m 700 "{QUALIFIED_MOUNT}"\n',
         f'sudo mount -t ext4 -o loop,rw {image} "{QUALIFIED_MOUNT}"\n',
         f'chmod 700 "{QUALIFIED_MOUNT}"\n',
-        f'mkdir -m 700 "{QUALIFIED_MOUNT}/tmp" "{QUALIFIED_MOUNT}/joint-house"\n',
+        f"mkdir -m 700 {directories}\n",
         f'echo "TMPDIR={QUALIFIED_MOUNT}/tmp" >> "$GITHUB_ENV"',
     ):
         assert mount.count(fragment) == 1, fragment
-    # The mount is the workflow's only privileged command.
-    assert workflow.count("sudo") == mount.count("sudo ") == 1
-    assert _roots_off_the_mount(job) == []
-    # The pre-check would read this variable instead of TMPDIR.
-    assert "PYTEST_DEBUG_TEMPROOT" not in workflow
+    return mount
+
+
+def test_linux_rust_tests_keep_their_scratch_on_an_ext4_of_their_own() -> None:
+    # Linux x86-64 admits the job store on a qualified file system, and the
+    # store's Rust tests keep their scratch under TMPDIR, which must be one.
+    job = _job(WORKFLOW_PATH.read_text(encoding="utf-8"), "native_tests")
+    mount = _ext4_mount(job, f'"{QUALIFIED_MOUNT}/tmp"')
+    assert mount.count("\n        if: matrix.platform == 'linux-x86_64'\n") == 1
+    assert job.count("TMPDIR") == mount.count("TMPDIR") == 1
+    assert job.index("- name: Mount an ext4 ") < job.index("- name: Test the shard\n")
 
 
 @pytest.mark.parametrize(

@@ -2,6 +2,7 @@
 
     python -I tests/_pietto_harness_conformance_ab.py --python PY --work DIR
         [--shard K/N | --ci-subset] [--no-lsp] [--exec] [--jobs N] [--report FILE]
+        [--outcomes FILE | --against FILE [--reference PY023]]
 
 PY is the interpreter of the wheel's clean install; the comparison and the register are
 those of tests/test_harness_conformance.py: the install against the reference release's
@@ -14,9 +15,21 @@ the glue, so every public entry it serves resolves into ``pietto._native``.
 (Windows: a drive path is not a plain file URI). The exec cells run only with ``--exec``
 (the shard's exec cells, or the exec CI subset), and then PY's install must have the
 execute-duckdb extra. Linux-only cells (env E0-linux) are skipped elsewhere, with the
-reason, in the report. Exit 0 when the install passes its checks and is equal outside
-the register; 1 otherwise. A pack, corpus or register defect raises, as does an install
-on another interpreter or platform.
+reason, in the report. With ``--against``, an exec cell of the ``sqlite_file`` route is
+held off Linux x86-64 to that route's refusal there, by design, and the report names it
+(``refused_by_admission``). ``--reference`` names PY023, the reference release's pure
+wheel installed on the same runner: the oracle on macOS and Windows, where that release's
+own output is not Linux's (Windows' CRLF on stderr, backslash paths and code page; macOS'
+batch output). PY023 first runs every cell but the exec cells (its install has no
+execute-duckdb extra) against the ``--against`` outcomes, a comparison that only reports
+its own differences; PY's install is then compared with PY023's records, and its exec
+cells with the ``--against`` outcomes. A difference from PY023 in a cell that an
+``anchor~current`` row names is that row's approved change from the reference release:
+held, not failed (``anchor_registered``), unless the row masks only the identity frames,
+which this comparison masks without a row.
+Exit 0 when the install passes its checks and is equal outside the register; 1 otherwise.
+A pack, corpus or register defect raises, as does an install on another interpreter or
+platform.
 """
 
 import argparse
@@ -66,6 +79,35 @@ def install_failures(python: str) -> list[str]:
     return failures
 
 
+def hold_anchor_rows(
+    register: dict, ids: list[str], verdict: dict
+) -> dict[str, list[str]]:
+    """Take out of ``verdict``'s failures each difference of a cell of ``ids`` that an
+    ``anchor~current`` row names, and return those cells with their rows: compared with
+    the reference release on the same runner, the install differs there as the register
+    approves it to differ from the stored outcomes."""
+
+    rows: dict[str, list[str]] = {}
+    for row in register.get("row", []):
+        # compare_cells masks the identity frames here without a row, so a row that
+        # masks only those holds no other difference of its cells.
+        identity = row["category"] == "MASKED" and set(row["masked"]) <= set(
+            compare.IDENTITY_FRAMES
+        )
+        if row["between"] == "anchor~current" and not identity:
+            for ident in compare.matched(row, ids):
+                rows.setdefault(ident, []).append(row["id"])
+    held, failures = {}, []
+    for line in verdict["failures"]:
+        ident = line.removeprefix("unregistered ").split(": ", 1)[0]
+        if line.startswith("unregistered ") and ident in rows:
+            held[ident] = rows[ident]
+        else:
+            failures.append(line)
+    verdict["failures"] = failures
+    return held
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="_pietto_harness_conformance_ab.py")
     parser.add_argument("--python", required=True)
@@ -81,7 +123,10 @@ def main(argv: list[str] | None = None) -> int:
     # compares with them (linux~platform) instead of with the stored outcomes.
     parser.add_argument("--outcomes", type=Path)
     parser.add_argument("--against", type=Path)
+    parser.add_argument("--reference")
     args = parser.parse_args(argv)
+    if args.reference and not args.against:
+        parser.error("--reference needs --against")
     against = (
         json.loads(args.against.read_text(encoding="utf-8")) if args.against else None
     )
@@ -103,6 +148,21 @@ def main(argv: list[str] | None = None) -> int:
     cells = corpus.materialize(args.work / "baseline", keep.__contains__, members)
     cells.verify_inputs(cells.ids)
     register = compare.load_register(corpus.REGISTER)
+    plain = [i for i in cells.ids if not corpus.is_exec(i)]
+    reference = None
+    if args.reference and against is not None:
+        reference = run.compare_cells(
+            cells,
+            plain,
+            all_ids,
+            register,
+            args.reference,
+            args.work / "reference",
+            args.jobs,
+            against,
+        )
+        records = reference.pop("outcomes")
+        against = {part: {**against[part], **records[part]} for part in records}
     verdict = run.compare_cells(
         cells,
         cells.ids,
@@ -115,15 +175,32 @@ def main(argv: list[str] | None = None) -> int:
     )
     outcomes = verdict.pop("outcomes")
     if args.outcomes:
+        args.outcomes.parent.mkdir(parents=True, exist_ok=True)
         args.outcomes.write_text(json.dumps(outcomes, sort_keys=True), encoding="utf-8")
     if cells.skipped:
         verdict["skipped"] = {"cells": len(cells.skipped), "reason": corpus.LINUX_ONLY}
         print(
             f"skipped {len(cells.skipped)} cells: {corpus.LINUX_ONLY}", file=sys.stderr
         )
+    for ident in verdict.get("refused_by_admission", ()):
+        print(
+            f"refused here by the route's platform admission: {ident}", file=sys.stderr
+        )
+    if reference is not None:
+        verdict["reference"] = reference
+        print(json.dumps({"reference": reference["counts"]}, sort_keys=True))
+        held = hold_anchor_rows(register, plain, verdict)
+        if held:
+            verdict["anchor_registered"] = held
+        for ident, rows in held.items():
+            print(
+                f"held by {', '.join(rows)}, a change from the reference release: {ident}",
+                file=sys.stderr,
+            )
     verdict["failures"][:0] = checked
     text = json.dumps(verdict, indent=1, sort_keys=True) + "\n"
     if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(text, encoding="utf-8")
     print(
         json.dumps(

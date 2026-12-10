@@ -27,8 +27,17 @@ MAX_HEALTH_BYTES = 1024 * 1024
 # push's workflow health holds their summaries. From topology 7 (SW-05) each
 # installs the run's Linux wheel, and topology 4's native 3.13 context retires.
 PYTHONS = ("3.13", "3.14")
-# Natural CI's native platforms, in ci.yml's matrix order.
+# Natural CI's native platforms, in ci.yml's matrix order, and each platform's
+# test shards (PL.153 (4)).
 NATIVE_PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64")
+NATIVE_SHARDS = ("exec", "execution", "rest")
+# The native jobs that need no job and that no job needs.
+NATIVE_ALONE = (
+    "Native / Rust lint",
+    "Native / DuckDB tests",
+    "Native / parser oracle and paths",
+    *(f"Native / tests {p} {s}" for p in NATIVE_PLATFORMS for s in NATIVE_SHARDS),
+)
 # A workflow report holds each Python's summary verbatim, each within
 # MAX_HEALTH_BYTES, and its own assessment and history within one more.
 MAX_WORKFLOW_HEALTH_BYTES = (len(PYTHONS) + 1) * MAX_HEALTH_BYTES
@@ -36,8 +45,8 @@ MAX_WORKFLOW_HEALTH_BYTES = (len(PYTHONS) + 1) * MAX_HEALTH_BYTES
 # (PL.108); it needs no job and no job needs it.
 QUALIFIED_JOB = "Qualified 3.13"
 # One hosted job per runtime shard and Python: with this ceiling a run holds at
-# most 29 jobs at once, the 21 that wait for the Linux wheel beside the 8 other
-# native jobs, within the account's 40 concurrent jobs.
+# most 40 jobs at once, the 21 that wait for the Linux wheel and its A/B job beside
+# the 18 other native jobs that start with it, the account's 40 concurrent jobs.
 MAX_RUNTIME_SHARDS = 7
 KINDS = ("shared-acquisition", "general-runtime")
 
@@ -1398,13 +1407,10 @@ def natural_jobs(policy: dict[str, Any]) -> set[str]:
         "Target postgres",
         "Target mysql",
         "Target conformance aggregate",
-        "Native / Rust checks",
+        *NATIVE_ALONE,
         "Native / A/B linux-x86_64",
-        *(
-            f"Native / {job} {p}"
-            for job in ("wheel", "tests")
-            for p in NATIVE_PLATFORMS
-        ),
+        *(f"Native / wheel {p}" for p in NATIVE_PLATFORMS),
+        *(f"Native / A/B {p}" for p in NATIVE_PLATFORMS[1:]),
     }
 
 
@@ -1446,11 +1452,13 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
             + durations["Python " + p]
             for p in PYTHONS
         ]
-        # The A/B job waits for the Linux wheel and the other platforms' wheel jobs
-        # for the A/B's outcomes.
-        ab = wheel + durations["Native / A/B linux-x86_64"]
-        # The qualified job waits for the wheel and nothing waits for it; the Rust
-        # checks and tests need nothing and nothing needs them: paths of their own.
+        # The Linux A/B job waits for the Linux wheel, and each other platform's A/B
+        # job for that job's outcomes and every other platform's wheel (one matrix).
+        ab = max(
+            wheel + durations["Native / A/B linux-x86_64"],
+            *(durations[f"Native / wheel {p}"] for p in NATIVE_PLATFORMS[1:]),
+        )
+        # The qualified job waits for the wheel and nothing waits for it.
         critical = max(
             max(
                 *branches,
@@ -1459,10 +1467,8 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
             )
             + durations["Target conformance aggregate"],
             wheel + durations[QUALIFIED_JOB],
-            ab,
-            *(ab + durations[f"Native / wheel {p}"] for p in NATIVE_PLATFORMS[1:]),
-            durations["Native / Rust checks"],
-            *(durations[f"Native / tests {p}"] for p in NATIVE_PLATFORMS),
+            *(ab + durations[f"Native / A/B {p}"] for p in NATIVE_PLATFORMS[1:]),
+            *(durations[job] for job in NATIVE_ALONE),
         )
     return {
         "complete": complete,

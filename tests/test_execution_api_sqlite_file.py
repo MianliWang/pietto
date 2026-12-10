@@ -1055,6 +1055,7 @@ def test_the_classes_execute_returns_are_documented_before_a_name_is_read(
     documented class surface (doc, class and method signatures), the same as
     once `pietto.execution.ResultHandle` and `ResultBatch` are read: the
     extension's classes are dressed before an instance is returned."""
+    _pyarrow()  # the child reads a batch
     root = tmp_path / "p"
     files.write(root, FILTERED, _contract())
     path = _database(tmp_path / "orders.db")

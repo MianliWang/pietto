@@ -14,11 +14,9 @@
 
 from __future__ import annotations
 
-import ctypes
 from datetime import date, datetime
 from decimal import Decimal
 import json
-import os
 from pathlib import Path
 import re
 import socket
@@ -34,7 +32,6 @@ SSL_REQUEST = 80877103
 GSSENC_REQUEST = 80877104
 # Authentication request codes of the PostgreSQL protocol.
 AUTH = {"trust": 0, "password": 3, "md5": 5, "gss": 7, "sspi": 9}
-IN_OPEN = 0x20
 DECIMAL256 = Decimal("12345678901234567890123456789012345678901234567856.7890")
 
 
@@ -678,35 +675,3 @@ class MySQLStub(PostgresStub):
             self.events.append(("closed", type(error).__name__))
         finally:
             connection.close()
-
-
-class OpenWatch:
-    """Names of the files opened in one directory while the watch is active."""
-
-    def __init__(self, directory):
-        libc = ctypes.CDLL(None, use_errno=True)
-        self.fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
-        assert self.fd >= 0, ctypes.get_errno()
-        watch = libc.inotify_add_watch(self.fd, os.fsencode(directory), IN_OPEN)
-        assert watch >= 0, ctypes.get_errno()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        os.close(self.fd)
-        return False
-
-    def opened(self):
-        names = []
-        while True:
-            try:
-                data = os.read(self.fd, 65536)
-            except BlockingIOError:
-                return names
-            offset = 0
-            while offset < len(data):
-                _wd, _mask, _cookie, size = struct.unpack_from("iIII", data, offset)
-                name = data[offset + 16 : offset + 16 + size].rstrip(b"\0")
-                names.append(os.fsdecode(name))
-                offset += 16 + size

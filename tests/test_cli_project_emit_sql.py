@@ -108,7 +108,9 @@ def api_bytes(tmp_path: Path, item: dict[str, Any], policy: str | None = None) -
         (root / file).write_text(content, encoding="utf-8", newline="\n")
     (root / "contract.json").write_text(item["contract"], encoding="utf-8")
     kind = re.search(
-        r"^(table|query) result\b", (root / "main.pietto").read_text(), re.M
+        r"^(table|query) result\b",
+        (root / "main.pietto").read_text(encoding="utf-8"),
+        re.M,
     )
     assert kind is not None
     literal = {"preserve_literals": "preserve", "bind_safe_literals": "bind-safe"}

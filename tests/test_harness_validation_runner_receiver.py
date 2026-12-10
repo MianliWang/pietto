@@ -560,17 +560,25 @@ def _natural_ci_job_names() -> tuple[str, ...]:
                     for python in ("3.13", "3.14")
                     for partition in ci_validation.PARTITIONS
                 },
-                "Native / Rust checks",
+                "Native / Rust lint",
+                "Native / DuckDB tests",
+                "Native / parser oracle and paths",
                 "Native / A/B linux-x86_64",
                 *{
                     f"Native / {job} {platform}"
-                    for job in ("wheel", "tests")
+                    for job in ("wheel", "A/B")
+                    for platform in ("linux-aarch64", "macos-arm64", "windows-x86_64")
+                },
+                "Native / wheel linux-x86_64",
+                *{
+                    f"Native / tests {platform} {shard}"
                     for platform in (
                         "linux-x86_64",
                         "linux-aarch64",
                         "macos-arm64",
                         "windows-x86_64",
                     )
+                    for shard in ("exec", "execution", "rest")
                 },
             }
         )

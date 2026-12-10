@@ -956,15 +956,13 @@ jobs:
           include-hidden-files: false
           retention-days: 7
 
-  native_checks:
-    name: Native / Rust checks
+  native_lint:
+    name: Native / Rust lint
     runs-on: ubuntu-24.04
-    # A cold run builds DuckDB's C++ for clippy, then the DuckDB tests' crates: L4's first push took
-    # past 60 minutes (clippy 12.6, the DuckDB tests 32.9, the parser oracle cut off at 8.8).
-    timeout-minutes: 90
+    # Cold, clippy builds DuckDB's C++ (12.9 minutes in lane ciperf's rehearsal).
+    timeout-minutes: 60
     env:
-      # As in the test jobs: full debuginfo of DuckDB's C++ and of the DuckDB tests
-      # below would swell the build cache.
+      # As in the test jobs: full debuginfo of DuckDB's C++ would swell the build cache.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
@@ -974,30 +972,10 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt --no-self-update
-      - name: Hash rust/ before the build
-        # The cache's post step evaluates its key again after the build, and hashFiles
-        # fails on a dangling symbolic link a test leaves under rust/target, which does
-        # not exist yet here.
-        id: key
-        run: echo "rust=${{ hashFiles('rust/**') }}" >> "$GITHUB_OUTPUT"
-      - name: Restore the dependency build cache
-        id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the build cache
+        uses: ./.github/actions/rust-cache/restore
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            rust/target
-          key: native-checks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-${{ steps.key.outputs.rust }}
-          restore-keys: |
-            native-checks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
-            native-checks-${{ runner.os }}-${{ runner.arch }}-
-      - name: Date rust/ back on an exact cache hit
-        # cargo rebuilds a path crate whose files are newer than its last build, and a
-        # checkout dates every file now. An exact hit restored the build of this very
-        # rust/, so an old date is true; files outside rust/ keep theirs.
-        if: steps.cache.outputs.cache-hit == 'true'
-        run: find rust -path rust/target -prune -o -exec touch -t 200001010000 {} +
+          name: lint
       - name: Fetch the locked crates of every target
         # The offline checks below (crate_graph.py's cargo metadata) read every locked
         # package, not only the ones a build on this runner downloads.
@@ -1013,8 +991,7 @@ jobs:
       - name: Format
         run: cargo fmt --manifest-path rust/Cargo.toml --all --check
       - name: Clippy
-        # With the features the wheel builds, so it builds DuckDB's engine, which the
-        # DuckDB tests below reuse.
+        # With the features the wheel builds, so it builds DuckDB's engine.
         working-directory: rust
         run: cargo clippy --locked --workspace --all-targets --features pietto-native/duckdb -- -D warnings
       - name: Clippy of the Windows-only code
@@ -1025,6 +1002,34 @@ jobs:
         run: |
           rustup target add x86_64-pc-windows-msvc --toolchain 1.100.0
           cargo clippy --locked --target x86_64-pc-windows-msvc -p pietto-winfs -p pietto-cli-text -p pietto-project-base --all-targets -- -D warnings
+      - name: Crate graph and crate policy (G6)
+        # After the vendored duckdb's check, which fetched the index entry it reads.
+        run: python3 -I scripts/crate_graph.py rust
+      - name: Save the build cache
+        uses: ./.github/actions/rust-cache/save
+
+  native_duckdb:
+    name: Native / DuckDB tests
+    runs-on: ubuntu-24.04
+    # Cold, this job builds DuckDB's C++ (22.0 minutes in lane ciperf's rehearsal).
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      # Optimized as the test jobs are: warm, 2.1 and 13.0 minutes against 6.1 and 14.9
+      # unoptimized (lane ciperf); debug assertions and overflow checks stay on.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt --no-self-update
+      - name: Restore the build cache
+        uses: ./.github/actions/rust-cache/restore
+        with:
+          name: duckdb-o1
       - name: Test the DuckDB route with its engine
         # The test jobs build without the duckdb feature (DuckDB's C++ is a long build);
         # these targets and pietto-execution's DuckDB unit tests need it.
@@ -1033,13 +1038,31 @@ jobs:
           cargo test --locked -p pietto-drivers --features duckdb --test duckdb_pending
           cargo test --locked -p pietto-execution --features duckdb --test duckdb_oracle
           cargo test --locked -p pietto-execution --features duckdb --lib
+      - name: Save the build cache
+        uses: ./.github/actions/rust-cache/save
+
+  native_oracle:
+    name: Native / parser oracle and paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt --no-self-update
+      - name: Restore the build cache
+        uses: ./.github/actions/rust-cache/restore
+        with:
+          name: oracle
       - name: Every path under rust/ checks out on every platform
         # Git for Windows refuses a whole checkout over one such path; found here on Linux.
         working-directory: rust
         run: cargo test --locked -p pietto-cli-core --test portable_paths
-      - name: Crate graph and crate policy (G6)
-        # After the vendored duckdb's check, which fetched the index entry it reads.
-        run: python3 -I scripts/crate_graph.py rust
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1071,11 +1094,17 @@ jobs:
           PIETTO_PARSE_ORACLE="$RUNNER_TEMP/parse-oracle.jsonl" PIETTO_PARSE_TREES="$RUNNER_TEMP/parse-trees.jsonl" cargo test --locked -p pietto-syntax --test oracle_parse -- --ignored
           cd ..
           uv run python scripts/dump_parse.py --check "$RUNNER_TEMP/parse-trees.jsonl"
+      - name: Save the build cache
+        uses: ./.github/actions/rust-cache/save
 
   native_wheel_linux:
     name: Native / wheel linux-x86_64
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      # The release recipe's image (rust-release.yml): its compiler enters the bundled SQLite's
+      # identity, so the jobs that install this wheel get the qualified build (PL.148 (4)).
+      IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:d086f64cddcace250ef0f0073583c51b8298159303290a730c9f59bd91edfd2c
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1091,36 +1120,25 @@ jobs:
           version: "0.11.19"
           enable-cache: false
           prune-cache: true
-      - name: Install the pinned Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt --no-self-update
-      - name: Hash rust/ before the build
-        # The cache's post step evaluates its key again after the build, and hashFiles
-        # fails on a dangling symbolic link a test leaves under rust/target, which does
-        # not exist yet here.
-        id: key
-        run: echo "rust=${{ hashFiles('rust/**') }}" >> "$GITHUB_OUTPUT"
-      - name: Restore the dependency build cache
-        id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The image names the build: cargo's fingerprints hold no C or C++ compiler.
+      - name: Restore the build cache
+        uses: ./.github/actions/rust-cache/restore
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            rust/target
-          key: native-wheel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-${{ steps.key.outputs.rust }}
-          restore-keys: |
-            native-wheel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
-            native-wheel-${{ runner.os }}-${{ runner.arch }}-
-      - name: Date rust/ back on an exact cache hit
-        # cargo rebuilds a path crate whose files are newer than its last build, and a
-        # checkout dates every file now. An exact hit restored the build of this very
-        # rust/, so an old date is true; files outside rust/ keep theirs.
-        if: steps.cache.outputs.cache-hit == 'true'
-        run: find rust -path rust/target -prune -o -exec touch -t 200001010000 {} +
-      - name: Build the native wheel
+          name: wheel-${{ env.IMAGE }}
+      - name: Build the native wheel by the release recipe in its pinned container
         run: |
-          python -m pip install --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r ci/maturin-requirements.txt
-          maturin build --release --locked --interpreter python --out "$RUNNER_TEMP/wheel"
+          # The restored build leaves the checkout, which the recipe copies whole, to be the
+          # container's target directory, and goes back for the save, owned by the runner's
+          # user; cargo's registry is the container's too.
+          mkdir -p rust/target "$HOME/.cargo/registry" "$RUNNER_TEMP/wheel"
+          mv rust/target "$RUNNER_TEMP/target"
+          # A fixed SOURCE_DATE_EPOCH, never the commit's time: cc's build scripts rerun when it
+          # changes (GCC's __DATE__), which would rebuild DuckDB and SQLite on every push.
+          docker run --rm -e SOURCE_DATE_EPOCH=946684800 -e HOST_UID="$(id -u)" \
+            -v "$PWD:/io:ro" -v "$RUNNER_TEMP/wheel:/out" \
+            -v "$RUNNER_TEMP/target:/build/target" -v "$HOME/.cargo/registry:/root/.cargo/registry" \
+            "$IMAGE" bash -c 'bash /io/tools/native/release/build-manylinux.sh && chown -R "$HOST_UID" /build/target'
+          mv "$RUNNER_TEMP/target" rust/target
       - name: Smoke the native wheel in a clean environment
         run: |
           uv venv --python "$pythonLocation/bin/python" "$RUNNER_TEMP/smoke"
@@ -1137,6 +1155,8 @@ jobs:
           overwrite: false
           include-hidden-files: false
           retention-days: 1
+      - name: Save the build cache
+        uses: ./.github/actions/rust-cache/save
 
   native_ab_linux:
     name: Native / A/B linux-x86_64
@@ -1186,7 +1206,6 @@ jobs:
 
   native_wheel:
     name: Native / wheel ${{ matrix.platform }}
-    needs: native_ab_linux
     strategy:
       fail-fast: false
       matrix:
@@ -1223,30 +1242,10 @@ jobs:
           prune-cache: true
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt --no-self-update
-      - name: Hash rust/ before the build
-        # The cache's post step evaluates its key again after the build, and hashFiles
-        # fails on a dangling symbolic link a test leaves under rust/target, which does
-        # not exist yet here.
-        id: key
-        run: echo "rust=${{ hashFiles('rust/**') }}" >> "$GITHUB_OUTPUT"
-      - name: Restore the dependency build cache
-        id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the build cache
+        uses: ./.github/actions/rust-cache/restore
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            rust/target
-          key: native-wheel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-${{ steps.key.outputs.rust }}
-          restore-keys: |
-            native-wheel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
-            native-wheel-${{ runner.os }}-${{ runner.arch }}-
-      - name: Date rust/ back on an exact cache hit
-        # cargo rebuilds a path crate whose files are newer than its last build, and a
-        # checkout dates every file now. An exact hit restored the build of this very
-        # rust/, so an old date is true; files outside rust/ keep theirs.
-        if: steps.cache.outputs.cache-hit == 'true'
-        run: find rust -path rust/target -prune -o -exec touch -t 200001010000 {} +
+          name: wheel
       - name: Build the native wheel
         run: |
           python -m pip install --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r ci/maturin-requirements.txt
@@ -1262,13 +1261,82 @@ jobs:
           # The extension, and its identity the build's: the marker's digest (R-W9-52).
           "$RUNNER_TEMP/smoke/$BIN/python" -I -c "import pathlib; from pietto import _native; marker = pathlib.Path(_native.__file__).with_name('_native.marker'); assert _native.code_identity() == marker.read_text(encoding='ascii')"
           "$RUNNER_TEMP/smoke/$BIN/pietto" emit-sql --dialect postgres examples/queries/active_user_emails.pietto
+      - name: Upload the native wheel for its comparison job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/wheel/*.whl
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: false
+          retention-days: 1
+      - name: Save the build cache
+        uses: ./.github/actions/rust-cache/save
+
+  native_ab:
+    name: Native / A/B ${{ matrix.platform }}
+    # Each platform's comparison reads this run's Linux outcomes, so the comparison, not
+    # the build, waits for the Linux A/B job.
+    needs: [native_wheel, native_ab_linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - linux-aarch64
+          - macos-arm64
+          - windows-x86_64
+        include:
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+          - platform: macos-arm64
+            os: macos-15
+          - platform: windows-x86_64
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.15"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.19"
+          enable-cache: false
+          prune-cache: true
+      - name: Download the native wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/wheel
+          digest-mismatch: error
       - name: Download this run's Linux outcomes
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ab-outcomes-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ab-outcomes
           digest-mismatch: error
-      - name: Compare the native wheel with this run's Linux outcomes on the conformance subset
+      - name: Fetch 0.2.3's pure wheel and its runtime from the package index, checked by sha256
+        # The oracle on macOS and Windows, where 0.2.3's own output is not Linux's: the two
+        # files that rust-release.yml's installs job fetches.
+        if: runner.os != 'Linux'
+        run: |
+          mkdir "$RUNNER_TEMP/reference" && cd "$RUNNER_TEMP/reference"
+          curl -fsSLO https://files.pythonhosted.org/packages/92/a5/3544b11319a8f3b0d6b56bd2c0f476dc3c71d0577183d7d2a4507d16de86/pietto-0.2.3-py3-none-any.whl
+          curl -fsSLO https://files.pythonhosted.org/packages/89/03/a851e84fcbb85214dc637b6378121ef9a0dd61b4c65264675d8a5c9b1ae7/antlr4_python3_runtime-4.13.2-py3-none-any.whl
+          printf '%s  %s\n' \
+            5c2da5bfd50b3164414a39a789ebc3f6853bf15558187a8f11da9e07c3ff6ac2 pietto-0.2.3-py3-none-any.whl \
+            fe3835eb8d33daece0e799090eda89719dbccee7aa39ef94eed3818cafa5a7e8 antlr4_python3_runtime-4.13.2-py3-none-any.whl \
+            | sha256sum -c -
+      - name: Compare the native wheel on the conformance subset
         env:
           BIN: ${{ runner.os == 'Windows' && 'Scripts' || 'bin' }}
           # A Windows drive path is not a plain file URI, so Windows leaves out the lsp cells.
@@ -1281,10 +1349,19 @@ jobs:
           uv python install --no-bin 3.13.13
           uv venv --python "$(uv python find --system --managed-python 3.13.13)" "$RUNNER_TEMP/ab-venv"
           for wheel in "$RUNNER_TEMP"/wheel/*.whl; do uv pip install --python "$RUNNER_TEMP/ab-venv" "$wheel[execute-duckdb]"; done
-          python -I tests/_pietto_harness_conformance_ab.py --python "$RUNNER_TEMP/ab-venv/$BIN/python" --work "$RUNNER_TEMP/ab" --ci-subset --jobs 4 $NO_LSP $EXEC --against "$RUNNER_TEMP/ab-outcomes/ab-outcomes.json"
+          # aarch64 compares with this run's Linux outcomes. macOS and Windows compare with
+          # 0.2.3 in a second clean environment on this runner (its CRLF, paths and code page
+          # on Windows, its batch output on macOS); macOS' exec cells, which need the
+          # execute-duckdb extra that 0.2.3's install leaves out, keep Linux's.
+          if [ "$RUNNER_OS" != Linux ]; then
+            uv venv --python "$(uv python find --system --managed-python 3.13.13)" "$RUNNER_TEMP/ref-venv"
+            uv pip install --python "$RUNNER_TEMP/ref-venv" --no-deps "$RUNNER_TEMP"/reference/*.whl
+            set -- --reference "$RUNNER_TEMP/ref-venv/$BIN/python"
+          fi
+          python -I tests/_pietto_harness_conformance_ab.py --python "$RUNNER_TEMP/ab-venv/$BIN/python" --work "$RUNNER_TEMP/ab" --ci-subset --jobs 4 $NO_LSP $EXEC --against "$RUNNER_TEMP/ab-outcomes/ab-outcomes.json" "$@"
 
   native_tests:
-    name: Native / tests ${{ matrix.platform }}
+    name: Native / tests ${{ matrix.platform }} ${{ matrix.shard }}
     strategy:
       fail-fast: false
       matrix:
@@ -1293,6 +1370,12 @@ jobs:
           - linux-aarch64
           - macos-arm64
           - windows-x86_64
+        # By the linux-x86_64 test times of L3's main run 47929226006: pietto-exec 5.7
+        # minutes, pietto-execution 5.6, pietto-jobs 4.7 and the other crates 1.6.
+        shard:
+          - exec
+          - execution
+          - rest
         include:
           - platform: linux-x86_64
             os: ubuntu-24.04
@@ -1302,6 +1385,12 @@ jobs:
             os: macos-15
           - platform: windows-x86_64
             os: windows-2025
+          - shard: exec
+            packages: -p pietto-exec
+          - shard: execution
+            packages: -p pietto-execution
+          - shard: rest
+            packages: --workspace --exclude pietto-exec --exclude pietto-execution
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -1321,43 +1410,39 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt --no-self-update
-      - name: Hash rust/ before the build
-        # The cache's post step evaluates its key again after the build, and hashFiles
-        # fails on a dangling symbolic link a test leaves under rust/target, which does
-        # not exist yet here.
-        id: key
-        run: echo "rust=${{ hashFiles('rust/**') }}" >> "$GITHUB_OUTPUT"
-      - name: Restore the dependency build cache
-        id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the build cache
+        uses: ./.github/actions/rust-cache/restore
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            rust/target
-          key: native-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-${{ steps.key.outputs.rust }}
-          restore-keys: |
-            native-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
-            native-tests-${{ runner.os }}-${{ runner.arch }}-
-      - name: Date rust/ back on an exact cache hit
-        # cargo rebuilds a path crate whose files are newer than its last build, and a
-        # checkout dates every file now. An exact hit restored the build of this very
-        # rust/, so an old date is true; files outside rust/ keep theirs.
-        if: steps.cache.outputs.cache-hit == 'true'
-        run: find rust -path rust/target -prune -o -exec touch -t 200001010000 {} +
-      - name: Test the workspace
+          name: tests-${{ matrix.shard }}
+      # Linux x86-64 admits the job store on a qualified file system, but the runner's
+      # root ext4 is mounted nobarrier, which the storage profile refuses; as in
+      # Qualified 3.13, the tests' temporary directory gets an ext4 of its own.
+      - name: Mount an ext4 filesystem of the job's own for its temporary directory
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          truncate -s 4G "$RUNNER_TEMP/ext4.img"
+          mkfs.ext4 -q -E root_owner="$(id -u):$(id -g)" "$RUNNER_TEMP/ext4.img"
+          mkdir -m 700 "$RUNNER_TEMP/ext4"
+          sudo mount -t ext4 -o loop,rw "$RUNNER_TEMP/ext4.img" "$RUNNER_TEMP/ext4"
+          chmod 700 "$RUNNER_TEMP/ext4"
+          mkdir -m 700 "$RUNNER_TEMP/ext4/tmp"
+          findmnt --target "$RUNNER_TEMP/ext4/tmp" --output TARGET,SOURCE,FSTYPE,OPTIONS
+          echo "TMPDIR=$RUNNER_TEMP/ext4/tmp" >> "$GITHUB_ENV"
+      - name: Test the shard
         # From rust/ so that rust/.cargo/config.toml applies; no wheel needed.
         working-directory: rust
-        run: cargo test --locked --workspace --no-fail-fast
+        run: cargo test --locked ${{ matrix.packages }} --no-fail-fast
       - name: Test the PostgreSQL ADBC owner on a scripted server
         # postgres_scripted's cases that load the driver are ignored without
         # PIETTO_ADBC_LIBRARY: here the execute-postgres-adbc extra's driver, by hash. The
-        # packages are the step above's, so cargo reuses its build.
-        if: matrix.platform == 'linux-x86_64'
+        # package is the step above's, so cargo reuses its build.
+        if: matrix.platform == 'linux-x86_64' && matrix.shard == 'exec'
         working-directory: rust
         run: |
           python3 -m pip install --disable-pip-version-check --require-hashes --no-deps --only-binary :all: --target "$RUNNER_TEMP/adbc" -r ../ci/adbc-postgresql-requirements.txt
-          PIETTO_ADBC_LIBRARY="$RUNNER_TEMP/adbc/adbc_driver_postgresql/libadbc_driver_postgresql.so" cargo test --locked --workspace --test postgres_scripted -- --include-ignored
+          PIETTO_ADBC_LIBRARY="$RUNNER_TEMP/adbc/adbc_driver_postgresql/libadbc_driver_postgresql.so" cargo test --locked -p pietto-exec --test integration -- --include-ignored postgres_scripted::
+      - name: Save the build cache
+        uses: ./.github/actions/rust-cache/save
 
   target_conformance:
     name: Target ${{ matrix.target }}

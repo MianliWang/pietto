@@ -394,7 +394,7 @@ other Rust (PL.144 (9)).
 One more tool lands with L3: `scripts/vendor_duckdb.py` rebuilds
 `rust/vendor/duckdb`, the crates.io `duckdb` crate plus
 `rust/vendor/patches/duckdb-<version>-pending.patch`. With `--check` it
-compares and writes nothing; Gate 2 and natural CI's `Native / Rust checks`
+compares and writes nothing; Gate 2 and natural CI's `Native / Rust lint`
 run it before the crate graph.
 
 The wheel and the validation on it run in every Gate 2. The other native
@@ -415,10 +415,28 @@ whenever a candidate's tree differs in that closure from its base, the
 published `main` it builds on; a base that does not resolve counts as a
 difference, and a candidate that changes nothing in it runs none of them.
 Natural CI runs every native check but the privacy scan, plus every crate's
-tests on four platforms, built at `opt-level` 1, with the DuckDB feature's two
-test targets and DuckDB unit tests on Linux, and the parity harness and the
-in-tree comparison on each platform's wheel, with its exec cells but on
-Windows.
+tests on four platforms in three shards each (`pietto-exec`, `pietto-execution`
+and the rest), built at `opt-level` 1, with the DuckDB feature's two test
+targets and DuckDB unit tests on Linux in a job of their own, and the parity
+harness and the in-tree comparison on each platform's wheel, with its exec
+cells but on Windows. Its native jobs build on a two-layer cache,
+`.github/actions/rust-cache` (PL.153 (4)): the third-party crates' build,
+keyed by the job, the runner, the month, the toolchain, `rust/Cargo.lock`,
+`rust/Cargo.toml`, `rust/.cargo/config.toml` and `rust/vendor/`, and Pietto's
+crates' build, keyed by the `rust/` tree on top of it. A key never decides
+freshness: `scripts/ci_rust_cache.py` dates back the `rust/` files that the
+restored layer holding their crate built, and deletes each path crate's build
+whose sources are newer, so that cargo rebuilds them. Only a push saves; a
+pull request only restores, and no release or Gate 2 build reads a cache.
+The Linux wheel that natural CI's Linux jobs install, `Qualified 3.13` and
+the Linux comparison among them, is built by the release recipe in the
+release's pinned image, so that its bundled SQLite is the qualified build
+(PL.138 (8)): its cache is named after the image, whose compilers no cargo
+fingerprint holds, and it builds with a fixed `SOURCE_DATE_EPOCH`, since cc's
+build scripts rerun when that changes. The other platforms' comparisons hold
+each exec cell of the `sqlite_file` route, which admits Linux x86-64 only, to
+the route's refusal there (`PIE-R2002` `SQLITE_BUILD`) instead of to the Linux
+outcome, and compare its other parts.
 
 Each Gate 2 that runs the native checks, and no other, also runs the
 full-corpus comparison on the host, with the Rust stage's sandbox pools

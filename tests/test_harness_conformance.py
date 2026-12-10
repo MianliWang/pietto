@@ -19,6 +19,7 @@ uses the sandbox's corpus tool.
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import subprocess
 import sys
 
@@ -289,6 +290,146 @@ def test_another_platform_is_compared_with_the_anchor_run_s_records(
             tmp_path / "x",
             against={"cells": {}, "masks": {}},
         )
+
+
+def test_another_platform_is_held_to_the_sqlite_file_route_s_refusal(
+    cells, register, all_ids, tmp_path, monkeypatch
+) -> None:
+    """``sqlite_file`` admits Linux x86-64 only (PL.138 (8)): on another platform
+    (``linux~platform``) a session of its calls is held to the route's refusal of each,
+    ``PIE-R2002`` ``SQLITE_BUILD``, instead of to the anchor run's exit code and stdout,
+    and every other part still compares. The same bytes where the route is admitted,
+    another exit code, refusal or frame, or another route's session are no refusal."""
+    sqlite = "exec.session::sqlite::sqlite/defence/blob-column::E0"
+    other = next(i for i in cells.ids if i.startswith("exec.session::duckdb::"))
+    inputs = cells.root / "corpus" / "inputs"
+    calls = len(json.loads((inputs / cells.argv(other)[1][0]).read_bytes())["calls"])
+    failure = json.dumps({"code": "PIE-R2002", "detail": "SQLITE_BUILD"}).encode()
+
+    def refusal(detail: bytes = b"SQLITE_BUILD", calls: int = 1) -> bytes:
+        parts = (
+            ("type", b"RequestRejected"),
+            ("text", b"PIE-R2002 DRIVER_PROFILE: refused (detail=SQLITE_BUILD)"),
+            ("code", b"PIE-R2002"),
+            ("detail", detail),
+            ("failure", failure),
+        )
+        return b"".join(
+            compare.frame(f"call.{n}.error.{part}", value)
+            for n in range(calls)
+            for part, value in parts
+        )
+
+    held, refused = run.refused_by_admission, {"exit": 3}
+    assert held(cells, sqlite, refused, refusal(), "linux-aarch64")
+    assert not held(cells, sqlite, refused, refusal(), "linux-x86_64")
+    assert not held(cells, sqlite, {"exit": 0}, refusal(), "macosx-11.0-arm64")
+    assert not held(cells, sqlite, refused, refusal(b"SQLITE_FILE"), "win-amd64")
+    closed = refusal() + compare.frame("call.0.closed", b"")
+    assert not held(cells, sqlite, refused, closed, "linux-aarch64")
+    assert not held(cells, other, refused, refusal(calls=calls), "linux-aarch64")
+    # compare_cells: the anchor run's exit code and stdout give way, a file does not.
+    stdout, nothing = refusal(), {"bytes": 0, "sha256": corpus.sha(b"")}
+    current = {
+        "id": sqlite,
+        "exit": 3,
+        "stdout": {"bytes": len(stdout), "sha256": corpus.sha(stdout)},
+        "stderr": nothing,
+        "files": {},
+        "home": [],
+        "timed_out": False,
+        "outcome": "0" * 64,
+    }
+    linux = {**current, "exit": 0, "stdout": {"bytes": 9, "sha256": "1" * 64}}
+    blobs = {corpus.sha(stdout): stdout, nothing["sha256"]: b""}
+    monkeypatch.setattr(
+        run, "probe", lambda python: (("cpython", "linux-aarch64"), True)
+    )
+    monkeypatch.setattr(run, "run_cell", lambda *args: (current, blobs))
+    against = {"cells": {sqlite: linux}, "masks": {}}
+    verdict = run.compare_cells(
+        cells, [sqlite], all_ids, register, "py", tmp_path, against=against
+    )
+    assert verdict["failures"] == [] and verdict["refused_by_admission"] == [sqlite]
+    current["files"] = {"x": {"bytes": 0, "op": "created", "sha256": nothing["sha256"]}}
+    verdict = run.compare_cells(
+        cells, [sqlite], all_ids, register, "py", tmp_path, against=against
+    )
+    assert [f.split(": file x")[0] for f in verdict["failures"]] == [
+        f"unregistered {sqlite}"
+    ]
+
+
+def test_off_linux_the_install_is_compared_with_the_reference_release_there(
+    members, cells, tmp_path, monkeypatch
+) -> None:
+    """macOS and Windows (``--reference``, the lead's ruling under PL.153 (4)): the reference
+    release's pure wheel on the same runner runs every cell but the exec cells against the
+    Linux outcomes, which reports and never fails; then the install is compared with its
+    records, and its exec cells with the Linux outcomes. A difference in a cell that an
+    ``anchor~current`` row names is held by that row, but not by a row that masks only the
+    identity frames, which the comparison masks anyway; any other difference fails."""
+    plain = [i for i in cells.ids if not corpus.is_exec(i)]
+    execs = [i for i in cells.ids if corpus.is_exec(i)]
+    bundle = next(i for i in plain if i.startswith("project.emit.bundle::"))
+    named, other = [i for i in plain if i != bundle][:2]
+    rows = [
+        {"id": "R1", "category": "R-REPAIR", "cells": [named]},
+        {"id": "R2", "category": "MASKED", "cells": [bundle], "masked": ["bundle.pin"]},
+    ]
+    register = {"row": [{**r, "between": "anchor~current"} for r in rows]}
+    linux = {"cells": {i: f"linux {i}" for i in cells.ids}, "masks": {}}
+    (tmp_path / "linux.json").write_text(json.dumps(linux), encoding="utf-8")
+    calls, failing = [], [named, bundle, other]
+
+    def compare_cells(cells_, ids, all_ids, register_, python, work, jobs, against):
+        calls.append((python, ids, against))
+        own = python == "py023"
+        return {
+            "counts": {},
+            "seconds": 0,
+            "failures": [
+                f"unregistered {i}: stdout" for i in ([other] if own else failing)
+            ],
+            "outcomes": {"cells": {i: f"py023 {i}" for i in ids}, "masks": {}},
+        }
+
+    monkeypatch.setattr(ab.corpus, "pack_members", lambda: members)
+    monkeypatch.setattr(ab.corpus, "materialize", lambda *args: cells)
+    monkeypatch.setattr(ab.compare, "load_register", lambda path: register)
+    monkeypatch.setattr(ab.run, "compare_cells", compare_cells)
+    monkeypatch.setattr(ab, "install_failures", lambda python: [])
+
+    def main(n: int) -> tuple[int, dict]:
+        argv = ["--python", "py", "--work", str(tmp_path / str(n)), "--ci-subset"]
+        argv += ["--exec", "--against", str(tmp_path / "linux.json")]
+        argv += ["--reference", "py023", "--report", str(tmp_path / f"{n}.json")]
+        code = ab.main(argv)
+        return code, json.loads((tmp_path / f"{n}.json").read_text(encoding="utf-8"))
+
+    code, report = main(0)
+    (first, ids, against), (second, all_cells, records) = calls
+    assert (first, ids, against, second, all_cells) == (
+        "py023",
+        plain,
+        linux,
+        "py",
+        cells.ids,
+    )
+    assert records["cells"] == {
+        **{i: f"py023 {i}" for i in plain},
+        **{i: f"linux {i}" for i in execs},
+    }
+    assert code == 1 and report["anchor_registered"] == {named: ["R1"]}
+    assert [f.split(": ")[0] for f in report["failures"]] == [
+        f"unregistered {bundle}",
+        f"unregistered {other}",
+    ]
+    assert report["reference"]["failures"] == [f"unregistered {other}: stdout"]
+    failing[1:] = []
+    assert main(1) == (0, {**report, "failures": []})
+    with pytest.raises(SystemExit):
+        ab.main(["--python", "py", "--work", str(tmp_path / "x"), "--reference", "y"])
 
 
 @pytest.mark.parametrize("ident", ["RG-0001", "RD-R-W9-51"])

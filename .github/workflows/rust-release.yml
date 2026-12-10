@@ -75,7 +75,7 @@ jobs:
           # The wheel tag follows the minimum macOS version; pinned so it never drifts with the image.
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
-          rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt --no-self-update && rustup default 1.100.0
           python -m pip install --require-hashes --no-deps --only-binary :all: \
             -r ci/maturin-requirements.txt
           if [ "$RUNNER_OS" = Windows ]; then w() { cygpath -w "$1"; }; else w() { printf '%s' "$1"; }; fi

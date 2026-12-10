@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ast
 from pathlib import Path
 
 
@@ -129,31 +128,3 @@ def _headings(document: str) -> tuple[str, ...]:
         for line in document.splitlines()
         if line.startswith("## ")
     )
-
-
-def _function_names(path: Path) -> frozenset[str]:
-    tree = ast.parse(_read(path), filename=path.as_posix())
-    return frozenset(
-        node.name for node in tree.body if isinstance(node, ast.FunctionDef)
-    )
-
-
-def _argument_names(source: str, function_name: str) -> tuple[str, ...]:
-    tree = ast.parse(source)
-    function = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == function_name
-    )
-    names: list[str] = []
-    for node in ast.walk(function):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "add_argument"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-        ):
-            names.append(node.args[0].value)
-    return tuple(names)

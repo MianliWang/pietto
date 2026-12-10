@@ -1,0 +1,72 @@
+# The native jobs' build cache, in two layers (lane ciperf's measured shape, PL.153 (4)):
+# the third-party build, keyed by the job's cache name, the runner, the month and what
+# builds those crates (the toolchain, rust/Cargo.lock, rust/Cargo.toml,
+# rust/.cargo/config.toml and rust/vendor/), saved once per key; and the build of
+# Pietto's own crates, keyed by the rust/ tree on top of it. A key never decides
+# freshness: scripts/ci_rust_cache.py dates back only the rust/ files that the restored
+# layer holding their crate read, deletes the path crates' builds that cargo would no
+# longer take as fresh, and cargo rebuilds the rest. The keys and hits go to the job's
+# environment for ../save.
+name: Restore the Rust build cache
+description: Restore the third-party and Pietto build layers and date back unchanged rust/ files.
+inputs:
+  name:
+    description: >-
+      The job's cache name. It names the job's build: a job whose cargo commands, features
+      or profile change takes a new name, so that it never inherits the old build's layer.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Key the layers
+      id: key
+      shell: bash
+      run: |
+        # The month starts each third-party layer cold again, so the builds that a
+        # Cargo.lock or toolchain change leaves unused stay in it for a month at most.
+        prefix="rust-${{ inputs.name }}-$RUNNER_OS-$RUNNER_ARCH-$(date -u +%Y-%m)-"
+        deps="${prefix}${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/.cargo/config.toml', 'rust/vendor/**') }}"
+        own="$deps-own-$(git rev-parse HEAD:rust)"
+        printf 'prefix=%s\ndeps=%s\nown=%s\n' "$prefix" "$deps" "$own" >> "$GITHUB_OUTPUT"
+        printf 'RUST_CACHE_DEPS_KEY=%s\nRUST_CACHE_OWN_KEY=%s\n' "$deps" "$own" >> "$GITHUB_ENV"
+    # The Pietto layer first: GitHub evicts the least recently used cache, so a job's
+    # stale Pietto layers go before the third-party layer under them. The layers' paths
+    # are disjoint, so the order leaves rust/target the same.
+    - name: Restore the Pietto layer
+      id: own
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          rust/target/*/build/pietto-*
+          rust/target/*/build/pyvalue
+          rust/target/*/*/build/pietto-*
+          rust/target/*/*/build/pyvalue
+          rust/target/rust-cache-own.manifest
+        key: ${{ steps.key.outputs.own }}
+        # The nearest layer built on these third-party crates, else the month's newest of
+        # any Cargo.lock (cargo rebuilds what depends on a changed crate). The version of
+        # these paths keeps the second prefix from matching a third-party layer.
+        restore-keys: |
+          ${{ steps.key.outputs.deps }}-own-
+          ${{ steps.key.outputs.prefix }}
+    - name: Restore the third-party layer
+      id: deps
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          rust/target
+        key: ${{ steps.key.outputs.deps }}
+        # A Cargo.lock change restores the newest layer of the month; cargo builds what changed.
+        restore-keys: ${{ steps.key.outputs.prefix }}
+    - name: Date back the rust/ files their layer read and delete stale builds
+      shell: bash
+      env:
+        DEPS: ${{ steps.deps.outputs.cache-matched-key }}
+        OWN: ${{ steps.own.outputs.cache-matched-key }}
+        PY: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+      run: |
+        "$PY" -I scripts/ci_rust_cache.py "${DEPS:+rust/target/rust-cache-deps.manifest}" "${OWN:+rust/target/rust-cache-own.manifest}"
+        echo "RUST_CACHE_DEPS_HIT=${{ steps.deps.outputs.cache-hit }}" >> "$GITHUB_ENV"
+        echo "RUST_CACHE_OWN_HIT=${{ steps.own.outputs.cache-hit }}" >> "$GITHUB_ENV"

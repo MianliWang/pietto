@@ -1232,18 +1232,22 @@ def test_cost_needs_the_qualified_job_as_a_path_of_its_own():
     windows = job("Windows 3.13 / sql-h-z", 1)
     cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0), windows], ci.POLICY)
     assert not cost["complete"] and cost["longest_dependency_path_job_seconds"] is None
-    wheel, checks = "Native / wheel linux-x86_64", "Native / Rust checks"
+    wheel, lint = "Native / wheel linux-x86_64", "Native / Rust lint"
     for minutes, path in (
         # A package job is on its Python's path to the aggregate.
         ({"Package 3.13": 6}, 540),
         # The Compiler and target jobs need only the Linux wheel, which heads every
-        # Python's path; the Rust checks are a path of their own.
-        ({"Compiler 3.13": 7, checks: 2}, 600),
+        # Python's path; the lint, DuckDB, oracle and test shard jobs are paths of
+        # their own (PL.153 (4)).
+        ({"Compiler 3.13": 7, lint: 2}, 600),
         ({"Target mysql": 7, wheel: 3}, 660),
         ({wheel: 9}, 720),
-        ({checks: 12}, 720),
-        # The other platforms' wheels wait for the A/B job, which waits for the Linux wheel.
-        ({"Native / A/B linux-x86_64": 9, "Native / wheel macos-arm64": 3}, 780),
+        ({lint: 12}, 720),
+        ({"Native / tests macos-arm64 exec": 13}, 780),
+        # The other platforms' wheels build at once; their A/B jobs wait for every one
+        # of them and for the Linux A/B job, which waits for the Linux wheel.
+        ({"Native / A/B linux-x86_64": 9, "Native / wheel macos-arm64": 3}, 660),
+        ({"Native / wheel windows-x86_64": 12, "Native / A/B macos-arm64": 2}, 840),
     ):
         jobs = [job(name, minutes.get(name, 1)) for name in names]
         cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0)], ci.POLICY)

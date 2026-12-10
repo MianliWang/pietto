@@ -30,6 +30,7 @@ import time
 from _pietto_harness_conformance_compare import (
     IDENTITY_FRAMES,
     LSP_HEADER,
+    api_frames,
     diff,
     judge,
     masked_digest,
@@ -47,6 +48,12 @@ from _pietto_harness_conformance_corpus import (
 
 LAUNCH = Path(__file__).resolve().with_name("_pietto_harness_conformance_launch.py")
 TIMEOUT = 600
+# The route that admits one platform: elsewhere execute() refuses each of its calls with this
+# code and detail before any file opens, by design (pietto-execution's `qualified_build`,
+# defence 9), so another platform is held to that refusal, not to the anchor run's outcome.
+ADMISSION = ("sqlite_file", "linux-x86_64", "PIE-R2002", "SQLITE_BUILD")
+# exec-render-1's frame names carry the call's number.
+EXEC_FRAME = re.compile(rb"([a-z0-9.]+) (0|[1-9][0-9]*)\n")
 TRANSCRIPT = "transcript.jsonl"
 URI_SAFE = re.compile(r"/[A-Za-z0-9/._~-]+")
 # An lsp transcript's file changes, paths relative to the placed input.
@@ -381,6 +388,51 @@ def probe(python: str) -> tuple[tuple[str, str], bool]:
     return (interpreter, where), extras
 
 
+def refused_by_admission(
+    corpus: Corpus, ident: str, record: dict, stdout: bytes | None, where: str
+) -> bool:
+    """Whether ``record`` and its ``stdout``, run on platform ``where``, are exec cell ``ident``
+    refused by ADMISSION there: a session of calls only, every one on its route, on a platform
+    that route does not admit, each call's error frames alone and of that code and detail."""
+
+    route, admitted, code, detail = ADMISSION
+    kind, argv = corpus.argv(ident)
+    frames = api_frames(stdout, EXEC_FRAME) if kind == "exec" and stdout else None
+    if where == admitted or record["exit"] != 3 or not frames:
+        return False
+    inputs = corpus.root / "corpus" / "inputs"
+    spec = json.loads((inputs / argv[0]).read_text(encoding="utf-8"))
+    calls = spec.get("calls", [])
+    if not calls or {"steps", "surface"} & set(spec):
+        return False
+    named = dict(frames)
+    text = named.get(b"call.0.error.text", b"")
+    failure = named.get(b"call.0.error.failure", b"")
+    refusal = (
+        ("type", b"RequestRejected"),
+        ("text", text),
+        ("code", code.encode()),
+        ("detail", detail.encode()),
+        ("failure", failure),
+    )
+    expected = [
+        (f"call.{n}.error.{part}".encode(), value)
+        for n in range(len(calls))
+        for part, value in refusal
+    ]
+    if frames != expected or any(call.get("route") != route for call in calls):
+        return False
+    try:
+        facts = json.loads(failure)
+    except ValueError:
+        return False
+    return (
+        text.startswith(code.encode() + b" ")
+        and text.endswith(f"(detail={detail})".encode())
+        and (facts.get("code"), facts.get("detail")) == (code, detail)
+    )
+
+
 def compare_cells(
     corpus: Corpus,
     ids: list[str],
@@ -396,8 +448,10 @@ def compare_cells(
     (``Incomparable`` elsewhere). With ``against``, the ``outcomes`` of the same run's install
     on the anchor's platform, another platform's install is compared with those instead
     (``linux~platform``); each build has its own code identity, so the identity frames are
-    masked there without a row. The verdict's ``outcomes`` are this run's records and masked
-    stdout digests, an ``against`` for the other platforms."""
+    masked there without a row, and a cell that ADMISSION's route refuses there by design
+    (``refused_by_admission``) stands for its exit code and stdout, its other parts compared;
+    the verdict names those cells (``refused_by_admission``). The verdict's ``outcomes`` are
+    this run's records and masked stdout digests, an ``against`` for the other platforms."""
 
     runtime, extras = probe(python)
     if not extras and any(corpus.argv(i)[0] == "exec" for i in ids):
@@ -419,7 +473,7 @@ def compare_cells(
             )
     stored = {ident: row["masked_sha256"] for ident, row in corpus.masks.items()}
     nothing = lambda digest: None  # noqa: E731
-    records, masks = {}, {}
+    records, masks, refused = {}, {}, []
 
     def one(item: tuple[int, str]):
         n, ident = item
@@ -434,6 +488,10 @@ def compare_cells(
         found = diff(
             against["cells"][ident], current, nothing, blobs.get, against["masks"]
         )
+        stdout = blobs.get(current["stdout"]["sha256"])
+        if found and refused_by_admission(corpus, ident, current, stdout, runtime[1]):
+            refused.append(ident)
+            found = [f for f in found if f["part"] not in ("exit", "stdout")]
         return ident, [
             f
             for f in found
@@ -449,5 +507,7 @@ def compare_cells(
     between = "anchor~current" if against is None else "linux~platform"
     verdict = judge(register, between, all_ids, findings)
     verdict["seconds"] = round(time.monotonic() - started, 1)
+    if refused:
+        verdict["refused_by_admission"] = sorted(refused, key=utf8)
     verdict["outcomes"] = {"cells": records, "masks": masks}
     return verdict

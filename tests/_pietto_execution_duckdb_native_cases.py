@@ -52,20 +52,6 @@ MAX_ROWS = 1_048_576
 MAX_BYTES = 268_435_456
 WATCHDOG_SECONDS = 30.0
 
-SLOW_SQL = 'SELECT count(*) AS "id", NULL AS "note" FROM pietto_running'
-FRAME_SQL = "SELECT * FROM pietto_frame_table"
-NEVER_SQL = "SELECT pietto_never_runs()"
-OVERFLOW_SQL = (
-    'SELECT CAST(9223372036854775807 AS BIGINT) + "c0" AS "id", "c2" AS "note" '
-    'FROM temp.main."pietto_arrow_0"'
-)
-RELABEL_SQL = 'SELECT "c0" AS "ID", "c2" AS "note" FROM temp.main."pietto_arrow_0"'
-# L13: a grouping on 60,000,000 distinct keys, beyond the 1 GiB memory_limit
-# with no temporary directory to spill into.
-OOM_SQL = (
-    'SELECT count(*) AS "id", NULL AS "note" FROM '
-    "(SELECT r FROM range(60000000) t(r) GROUP BY r)"
-)
 E_SQL = "SELECT extension_name FROM duckdb_extensions() WHERE loaded ORDER BY 1"
 SETTINGS_SQL = "SELECT name, value FROM duckdb_settings()"
 K_SQL = (
@@ -2109,8 +2095,6 @@ PEAK = {
         **{"from": "accounts"},
     ),
 }
-# L13's statement around the 1 GiB memory_limit, recorded (section 4r).
-MARGIN_LIMITS = ("768MiB", "1GiB", "1152MiB", "1280MiB", "1536MiB", "2GiB")
 
 
 def account_name(k: int) -> str:
@@ -2218,7 +2202,6 @@ CELLS = {
 U0_CELLS = ("C01", "C02a", "C15", "C22")
 UNITS = ("U0", "U1", "U2", "U3")
 SKIP = "*"
-U0_SKIP = "U0 has neither duckdb nor pyarrow"
 
 
 def processes(unit: str) -> list[tuple[str, tuple[str, ...], bool]]:

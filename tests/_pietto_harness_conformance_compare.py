@@ -110,12 +110,15 @@ def outcome(
 # The identity mask (R-W9-26): a bundle's producer-identity values -----------------
 
 
-def api_frames(data: bytes) -> list[tuple[bytes, bytes]] | None:
-    """The api-render-1 frames ``NAME LEN\\nBYTES\\n`` of ``data``, or None unless it is exactly such frames."""
+def api_frames(
+    data: bytes, names: re.Pattern[bytes] = API_FRAME
+) -> list[tuple[bytes, bytes]] | None:
+    """The api-render-1 frames ``NAME LEN\\nBYTES\\n`` of ``data`` (another renderer's with
+    its ``names``), or None unless it is exactly such frames."""
 
     found, at = [], 0
     while at < len(data):
-        head = API_FRAME.match(data, at)
+        head = names.match(data, at)
         if head is None:
             return None
         end = head.end() + int(head.group(2))

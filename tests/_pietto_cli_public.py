@@ -46,8 +46,10 @@ class Run:
 
 def run(*argv: str | os.PathLike[str], cwd: str | os.PathLike[str] = ".") -> Run:
     """`pietto ARGV` in this process, from `cwd`, as a process would see it."""
-    out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
-    err = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+    # newline="": the bytes as written on every platform (no "\r\n" on Windows), as the
+    # suite's other in-process captures take them.
+    out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="")
+    err = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="")
     with chdir(cwd), redirect_stdout(out), redirect_stderr(err):
         code = main([os.fspath(argument) for argument in argv])
     out.flush()
