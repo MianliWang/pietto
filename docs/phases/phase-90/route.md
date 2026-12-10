@@ -1245,4 +1245,5 @@ items. Its handoff gives Phases 84–89 the Rust core and `0.2.4`, with the
 breaking queue for the next breaking release, `0.3.0` (PL.117, PL.152 (2));
 gives the extension
 the vocabulary export; and gives the lead the register's open rows and the
-vendored `duckdb` crate if it is still in place.
+vendored `duckdb` crate if it is still in place. The
+[completion audit](completion-audit.md) records it.

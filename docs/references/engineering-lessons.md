@@ -694,3 +694,31 @@ The [completion audit](../phases/phase-83/completion-audit.md) and
   and the batch audit's repairs. Phase83 ran its audit, its fix round and
   CX-01's erratum on focused checks first, so its one Gate 2 sealed the
   final tree and built the files that were published.
+
+## Phase90
+
+The [completion audit](../phases/phase-90/completion-audit.md) and the
+route's [midpoint report](../phases/phase-90/route.md#report-lead-with-l4s-records-2026-12-08)
+keep the evidence behind these lessons.
+
+- **90-1 — A corpus cell and its fix enter a landing together.** L3's
+  first Gate 2 failed on an execution cell that the sandbox's baseline had
+  gained after L3 was cut, with a fix that L3's Rust branch did not hold;
+  it cost a re-cut, a rehearsal and a second Gate 2 of 107 minutes. A
+  landing's comparison takes its baseline from the snapshot that its code
+  comes from, and a cell added later waits for the landing that carries
+  its fix.
+- **90-2 — Freeze a Gate 2's inputs for the whole run.** L4's Gate 2
+  passed on its fourth launch: one launch stopped at its preflight while
+  the sandbox's pools still worked, and one failed 31 minutes in when a
+  record commit moved the sandbox's head under the corpus step. A Gate 2
+  that reads another tree requires that tree unchanged from its start to
+  its end, so the pools and every workflow that may commit there stop for
+  the whole run, not only for its preflight.
+- **90-3 — Size a native job's limit by its cold build.** L4's natural CI
+  found no cache entry and cancelled `Native / Rust checks` at its
+  60-minute limit, so its head stayed red and a child gave the job 90
+  minutes; the cancelled run had saved no cache, so the child's run built
+  that job cold too, in 46.93 minutes. The first push of a landing that
+  changes `Cargo.lock` builds cold, and a job's limit comes from its
+  measured cold build.
