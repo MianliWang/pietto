@@ -112,9 +112,12 @@ Also observed:
   `any(...)` (PIE-S2334), and `emit-sql --project` reads only
   `schema_version = 2` and `4` ([schema compatibility](project-package.md#schema-compatibility)).
 - A package-root project (`schema_version = 4`) checks every module of every
-  package and emits the root package's tables and queries as an
-  explicit-module project does, except `collect` and `unnest`, which its
-  check refuses (PIE-S2801)
+  package, `collect` and `unnest` included, and emits, lists the relation
+  columns of (`explain --project`) and formats (`fmt --project`) the root
+  package's tables, queries and modules as an explicit-module project does;
+  `pietto lsp` checks its package tree, and `compile_query` and `execute()`
+  run a root package's query, while bundles, saved results and jobs, relay and
+  R2 refuse it with PIE-R1004 `PACKAGE_ROOT_ENTRY`
   ([Compiling a package-root project](project-package.md#compiling-a-package-root-project)).
 
 ## SQLite single files

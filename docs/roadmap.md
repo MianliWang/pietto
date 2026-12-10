@@ -575,22 +575,21 @@ one set of explicit modules: `check --project`, `emit-sql --project`,
 from a direct dependency with a `package:NS/NAME/PATH` target (PC.02; see
 [Compiling a package-root project](project-package.md#compiling-a-package-root-project)).
 Its slices reach `main` after the `0.2.4` release commit as one batch, with
-one Gate 2 and one natural CI (PC.03).
-The next phase, PC2, package-root completion, follows PC (PL.151 (2)):
-it opens refusals that PC leaves on `schema_version = 4` roots, its
-release is `0.2.5`, with PC (PL.156 (2)), and its Gate 1 answers and
-rows are recorded with its batch, which lands after PC's.
+one Gate 2 and one natural CI (PC.03). The next phase, PC2, package-root
+completion, followed PC (PL.151 (2)) and ships with it in `0.2.5` (PL.156;
+PC2.01, PC2.02, PC2.07 to PC2.09): it opened `fmt --project`, the relation
+columns of `explain --project`, the alpha `pietto lsp`, `collect` and
+`unnest` in package modules, and `compile_query` with `execute()` on a
+package-root project, made the root package's pin optional, and retired the
+package explain document.
 
-PC leaves these to later owners. PC2's Gate 1 chooses which of these rows
-it takes, and the owners and latest points named here stand for the rest:
+PC and PC2 leave these to later owners:
 
 | Subject | Owner | Latest point |
 | --- | --- | --- |
-| `pietto lsp` on a package-root project | the [editor work package](#editor-work-package) | `0.3.0`'s Gate 1 |
-| `compile_query`, bundles, saved results, saved jobs, relay and R2 on a package-root project, which need package identity in compiled records | the owner | `0.3.0`'s Gate 1 |
-| `fmt --project` and relation columns on a package-root project | the [project-mode follow-up](#project-mode-follow-up) | `0.3.0`'s Gate 1 |
-| `collect` and `unnest` in package modules | PC2 | `0.3.0`'s Gate 1 |
-| Emitting a dependency's tables and queries; a command that computes pins; `check` evaluating `[capability_environment]`; a package-qualified module path in output | the owner | `0.3.0`'s Gate 1 |
+| Bundles, saved results, saved jobs, relay and R2 on a package-root project, which need package identity in compiled records | the owner | `0.3.0`'s Gate 1 |
+| Emitting a dependency's tables and queries; a command that computes or shows pins, or shows the package graph; a package-qualified module path in output | the owner | `0.3.0`'s Gate 1 |
+| Evaluating `[capability_environment]`: the capability-portability report that PC2.09 retired, with the refusals only its evaluation made (a duplicated capability profile reference, `not_evidenced`, `extension_catalog_target_mismatch`) | the owner | the Gate 1 of the phase that restores it |
 | Diamonds and version solving, which must keep one module per path and one package per `package:` target | Phase85 | Phase85's Gate 1 |
 | Remote packages, under a project-relative directory or a package-qualified path | Phase84 | Phase84's Gate 1 |
 | Persistent cache keys over packages | tentative Phase91 | Phase91's Gate 1 |
