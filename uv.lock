@@ -712,9 +712,6 @@ wheels = [
 name = "pietto"
 version = "0.2.3"
 source = { editable = "." }
-dependencies = [
-    { name = "antlr4-python3-runtime" },
-]
 
 [package.optional-dependencies]
 arrow = [
@@ -755,6 +752,7 @@ interop-scipy = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "antlr4-python3-runtime" },
     { name = "mysql-connector-python" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pyright" },
@@ -772,7 +770,6 @@ target-conformance = [
 requires-dist = [
     { name = "adbc-driver-manager", marker = "extra == 'execute-postgres-adbc'", specifier = "==1.13.0" },
     { name = "adbc-driver-postgresql", marker = "extra == 'execute-postgres-adbc'", specifier = "==1.13.0" },
-    { name = "antlr4-python3-runtime", specifier = "==4.13.2" },
     { name = "duckdb", marker = "extra == 'execute-duckdb'", specifier = "==2.0.1" },
     { name = "matplotlib", marker = "extra == 'interop-matplotlib'", specifier = "==3.11.2" },
     { name = "mysql-connector-python", marker = "extra == 'execute-mysql'", specifier = "==26.10.0" },
@@ -791,6 +788,7 @@ provides-extras = ["arrow", "execute-postgres", "execute-mysql", "execute-postgr
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "antlr4-python3-runtime", specifier = "==4.13.2" },
     { name = "mysql-connector-python", specifier = "==26.10.0" },
     { name = "psycopg", extras = ["binary"], specifier = "==3.3.9" },
     { name = "pyright", specifier = ">=1.1.411" },

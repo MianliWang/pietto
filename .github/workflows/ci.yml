@@ -1504,16 +1504,15 @@ jobs:
         run: uv sync --locked
       - name: Native parser tables equal their generation
         run: uv run python scripts/gen_parser_tables.py --check
-      - name: Native generated tables equal their generation
-        run: |
-          uv run python scripts/gen_capability_tables.py --check
-          uv run python scripts/gen_portable_records.py --check
-          uv run --locked --group target-conformance python scripts/gen_driver_tables.py --check
+      - name: Vocabulary export equals its generation
+        run: uv run python scripts/gen_vocabulary.py --check
       - name: Native parser agrees with the generated parser oracle
         run: |
           uv run python scripts/dump_parse.py "$RUNNER_TEMP/parse-oracle.jsonl"
           cd rust
-          PIETTO_PARSE_ORACLE="$RUNNER_TEMP/parse-oracle.jsonl" cargo test --locked -p pietto-syntax --test oracle_parse -- --ignored
+          PIETTO_PARSE_ORACLE="$RUNNER_TEMP/parse-oracle.jsonl" PIETTO_PARSE_TREES="$RUNNER_TEMP/parse-trees.jsonl" cargo test --locked -p pietto-syntax --test oracle_parse -- --ignored
+          cd ..
+          uv run python scripts/dump_parse.py --check "$RUNNER_TEMP/parse-trees.jsonl"
 
   native_wheel_linux:
     name: Native / wheel linux-x86_64

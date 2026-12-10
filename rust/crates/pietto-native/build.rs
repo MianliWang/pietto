@@ -1,7 +1,4 @@
-//! Compiles routes.txt into the extension, so the route table is part of the native bytes
-//! (and so of the code identity). A malformed, unsorted or repeated key fails the build.
-//!
-//! Also computes the native build's code identity (lead ruling R-W9-33, blueprint 3.7):
+//! Computes the native build's code identity (lead ruling R-W9-33, blueprint 3.7):
 //! SHA-256 of the domain tag `pietto.compiled-native-build.v1\0` (the pure build's stays
 //! `pietto.compiled-semantic-code.v1\0`, in `project_compiled_loading.py`) followed by three
 //! sections, each a label and its entries; every label, path and value is preceded by its
@@ -19,47 +16,22 @@
 //! refuses the pure identity. The digest is compiled in as `CODE_IDENTITY` and, when there is a
 //! `src/pietto`, written to the implementation marker `src/pietto/_native.marker`, which
 //! `[tool.maturin] include` packs next to the extension; the extension's `code_identity()`
-//! gives it while both, every `.py` file the RECORD lists and the ANTLR runtime's hold their
-//! recorded bytes (lead ruling R-W9-52), and otherwise the digest of the installed code
-//! (R-W9-53).
+//! gives it while both and every `.py` file the RECORD lists hold their recorded bytes (lead
+//! rulings R-W9-52 and R-L5-8: no ANTLR runtime ships), and otherwise the digest of the
+//! installed code (R-W9-53).
 
 use pietto_toml::value::{Table, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-const SEAMS: [&str; 6] = ["pure", "parse", "file", "project", "exec", "api"];
 const TAG: &[u8] = b"pietto.compiled-native-build.v1\0";
 
 fn main() {
-    let text = fs::read_to_string("routes.txt").expect("routes.txt");
-    let keys: Vec<&str> = text
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect();
-    for key in &keys {
-        let well_formed = key.split_once('.').is_some_and(|(seam, name)| {
-            SEAMS.contains(&seam)
-                && !name.is_empty()
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-        });
-        assert!(well_formed, "bad route key {key:?} in routes.txt");
-    }
-    assert!(
-        keys.windows(2).all(|pair| pair[0] < pair[1]),
-        "routes.txt must be sorted without repeats"
-    );
     // A build script learns OUT_DIR, its manifest dir and the build facts from its environment;
     // product code never reads them.
     let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
     let out = PathBuf::from(env("OUT_DIR"));
-    let table = format!(
-        "/// Route keys this build claims, from routes.txt.\npub const ROUTES: &[&str] = &{keys:?};\n"
-    );
-    fs::write(out.join("routes.rs"), table).expect("write routes.rs");
-
     let root = PathBuf::from(env("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()

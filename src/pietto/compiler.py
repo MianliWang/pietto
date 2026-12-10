@@ -19,18 +19,15 @@ pietto.execution. See docs/spec/python-compile-api-v1.md.
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass
 
-from pietto import _dispatch
-from pietto._project.project_sql_emission_cli import (
-    EXITS,
-    native_project_emit_sql,
-    run_project_emit_sql,
-)
+from pietto import _native
 
 __all__ = ("SqlEmission", "compile_all_sql", "compile_sql")
 
-_STATUSES = {code: status for status, code in EXITS.items()}
+# The command's exit codes (docs/spec/python-compile-api-v1.md).
+_STATUSES = {0: "VERIFIED", 1: "BLOCKED", 2: "INPUT_REJECTED"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,12 +96,7 @@ def _emit(project: str | os.PathLike[str], *flags: str, **options: str) -> SqlEm
             raise TypeError(f"{key} must be a str")
         arguments.append(f"--{key.replace('_', '-')}=" + str.__str__(value))
     arguments.append("--format=json")
-    # Native only for a dialect the CLI runs natively too (L2's review, finding R-4). Both
-    # keys are asked on every call, so a run with every key pinned to Python asks what the
-    # native run answers.
-    dialect = _dispatch.claimed("project.emit." + str.__str__(options["dialect"]))
-    if _dispatch.claimed("api.compiler") and dialect:
-        result = native_project_emit_sql(arguments)
-    else:
-        result = run_project_emit_sql(arguments)
-    return SqlEmission(_STATUSES[result.exit_code], result.stdout)
+    exit_code, stdout, _, _ = _native.run_project_emit_sql(
+        arguments, shutil.get_terminal_size().columns
+    )
+    return SqlEmission(_STATUSES[exit_code], stdout)

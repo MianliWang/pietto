@@ -310,8 +310,8 @@ impl VerifiedExport {
     }
 }
 
-/// `_saved_read.open_saved_read` (the shell passes Python's defaults) with the shell's
-/// `supported_compatibility` function: `("ok", reader)` or its refusal.
+/// `_saved_read.open_saved_read` (the shell passes Python's defaults): `("ok", reader)` or
+/// its refusal.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)] // open_saved_read's arguments, in its order
 pub(crate) fn open_saved_read<'py>(
@@ -334,7 +334,6 @@ pub(crate) fn open_saved_read<'py>(
     batch_rows: &Bound<'py, PyAny>,
     seconds: &Bound<'py, PyAny>,
     parameters: &Bound<'py, PyAny>,
-    supported: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let arguments = self::values(
         py,
@@ -382,7 +381,7 @@ pub(crate) fn open_saved_read<'py>(
     else {
         unreachable!("eighteen arguments")
     };
-    let (supported, unsupported) = compatibility(supported)?;
+    let (supported, unsupported) = compatibility(py)?;
     let result = detached(py, || {
         core::open_saved_read(
             w, j, g, c, cs, ro, oo, ep, ap, ac, v, sc, ex, pu, r, b, se, n, &supported,
@@ -394,8 +393,8 @@ pub(crate) fn open_saved_read<'py>(
     }
 }
 
-/// `_verified_export.verified_export` (the shell passes Python's defaults) with the shell's
-/// `supported_compatibility` function: `("ok", export)` or its refusal.
+/// `_verified_export.verified_export` (the shell passes Python's defaults): `("ok", export)` or
+/// its refusal.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)] // verified_export's arguments, in its order
 pub(crate) fn verified_export<'py>(
@@ -415,7 +414,6 @@ pub(crate) fn verified_export<'py>(
     seconds: &Bound<'py, PyAny>,
     batch_rows: &Bound<'py, PyAny>,
     parameters: &Bound<'py, PyAny>,
-    supported: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let arguments = self::values(
         py,
@@ -440,7 +438,7 @@ pub(crate) fn verified_export<'py>(
     let [w, j, g, c, sc, ex, pu, r, v, ep, ap, ac, se, b, n] = &arguments[..] else {
         unreachable!("fifteen arguments")
     };
-    let (supported, unsupported) = compatibility(supported)?;
+    let (supported, unsupported) = compatibility(py)?;
     let result = detached(py, || {
         export::verified_export(
             w, j, g, c, sc, ex, pu, r, v, ep, ap, ac, se, b, n, &supported,

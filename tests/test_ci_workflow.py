@@ -202,10 +202,7 @@ def test_native_checks_regenerate_the_parser_tables_and_run_the_parse_oracle() -
     checks = _job(workflow, "native_checks")
     for command in (
         "run: uv run python scripts/gen_parser_tables.py --check\n",
-        "uv run python scripts/gen_capability_tables.py --check\n",
-        "uv run python scripts/gen_portable_records.py --check\n",
-        "uv run --locked --group target-conformance python "
-        "scripts/gen_driver_tables.py --check\n",
+        "run: uv run python scripts/gen_vocabulary.py --check\n",
         "run: python3 -I scripts/vendor_duckdb.py --check\n",
         "run: cargo clippy --locked --workspace --all-targets "
         "--features pietto-native/duckdb -- -D warnings\n",
@@ -217,8 +214,10 @@ def test_native_checks_regenerate_the_parser_tables_and_run_the_parse_oracle() -
         "cargo clippy --locked --target x86_64-pc-windows-msvc -p pietto-winfs "
         "-p pietto-cli-text -p pietto-project-base --all-targets -- -D warnings\n",
         'uv run python scripts/dump_parse.py "$RUNNER_TEMP/parse-oracle.jsonl"\n',
-        'PIETTO_PARSE_ORACLE="$RUNNER_TEMP/parse-oracle.jsonl" cargo test --locked '
+        'PIETTO_PARSE_ORACLE="$RUNNER_TEMP/parse-oracle.jsonl" '
+        'PIETTO_PARSE_TREES="$RUNNER_TEMP/parse-trees.jsonl" cargo test --locked '
         "-p pietto-syntax --test oracle_parse -- --ignored\n",
+        'uv run python scripts/dump_parse.py --check "$RUNNER_TEMP/parse-trees.jsonl"\n',
     ):
         assert workflow.count(command) == checks.count(command) == 1
     assert checks.index("uv sync --locked") < checks.index(
@@ -702,7 +701,7 @@ def test_ci_does_not_rewrite_repository_outputs(path: Path) -> None:
     for forbidden in (
         "ruff format .",
         "make generate-" + "par" + "ser",
-        "-o src/pietto/generated",
+        "-o tools/parser_oracle",
         "git commit",
         "git push",
         "run: uv build",

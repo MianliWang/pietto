@@ -20,11 +20,10 @@ import argparse
 from collections.abc import Callable, Iterator
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
-
-from pietto.source_format import format_source
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FRAGMENTS = Path("docs/release-notes.d")
@@ -105,10 +104,24 @@ def _problems(text: str) -> list[str]:
     if len(blocks) != text.count("```pietto"):
         problems.append("a ```pietto fence is not closed")
     for block in blocks:
-        if format_source(block[2]).source != block[2]:
+        if not _formatted(block[2]):
             line = text.count("\n", 0, block.start()) + 1
             problems.append(f"line {line}: the pietto block is not formatted")
     return problems
+
+
+def _formatted(source: str) -> bool:
+    """Whether ``pietto fmt --check`` passes the block, run by this interpreter."""
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory, "block.pietto")
+        path.write_bytes(source.encode("utf-8"))
+        command = "import sys; from pietto.cli import main; sys.exit(main())"
+        run = subprocess.run(
+            (sys.executable, "-c", command, "fmt", "--check", str(path)),
+            capture_output=True,
+        )
+    return run.returncode == 0
 
 
 def _rewrite_links_outside_code(

@@ -6,7 +6,7 @@
 # a row with no cells names its reproducer instead. Every row is `anchor~current`: the install against the
 # stored outcomes, the one comparison left once the Python implementation is gone (R-L5-6).
 schema = "conformance-register-1"
-stage = "port"
+stage = "switched"
 
 [[row]]
 id = "RD-R-W9-35"
@@ -678,6 +678,17 @@ approved = { by = "lead", record = "PL.147 (lead, correcting PL.143 (1)'s readin
 reproducer = "tests/test_execution_api_mysql_rows.py::test_only_the_caller_ca_file_is_trusted"
 reason = "mysql_rows trusts only the caller's ca_file: 0.2.3's mysql-connector-python context also loaded the system's default CAs (load_default_certs(); OpenSSL's default store, which SSL_CERT_FILE and SSL_CERT_DIR can name), so a server whose certificate chained only to one of them received the handshake response; it is now refused in the TLS handshake with PIE-R2004 CONNECTION_FAILED (cause InterfaceError, transaction NOT_STARTED), as the native build refuses; a fail-open repair that no corpus cell shows"
 release = "next"
+
+[[row]]
+id = "RG-PL109-7"
+category = "R-BRK"
+between = "anchor~current"
+cells = ["exec.session::surface::surface/module/pietto.sql::E0"]
+match = { count = 1, ids_sha256 = "943c419e929377dd98f4cb9957474c1f1c3b45d158832cf5cf8a9c72a47f624a" }
+approved = { by = "lead", record = "lead 2026-12-07T06:27Z (l5harness queue); PL.109 (7)" }
+switch = "switch-l5"
+authority = "PL.109 (7); docs/spec/compatibility-policy-v1.md (retired public names); docs/release-notes.d/90-l05-python-implementation-retired.md (0.3.0 breaking list)"
+reason = "The pietto.sql module surface loses emit_postgres_sql with the Python implementation (PL.109 (7): it took pietto.ir's ScriptIR, which retires with pietto.semantic and pietto.ir); its listing of the module's public names and signatures is the only corpus cell that observes a PL.109 (7) retirement. Compile with pietto emit-sql or pietto.compiler instead."
 
 [[row]]
 id = "RG-SW-13"

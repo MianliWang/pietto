@@ -226,8 +226,8 @@ pub(crate) fn reply_object<'py>(
     .call1((operation(py, reply)?,))
 }
 
-/// `_retirement.retire_generation` with the shell's `supported_compatibility` function (Python
-/// calls it after the job record is read; see [`trusted`]).
+/// `_retirement.retire_generation` (Python calls `supported_compatibility` after the job record
+/// is read; see [`trusted`]).
 #[cfg(unix)]
 #[pyfunction]
 pub(crate) fn retire_generation<'py>(
@@ -236,12 +236,11 @@ pub(crate) fn retire_generation<'py>(
     job: &Bound<'py, PyAny>,
     generation: &Bound<'py, PyAny>,
     operation: &Bound<'py, PyAny>,
-    supported: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let workspace = value(py, workspace, 0)?;
     let [job, generation, operation] = [job, generation, operation].map(|item| value(py, item, 2));
     let (job, generation, operation) = (job?, generation?, operation?);
-    let (supported, unsupported) = compatibility(supported)?;
+    let (supported, unsupported) = compatibility(py)?;
     let result = detached(py, || {
         _retirement::retire_generation(&workspace, &job, &generation, &operation, &supported)
     });
@@ -307,8 +306,8 @@ pub(crate) fn new_consumer_identity() -> String {
     _saved_read::new_consumer_identity()
 }
 
-/// `_saved_read.release_saved_read` (the shell passes Python's defaults) with the shell's
-/// `supported_compatibility` function: the OperationReply's fields.
+/// `_saved_read.release_saved_read` (the shell passes Python's defaults): the OperationReply's
+/// fields.
 #[cfg(unix)]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)] // release_saved_read's arguments, in its order
@@ -331,7 +330,6 @@ pub(crate) fn release_saved_read<'py>(
     batch_rows: &Bound<'py, PyAny>,
     seconds: &Bound<'py, PyAny>,
     parameters: &Bound<'py, PyAny>,
-    supported: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let arguments = [
         workspace,
@@ -358,7 +356,7 @@ pub(crate) fn release_saved_read<'py>(
     let [w, j, g, c, cs, o, ep, ap, ac, v, sc, ex, pu, r, b, se, n] = &arguments[..] else {
         unreachable!("seventeen arguments")
     };
-    let (supported, unsupported) = compatibility(supported)?;
+    let (supported, unsupported) = compatibility(py)?;
     let result = detached(py, || {
         _saved_read::release_saved_read(
             w, j, g, c, cs, o, ep, ap, ac, v, sc, ex, pu, r, b, se, n, &supported,
@@ -369,8 +367,7 @@ pub(crate) fn release_saved_read<'py>(
     })
 }
 
-/// `_publication.publish_saved_generation` (the shell passes Python's defaults and its
-/// `supported_compatibility` function):
+/// `_publication.publish_saved_generation` (the shell passes Python's defaults):
 /// `("ok", workspace, operation, job, generation, checkpoint, closing, extent, retention,
 /// terminal)`, the operation as `operation_result` gives it.
 #[cfg(unix)]
@@ -393,7 +390,6 @@ pub(crate) fn publish_saved_generation<'py>(
     seconds: &Bound<'py, PyAny>,
     operation: &Bound<'py, PyAny>,
     parameters: &Bound<'py, PyAny>,
-    supported: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let arguments = [
         workspace,
@@ -418,7 +414,7 @@ pub(crate) fn publish_saved_generation<'py>(
     let [w, j, g, c, cl, pu, r, i, v, ep, ap, ac, se, o, n] = &arguments[..] else {
         unreachable!("fifteen arguments")
     };
-    let (supported, unsupported) = compatibility(supported)?;
+    let (supported, unsupported) = compatibility(py)?;
     let result = detached(py, || {
         _publication::publish_saved_generation(
             w, j, g, c, cl, pu, r, i, v, ep, ap, ac, se, o, n, &supported,

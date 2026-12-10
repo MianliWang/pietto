@@ -5,8 +5,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
-from pietto.errors import Diagnostic
+if TYPE_CHECKING:
+    # pietto.errors.Diagnostic retired with the Python compiler (PL.109 (7)); the annotation
+    # text stays 0.2.3's.
+    Diagnostic = object
 
 
 class SqlArtifactKind(StrEnum):

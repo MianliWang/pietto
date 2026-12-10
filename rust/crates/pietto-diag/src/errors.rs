@@ -5,8 +5,7 @@
 //! runtime stays with the parser: the reporter sees it through [`Recognizer`]
 //! and [`RecognitionException`], and keeps only the error-recovery flag its
 //! own methods read. `isinstance(ctx, PiettoParser.XContext)` is a rule index
-//! test (`scripts/gen_parser_tables.py` checks every such class is a
-//! rule's own context class).
+//! test (every such class was a rule's own context class).
 
 use std::cell::OnceCell;
 use std::collections::BTreeSet;

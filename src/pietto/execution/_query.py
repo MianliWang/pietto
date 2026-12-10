@@ -4,25 +4,12 @@ caller's own trust records."""
 
 from __future__ import annotations
 
+from pietto import _native as _extension
 from dataclasses import dataclass
-import json
 import os
 import re
 
-from pietto import _dispatch
-from pietto._project import project_public_execution as composition
-from pietto._project.project_compiled_loading import supported_compatibility
-from pietto._project.project_duckdb_emission import (
-    DuckDBTemplate,
-    prepare_duckdb_live_template,
-)
-from pietto._project.project_sql_emission_cli import (
-    _render_failure,
-    serialize_emission,
-)
-from pietto.execution._sqlite import SQLiteTemplate, prepare_sqlite_live_template
 from pietto.execution._errors import CompileRejected, Failure, RequestRejected, failure
-from pietto.execution._failures import bundle_failure, request_failure
 
 __all__ = [
     "CompiledQuery",
@@ -169,18 +156,6 @@ class QueryBundle:
         )
 
 
-def _checked_arguments(project, values):
-    if project is None:
-        raise RequestRejected(failure("PIE-R1001", "PUBLIC_COMPILE_ARGUMENT"))
-    if not isinstance(project, (str, os.PathLike)):
-        raise RequestRejected(failure("PIE-R1002", "PUBLIC_COMPILE_ARGUMENT"))
-    for name, value in values.items():
-        if value is None:
-            raise RequestRejected(failure("PIE-R1001", "PUBLIC_COMPILE_ARGUMENT"))
-        if type(value) is not str or value not in _CHOICES.get(name, (value,)):
-            raise RequestRejected(failure("PIE-R1002", "PUBLIC_COMPILE_ARGUMENT"))
-
-
 def compile_query(
     project: str | os.PathLike[str],
     *,
@@ -209,57 +184,17 @@ def compile_query(
     or RequestRejected (PIE-R1001/R1002) for an invalid argument and
     (PIE-R1004/R1005) when a verified artifact cannot become an execution.
     """
-    if _dispatch.claimed(_KEY):
-        return _native_query(
-            _dispatch.native().compile_query(
-                project,
-                module,
-                kind,
-                name,
-                dialect,
-                emission_contract,
-                literal_policy,
-                supported_compatibility,
-            )
+    return _native_query(
+        _extension.compile_query(
+            project,
+            module,
+            kind,
+            name,
+            dialect,
+            emission_contract,
+            literal_policy,
         )
-    _checked_arguments(
-        project,
-        {
-            "module": module,
-            "kind": kind,
-            "name": name,
-            "dialect": dialect,
-            "emission_contract": emission_contract,
-            "literal_policy": literal_policy,
-        },
     )
-    try:
-        outcome, main_emits = composition.emit_live(
-            project, module, kind, name, dialect, emission_contract, literal_policy
-        )
-    except Exception as caught:
-        refusal = request_failure(caught)
-    else:
-        try:
-            # AD78.03: a DuckDB or SQLite query becomes its adapter's live
-            # template.
-            template = {
-                "duckdb": prepare_duckdb_live_template,
-                "sqlite": prepare_sqlite_live_template,
-            }.get(dialect, composition.live_template)(outcome)
-        except Exception as caught:
-            refusal = request_failure(caught, preparing=True)
-        else:
-            return _compiled(outcome, template, dialect, main_emits)
-    raise RequestRejected(refusal)
-
-
-def _compiled(outcome, template, dialect, main_emits):
-    emission = serialize_emission(outcome)
-    if template is None:
-        text = _render_failure(json.loads(emission), dialect).rstrip("\n")
-        raise CompileRejected(outcome.status, emission, text)
-    return _query(template, "live", emission, main_emits)
 
 
 def _native_result(result):
@@ -283,22 +218,6 @@ def _native_query(result):
     return query
 
 
-def _query(template, origin, emission, main_emits=None):
-    query = object.__new__(CompiledQuery)
-    facts = (
-        template.facts()
-        if type(template) in (DuckDBTemplate, SQLiteTemplate)
-        else composition.query_facts(template)
-    )
-    for slot, value in zip(
-        CompiledQuery.__slots__,
-        (template, origin, emission, main_emits, *facts),
-        strict=True,
-    ):
-        object.__setattr__(query, slot, value)
-    return query
-
-
 def export_bundle(query: CompiledQuery) -> QueryBundle:
     """Return the query bundle of ``query`` and the three records that name it.
 
@@ -316,23 +235,7 @@ def export_bundle(query: CompiledQuery) -> QueryBundle:
         raise RequestRejected(failure("PIE-R1001", "PUBLIC_QUERY_REQUIRED"))
     if type(query) is not CompiledQuery:
         raise RequestRejected(failure("PIE-R1002", "PUBLIC_QUERY_TYPE"))
-    if _dispatch.implementation() == "native" and (
-        type(query._template) is _dispatch.native().CompiledTemplate
-    ):
-        return QueryBundle(
-            *_native_result(_dispatch.native().export_bundle(query._template))
-        )
-    if type(query._template) is DuckDBTemplate:
-        raise RequestRejected(failure("PIE-R1004", "DUCKDB_BUNDLE_ENTRY"))
-    if type(query._template) is SQLiteTemplate:
-        raise RequestRejected(failure("PIE-R1004", "SQLITE_BUNDLE_ENTRY"))
-    try:
-        facts = composition.export_facts(query._template)
-    except Exception as caught:
-        refusal = request_failure(caught)
-    else:
-        return QueryBundle(*facts)
-    raise RequestRejected(refusal)
+    return QueryBundle(*_native_result(_extension.export_bundle(query._template)))
 
 
 def load_bundle(
@@ -361,34 +264,11 @@ def load_bundle(
     when the installed code changed meanwhile). Loading reads no project
     file, makes no connection and imports no driver.
     """
-    if _dispatch.claimed(_KEY):
-        return _native_query(
-            _dispatch.native().load_bundle(
-                payload,
-                expected_pin,
-                accepted_producer,
-                accepted_compatibility,
-                supported_compatibility,
-            )
+    return _native_query(
+        _extension.load_bundle(
+            payload,
+            expected_pin,
+            accepted_producer,
+            accepted_compatibility,
         )
-    if payload is None:
-        raise RequestRejected(failure("PIE-R1001", "PUBLIC_PAYLOAD_REQUIRED"))
-    if type(payload) is not bytes:
-        raise RequestRejected(failure("PIE-R1002", "PUBLIC_PAYLOAD_TYPE"))
-    for record in (expected_pin, accepted_producer, accepted_compatibility):
-        if record is None:
-            raise RequestRejected(failure("PIE-R1001", "PUBLIC_TRUST_INPUT_REQUIRED"))
-        if type(record) is not str or not _RECORD.fullmatch(record):
-            raise RequestRejected(failure("PIE-R1002", "PUBLIC_TRUST_INPUT_TYPE"))
-    try:
-        root = composition.accept_bundle(
-            payload, expected_pin, accepted_producer, accepted_compatibility
-        )
-    except Exception as caught:
-        refusal = bundle_failure(caught)
-    else:
-        try:
-            return _query(composition.bundle_template(root), "bundle", None)
-        except Exception as caught:
-            refusal = request_failure(caught, preparing=True)
-    raise RequestRejected(refusal)
+    )

@@ -1,11 +1,9 @@
-"""Public PostgreSQL SQL generation API."""
+"""Public SQL artifact models (frozen from 0.2.3): inert records."""
 
 from pietto.sql.model import SqlArtifact, SqlArtifactKind, SqlResult
-from pietto.sql.postgres import emit_postgres_sql
 
 __all__ = [
     "SqlArtifact",
     "SqlArtifactKind",
     "SqlResult",
-    "emit_postgres_sql",
 ]

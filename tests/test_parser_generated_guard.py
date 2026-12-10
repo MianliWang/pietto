@@ -146,7 +146,7 @@ def test_fake_regeneration_uses_temp_output_and_exact_inventory(
         calls.append((command, cwd, check))
         if command[:2] == ("git", "ls-files"):
             inventory = b"\0".join(
-                f"src/pietto/generated/{name}".encode() for name in EXPECTED_INVENTORY
+                f"tools/parser_oracle/{name}".encode() for name in EXPECTED_INVENTORY
             )
             return subprocess.CompletedProcess(command, 0, inventory + b"\0")
 
@@ -166,7 +166,7 @@ def test_fake_regeneration_uses_temp_output_and_exact_inventory(
         "ls-files",
         "-z",
         "--",
-        "src/pietto/generated",
+        "tools/parser_oracle",
     )
     assert calls[1][0][:7] == (
         "java",
@@ -200,7 +200,7 @@ def test_java_failure_is_returned_without_comparison(
         commands.append(command)
         if command[0] == "git":
             inventory = b"\0".join(
-                f"src/pietto/generated/{name}".encode() for name in EXPECTED_INVENTORY
+                f"tools/parser_oracle/{name}".encode() for name in EXPECTED_INVENTORY
             )
             return subprocess.CompletedProcess(command, 0, inventory + b"\0")
         return subprocess.CompletedProcess(command, 23)
@@ -229,7 +229,7 @@ def test_generated_inventory_and_bytes_must_match_exactly(
     ) -> subprocess.CompletedProcess[bytes]:
         if command[0] == "git":
             inventory = b"\0".join(
-                f"src/pietto/generated/{name}".encode() for name in EXPECTED_INVENTORY
+                f"tools/parser_oracle/{name}".encode() for name in EXPECTED_INVENTORY
             )
             return subprocess.CompletedProcess(command, 0, inventory + b"\0")
 
@@ -307,7 +307,7 @@ def _write_fake_repository(
     grammar_path.parent.mkdir()
     grammar_path.write_text("grammar Pietto;\n", encoding="utf-8")
 
-    generated_root = root / "src" / "pietto" / "generated"
+    generated_root = root / "tools" / "parser_oracle"
     generated_root.mkdir(parents=True)
     tracked_files = {
         name: b"" if name == "__init__.py" else f"{name}\n".encode()

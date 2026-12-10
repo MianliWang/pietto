@@ -1134,8 +1134,8 @@ pub(crate) fn _result_batch(batch: &Bound<'_, PyAny>, closed: bool) -> PyResult<
 }
 
 /// `pietto.execution.execute` of a query this extension compiled or loaded (the shell checks
-/// that, and passes its keyword arguments with their defaults applied and its
-/// `supported_compatibility` function): `("ok", handle)` or `("request", *failure)`.
+/// that, and passes its keyword arguments with their defaults applied): `("ok", handle)` or
+/// `("request", *failure)`.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)] // execute's arguments, in its order
 pub(crate) fn execute<'py>(
@@ -1148,7 +1148,6 @@ pub(crate) fn execute<'py>(
     isolation: &Bound<'py, PyAny>,
     values: &Bound<'py, PyAny>,
     parameters: &Bound<'py, PyAny>,
-    compatibility: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let arguments = [
         value(py, query, 0)?,
@@ -1160,7 +1159,7 @@ pub(crate) fn execute<'py>(
         value(py, values, 0)?,
         value(py, parameters, 0)?,
     ];
-    let (supported, unsupported) = crate::_native::compatibility(compatibility)?;
+    let (supported, unsupported) = crate::_native::compatibility(py)?;
     let [
         query,
         route,

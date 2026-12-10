@@ -163,11 +163,10 @@ _SAVED_RESULT_OWNERS = {
 }
 
 
-# A claimed api.execution returns the extension's objects of these classes, so the names are
-# the extension's classes, given the Python classes' documented surface (doc, signatures,
-# dataclass fields) once: when the name is first read or an entry first returns an instance
-# (execute, open_saved_read, verified_export), whichever comes first; what they do stays the
-# extension's.
+# The calls return the extension's objects of these classes, so the names are the extension's
+# classes, given the Python classes' documented surface (doc, signatures, dataclass fields)
+# once: when the name is first read or an entry first returns an instance (execute,
+# open_saved_read, verified_export), whichever comes first; what they do stays the extension's.
 _NATIVE_CLASSES = ("ResultBatch", "ResultHandle", "SavedRead", "VerifiedExport")
 _DRESSED = set()
 
@@ -176,6 +175,10 @@ def __getattr__(name: str) -> object:
     owner = _COMPILER_OWNERS.get(name) or _SAVED_RESULT_OWNERS.get(name)
     if owner is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name in _SAVED_RESULT_OWNERS and owner != "_reference_sink":
+        # As 0.2.3's job store: where `fcntl` is absent (Windows), reading these
+        # names raises its ModuleNotFoundError (docs/execution.md).
+        importlib.import_module("fcntl")
     value = getattr(importlib.import_module(f"{__name__}.{owner}"), name)
     if name in _NATIVE_CLASSES:
         value = _native_class(name, value)
@@ -190,11 +193,9 @@ def _native_classes(*classes):
 
 
 def _native_class(name, python):
-    from pietto import _dispatch
+    from pietto import _native
 
-    if not _dispatch.claimed("api.execution"):
-        return python
-    native = getattr(_dispatch.native(), name)
+    native = getattr(_native, name)
     if name in _DRESSED:
         return native
     _DRESSED.add(name)

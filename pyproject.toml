@@ -7,8 +7,6 @@ license = "MIT"
 license-files = [
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
-    "LICENSES/ANTLR-4.13.2.txt",
-    "LICENSES/ANTLR-4.13.2-Python3-template-header.txt",
     "LICENSES/pgvector-0.8.6.txt",
     "LICENSES/PostgreSQL-18.6.txt",
     "LICENSES/SOURCES.md",
@@ -31,9 +29,7 @@ classifiers = [
     "Topic :: Software Development :: Compilers",
 ]
 requires-python = ">=3.12"
-dependencies = [
-    "antlr4-python3-runtime==4.13.2",
-]
+dependencies = []
 
 [project.optional-dependencies]
 arrow = [
@@ -83,8 +79,9 @@ Issues = "https://github.com/MianliWang/pietto/issues"
 Releases = "https://github.com/MianliWang/pietto/releases"
 
 [build-system]
-requires = ["uv_build>=0.12.5,<0.14.0"]
-build-backend = "uv_build"
+# The native wheel is the default artifact; maturin comes from ci/maturin-requirements.txt, by hash.
+requires = ["maturin==1.16.0"]
+build-backend = "maturin"
 
 [dependency-groups]
 target-conformance = [
@@ -97,24 +94,19 @@ dev = [
     "pytest-cov>=7.1.0",
     "pytest-xdist>=3.8.0",
     "ruff>=0.16.3",
+    # The generated Python parser in tools/parser_oracle, development only (R-L5-5).
+    "antlr4-python3-runtime==4.13.2",
     { include-group = "target-conformance" },
 ]
 
 [tool.ruff]
-extend-exclude = ["src/pietto/generated", "*.md"]
+extend-exclude = ["tools/parser_oracle", "*.md"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]
 
-[tool.uv.build-backend]
-# A `maturin develop` extension left in src/pietto never reaches the pure artifacts.
-# So does the implementation marker its build script writes beside them.
-source-exclude = ["*.so", "*.pyd", "*.dylib", "_native.marker"]
-wheel-exclude = ["*.so", "*.pyd", "*.dylib", "_native.marker"]
-
-# Second build entry (r19 6.3, variant B): `maturin build`, run directly, packs src/pietto
-# and the extension pietto._native into one native wheel. The default build stays uv_build.
-# maturin itself comes from ci/maturin-requirements.txt, by hash.
+# The build back end: the glue in src/pietto and the extension pietto._native in one wheel;
+# the implementation is the extension's (the Python implementation retired at 0.3.0).
 [tool.maturin]
 manifest-path = "rust/crates/pietto-native/Cargo.toml"
 python-source = "src"

@@ -67,8 +67,6 @@ def test_no_gain_closure_restores_exact_two_stage_typing_authority() -> None:
     test_config = _json_with_trailing_commas(TEST_CONFIG_PATH)
     assert base_config == {
         "include": ["src/pietto"],
-        "exclude": ["src/pietto/generated"],
-        "ignore": ["src/pietto/generated"],
         "extraPaths": ["src"],
         "venvPath": ".",
         "venv": ".venv",

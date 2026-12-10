@@ -1,13 +1,12 @@
 //! `pietto._native`, the PyO3 shell and composition root (r19 2.2, blueprint 2.2 and 2.6):
-//! the build-time route table and the panic policy. No Pietto logic lives here: each seam
-//! assembles its context from the product crates, calls them and returns bytes that the
-//! Python shell writes. A seam is reachable only through a route key routes.txt claims.
+//! the panic policy. No Pietto logic lives here: each seam assembles its context from the
+//! product crates, calls them and returns bytes that the Python glue writes (L5: there is no
+//! Python implementation and no route table; routes.txt retired, lead ruling R-L5-2).
 // Blueprint 2.4: the only unsafe code is the Arrow PyCapsule import in `arrow_ffi`, each block
 // allowed and explained; anything else is still refused.
 #![deny(unsafe_code)]
 #![recursion_limit = "1024"] // auto-trait checks walk deep, recursive type graphs
 
-include!(concat!(env!("OUT_DIR"), "/routes.rs"));
 include!(concat!(env!("OUT_DIR"), "/identity.rs"));
 
 mod arrow_ffi;
@@ -113,12 +112,6 @@ mod _native {
             .import("atexit")?
             .call_method1("register", (gate,))?;
         Ok(())
-    }
-
-    /// The route keys this build claims (the build-time route table).
-    #[pyfunction]
-    fn routes() -> Vec<&'static str> {
-        super::ROUTES.to_vec()
     }
 
     /// Seam S-C2 (`project.emit.<dialect>`, `api.compiler`): `run_project_emit_sql` of
@@ -786,17 +779,14 @@ mod _native {
             .collect()
     }
 
-    /// The shell's `supported_compatibility` called here: its values, or the Exception it raised
-    /// with no values (which no template's compatibility equals). Python computes it after the
-    /// argument checks, inside a refusal's `try`; each seam replays the exception at that point.
-    pub(crate) fn compatibility(
-        function: &Bound<'_, PyAny>,
-    ) -> PyResult<(Vec<CompiledValue>, Option<PyErr>)> {
-        match function.call0() {
+    /// The shell's `supported_compatibility()`, computed here (R-L5-8): its values, or the
+    /// Exception it raised with no values (which no template's compatibility equals). Python
+    /// computes it after the argument checks, inside a refusal's `try`; each seam replays the
+    /// exception at that point.
+    pub(crate) fn compatibility(py: Python<'_>) -> PyResult<(Vec<CompiledValue>, Option<PyErr>)> {
+        match supported_compatibility(&py.import("pietto._native")?) {
             Ok(values) => Ok((supported(values.extract()?)?, None)),
-            Err(error) if error.is_instance_of::<PyException>(function.py()) => {
-                Ok((Vec::new(), Some(error)))
-            }
+            Err(error) if error.is_instance_of::<PyException>(py) => Ok((Vec::new(), Some(error))),
             Err(error) => Err(error),
         }
     }
@@ -859,8 +849,8 @@ mod _native {
         Ok(usize::try_from(frames - 2 + 1000 - limit).unwrap_or(0))
     }
 
-    /// `pietto.execution.compile_query` (route key `project.emit.bundle`) with the shell's
-    /// `supported_compatibility` function: `("ok", template)`, `("request", *failure)` or
+    /// `pietto.execution.compile_query` (route key `project.emit.bundle`): `("ok", template)`,
+    /// `("request", *failure)` or
     /// `("compile", status, emission, text)`. A `str` with a lone surrogate keeps it, as the
     /// CLI's argv does.
     #[pyfunction]
@@ -874,7 +864,6 @@ mod _native {
         dialect: &Bound<'py, PyAny>,
         emission_contract: &Bound<'py, PyAny>,
         literal_policy: &Bound<'py, PyAny>,
-        compatibility: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let checked = project_value(project)?;
         let named = [
@@ -909,7 +898,7 @@ mod _native {
             Root::Unpinned => return unpinned(py, dialect.text().unwrap_or_default()),
             Root::Raised(error) => return request_refusal(py, &request_failed(py, &error, false)),
         };
-        let (compatibility, unsupported) = self::compatibility(compatibility)?;
+        let (compatibility, unsupported) = self::compatibility(py)?;
         let frames = caller_frames(py)?;
         let result = py.detach(|| {
             on_command_stack(|| {
@@ -977,8 +966,8 @@ mod _native {
         }
     }
 
-    /// `pietto.execution.load_bundle` (route key `project.emit.bundle`) with the shell's
-    /// `supported_compatibility` function: `("ok", template)` or `("request", *failure)`.
+    /// `pietto.execution.load_bundle` (route key `project.emit.bundle`): `("ok", template)` or
+    /// `("request", *failure)`.
     #[pyfunction]
     fn load_bundle<'py>(
         py: Python<'py>,
@@ -986,7 +975,6 @@ mod _native {
         expected_pin: &Bound<'py, PyAny>,
         accepted_producer: &Bound<'py, PyAny>,
         accepted_compatibility: &Bound<'py, PyAny>,
-        compatibility: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let payload = value(payload)?;
         let records = [
@@ -994,7 +982,7 @@ mod _native {
             value(accepted_producer)?,
             value(accepted_compatibility)?,
         ];
-        let (compatibility, unsupported) = self::compatibility(compatibility)?;
+        let (compatibility, unsupported) = self::compatibility(py)?;
         let [pin, producer, accepted] = &records;
         let result = py.detach(|| {
             on_command_stack(|| {
@@ -1029,38 +1017,17 @@ mod _native {
 
     /// The native install's code identity (the shell's `semantic_build_identity()`), or None:
     /// the shell raises `CompiledError("COMPILED_CODE_ORIGIN")`. The build's digest while this
-    /// extension, the implementation marker, every `.py` file of the pietto RECORD and the ANTLR
-    /// runtime's hold their recorded bytes (R-W9-52), checked on every call; otherwise the digest
-    /// of the installed code, as the pure build computes a new identity after a change (R-W9-53).
-    /// `release` is the ANTLR runtime's, which the shell takes, as the pure identity does, from
-    /// the one distribution on `sys.path` that owns the imported runtime. Without `release` the
-    /// shell ships no ANTLR runtime (L5, lead ruling R-L5-8): the runtime is neither checked nor
-    /// hashed.
+    /// extension, the implementation marker and every `.py` file of the pietto RECORD hold their
+    /// recorded bytes (R-W9-52), checked on every call; otherwise the digest of the installed
+    /// code, as the pure build computes a new identity after a change (R-W9-53). The shell ships
+    /// no ANTLR runtime (lead ruling R-L5-8): it is neither checked nor hashed.
     #[pyfunction]
-    #[pyo3(pass_module, signature = (release=None))]
-    fn code_identity(
-        module: &Bound<'_, PyModule>,
-        release: Option<String>,
-    ) -> PyResult<Option<String>> {
+    #[pyo3(pass_module)]
+    fn code_identity(module: &Bound<'_, PyModule>) -> PyResult<Option<String>> {
         let file: std::path::PathBuf = module.getattr("__file__")?.extract()?;
-        let Some(release) = release else {
-            return Ok(module.py().detach(|| {
-                pietto_execution::execution::_identity::native_identity_alone(
-                    &file,
-                    super::CODE_IDENTITY,
-                )
-            }));
-        };
-        // The pure identity's `import antlr4`; a runtime without a file has no owner.
-        let antlr = module.py().import("antlr4")?.getattr("__file__").ok();
-        let Some(antlr) = antlr.and_then(|antlr| antlr.extract::<std::path::PathBuf>().ok()) else {
-            return Ok(None);
-        };
         Ok(module.py().detach(|| {
-            pietto_execution::execution::_identity::native_identity(
+            pietto_execution::execution::_identity::native_identity_alone(
                 &file,
-                &antlr,
-                &release,
                 super::CODE_IDENTITY,
             )
         }))
@@ -1076,7 +1043,7 @@ mod _native {
         module: &Bound<'py, PyModule>,
     ) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
         let py = module.py();
-        let identity = code_identity(module, None)?
+        let identity = code_identity(module)?
             .ok_or_else(|| super::CompiledError::new_err("COMPILED_CODE_ORIGIN"))?;
         let mut values = pietto_project_base::_project::project_compiled_schema::VERSIONS
             .iter()

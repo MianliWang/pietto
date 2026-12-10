@@ -453,3 +453,27 @@ def test_the_shell_reads_only_glue_and_the_glue_it_calls_imports_only_glue():
             seen.add(name)
             todo.extend(_imports(name) - {"pietto._dispatch", "pietto._native"})
     assert seen <= GLUE, sorted(seen - GLUE)
+
+
+def test_a_checkout_without_the_extension_fails_closed_at_import(tmp_path) -> None:
+    # R-L5-2: no Python implementation is left to fall back to.
+    package = ROOT / "src" / "pietto"
+    shutil.copytree(
+        package,
+        tmp_path / "pietto",
+        ignore=shutil.ignore_patterns("_native.*", "__pycache__"),
+    )
+    probe = "import sys; sys.path.insert(0, sys.argv[1]); import pietto.cli"
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.endswith(
+        "ImportError: pietto needs its native extension pietto._native, which is"
+        " missing or cannot be loaded; install a pietto wheel, or build the extension"
+        " in a checkout with maturin\n"
+    )

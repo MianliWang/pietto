@@ -82,8 +82,7 @@ fn fields<'py, C: IntoPyObject<'py>>(
         .into_bound_py_any(py)
 }
 
-/// `_saved.save`, its keyword arguments with Python's defaults applied, and the shell's
-/// `supported_compatibility` function.
+/// `_saved.save`, its keyword arguments with Python's defaults applied.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)] // save's arguments, in its order
 pub(crate) fn save<'py>(
@@ -99,7 +98,6 @@ pub(crate) fn save<'py>(
     values: &Bound<'py, PyAny>,
     job: &Bound<'py, PyAny>,
     parameters: &Bound<'py, PyAny>,
-    supported: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let arguments = [
         workspace, query, operation, route, access, premise, limits, isolation, values, job,
@@ -108,7 +106,7 @@ pub(crate) fn save<'py>(
     .map(|item| value(py, item, 0));
     let [w, q, o, r, a, p, l, i, v, j, n] = arguments;
     let (w, q, o, r, a, p, l, i, v, j, n) = (w?, q?, o?, r?, a?, p?, l?, i?, v?, j?, n?);
-    let (supported, unsupported) = compatibility(supported)?;
+    let (supported, unsupported) = compatibility(py)?;
     let result = detached(py, || {
         _saved::save(&w, &q, &o, &r, &a, &p, &l, &i, &v, &j, &n, &supported)
     });
@@ -141,8 +139,8 @@ pub(crate) fn values(py: Python<'_>, arguments: &[&Bound<'_, PyAny>]) -> PyResul
     arguments.iter().map(|item| value(py, item, 0)).collect()
 }
 
-/// `_r2.save_recoverable`, its keyword arguments with Python's defaults applied, and the shell's
-/// `supported_compatibility` function. `source_requirements` passes as `value` reads it: its
+/// `_r2.save_recoverable`, its keyword arguments with Python's defaults applied.
+/// `source_requirements` passes as `value` reads it: its
 /// R2SourceInput items are opaque until pietto-execution's refinement reads them.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)] // save_recoverable's arguments, in its order
@@ -160,7 +158,6 @@ pub(crate) fn save_recoverable<'py>(
     values: &Bound<'py, PyAny>,
     job: &Bound<'py, PyAny>,
     parameters: &Bound<'py, PyAny>,
-    supported: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let arguments = self::values(
         py,
@@ -182,15 +179,15 @@ pub(crate) fn save_recoverable<'py>(
     let [w, q, s, o, r, a, p, l, i, v, j, n] = &arguments[..] else {
         unreachable!("twelve arguments")
     };
-    let (supported, unsupported) = compatibility(supported)?;
+    let (supported, unsupported) = compatibility(py)?;
     let result = detached(py, || {
         _r2::save_recoverable(w, q, s, o, r, a, p, l, i, v, j, n, &supported)
     });
     saved(py, replayed(py, result, unsupported))
 }
 
-/// `_r2.recover`, its keyword arguments with Python's defaults applied, and the shell's
-/// `supported_compatibility` function; `source_requirements` as in save_recoverable.
+/// `_r2.recover`, its keyword arguments with Python's defaults applied;
+/// `source_requirements` as in save_recoverable.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)] // recover's arguments, in its order
 pub(crate) fn recover<'py>(
@@ -214,7 +211,6 @@ pub(crate) fn recover<'py>(
     isolation: &Bound<'py, PyAny>,
     values: &Bound<'py, PyAny>,
     parameters: &Bound<'py, PyAny>,
-    supported: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let arguments = self::values(
         py,
@@ -243,7 +239,7 @@ pub(crate) fn recover<'py>(
     let [w, j, g, c, q, s, o, r, a, p, l, ep, ap, ac, pu, se, i, v, n] = &arguments[..] else {
         unreachable!("nineteen arguments")
     };
-    let (supported, unsupported) = compatibility(supported)?;
+    let (supported, unsupported) = compatibility(py)?;
     let result = detached(py, || {
         _r2::recover(
             w, j, g, c, q, s, o, r, a, p, l, ep, ap, ac, pu, se, i, v, n, &supported,
@@ -252,8 +248,8 @@ pub(crate) fn recover<'py>(
     saved(py, replayed(py, result, unsupported))
 }
 
-/// `_relay.relay_live`, its keyword arguments with Python's defaults applied, and the shell's
-/// `supported_compatibility` function. `float(sink_busy_seconds)` raises its OverflowError
+/// `_relay.relay_live`, its keyword arguments with Python's defaults applied.
+/// `float(sink_busy_seconds)` raises its OverflowError
 /// outside the refusal path, as in Python.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)] // relay_live's arguments, in its order
@@ -276,7 +272,6 @@ pub(crate) fn relay_live<'py>(
     isolation: &Bound<'py, PyAny>,
     values: &Bound<'py, PyAny>,
     parameters: &Bound<'py, PyAny>,
-    supported: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let arguments = [
         workspace,
@@ -303,7 +298,7 @@ pub(crate) fn relay_live<'py>(
     let [w, q, o, r, a, p, sr, si, sn, se, st, sb, sk, l, i, v, n] = &arguments[..] else {
         unreachable!("seventeen arguments")
     };
-    let (supported, unsupported) = compatibility(supported)?;
+    let (supported, unsupported) = compatibility(py)?;
     let result = detached(py, || {
         _relay::relay_live(
             w, q, o, r, a, p, sr, si, sn, se, st, sb, sk, l, i, v, n, &supported,

@@ -1,6 +1,6 @@
 ANTLR_JAR=tools/antlr-4.13.2-complete.jar
 GRAMMAR=grammar/Pietto.g4
-OUT=src/pietto/generated
+OUT=tools/parser_oracle
 
 .PHONY: help generate-parser format lint test check clean
 

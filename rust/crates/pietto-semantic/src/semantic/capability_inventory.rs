@@ -1,7 +1,7 @@
 //! Mirror of `pietto.semantic.capability_inventory` (`src/pietto/semantic/capability_inventory.py`, 934 lines; Pietto 191f0eed).
 //!
-//! The fact tables come from `crate::generated::capability_tables` (written from the Python
-//! modules by `scripts/gen_capability_tables.py`), so the Python helpers that only build them at
+//! The fact tables come from `crate::generated::capability_tables` (generated from the Python
+//! modules, and kept by hand since), so the Python helpers that only build them at
 //! import time (`_evidence`, `_none`, `_deferred`, `_fact`, `_*_evidence`)
 //! have no Rust twin; the completeness schema and the lookup inputs are ported.
 

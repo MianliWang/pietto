@@ -328,49 +328,48 @@ second build entry, `[tool.maturin]` in `pyproject.toml` beside the default
   are inputs), never in documentation, which may quote the owner in Chinese.
   A file it allows is named, never matched by a pattern.
 
-`grammar/Pietto.g4` stays the authority of both parsers through two more
-tools. `scripts/gen_parser_tables.py` writes the generated Rust parser tables,
-`rust/crates/pietto-diag/src/generated/pietto_parser.rs`, from the generated
-Python parser: it is their documented generation beside
-`make generate-parser`, and regenerating them must give the same bytes.
-`scripts/dump_parse.py` dumps the generated Python parser's results as the
-oracle, against which the `oracle_parse` test of `pietto-syntax` checks the
-hand-written parser, in development and in natural CI. Gate 2 runs both with
+`grammar/Pietto.g4` stays the authority of the native parser through the
+parser that ANTLR generates from it, which `make generate-parser` writes to
+`tools/parser_oracle/` for development only (no package ships it, and
+`scripts/check_generated.py` requires its regeneration to give the same
+bytes), and three tools that read it. `scripts/gen_parser_tables.py` writes the
+generated Rust parser tables,
+`rust/crates/pietto-diag/src/generated/pietto_parser.rs`, from it, and
+`scripts/gen_vocabulary.py` writes `grammar/vocabulary.json` from it and from
+the native semantic catalogs: they are those files' documented generation, and
+regenerating them must give the same bytes. `scripts/dump_parse.py` writes the
+parse oracle's sources, the repository's Pietto sources and their mutants; for
+each, the `oracle_parse` test of `pietto-syntax` writes the tree the
+hand-written parser keeps with the types of the tokens it read, and
+`scripts/dump_parse.py --check` requires the generated parser's tree of those
+tokens to be the same, in development and in natural CI. Gate 2 runs them with
 the native checks. `scripts/privacy_scan.py`, `scripts/dump_parse.py` and
 `scripts/gen_parser_tables.py` land with L1.
 
 `scripts/gen_vocabulary.py`, which lands with L4, writes the
-[vocabulary file](editor-lsp.md#the-vocabulary-file-alpha) from the generated
-Python parser and the semantic catalogs, as `grammar/vocabulary.json` and as
-the packaged copy `src/pietto/vocabulary.json` that both build entries ship. It
-is their documented generation, and regenerating them must give the same
-bytes; `--check` compares both and writes nothing. It is not a native check:
-`tests/test_parser_vocabulary_export.py` runs the comparison wherever the
-suite runs, and checks that the installed package's copy equals the tree's.
+[vocabulary file](editor-lsp.md#the-vocabulary-file-alpha) as
+`grammar/vocabulary.json` and as the packaged copy `src/pietto/vocabulary.json`
+that both build entries ship; `--check` compares both and writes nothing, and
+`tests/test_parser_vocabulary_export.py` checks that the installed package's
+copy equals the tree's.
 
-Two generators, which land with L2, keep the Rust copies of Python tables
-equal to them. `scripts/gen_capability_tables.py` writes
-`rust/crates/pietto-semantic/src/generated/capability_tables.rs` from the
-`pietto.semantic.capability_*` table modules, and
-`scripts/gen_portable_records.py` writes
-`rust/crates/pietto-plan/src/_project/project_sql_plan_portable/records.rs`
-from the portable plan's adapters, enums and record rules and the crates'
-mirrors of them. They are those files' documented generation, outside
-`rustfmt`, and regenerating them must give the same bytes; Gate 2 and
-natural CI's `Native / Rust checks` run each with `--check`.
-`pietto-ir`'s `oracle_codec.rs` and the `record_refs` function of
-`pietto-emit`'s `project_scalar_meaning.rs`, which a tool once generated
-from other Rust, say so in a comment and are kept by hand with the code
-they mirror (PL.144 (9)).
+Three generators wrote Rust tables from Python sources that the switch to the
+native implementation removed: `scripts/gen_capability_tables.py` and
+`scripts/gen_portable_records.py`, from L2,
+`rust/crates/pietto-semantic/src/generated/capability_tables.rs` and
+`rust/crates/pietto-plan/src/_project/project_sql_plan_portable/records.rs`,
+and `scripts/gen_driver_tables.py`, from L3, the PostgreSQL, MySQL and SQLite
+tables of `pietto-drivers` from the drivers that `0.2.3` ran. They retired with
+the switch: each of their files says so in a comment and is kept by hand, as
+are `pietto-ir`'s `oracle_codec.rs` and the `record_refs` function of
+`pietto-emit`'s `project_scalar_meaning.rs`, which a tool once generated from
+other Rust (PL.144 (9)).
 
-Two more tools land with L3. `scripts/gen_driver_tables.py` writes the
-PostgreSQL, MySQL and SQLite tables of `pietto-drivers`
-(`rust/crates/pietto-drivers/src/{postgres,mysql,sqlite}/tables.rs`) from the
-drivers the `target-conformance` group pins and from CPython 3.13's `sqlite3`,
-and `scripts/vendor_duckdb.py` rebuilds `rust/vendor/duckdb`, the crates.io
-`duckdb` crate plus `rust/vendor/patches/duckdb-<version>-pending.patch`. With
-`--check` each compares and writes nothing; Gate 2 and natural CI's
-`Native / Rust checks` run both, the vendored check before the crate graph.
+One more tool lands with L3: `scripts/vendor_duckdb.py` rebuilds
+`rust/vendor/duckdb`, the crates.io `duckdb` crate plus
+`rust/vendor/patches/duckdb-<version>-pending.patch`. With `--check` it
+compares and writes nothing; Gate 2 and natural CI's `Native / Rust checks`
+run it before the crate graph.
 
 Their input closure is `rust/`; the second build entry, with
 `ci/maturin-requirements.txt` and the root `rust-toolchain.toml`;
@@ -379,9 +378,8 @@ the root `.gitignore`, which maturin's walk of `src/pietto` honours, and the
 root's `.cargo/`, `rustfmt.toml` and `.rustfmt.toml`, which cargo and
 `rustfmt` would read; the checks' own tools, `scripts/crate_graph.py`,
 `scripts/privacy_scan.py`, `scripts/dump_parse.py`,
-`scripts/gen_parser_tables.py`, `scripts/gen_capability_tables.py`,
-`scripts/gen_portable_records.py` and, from L3, `scripts/gen_driver_tables.py`
-and `scripts/vendor_duckdb.py`; and, from L2, the full-corpus comparison's
+`scripts/gen_parser_tables.py`, `scripts/gen_vocabulary.py` and, from L3,
+`scripts/vendor_duckdb.py`, with the `tools/parser_oracle/` they read; and, from L2, the full-corpus comparison's
 divergence register, `tests/conformance/register.toml`. As the generated,
 golden and package checks do, they join the one authoritative validation on
 the integration host, with the Rust toolchain that `rust-toolchain.toml` pins

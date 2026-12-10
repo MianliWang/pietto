@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 ANTLR_JAR = Path("tools/antlr-4.13.2-complete.jar")
 CHECKSUM_FILE = Path("tools/antlr-4.13.2-complete.jar.sha256")
 GRAMMAR = Path("grammar/Pietto.g4")
-GENERATED_DIR = Path("src/pietto/generated")
+GENERATED_DIR = Path("tools/parser_oracle")
 
 
 def _error(message: str) -> int:

@@ -1,24 +1,32 @@
-"""Dump the parse oracle: the generated parser's results for the repository's sources.
+"""Dump the parse oracle's sources, and check the native parser's trees against it.
 
-    uv run python scripts/dump_parse.py OUT.jsonl [--mutants K] [--jobs N]
+    uv run python scripts/dump_parse.py SOURCES.jsonl [--mutants K]
+    uv run python scripts/dump_parse.py --check TREES.jsonl [--jobs N]
 
-``grammar/Pietto.g4`` is the grammar's authority. ``src/pietto/generated``,
-which ANTLR generates from it, is the oracle that the hand-written native
-parser (``rust/crates/pietto-syntax``) must agree with; CI checks it with
+``grammar/Pietto.g4`` is the grammar's authority. ``tools/parser_oracle``,
+which ANTLR generates from it for development only, is the oracle that the
+hand-written native parser (``rust/crates/pietto-syntax``) must agree with;
+CI checks it in three steps:
 
-    PIETTO_PARSE_ORACLE=OUT.jsonl cargo test --locked -p pietto-syntax \\
-        --test oracle_parse -- --ignored
+    uv run python scripts/dump_parse.py SOURCES.jsonl
+    PIETTO_PARSE_ORACLE=SOURCES.jsonl PIETTO_PARSE_TREES=TREES.jsonl \\
+        cargo test --locked -p pietto-syntax --test oracle_parse -- --ignored
+    uv run python scripts/dump_parse.py --check TREES.jsonl
 
 The sources are every tracked ``*.pietto`` file and every ```` ```pietto ````
 block of a tracked Markdown file, and K line mutants and K one-character
-mutants of each (default 16). Each text is parsed under each reading of
-``parser_api._parse_contained``: ``modern`` (``parse_source``), ``legacy``,
+mutants of each (default 16), each under each reading of the native
+``_parse_contained``: ``modern`` (``parse_source``), ``legacy``,
 ``unadmitted`` and ``header``. One JSON line per parse, sorted: ``{"source",
-"path", "text", "reading" (not for modern), "tree", "ast", "diagnostics"}``.
-``tree`` is the retained parse tree in preorder (``r<rule index>`` opens a
-rule context, ``t<token index>`` is a terminal, ``)`` closes; null when none
-was retained), ``ast`` the pietto-ast-1 document (``encode_document``) and
-``diagnostics`` each diagnostic's ``repr``.
+"path", "text", "reading" (not for modern)}``. For each parse that keeps a
+tree, the native test writes ``{"source", "tokens", "tree"}``: the types of the
+tokens its parser read (after the indentation, header and constant-name
+passes; ``-1`` is EOF) and the tree in preorder (``r<rule index>`` opens a
+rule context, ``t<token index>`` is a terminal, ``)`` closes). ``--check``
+parses each token list with the oracle and fails unless it gives the same
+tree. The native parser departs from ANTLR's predictions only to report an
+error in a better place or to save stack depth, so a tree it keeps is the one
+ANTLR's predictions give, which this check confirms.
 """
 
 from __future__ import annotations
@@ -30,26 +38,20 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import fields, is_dataclass
-from datetime import date, datetime
-from enum import StrEnum
 from pathlib import Path
 
+from antlr4 import CommonTokenStream
+from antlr4.error.ErrorStrategy import BailErrorStrategy
+from antlr4.error.Errors import ParseCancellationException
+from antlr4.ListTokenSource import ListTokenSource
+from antlr4.Token import CommonToken
 from antlr4.tree.Tree import TerminalNode
 
-from pietto import ast_nodes, parser_api
-from pietto.ast_nodes import Span, inlined_arguments
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
-READINGS = {
-    "modern": {"modern": True},
-    "legacy": {"modern": False},
-    "unadmitted": {"modern": True, "admit": False},
-    "header": {"modern": True},
-}
-_MODULES = frozenset(
-    {"pietto.ast_nodes", "pietto._window_identity", "pietto._inline_argument"}
-)
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+from parser_oracle.PiettoParser import PiettoParser  # noqa: E402
+
+READINGS = ("modern", "legacy", "unadmitted", "header")
 _INSERTS = (
     "select *", "group by f(x)", "where a = 1", "(select 1 from t)", "case when a then b end",
     "x || y", "count(distinct x)", "a <> b", "-- note", "asof join t on a", "let x = 1;",
@@ -61,66 +63,23 @@ _INSERTS = (
 _CHARS = "():,.;'\"[]{}=<>-+*/#\\ \n\t`@$|!?_0aé \r"
 
 
-def encode_document(root: object) -> str:
-    """pietto-ast-1: ``{"pietto-ast":1,"root":...}``, as the Rust codec writes it.
+def _oracle_tree(types: list[int]) -> str | None:
+    """The oracle's tree of the token types, or None when they do not parse."""
 
-    A dataclass is ``{"$": class name, <field>: <value>, ...}`` in field order
-    (an expression's non-empty inlined arguments follow as ``"$inlined"``), a
-    ``Span`` is ``[path, line, column, end_line, end_column, occurrence]``, a
-    tuple an array, an enum member its value, a date ``{"date": iso}``. Each
-    ``ast_nodes`` object is numbered in preorder; a second visit is
-    ``{"$ref": number}``.
-    """
-
-    ids: dict[int, int] = {}
-    keep: list[object] = []  # keeps every numbered object alive, so ids stay unique
-
-    def encode(value: object) -> object:
-        kind = type(value)
-        if value is None or kind in (bool, int, float, str):
-            return value
-        if isinstance(value, tuple):
-            return [encode(item) for item in value]
-        if isinstance(value, StrEnum):
-            if kind.__module__ not in _MODULES:
-                raise TypeError(f"foreign enum {kind.__qualname__}")
-            return value.value
-        if isinstance(value, Span):
-            return [
-                value.path,
-                value.line,
-                value.column,
-                value.end_line,
-                value.end_column,
-                value.occurrence,
-            ]
-        if isinstance(value, datetime):
-            return {"datetime": value.isoformat()}
-        if isinstance(value, date):
-            return {"date": value.isoformat()}
-        if not (is_dataclass(value) and kind.__module__ in _MODULES):
-            raise TypeError(f"unsupported AST value {kind.__qualname__}")
-        if kind.__module__ == "pietto.ast_nodes":
-            seen = ids.get(id(value))
-            if seen is not None:
-                return {"$ref": seen}
-            ids[id(value)] = len(ids)
-            keep.append(value)
-        out: dict[str, object] = {"$": kind.__name__}
-        for item in fields(value):
-            out[item.name] = encode(getattr(value, item.name))
-        if isinstance(value, ast_nodes.Expression):
-            inlined = inlined_arguments(value)
-            if inlined:
-                out["$inlined"] = [encode(argument) for argument in inlined]
-        return out
-
-    document = {"pietto-ast": 1, "root": encode(root)}
-    return json.dumps(document, ensure_ascii=True, separators=(",", ":")) + "\n"
+    tokens = [CommonToken(type=kind) for kind in types]
+    for token in tokens:
+        token.text = ""  # read only by the error report before the bail
+    parser = PiettoParser(CommonTokenStream(ListTokenSource(tokens)))
+    parser.removeErrorListeners()
+    parser._errHandler = BailErrorStrategy()
+    try:
+        return _tree([parser.script()])
+    except (ParseCancellationException, RecursionError):
+        return None
 
 
 def _deep(function, *args):
-    """Run ``function`` where the encoder's recursion fits the tree's depth."""
+    """Run ``function`` where ANTLR's recursion fits the deepest tree."""
 
     out: list[object] = []
     limit = sys.getrecursionlimit()
@@ -132,8 +91,18 @@ def _deep(function, *args):
     thread.join()
     sys.setrecursionlimit(limit)
     if not out:
-        raise RuntimeError("the AST encoder failed")
+        raise RuntimeError("the oracle failed")
     return out[0]
+
+
+def _differences(lines: list[str]) -> list[str]:
+    out = []
+    for line in lines:
+        entry = json.loads(line)
+        types = [int(kind) for kind in entry["tokens"].split()]
+        if _oracle_tree(types) != entry["tree"]:
+            out.append(entry["source"])
+    return out
 
 
 def _tree(trees: list) -> str | None:
@@ -194,7 +163,7 @@ def _mutants(text: str, count: int, seed: str, chars: bool) -> list[str]:
     return out
 
 
-def _parses(job: tuple[str, str, str, int]) -> list[str]:
+def _entries(job: tuple[str, str, str, int]) -> list[str]:
     source, path, text, mutants = job
     texts = [(source, text)]
     for chars in (False, True):
@@ -207,20 +176,10 @@ def _parses(job: tuple[str, str, str, int]) -> list[str]:
         ]
     lines = []
     for name, code in texts:
-        for reading, options in READINGS.items():
-            trees: list = []
-            header = {"header_lines": []} if reading == "header" else {}
-            result = parser_api._parse_contained(
-                code, path=path, trees=trees, **options, **header
-            )
+        for reading in READINGS:
             entry = {"source": name if reading == "modern" else f"{name}@{reading}"}
             entry |= {"path": path, "text": code}
             entry |= {} if reading == "modern" else {"reading": reading}
-            entry |= {
-                "tree": _tree(trees),
-                "ast": _deep(encode_document, result.ast),
-                "diagnostics": [repr(item) for item in result.diagnostics],
-            }
             lines.append(json.dumps(entry, ensure_ascii=True))
     return lines
 
@@ -254,16 +213,32 @@ def _sources() -> list[tuple[str, str, str]]:
 
 
 def main(argv: list[str]) -> int:
-    target, rest = Path(argv[0]), argv[1:]
+    check = argv[:1] == ["--check"]
+    target, rest = Path(argv[int(check)]), argv[int(check) + 1 :]
     options = dict(zip(rest[::2], rest[1::2], strict=True))
-    if not set(options) <= {"--mutants", "--jobs"}:
+    if not set(options) <= ({"--jobs"} if check else {"--mutants"}):
         raise SystemExit(f"unknown options {sorted(options)}")
+    if check:
+        lines = target.read_text(encoding="utf-8").splitlines()
+        if not lines:
+            raise SystemExit("no trees")
+        jobs = int(options.get("--jobs", os.cpu_count() or 1))
+        chunks = [lines[start :: jobs * 8] for start in range(jobs * 8)]
+        with ProcessPoolExecutor(jobs) as pool:
+            differ = sorted(
+                source
+                for found in pool.map(_deep, [_differences] * len(chunks), chunks)
+                for source in found
+            )
+        for source in differ[:20]:
+            print(f"{source}: the oracle's tree differs", file=sys.stderr)
+        print(f"{len(lines) - len(differ)} / {len(lines)} trees equal the oracle's")
+        return 1 if differ else 0
     mutants = int(options.get("--mutants", "16"))
     jobs = [(*source, mutants) for source in _sources()]
     if not jobs:
         raise SystemExit("no sources")
-    with ProcessPoolExecutor(int(options.get("--jobs", os.cpu_count() or 1))) as pool:
-        lines = sorted(line for chunk in pool.map(_parses, jobs) for line in chunk)
+    lines = sorted(line for job in jobs for line in _entries(job))
     target.write_text("\n".join(lines) + "\n", encoding="ascii")
     print(f"{len(lines)} parses of {len(jobs)} sources in {target}")
     return 0

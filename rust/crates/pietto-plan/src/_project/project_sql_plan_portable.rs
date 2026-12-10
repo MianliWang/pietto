@@ -1,8 +1,8 @@
 //! Mirror of `pietto._project.project_sql_plan_portable` (`src/pietto/_project/project_sql_plan_portable.py`, 1308 lines; Pietto 191f0eed).
 //!
 //! Python projects any runtime object reflectively (`_ADAPTERS`, `RECORD_RULES`); here each
-//! record class implements [`Portable`] and each field type [`Enc`]. Those impls are generated
-//! (`records.rs`, `scripts/gen_portable_records.py`); this module holds the encoder and the
+//! record class implements [`Portable`] and each field type [`Enc`]. Those impls were generated
+//! and are kept by hand in `records.rs`; this module holds the encoder and the
 //! hand-written reads `_fields` makes by content.
 #![allow(
     clippy::should_implement_trait,
