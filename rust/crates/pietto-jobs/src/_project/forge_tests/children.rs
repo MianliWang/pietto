@@ -63,11 +63,11 @@ pub(crate) fn child(program: &str, config: &[(&str, &str)], dir: &Path) -> Child
 }
 
 /// Every child process of this binary starts here: `command` runs with its stdout lines on a
-/// channel, and the spawn holds `fault::HOLDERS` until the child's first line or EOF, when it is
+/// channel, and the spawn holds `w::HOLDERS` until the child's first line or EOF, when it is
 /// past `exec` and holds none of this process's descriptors (a forge child's first line is
 /// libtest's).
 pub(crate) fn spawned(command: &mut Command) -> (std::process::Child, mpsc::Receiver<String>) {
-    let _spawning = (w::fault::HOLDERS.write()).unwrap_or_else(PoisonError::into_inner);
+    let _spawning = (w::HOLDERS.write()).unwrap_or_else(PoisonError::into_inner);
     let mut process = command
         .stdout(Stdio::piped())
         .spawn()

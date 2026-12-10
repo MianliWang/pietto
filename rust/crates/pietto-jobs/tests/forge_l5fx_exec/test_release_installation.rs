@@ -4,7 +4,7 @@
 //! raising `EXECUTION_DEPENDENCY_MISSING` is this binary's real condition.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use pietto_exec::_project::project_execution::{ExecutionLimits, PostgresAccess};
 use pietto_exec::py::PostgresAccessOrMySQLAccess as Access;
@@ -19,11 +19,14 @@ const CHILD: &str = "PIETTO_FORGE_L5FX_EXEC_CHILD";
 /// Reruns this binary's test `name` alone in a child with an empty environment (no `PG*`, TLS
 /// or shell variable; its own threads only) but `TMPDIR` and `CI`, which `forge::scratch` and
 /// `forge::qualified` read: under CI the store's file system is the job's own, never a skip.
+/// The child works on its own scratch store, and the run holds `w::HOLDERS` throughout, so no
+/// job lock claim of this binary meets the child's copies of its descriptors.
 fn in_child(name: &str) -> bool {
     if std::env::var_os(CHILD).is_some() {
         return true;
     }
     let kept = ["TMPDIR", "CI"].map(|k| (k, std::env::var_os(k)));
+    let _spawning = w::HOLDERS.write().unwrap_or_else(PoisonError::into_inner);
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args([name, "--exact", "--nocapture", "--test-threads=1"])
         .env_clear()

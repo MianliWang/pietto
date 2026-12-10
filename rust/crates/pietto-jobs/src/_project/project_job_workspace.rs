@@ -1226,6 +1226,17 @@ thread_local! {
     pub(crate) static ACCOUNTED: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
 }
 
+/// A child that a test spawns holds a copy of every descriptor of this process until it is past
+/// `exec`, so a job lock another thread releases meanwhile stays held (`flock` belongs to the open
+/// file description). Spawns hold this exclusively until the child is past `exec` (or has exited),
+/// and every lock acquisition (`locks_fd`) first waits for them, a claim inside a call as well as
+/// one a test makes. It exists in unit tests and in test builds that set `forge-seam` (this
+/// crate's and pietto-execution's dev-dependencies); only pietto-jobs' own test binaries take the
+/// write side. No release build sets either, and maturin builds pietto-native alone, so the wheel
+/// never has it.
+#[cfg(all(unix, any(test, feature = "forge-seam")))]
+pub static HOLDERS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// Test-only fault seam (L5 ruling Q2(b): Python's runtime tests monkeypatch `commit`,
 /// `claim_publisher`, `cancel_job`, `_insert_admission`, `Runtime._admit` and a worker
 /// thread's start; its replay tests wrap the connection's ROLLBACK and close and replace
@@ -1239,19 +1250,6 @@ pub(crate) mod fault {
 
     type Hook = dyn Fn(Option<&rusqlite::Connection>) -> Option<JobError> + Send + Sync;
     static HOOKS: Mutex<Vec<(&'static str, String, Arc<Hook>)>> = Mutex::new(Vec::new());
-
-    /// A child that a test thread spawns holds a copy of every descriptor of this process until
-    /// it is past `exec`, so a job lock another test thread releases meanwhile stays held
-    /// (`flock` belongs to the open file description). Spawns hold this exclusively until the
-    /// child shows it runs; each lock acquisition (`locks_fd`) first waits for them.
-    #[cfg(unix)]
-    pub(crate) static HOLDERS: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-    /// Wait until no spawned child can still hold a lock this process released.
-    #[cfg(unix)]
-    pub(crate) fn quiet() {
-        drop(HOLDERS.read().unwrap_or_else(PoisonError::into_inner));
-    }
 
     #[cfg(target_os = "linux")] // the forge ports' (`_project::forge_tests`)
     pub(crate) fn install(
@@ -1492,8 +1490,12 @@ impl Workspace {
     /// Every job lock claim opens its lock file through here, so each first waits for admission
     /// scans in flight (`in_process::quiet`): one may still hold a lock this process released.
     pub fn locks_fd(&self) -> JobResult<Arc<OwnedFd>> {
-        #[cfg(test)]
-        fault::quiet();
+        #[cfg(all(unix, any(test, feature = "forge-seam")))]
+        drop(
+            HOLDERS
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         in_process::quiet();
         self.check()?;
         Ok(Arc::clone(

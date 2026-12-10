@@ -15,6 +15,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::PoisonError;
 
 use pietto_jobs::_project::project_job_workspace as w;
 use pyvalue::json::{Key, Value};
@@ -390,6 +391,15 @@ fn fs_dump() -> String {
     text.replace("@WORK@", work)
 }
 
+/// `command` run to its end holding `w::HOLDERS` (this binary links the library with
+/// `forge-seam`), so no job lock is claimed while the child may hold a copy of one this process
+/// released. `spawn` returns before `exec` has closed the child's copies, and the last close
+/// releases a lock only when the child returns to user space, so the hold lasts the whole run.
+fn spawned(command: &mut Command) -> std::process::ExitStatus {
+    let _spawning = w::HOLDERS.write().unwrap_or_else(PoisonError::into_inner);
+    command.status().expect("the child runs")
+}
+
 /// The dump directory of the tests whose records name the oracle's workspaces: `$PIETTO_JOBS_WORK`,
 /// else `tests/fixtures/jobs-work.tar.xz` (those dumps whole and every workspace they name;
 /// `tools/l3tests/jobs_subsets.py`) unpacked once under `CARGO_TARGET_TMPDIR`, `@WORK@` in each
@@ -404,13 +414,13 @@ fn jobs_work() -> String {
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).unwrap();
         let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jobs-work.tar.xz");
-        let status = Command::new("tar")
-            .arg("-xpJf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&work)
-            .status()
-            .expect("tar runs");
+        let status = spawned(
+            Command::new("tar")
+                .arg("-xpJf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&work),
+        );
         assert!(status.success(), "tar -xJf {}", archive.display());
         let work = std::fs::canonicalize(work).unwrap();
         let text = work
@@ -5776,13 +5786,7 @@ fn replay_matches_the_oracle() {
             Path::new(&source).file_name().unwrap().display()
         );
         let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            Command::new("cp")
-                .args(["-a", &source, &root])
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(spawned(Command::new("cp").args(["-a", &source, &root])).success());
         let ws = Arc::new(
             open_profiled(&root, &s(get(reader, "identity")), w::Number::Float(5.0))
                 .expect("the oracle's workspace copy opens"),
@@ -6289,13 +6293,7 @@ fn publication_matches_the_oracle() {
             Path::new(&source).file_name().unwrap().display()
         );
         let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            Command::new("cp")
-                .args(["-a", &source, &root])
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(spawned(Command::new("cp").args(["-a", &source, &root])).success());
         let ws = Arc::new(
             open_profiled(&root, &s(get(reader, "identity")), w::Number::Float(5.0))
                 .expect("the staged workspace copy opens"),
@@ -7032,13 +7030,7 @@ fn stream_matches_the_oracle() {
             .to_string();
         let root = format!("{work}/stm-{name}");
         let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            Command::new("cp")
-                .args(["-a", &source, &root])
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(spawned(Command::new("cp").args(["-a", &source, &root])).success());
         let ws = Arc::new(
             open_profiled(&root, &s(get(reader, "identity")), w::Number::Float(5.0))
                 .expect("the staged workspace copy opens"),
@@ -7471,13 +7463,7 @@ fn attempt_matches_the_oracle() {
             .to_string();
         let root = format!("{work}/att-{name}");
         let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            Command::new("cp")
-                .args(["-a", &source, &root])
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(spawned(Command::new("cp").args(["-a", &source, &root])).success());
         let ws = Arc::new(
             open_profiled(&root, &s(get(reader, "identity")), w::Number::Float(5.0))
                 .expect("the staged workspace copy opens"),
@@ -7702,13 +7688,7 @@ fn extraction_matches_the_oracle() {
             .to_string();
         let root = format!("{work}/ext-{name}");
         let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            Command::new("cp")
-                .args(["-a", &source, &root])
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(spawned(Command::new("cp").args(["-a", &source, &root])).success());
         // A template another lane's todo!() or expect() stops is pending: a failure.
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let ws = Arc::new(
@@ -8257,13 +8237,7 @@ fn runtime_units_match_the_oracle() {
             .to_string();
         let root = format!("{work}/run-{name}");
         let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            Command::new("cp")
-                .args(["-a", &source, &root])
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(spawned(Command::new("cp").args(["-a", &source, &root])).success());
         let identity = s(get(reader, "identity"));
         let job = s(get(reader, "job"));
         let generation0 = strs(get(reader, "generations"))[0].clone();
@@ -8780,13 +8754,7 @@ fn session_matches_the_oracle() {
             .to_string();
         let root = format!("{work}/ses-{name}");
         let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            Command::new("cp")
-                .args(["-a", &source, &root])
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(spawned(Command::new("cp").args(["-a", &source, &root])).success());
         let identity = s(get(reader, "identity"));
         let ws = Arc::new(
             open_profiled(&root, &identity, w::Number::Float(5.0))

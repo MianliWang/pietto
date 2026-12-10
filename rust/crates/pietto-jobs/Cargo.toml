@@ -12,7 +12,10 @@ workspace = true
 
 [features]
 # Test seam (L5-FORGE-INDEX Q2(b)): `_project::forge_seam`, the controlled PostgreSQL source the
-# forge tests put behind the runtime's owner. Dev-dependencies only; no release build sets it.
+# forge tests put behind the runtime's owner, and `project_job_workspace::HOLDERS`, which keeps
+# job lock claims off a spawned child's copies of this process's descriptors. Only
+# dev-dependencies set it (this crate's and pietto-execution's); maturin builds pietto-native
+# alone, so no release build or wheel has it.
 forge-seam = []
 
 [dependencies]
