@@ -1,4 +1,5 @@
-"""Cost-ordered loadfile keeps xdist's file units and sends every test once."""
+"""Cost-ordered loadfile keeps xdist's file units, except each test of PER_TEST_FILES as
+its own unit, and sends every test once."""
 
 from __future__ import annotations
 
@@ -116,6 +117,23 @@ def test_every_test_runs_once_and_each_file_stays_on_one_worker(costs):
         (COLLECTION[i].split("::", 1)[0], n.gateway.id) for n in nodes for i in n.sent
     }
     assert len({scope for scope, _ in pairs}) == len(pairs)
+
+
+def test_per_test_files_are_existing_test_files():
+    tests = {p.relative_to(ROOT).as_posix() for p in (ROOT / "tests").glob("test_*.py")}
+    assert conftest.PER_TEST_FILES <= tests
+
+
+def test_a_per_test_file_spreads_and_runs_each_test_once(monkeypatch):
+    monkeypatch.setattr(conftest, "PER_TEST_FILES", frozenset({"tests/test_a.py"}))
+    nodes = _run(conftest.CostOrderedFileScheduling(_config(), _quiet(), COSTS))
+    assert sorted(i for n in nodes for i in n.sent) == list(range(len(COLLECTION)))
+    assert {
+        n.gateway.id for n in nodes for i in n.sent if "test_a" in COLLECTION[i]
+    } == {
+        "gw0",
+        "gw1",
+    }
 
 
 def test_without_estimates_the_order_is_exactly_stock_loadfile():

@@ -70,7 +70,7 @@ INSUFFICIENT_EVIDENCE。
 现行常设为显式20（owner 2026-11-10要求试用20、至多24，lead实测后采用，D77.17），见[开发文档](../development.md#validation-tiers)）。改动上述任一上限都需单独授权。
 
 loadfile的发放顺序由`tests/conftest.py`的`pytest_xdist_make_scheduler`决定，覆盖本地validator与各loadfile分片：
-文件单元与stock loadfile相同，只先发registry中经review的`[[file_costs]]`估计（一次完整本地session里该文件
+文件单元与stock loadfile相同（`tests/conftest.py`的`PER_TEST_FILES`例外：所列文件的每个测试各是一个单元，分到不同worker；现只列`tests/test_harness_validation_runner_receiver.py`，其25个测试多数克隆仓库（每个至多25 s），0.2.4 wheel上合计约270 s，作为一个单元时独占suite的墙钟，依owner 2026-12-10批准的Gate 2提速而设，[PL.156](../decisions.md)），只先发registry中经review的`[[file_costs]]`估计（一次完整本地session里该文件
 setup/call/teardown秒数之和）最大的单元，未估计文件保持xdist按测试数的顺序；仍有未完成已估计文件的worker
 补充最小单元，避免重文件排在单节点长尾之后。
 估计只改变顺序，不选择、放置、跳过、重试或限时测试；路径必须是

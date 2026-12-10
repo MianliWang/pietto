@@ -6,7 +6,8 @@ worker. This scheduler hands out the same file units, largest
 ``[[file_costs]]`` estimate in ``ci/workloads.toml`` first and then by test
 count. A worker that still has unfinished tests of an estimated file gets the
 smallest unit instead: xdist queues one more test before a worker starts its
-last one, and a heavy file must not wait behind it.
+last one, and a heavy file must not wait behind it. Each test of a file in
+``PER_TEST_FILES`` is a unit of its own, so that file spreads over the workers.
 
 It also registers ``--pietto-storage-class``, the explicit storage environment
 class that ``tests/_pietto_execution_jobs_probe.py`` resolves and applies, and
@@ -29,6 +30,12 @@ from xdist.scheduler import LoadFileScheduling
 from xdist.workermanage import WorkerController
 
 
+# Its tests share no module state, and most of its 25 tests clone the repository (up to
+# 25 s each): as one unit it alone set the suite's wall (270 s of 547 s summed on the
+# 0.2.4 wheel).
+PER_TEST_FILES = frozenset({"tests/test_harness_validation_runner_receiver.py"})
+
+
 class CostOrderedFileScheduling(LoadFileScheduling):
     def __init__(
         self,
@@ -38,6 +45,10 @@ class CostOrderedFileScheduling(LoadFileScheduling):
     ) -> None:
         super().__init__(config, log)
         self.costs = costs
+
+    def _split_scope(self, nodeid: str) -> str:
+        scope = super()._split_scope(nodeid)
+        return nodeid if scope in PER_TEST_FILES else scope
 
     def _cost(self, scope: str) -> int:
         return self.costs.get(scope.split("::", 1)[0], 0)
