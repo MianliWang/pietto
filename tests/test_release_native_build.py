@@ -10,6 +10,7 @@ but cannot load refuses the dispatch and the code identity: nothing falls back.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import csv
 import io
@@ -19,6 +20,7 @@ from importlib.metadata import distribution
 from importlib.util import find_spec
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -371,3 +373,83 @@ def test_a_terminal_width_past_i64_prints_what_python_prints(
     assert printed() == current
     assert [code for code, _ in current[0]] == [2, 0, 0]
     assert current[1].status == "VERIFIED"
+
+
+# The Python modules the extension reads lie on the glue that survives the
+# removal of the Python implementation (R-L5-2): pietto.execution, the modules
+# owning its public names, and the standard-library-only extras' checks.
+GLUE = frozenset(
+    {"pietto", "pietto._extras", "pietto.execution", "pietto.execution._access"}
+    | {
+        "pietto.execution." + owner
+        for owner in {
+            *execution._COMPILER_OWNERS.values(),
+            *execution._SAVED_RESULT_OWNERS.values(),
+        }
+    }
+)
+# The glue the extension calls into or raises from, whose imports are glue
+# already; the other owners' imports serve their Python implementations,
+# which the switch replaces. `_dispatch` itself retires at the switch.
+PURE = (
+    "pietto._extras",
+    "pietto.execution._access",
+    "pietto.execution._errors",
+)
+
+
+def _source(name: str) -> Path | None:
+    path = PACKAGE.parent.joinpath(*name.split("."))
+    path = path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
+    return path if path.is_file() else None
+
+
+def _imports(name: str) -> set[str]:
+    """The pietto modules `name` imports when run, lazily or not; an import
+    under `if TYPE_CHECKING:` never runs."""
+    path = _source(name)
+    assert path is not None, name
+    tree = ast.parse(path.read_bytes())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and getattr(node.test, "id", "") == "TYPE_CHECKING":
+            node.body = []
+    package = name if path.name == "__init__.py" else name.rpartition(".")[0]
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            targets = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = package.split(".")[: len(package.split(".")) - node.level + 1]
+            module = ".".join(base + [node.module or ""]).strip(".")
+            module = node.module if not node.level else module
+            targets = [module] + [module + "." + alias.name for alias in node.names]
+        else:
+            continue
+        for target in targets:
+            parts = (target or "").split(".")
+            for i in range(1, len(parts) + 1):
+                prefix = ".".join(parts[:i])
+                if prefix.startswith("pietto") and _source(prefix) is not None:
+                    found.add(prefix)
+    return found - {name}
+
+
+def test_the_shell_reads_only_glue_and_the_glue_it_calls_imports_only_glue():
+    """Every Python module named in the extension's source is glue, and the
+    glue it calls or raises from reaches no implementation module when run."""
+    named = {
+        match
+        for path in (ROOT / "rust/crates/pietto-native/src").glob("*.rs")
+        for match in re.findall(r'"(pietto(?:\.\w+)+)"', path.read_text("utf-8"))
+    } - {"pietto._native"}
+    assert named and named <= GLUE, sorted(named - GLUE)
+    # The compiler's dispatch reads the extras' checks too: outside
+    # pietto.execution, so that importing pietto.compiler never loads it (0.2.3).
+    assert not _imports("pietto._extras")
+    seen, todo = set(), ["pietto", "pietto.execution", *PURE]
+    while todo:
+        name = todo.pop()
+        if name not in seen:
+            seen.add(name)
+            todo.extend(_imports(name) - {"pietto._dispatch", "pietto._native"})
+    assert seen <= GLUE, sorted(seen - GLUE)

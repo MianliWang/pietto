@@ -1,9 +1,10 @@
-"""Caller-supplied inputs of one execute() call; constructing them does no I/O
-and reads no environment. execute() checks them, never a constructor."""
+"""Caller-supplied inputs of one execute() call, and the R2SourceInput of
+save_recoverable() and recover(); constructing them does no I/O and reads no
+environment. The call checks them, never a constructor."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 __all__ = [
@@ -203,3 +204,24 @@ class ExecutionLimits:
     max_rows: int = 1048576
     max_bytes: int = 64 * 1024 * 1024
     seconds: float = 20.0
+
+
+@dataclass(frozen=True, slots=True)
+class R2SourceInput:
+    """One caller declaration. It grants no authority until native admission."""
+
+    namespace: str
+    name: str
+    provider: str
+    version: str
+    revision: str
+    registry_namespace: str
+    registry_name: str
+    definition: str = field(repr=False)
+    token_columns: tuple[str, ...]
+    role: str
+    provider_guarantee: str
+
+
+# Its public owner (the alpha's saved-result names).
+R2SourceInput.__module__ = "pietto.execution._r2"

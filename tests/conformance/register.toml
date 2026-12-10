@@ -3,14 +3,15 @@
 # Format conformance-register-1: rows sorted by id; `match` pins the selectors' match set on the
 # whole pack (count and the SHA-256 of the sorted ids, each followed by a newline); a row whose
 # match set moves is stale and fails, a row matching a cell that no longer differs is unused and fails;
-# a row with no cells names its reproducer instead.
+# a row with no cells names its reproducer instead. Every row is `anchor~current`: the install against the
+# stored outcomes, the one comparison left once the Python implementation is gone (R-L5-6).
 schema = "conformance-register-1"
 stage = "port"
 
 [[row]]
 id = "RD-R-W9-35"
 category = "KNOWN_DIFFERENCE"
-between = "current~native"
+between = "anchor~current"
 cells = []
 match = { count = 0 }
 approved = { by = "lead", record = "R-W9-35 (b), 2026-12-03T09:25:21Z; R-W9-39, 2026-12-04T00:55Z (owner U12); R-W9-43 (3), 2026-12-04T03:20Z; PL.138 (1)" }
@@ -20,7 +21,7 @@ reason = "Two SQLite copies in one process (the native build's own SQLite 3.53.1
 [[row]]
 id = "RD-R-W9-42"
 category = "KNOWN_DIFFERENCE"
-between = "current~native"
+between = "anchor~current"
 cells = []
 match = { count = 0 }
 approved = { by = "lead", record = "R-W9-42, 2026-12-04T03:00Z (to the owner with U1); PL.138 (3)" }
@@ -30,7 +31,7 @@ reason = "postgres_adbc route (and a job runtime's driver check): when the insta
 [[row]]
 id = "RD-R-W9-51"
 category = "KNOWN_DIFFERENCE"
-between = "current~native"
+between = "anchor~current"
 cells = ["exec.session::qualification::qualification/C24/overflow-after-batches-forward::E0"]
 match = { count = 1, ids_sha256 = "79d4173b60d478ec5bc444a6a7547113189b70025a53dfad2749c73607d39bfb" }
 approved = { by = "lead", record = "R-W9-51, 2026-12-04; PL.138 (9)" }
@@ -632,7 +633,7 @@ approved = { by = "lead", record = "PL.125 (1); PL.144 (3); R-W9-26" }
 [[row]]
 id = "RG-D-L3N2-2"
 category = "KNOWN_DIFFERENCE"
-between = "current~native"
+between = "anchor~current"
 cells = []
 match = { count = 0 }
 approved = { by = "owner", record = "PL.149 (owner 2026-12-08, option C); PL.150 (ALPHA-COMPAT: PSYCOPG_IMPL, lead 2026-12-08T00:10Z)" }
@@ -681,7 +682,7 @@ release = "next"
 [[row]]
 id = "RG-SW-13"
 category = "KNOWN_DIFFERENCE"
-between = "current~native"
+between = "anchor~current"
 cells = []
 match = { count = 0 }
 approved = { by = "owner", record = "PL.143 (90-SW dialog 1)" }
@@ -691,7 +692,7 @@ reason = "The code identity after a change that leaves every code file's bytes. 
 [[row]]
 id = "RG-SW-14"
 category = "KNOWN_DIFFERENCE"
-between = "current~native"
+between = "anchor~current"
 cells = []
 match = { count = 0 }
 approved = { by = "owner", record = "PL.143 (90-SW dialog 1)" }
@@ -701,7 +702,7 @@ reason = "pietto.execution.VerifiedExport's object. Python's class is a frozen d
 [[row]]
 id = "RG-SW-23"
 category = "KNOWN_DIFFERENCE"
-between = "current~native"
+between = "anchor~current"
 cells = []
 match = { count = 0 }
 approved = { by = "owner", record = "PL.143 (90-SW dialog 1)" }
@@ -711,7 +712,7 @@ reason = "postgres_rows with a ca_file (verify-full): the server certificate che
 [[row]]
 id = "RG-SW-23-MYSQL"
 category = "KNOWN_DIFFERENCE"
-between = "current~native"
+between = "anchor~current"
 cells = []
 match = { count = 0 }
 approved = { by = "owner", record = "PL.143 (90-SW dialog 1)" }

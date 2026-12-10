@@ -7,8 +7,9 @@ only to classify a difference as ``value-equal`` or ``differ``; both are
 differences. A difference passes only under a valid row of
 ``tests/conformance/register.toml`` for the same comparison (``between``):
 ``anchor~current`` is the reference release's stored outcome against the
-running pure build, ``current~native`` the Python path of a native install
-against its native path. The register's format and rules are the
+running install, the comparison since the Python implementation left (R-L5-6),
+on the anchor's interpreter and platform; ``linux~platform`` is the same run's
+install there against another platform's (lead 2026-12-07T06:13Z). The register's format and rules are the
 conformance-register-1 rules: format, stage, the pinned match set, non-empty
 or a reproducer, coverage, used; R-LAG rows and families over 0.5%
 registered are reported.
@@ -32,32 +33,40 @@ from _pietto_harness_conformance_corpus import (
 )
 
 IDENTITY_FRAMES = ("bundle.compatibility", "bundle.producer", "bundle.pin")
+VERSION = (
+    "producer.version"  # R-L5-7: the version the build prints, masked like an identity
+)
 CONTENT_DOMAIN = b"pietto.compiled-execution.content.v1\0"  # the content pin's domain
 API_FRAME = re.compile(rb"([a-z.]+) (0|[1-9][0-9]*)\n")
+LSP_HEADER = re.compile(rb"Content-Length: ([0-9]+)\r\n\r\n")
+CLI_VERSION = re.compile(rb"pietto ([0-9][0-9A-Za-z.+!-]*)\n")
+SERVER_INFO = re.compile(
+    rb'"serverInfo":\{"name":"pietto","version":"[0-9][0-9A-Za-z.+!-]*"\}'
+)
 HEX64 = re.compile(rb"[0-9a-f]{64}")
 GLOB = re.compile(r"[*?\[]")
 BETWEEN = (
     "anchor~current",
-    "current~native",
     "pure-3.12.13~current",
     "pure-3.14.5~current",
+    "linux~platform",
 )
 STAGES = ("port", "parity", "switched")
 # category: (allowed between, allowed stages, extra required fields)
 CATEGORIES = {
     "R-REPAIR": ({"anchor~current"}, set(STAGES), {"release"}),
-    "R-ADD": ({"anchor~current", "current~native"}, set(STAGES), {"switch"}),
-    "R-OPEN": ({"anchor~current", "current~native"}, set(STAGES), {"authority"}),
-    "R-CPY": (
-        {"pure-3.12.13~current", "pure-3.14.5~current", "current~native"},
-        set(STAGES),
-        set(),
-    ),
+    "R-ADD": ({"anchor~current"}, set(STAGES), {"switch"}),
+    "R-OPEN": ({"anchor~current"}, set(STAGES), {"authority"}),
+    "R-CPY": ({"pure-3.12.13~current", "pure-3.14.5~current"}, set(STAGES), set()),
     "R-PKG": (set(BETWEEN), {"switched"}, {"authority"}),
-    "R-BRK": ({"current~native"}, {"parity", "switched"}, {"switch", "authority"}),
-    "R-LAG": ({"current~native"}, set(STAGES), {"lags", "opened"}),
-    "MASKED": ({"anchor~current", "current~native"}, set(STAGES), {"masked", "ruling"}),
-    "KNOWN_DIFFERENCE": ({"current~native"}, set(STAGES), {"reproducer"}),
+    "R-BRK": ({"anchor~current"}, {"parity", "switched"}, {"switch", "authority"}),
+    "R-LAG": ({"anchor~current"}, set(STAGES), {"lags", "opened"}),
+    "MASKED": ({"anchor~current"}, set(STAGES), {"masked", "ruling"}),
+    "KNOWN_DIFFERENCE": (
+        {"anchor~current", "linux~platform"},
+        set(STAGES),
+        {"reproducer"},
+    ),
 }
 OPTIONAL = {"release", "reproducer"}
 ROW_KEYS = {"id", "category", "between", "cells", "match", "reason", "approved"}
@@ -148,6 +157,27 @@ def masked_digest(data: bytes | None) -> str | None:
     return None if mask is None else sha(mask[0])
 
 
+def version_mask(data: bytes, version: str) -> bytes | None:
+    """``data`` with the producer version it prints written as ``version``, or None when it prints
+    none: a ``pietto --version`` stdout, or the ``serverInfo`` of each frame of an LSP stdout, whose
+    Content-Length then follows its body (R-L5-7)."""
+
+    if CLI_VERSION.fullmatch(data):
+        return b"pietto %b\n" % version.encode()
+    info = b'"serverInfo":{"name":"pietto","version":"%b"}' % version.encode()
+    parts, at, hits = [], 0, 0
+    while (head := LSP_HEADER.match(data, at)) and head.end() + int(
+        head.group(1)
+    ) <= len(data):
+        body, n = SERVER_INFO.subn(
+            info, data[head.end() : head.end() + int(head.group(1))]
+        )
+        hits += n
+        parts.append(b"Content-Length: %d\r\n\r\n%b" % (len(body), body))
+        at = head.end() + int(head.group(1))
+    return b"".join([*parts, data[at:]]) if hits else None
+
+
 # Differences -----------------------------------------------------------------------
 
 
@@ -214,10 +244,13 @@ def diff(
     fetch_reference,
     fetch_current,
     stored_masks: dict | None = None,
+    version: str | None = None,
 ) -> list[dict]:
     """Every part in which two records of a cell differ, the reference side first. A stdout that is
     equal under the identity mask (the reference side's masked digest from ``stored_masks`` when its
-    bytes are not at hand) is a ``masked`` finding; only a MASKED row can cover it."""
+    bytes are not at hand), or once the current side's producer version is written as ``version``
+    (the reference release's), is a ``masked`` finding; only a MASKED row naming its fields can
+    cover it."""
 
     found = []
     if reference["exit"] != current["exit"]:
@@ -246,7 +279,19 @@ def diff(
                     {
                         "part": "stdout",
                         "class": "masked",
+                        "fields": list(IDENTITY_FRAMES),
                         "summary": "stdout equal with the identity masked",
+                    }
+                )
+                continue
+            normal = version_mask(right, version) if version and right else None
+            if normal not in (None, right) and sha(normal) == reference[name]["sha256"]:
+                found.append(
+                    {
+                        "part": "stdout",
+                        "class": "masked",
+                        "fields": [VERSION],
+                        "summary": "stdout equal with the producer version masked",
                     }
                 )
                 continue
@@ -452,7 +497,7 @@ def load_register(path: Path) -> dict:
             _require(
                 isinstance(row["masked"], list)
                 and row["masked"]
-                and set(row["masked"]) <= set(IDENTITY_FRAMES),
+                and set(row["masked"]) <= {*IDENTITY_FRAMES, VERSION},
                 name,
                 "masked names identity frames",
             )
@@ -514,13 +559,11 @@ def judge(
     between: str,
     all_ids: list[str],
     findings: dict[str, list[dict]],
-    claims: dict[str, tuple[bool | None, str | None]] | None = None,
 ) -> dict:
     """The verdict of one comparison over the cells that ran (``findings[ident]``, empty when equal).
 
-    Failures: stale rows (on ``all_ids``), unregistered differences, unused rows; a claimed cell
-    whose difference no row covers and an unclaimed cell that answered natively are the two G4
-    counts that must be 0. ``claims`` (native context: ``witness`` per cell) splits the counts.
+    Failures: stale rows (on ``all_ids``), unregistered differences, unused rows. A masked
+    difference passes only under a MASKED row that names each masked field.
     """
 
     failures = stale(register, all_ids)
@@ -541,17 +584,6 @@ def judge(
         "masked": 0,
         "quarantined": len(quarantined),
     }
-    g4 = dict.fromkeys(
-        (
-            "claimed equal",
-            "claimed registered",
-            "claimed unregistered",
-            "unclaimed python",
-            "unclaimed native",
-            "quarantined",
-        ),
-        0,
-    )
     by_family: dict[str, dict[str, int]] = {}
     unregistered = []
     for ident in ran:
@@ -560,36 +592,32 @@ def judge(
             family(ident), {"cells": 0, "equal": 0, "registered": 0, "unregistered": 0}
         )
         fam["cells"] += 1
-        hit = claims is not None and claims[ident][0] is True
         if ident in quarantined:
-            g4["quarantined"] += 1
             continue
         if not found:
             counts["equal"] += 1
             fam["equal"] += 1
-            g4["claimed equal" if hit else "unclaimed python"] += 1
             continue
         only_masked = all(f["class"] == "masked" for f in found)
+        fields = {name for f in found for name in f.get("fields", ())}
         covering = [
             r
             for r in rows
-            if ident in covers[r["id"]] and (r["category"] == "MASKED") == only_masked
+            if ident in covers[r["id"]]
+            and (r["category"] == "MASKED") == only_masked
+            and (not only_masked or fields <= set(r["masked"]))
         ]
         if covering:
             counts["registered"] += 1
             counts["masked"] += only_masked
             fam["registered"] += 1
-            g4["claimed registered" if hit else "unclaimed python"] += 1
         else:
             counts["unregistered"] += 1
             fam["unregistered"] += 1
-            g4["claimed unregistered" if hit else "unclaimed python"] += 1
             unregistered.append(f"{ident}: {'; '.join(f['summary'] for f in found)}")
     failures += [f"unregistered {line}" for line in unregistered]
-    # A native difference needs a cell that ran native: one an install does not claim uses no row.
-    python_only = {i for i in ran if claims is not None and claims[i][0] is False}
     for row in rows:
-        for ident in sorted(covers[row["id"]] - quarantined - python_only, key=utf8):
+        for ident in sorted(covers[row["id"]] - quarantined, key=utf8):
             found = findings[ident]
             if not found or (row["category"] == "MASKED") != all(
                 f["class"] == "masked" for f in found
@@ -598,14 +626,9 @@ def judge(
                     f"{row['id']}: unused, {ident} does not differ as the row says"
                 )
                 break
-    for ident in ran:
-        if claims is not None and claims[ident][0] is None:
-            g4["unclaimed native"] += 1
-            failures.append(f"witness {ident}: {claims[ident][1]}")
     return {
         "between": between,
         "counts": counts,
-        "g4": g4 if claims is not None else None,
         "by_family": dict(sorted(by_family.items())),
         "lag_rows": sum(r["category"] == "R-LAG" for r in register.get("row", [])),
         "families_over_share": sorted(
@@ -613,35 +636,3 @@ def judge(
         ),
         "failures": failures,
     }
-
-
-# The activity witness (native context) -------------------------------------------------
-
-
-def witness(
-    routes: frozenset[str], claimed_trace: list, python_trace: list
-) -> tuple[bool | None, str | None]:
-    """Whether a cell ran native, from the two ``_dispatch._TRACE`` records of its two runs.
-
-    The Python-path run must answer every key it asks in Python. A cell is claimed when that run
-    asked a key the build routes; the claimed run must then answer each such key natively, and an
-    unclaimed cell must answer nothing natively. The claimed run may ask more keys, since a native
-    result can reach a route that a Python one never asks (``execute`` asks ``api.execution`` only
-    for the extension's compiled template). Returns (True | False, None) or (None, why) when the
-    claim does not hold: an unclaimed cell that ran native, a claimed one that did not, or a native
-    answer under ``_PYTHON_ONLY``.
-    """
-
-    if any(ran != "python" for _, ran in python_trace):
-        return None, "the Python-path run answered natively"
-    asked = {key for key, _ in python_trace} & routes
-    native = {key for key, ran in claimed_trace if ran == "native"}
-    if not asked:
-        return (
-            (None, f"unclaimed cell answered natively: {sorted(native)}")
-            if native
-            else (False, None)
-        )
-    if not asked <= native:
-        return None, f"claimed keys {sorted(asked)} but native answers {sorted(native)}"
-    return True, None

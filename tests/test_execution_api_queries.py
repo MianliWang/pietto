@@ -58,7 +58,7 @@ from pietto._project.project_sql_emission import (
 )
 from pietto._project.project_sql_emission_cli import POLICIES, emit_project
 from pietto._project.project_sql_emission_contract import canonical
-from pietto.execution import _errors as errors
+from pietto.execution import _failures as errors
 from _pietto_cli_python_route import on_python, python_route
 
 ROOT = Path(__file__).resolve().parents[1]

@@ -59,6 +59,7 @@ from _pietto_sql_duckdb import (
     write,
 )
 
+from pietto import _extras as extras
 from pietto import execution
 from pietto._project import project_duckdb_emission as adapter
 from pietto._project import project_duckdb_contract as duckdb_contract
@@ -513,7 +514,7 @@ def test_check_twelve_refuses_a_pyarrow_that_is_not_the_pinned_distribution(
         ("_owned", unloadable, other),
     ):
         with monkeypatch.context() as patch:
-            patch.setattr(route, name, value)
+            patch.setattr(extras, name, value)
             assert _refusal(query, **arguments) == expected, name
 
 

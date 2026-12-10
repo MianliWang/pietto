@@ -44,6 +44,7 @@ from pietto._project import project_execution_postgres as postgres
 from pietto._project import project_execution_postgres_adbc_native as adbc
 from pietto._project import project_job_runtime as rt
 from pietto._project.project_job_workspace import JobStoreError
+from pietto import _extras as extras
 
 # The selections chosen by the S18 dispatch, stated independently of pyproject.
 EXTRAS = {
@@ -426,7 +427,6 @@ def test_route_extra_metadata_damage_fails_each_artifact(tmp_path, kind, before,
 def _controlled(monkeypatch, versions, modules, owners=None):
     """CONTROLLED distribution/version, module and recorded-owner lookups for
     one case; by default each imported module is recorded by its own pin."""
-    from pietto._project import project_compiled_loading as loading
 
     def version(name):
         if name not in versions:
@@ -446,7 +446,7 @@ def _controlled(monkeypatch, versions, modules, owners=None):
 
     monkeypatch.setattr(importlib.metadata, "version", version)
     monkeypatch.setattr(importlib, "import_module", load)
-    monkeypatch.setattr(loading, "owner_versions", recorded)
+    monkeypatch.setattr(extras, "owner_versions", recorded)
 
 
 PINS = (
@@ -564,7 +564,7 @@ def test_each_route_checks_exactly_its_declared_selection():
     pins = {
         "execute-postgres": postgres.DRIVERS,
         "execute-mysql": mysql.DRIVERS,
-        "execute-postgres-adbc": adbc.DRIVERS,
+        "execute-postgres-adbc": extras.ADBC_DRIVERS,
     }
     checked = {extra: {d: v for d, v, _m in pin} for extra, pin in pins.items()}
     # psycopg[binary] is psycopg plus psycopg-binary of the same release.

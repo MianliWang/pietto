@@ -19,11 +19,13 @@ read the two files here.
   by case, characters Windows forbids). Each cell was captured twice, in reverse order and under
   another hash seed, with byte-identical results. The pack is binary so that
   Git keeps the inputs' line endings. Its member layout is in
-  `tests/_pietto_harness_conformance_corpus.py`. A pure install is compared
+  `tests/_pietto_harness_conformance_corpus.py`. An install is compared
   with these outcomes only on that interpreter and platform, since some of
   them are the interpreter's (`argparse`'s messages among them); elsewhere
   that comparison skips. An exec cell runs only in an install with the
-  `execute-duckdb` extra.
+  `execute-duckdb` extra. The version the install prints (`pietto
+  --version`, the LSP `serverInfo`) is compared as `0.2.3`'s, a masked
+  difference that only a `MASKED` row naming `producer.version` passes.
 - `register.toml`: the differences that may pass, written and approved by
   the lead alone; the harness never writes it. Each row pins the match set of
   its selectors, so a row whose match set moves, or that matches a cell that

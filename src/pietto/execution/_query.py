@@ -21,14 +21,8 @@ from pietto._project.project_sql_emission_cli import (
     serialize_emission,
 )
 from pietto.execution._sqlite import SQLiteTemplate, prepare_sqlite_live_template
-from pietto.execution._errors import (
-    CompileRejected,
-    Failure,
-    RequestRejected,
-    bundle_failure,
-    failure,
-    request_failure,
-)
+from pietto.execution._errors import CompileRejected, Failure, RequestRejected, failure
+from pietto.execution._failures import bundle_failure, request_failure
 
 __all__ = [
     "CompiledQuery",

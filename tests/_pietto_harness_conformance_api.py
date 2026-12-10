@@ -1,6 +1,6 @@
 """Renderer ``api-render-1``: one public Python API call as process bytes (conformance cells).
 
-    python -I tests/_pietto_harness_conformance_launch.py MODE TRACE api CALL PROJECT MODULE KIND NAME DIALECT CONTRACT POLICY
+    python -I tests/_pietto_harness_conformance_launch.py api CALL PROJECT MODULE KIND NAME DIALECT CONTRACT POLICY
 
 CALL is one of:
 

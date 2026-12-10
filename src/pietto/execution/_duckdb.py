@@ -14,7 +14,6 @@ syntax, reselects a target or infers a schema.
 
 from __future__ import annotations
 
-import importlib
 import sys
 import threading
 import time
@@ -35,11 +34,13 @@ from pietto._project.project_sql_emission_parameters import (
     parameter_text,
     parameter_valid,
 )
-from pietto.execution._errors import failure, request_failure
+from pietto.execution._errors import failure
+from pietto.execution._failures import request_failure
+from pietto._extras import PYARROW_REFUSALS
+from pietto._extras import pyarrow as _pyarrow
 
 __all__: tuple[str, ...] = ()
 
-PYARROW = ("pyarrow", "26.0.1", "pyarrow")
 DRIVER = ("duckdb", "2.0.1", "duckdb")
 ENGINE = [("v2.0.1", "8d78114e90")]
 # Of each input (D79.19).
@@ -55,15 +56,6 @@ MAX_BYTES = 256 * 1024 * 1024
 # statement ends.
 RESEND_SECONDS = 0.05
 
-# Check 12 (the owner's choice of 2026-11-11): the codes of the other Arrow
-# routes, with this route's own details, raised from execute() as
-# RequestRejected. A PyArrow whose distribution is not installed is
-# PIE-R2001; one of another version, not that distribution's own files or
-# that cannot be loaded is PIE-R2002.
-PYARROW_REFUSALS = {
-    "EXECUTION_DEPENDENCY_MISSING": ("PIE-R2001", "ARROW_DEPENDENCY_MISSING"),
-    "ARROW_DEPENDENCY_VERSION": ("PIE-R2002", "ARROW_DEPENDENCY_VERSION"),
-}
 
 # D79.06, set with SET in this order, then read back: (name, value, read back).
 SETTINGS = (
@@ -139,35 +131,6 @@ def _bound(facts, values, parameters):
             else value
         )
     return tuple(arguments[k] for k in facts.placeholders)
-
-
-def _owned(name):
-    """A loaded module of the pinned PyArrow distribution, or the version
-    refusal; ``name`` is imported only when it is not loaded yet."""
-    module = sys.modules.get(name)
-    if module is None:
-        module = importlib.import_module(name)
-    if owner_versions(PYARROW[0], module) != {PYARROW[1]}:
-        raise ex.ExecutionError("ARROW_DEPENDENCY_VERSION")
-    return module
-
-
-def _pyarrow():
-    """Check 12: the (pyarrow, pyarrow.compute) modules of the pinned
-    distribution, or the (code, detail) of its refusal."""
-    try:
-        (pa,) = ex.pinned_modules((PYARROW,), "ARROW_DEPENDENCY_VERSION")
-        for name in ("pyarrow.lib", "pyarrow.compute", "pyarrow._compute"):
-            _owned(name)
-        return (pa, sys.modules["pyarrow.compute"]), None
-    except ex.ExecutionError as error:
-        word = error.args[0] if error.args else ""
-    except Exception:
-        # A PyArrow that cannot be loaded is not the pinned one either.
-        word = ""
-    return None, PYARROW_REFUSALS.get(
-        word, PYARROW_REFUSALS["ARROW_DEPENDENCY_VERSION"]
-    )
 
 
 def _admitted(pa, pc, field, column):

@@ -35,7 +35,8 @@ from pietto._project.project_execution_template import BindingError
 from pietto._project.project_result_contract import ResultError
 from pietto._project.project_sql_emission_parameters import parameter_valid
 from pietto._project.project_sqlite_sql import FUNCTIONS, WINDOWS, quoted
-from pietto.execution._errors import failure, request_failure
+from pietto.execution._errors import failure
+from pietto.execution._failures import request_failure
 
 __all__: tuple[str, ...] = ()
 

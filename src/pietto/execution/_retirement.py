@@ -8,7 +8,8 @@ from pietto._project import project_job_store as store
 from pietto._project import project_job_workspace as private
 from pietto._project import project_public_jobs as jobs
 from pietto._project.project_compiled_loading import supported_compatibility
-from pietto.execution._errors import RequestRejected, failure, workspace_failure
+from pietto.execution._errors import RequestRejected, failure
+from pietto.execution._failures import workspace_failure
 from pietto import _dispatch
 from pietto.execution._workspace import (
     OperationReply,

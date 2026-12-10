@@ -7,7 +7,8 @@ import os
 
 from pietto import _dispatch
 from pietto._project import project_job_sink as private_sink
-from pietto.execution._errors import RequestRejected, failure, sink_failure
+from pietto.execution._errors import RequestRejected, failure
+from pietto.execution._failures import sink_failure
 
 
 @dataclass(frozen=True, slots=True)

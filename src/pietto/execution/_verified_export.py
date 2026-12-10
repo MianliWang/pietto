@@ -9,7 +9,8 @@ from typing import Any
 from pietto import _dispatch
 from pietto._project import project_job_workspace as private_workspace
 from pietto._project import project_public_verified_export as composition
-from pietto.execution._errors import RequestRejected, failure, workspace_failure
+from pietto.execution._errors import RequestRejected, failure
+from pietto.execution._failures import workspace_failure
 from pietto.execution._handle import ResultBatch, _batch
 from pietto.execution._saved import _parameters
 from pietto.execution._saved_read import _compatibility

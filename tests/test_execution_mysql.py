@@ -753,7 +753,7 @@ def test_source_reader_reads_sources_then_registry_relations_in_contract_order(
     from pietto._project.project_execution import MySQLDeploymentPremise
     from pietto._project import project_execution_mysql_context as context
     from pietto._project.project_execution_source import identifier
-    from pietto.execution import _errors as errors
+    from pietto.execution import _failures as errors
 
     item = emission.fixture("mysql", "S_set_forms", "union_all")
     contract = json.loads(item["contract"])

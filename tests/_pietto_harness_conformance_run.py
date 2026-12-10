@@ -11,8 +11,7 @@ before the next is written (a ``workspace/symbol`` barrier), and writes the
 cwd's absolute path as ``{cwd}`` in its output; an ``exec`` cell runs the exec-render-1
 driver on its input's ``exec.json``, which writes it so itself. The record is the stored
 outcome's shape: exit code, part digests, the files created, changed or
-deleted under the cwd, ``HOME``'s entries, the outcome digest, and the
-``_dispatch._TRACE`` of the run.
+deleted under the cwd, ``HOME``'s entries and the outcome digest.
 """
 
 from __future__ import annotations
@@ -28,7 +27,14 @@ import subprocess
 import threading
 import time
 
-from _pietto_harness_conformance_compare import diff, judge, outcome, witness
+from _pietto_harness_conformance_compare import (
+    IDENTITY_FRAMES,
+    LSP_HEADER,
+    diff,
+    judge,
+    masked_digest,
+    outcome,
+)
 from _pietto_harness_conformance_corpus import (
     Corpus,
     CorpusError,
@@ -40,31 +46,20 @@ from _pietto_harness_conformance_corpus import (
 )
 
 LAUNCH = Path(__file__).resolve().with_name("_pietto_harness_conformance_launch.py")
-MODES = ("current", "python")
 TIMEOUT = 600
 TRANSCRIPT = "transcript.jsonl"
-LSP_HEADER = re.compile(rb"Content-Length: ([0-9]+)\r\n\r\n")
 URI_SAFE = re.compile(r"/[A-Za-z0-9/._~-]+")
 # An lsp transcript's file changes, paths relative to the placed input.
 FS_OPS = {"write": 3, "delete": 2, "rename": 3, "symlink": 3, "mkdir": 2}
 
 
-def command(python: str, mode: str, trace: Path, kind: str) -> list[str]:
+def command(python: str, kind: str) -> list[str]:
     """The launcher's argv prefix. CLI cells run as the console script runs (no ``-I``, so
     ``PYTHONHASHSEED`` holds; ``-P`` keeps ``tests/`` off ``sys.path``), API and exec cells as
     ``python -I``."""
 
-    if mode not in MODES:
-        raise CorpusError(f"unknown mode {mode!r}")
     driver = kind if kind in ("api", "exec") else "cli"
-    return [
-        python,
-        "-P" if driver == "cli" else "-I",
-        str(LAUNCH),
-        mode,
-        str(trace),
-        driver,
-    ]
+    return [python, "-P" if driver == "cli" else "-I", str(LAUNCH), driver]
 
 
 def snapshot(root: Path) -> dict[str, tuple[str, bytes]]:
@@ -289,13 +284,13 @@ def _retry(func, path, exc: BaseException) -> None:
 
 
 def run_cell(
-    corpus: Corpus, python: str, mode: str, ident: str, work: Path, hashseed: str = "0"
+    corpus: Corpus, python: str, ident: str, work: Path, hashseed: str = "0"
 ) -> tuple[dict, dict[str, bytes]]:
-    """Run one cell under ``python`` in ``mode``; its record (with ``trace``) and its bytes by digest."""
+    """Run one cell under ``python``; its record and its bytes by digest."""
 
     kind, argv = corpus.argv(ident)
     input_id, env_id = split_cell(ident)[2:]
-    cwd, home, trace = work / "cwd", work / "home", work / "trace.json"
+    cwd, home = work / "cwd", work / "home"
     cwd.mkdir(parents=True)
     home.mkdir()
     corpus.place(input_id, cwd)
@@ -308,7 +303,7 @@ def run_cell(
     }
     if os.name == "nt":  # a Windows child needs SystemRoot (subprocess docs)
         env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
-    prefix = command(python, mode, trace, kind)
+    prefix = command(python, kind)
     timed_out = False
     if kind == "lsp":
         root = str(cwd.resolve())
@@ -341,9 +336,6 @@ def run_cell(
             stderr = err.read()
     files = changes(before, snapshot(cwd))
     home_entries = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
-    recorded = (
-        json.loads(trace.read_text(encoding="utf-8")) if trace.is_file() else None
-    )
     shutil.rmtree(work, onexc=_retry if os.name == "nt" else None)
     blobs = {
         sha(data): data
@@ -361,35 +353,31 @@ def run_cell(
         "outcome": outcome(exit_code, stdout, stderr, files),
         "home": home_entries,
         "timed_out": timed_out,
-        "trace": [tuple(entry) for entry in recorded] if recorded is not None else None,
     }
     return record, blobs
 
 
 class Incomparable(Exception):
-    """A pure install on another interpreter or platform than the anchor's: some stored
-    outcomes are the anchor interpreter's (from CPython 3.13.14 and 3.14.5 ``argparse``
-    quotes the choices of an invalid choice), so they are not that install's to compare."""
+    """An install on another interpreter or platform than the anchor's: some stored outcomes are
+    the anchor interpreter's (from CPython 3.13.14 and 3.14.5 ``argparse`` quotes the choices of
+    an invalid choice), so they are not that install's to compare."""
 
 
-def probe(python: str) -> tuple[str, frozenset[str], tuple[str, str], bool]:
-    """The implementation that ``python``'s install runs, the keys it routes (``pietto._dispatch``),
-    its interpreter and platform, named as the pack's anchor names them, and whether it has the
-    execute-duckdb extra's modules, which the exec cells need."""
+def probe(python: str) -> tuple[tuple[str, str], bool]:
+    """``python``'s interpreter and platform, named as the pack's anchor names them, and whether
+    its install has the execute-duckdb extra's modules, which the exec cells need."""
 
     code = (
         "import json, platform, sys, sysconfig; from importlib.util import find_spec;"
-        " from pietto import _dispatch as d; n = d._native();"
-        " print(json.dumps([d.implementation(), sorted(n[1]) if n else [],"
-        " [sys.implementation.name + '-' + platform.python_version(),"
-        " sysconfig.get_platform()], all(map(find_spec, ('pyarrow', 'duckdb')))]))"
+        " print(json.dumps([sys.implementation.name + '-' + platform.python_version(),"
+        " sysconfig.get_platform(), all(map(find_spec, ('pyarrow', 'duckdb')))]))"
     )
-    implementation, routes, runtime, extras = json.loads(
+    interpreter, where, extras = json.loads(
         subprocess.run(
             [python, "-I", "-c", code], check=True, capture_output=True, text=True
         ).stdout
     )
-    return implementation, frozenset(routes), (runtime[0], runtime[1]), extras
+    return (interpreter, where), extras
 
 
 def compare_cells(
@@ -400,68 +388,65 @@ def compare_cells(
     python: str,
     work: Path,
     jobs: int = 1,
+    against: dict | None = None,
 ) -> dict:
-    """The verdict of ``python``'s install on ``ids`` (``compare.judge``): a pure install against the stored
-    reference outcomes (``anchor~current``) on the anchor's interpreter and platform only
-    (``Incomparable`` elsewhere), a native install's native path against its Python path
-    (``current~native``, with the activity witness of each cell)."""
+    """The verdict of ``python``'s install on ``ids`` (``compare.judge``) against the reference
+    release's stored outcomes (``anchor~current``), on the anchor's interpreter and platform only
+    (``Incomparable`` elsewhere). With ``against``, the ``outcomes`` of the same run's install
+    on the anchor's platform, another platform's install is compared with those instead
+    (``linux~platform``); each build has its own code identity, so the identity frames are
+    masked there without a row. The verdict's ``outcomes`` are this run's records and masked
+    stdout digests, an ``against`` for the other platforms."""
 
-    implementation, routes, runtime, extras = probe(python)
+    runtime, extras = probe(python)
     if not extras and any(corpus.argv(i)[0] == "exec" for i in ids):
-        # Without them every exec cell fails alike on both paths: an equal that proves nothing.
+        # Without them every exec cell fails: a difference that says nothing of the build.
         raise CorpusError(
             f"exec cells need pyarrow and duckdb (the execute-duckdb extra) in {python}'s install"
         )
-    native = implementation == "native"
     anchor = corpus.manifest["anchor"]
-    if not native and runtime != (anchor["interpreter"], anchor["platform"]):
+    if against is None and runtime != (anchor["interpreter"], anchor["platform"]):
         raise Incomparable(
-            f"a pure install is compared with {anchor['release']}'s stored outcomes only on"
+            f"an install is compared with {anchor['release']}'s stored outcomes only on"
             f" {anchor['interpreter']} on {anchor['platform']}, not on {runtime[0]} on {runtime[1]}"
         )
+    if against is not None:
+        missing = [ident for ident in ids if ident not in against["cells"]]
+        if missing:
+            raise CorpusError(
+                f"{len(missing)} cells are not in the anchor run's outcomes, {missing[0]} first"
+            )
     stored = {ident: row["masked_sha256"] for ident, row in corpus.masks.items()}
     nothing = lambda digest: None  # noqa: E731
+    records, masks = {}, {}
 
     def one(item: tuple[int, str]):
         n, ident = item
-        current, blobs = run_cell(corpus, python, "current", ident, work / f"{n}-c")
-        if not native:
-            return (
-                ident,
-                diff(corpus.index[ident], current, nothing, blobs.get, stored),
-                None,
+        current, blobs = run_cell(corpus, python, ident, work / str(n))
+        records[ident] = current
+        masks[ident] = masked_digest(blobs.get(current["stdout"]["sha256"]))
+        if against is None:
+            reference = corpus.index[ident]
+            return ident, diff(
+                reference, current, nothing, blobs.get, stored, anchor["release"]
             )
-        reference, python_blobs = run_cell(
-            corpus, python, "python", ident, work / f"{n}-p"
+        found = diff(
+            against["cells"][ident], current, nothing, blobs.get, against["masks"]
         )
-        return (
-            ident,
-            diff(reference, current, python_blobs.get, blobs.get),
-            witness(routes, current["trace"] or [], reference["trace"] or []),
-        )
+        return ident, [
+            f
+            for f in found
+            if (f["class"], f.get("fields")) != ("masked", list(IDENTITY_FRAMES))
+        ]
 
     started = time.monotonic()
-    findings, claims = {}, {}
     if jobs > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-            results = list(pool.map(one, enumerate(ids)))
+            findings = dict(pool.map(one, enumerate(ids)))
     else:
-        results = [one(item) for item in enumerate(ids)]
-    for ident, found, claim in results:
-        findings[ident] = found
-        claims[ident] = claim
-    verdict = judge(
-        register,
-        "current~native" if native else "anchor~current",
-        all_ids,
-        findings,
-        claims if native else None,
-    )
-    verdict.update(
-        {
-            "implementation": implementation,
-            "routes": sorted(routes),
-            "seconds": round(time.monotonic() - started, 1),
-        }
-    )
+        findings = dict(map(one, enumerate(ids)))
+    between = "anchor~current" if against is None else "linux~platform"
+    verdict = judge(register, between, all_ids, findings)
+    verdict["seconds"] = round(time.monotonic() - started, 1)
+    verdict["outcomes"] = {"cells": records, "masks": masks}
     return verdict

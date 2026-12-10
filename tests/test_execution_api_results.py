@@ -14,7 +14,7 @@ from pietto._project import project_arrow_result as arrow
 from pietto._project import project_execution as ex
 from pietto._project import project_execution_reader as reader
 from pietto._project import project_public_execution as composition
-from pietto.execution import _errors as errors
+from pietto.execution import _failures as errors
 from _pietto_cli_python_route import python_route
 
 

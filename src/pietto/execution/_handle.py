@@ -26,13 +26,13 @@ from pietto.execution._errors import (
     Failure,
     HandleMisuse,
     RequestRejected,
-    attempt_failure,
-    batch_failure,
     failure,
-    record_failure,
-    request_failure,
-    schema_failure,
 )
+
+# Two lines, so that the lines below keep their numbers (the
+# UnclosedHandleWarning of the Python path names its line).
+from pietto.execution._failures import attempt_failure, batch_failure, record_failure
+from pietto.execution._failures import request_failure, schema_failure
 from pietto.execution._query import CompiledQuery
 
 __all__ = [

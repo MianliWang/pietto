@@ -10,7 +10,8 @@ from pietto._project import project_job_replay as replay
 from pietto._project import project_job_store as store
 from pietto._project import project_job_workspace as private_workspace
 from pietto._project.project_compiled_schema import VERSIONS
-from pietto.execution._errors import RequestRejected, failure, workspace_failure
+from pietto.execution._errors import RequestRejected, failure
+from pietto.execution._failures import workspace_failure
 from pietto.execution._handle import ResultBatch, _batch
 from pietto.execution._saved import _parameters
 from pietto.execution._workspace import (

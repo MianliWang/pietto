@@ -14,25 +14,9 @@ from pietto._project.project_refinement import (
     check_live_r2_refinement,
     prepare_live_r2_refinement,
 )
+from pietto.execution._access import R2SourceInput as R2SourceInput
 
 __all__: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class R2SourceInput:
-    """One caller declaration. It grants no authority until native admission."""
-
-    namespace: str
-    name: str
-    provider: str
-    version: str
-    revision: str
-    registry_namespace: str
-    registry_name: str
-    definition: str = field(repr=False)
-    token_columns: tuple[str, ...]
-    role: str
-    provider_guarantee: str
 
 
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)

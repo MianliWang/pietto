@@ -23,12 +23,8 @@ from pietto.execution._access import (
     PostgresAccess,
     PostgresDeploymentPremise,
 )
-from pietto.execution._errors import (
-    RequestRejected,
-    failure,
-    request_failure,
-    workspace_failure,
-)
+from pietto.execution._errors import RequestRejected, failure
+from pietto.execution._failures import request_failure, workspace_failure
 from pietto.execution._query import CompiledQuery
 from pietto.execution._workspace import (
     OperationReply,

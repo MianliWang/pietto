@@ -9,12 +9,9 @@ from pietto._project import project_job_extraction as extraction
 from pietto._project import project_public_jobs as jobs
 from pietto._project import project_public_r2_proposal as proposal
 from pietto._project.project_execution_template import bind_values, named_values
-from pietto.execution._errors import (
-    RequestRejected,
-    failure,
-    request_failure,
-    workspace_failure,
-)
+from pietto.execution._access import R2SourceInput
+from pietto.execution._errors import RequestRejected, failure
+from pietto.execution._failures import request_failure, workspace_failure
 from pietto.execution._query import CompiledQuery
 from pietto.execution._saved import (
     SaveCloseHandle,
@@ -25,9 +22,6 @@ from pietto.execution._saved import (
 from pietto.execution._workspace import WorkspaceRef, _native, _reply, operation_result
 
 __all__ = ["R2SourceInput", "recover", "save_recoverable"]
-
-R2SourceInput = proposal.R2SourceInput
-R2SourceInput.__module__ = __name__
 
 
 def _request(call):

@@ -1,6 +1,6 @@
 """Renderer ``exec-render-1``: one public execution session as process bytes (the conformance pack's exec cells).
 
-    python -I tests/_pietto_harness_conformance_launch.py MODE TRACE exec SCRIPT
+    python -I tests/_pietto_harness_conformance_launch.py exec SCRIPT
 
 SCRIPT is an ``exec.json`` in a placed input tree; every path in it is relative to that tree and is
 passed on relative to the cell's cwd (an absolute path would put the run directory into the bytes).

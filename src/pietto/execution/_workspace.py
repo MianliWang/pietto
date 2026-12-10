@@ -3,17 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import os
 
 from pietto import _dispatch
 from pietto._project import project_job_store as store
 from pietto._project import project_job_workspace as private
-from pietto.execution._errors import (
-    Failure,
-    RequestRejected,
-    failure,
-    workspace_failure,
-)
+from pietto.execution._errors import Failure, RequestRejected, failure
+from pietto.execution._failures import workspace_failure
 
 __all__ = [
     "OperationReply",
@@ -67,9 +64,13 @@ def _native(name, *arguments):
 def _native_reply(fields):
     """The OperationReply of the extension's fields; the result reads as the store's."""
     operation, kind, job, sequence, result, observation = fields
-    return OperationReply(
-        operation, kind, job, sequence, store._pairs(result), observation
+    # The store's `_pairs` of the extension's JSON, which it wrote from a stored
+    # row, so it never nests deeper than a stored row may.
+    pairs = tuple(
+        (k, tuple(v) if type(v) is list else v)
+        for k, v in sorted(json.loads(result).items())
     )
+    return OperationReply(operation, kind, job, sequence, pairs, observation)
 
 
 def _reply(value):

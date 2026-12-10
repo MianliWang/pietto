@@ -1000,7 +1000,8 @@ def c02c(ctx: Context, sub: str) -> dict:
         "c": {"owner_versions": lambda *_: frozenset()},
         "d": {"_owned": unloadable},
     }[sub]
-    with _patched(ctx.route, capture=recorder, **patch):
+    extras = importlib.import_module("pietto._extras")
+    with _patched(ctx.route, capture=recorder), _patched(extras, **patch):
         raised = _refusal(
             lambda: x.execute(
                 query,

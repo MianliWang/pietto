@@ -1,7 +1,6 @@
 """Explicit compiled bytes and independent trusted handoff; no query-source I/O."""
 
 import hashlib
-import os
 from pathlib import Path
 
 from pietto._project.model import CompiledProjectInput
@@ -11,34 +10,9 @@ from pietto._project.project_compiled_schema import (
     content_pin,
     decode,
 )
+from pietto._extras import owner_versions
 
 __all__: tuple[str, ...] = ()
-
-
-def owner_versions(distribution, module) -> frozenset:
-    """Versions of the installed distributions named `distribution` whose
-    recorded files include the file `module` was imported from.
-
-    Metadata lookup and import each search sys.path on their own, so a
-    shadowing entry (PYTHONPATH, or the working directory under `python -c`)
-    could pair one distribution's version with another's code. Exactly one
-    version means one owner; none or several leave the code's origin open.
-    """
-    from importlib.metadata import distributions
-
-    target = module if type(module) is str else getattr(module, "__file__", None)
-    if type(target) is not str or not os.path.isfile(target):
-        return frozenset()
-    name = os.path.basename(target)
-    owners = set()
-    for candidate in distributions(name=distribution):
-        for recorded in candidate.files or ():
-            if recorded.name != name:
-                continue
-            path = str(candidate.locate_file(recorded))
-            if os.path.isfile(path) and os.path.samefile(path, target):
-                owners.add(candidate.version)
-    return frozenset(owners)
 
 
 def semantic_build_identity() -> str:

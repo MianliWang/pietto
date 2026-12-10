@@ -12,20 +12,11 @@ from urllib.parse import urlencode, quote
 from pietto._project.project_execution import (
     ExecutionError,
     ExecutionFailure,
-    pinned_modules,
     refuse_ambient,
 )
+from pietto._extras import adbc_drivers as drivers
 
 __all__: tuple[str, ...] = ()
-# The pinned driver closure of `pietto[execute-postgres-adbc]`. The manager's
-# own stream reader keeps a server error raised while a result is read as the
-# driver's error with its SQLSTATE; PyArrow's reader alone reports an Arrow error.
-DRIVERS = (
-    ("adbc-driver-postgresql", "1.13.0", "adbc_driver_postgresql"),
-    ("adbc-driver-manager", "1.13.0", "adbc_driver_manager"),
-    ("pyarrow", "26.0.1", "pyarrow"),
-    ("adbc-driver-manager", "1.13.0", "adbc_driver_manager._reader"),
-)
 CONTEXT_SQL = "SELECT current_setting('server_version_num')::integer,current_database()::text,current_user::text,session_user::text,(SELECT oid::bigint FROM pg_catalog.pg_roles WHERE rolname=current_user),(SELECT oid::bigint FROM pg_catalog.pg_database WHERE datname=current_database()),pg_backend_pid(),pg_current_xact_id()::text,current_setting('transaction_isolation'),current_setting('transaction_read_only'),current_setting('client_encoding'),current_setting('search_path'),current_setting('TimeZone'),current_setting('extra_float_digits'),current_setting('DateStyle'),current_setting('standard_conforming_strings'),inet_server_addr()::text,inet_server_port(),pg_postmaster_start_time()::text"
 # Generated refinement pages run with JIT off for the rest of their transaction.
 JIT_OFF_SQL = "SELECT pg_catalog.set_config('jit','off',true)"
@@ -36,21 +27,6 @@ def failure(error, phase):
     return ExecutionFailure(
         phase, type(error).__name__, state if type(state) is str else None
     )
-
-
-def drivers():
-    """The pinned driver, manager and Arrow modules, the manager's result stream
-    reader and the driver's own library."""
-    driver, manager, pa, streams = pinned_modules(
-        DRIVERS, "POSTGRES_ADBC_DRIVER_PROFILE"
-    )
-    filename = driver.__file__
-    if type(filename) is not str:
-        raise ExecutionError("POSTGRES_ADBC_DRIVER_LIBRARY")
-    library = Path(filename).resolve().parent / "libadbc_driver_postgresql.so"
-    if not library.is_file() or library.resolve().parent != library.parent:
-        raise ExecutionError("POSTGRES_ADBC_DRIVER_LIBRARY")
-    return manager, pa, streams.AdbcRecordBatchReader, library
 
 
 def connect(owner):

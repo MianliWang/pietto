@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import importlib
-import importlib.util
-import importlib.metadata
 import math
 import os
 import threading
@@ -28,54 +25,10 @@ from pietto._project.project_execution_source import (
     verify_requirement,
 )
 from pietto._project.project_verification_scope import entry
+from pietto._extras import ExecutionError
+from pietto._extras import pinned_modules as pinned_modules
 
 __all__: tuple[str, ...] = ()
-
-
-class ExecutionError(ValueError):
-    pass
-
-
-def pinned_modules(pins, version_error, *, required_origins=()):
-    """Import one selected route's own pinned (distribution, version, module or
-    None) drivers, without I/O and never another route's. Every distribution is
-    checked before any import: an absent one, or an absent module, is
-    EXECUTION_DEPENDENCY_MISSING and another installed version is the route's own
-    version refusal; any other import failure (a broken transitive dependency or
-    native library) propagates unchanged. An imported module whose file is not
-    recorded by exactly the pinned distribution and version (a shadowing copy
-    on PYTHONPATH or in the working directory) is the version refusal too, so
-    no access value ever reaches it. `required_origins` performs the same check
-    before any import for a module that must be loaded by another pinned module."""
-    from pietto._project.project_compiled_loading import owner_versions
-
-    for distribution, version, _module in pins:
-        try:
-            installed = importlib.metadata.version(distribution)
-        except importlib.metadata.PackageNotFoundError:
-            raise ExecutionError("EXECUTION_DEPENDENCY_MISSING") from None
-        if installed != version:
-            raise ExecutionError(version_error)
-    for distribution, version, module in required_origins:
-        found = importlib.util.find_spec(module)
-        if found is None or type(found.origin) is not str:
-            raise ExecutionError("EXECUTION_DEPENDENCY_MISSING")
-        if owner_versions(distribution, found.origin) != {version}:
-            raise ExecutionError(version_error)
-    modules = []
-    for distribution, version, module in pins:
-        if module is None:
-            continue
-        try:
-            imported = importlib.import_module(module)
-        except ModuleNotFoundError as error:
-            if error.name is None or not (module + ".").startswith(error.name + "."):
-                raise
-            raise ExecutionError("EXECUTION_DEPENDENCY_MISSING") from error
-        if owner_versions(distribution, imported) != {version}:
-            raise ExecutionError(version_error)
-        modules.append(imported)
-    return modules
 
 
 # Process-wide inputs that set the TLS policy or record session keys. The

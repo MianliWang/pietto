@@ -11,7 +11,7 @@ import _pietto_execution_api as api
 import pietto.execution as execution
 from pietto._project import project_execution as ex
 from pietto._project import project_public_execution as composition
-from pietto.execution import _errors as errors
+from pietto.execution import _failures as errors
 from pietto.execution import _handle
 from _pietto_cli_python_route import on_python, python_route
 

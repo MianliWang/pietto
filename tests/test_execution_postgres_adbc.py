@@ -655,7 +655,7 @@ def test_explicit_tls_files_cannot_fall_back_to_user_home(
     from types import SimpleNamespace
     from urllib.parse import urlparse, parse_qs
     from pathlib import Path
-    from pietto._project import project_compiled_loading as loading
+    from pietto import _extras as extras
     from pietto._project import project_execution_postgres_adbc_native as native
     import importlib
     import importlib.metadata
@@ -692,7 +692,7 @@ def test_explicit_tls_files_cannot_fall_back_to_user_home(
     # CONTROLLED as in the S18 decision table: each fake module counts as
     # recorded by its own pinned distribution for the shared owner check.
     monkeypatch.setattr(
-        loading,
+        extras,
         "owner_versions",
         lambda distribution, module: frozenset({version(distribution)}),
     )

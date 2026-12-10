@@ -105,11 +105,11 @@ def test_artifact_law_accepts_exact_declarations_and_rejects_coordinated_damage(
 IDENTITY_CHILD = """import sys
 sys.path.insert(0, sys.argv[1])
 from pietto._project.project_compiled_loading import semantic_build_identity
-from pietto.execution import _errors
+from pietto.execution import _failures
 try:
     print(semantic_build_identity())
 except Exception as error:
-    refusal = _errors.request_failure(error)
+    refusal = _failures.request_failure(error)
     print(refusal.code, refusal.detail)
 """
 

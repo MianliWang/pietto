@@ -11,12 +11,8 @@ from pietto._project import project_job_sink as private_sink
 from pietto._project import project_job_store as store
 from pietto._project import project_job_workspace as private_workspace
 from pietto._project import project_public_jobs as jobs
-from pietto.execution._errors import (
-    RequestRejected,
-    failure,
-    sink_failure,
-    workspace_failure,
-)
+from pietto.execution._errors import RequestRejected, failure
+from pietto.execution._failures import sink_failure, workspace_failure
 from pietto.execution._query import CompiledQuery
 from pietto.execution._saved import _checked_request, _collection_entry, _native_saved
 from pietto.execution._workspace import WorkspaceRef, _native, _reply, operation_result
