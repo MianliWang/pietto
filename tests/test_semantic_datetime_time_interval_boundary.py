@@ -167,7 +167,7 @@ def _source_with_satisfying(type_name: str) -> str:
 
 def _errors(result: Checked) -> list[tuple[str, str, int]]:
     return [
-        (diagnostic.code, diagnostic.message, diagnostic.location.line)
+        (diagnostic.code, diagnostic.message, diagnostic.located.line)
         for diagnostic in result.diagnostics
         if diagnostic.severity == "error"
     ]

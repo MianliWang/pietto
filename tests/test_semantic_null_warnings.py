@@ -81,6 +81,7 @@ def _located(source: str, diagnostics: tuple[Diagnostic, ...]) -> list[tuple]:
     for item in diagnostics:
         location = item.location
         assert location.end_line == location.line
+        assert location.line is not None and location.column is not None
         assert location.end_column is not None
         text = lines[location.line - 1][location.column - 1 : location.end_column - 1]
         found.append((item.code, item.severity, text, item.message))

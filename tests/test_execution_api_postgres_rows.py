@@ -530,9 +530,7 @@ def test_no_other_psycopg_implementation_receives_the_connection(
     arrow = importlib.util.find_spec("pyarrow") is not None
     # Nothing answers on the sentinel's port.
     assert outcome == (
-        ["PIE-R2004", None]
-        if arrow
-        else ["PIE-R2001", "EXECUTION_DEPENDENCY_MISSING"]
+        ["PIE-R2004", None] if arrow else ["PIE-R2001", "EXECUTION_DEPENDENCY_MISSING"]
     )
     imported = scenario == "imported"
     assert found == (selected if imported else None)

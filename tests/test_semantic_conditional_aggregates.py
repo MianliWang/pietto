@@ -47,8 +47,8 @@ def _rows(
         (
             item.code,
             item.severity,
-            item.location.line,
-            item.location.column,
+            item.located.line,
+            item.located.column,
             item.message,
             item.suggestion,
         )
@@ -421,7 +421,7 @@ def test_a_generator_needs_the_field_types_of_its_input() -> None:
     )
     errors = [item for item in parsed.diagnostics if item.severity == "error"]
 
-    assert [(item.code, item.location.line, item.message) for item in errors] == [
+    assert [(item.code, item.located.line, item.message) for item in errors] == [
         (
             "PIE-S2334",
             5,
@@ -488,7 +488,7 @@ def test_a_let_named_group_keeps_its_meaning_and_is_refused_in_sum() -> None:
     ]
 
 
-def _schema_field(result: Checked, relation: str, name: str) -> tuple[str, str]:
+def _schema_field(result: Checked, relation: str, name: str) -> tuple[str | None, str]:
     return output_types(result.source, relation)[name]
 
 
@@ -936,7 +936,7 @@ def test_a_def_named_any_or_all_is_refused_with_a_rename(
     )
 
     assert [
-        (item.code, item.location.line, item.message, item.suggestion)
+        (item.code, item.located.line, item.message, item.suggestion)
         for item in result.diagnostics
     ] == [
         (
@@ -1039,7 +1039,7 @@ def test_count_of_a_bool_field_warns_that_false_counts_too() -> None:
 
     first = PREFIX.count("\n") + 6
     assert [
-        (item.code, item.severity, item.location.line - first, item.message)
+        (item.code, item.severity, item.located.line - first, item.message)
         for item in result.diagnostics
     ] == [
         (

@@ -65,7 +65,7 @@ def test_declared_types_have_two_states_and_only_shapeless_fields_stay_unknown()
     # single-file JOIN relation has: it reads the shaped sources through a plain
     # query. The LEFT JOIN's null-extension of a bare field is public as
     # PIE-S2383 (test_semantic_null_warnings).
-    shaped = source[: source.index('source raw = ')] + (
+    shaped = source[: source.index("source raw = ")] + (
         "query listed:\n"
         "    from customers\n"
         "    select:\n"

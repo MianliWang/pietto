@@ -15,8 +15,8 @@ def _errors(source: str) -> list[tuple[str, int, int, str]]:
     return [
         (
             item.code,
-            item.location.line - FIRST + 1,
-            item.location.column,
+            item.located.line - FIRST + 1,
+            item.located.column,
             item.message,
         )
         for item in diagnostics

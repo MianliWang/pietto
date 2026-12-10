@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
+import shutil
+import subprocess
 import sys
 import tomllib
+from importlib.metadata import distribution
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -54,6 +58,42 @@ def test_the_native_argparse_text_was_read_for_this_interpreter() -> None:
     read = {first[:2]: (first, last) for first, last in _native.argparse_versions()}
     first, last = read[sys.version_info[:2]]
     assert first <= tuple(sys.version_info[:3]) <= last
+
+
+@pytest.mark.parametrize("minor", ["3.13", "3.14", "3.15"])
+def test_every_parser_starts_on_each_installable_interpreter(minor: str) -> None:
+    """The wheel installs on CPython 3.13 and later (support matrix), so every
+    parser prints its help there; 0.2.3's crashed at start on 3.15, whose
+    ``HelpFormatter`` no longer takes ``color``."""
+
+    python = shutil.which(f"python{minor}")
+    if python is None:
+        pytest.skip(f"python{minor} is not on PATH")
+    # The child sees its own standard library, this package (the extension is
+    # abi3) and the metadata that --version reads, nothing else.
+    paths = [
+        str(Path(pietto.__file__).parents[1]),
+        str(distribution("pietto").locate_file("")),
+    ]
+    code = f"import sys; sys.path += {paths!r}; from pietto.cli import main; sys.exit(main())"
+    child = [python, "-I", "-S", "-c", code]
+
+    def run(*arguments: str) -> str:
+        result = subprocess.run(
+            [*child, *arguments],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert (result.returncode, result.stderr) == (0, ""), arguments
+        return result.stdout
+
+    assert run("--version").startswith("pietto ")
+    commands = re.search(r"\{(.+?)\}", run("--help"))
+    assert commands is not None
+    for command in commands[1].split(","):
+        assert run(command, "--help").startswith(f"usage: pietto {command} ")
 
 
 def test_public_cli_main_help_and_version_are_available(

@@ -575,7 +575,7 @@ def _position(source: str, text: str) -> tuple[int, int]:
     return full.count("\n", 0, index) + 1, index - full.rfind("\n", 0, index)
 
 
-def _errors(semantic: Analysis) -> list[tuple[str, int, int, str]]:
+def _errors(semantic: Analysis) -> list[tuple[str, int | None, int | None, str]]:
     return [
         (d.code, d.location.line, d.location.column, d.message)
         for d in semantic.diagnostics

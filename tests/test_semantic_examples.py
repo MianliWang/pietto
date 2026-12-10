@@ -33,8 +33,8 @@ def test_committed_example_parses_and_analyzes_with_only_its_expected_warnings(
         (
             diagnostic.code,
             diagnostic.severity,
-            diagnostic.location.line,
-            diagnostic.location.column,
+            diagnostic.located.line,
+            diagnostic.located.column,
             diagnostic.message,
         )
         for diagnostic in diagnostics
@@ -60,7 +60,7 @@ def _format_diagnostics(
     details = "\n".join(
         (
             f"{diagnostic.severity} {diagnostic.code} "
-            f"{diagnostic.location.line}:{diagnostic.location.column} "
+            f"{diagnostic.located.line}:{diagnostic.located.column} "
             f"{diagnostic.message}"
         )
         for diagnostic in diagnostics

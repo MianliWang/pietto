@@ -18,10 +18,7 @@ from _pietto_repo_facts import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HELPER = REPO_ROOT / "tests/_pietto_repo_facts.py"
 MIGRATED_OWNER_PATHS = tuple(
-    REPO_ROOT / path
-    for path in (
-        "tests/test_repo_test_layout.py",
-    )
+    REPO_ROOT / path for path in ("tests/test_repo_test_layout.py",)
 )
 
 
@@ -84,12 +81,7 @@ def _assign_only_call_facts(
 def test_shared_facts_match_legacy_text_ast_import_and_identifier_acquisition() -> None:
     corpus = (
         *sorted((REPO_ROOT / "src/pietto").rglob("*.py")),
-        *(
-            REPO_ROOT / path
-            for path in (
-                "tests/test_repo_test_layout.py",
-            )
-        ),
+        *(REPO_ROOT / path for path in ("tests/test_repo_test_layout.py",)),
     )
     for path in corpus:
         shared = REPOSITORY_FACTS.python(path)

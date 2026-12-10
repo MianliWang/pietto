@@ -711,6 +711,16 @@ reproducer = "tests/test_execution_api_verified_export.py::test_a_verified_expor
 reason = "pietto.execution.VerifiedExport's object. Python's class is a frozen dataclass with slots over eight private fields; the native one is the extension's class, which pietto.execution gives the Python class's doc, signature and dataclass fields before an export is first returned or the name is read, with no such attributes. The rows an export delivers are the same. repr: Python's field repr (the private workspace, the acceptance with its wall-clock time, the snapshot reader with its address), natively the default <pietto.execution._verified_export.VerifiedExport object at 0x...>. dataclasses.fields: the same eight names. dataclasses.replace: a new export in Python; asdict and astuple: TypeError, cannot pickle 'sqlite3.Connection' object; natively all three raise AttributeError, 'VerifiedExport' object has no attribute '_workspace'. VerifiedExport(a, b, c) constructs an object in Python and raises TypeError natively, cannot create 'VerifiedExport' instances. No page documents these. No pack cell."
 
 [[row]]
+id = "RG-SW-15"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "owner", record = "PL.148 (SW-15); lead 2026-12-07T13:10Z" }
+reproducer = "rust/crates/pietto-jobs/src/_project/project_job_workspace.rs::only_linux_x86_64_has_a_qualified_sqlite_build"
+reason = "Job storage on Linux aarch64. 0.2.3's job store runs over the interpreter's sqlite3 and accepts a qualified ext4 there (l3rehearsal's round-3 check, rust-platforms.yml job sw15, on a loop-mounted ext4); the wheel's own SQLite build is qualified only on Linux x86-64, so on Linux aarch64 create_workspace refuses with PIE-R1009 WORKSPACE_PROFILE_SQLITE. Native refuses where pure accepts (it fails closed); docs/release-notes.d/90-l05-known-differences.md states it. No pack cell."
+
+[[row]]
 id = "RG-SW-23"
 category = "KNOWN_DIFFERENCE"
 between = "anchor~current"

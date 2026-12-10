@@ -266,7 +266,7 @@ def test_unread_let_keeps_independent_aggregate_type_errors(grouped: bool) -> No
     # Inside an expression argument `k` is read as its value (PL.48 (1)), as
     # `x + 1` written in place is: before, each read was PIE-S2102 too.
     assert [
-        (d.code, d.message, d.location.line, d.location.column)
+        (d.code, d.message, d.located.line, d.located.column)
         for d in result.diagnostics
         if d.severity == "error"
     ] == [
@@ -453,8 +453,8 @@ def test_aggregate_over_a_source_without_a_shape_checks_its_argument_form(
         (
             diagnostic.code,
             diagnostic.message,
-            diagnostic.location.line,
-            diagnostic.location.column,
+            diagnostic.located.line,
+            diagnostic.located.column,
         )
         for diagnostic in result.diagnostics
         if diagnostic.severity == "error"
@@ -568,8 +568,8 @@ def test_an_extra_none_argument_is_a_wrong_aggregate_arity(
         (
             diagnostic.code,
             diagnostic.message,
-            diagnostic.location.line,
-            diagnostic.location.column,
+            diagnostic.located.line,
+            diagnostic.located.column,
         )
         for diagnostic in diagnostics
     ] == [
@@ -623,8 +623,8 @@ def test_aggregate_over_a_source_without_a_shape_keeps_an_argument_error() -> No
         (
             diagnostic.code,
             diagnostic.message,
-            diagnostic.location.line,
-            diagnostic.location.column,
+            diagnostic.located.line,
+            diagnostic.located.column,
         )
         for diagnostic in result.diagnostics
         if diagnostic.severity == "error"
@@ -828,7 +828,7 @@ def test_aggregate_let_argument_expands_each_shared_let_value_once(
         "(first at let binding a16)",
     }
     assert [
-        (item.code, item.location.line, item.location.column, item.message)
+        (item.code, item.located.line, item.located.column, item.message)
         for item in result.diagnostics
     ] == [(code, 52, 13, messages[code]) for code in codes]
 

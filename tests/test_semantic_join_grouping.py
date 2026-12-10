@@ -13,7 +13,7 @@ from _pietto_cli_public import emit_sql, project, run
 from _pietto_semantic_check import check
 
 
-PROJECT_SOURCE = """shape AccountRow:
+PROJECT_SOURCE: str = """shape AccountRow:
     id: Int
     dimension_id: Int
     metric: Int

@@ -125,6 +125,7 @@ def test_limit_diagnostic_span_covers_only_complete_operand() -> None:
     source = POSTGRES_PREFIX + _relation_source("", "missing(unknown)")
     diagnostic = next(item for item in diagnostics(source) if item.code == "PIE-S2307")
     line, column, end_line, end_column = diagnostic.location
+    assert line is not None and column is not None and end_column is not None
 
     assert (line, column, end_line) == (8, 11, 8)
     assert source.splitlines()[line - 1][column - 1 : end_column - 1] == (

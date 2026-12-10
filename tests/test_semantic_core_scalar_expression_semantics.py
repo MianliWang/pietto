@@ -273,9 +273,7 @@ def test_null_arithmetic_has_the_type_of_its_known_operand() -> None:
         "        w = None % f1\n"
     )
 
-    assert [
-        (d.code, d.location.line, d.location.column, d.message) for d in refused
-    ] == [
+    assert [(d.code, d.located.line, d.located.column, d.message) for d in refused] == [
         ("PIE-S2202", 9, 11, "Expected Bool expression in where clause"),
         (
             "PIE-S2104",
@@ -428,7 +426,7 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
         "        i = coalesce(d, None + n, fl)\n"
         "        j = d in (fl, None + n)\n"
     )
-    assert [(d.code, d.location.line, d.message) for d in refused] == [
+    assert [(d.code, d.located.line, d.message) for d in refused] == [
         ("PIE-S2202", 15, "Expected Bool expression in where clause"),
         (
             "PIE-S2104",
@@ -1156,7 +1154,7 @@ def test_decimal_quotient_let_chains_check_as_their_int_twins() -> None:
             f"{lets}{use}    select:\n"
             "        id\n"
         )
-        return [(item.code, item.location.line) for item in check(source)]
+        return [(item.code, item.located.line) for item in check(source)]
 
     # The Int twin warns once that its quotient truncates (PIE-S2106).
     assert lines("a / 2", "q{0} + 1", 1000, "") == []

@@ -58,8 +58,8 @@ def _rows(result: Checked) -> list[tuple[str, int, int | None, str, str | None]]
     return [
         (
             item.code,
-            item.location.line,
-            item.location.column,
+            item.located.line,
+            item.located.column,
             item.message,
             item.suggestion,
         )
@@ -67,7 +67,7 @@ def _rows(result: Checked) -> list[tuple[str, int, int | None, str, str | None]]
     ]
 
 
-def _output(result: Checked, name: str = "v") -> tuple[str, str]:
+def _output(result: Checked, name: str = "v") -> tuple[str | None, str]:
     return output_types(result.source, "q")[name]
 
 

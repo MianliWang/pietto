@@ -69,8 +69,8 @@ def test_mixed_window_families_keep_every_range_warning_in_source_order() -> Non
 
     warnings = [item for item in result if item.code == "PIE-S2385"]
     assert len(warnings) == 3
-    assert [(item.location.line, item.location.column) for item in warnings] == sorted(
-        (item.location.line, item.location.column) for item in warnings
+    assert [(item.located.line, item.located.column) for item in warnings] == sorted(
+        (item.located.line, item.located.column) for item in warnings
     )
 
 
@@ -186,7 +186,7 @@ def test_full_join_warns_for_each_conjunct_postgresql_cannot_join_on(
     )
 
     assert [
-        (item.code, item.location.line, item.location.column, item.message)
+        (item.code, item.located.line, item.located.column, item.message)
         for item in result
     ] == [("PIE-S2385", 10, column, _message(detail)) for column, detail in expected]
 
@@ -217,7 +217,7 @@ def test_full_join_after_a_pending_any_filter_warns(
     line = source.splitlines().index("    full join other on rows.id == other.id") + 1
 
     assert [
-        (item.code, item.location.line, item.location.column, item.message)
+        (item.code, item.located.line, item.located.column, item.message)
         for item in _analyze(source)
     ] == (
         [
@@ -249,7 +249,7 @@ def test_full_join_reads_a_relationship_call_as_its_body() -> None:
     )
 
     assert [
-        (item.code, item.location.line, item.location.column, item.message)
+        (item.code, item.located.line, item.located.column, item.message)
         for item in _analyze(source)
     ] == [("PIE-S2385", 17, 24, _message(_FULL_FORM))]
 
@@ -389,7 +389,7 @@ def test_expressions_postgresql_cannot_type_warn(
         source = _NULLS.replace("postgres.", f"{dialect}.") + f"        {item}\n"
 
         assert [
-            (found.code, found.location.line, found.location.column, found.message)
+            (found.code, found.located.line, found.located.column, found.message)
             for found in _analyze(source)
         ] == (
             [("PIE-S2385", 11, column, _message(detail))]
@@ -405,7 +405,7 @@ def test_null_conditions_warn_where_they_filter() -> None:
     )
 
     assert [
-        (item.code, item.location.line, item.location.column, item.message)
+        (item.code, item.located.line, item.located.column, item.message)
         for item in result
     ] == [
         (
@@ -474,7 +474,7 @@ def test_qualify_reads_of_null_values_warn_where_postgresql_refuses(
         result = checked(source)
 
         assert [
-            (found.code, found.location.line, found.location.column, found.message)
+            (found.code, found.located.line, found.located.column, found.message)
             for found in result.diagnostics
         ] == (
             [("PIE-S2385", *location, _message(detail))]
@@ -512,7 +512,7 @@ def test_a_cte_that_would_hide_a_table_read_warns(table: str, warned: bool) -> N
     )
 
     assert [
-        (item.code, item.location.line, item.location.column, item.message)
+        (item.code, item.located.line, item.located.column, item.message)
         for item in _analyze(source)
     ] == (
         [
@@ -543,7 +543,7 @@ def test_a_relation_with_an_error_gets_no_cte_warning() -> None:
     )
 
     assert [
-        (item.code, item.location.line, item.location.column, item.message)
+        (item.code, item.located.line, item.located.column, item.message)
         for item in _analyze(source)
     ] == [("PIE-S2102", 13, 13, "Unknown field: nosuch")]
 
@@ -571,7 +571,7 @@ def test_a_count_of_a_shape_typed_field_warns(call: str, warned: bool) -> None:
         )
         result = checked(source)
         assert [
-            (item.code, item.location.line, item.location.column, item.message)
+            (item.code, item.located.line, item.located.column, item.message)
             for item in result.diagnostics
         ] == (
             [

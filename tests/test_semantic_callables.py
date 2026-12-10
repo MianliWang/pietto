@@ -108,7 +108,7 @@ def test_multiple_callable_diagnostics_follow_source_order() -> None:
     )
 
     assert [
-        (diagnostic.location.line, diagnostic.code, diagnostic.message)
+        (diagnostic.located.line, diagnostic.code, diagnostic.message)
         for diagnostic in result.diagnostics
     ] == [
         (1, "PIE-S2401", "Constraint first must return Bool"),
@@ -153,7 +153,7 @@ def test_a_call_of_a_constraint_or_derive_says_it_cannot_be_called(
     )
 
     assert [
-        (d.code, d.location.line, d.location.column, d.message)
+        (d.code, d.located.line, d.located.column, d.message)
         for d in result.diagnostics
     ] == [
         (

@@ -149,7 +149,7 @@ def _imports(name: str) -> set[str]:
         elif isinstance(node, ast.ImportFrom):
             base = package.split(".")[: len(package.split(".")) - node.level + 1]
             module = ".".join(base + [node.module or ""]).strip(".")
-            module = node.module if not node.level else module
+            module = (node.module or "") if not node.level else module
             targets = [module] + [module + "." + alias.name for alias in node.names]
         else:
             continue

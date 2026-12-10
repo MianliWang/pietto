@@ -228,6 +228,8 @@ def test_main_raises_what_its_caller_stdout_raises(
         pass
 
     class Raising(io.RawIOBase):
+        name = "raising"
+
         def __init__(self, error: BaseException) -> None:
             self.error = error
 

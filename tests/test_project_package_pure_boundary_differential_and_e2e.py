@@ -43,7 +43,7 @@ def test_the_package_exports_no_project_or_package_internals() -> None:
         if not name.startswith("__") and not isinstance(value, types.ModuleType)
     }
     assert exported == set()
-    assert not hasattr(pietto.sql, "ProjectModuleExport")
+    assert not hasattr(importlib.import_module("pietto.sql"), "ProjectModuleExport")
 
 
 def test_importing_the_package_opens_no_socket_and_starts_no_process(

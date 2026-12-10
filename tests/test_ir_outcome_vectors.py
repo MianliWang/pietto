@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -20,7 +21,7 @@ VECTORS = Path(__file__).resolve().parent / "fixtures" / "ir" / "outcome_vectors
 TOML = 'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
 
 
-def _vectors() -> list[dict[str, object]]:
+def _vectors() -> list[dict[str, Any]]:
     with VECTORS.open(encoding="utf-8") as handle:
         return [json.loads(line) for line in handle]
 
@@ -29,7 +30,7 @@ def _vectors() -> list[dict[str, object]]:
     "vector", [pytest.param(v, id=v["sha256"][:16]) for v in _vectors()]
 )
 def test_cli_outcomes_equal_the_reference_release(
-    vector: dict[str, object],
+    vector: dict[str, Any],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

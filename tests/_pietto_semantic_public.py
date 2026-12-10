@@ -31,6 +31,13 @@ class Diagnostic(NamedTuple):
     location: Location | None
     suggestion: str | None
 
+    @property
+    def located(self) -> Location:
+        """The location, for a test whose diagnostics all have one."""
+
+        assert self.location is not None, self
+        return self.location
+
 
 def run(
     command: str, source: str, *flags: str, name: str = "main.pietto"

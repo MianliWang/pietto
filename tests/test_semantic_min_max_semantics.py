@@ -395,7 +395,9 @@ def test_single_file_grouped_window_input_reads_min_max_of_a_let_name_as_its_sch
     place of the `w0` PIE-S2102; then the numeric and `Date` ones refused
     too."""
 
-    def diagnostics(let_clause: str, argument: str) -> list[tuple[str, int, int, str]]:
+    def diagnostics(
+        let_clause: str, argument: str
+    ) -> list[tuple[str, int | None, int | None, str]]:
         result = analysis(
             SOURCE_PREFIX + "table t1:\n"
             "    from orders\n"

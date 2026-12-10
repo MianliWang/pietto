@@ -529,8 +529,8 @@ def test_aggregate_alias_arguments_keep_their_base_type_boundaries() -> None:
         (
             diagnostic.code,
             diagnostic.message,
-            diagnostic.location.line,
-            diagnostic.location.column,
+            diagnostic.located.line,
+            diagnostic.located.column,
         )
         for diagnostic in diagnostics
     ] == [

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -508,11 +508,11 @@ def _write_source(tmp_path: Path, filename: str, relation_source: str) -> Path:
     return path
 
 
-def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
+def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
     captured = capsys.readouterr()
     assert captured.err == ""
     assert captured.out.endswith("\n")
-    return cast(dict[str, object], json.loads(captured.out))
+    return cast(dict[str, Any], json.loads(captured.out))
 
 
 _GROUPED_LET = """shape Order:
