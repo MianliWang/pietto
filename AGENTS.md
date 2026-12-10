@@ -13,6 +13,11 @@ Its compile-time optimizer chooses only among SQL forms proven equivalent to
 the authored query, from explicit compiler inputs such as a statistics
 snapshot; it never connects to, observes, hints or executes a database.
 
+The implementation is the Rust workspace under `rust/`. The Python package in
+`src/pietto` is thin glue over the extension module `pietto._native`, and
+maturin builds both into one native wheel per platform for CPython 3.13 and
+later.
+
 Communicate with users in Chinese by default. Keep code, identifiers, paths,
 commands, diagnostics, and commit messages in English.
 
@@ -25,22 +30,64 @@ commands, diagnostics, and commit messages in English.
 - Preserve parser/AST source locations, semantic identity, complete collections,
   source and authority ordering, multiplicity, and availability. Do not choose
   arbitrary winners for collisions, omissions, grafts, or cycles.
-- Preserve public CLI/JSON shapes, diagnostic codes and the locked orders, stable SQL
-  output, and, until `0.3.0`, the public PostgreSQL emitter, unless explicitly
-  authorized. Until the first stable release no release owes compatibility with
-  an earlier one (PL.150): `0.2.3` is a regression oracle, not a contract, and a
-  difference from it is a defect only where the answer is wrong, crashes, grows
-  without bound, weakens a trust or security check or accepts invalid input;
-  record any other difference in the release notes and, on a conformance
-  corpus cell, in a register row that the lead approves. PL.150 opens no new
-  feature or spelling, which still needs its own authority, and product
-  semantics stay USER_DECISION_REQUIRED.
+- Preserve public CLI/JSON shapes, diagnostic codes and the locked orders, and
+  stable SQL output, unless explicitly authorized. Until the first stable
+  release no release owes compatibility with an earlier one (PL.150): `0.2.3`
+  is a regression oracle, not a contract, and a difference from it is a
+  defect only where the answer is wrong, crashes, grows without bound,
+  weakens a trust or security check or accepts invalid input; record any
+  other difference in the release notes and, on a conformance corpus cell, in
+  a register row that the lead approves. PL.150 opens no new feature or
+  spelling, which still needs its own authority, and product semantics stay
+  USER_DECISION_REQUIRED.
 - Treat trusted opened bytes, package/dependency identity, generated artifacts,
   and pinned external actions as trust boundaries. Git detects ordinary edits;
   add a digest only when a real cross-boundary consumer needs content identity.
+- A route's optional dependencies are the exact pins of its extra, and extras
+  exist only in `pyproject.toml` and the lock. Before its first I/O the route
+  checks them as the
+  [optional dependency plane](docs/architecture/layering-and-coupling-laws-v1.md#optional-dependency-plane)
+  states, or refuses with its dependency code. The compiler, CLI, workspace
+  metadata, saved replay, publication and collection need no extra.
+- Claim support only as far as the
+  [support matrix](docs/spec/support-matrix-v1.md) qualifies it by a receipt;
+  a platform whose wheel CI builds and smokes, but which has no receipt, is
+  installable and unverified.
 - Pietto's own crates forbid `unsafe` except at reviewed FFI sites; third-party
   `unsafe` and bundled C/C++ fall under the crate policy, and no document
   claims "100% safe Rust".
+
+## Rust workspace and Python glue
+
+- Put product logic in a crate. Keep the crate roles, exact registry pins and
+  the other rules that `scripts/crate_graph.py` checks: only `pietto-native`
+  reaches PyO3, and no test-only `forge-*` feature or dev-only crate reaches
+  the wheel.
+- `src/pietto` is glue only: the public Python names, the CLI entry, the
+  documentation surface of the native classes, and `pietto._extras`, which
+  runs each route's pinned-dependency checks in the interpreter. Glue imports
+  the standard library and `pietto._native`; PyArrow and a route's pinned
+  driver modules load only through `_extras`'s checks or `pietto.interop`'s
+  data path. A checkout without the built extension fails closed at import.
+  The wheel's RECORD lists no `.py` file outside the glue,
+  `pietto._native.code_identity()` answers, and every public entry resolves
+  into `pietto._native`.
+- maturin is the build back end. A release publishes exactly four
+  `cp313-abi3` wheels, for the platforms of the
+  [support matrix](docs/spec/support-matrix-v1.md#interpreters-and-platforms),
+  with their `SHA256SUMS` and no sdist; changing that set is a public
+  compatibility decision.
+- `grammar/Pietto.g4` stays the parser authority: change `.g4` first, then
+  the hand-written Rust parser in `pietto-syntax`. The Python parser that
+  ANTLR generates into `tools/parser_oracle/` is used only in development and
+  CI, ships in no package, and is the oracle that checks the two agree.
+- Do not edit generated files by hand, among them `tools/parser_oracle/`, the
+  Rust parser tables `rust/crates/pietto-diag/src/generated/pietto_parser.rs`,
+  `grammar/vocabulary.json` with its packaged copy `src/pietto/vocabulary.json`,
+  and `LICENSES/Rust-crates.txt` from `scripts/gen_native_notices.py`.
+  Change their input, then run the documented generation and its
+  reproducibility check. A file whose comment says its generator retired is
+  kept by hand together with the code it mirrors.
 
 ## Working rules
 
@@ -49,6 +96,11 @@ commands, diagnostics, and commit messages in English.
 - Keep production behavior, parser/AST, semantics, IR, SQL, diagnostics, CLI,
   JSON, package behavior, and generated reproducibility covered by current
   behavior tests. Do not retain historical repository-shape snapshots.
+- Python tests run against the installed wheel, but for a test of a checkout
+  without the extension, and test behavior through Pietto's public names and
+  commands, or through `pietto._native` and the glue where a check needs them;
+  test in its crate any behavior that none of them reaches. Rust tests live
+  in their crates, and the conformance corpus in `tests/conformance/`.
 - Reuse compatible test acquisition through existing owners. Complete the
   [phase-end acquisition review](docs/development.md#phase-end-acquisition-consolidation)
   before the final audit-only boundary; retain justified fresh witnesses.
@@ -61,29 +113,30 @@ commands, diagnostics, and commit messages in English.
   harness). Never add phase-, slice- or interlude-named test files,
   route-lock or completion-audit tests, changed-path or count locks, or
   per-slice version or prose pins. New shared helpers are flat
-  `tests/_pietto_<area>_*.py`, and tests do not import test modules; the
-  Phase72 whole-tree pass left no phase-named helper or test-to-test import.
-  Rust tests live in their crates, and the conformance corpus in
-  `tests/conformance/`.
-- Do not edit generated parser files by hand. Change the grammar and run the
-  documented generation and reproducibility checks. For the hand-written Rust
-  parser, `grammar/Pietto.g4` stays the authority: change `.g4` first, then
-  the parser; the generated oracle, used only in development and CI, checks
-  that they agree.
-- Use focused tests and Ruff while implementing. Before a normal Gate 2 seal,
-  run the authoritative Python 3.13 validation exactly once, each part on a
-  runner whose environment record qualifies for the domains that part executes
-  ([validation runner acceptance](docs/development.md#validation-runner-acceptance)).
-  Run generated, golden, package, and native checks when their actual input
-  closure changes; the native checks (Rust fmt and clippy, the crate graph and
-  crate policy, the native wheel, the privacy scan) join that one validation
-  whenever `rust/`, the second build entry or the `.py` files the native build
-  hashes change ([native validation](docs/development.md#native-validation)).
-  Current CI may own independent auxiliary checks as specified by the active
+  `tests/_pietto_<area>_*.py`, and tests do not import test modules.
+- Use focused tests, Ruff, `cargo fmt` and `cargo clippy` while implementing.
+  Before a normal Gate 2 seal, run the authoritative Python 3.13 validation
+  exactly once on the candidate's wheel
+  ([native validation](docs/development.md#native-validation)), each part on a
+  runner whose environment
+  record qualifies for the domains that part executes
+  ([validation runner acceptance](docs/development.md#validation-runner-acceptance));
+  a remote part installs that same wheel, bound by its SHA-256.
+- Run generated, golden, and package checks when their actual input closure
+  changes. The other native checks (Rust fmt and clippy, the crate graph and
+  crate policy, the parser oracle and tables, the vendored DuckDB check, the
+  privacy scan and the full-corpus comparison) join that one validation
+  whenever their input closure changes: `rust/`; the build back end and the
+  build configuration that
+  [native validation](docs/development.md#native-validation) lists; the glue
+  `.py` files the build hashes; `grammar/Pietto.g4` and `tools/parser_oracle/`;
+  the checks' own tools; and the divergence register.
+- Current CI may own independent auxiliary checks as specified by the active
   dispatch. Publication/Git infrastructure needs a depth-one validation.
-  Natural CI owns final Python 3.12, 3.13 and 3.14 coverage in two workflows:
-  `ci.yml` on each push, and `windows.yml`, its Windows and native 3.13 jobs,
-  each day and on each release commit; no runner report stands in for either.
+- Natural CI owns final Python 3.13 and 3.14 coverage in two workflows, each
+  Python job on a wheel built from the commit: `ci.yml` on each push, and
+  `windows.yml`, with its own Windows wheel, each day and on each release
+  commit; no runner report stands in for either.
 
 ## Decisions and authority
 
@@ -108,8 +161,7 @@ abstraction needs a current caller or invariant.
 - Gate 2: implement the minimum change, run focused checks, review the complete
   finding set, consolidate repairs by root cause, run appropriate final
   validation, and seal the Git tree. Slice dispatches own cumulative repair
-  budgets. Closed Phase68 S01–S20, C01, post-Phase68 performance interlude and
-  parallelism interlude counts stay closed. Diagnosed in-scope repairs and
+  budgets. Diagnosed in-scope repairs and
   qualified mechanical reader-reserve updates proceed under the active dispatch.
 - Gate 3: rebind the baseline, stage exactly the sealed tree, make one ordinary
   commit, fast-forward push, and require natural exact-head CI. A failed head
@@ -124,9 +176,7 @@ abstraction needs a current caller or invariant.
   one natural CI. Output of the Rust sandbox enters `main` only through Gate 2
   and natural CI.
 - Each slice writes its release notes as a fragment in `docs/release-notes.d/`;
-  the release commit assembles the fragments and deletes them. A `0.2.x`
-  release commit assembles only `0.2.x` fragments; native-only ones wait in
-  `docs/release-notes.d/native/` for `0.3.0`.
+  the release commit assembles the fragments and deletes them.
 - A batch audit is one round focused on cross-slice issues; a second round
   runs only after a medium or worse finding. Each slice keeps its independent
   verification.
@@ -140,6 +190,21 @@ abstraction needs a current caller or invariant.
 Default records are a concise decision note when needed, Gate 2 baseline/tree/
 validation facts, and Git plus natural CI for Gate 3. Mechanical counts,
 paths, formatting, and ordinary hashes do not require new authority.
+
+## Releases
+
+- Every release is a `0.2.x` until the work of Phases 84–89 has shipped;
+  `0.3.0` is the release after it (PL.152).
+- A release's approval names its scope, bytes and channel, and its version
+  follows the owner's numbering rule; a change the owner did not make to any
+  of them goes back to the owner (PL.154 (1)).
+- A release needs natural CI (`ci.yml` and `windows.yml`) and
+  `rust-release.yml` (which runs each day and, by `workflow_dispatch`, on the
+  release commit) green on its release commit; no runner report stands in for
+  any of them. The released Linux x86-64 wheel must equal Gate 2's wheel in
+  its members and each member's contents, and the lead's two local rebuilds by
+  `scripts/rebuild_release_wheel.py`, in the same image digest, must equal
+  CI's byte for byte.
 
 ## Git and runtime safety
 
@@ -173,12 +238,13 @@ paths, formatting, and ordinary hashes do not require new authority.
   trusted loading, and identity.
 - [Capabilities](docs/capabilities.md): a hand-kept snapshot of what `check`
   and `emit-sql` do for each feature family by mode and target; not authority.
-- [Development](docs/development.md): validation, generated artifacts, and
-  Lean Gate v3.
+- [Development](docs/development.md): validation, native validation, the
+  release recipe, generated artifacts, and Lean Gate v3.
 - [Roadmap](docs/roadmap.md): authorized future work.
 - [Status](docs/status.md): current lifecycle state; live Git and CI are the
   publication authority.
-- Current public contracts, from the freeze release `0.2.3`:
+- Current public contracts, set by the freeze release `0.2.3` and read under
+  the policy's [Before the first stable release](docs/spec/compatibility-policy-v1.md#before-the-first-stable-release):
   [CLI JSON v1](docs/spec/cli-json-v1.md),
   [diagnostics](docs/spec/diagnostics.md), [project JSON v2](docs/spec/project-cli-json-v2.md),
   [semantic metadata artifact v1](docs/spec/semantic-metadata-artifact-v1.md),
