@@ -447,7 +447,9 @@ fingerprint holds, and it builds with a fixed `SOURCE_DATE_EPOCH`, since cc's
 build scripts rerun when that changes. The other platforms' comparisons hold
 each exec cell of the `sqlite_file` route, which admits Linux x86-64 only, to
 the route's refusal there (`PIE-R2002` `SQLITE_BUILD`) instead of to the Linux
-outcome, and compare its other parts.
+outcome, and compare its other parts but SQLite's own companion files
+(`-journal`, `-wal`, `-shm`) of its databases that only the Linux run changed,
+since the refusal opens no file.
 
 Each Gate 2 that runs the native checks, and no other, also runs the
 full-corpus comparison on the host, with the Rust stage's sandbox pools

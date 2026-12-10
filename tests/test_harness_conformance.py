@@ -298,8 +298,9 @@ def test_another_platform_is_held_to_the_sqlite_file_route_s_refusal(
     """``sqlite_file`` admits Linux x86-64 only (PL.138 (8)): on another platform
     (``linux~platform``) a session of its calls is held to the route's refusal of each,
     ``PIE-R2002`` ``SQLITE_BUILD``, instead of to the anchor run's exit code and stdout,
-    and every other part still compares. The same bytes where the route is admitted,
-    another exit code, refusal or frame, or another route's session are no refusal."""
+    and of the companion files of its databases that only the anchor run changed; every
+    other part still compares. The same bytes where the route is admitted, another exit
+    code, refusal or frame, or another route's session are no refusal."""
     sqlite = "exec.session::sqlite::sqlite/defence/blob-column::E0"
     other = next(i for i in cells.ids if i.startswith("exec.session::duckdb::"))
     inputs = cells.root / "corpus" / "inputs"
@@ -358,6 +359,44 @@ def test_another_platform_is_held_to_the_sqlite_file_route_s_refusal(
     assert [f.split(": file x")[0] for f in verdict["failures"]] == [
         f"unregistered {sqlite}"
     ]
+    # SQLite's companion files of the session's database give way where only the anchor run
+    # changed them (wal-grouped: Linux's -shm and -wal); a companion the refused side wrote, the
+    # database itself, another database's companion, or a cell not refused still compare.
+    tree = corpus.split_cell(sqlite)[2]
+    db = f"{tree}/orders.db"
+    assert run.companions(cells, sqlite) == {f"{db}-journal", f"{db}-wal", f"{db}-shm"}
+    new = {"bytes": 0, "op": "new", "sha256": nothing["sha256"]}
+    shm = {"bytes": 32768, "op": "new", "sha256": "2" * 64}
+
+    def failures(anchor: dict, files: dict) -> tuple[list[str], list[str]]:
+        current["files"] = files
+        against["cells"][sqlite] = {**linux, "files": anchor}
+        verdict = run.compare_cells(
+            cells, [sqlite], all_ids, register, "py", tmp_path, against=against
+        )
+        found = [
+            f.removeprefix(f"unregistered {sqlite}: ") for f in verdict["failures"]
+        ]
+        return found, verdict.get("refused_by_admission", [])
+
+    assert failures({f"{db}-shm": shm, f"{db}-wal": new}, {}) == ([], [sqlite])
+    assert failures({}, {f"{db}-wal": new}) == (
+        [f"file {db}-wal: None vs new"],
+        [sqlite],
+    )
+    assert failures({f"{db}-shm": shm}, {f"{db}-shm": new}) == (
+        [f"file {db}-shm: digests differ (32768 vs 0 bytes)"],
+        [sqlite],
+    )
+    modified = {**new, "op": "modified"}
+    assert failures(
+        {f"{db}-wal": new, db: modified, f"{tree}/other.db-wal": new}, {}
+    ) == (
+        [f"file {db}: modified vs None; file {tree}/other.db-wal: new vs None"],
+        [sqlite],
+    )
+    current.update(exit=linux["exit"], stdout=linux["stdout"])
+    assert failures({f"{db}-wal": new}, {}) == ([f"file {db}-wal: new vs None"], [])
 
 
 def test_off_linux_the_install_is_compared_with_the_reference_release_there(

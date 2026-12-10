@@ -52,6 +52,8 @@ TIMEOUT = 600
 # code and detail before any file opens, by design (pietto-execution's `qualified_build`,
 # defence 9), so another platform is held to that refusal, not to the anchor run's outcome.
 ADMISSION = ("sqlite_file", "linux-x86_64", "PIE-R2002", "SQLITE_BUILD")
+# SQLite's own companion files of a database, which it may make beside the file it opens.
+COMPANIONS = ("-journal", "-wal", "-shm")
 # exec-render-1's frame names carry the call's number.
 EXEC_FRAME = re.compile(rb"([a-z0-9.]+) (0|[1-9][0-9]*)\n")
 TRANSCRIPT = "transcript.jsonl"
@@ -433,6 +435,24 @@ def refused_by_admission(
     )
 
 
+def companions(corpus: Corpus, ident: str) -> set[str]:
+    """The companion files (COMPANIONS) of each database that exec cell ``ident``'s session
+    names (a call's ``{"sqlite": name}``, beside its spec), as its record names files. A name
+    that is not a plain relative path matches no recorded file, so its files still compare."""
+
+    argv = corpus.argv(ident)[1]
+    spec = json.loads(
+        (corpus.root / "corpus" / "inputs" / argv[0]).read_text(encoding="utf-8")
+    )
+    tree = Path(argv[0]).parent.as_posix()
+    names = {
+        call["access"]["sqlite"]
+        for call in spec.get("calls", [])
+        if isinstance(call.get("access"), dict) and set(call["access"]) == {"sqlite"}
+    }
+    return {f"{tree}/{name}{suffix}" for name in names for suffix in COMPANIONS}
+
+
 def compare_cells(
     corpus: Corpus,
     ids: list[str],
@@ -449,9 +469,11 @@ def compare_cells(
     on the anchor's platform, another platform's install is compared with those instead
     (``linux~platform``); each build has its own code identity, so the identity frames are
     masked there without a row, and a cell that ADMISSION's route refuses there by design
-    (``refused_by_admission``) stands for its exit code and stdout, its other parts compared;
-    the verdict names those cells (``refused_by_admission``). The verdict's ``outcomes`` are
-    this run's records and masked stdout digests, an ``against`` for the other platforms."""
+    (``refused_by_admission``) stands for its exit code, its stdout and the companion files
+    (``companions``) that only the anchor run changed, since the refusal opens no file, its
+    other parts compared; the verdict names those cells (``refused_by_admission``). The
+    verdict's ``outcomes`` are this run's records and masked stdout digests, an ``against``
+    for the other platforms."""
 
     runtime, extras = probe(python)
     if not extras and any(corpus.argv(i)[0] == "exec" for i in ids):
@@ -491,7 +513,11 @@ def compare_cells(
         stdout = blobs.get(current["stdout"]["sha256"])
         if found and refused_by_admission(corpus, ident, current, stdout, runtime[1]):
             refused.append(ident)
-            found = [f for f in found if f["part"] not in ("exit", "stdout")]
+            void = {"exit", "stdout"} | {
+                f"file {rel}"
+                for rel in companions(corpus, ident) - set(current["files"])
+            }
+            found = [f for f in found if f["part"] not in void]
         return ident, [
             f
             for f in found
