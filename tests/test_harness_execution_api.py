@@ -1,9 +1,9 @@
 """The public execution witnesses' own laws: the probe's database-free consumer
-cases run against the checkout and satisfy the independent checker, the
+cases run against the installed package and satisfy the independent checker, the
 checker accepts the facts a passing family records and refuses each damaged
 fact, and the PostgreSQL fixture and the bundle oracles are the documented
 setup and output. The Phase70 joint acceptance runs its database-free facts
-against the checkout and its native steps against a stand-in owner, and its
+against the installed package and its native steps against a stand-in owner, and its
 checker refuses each damaged fact. No database, Docker, network or
 installation."""
 
@@ -32,10 +32,8 @@ import _pietto_execution_duckdb_native_check as duckdb_native_check
 import _pietto_execution_duckdb_native_public as duckdb_public
 import _pietto_execution_joint_acceptance as joint
 import _pietto_execution_joint_acceptance_check as joint_check
-import _pietto_execution_rows_probe as rows_probe
 import _pietto_execution_rows_public as rows_public
 import _pietto_sql_sqlite as sqlite_files
-from _pietto_cli_python_route import on_python
 
 ROOT = Path(__file__).resolve().parents[1]
 DUCKDB_ORACLE = (
@@ -299,7 +297,7 @@ def test_adbc_consumer_checker_accepts_its_literal_facts_and_refuses_damage():
 
 def test_importing_the_witness_modules_acquires_nothing(tmp_path):
     code = (
-        "import sys; sys.path[:0] = [sys.argv[1], sys.argv[2]];"
+        "import sys; sys.path[:0] = [sys.argv[1]];"
         "import _pietto_execution_api_probe, _pietto_execution_api_check;"
         "import _pietto_execution_joint_acceptance;"
         "import _pietto_execution_joint_acceptance_check;"
@@ -314,7 +312,6 @@ def test_importing_the_witness_modules_acquires_nothing(tmp_path):
             "-c",
             code,
             str(ROOT / "tests"),
-            str(ROOT / "src"),
         ],
         capture_output=True,
         text=True,
@@ -431,33 +428,32 @@ def test_the_pg_witness_records_framing_and_metadata_but_no_values():
 
 
 @pytest.fixture(scope="module")
-def checkout_facts(tmp_path_factory):
-    """The consumer cases, each a fresh `-I` worker, with the checkout first on
-    sys.path instead of an installed wheel."""
+def installed_facts(tmp_path_factory):
+    """The consumer cases, each a fresh `-I` worker of the installed package."""
     return probe.consumer_cases(
-        sys.executable,
-        tmp_path_factory.mktemp("execution-witness") / "cases",
-        path=[str(ROOT / "src")],
+        sys.executable, tmp_path_factory.mktemp("execution-witness") / "cases"
     )
 
 
-def test_checkout_consumer_cases_satisfy_the_checker(checkout_facts):
-    check.check_consumer_cases(checkout_facts)
+def test_installed_consumer_cases_satisfy_the_checker(installed_facts):
+    check.check_consumer_cases(installed_facts)
     assert all(
         record.get("connected") is False
         for record in (
-            *checkout_facts["ambient"].values(),
-            checkout_facts["shadow"],
-            checkout_facts["psycopg_c"],
-            checkout_facts["bundles"],
-            checkout_facts["code_change"],
+            *installed_facts["ambient"].values(),
+            installed_facts["shadow"],
+            installed_facts["bundles"],
+            installed_facts["code_change"],
         )
     )
-    # The code change touched a copy only: the checkout's code is unchanged.
-    run = checkout_facts["code_change"]["run"]["result"]
-    assert run["imported"] != str(ROOT / "src/pietto/__init__.py")
-    assert checkout_facts["code_change"]["export"]["result"]["imported"] == str(
-        ROOT / "src/pietto/__init__.py"
+    # The code change touched a copy only: the installed code is unchanged.
+    import pietto
+
+    run = installed_facts["code_change"]["run"]["result"]
+    assert run["imported"] != pietto.__file__
+    assert (
+        installed_facts["code_change"]["export"]["result"]["imported"]
+        == pietto.__file__
     )
 
 
@@ -524,7 +520,7 @@ def test_the_checker_accepts_the_native_driver_facts(checkout_facts):
         (lambda f: f.pop("psycopg_c"), "PSYCOPG_C"),
         (
             lambda f: f["psycopg_c"]["result"].update(
-                detail="EXECUTION_DRIVER_VERSION"
+                code="PIE-R2002", detail="POSTGRES_DRIVER_LIBRARY"
             ),
             "PSYCOPG_C",
         ),
@@ -532,7 +528,14 @@ def test_the_checker_accepts_the_native_driver_facts(checkout_facts):
             lambda f: f["psycopg_c"]["result"].update(after_open=["psycopg"]),
             "PSYCOPG_C_LOADED",
         ),
-        (lambda f: f["psycopg_c"].update(copy_imported=True), "PSYCOPG_C_IMPORTED"),
+        (
+            lambda f: f["psycopg_c"]["result"].update(
+                pyarrow=not f["psycopg_c"]["result"]["pyarrow"]
+            ),
+            "PSYCOPG_C",
+        ),
+        (lambda f: f["psycopg_c"]["result"].pop("pyarrow"), "PSYCOPG_C"),
+        (lambda f: f["psycopg_c"].update(copy_imported=False), "PSYCOPG_C_IMPORTED"),
         (lambda f: f["psycopg_c"].update(copy_received=True), "PSYCOPG_C_IMPORTED"),
         (lambda f: f["shadow"]["result"].update(native=True), "SHADOW_NOT_IMPORTED"),
         (lambda f: f["shadow"]["result"].pop("native"), "SHADOW"),
@@ -706,8 +709,10 @@ def test_the_checker_accepts_the_native_driver_facts(checkout_facts):
         (lambda f: f["code_change"].update(connected=True), "CODE_CHANGE"),
     ),
 )
-def test_the_checker_refuses_each_damaged_consumer_fact(checkout_facts, damage, reason):
-    facts = copy.deepcopy(checkout_facts)
+def test_the_checker_refuses_each_damaged_consumer_fact(
+    installed_facts, damage, reason
+):
+    facts = copy.deepcopy(installed_facts)
     damage(facts)
     with pytest.raises(check.Rejected, match="^" + reason + "$"):
         check.check_consumer_cases(facts)
@@ -768,7 +773,7 @@ def _core_cancel():
 
 def consumer_report(cases):
     """A report with the facts a passing consumer family records around the
-    checkout's consumer cases."""
+    installed package's consumer cases."""
     return {
         "format": check.FORMAT,
         "family": "consumer",
@@ -781,8 +786,8 @@ def consumer_report(cases):
     }
 
 
-def test_the_checker_accepts_the_consumer_facts(checkout_facts):
-    assert check.check(consumer_report(checkout_facts)) == {
+def test_the_checker_accepts_the_consumer_facts(installed_facts):
+    assert check.check(consumer_report(installed_facts)) == {
         "family": "consumer",
         "verdict": "ACCEPTED",
     }
@@ -849,9 +854,9 @@ def test_the_checker_accepts_the_consumer_facts(checkout_facts):
     ),
 )
 def test_the_checker_refuses_each_damaged_consumer_report(
-    checkout_facts, damage, reason
+    installed_facts, damage, reason
 ):
-    report = consumer_report(checkout_facts)
+    report = consumer_report(installed_facts)
     damage(report)
     with pytest.raises(check.Rejected, match="^" + reason + "$"):
         check.check(report)
@@ -2677,7 +2682,7 @@ def test_the_reader_password_is_set_as_the_documented_password_command():
 
 
 # The Phase70 joint acceptance (S17): the database-free facts of every shape on
-# every route from the checkout, the runner's native steps through a stand-in
+# every route from the installed package, the runner's native steps through a stand-in
 # owner, and the independent checker's laws.
 
 
@@ -2896,7 +2901,7 @@ def _joint_stand_in():
 @pytest.fixture(scope="module")
 def joint_shape(tmp_path_factory):
     """`joint_shape(name)`: a copy of one shape's database-free facts on every
-    route from the checkout, with the runner's native steps through the
+    route from the installed package, with the runner's native steps through the
     stand-in owner. Each shape compiles once per target and module, when a
     test first needs it."""
     stand_in = _joint_stand_in()
@@ -2916,8 +2921,7 @@ def joint_shape(tmp_path_factory):
     def facts(name):
         if name not in found:
             table = tuple(shape for shape in joint.SHAPES if shape.name == name)
-            # The stand-in owner and the probes observe Python's routes.
-            report = on_python(joint.offline_report, work / name, native, table)
+            report = joint.offline_report(work / name, native, table)
             found[name] = report["shapes"][name]
         return copy.deepcopy(found[name])
 
@@ -3476,161 +3480,6 @@ def test_a_joint_campaign_runs_only_its_selected_shapes(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="^UNKNOWN_SHAPE$"):
             joint.run(tmp_path / "refused", shapes=shapes, **options)
         assert not (tmp_path / "refused").exists()
-
-
-def test_s05_campaign_can_select_only_postgres(tmp_path, monkeypatch):
-    """The D71 PG-only entry still drives every PostgreSQL S05 worker."""
-
-    created, checked, pumped = [], [], []
-
-    class Cursor:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *unused):
-            return False
-
-        def execute(self, *unused):
-            return None
-
-        def executemany(self, *unused):
-            return None
-
-    class Resources:
-        def __init__(self, target, pin, directory):
-            assert target == "postgres"
-            self.target = target
-            self.directory = directory
-            self.manager = SimpleNamespace(cursor=lambda: Cursor())
-            self.port = 5432
-            self._passwords = ("manager", "query")
-            self.ca_path = directory / "ca.pem"
-            self.events = []
-            created.append(target)
-
-        def acquire(self):
-            return None
-
-        def role_statements(self):
-            return ()
-
-        def cleanup(self):
-            return {"status": "success"}
-
-    class Stream:
-        def close(self):
-            return None
-
-    class Process:
-        def __init__(self, command, **unused):
-            assert command[-1] == "worker"
-            self.stdin = self.stdout = self.stderr = Stream()
-            self.pid = len(pumped) + 1
-
-        def poll(self):
-            return 0
-
-    def helper(name):
-        if name == "_pietto_execution_cases":
-            return SimpleNamespace(PINS={"python": "test"})
-        assert name == "_pietto_target_conformance_resources"
-        return SimpleNamespace(Resources=Resources)
-
-    def pump(process, receive, *, initial, seconds):
-        assert seconds == 180
-        pumped.append((process.pid, initial["route"], initial["origin"]))
-        receive({"event": "result", "data": {"complete": True}})
-
-    monkeypatch.setattr(
-        rows_probe.prior.s01,
-        "runtime_identity",
-        lambda: {"versions": {"python": "test"}},
-    )
-    monkeypatch.setattr(rows_probe.prior.s01, "helper", helper)
-    monkeypatch.setattr(rows_probe.prior.s01, "_pump_child", pump)
-    monkeypatch.setattr(rows_probe.prior.s03, "manager", lambda *unused: None)
-    monkeypatch.setattr(rows_probe, "setup_seven", lambda resources: None)
-    monkeypatch.setattr(
-        rows_probe,
-        "check_worker",
-        lambda directory, origin, route, *, prefix: checked.append(
-            (origin, route, prefix)
-        ),
-    )
-    monkeypatch.setattr(rows_probe.subprocess, "Popen", Process)
-    ledger = tmp_path / "ledger.json"
-    ledger.write_text(
-        json.dumps(
-            {
-                "ceilings": {"source_db_lifecycle_starts": 1},
-                "used": {"source_db_lifecycle_starts": 0},
-                "events": [],
-            }
-        )
-    )
-    args = SimpleNamespace(
-        directory=tmp_path / "campaign", ledger=ledger, target="postgres", tree="tree"
-    )
-
-    rows_probe.campaign(args)
-
-    report = json.loads(
-        (args.directory / (rows_probe.PREFIX + "report.json")).read_text()
-    )
-    assert report["complete"] is True
-    assert report["selected_targets"] == ["postgres"]
-    assert created == ["postgres"]
-    assert [(route, origin) for _, route, origin in pumped] == [
-        ("postgres_rows", "source"),
-        ("postgres_rows", "installed"),
-        ("postgres_adbc", "source"),
-    ]
-    assert [(origin, route) for origin, route, _ in checked] == [
-        ("source", "postgres_rows"),
-        ("installed", "postgres_rows"),
-        ("source", "postgres_adbc"),
-    ]
-    assert json.loads(ledger.read_text())["events"] == [
-        {
-            "kind": "charge",
-            "category": "source_db_lifecycle_starts",
-            "reason": "complete S05 postgres",
-        }
-    ]
-
-
-def test_s05_campaign_parser_defaults_all_and_rejects_unknown_target(monkeypatch):
-    observed = []
-    monkeypatch.setattr(
-        rows_probe, "campaign", lambda args: observed.append(args.target)
-    )
-    monkeypatch.setattr(
-        rows_probe.sys,
-        "argv",
-        ["rows", "campaign", "--directory", "d", "--ledger", "l", "--tree", "t"],
-    )
-    rows_probe.main()
-    assert observed == ["all"]
-
-    monkeypatch.setattr(
-        rows_probe.sys,
-        "argv",
-        [
-            "rows",
-            "campaign",
-            "--directory",
-            "d",
-            "--ledger",
-            "l",
-            "--tree",
-            "t",
-            "--target",
-            "other",
-        ],
-    )
-    with pytest.raises(SystemExit) as error:
-        rows_probe.main()
-    assert error.value.code == 2
 
 
 @pytest.mark.parametrize(

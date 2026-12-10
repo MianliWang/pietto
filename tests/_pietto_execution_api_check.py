@@ -247,27 +247,34 @@ def check_consumer_cases(cases: Any) -> None:
         need(ambient[name].get("keylog_created") is False, "KEYLOG_OPENED")
     shadow = cases.get("shadow") or {}
     value = refused(shadow, "PIE-R2002", "EXECUTION_DRIVER_VERSION", "SHADOW")
-    # Python imports the copy to read its file; where api.execution runs
-    # native (RG-D-L3N2-2) the file is found without running it.
-    native = value.get("native")
-    need(type(native) is bool, "SHADOW")
-    imported = None if native else shadow.get("shadow")
-    need(value.get("psycopg_file") == imported, "SHADOW_NOT_IMPORTED")
-    need(shadow.get("shadow_imported") is not native, "SHADOW_NOT_IMPORTED")
+    # The extension (RG-D-L3N2-2) finds the copy's file without running it.
+    need(value.get("psycopg_file") is None, "SHADOW_NOT_IMPORTED")
+    need(shadow.get("shadow_imported") is False, "SHADOW_NOT_IMPORTED")
     need(shadow.get("shadow_connected") is False, "SHADOW_CONNECTED")
     # A psycopg_c copy that calls itself binary is never imported, so it never
-    # receives a connection string. Python refuses it before psycopg is
-    # imported; the native route (RG-D-L3N2-2, PL.149) imports no psycopg
-    # module and connects to the sentinel, which never answers.
+    # receives a connection string: the extension (RG-D-L3N2-2, PL.149) imports
+    # no psycopg module and connects to the sentinel, which never answers.
+    # Without PyArrow it refuses the missing dependency first and connects nowhere.
     copy = cases.get("psycopg_c") or {}
-    native = result(copy, "PSYCOPG_C").get("native")
-    need(type(native) is bool, "PSYCOPG_C")
-    if native:
-        value = refused(copy, "PIE-R2004", None, "PSYCOPG_C", connected=True)
+    value = result(copy, "PSYCOPG_C")
+    unopened(value)
+    if value.get("pyarrow") is True:
+        expected, connected = ("PIE-R2004", None), True
+        drivers = ["pyarrow"]
     else:
-        value = refused(copy, "PIE-R2002", "POSTGRES_DRIVER_LIBRARY", "PSYCOPG_C")
-    loaded = ["pyarrow"] if native else []
-    need(value.get("after_open") == loaded, "PSYCOPG_C_LOADED")
+        need(value.get("pyarrow") is False, "PSYCOPG_C")
+        expected = ("PIE-R2001", "EXECUTION_DEPENDENCY_MISSING")
+        connected, drivers = False, []
+    need((value.get("code"), value.get("detail")) == expected, "PSYCOPG_C")
+    need(copy.get("connected") is connected, "PSYCOPG_C")
+    need(value.get("shown") is False and value.get("chained") is False, "CREDENTIAL")
+    outcome = value.get("outcome") or {}
+    need(
+        (outcome.get("end"), outcome.get("transaction"), outcome.get("cleanup"))
+        == ("FAILED", "NOT_STARTED", "CLOSED"),
+        "PSYCOPG_C",
+    )
+    need(value.get("after_open") == drivers, "PSYCOPG_C_LOADED")
     need(
         copy.get("copy_imported") is False and copy.get("copy_received") is False,
         "PSYCOPG_C_IMPORTED",

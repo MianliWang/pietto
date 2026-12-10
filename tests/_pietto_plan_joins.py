@@ -15,9 +15,6 @@ from pietto._project.project_query_block_ir_verification import (
 from pietto._project.project_single_match import (
     ProjectSingleMatchRequest,
 )
-from pietto._project.project_sql_plan import ProjectSQLPlan, build_project_sql_plan
-from pietto._project.project_sql_plan_inspection import inspect_project_sql_plan
-from pietto._project.project_sql_plan_verification import verify_project_sql_plan
 
 
 def _source(
@@ -53,16 +50,6 @@ def _roots(path: Path, source: str, requests=None):
     )
     assert len(selected) == 1
     return completed, bundle, selected[0]
-
-
-def _product(path: Path, source: str, requests=None):
-    roots = _roots(path, source, requests)
-    assert roots[0].ok, roots[0].diagnostics
-    plan = build_project_sql_plan(*roots)
-    assert isinstance(plan, ProjectSQLPlan), getattr(plan, "blockers", ())
-    checked = verify_project_sql_plan(plan, *roots)
-    assert checked.verified, checked.issues
-    return roots, plan, inspect_project_sql_plan(checked)
 
 
 def _requests(completed):

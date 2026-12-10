@@ -12,12 +12,6 @@ from _pietto_execution_source_assurance_check import (
     canonical_checked,
 )
 from _pietto_execution_source_assurance_probe import s01
-from pietto._project.project_guard_program import (
-    GuardParameterUse,
-    NativeGuardStatement,
-    statement_for,
-)
-from pietto._project.project_guard_verification import verify_native_guard
 
 
 def need(condition, category):
@@ -39,6 +33,13 @@ def bag(rows):
 
 def native_from_record(program, record):
     """Rebind declared identities, then let the independent byte reader check all uses."""
+    from pietto._project.project_guard_program import (
+        GuardParameterUse,
+        NativeGuardStatement,
+        statement_for,
+    )
+    from pietto._project.project_guard_verification import verify_native_guard
+
     statement = statement_for(program, record["kind"])
     need(
         record["subjects"]

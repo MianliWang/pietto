@@ -151,8 +151,12 @@ def test_a_collected_field_counts_each_child_field_against_the_batch(tmp_path):
     def query(fields):
         project = tmp_path / f"collect{fields}"
         children = tuple((f"c{k}", "Int8", False) for k in range(fields))
-        output = nested.collected(product, project, children, alone=True)
-        contract = output.artifact.request.accepted_bytes
+        text, contract = nested.collected_input(product, children, alone=True)
+        project.mkdir()
+        (project / "pietto.toml").write_text(
+            'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
+        )
+        (project / "main.pietto").write_text(text, encoding="utf-8")
         (project / "contract.json").write_bytes(contract)
         return execution.compile_query(
             project,

@@ -17631,8 +17631,6 @@ def console_main(target, console):
 
 
 def main():
-    from pietto._project.project_sql_emission import serialize_project_sql_emission
-
     if sys.flags.isolated != 1 or sys.argv[1:2] not in (["postgres"], ["mysql"]):
         raise ValueError("closed isolated emission probe required")
     if len(sys.argv) == 4 and sys.argv[2] == "console":
@@ -17644,13 +17642,10 @@ def main():
     records = []
     for item in generation_inputs(target):
         with TemporaryDirectory(prefix="emission-", dir=Path.cwd()) as scratch:
-            _, outcome = build_case(
+            # The installed package's public compile API (R-L5-6).
+            _, data = compile_case(
                 Path(scratch), item["source"], item["contract"], item["policy"]
             )
-            data = serialize_project_sql_emission(outcome)
-            # The runtime view is bound and checked here, in the same child,
-            # before this case's public record is exported.
-            inspect_case(outcome, data)
             records.append(
                 {
                     "id": item["id"],

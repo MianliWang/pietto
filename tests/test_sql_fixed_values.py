@@ -6,16 +6,6 @@ import json
 import pytest
 
 import _pietto_sql_emission as probe
-from copy import copy
-from dataclasses import replace
-from pietto._project import project_sql_emission_parameters as parameters
-from pietto._project.project_sql_emission import (
-    serialize_project_sql_emission,
-)
-from pietto._project.project_sql_emission_ast import SQLLiteralColumn
-from pietto._project.project_sql_emission_verification import (
-    verify_project_sql_emission,
-)
 
 
 # Field-only counterparts of the fixed documents: the same field obligations
@@ -200,65 +190,3 @@ def test_requirement_premise_domain_is_pinned_in_both_grammars(
 
 
 # Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
-
-
-@pytest.fixture(scope="module")
-def products_forge(tmp_path_factory):
-    result = {}
-    selected = [
-        (case, variant)
-        for case in ("R_fixed_direct", "S_fixed_named")
-        for variant in probe.VARIANTS[case]
-    ]
-    for target in ("postgres", "mysql"):
-        for case, variant in [*selected, *FIELD_ONLY]:
-            item = probe.fixture(target, case, variant)
-            checked, outcome = probe.build_case(
-                tmp_path_factory.mktemp("fixed"),
-                item["source"],
-                item["contract"],
-                item["policy"],
-            )
-            result[target, case, variant] = checked, outcome
-    return result
-
-
-def test_runtime_origin_and_equal_slot_identity(products_forge):
-    _, outcome = products_forge["postgres", "R_fixed_direct", "query_bind"]
-    artifact = outcome.artifact
-    assert artifact is not None
-    columns = artifact.ast.columns
-    first = columns[2]
-    assert type(first) is SQLLiteralColumn and first.value is not None
-    changed = replace(first, origin=replace(first.origin, export=columns[3].export))
-    corrupt = replace(
-        artifact,
-        ast=replace(artifact.ast, columns=(*columns[:2], changed, *columns[3:])),
-    )
-    assert not verify_project_sql_emission(corrupt, artifact.request).verified
-    value = parameters.value_nodes(first.value)[-1]
-    assert type(value) is parameters.SQLParameter
-    foreign = copy(value.fixed)
-    bad = replace(first.value, operand=replace(value, fixed=foreign))
-    changed = replace(first, value=bad, origin=replace(first.origin, value=bad))
-    corrupt = replace(
-        artifact,
-        ast=replace(artifact.ast, columns=(*columns[:2], changed, *columns[3:])),
-    )
-    assert not verify_project_sql_emission(corrupt, artifact.request).verified
-
-
-def test_verifiers_and_serializer_do_not_build_values_or_sql(
-    products_forge, monkeypatch
-):
-    _, outcome = products_forge["mysql", "S_fixed_named", "imported_bind"]
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("builder called by verifier")
-
-    for name in ("build_value", "allocate_uses", "literal_token", "anchor_suffix"):
-        monkeypatch.setattr(parameters, name, forbidden)
-    artifact = outcome.artifact
-    assert artifact is not None
-    assert verify_project_sql_emission(artifact, artifact.request).verified
-    probe.decode_public(serialize_project_sql_emission(outcome))

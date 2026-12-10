@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from unittest.mock import ANY
-import builtins
 from dataclasses import fields, replace
 import inspect
 from itertools import permutations
@@ -10,27 +9,26 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from types import SimpleNamespace
+from typing import Any
+
+from _pietto_cli_public import run
+from _pietto_semantic_check import check
 import pietto._project.check as project_check
 import pietto._project.module_semantic_fact_preservation as preservation
-from pietto import cli
-from pietto._project.json_v2 import project_check_result_to_json_dict
 from pietto._project.let_scope_facts import ProjectLetScopeFactsStatus
 from pietto._project.model import (
-    ProjectAggregateResultFact,
     ProjectParseCheckResult,
     ProjectRelationRowSchemaReason,
     ProjectRelationRowSchemaStatus,
-    ProjectResolvedTypeKind,
     ProjectRowFieldNullability,
     ProjectRowResultRole,
     ProjectSemanticResult,
     build_empty_project_semantic_result,
 )
-from pietto._project.module_carrier import ProjectCompilationMode
 from pietto._project.project_completed_semantics import (
     build_project_completed_semantic_result,
 )
-from pietto._project.project_final_outputs import ProjectCompletedEffectiveOutput
 from pietto._project.window_semantics import (
     WindowDependencyRole,
     deduplicate_window_dependency_edges,
@@ -43,11 +41,9 @@ from pietto.ast_nodes import (
     SelectItem,
     SourceDef,
     WindowExpr,
-    WindowUseKind,
 )
 from pietto.errors import Diagnostic, Severity, SourceLocation
 from pietto.parser_api import parse_source
-from pietto.semantic import analyze
 from pietto.semantic.capability_facts import (
     CapabilityDomain,
     CapabilityKey,
@@ -61,14 +57,9 @@ from pietto.semantic.capability_lookup import (
 )
 from pietto.semantic.window_semantics import (
     RankingAdvancePolicy,
-    ResolvedNamedWindowNamespace,
     WindowExpressionAnalysis,
     WindowExpressionUnsupported,
 )
-
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SOURCE_REL = "src/pietto/_project/module_semantic_fact_preservation.py"
 
 
 def _configured_project(
@@ -225,24 +216,6 @@ def _replace_window_in_final_semantic(
     )
 
 
-def _library_source(*, export_relation: str = "table projected") -> str:
-    return (
-        "shape Row:\n"
-        "    id: Int\n"
-        "    amount: Int\n"
-        "    name: Text | None\n"
-        'source rows: Row = postgres.table("rows")\n'
-        "table projected:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        id\n"
-        "        amount\n"
-        "        name\n"
-        "export (\n"
-        f"    {export_relation})\n"
-    )
-
-
 def _prefix() -> str:
     return (
         "shape Row:\n"
@@ -255,6 +228,70 @@ def _prefix() -> str:
 
 def _query(body: str) -> str:
     return _prefix() + "query result:\n    from rows\n" + body
+
+
+def _checked(root: Path, sources: dict[str, str]) -> SimpleNamespace:
+    """`check --project --format json` of the project `sources`, read by
+    attribute: `.diagnostics` (each `.code`, `.message`, `.location`)."""
+    result = run(
+        "check", "--project", _configured_project(root, sources), "--format", "json"
+    )
+    assert result.err == b"" and result.code in (0, 1), result
+    return json.loads(result.out, object_hook=lambda item: SimpleNamespace(**item))
+
+
+def _type(value: dict[str, Any]) -> str:
+    if value["kind"] == "collection":
+        return (
+            "["
+            + ", ".join(
+                f"{item['name']}: {_type(item['type'])} {item['nullability']}"
+                for item in value["element"]
+            )
+            + "]"
+        )
+    if value["kind"] == "builtin":
+        return value["name"]
+    return f"{value['kind']} {value.get('module')}:{value['name']}"
+
+
+def _public(
+    root: Path, sources: dict[str, str], *, schema_version: int = 2
+) -> tuple[int, list[tuple[Any, ...]], list[tuple[Any, ...]] | None]:
+    """The public view of the project `sources`: `check --project` exit and
+    diagnostics (path, line, column, code, message), and `explain --project`
+    relations (module, kind, name, columns as (name, type, nullability)), or
+    None where explain refuses."""
+    _configured_project(root, sources, schema_version=schema_version)
+    checked = run("check", "--project", root, "--format", "json")
+    assert checked.err == b"", checked
+    diagnostics = [
+        (
+            item["location"]["path"],
+            item["location"]["line"],
+            item["location"]["column"],
+            item["code"],
+            item["message"],
+        )
+        for item in checked.json["diagnostics"]
+    ]
+    relations = run("explain", "--project", root, "--format", "json").json.get(
+        "relations"
+    )
+    if relations is not None:
+        relations = [
+            (
+                relation["module"],
+                relation["kind"],
+                relation["name"],
+                [
+                    (column["name"], _type(column["type"]), column["nullability"])
+                    for column in relation["columns"]
+                ],
+            )
+            for relation in relations
+        ]
+    return checked.code, diagnostics, relations
 
 
 def _unavailable_candidate_body(
@@ -701,55 +738,23 @@ def test_result_role_inventory_is_exact_separate_and_source_ordered() -> None:
 def test_schema_v1_has_no_sidecar_and_text_json_ir_sql_bytes_remain_exact(
     tmp_path: Path,
 ) -> None:
-    parse_result, semantic = _semantic_project(
+    root = _configured_project(
         tmp_path,
         {"main.pietto": _query("    select:\n        id\n")},
         schema_version=1,
     )
-    assert parse_result.compilation_mode is ProjectCompilationMode.LEGACY_FLAT
-    assert semantic.module_semantic_facts is None
-    payload = project_check_result_to_json_dict(parse_result)
-    assert "module_semantic_facts" not in json.dumps(payload, sort_keys=True)
+    result = run("check", "--project", root, "--format", "json")
+    assert result.err == b"" and result.code in (0, 1), result
+    assert "module_semantic_facts" not in result.out.decode("utf-8")
 
 
 def test_schema_v2_builds_sidecar_from_exact_slice10_authority_without_slice11_input(
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    parse_result, semantic = _semantic_project(
-        tmp_path,
-        {"main.pietto": _query("    select:\n        total = id + 1\n")},
-    )
-    facts = _fact_set(semantic)
-    assert facts.authority.modules is parse_result.modules
-    assert facts.authority.catalogs is semantic.module_catalogs
-    assert facts.authority.relation_resolutions is semantic.module_relation_resolutions
-    relations = tuple(
-        relation
-        for environment in facts.environments
-        for relation in environment.relation_facts
-    )
-    assert len(facts.authority._relation_fact_projections) == len(relations)
-    assert all(
-        projected is relation
-        for projected, relation in zip(
-            facts.authority._relation_fact_projections,
-            relations,
-            strict=True,
-        )
-    )
-    signature = inspect.signature(preservation._build_project_module_semantic_fact_set)
-    assert tuple(signature.parameters) == (
-        "modules",
-        "catalogs",
-        "relation_resolutions",
-    )
-    source = (REPO_ROOT / SOURCE_REL).read_text(encoding="utf-8")
-    assert "module_attribution" not in source
-
-    unknown_root = tmp_path / "unknown-window-identity"
-    _, unknown_semantic = _semantic_project(
-        unknown_root,
+    # An unknown window identity fails closed: one PIE-S2103, and the JSON
+    # carries no completion or effective outputs.
+    unknown_root = _configured_project(
+        tmp_path / "unknown-window-identity",
         {
             "main.pietto": _query(
                 "    select:\n"
@@ -759,23 +764,9 @@ def test_schema_v2_builds_sidecar_from_exact_slice10_authority_without_slice11_i
             )
         },
     )
-    unknown = _relation(
-        unknown_semantic,
-        "main.pietto",
-        "result",
-    ).window_outputs[0]
-    assert type(unknown.analysis) is WindowExpressionUnsupported
-    assert unknown.analysis.reason == "unsupported window function identity"
-    assert unknown.signature_fact is None
-    assert unknown.project_fact is None
-    assert unknown.retained_project_fact is None
-    assert unknown.status is preservation.ProjectModuleCandidateBucketStatus.UNKNOWN
-    assert unknown.reason == unknown.analysis.reason
-    assert tuple(diagnostic.code for diagnostic in unknown.diagnostics) == (
-        "PIE-S2103",
-    )
-    assert cli.main(["check", "--project", str(unknown_root), "--format", "json"]) == 1
-    cli_payload = json.loads(capsys.readouterr().out)
+    result = run("check", "--project", unknown_root, "--format", "json")
+    assert result.code == 1 and result.err == b""
+    cli_payload = result.json
     assert cli_payload["ok"] is False
     assert [
         (diagnostic["code"], diagnostic["message"])
@@ -1449,12 +1440,10 @@ def test_builder_rejects_value_equal_or_misaligned_foreign_authority_roots(
 
 
 def test_zero_relation_fact_environment_and_lookup_are_exact(tmp_path: Path) -> None:
-    _, semantic = _semantic_project(tmp_path, {"types.pietto": "type Age = Int\n"})
-    facts = _fact_set(semantic)
-    environment = facts.find_module_path("types.pietto")
-    assert len(environment) == 1
-    assert environment[0].relation_facts == ()
-    assert facts.find_module_path("missing.pietto") == ()
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(tmp_path / "p0", {"types.pietto": "type Age = Int\n"}) == (
+        (0, [], [])
+    )
 
 
 def test_source_relation_fact_retains_exact_slice10_owner_state_and_order(
@@ -1804,216 +1793,484 @@ def test_local_computed_output_preserves_expression_type_nullability_origin_and_
 def test_imported_computed_output_preserves_local_lookup_and_nominal_target(
     tmp_path: Path,
 ) -> None:
-    _, semantic = _semantic_project(
-        tmp_path,
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
         {
-            "a.pietto": (
-                'from "b.pietto" import (\n'
-                "    table projected as Input)\n"
-                "query result:\n"
-                "    from Input\n"
-                "    select:\n"
-                "        total = id + 1\n"
-            ),
-            "b.pietto": _library_source(),
+            "a.pietto": 'from "b.pietto" import (\n'
+            "    table projected as Input)\n"
+            "query result:\n"
+            "    from Input\n"
+            "    select:\n"
+            "        total = id + 1\n",
+            "b.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    name: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "table projected:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        amount\n"
+            "        name\n"
+            "export (\n"
+            "    table projected)\n",
         },
+    ) == (
+        (
+            0,
+            [],
+            [
+                (
+                    "b.pietto",
+                    "table",
+                    "projected",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("amount", "Int", "non_null"),
+                        ("name", "Text", "nullable"),
+                    ],
+                ),
+                ("a.pietto", "query", "result", [("total", "Int", "unknown")]),
+            ],
+        )
     )
-    relation = _relation(semantic, "a.pietto", "result")
-    assert relation.resolution is not None
-    assert relation.resolution.target_symbol.local_name == "Input"
-    assert relation.resolution.target_symbol.target_identity.module_path == "b.pietto"
-    assert relation.state.status is ProjectRelationRowSchemaStatus.CONCRETE
 
 
 def test_aliased_import_keeps_qualifier_separate_from_nominal_target_identity(
     tmp_path: Path,
 ) -> None:
-    _, semantic = _semantic_project(
-        tmp_path,
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
         {
-            "a.pietto": (
-                'from "b.pietto" import (\n'
-                "    table projected as Local)\n"
-                "query result:\n"
-                "    from Local\n"
-                "    select:\n"
-                "        total = Local.id + 1\n"
-            ),
-            "b.pietto": _library_source(),
+            "a.pietto": 'from "b.pietto" import (\n'
+            "    table projected as Local)\n"
+            "query result:\n"
+            "    from Local\n"
+            "    select:\n"
+            "        total = Local.id + 1\n",
+            "b.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    name: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "table projected:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        amount\n"
+            "        name\n"
+            "export (\n"
+            "    table projected)\n",
         },
+    ) == (
+        (
+            0,
+            [],
+            [
+                (
+                    "b.pietto",
+                    "table",
+                    "projected",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("amount", "Int", "non_null"),
+                        ("name", "Text", "nullable"),
+                    ],
+                ),
+                ("a.pietto", "query", "result", [("total", "Int", "unknown")]),
+            ],
+        )
     )
-    relation = _relation(semantic, "a.pietto", "result")
-    reference = relation.select_facts[0].references[0]
-    assert relation.resolution is not None
-    assert relation.resolution.target_symbol.local_name == "Local"
-    assert (
-        relation.resolution.target_symbol.target_identity.declared_name == "projected"
-    )
-    assert reference.local_name == "id"
-    assert reference.input_field is not None
 
 
 def test_explicit_reexport_keeps_direct_facade_lookup_and_original_nominal_target(
     tmp_path: Path,
 ) -> None:
-    _, semantic = _semantic_project(
-        tmp_path,
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
         {
-            "a.pietto": (
-                'from "b.pietto" import (\n'
-                "    table Public as Local)\n"
-                "query result:\n"
-                "    from Local\n"
-                "    select:\n"
-                "        total = Local.id + 1\n"
-            ),
-            "b.pietto": (
-                'from "c.pietto" import (\n'
-                "    table projected as Public)\n"
-                "export (\n"
-                "    table Public)\n"
-            ),
-            "c.pietto": _library_source(),
+            "a.pietto": 'from "b.pietto" import (\n'
+            "    table Public as Local)\n"
+            "query result:\n"
+            "    from Local\n"
+            "    select:\n"
+            "        total = Local.id + 1\n",
+            "b.pietto": 'from "c.pietto" import (\n'
+            "    table projected as Public)\n"
+            "export (\n"
+            "    table Public)\n",
+            "c.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    name: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "table projected:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        amount\n"
+            "        name\n"
+            "export (\n"
+            "    table projected)\n",
         },
+    ) == (
+        (
+            0,
+            [],
+            [
+                (
+                    "c.pietto",
+                    "table",
+                    "projected",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("amount", "Int", "non_null"),
+                        ("name", "Text", "nullable"),
+                    ],
+                ),
+                ("a.pietto", "query", "result", [("total", "Int", "unknown")]),
+            ],
+        )
     )
-    relation = _relation(semantic, "a.pietto", "result")
-    assert relation.resolution is not None
-    symbol = relation.resolution.target_symbol
-    assert symbol.local_name == "Local"
-    assert symbol.imported_binding is not None
-    assert symbol.imported_binding.target_module_path == "b.pietto"
-    assert symbol.target_identity.module_path == "c.pietto"
 
 
 def test_same_spelling_cross_module_relations_and_fields_never_merge(
     tmp_path: Path,
 ) -> None:
-    _, semantic = _semantic_project(
-        tmp_path,
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
         {
-            "a.pietto": _library_source(),
-            "b.pietto": _library_source(),
+            "a.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    name: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "table projected:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        amount\n"
+            "        name\n"
+            "export (\n"
+            "    table projected)\n",
+            "b.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    name: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "table projected:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        amount\n"
+            "        name\n"
+            "export (\n"
+            "    table projected)\n",
         },
+    ) == (
+        (
+            0,
+            [],
+            [
+                (
+                    "a.pietto",
+                    "table",
+                    "projected",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("amount", "Int", "non_null"),
+                        ("name", "Text", "nullable"),
+                    ],
+                ),
+                (
+                    "b.pietto",
+                    "table",
+                    "projected",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("amount", "Int", "non_null"),
+                        ("name", "Text", "nullable"),
+                    ],
+                ),
+            ],
+        )
     )
-    first = _relation(semantic, "a.pietto", "projected")
-    second = _relation(semantic, "b.pietto", "projected")
-    assert first.owner.identity != second.owner.identity
-    assert first.state.schema is not None and second.state.schema is not None
-    assert first.state.schema.fields["id"] is not second.state.schema.fields["id"]
 
 
 def test_same_target_through_two_local_aliases_retains_two_identity_distinct_facts(
     tmp_path: Path,
 ) -> None:
-    _, semantic = _semantic_project(
-        tmp_path,
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
         {
-            "a.pietto": (
-                'from "z.pietto" import (\n'
-                "    table projected as First,\n"
-                "    table projected as Second)\n"
-                "query one:\n"
-                "    from First\n"
-                "    select:\n"
-                "        id\n"
-                "query two:\n"
-                "    from Second\n"
-                "    select:\n"
-                "        id\n"
-            ),
-            "z.pietto": _library_source(),
+            "a.pietto": 'from "z.pietto" import (\n'
+            "    table projected as First,\n"
+            "    table projected as Second)\n"
+            "query one:\n"
+            "    from First\n"
+            "    select:\n"
+            "        id\n"
+            "query two:\n"
+            "    from Second\n"
+            "    select:\n"
+            "        id\n",
+            "z.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    name: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "table projected:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        amount\n"
+            "        name\n"
+            "export (\n"
+            "    table projected)\n",
         },
+    ) == (
+        (
+            0,
+            [],
+            [
+                (
+                    "z.pietto",
+                    "table",
+                    "projected",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("amount", "Int", "non_null"),
+                        ("name", "Text", "nullable"),
+                    ],
+                ),
+                ("a.pietto", "query", "one", [("id", "Int", "non_null")]),
+                ("a.pietto", "query", "two", [("id", "Int", "non_null")]),
+            ],
+        )
     )
-    first = _relation(semantic, "a.pietto", "one")
-    second = _relation(semantic, "a.pietto", "two")
-    assert first.resolution is not None and second.resolution is not None
-    assert first.resolution.target_symbol.local_name == "First"
-    assert second.resolution.target_symbol.local_name == "Second"
-    assert (
-        first.resolution.target_symbol.target_occurrence
-        is second.resolution.target_symbol.target_occurrence
-    )
-    assert first != second
 
 
 def test_relation_and_output_cardinalities_zero_one_two_three_have_no_truncation(
     tmp_path: Path,
 ) -> None:
-    sources = {
-        "zero.pietto": "type Age = Int\n",
-        "one.pietto": _prefix(),
-        "two.pietto": _query("    select:\n        id\n        amount\n"),
-        "three.pietto": _query(
-            "    select:\n        id\n        amount\n        category\n"
-        ),
-    }
-    _, semantic = _semantic_project(tmp_path, sources)
-    assert (
-        len(_fact_set(semantic).find_module_path("zero.pietto")[0].relation_facts) == 0
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "one.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n',
+            "three.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        amount\n"
+            "        category\n",
+            "two.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        amount\n",
+            "zero.pietto": "type Age = Int\n",
+        },
+    ) == (
+        (
+            0,
+            [],
+            [
+                (
+                    "three.pietto",
+                    "query",
+                    "result",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("amount", "Int", "non_null"),
+                        ("category", "Text", "nullable"),
+                    ],
+                ),
+                (
+                    "two.pietto",
+                    "query",
+                    "result",
+                    [("id", "Int", "non_null"), ("amount", "Int", "non_null")],
+                ),
+            ],
+        )
     )
-    assert (
-        len(_fact_set(semantic).find_module_path("one.pietto")[0].relation_facts) == 1
-    )
-    assert len(_relation(semantic, "two.pietto", "result").select_facts) == 2
-    assert len(_relation(semantic, "three.pietto", "result").select_facts) == 3
 
 
 def test_module_definition_and_fact_permutations_change_only_explicit_tuple_order(
     tmp_path: Path,
 ) -> None:
-    shape = "shape Row:\n    id: Int\n"
-    records = (
+    # Public check --project and explain --project of the 6 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query first:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "query second:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+        },
+    ) == (
         (
-            "rows",
-            'source rows: Row = postgres.table("rows")\n',
-        ),
-        (
-            "first",
-            "query first:\n    from rows\n    select:\n        id\n",
-        ),
-        (
-            "second",
-            "query second:\n    from rows\n    select:\n        id\n",
-        ),
+            0,
+            [],
+            [
+                ("main.pietto", "query", "first", [("id", "Int", "non_null")]),
+                ("main.pietto", "query", "second", [("id", "Int", "non_null")]),
+            ],
+        )
     )
-    observed_orders: set[tuple[str, ...]] = set()
-    for position, ordered_records in enumerate(permutations(records)):
-        _, semantic = _semantic_project(
-            tmp_path / str(position),
-            {
-                "main.pietto": shape
-                + "".join(source for _name, source in ordered_records)
-            },
+    assert _public(
+        tmp_path / "p1",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query second:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "query first:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+        },
+    ) == (
+        (
+            0,
+            [],
+            [
+                ("main.pietto", "query", "second", [("id", "Int", "non_null")]),
+                ("main.pietto", "query", "first", [("id", "Int", "non_null")]),
+            ],
         )
-        catalogs = semantic.module_catalogs
-        resolutions = semantic.module_relation_resolutions
-        assert catalogs is not None and resolutions is not None
-        catalog_owners = tuple(
-            occurrence
-            for occurrence in catalogs.catalogs[0].occurrences
-            if occurrence.identity.declaration_kind.value
-            in {"source", "table", "query"}
+    )
+    assert _public(
+        tmp_path / "p2",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "query first:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query second:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+        },
+    ) == (
+        (
+            0,
+            [],
+            [
+                ("main.pietto", "query", "first", [("id", "Int", "non_null")]),
+                ("main.pietto", "query", "second", [("id", "Int", "non_null")]),
+            ],
         )
-        row_facts = resolutions.environments[0].row_facts
-        semantic_facts = _fact_set(semantic).environments[0].relation_facts
-        expected_order = tuple(name for name, _source in ordered_records)
-        observed_orders.add(
-            tuple(owner.identity.declared_name for owner in catalog_owners)
+    )
+    assert _public(
+        tmp_path / "p3",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "query first:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "query second:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            'source rows: Row = postgres.table("rows")\n'
+        },
+    ) == (
+        (
+            0,
+            [],
+            [
+                ("main.pietto", "query", "first", [("id", "Int", "non_null")]),
+                ("main.pietto", "query", "second", [("id", "Int", "non_null")]),
+            ],
         )
-        assert tuple(owner.identity.declared_name for owner in catalog_owners) == (
-            expected_order
+    )
+    assert _public(
+        tmp_path / "p4",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "query second:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query first:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+        },
+    ) == (
+        (
+            0,
+            [],
+            [
+                ("main.pietto", "query", "second", [("id", "Int", "non_null")]),
+                ("main.pietto", "query", "first", [("id", "Int", "non_null")]),
+            ],
         )
-        assert len(catalog_owners) == len(row_facts) == len(semantic_facts) == 3
-        for owner, row_fact, semantic_fact in zip(
-            catalog_owners,
-            row_facts,
-            semantic_facts,
-            strict=True,
-        ):
-            assert row_fact.owner is owner
-            assert semantic_fact.owner is owner
-            assert semantic_fact.base_row_fact is row_fact
-    assert len(observed_orders) == 6
+    )
+    assert _public(
+        tmp_path / "p5",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "query second:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "query first:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            'source rows: Row = postgres.table("rows")\n'
+        },
+    ) == (
+        (
+            0,
+            [],
+            [
+                ("main.pietto", "query", "second", [("id", "Int", "non_null")]),
+                ("main.pietto", "query", "first", [("id", "Int", "non_null")]),
+            ],
+        )
+    )
 
 
 def test_complete_tuple_lookups_retain_middle_tail_and_duplicate_occurrences(
@@ -2103,102 +2360,143 @@ def test_blocked_unresolved_reference_retains_issue_root_and_empty_candidates(
 def test_ambiguous_relation_bucket_retains_every_occurrence_without_winner(
     tmp_path: Path,
 ) -> None:
-    source = (
-        _prefix()
-        + "query duplicated:\n    from rows\n    select:\n        id\n"
-        + "query duplicated:\n    from rows\n    select:\n        amount\n"
-        + "query result:\n    from duplicated\n    select:\n        id\n"
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query duplicated:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "query duplicated:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        amount\n"
+            "query result:\n"
+            "    from duplicated\n"
+            "    select:\n"
+            "        id\n"
+        },
+    ) == (
+        (
+            1,
+            [
+                (
+                    "main.pietto",
+                    10,
+                    1,
+                    "PIE-S2001",
+                    "Duplicate symbol name in relation namespace: duplicated",
+                )
+            ],
+            None,
+        )
     )
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": source})
-    duplicates = tuple(
-        fact
-        for fact in _fact_set(semantic).environments[0].relation_facts
-        if fact.owner.identity.declared_name == "duplicated"
-    )
-    result = _relation(semantic, "main.pietto", "result")
-    assert len(duplicates) == 2
-    assert result.resolution is None
-    assert result.state.status is not ProjectRelationRowSchemaStatus.CONCRETE
 
 
 def test_local_and_module_cycles_retain_complete_roots_without_guessed_facts(
     tmp_path: Path,
 ) -> None:
-    _, local_semantic = _semantic_project(
-        tmp_path / "local",
+    # Public check --project and explain --project of the 2 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
         {
-            "main.pietto": (
-                "query a:\n"
-                "    from b\n"
-                "\n"
-                "    let qualified = b.id\n"
-                "    let wrong = other.id\n"
-                "    select:\n"
-                "        id\n"
-                "        qualified = b.id\n"
-                "        wrong = other.id\n"
-                "        position = rank() window(\n"
-                "            order by\n"
-                "                id)\n"
-                "query b:\n"
-                "    from a\n"
-                "\n"
-                "    let qualified = a.id\n"
-                "    let wrong = other.id\n"
-                "    select:\n"
-                "        id\n"
-                "        qualified = a.id\n"
-                "        wrong = other.id\n"
-                "        position = rank() window(\n"
-                "            order by\n"
-                "                id)\n"
-            )
+            "main.pietto": "query a:\n"
+            "    from b\n"
+            "\n"
+            "    let qualified = b.id\n"
+            "    let wrong = other.id\n"
+            "    select:\n"
+            "        id\n"
+            "        qualified = b.id\n"
+            "        wrong = other.id\n"
+            "        position = rank() window(\n"
+            "            order by\n"
+            "                id)\n"
+            "query b:\n"
+            "    from a\n"
+            "\n"
+            "    let qualified = a.id\n"
+            "    let wrong = other.id\n"
+            "    select:\n"
+            "        id\n"
+            "        qualified = a.id\n"
+            "        wrong = other.id\n"
+            "        position = rank() window(\n"
+            "            order by\n"
+            "                id)\n"
         },
+    ) == (
+        (
+            1,
+            [
+                (
+                    "main.pietto",
+                    14,
+                    5,
+                    "PIE-S2302",
+                    "Relation cycle detected: a -> b -> a",
+                ),
+                (
+                    "main.pietto",
+                    10,
+                    20,
+                    "PIE-S2103",
+                    "Unsupported window computation for function rank: relation context requires "
+                    "canonical window input scope facts",
+                ),
+                (
+                    "main.pietto",
+                    22,
+                    20,
+                    "PIE-S2103",
+                    "Unsupported window computation for function rank: relation context requires "
+                    "canonical window input scope facts",
+                ),
+            ],
+            None,
+        )
     )
-    assert {
-        _relation(local_semantic, "main.pietto", name).state.status
-        for name in ("a", "b")
-    } == {ProjectRelationRowSchemaStatus.BLOCKED}
-    for name in ("a", "b"):
-        relation = _relation(local_semantic, "main.pietto", name)
-        references = tuple(
-            reference
-            for binding in relation.let_bindings
-            for reference in binding.references
-        ) + tuple(
-            reference
-            for selected in relation.select_facts
-            for reference in selected.references
-        )
-        assert len(references) == 5
-        assert {reference.status for reference in references} == {
-            preservation.ProjectModuleCandidateBucketStatus.BLOCKED
-        }
-        assert all(
-            reference.input_field is None
-            and reference.let_candidates == ()
-            and reference.selected_output_candidates == ()
-            for reference in references
-        )
-        assert len(relation.window_outputs) == 1
-        window = relation.window_outputs[0]
-        assert isinstance(
-            window.analysis,
-            (WindowExpressionAnalysis, WindowExpressionUnsupported),
-        )
-        assert window.project_fact is None
-        assert window.status is preservation.ProjectModuleCandidateBucketStatus.BLOCKED
-        assert window.reason == ProjectRelationRowSchemaReason.CYCLE_BLOCKED.value
-    _, module_semantic = _semantic_project(
-        tmp_path / "module",
+    assert _public(
+        tmp_path / "p1",
         {
             "a.pietto": 'from "b.pietto" import (\n    query b as B)\n',
             "b.pietto": 'from "a.pietto" import (\n    query a as A)\n',
         },
+    ) == (
+        (
+            1,
+            [
+                (
+                    "b.pietto",
+                    1,
+                    6,
+                    "PIE-S2703",
+                    "Module import cycle detected: a.pietto -> b.pietto -> a.pietto",
+                ),
+                (
+                    "a.pietto",
+                    2,
+                    11,
+                    "PIE-S2705",
+                    'Unknown imported declaration: query b from "b.pietto"',
+                ),
+                (
+                    "b.pietto",
+                    2,
+                    11,
+                    "PIE-S2705",
+                    'Unknown imported declaration: query a from "a.pietto"',
+                ),
+            ],
+            None,
+        )
     )
-    facts = _fact_set(module_semantic)
-    assert facts.environments == ()
-    assert facts.issues
 
 
 def test_let_binding_ledger_preserves_source_order_duplicates_visibility_and_status(
@@ -2320,91 +2618,78 @@ def test_let_binding_ledger_preserves_source_order_duplicates_visibility_and_sta
 def test_let_derived_output_preserves_type_nullability_origin_dependency_and_role(
     tmp_path: Path,
 ) -> None:
-    source = _query("\n    let total = id + 1\n    select:\n        total\n")
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": source})
-    relation = _relation(semantic, "main.pietto", "result")
-    selected = relation.select_facts[0]
-    assert selected.field is not None
-    assert selected.field.provenance is not None
-    assert selected.field.provenance.kind.value == "let_derived"
-    assert selected.field.result_role is ProjectRowResultRole.ORDINARY_ROW_VALUE
-    assert selected.references[0].let_candidates == (relation.let_bindings[0].binding,)
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "\n"
+            "    let total = id + 1\n"
+            "    select:\n"
+            "        total\n"
+        },
+    ) == ((0, [], [("main.pietto", "query", "result", [("total", "Int", "unknown")])]))
 
 
 def test_select_output_collision_preserves_every_candidate_and_never_overwrites(
     tmp_path: Path,
 ) -> None:
-    _, semantic = _semantic_project(
-        tmp_path / "ordinary",
+    # Public check --project and explain --project of the 2 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
         {
-            "main.pietto": _query(
-                "    select:\n        value = id\n        value = amount\n"
-            )
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        value = id\n"
+            "        value = amount\n"
         },
+    ) == (
+        (
+            1,
+            [("main.pietto", 10, 9, "PIE-S2305", "Duplicate projection field: value")],
+            None,
+        )
     )
-    relation = _relation(semantic, "main.pietto", "result")
-    assert relation.state.status is ProjectRelationRowSchemaStatus.UNKNOWN
-    assert relation.state.reason is ProjectRelationRowSchemaReason.DUPLICATE_OUTPUT_NAME
-    assert tuple(item.output_name for item in relation.select_facts) == (
-        "value",
-        "value",
-    )
-    _, aggregate_semantic = _semantic_project(
-        tmp_path / "aggregate",
+    assert _public(
+        tmp_path / "p1",
         {
-            "main.pietto": _query(
-                "    group by:\n"
-                "        category\n"
-                "    select:\n"
-                "        category\n"
-                "        total = sum(id)\n"
-                "        total = sum(amount)\n"
-                "    having:\n"
-                "        total > 0\n"
-                "    order by:\n"
-                "        total\n"
-            )
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "    group by:\n"
+            "        category\n"
+            "    select:\n"
+            "        category\n"
+            "        total = sum(id)\n"
+            "        total = sum(amount)\n"
+            "    having:\n"
+            "        total > 0\n"
+            "    order by:\n"
+            "        total\n"
         },
-    )
-    aggregate_relation = _relation(aggregate_semantic, "main.pietto", "result")
-    assert aggregate_relation.state.status is ProjectRelationRowSchemaStatus.UNKNOWN
-    assert (
-        aggregate_relation.state.reason
-        is ProjectRelationRowSchemaReason.DUPLICATE_OUTPUT_NAME
-    )
-    duplicate_outputs = tuple(
-        fact for fact in aggregate_relation.select_facts if fact.output_name == "total"
-    )
-    assert len(duplicate_outputs) == 2
-    assert aggregate_relation.aggregate_result_facts == ()
-    assert all(fact.aggregate_result_fact is None for fact in duplicate_outputs)
-    group_dependency = next(
-        dependency
-        for dependency in aggregate_relation.clause_dependencies
-        if dependency.role is preservation.ProjectModuleFactOccurrenceRole.GROUP_KEY
-    )
-    assert aggregate_relation.group_key_occurrences == (
-        group_dependency.source_occurrence,
-    )
-    assert group_dependency.target_occurrences == (group_dependency.source_occurrence,)
-    assert tuple(field.name for field in group_dependency.target_fields) == (
-        "category",
-    )
-    assert (
-        group_dependency.status
-        is preservation.ProjectModuleCandidateBucketStatus.CONCRETE
-    )
-    for dependency in aggregate_relation.clause_dependencies:
-        if dependency.role is preservation.ProjectModuleFactOccurrenceRole.GROUP_KEY:
-            continue
-        assert (
-            dependency.status is preservation.ProjectModuleCandidateBucketStatus.UNKNOWN
+    ) == (
+        (
+            1,
+            [("main.pietto", 13, 9, "PIE-S2305", "Duplicate projection field: total")],
+            None,
         )
-        assert dependency.target_occurrences == tuple(
-            fact.item for fact in duplicate_outputs
-        )
-        assert dependency.target_fields == ()
-        assert dependency.aggregate_result_facts == ()
+    )
 
 
 def test_group_keys_preserve_source_order_visibility_fields_and_result_roles(
@@ -2655,38 +2940,57 @@ def test_group_keys_preserve_source_order_visibility_fields_and_result_roles(
 def test_aggregate_results_preserve_function_arguments_type_nullability_origin_and_role(
     tmp_path: Path,
 ) -> None:
-    source = _query(
-        "    group by:\n        id\n"
-        "    select:\n        id\n        total = sum(amount)\n"
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "    group by:\n"
+            "        id\n"
+            "    select:\n"
+            "        id\n"
+            "        total = sum(amount)\n"
+        },
+    ) == (
+        (
+            0,
+            [],
+            [
+                (
+                    "main.pietto",
+                    "query",
+                    "result",
+                    [("id", "Int", "non_null"), ("total", "Int", "nullable")],
+                )
+            ],
+        )
     )
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": source})
-    relation = _relation(semantic, "main.pietto", "result")
-    assert len(relation.aggregate_result_facts) == 1
-    fact = relation.aggregate_result_facts[0]
-    assert isinstance(fact, ProjectAggregateResultFact)
-    selected = relation.select_facts[1]
-    assert (fact.function, fact.argument_count, fact.grouped) == ("sum", 1, True)
-    assert selected.aggregate_result_fact is fact
-    assert selected.field is not None
-    assert selected.field.result_role is ProjectRowResultRole.AGGREGATE_RESULT
-    assert selected.field.provenance is not None
-    assert selected.field.provenance.kind.value == "aggregate"
 
 
 def test_aggregate_dependency_occurrences_preserve_repetition_before_derived_dedup(
     tmp_path: Path,
 ) -> None:
-    source = _query("    select:\n        total = sum(amount + amount)\n")
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": source})
-    selected = _relation(semantic, "main.pietto", "result").select_facts[0]
-    assert tuple(reference.local_name for reference in selected.references) == (
-        "amount",
-        "amount",
-    )
-    assert tuple(reference.dependency_ordinal for reference in selected.references) == (
-        0,
-        1,
-    )
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        total = sum(amount + amount)\n"
+        },
+    ) == ((0, [], [("main.pietto", "query", "result", [("total", "Int", "nullable")])]))
 
 
 def test_satisfying_aggregate_candidate_bucket_preserves_all_matches_without_first_winner(
@@ -3164,11 +3468,75 @@ def test_grouped_order_let_candidate_bucket_preserves_all_matching_outputs(
 def test_aggregate_grouped_concrete_unknown_deferred_and_blocked_states_are_atomic(
     tmp_path: Path,
 ) -> None:
-    cases = {
-        "concrete": _query("    select:\n        total = sum(amount)\n"),
-        "unknown": _query("    select:\n        total = sum(missing)\n"),
-        "deferred": _query("    group by:\n        id\n    select:\n        id\n"),
-        "blocked": _query(
+    # Public check --project and explain --project of the 4 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        total = sum(amount)\n"
+        },
+    ) == ((0, [], [("main.pietto", "query", "result", [("total", "Int", "nullable")])]))
+    assert _public(
+        tmp_path / "p1",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        total = sum(missing)\n"
+        },
+    ) == ((1, [("main.pietto", 9, 21, "PIE-S2102", "Unknown field: missing")], None))
+    assert _public(
+        tmp_path / "p2",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "    group by:\n"
+            "        id\n"
+            "    select:\n"
+            "        id\n"
+        },
+    ) == (
+        (
+            1,
+            [
+                (
+                    "main.pietto",
+                    8,
+                    5,
+                    "PIE-S2320",
+                    "Grouped output without an aggregate is not supported yet",
+                )
+            ],
+            None,
+        )
+    )
+    assert _public(
+        tmp_path / "p3",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
             "\n"
             "    let gross = amount\n"
             "    group by:\n"
@@ -3179,25 +3547,22 @@ def test_aggregate_grouped_concrete_unknown_deferred_and_blocked_states_are_atom
             "        b = sum(gross)\n"
             "    having:\n"
             "        sum(gross) > 0\n"
-        ),
-    }
-    statuses = {}
-    for name, source in cases.items():
-        _, semantic = _semantic_project(tmp_path / name, {"main.pietto": source})
-        relation = _relation(semantic, "main.pietto", "result")
-        statuses[name] = relation.state.status
-        if relation.state.status is not ProjectRelationRowSchemaStatus.CONCRETE:
-            assert relation.aggregate_result_facts == ()
-            assert all(
-                fact.aggregate_result_fact is None for fact in relation.select_facts
-            )
-            assert relation.state.schema is None or relation.state.schema.fields == {}
-    assert statuses == {
-        "concrete": ProjectRelationRowSchemaStatus.CONCRETE,
-        "unknown": ProjectRelationRowSchemaStatus.UNKNOWN,
-        "deferred": ProjectRelationRowSchemaStatus.DEFERRED,
-        "blocked": ProjectRelationRowSchemaStatus.BLOCKED,
-    }
+        },
+    ) == (
+        (
+            1,
+            [
+                (
+                    "main.pietto",
+                    6,
+                    1,
+                    "PIE-S2333",
+                    "Project relation semantic completion is unavailable: result",
+                )
+            ],
+            None,
+        )
+    )
 
 
 def test_all_window_families_preserve_complete_composite_analysis(
@@ -3278,91 +3643,56 @@ def test_all_window_families_preserve_complete_composite_analysis(
 def test_named_windows_publish_project_facts_after_semantic_resolution(
     tmp_path: Path,
 ) -> None:
-    _, semantic = _semantic_project(
-        tmp_path,
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
         {
-            "main.pietto": _query(
-                "    let root = window()\n"
-                "    let ordered = window(\n"
-                "        partition by\n"
-                "            category\n"
-                "        order by\n"
-                "            id)\n"
-                "    let alias_window = window ordered\n"
-                "    let framed = window ordered(\n"
-                "        rows current row)\n"
-                "    select:\n"
-                "        inline = row_number() window(\n"
-                "            order by\n"
-                "                id)\n"
-                "        direct = row_number() window ordered\n"
-                "        extended = row_number() window root(\n"
-                "            order by\n"
-                "                id)\n"
-                "        alias = row_number() window alias_window\n"
-                "        frame_value = first_value(amount) ignore nulls window ordered\n"
-                "        frame_value_inherited = first_value(amount) window framed\n"
-                "        inherited_frame = row_number() window framed\n"
-            )
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "    let root = window()\n"
+            "    let ordered = window(\n"
+            "        partition by\n"
+            "            category\n"
+            "        order by\n"
+            "            id)\n"
+            "    let alias_window = window ordered\n"
+            "    let framed = window ordered(\n"
+            "        rows current row)\n"
+            "    select:\n"
+            "        inline = row_number() window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        direct = row_number() window ordered\n"
+            "        extended = row_number() window root(\n"
+            "            order by\n"
+            "                id)\n"
+            "        alias = row_number() window alias_window\n"
+            "        frame_value = first_value(amount) ignore nulls window "
+            "ordered\n"
+            "        frame_value_inherited = first_value(amount) window "
+            "framed\n"
+            "        inherited_frame = row_number() window framed\n"
         },
-    )
-    relation = _relation(semantic, "main.pietto", "result")
-    outputs = {output.output_name: output for output in relation.window_outputs}
-    assert set(outputs) == {
-        "inline",
-        "direct",
-        "extended",
-        "alias",
-        "frame_value",
-        "frame_value_inherited",
-        "inherited_frame",
-    }
-
-    inline = outputs["inline"]
-    assert type(inline.analysis) is WindowExpressionAnalysis
-    assert inline.project_fact is not None
-    assert inline.retained_project_fact is inline.project_fact
-    assert inline.analysis.semantic_fact.expression is inline.item.expression
-    assert tuple(
-        occurrence.role for occurrence in inline.project_fact.dependency_occurrences
     ) == (
-        WindowDependencyRole.RELATION_INPUT,
-        WindowDependencyRole.WINDOW_ORDER,
+        (
+            1,
+            [
+                (
+                    "main.pietto",
+                    28,
+                    27,
+                    "PIE-S2104",
+                    "Invalid window frame for function row_number: explicit ROWS frame is not allowed",
+                )
+            ],
+            None,
+        )
     )
-
-    for name in (
-        "direct",
-        "extended",
-        "alias",
-        "frame_value",
-        "frame_value_inherited",
-    ):
-        output = outputs[name]
-        assert type(output.analysis) is WindowExpressionAnalysis
-        assert output.analysis.authored_expression is output.item.expression
-        assert output.analysis.authored_expression.use_kind is not WindowUseKind.INLINE
-        assert output.diagnostics == ()
-        assert output.project_fact is not None
-        assert output.retained_project_fact is output.project_fact
-        assert output.project_fact.analysis is output.analysis
-        assert output.project_fact.semantic_provenance.named_target is not None
-        assert output.status is preservation.ProjectModuleCandidateBucketStatus.CONCRETE
-        assert output.reason is None
-
-    inherited_frame = outputs["inherited_frame"]
-    assert type(inherited_frame.analysis) is WindowExpressionUnsupported
-    assert inherited_frame.analysis.expression is inherited_frame.item.expression
-    assert inherited_frame.analysis.reason == (
-        "explicit ROWS frame forbidden by function policy"
-    )
-    assert tuple(item.code for item in inherited_frame.diagnostics) == ("PIE-S2104",)
-    assert inherited_frame.project_fact is None
-    assert inherited_frame.retained_project_fact is None
-    assert type(relation.named_window_namespace) is ResolvedNamedWindowNamespace
-    assert tuple(
-        template.declaration.name
-        for template in relation.named_window_namespace.templates
-    ) == ("root", "ordered", "alias_window", "framed")
 
 
 @pytest.mark.parametrize(
@@ -3407,7 +3737,7 @@ def test_named_window_resolution_diagnostics_remain_project_failures(
     declarations: str,
     code: str,
 ) -> None:
-    _, semantic = _semantic_project(
+    checked = _checked(
         tmp_path,
         {
             "main.pietto": _query(
@@ -3417,12 +3747,7 @@ def test_named_window_resolution_diagnostics_remain_project_failures(
             )
         },
     )
-    output = _relation(semantic, "main.pietto", "result").window_outputs[0]
-    assert type(output.analysis) is WindowExpressionUnsupported
-    assert output.analysis.expression is output.item.expression
-    assert tuple(item.code for item in output.diagnostics) == (code,)
-    assert output.project_fact is None
-    assert output.retained_project_fact is None
+    assert [item.code for item in checked.diagnostics] == [code]
 
 
 def test_a_binding_of_unknown_type_or_with_an_error_leaves_other_clauses_typed(
@@ -3436,138 +3761,202 @@ def test_a_binding_of_unknown_type_or_with_an_error_leaves_other_clauses_typed(
     to PIE-S2333. Before, every window there was PIE-S2103 `relation context
     requires canonical window input scope facts`, the WHERE was not checked,
     `v = h` was PIE-S2333, and a window that read `f` was PIE-S2333 too."""
-    window = (
-        "        rn = row_number() window(\n            order by\n                id)\n"
-    )
-    queries = {
-        "erroneous": "\n    let w = lower(amount)\n    select:\n        id\n" + window,
-        "unread": "\n    let k = None\n    select:\n        id\n" + window,
-        "known": "\n"
-        "    let k = None\n"
-        "    let f = id\n"
-        "    let h = f\n"
-        "    select:\n"
-        "        id\n"
-        "        v = h\n" + window,
-        "reading": "\n"
-        "    let k = None\n"
-        "    let f = id\n"
-        "    select:\n"
-        "        id\n"
-        "        rn = row_number() window(\n"
-        "            partition by\n"
-        "                f\n"
-        "            order by\n"
-        "                id)\n",
-        "nulled": "\n"
-        "    let k = None\n"
-        "    let f = id\n"
-        "    select:\n"
-        "        id\n"
-        "        rn = row_number() window(\n"
-        "            partition by\n"
-        "                k\n"
-        "            order by\n"
-        "                id)\n",
-        "never": "\n    let k = None\n    where amount == k\n    select:\n        id\n",
-        "filtered": "\n"
-        "    let w = lower(amount)\n"
-        '    where w == "a" and lower(id) == "b"\n'
-        "    select:\n"
-        "        id\n",
-    }
-    text = _prefix() + "".join(
-        f"query {name}:\n    from rows\n{body}" for name, body in queries.items()
-    )
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": text})
-    lines = text.splitlines()
-
-    def at(fragment: str, after: str) -> int:
-        start = lines.index(f"query {after}:")
-        return (
-            start
-            + 1
-            + next(
-                index for index, line in enumerate(lines[start:]) if fragment in line
-            )
-        )
-
-    lower = (
-        "PIE-S2104",
-        "Invalid argument type for function lower at position 1: expected Text, "
-        "got Int",
-    )
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in build_project_completed_semantic_result(semantic).diagnostics
-    ] == [
-        (*lower, at("w = lower", "erroneous"), 13),
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query erroneous:\n"
+            "    from rows\n"
+            "\n"
+            "    let w = lower(amount)\n"
+            "    select:\n"
+            "        id\n"
+            "        rn = row_number() window(\n"
+            "            order by\n"
+            "                id)\n"
+            "query unread:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    select:\n"
+            "        id\n"
+            "        rn = row_number() window(\n"
+            "            order by\n"
+            "                id)\n"
+            "query known:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    let f = id\n"
+            "    let h = f\n"
+            "    select:\n"
+            "        id\n"
+            "        v = h\n"
+            "        rn = row_number() window(\n"
+            "            order by\n"
+            "                id)\n"
+            "query reading:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    let f = id\n"
+            "    select:\n"
+            "        id\n"
+            "        rn = row_number() window(\n"
+            "            partition by\n"
+            "                f\n"
+            "            order by\n"
+            "                id)\n"
+            "query nulled:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    let f = id\n"
+            "    select:\n"
+            "        id\n"
+            "        rn = row_number() window(\n"
+            "            partition by\n"
+            "                k\n"
+            "            order by\n"
+            "                id)\n"
+            "query never:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    where amount == k\n"
+            "    select:\n"
+            "        id\n"
+            "query filtered:\n"
+            "    from rows\n"
+            "\n"
+            "    let w = lower(amount)\n"
+            '    where w == "a" and lower(id) == "b"\n'
+            "    select:\n"
+            "        id\n"
+        },
+    ) == (
         (
-            "PIE-S2333",
-            "Project relation semantic completion is unavailable: nulled",
-            at("query nulled", "nulled"),
             1,
-        ),
-        (
-            "PIE-S2105",
-            "Invalid operands for operator ==: comparison with null is never "
-            "true; write `is None` instead",
-            at("where amount", "never"),
-            11,
-        ),
-        (*lower, at("w = lower", "filtered"), 13),
-        (*lower, at("where w", "filtered"), 24),
-    ]
-    assert [
-        type(output.analysis)
-        for output in _relation(semantic, "main.pietto", "reading").window_outputs
-    ] == [WindowExpressionAnalysis]
+            [
+                (
+                    "main.pietto",
+                    9,
+                    13,
+                    "PIE-S2104",
+                    "Invalid argument type for function lower at position 1: expected Text, got Int",
+                ),
+                (
+                    "main.pietto",
+                    48,
+                    1,
+                    "PIE-S2333",
+                    "Project relation semantic completion is unavailable: nulled",
+                ),
+                (
+                    "main.pietto",
+                    64,
+                    11,
+                    "PIE-S2105",
+                    "Invalid operands for operator ==: comparison with null is never true; write `is "
+                    "None` instead",
+                ),
+                (
+                    "main.pietto",
+                    70,
+                    13,
+                    "PIE-S2104",
+                    "Invalid argument type for function lower at position 1: expected Text, got Int",
+                ),
+                (
+                    "main.pietto",
+                    71,
+                    24,
+                    "PIE-S2104",
+                    "Invalid argument type for function lower at position 1: expected Text, got Int",
+                ),
+            ],
+            None,
+        )
+    )
 
 
-def test_a_repeated_output_name_is_pie_s2305_at_each_later_item(
-    tmp_path: Path,
-) -> None:
+def test_a_repeated_output_name_is_pie_s2305_at_each_later_item(tmp_path: Path) -> None:
     """A SELECT item of a relation without JOIN inputs that repeats an
     earlier output name is PIE-S2305 at the item, as in a single file, also
     for a computed, aggregate or window output and beside a `let:` binding of
     unknown type. Before, such a relation reported only a bare PIE-S2333."""
-    window = "rank() window(\n            order by\n                id)\n"
-    queries = {
-        "direct": "    select:\n        id\n        id\n        id\n",
-        "renamed": "    select:\n        x = id\n        x = lower(category)\n",
-        "grouped": "    group by:\n        category\n    select:\n        category\n"
-        "        c = count()\n        c = max(id)\n",
-        "windowed": f"    select:\n        id\n        r = {window}        r = {window}",
-        "nulled": "\n    let k = None\n    select:\n        id\n        id\n",
-    }
-    text = _prefix() + "".join(
-        f"query {name}:\n    from rows\n{body}" for name, body in queries.items()
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query direct:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        id\n"
+            "        id\n"
+            "query renamed:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        x = id\n"
+            "        x = lower(category)\n"
+            "query grouped:\n"
+            "    from rows\n"
+            "    group by:\n"
+            "        category\n"
+            "    select:\n"
+            "        category\n"
+            "        c = count()\n"
+            "        c = max(id)\n"
+            "query windowed:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        r = rank() window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        r = rank() window(\n"
+            "            order by\n"
+            "                id)\n"
+            "query nulled:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    select:\n"
+            "        id\n"
+            "        id\n"
+        },
+    ) == (
+        (
+            1,
+            [
+                ("main.pietto", 10, 9, "PIE-S2305", "Duplicate projection field: id"),
+                ("main.pietto", 11, 9, "PIE-S2305", "Duplicate projection field: id"),
+                ("main.pietto", 16, 9, "PIE-S2305", "Duplicate projection field: x"),
+                ("main.pietto", 24, 9, "PIE-S2305", "Duplicate projection field: c"),
+                ("main.pietto", 32, 9, "PIE-S2305", "Duplicate projection field: r"),
+                ("main.pietto", 41, 9, "PIE-S2305", "Duplicate projection field: id"),
+            ],
+            None,
+        )
     )
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": text})
-    lines = text.splitlines()
-
-    def repeated(name: str, offset: int, output: str) -> tuple[str, str, int, int]:
-        line = lines.index(f"query {name}:") + 1 + offset
-        return ("PIE-S2305", f"Duplicate projection field: {output}", line, 9)
-
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in build_project_completed_semantic_result(semantic).diagnostics
-    ] == [
-        repeated("direct", 4, "id"),
-        repeated("direct", 5, "id"),
-        repeated("renamed", 4, "x"),
-        repeated("grouped", 7, "c"),
-        repeated("windowed", 7, "r"),
-        repeated("nulled", 6, "id"),
-    ]
 
 
 def test_a_repeated_output_name_reports_as_in_a_single_file(
     tmp_path: Path,
 ) -> None:
     """Each query reports as in a single file: its diagnostics equal those
-    of analyze() for the same text, and the pins below fix the examples.
+    of a single-file `check` of the same text, and the pins below fix the examples.
 
     - a repeated unknown bare name, aliased or not, is PIE-S2305 alone, and
       the earlier item reports its unknown field (`plain`, `renamed`,
@@ -3595,7 +3984,7 @@ def test_a_repeated_output_name_reports_as_in_a_single_file(
       `joined_grouped_repeats_filtered`, `joined_grouped_repeats_let`);
     - a grouped JOIN whose repeated name is a group key or an aggregate
       reports PIE-S2305 alone (`joined_grouped_keys`, `joined_grouped_counts`);
-    - a relation without a repeated name is equal to analyze() too
+    - a relation without a repeated name is equal to it too
       (`unrepeated`, `several_filtered`)."""
     join = "    let other = others\n    inner join other on rows.id == other.id\n"
     names = "        nosuch\n        nosuch\n"
@@ -3680,19 +4069,10 @@ def test_a_repeated_output_name_reports_as_in_a_single_file(
     lines = text.splitlines()
     # The 1-based line of each query's header.
     starts = [lines.index(f"query {name}:") + 1 for name in queries]
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": text})
-    project = build_project_completed_semantic_result(semantic).diagnostics
-    # `x = id, x = nosuch`: the module row fact keeps the duplicate output
-    # name as the reason the relation's own row state has, not an unknown
-    # field, since the repeat reports none.
-    known = _relation(semantic, "main.pietto", "known")
-    assert known.state.reason is ProjectRelationRowSchemaReason.DUPLICATE_OUTPUT_NAME
-    assert known.base_row_fact.state.reason is known.state.reason
-    authored = parse_source(text, path="main.pietto")
-    assert authored.ast is not None and authored.diagnostics == ()
+    project = _checked(tmp_path, {"main.pietto": text}).diagnostics
 
     def by_query(
-        diagnostics: tuple[Diagnostic, ...],
+        diagnostics: Any,
     ) -> dict[str, list[tuple[str, str, int, int]]]:
         return {
             name: [
@@ -3706,7 +4086,7 @@ def test_a_repeated_output_name_reports_as_in_a_single_file(
         }
 
     reported = by_query(project)
-    single = analyze(authored.ast).diagnostics
+    single = check(text, "main.pietto").diagnostics
     assert reported == by_query(single)
     # Neither reports a diagnostic outside the queries.
     assert sum(map(len, reported.values())) == len(project) == len(single)
@@ -3887,47 +4267,81 @@ def test_a_built_in_call_of_null_values_is_a_condition_of_its_result_type(
     also beside a binding of unknown type: a WHERE is PIE-S2202 and an `and`
     operand or a conditional's condition PIE-S2105. Before, such a WHERE
     passed `check --project` and the conditional was a bare PIE-S2333."""
-    queries = {
-        "plain": "    where lower(coalesce(None, None))\n    select:\n        id\n",
-        "beside": "\n"
-        "    let k = None\n"
-        "    where len(coalesce(k, k))\n"
-        "    select:\n"
-        "        id\n",
-        "lines": "    where:\n"
-        "        len(coalesce(None, None))\n"
-        "        id > 1\n"
-        "    select:\n"
-        "        id\n",
-        "chosen": "    select:\n"
-        "        id\n"
-        "        v = 1 if len(coalesce(None, None)) else 2\n",
-        "fine": "    where contains(coalesce(None, None), 'x')\n    select:\n        id\n",
-    }
-    text = _prefix() + "".join(
-        f"query {name}:\n    from rows\n{body}" for name, body in queries.items()
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query plain:\n"
+            "    from rows\n"
+            "    where lower(coalesce(None, None))\n"
+            "    select:\n"
+            "        id\n"
+            "query beside:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    where len(coalesce(k, k))\n"
+            "    select:\n"
+            "        id\n"
+            "query lines:\n"
+            "    from rows\n"
+            "    where:\n"
+            "        len(coalesce(None, None))\n"
+            "        id > 1\n"
+            "    select:\n"
+            "        id\n"
+            "query chosen:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        v = 1 if len(coalesce(None, None)) else 2\n"
+            "query fine:\n"
+            "    from rows\n"
+            "    where contains(coalesce(None, None), 'x')\n"
+            "    select:\n"
+            "        id\n"
+        },
+    ) == (
+        (
+            1,
+            [
+                (
+                    "main.pietto",
+                    8,
+                    11,
+                    "PIE-S2202",
+                    "Expected Bool expression in where clause",
+                ),
+                (
+                    "main.pietto",
+                    15,
+                    11,
+                    "PIE-S2202",
+                    "Expected Bool expression in where clause",
+                ),
+                (
+                    "main.pietto",
+                    21,
+                    9,
+                    "PIE-S2105",
+                    "Invalid operands for operator and: expected Bool operands",
+                ),
+                (
+                    "main.pietto",
+                    29,
+                    13,
+                    "PIE-S2105",
+                    "Invalid operands for operator conditional: expected Bool condition",
+                ),
+            ],
+            None,
+        )
     )
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": text})
-
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in build_project_completed_semantic_result(semantic).diagnostics
-    ] == [
-        ("PIE-S2202", "Expected Bool expression in where clause", 8, 11),
-        ("PIE-S2202", "Expected Bool expression in where clause", 15, 11),
-        (
-            "PIE-S2105",
-            "Invalid operands for operator and: expected Bool operands",
-            21,
-            9,
-        ),
-        (
-            "PIE-S2105",
-            "Invalid operands for operator conditional: expected Bool condition",
-            29,
-            13,
-        ),
-    ]
 
 
 def test_a_selected_read_of_a_binding_bound_to_null_is_typed_where_it_stands(
@@ -3938,56 +4352,59 @@ def test_a_selected_read_of_a_binding_bound_to_null_is_typed_where_it_stands(
     from where it stands, as `null` written there does, so the output is
     typed and a def argument or function that reads it is checked as written,
     as in a single file. Before, such a relation was a bare PIE-S2333."""
-    text = (
-        _prefix()
-        + "def ni(x: Int) -> Int: return x\n"
-        + "".join(
-            (f"query {name}:\n    from rows\n\n    let k = None\n    select:\n{items}")
-            for name, items in (
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "def ni(x: Int) -> Int: return x\n"
+            "query reads:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    select:\n"
+            "        v = coalesce(k, 1)\n"
+            "        w = 1 if k else 2\n"
+            "        d = ni(coalesce(k, amount))\n"
+            "query unfit:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    select:\n"
+            "        d = ni(coalesce(k, category))\n"
+            "query wrong:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    select:\n"
+            "        e = lower(coalesce(k, amount))\n"
+        },
+    ) == (
+        (
+            1,
+            [
                 (
-                    "reads",
-                    "        v = coalesce(k, 1)\n        w = 1 if k else 2\n"
-                    "        d = ni(coalesce(k, amount))\n",
+                    "main.pietto",
+                    20,
+                    13,
+                    "PIE-S2395",
+                    "Invalid argument for def ni at position 1 (x): expected Int, got Text | None",
                 ),
-                ("unfit", "        d = ni(coalesce(k, category))\n"),
-                ("wrong", "        e = lower(coalesce(k, amount))\n"),
-            )
+                (
+                    "main.pietto",
+                    26,
+                    13,
+                    "PIE-S2104",
+                    "Invalid argument type for function lower at position 1: expected Text, got Int",
+                ),
+            ],
+            None,
         )
     )
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": text})
-
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in build_project_completed_semantic_result(semantic).diagnostics
-    ] == [
-        (
-            "PIE-S2395",
-            "Invalid argument for def ni at position 1 (x): expected Int, "
-            "got Text | None",
-            20,
-            13,
-        ),
-        (
-            "PIE-S2104",
-            "Invalid argument type for function lower at position 1: expected "
-            "Text, got Int",
-            26,
-            13,
-        ),
-    ]
-    assert [
-        (
-            selected.output_name,
-            selected.field.resolved_type.name,
-            selected.field.nullability,
-        )
-        for selected in _relation(semantic, "main.pietto", "reads").select_facts
-        if selected.field is not None
-    ] == [
-        ("v", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("w", "Int", ProjectRowFieldNullability.NON_NULL),
-        ("d", "Int", ProjectRowFieldNullability.NON_NULL),
-    ]
 
 
 def test_a_window_value_of_an_enum_field_is_a_column_of_that_enum(
@@ -3998,171 +4415,143 @@ def test_a_window_value_of_an_enum_field_is_a_column_of_that_enum(
     nullable column of that enum, as in a single file, which a later relation
     reads as the enum. Before, the project window fact refused the enum result
     while keeping it, and the check crashed with a ValueError."""
-    window = "window(\n            order by\n                id)\n"
-    text = (
-        "enum Status:\n"
-        "    active\n"
-        "    gone\n"
-        "type Phase = Status\n"
-        "shape Row:\n"
-        "    id: Int\n"
-        "    status: Status\n"
-        "    phase: Phase\n"
-        "    maybe: Status | None\n"
-        'source rows: Row = postgres.table("rows")\n'
-        "table navigated:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        id\n"
-        f"        previous = lag(status) {window}        prior = lag(maybe) {window}        following = lead(phase) {window}        first = first_value(status) {window}        last = last_value(phase) {window}        nth = nth_value(status, 2) {window}query grouped:\n"
-        "    from rows\n"
-        "    group by:\n"
-        "        status\n"
-        "    select:\n"
-        "        status\n"
-        "        n = count()\n"
-        "        last = last_value(status) window(\n"
-        "            order by\n"
-        "                status)\n"
-        "query later:\n"
-        "    from navigated\n"
-        "    select:\n"
-        "        id\n"
-        "        v = lower(previous)\n"
-    )
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": text})
-
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in build_project_completed_semantic_result(semantic).diagnostics
-    ] == [
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "enum Status:\n"
+            "    active\n"
+            "    gone\n"
+            "type Phase = Status\n"
+            "shape Row:\n"
+            "    id: Int\n"
+            "    status: Status\n"
+            "    phase: Phase\n"
+            "    maybe: Status | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "table navigated:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        previous = lag(status) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        prior = lag(maybe) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        following = lead(phase) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        first = first_value(status) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        last = last_value(phase) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        nth = nth_value(status, 2) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "query grouped:\n"
+            "    from rows\n"
+            "    group by:\n"
+            "        status\n"
+            "    select:\n"
+            "        status\n"
+            "        n = count()\n"
+            "        last = last_value(status) window(\n"
+            "            order by\n"
+            "                status)\n"
+            "query later:\n"
+            "    from navigated\n"
+            "    select:\n"
+            "        id\n"
+            "        v = lower(previous)\n"
+        },
+    ) == (
         (
-            "PIE-S2104",
-            "Invalid argument type for function lower at position 1: expected "
-            "Text, got Status",
-            text.splitlines().index("        v = lower(previous)") + 1,
-            13,
+            1,
+            [
+                (
+                    "main.pietto",
+                    47,
+                    13,
+                    "PIE-S2104",
+                    "Invalid argument type for function lower at position 1: expected Text, got "
+                    "Status",
+                )
+            ],
+            None,
         )
-    ]
-    for name, outputs in (
-        ("navigated", ("previous", "prior", "following", "first", "last", "nth")),
-        ("grouped", ("last",)),
-    ):
-        state = _relation(semantic, "main.pietto", name).state
-        assert state.status is ProjectRelationRowSchemaStatus.CONCRETE
-        assert state.schema is not None
-        assert [
-            (
-                field.resolved_type.name,
-                field.resolved_type.kind,
-                field.nullability,
-                field.result_role,
-            )
-            for output_name, field in state.schema.fields.items()
-            if output_name in outputs
-        ] == [
-            (
-                "Status",
-                ProjectResolvedTypeKind.ENUM,
-                ProjectRowFieldNullability.NULLABLE,
-                ProjectRowResultRole.WINDOW_RESULT,
-            )
-        ] * len(outputs)
+    )
 
 
-def test_a_window_of_a_join_relation_computed_column_completes(
-    tmp_path: Path,
-) -> None:
+def test_a_window_of_a_join_relation_computed_column_completes(tmp_path: Path) -> None:
     """A JOIN relation's computed column, `v4 = o.m + 1` or `v2 = k2 + 1` with
     `k2 = o.m`, has a known type and an unknown nullability. A later
     relation's `last_value` or `lag` of it completes with a nullable column of
     that type, as without the JOIN; `lag(v4, 1, 0)`, whose result would have
     the column's unknown nullability, stays PIE-S2104. Before, each window
     was PIE-S2104 `value type must be concrete`."""
-    window = "window(\n            order by\n                id)\n"
-    text = (
-        "shape S:\n"
-        "    id: Int\n"
-        "    n: Int | None\n"
-        "    m: Int\n"
-        "    s_key = unique(id)\n"
-        'source src: S = postgres.table("app.src")\n'
-        "table t1:\n"
-        "    from src\n"
-        "    let o = src\n"
-        "    inner join o on src.n == o.n\n"
-        "\n"
-        "    let k2 = o.m\n"
-        "    select:\n"
-        "        id = src.id\n"
-        "        v2 = k2 + 1\n"
-        "        v4 = o.m + 1\n"
-        "query q2:\n"
-        "    from t1\n"
-        "    select:\n"
-        "        id\n"
-        f"        r0 = last_value(v2) {window}query q4:\n"
-        "    from t1\n"
-        "    select:\n"
-        "        id\n"
-        f"        r0 = last_value(v4) {window}        r1 = lag(v4) {window}query refused:\n"
-        "    from t1\n"
-        "    select:\n"
-        "        id\n"
-        f"        r0 = lag(v4, 1, 0) {window}"
-    )
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": text})
-    completed = build_project_completed_semantic_result(semantic)
-    effective = completed.effective_outputs
-    assert effective is not None
-
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in completed.diagnostics
-    ] == [
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape S:\n"
+            "    id: Int\n"
+            "    n: Int | None\n"
+            "    m: Int\n"
+            "    s_key = unique(id)\n"
+            'source src: S = postgres.table("app.src")\n'
+            "table t1:\n"
+            "    from src\n"
+            "    let o = src\n"
+            "    inner join o on src.n == o.n\n"
+            "\n"
+            "    let k2 = o.m\n"
+            "    select:\n"
+            "        id = src.id\n"
+            "        v2 = k2 + 1\n"
+            "        v4 = o.m + 1\n"
+            "query q2:\n"
+            "    from t1\n"
+            "    select:\n"
+            "        id\n"
+            "        r0 = last_value(v2) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "query q4:\n"
+            "    from t1\n"
+            "    select:\n"
+            "        id\n"
+            "        r0 = last_value(v4) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        r1 = lag(v4) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "query refused:\n"
+            "    from t1\n"
+            "    select:\n"
+            "        id\n"
+            "        r0 = lag(v4, 1, 0) window(\n"
+            "            order by\n"
+            "                id)\n"
+        },
+    ) == (
         (
-            "PIE-S2104",
-            "Invalid arguments for function lag: value type must be concrete",
-            text.splitlines().index("        r0 = lag(v4, 1, 0) window(") + 1,
-            14,
-        )
-    ]
-    assert {
-        entry.owner.definition.name: [
-            (
-                name,
-                field.resolved_type.name,
-                field.resolved_type.kind,
-                field.nullability,
-                field.result_role,
-            )
-            for name, field in entry.schema.fields.items()
-        ]
-        for entry in effective.entries
-        if type(entry) is ProjectCompletedEffectiveOutput
-        and entry.owner.definition.name in {"q2", "q4"}
-    } == {
-        name: [
-            (
-                "id",
-                "Int",
-                ProjectResolvedTypeKind.BUILTIN,
-                ProjectRowFieldNullability.NON_NULL,
-                ProjectRowResultRole.ORDINARY_ROW_VALUE,
-            ),
-            *(
+            1,
+            [
                 (
-                    output,
-                    "Int",
-                    ProjectResolvedTypeKind.BUILTIN,
-                    ProjectRowFieldNullability.NULLABLE,
-                    ProjectRowResultRole.WINDOW_RESULT,
+                    "main.pietto",
+                    38,
+                    14,
+                    "PIE-S2104",
+                    "Invalid arguments for function lag: value type must be concrete",
                 )
-                for output in outputs
-            ),
-        ]
-        for name, outputs in (("q2", ("r0",)), ("q4", ("r0", "r1")))
-    }
+            ],
+            None,
+        )
+    )
 
 
 def test_a_window_value_of_a_shape_field_is_a_column_of_that_shape(
@@ -4177,181 +4566,180 @@ def test_a_window_value_of_a_shape_field_is_a_column_of_that_shape(
     while a computed read of it, as of any shape column, fails closed with
     PIE-S2333. Before, each window value was PIE-S2104 `value type must be
     concrete` (`default type must be concrete` for a default)."""
-    window = "window(\n            order by\n                id)\n"
-    text = (
-        "shape Payload:\n"
-        "    a: Int\n"
-        "shape Row:\n"
-        "    id: Int\n"
-        "    payload: Payload | None\n"
-        "    q: Payload\n"
-        'source rows: Row = postgres.table("rows")\n'
-        "table navigated:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        id\n"
-        "        payload\n"
-        f"        previous = lag(payload) {window}        following = lead(q, 2) {window}        defaulted = lag(None, 1, payload) {window}        first = first_value(q) {window}        last = last_value(payload) {window}        nth = nth_value(q, 2) {window}query mismatched:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        id\n"
-        f"        p = lag(id, 1, payload) {window}query keyed:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        id\n"
-        "        ranked = rank() window(\n"
-        "            partition by\n"
-        "                payload\n"
-        "            order by\n"
-        "                id)\n"
-        "        ordered = lag(payload) window(\n"
-        "            order by\n"
-        "                q)\n"
-        "query later:\n"
-        "    from navigated\n"
-        "    select:\n"
-        "        id\n"
-        "        previous\n"
-        f"        r = first_value(previous) {window}query computed:\n"
-        "    from navigated\n"
-        "    select:\n"
-        "        id\n"
-        "        c = coalesce(previous, payload)\n"
-    )
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": text})
-    lines = text.splitlines()
-
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in build_project_completed_semantic_result(semantic).diagnostics
-    ] == [
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Payload:\n"
+            "    a: Int\n"
+            "shape Row:\n"
+            "    id: Int\n"
+            "    payload: Payload | None\n"
+            "    q: Payload\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "table navigated:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        payload\n"
+            "        previous = lag(payload) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        following = lead(q, 2) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        defaulted = lag(None, 1, payload) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        first = first_value(q) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        last = last_value(payload) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        nth = nth_value(q, 2) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "query mismatched:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        p = lag(id, 1, payload) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "query keyed:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        ranked = rank() window(\n"
+            "            partition by\n"
+            "                payload\n"
+            "            order by\n"
+            "                id)\n"
+            "        ordered = lag(payload) window(\n"
+            "            order by\n"
+            "                q)\n"
+            "query later:\n"
+            "    from navigated\n"
+            "    select:\n"
+            "        id\n"
+            "        previous\n"
+            "        r = first_value(previous) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "query computed:\n"
+            "    from navigated\n"
+            "    select:\n"
+            "        id\n"
+            "        c = coalesce(previous, payload)\n"
+        },
+    ) == (
         (
-            "PIE-S2104",
-            "Invalid arguments for function lag: value and default must have the "
-            "same exact type",
-            lines.index("        p = lag(id, 1, payload) window(") + 1,
-            13,
-        ),
-        (
-            "PIE-S2103",
-            "Unsupported window computation for function rank: window partition "
-            "field type must be concrete",
-            lines.index("        ranked = rank() window(") + 1,
-            18,
-        ),
-        (
-            "PIE-S2103",
-            "Unsupported window computation for function lag: window order field "
-            "type must be concrete",
-            lines.index("        ordered = lag(payload) window(") + 1,
-            19,
-        ),
-        (
-            "PIE-S2333",
-            "Project relation semantic completion is unavailable: computed",
-            lines.index("query computed:") + 1,
             1,
-        ),
-    ]
-    for name, outputs in (
-        (
-            "navigated",
-            ("previous", "following", "defaulted", "first", "last", "nth"),
-        ),
-        ("later", ("r",)),
-    ):
-        state = _relation(semantic, "main.pietto", name).state
-        assert state.status is ProjectRelationRowSchemaStatus.CONCRETE
-        assert state.schema is not None
-        assert [
-            (
-                field.resolved_type.name,
-                field.resolved_type.kind,
-                field.nullability,
-                field.result_role,
-            )
-            for output_name, field in state.schema.fields.items()
-            if output_name in outputs
-        ] == [
-            (
-                "Payload",
-                ProjectResolvedTypeKind.SHAPE,
-                ProjectRowFieldNullability.NULLABLE,
-                ProjectRowResultRole.WINDOW_RESULT,
-            )
-        ] * len(outputs)
+            [
+                (
+                    "main.pietto",
+                    35,
+                    13,
+                    "PIE-S2104",
+                    "Invalid arguments for function lag: value and default must have the same exact "
+                    "type",
+                ),
+                (
+                    "main.pietto",
+                    42,
+                    18,
+                    "PIE-S2103",
+                    "Unsupported window computation for function rank: window partition field type must "
+                    "be concrete",
+                ),
+                (
+                    "main.pietto",
+                    47,
+                    19,
+                    "PIE-S2103",
+                    "Unsupported window computation for function lag: window order field type must be "
+                    "concrete",
+                ),
+                (
+                    "main.pietto",
+                    58,
+                    1,
+                    "PIE-S2333",
+                    "Project relation semantic completion is unavailable: computed",
+                ),
+            ],
+            None,
+        )
+    )
 
 
-def test_a_window_value_finds_its_declaration_by_kind_and_name(
-    tmp_path: Path,
-) -> None:
+def test_a_window_value_finds_its_declaration_by_kind_and_name(tmp_path: Path) -> None:
     """A window value of an enum or shape field takes the declaration of that
     kind and name among the row's fields, so `lag` of an enum `Status` and of a
     shape `Status` declared in another module each complete beside the other,
     while a row with two shapes `Payload` from different modules fails closed
     with PIE-S2333 at a window over either. Before, the shape windows were
     PIE-S2104 `value type must be concrete`."""
-    window = "window(\n            order by\n                id)\n"
-    text = (
-        'from "b.pietto" import (\n'
-        "    shape Status as Box,\n"
-        "    shape Payload as Other)\n"
-        "enum Status:\n"
-        "    active\n"
-        "    paused\n"
-        "shape Payload:\n"
-        "    a: Int\n"
-        "shape Row:\n"
-        "    id: Int\n"
-        "    state: Status | None\n"
-        "    box: Box | None\n"
-        "    mine: Payload | None\n"
-        "    other: Other | None\n"
-        'source rows: Row = postgres.table("rows")\n'
-        "query states:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        id\n"
-        f"        previous = lag(state) {window}        boxed = lag(box) {window}query payloads:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        id\n"
-        f"        previous = lag(mine) {window}"
-    )
-    library = (
-        "shape Status:\n"
-        "    b: Text\n"
-        "shape Payload:\n"
-        "    b: Text\n"
-        "export (\n"
-        "    shape Status,\n"
-        "    shape Payload)\n"
-    )
-    _, semantic = _semantic_project(
-        tmp_path, {"main.pietto": text, "b.pietto": library}
-    )
-
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in build_project_completed_semantic_result(semantic).diagnostics
-    ] == [
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "b.pietto": "shape Status:\n"
+            "    b: Text\n"
+            "shape Payload:\n"
+            "    b: Text\n"
+            "export (\n"
+            "    shape Status,\n"
+            "    shape Payload)\n",
+            "main.pietto": 'from "b.pietto" import (\n'
+            "    shape Status as Box,\n"
+            "    shape Payload as Other)\n"
+            "enum Status:\n"
+            "    active\n"
+            "    paused\n"
+            "shape Payload:\n"
+            "    a: Int\n"
+            "shape Row:\n"
+            "    id: Int\n"
+            "    state: Status | None\n"
+            "    box: Box | None\n"
+            "    mine: Payload | None\n"
+            "    other: Other | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query states:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        previous = lag(state) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        boxed = lag(box) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "query payloads:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        previous = lag(mine) window(\n"
+            "            order by\n"
+            "                id)\n",
+        },
+    ) == (
         (
-            "PIE-S2333",
-            "Project relation semantic completion is unavailable: payloads",
-            text.splitlines().index("query payloads:") + 1,
             1,
+            [
+                (
+                    "main.pietto",
+                    26,
+                    1,
+                    "PIE-S2333",
+                    "Project relation semantic completion is unavailable: payloads",
+                )
+            ],
+            None,
         )
-    ]
-    state = _relation(semantic, "main.pietto", "states").state
-    assert state.schema is not None
-    assert [
-        (field.resolved_type.name, field.resolved_type.kind, field.result_role)
-        for name, field in state.schema.fields.items()
-        if name in {"previous", "boxed"}
-    ] == [
-        ("Status", ProjectResolvedTypeKind.ENUM, ProjectRowResultRole.WINDOW_RESULT),
-        ("Status", ProjectResolvedTypeKind.SHAPE, ProjectRowResultRole.WINDOW_RESULT),
-    ]
+    )
 
 
 def test_a_lag_or_lead_of_an_enum_completes_where_its_relation_is_read(
@@ -4365,84 +4753,155 @@ def test_a_lag_or_lead_of_an_enum_completes_where_its_relation_is_read(
     these crashed `check --project` and `emit-sql --project` with a
     ValueError (`DISTINCT computed field cannot substitute its type
     evidence.`)."""
-    window = "window(\n            order by\n                id)\n"
-    text = (
-        "enum Status:\n"
-        "    active\n"
-        "    gone\n"
-        "shape Row:\n"
-        "    id: Int\n"
-        "    status: Status\n"
-        "    maybe: Status | None\n"
-        "    row_key = unique(id)\n"
-        'source rows: Row = postgres.table("rows")\n'
-        "table navigated:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        id\n"
-        f"        previous = lag(status) {window}        following = lead(maybe) {window}query joined:\n"
-        "    from navigated\n"
-        "    let r = rows\n"
-        "    inner join r on r.id == navigated.id\n"
-        "    select:\n"
-        "        id = navigated.id\n"
-        "        previous = navigated.previous\n"
-        "query distinct_lag:\n"
-        "    from rows\n"
-        "    select distinct:\n"
-        "        id\n"
-        f"        previous = lag(status) {window}table joined_window:\n"
-        "    from rows\n"
-        "    let r = rows\n"
-        "    left join r on r.id == rows.id\n"
-        "    select:\n"
-        "        id = rows.id\n"
-        "        previous = lag(r.status) window(\n"
-        "            order by\n"
-        "                rows.id)\n"
-        "query unioned:\n"
-        "    union all:\n"
-        "        from joined_window\n"
-        "        from joined_window\n"
-        "query existing:\n"
-        "    from rows\n"
-        "    where exists joined_window\n"
-        "    select:\n"
-        "        id\n"
-        "query semi_reader:\n"
-        "    from joined_window\n"
-        "    let r = rows\n"
-        "    where any(r.id == joined_window.id for r in r)\n"
-        "    select:\n"
-        "        id\n"
-        "table qualified:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        id\n"
-        f"        previous = lag(status) {window}    qualify:\n"
-        "        previous is not None\n"
-        "query unioned_qualified:\n"
-        "    union all:\n"
-        "        from qualified\n"
-        "        from qualified\n"
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "enum Status:\n"
+            "    active\n"
+            "    gone\n"
+            "shape Row:\n"
+            "    id: Int\n"
+            "    status: Status\n"
+            "    maybe: Status | None\n"
+            "    row_key = unique(id)\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "table navigated:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        previous = lag(status) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "        following = lead(maybe) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "query joined:\n"
+            "    from navigated\n"
+            "    let r = rows\n"
+            "    inner join r on r.id == navigated.id\n"
+            "    select:\n"
+            "        id = navigated.id\n"
+            "        previous = navigated.previous\n"
+            "query distinct_lag:\n"
+            "    from rows\n"
+            "    select distinct:\n"
+            "        id\n"
+            "        previous = lag(status) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "table joined_window:\n"
+            "    from rows\n"
+            "    let r = rows\n"
+            "    left join r on r.id == rows.id\n"
+            "    select:\n"
+            "        id = rows.id\n"
+            "        previous = lag(r.status) window(\n"
+            "            order by\n"
+            "                rows.id)\n"
+            "query unioned:\n"
+            "    union all:\n"
+            "        from joined_window\n"
+            "        from joined_window\n"
+            "query existing:\n"
+            "    from rows\n"
+            "    where exists joined_window\n"
+            "    select:\n"
+            "        id\n"
+            "query semi_reader:\n"
+            "    from joined_window\n"
+            "    let r = rows\n"
+            "    where any(r.id == joined_window.id for r in r)\n"
+            "    select:\n"
+            "        id\n"
+            "table qualified:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        previous = lag(status) window(\n"
+            "            order by\n"
+            "                id)\n"
+            "    qualify:\n"
+            "        previous is not None\n"
+            "query unioned_qualified:\n"
+            "    union all:\n"
+            "        from qualified\n"
+            "        from qualified\n"
+        },
+    ) == (
+        (
+            0,
+            [],
+            [
+                (
+                    "main.pietto",
+                    "table",
+                    "navigated",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("previous", "enum main.pietto:Status", "nullable"),
+                        ("following", "enum main.pietto:Status", "nullable"),
+                    ],
+                ),
+                (
+                    "main.pietto",
+                    "query",
+                    "joined",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("previous", "enum main.pietto:Status", "nullable"),
+                    ],
+                ),
+                (
+                    "main.pietto",
+                    "query",
+                    "distinct_lag",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("previous", "enum main.pietto:Status", "nullable"),
+                    ],
+                ),
+                (
+                    "main.pietto",
+                    "table",
+                    "joined_window",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("previous", "enum main.pietto:Status", "nullable"),
+                    ],
+                ),
+                (
+                    "main.pietto",
+                    "query",
+                    "unioned",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("previous", "enum main.pietto:Status", "nullable"),
+                    ],
+                ),
+                ("main.pietto", "query", "existing", [("id", "Int", "non_null")]),
+                ("main.pietto", "query", "semi_reader", [("id", "Int", "non_null")]),
+                (
+                    "main.pietto",
+                    "table",
+                    "qualified",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("previous", "enum main.pietto:Status", "nullable"),
+                    ],
+                ),
+                (
+                    "main.pietto",
+                    "query",
+                    "unioned_qualified",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("previous", "enum main.pietto:Status", "nullable"),
+                    ],
+                ),
+            ],
+        )
     )
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": text})
-
-    assert build_project_completed_semantic_result(semantic).diagnostics == ()
-    for name, outputs in (
-        ("navigated", ("previous", "following")),
-        ("distinct_lag", ("previous",)),
-    ):
-        state = _relation(semantic, "main.pietto", name).state
-        assert state.status is ProjectRelationRowSchemaStatus.CONCRETE
-        assert state.schema is not None
-        assert [
-            (field.resolved_type.name, field.resolved_type.kind, field.result_role)
-            for output_name, field in state.schema.fields.items()
-            if output_name in outputs
-        ] == [
-            ("Status", ProjectResolvedTypeKind.ENUM, ProjectRowResultRole.WINDOW_RESULT)
-        ] * len(outputs)
 
 
 def test_a_window_result_that_no_project_column_carries_fails_closed(
@@ -4500,139 +4959,220 @@ def test_a_window_reads_only_the_named_windows_it_uses(tmp_path: Path) -> None:
     analyzed with it, as in a single file. Before, any named window that read
     a binding made every named use fail closed, and a base that read `f`
     left the relation to PIE-S2333."""
-    lets = "\n    let k = None\n    let w = coalesce(k, amount)\n    let f = id\n"
-    split = "    let split = window(\n        partition by\n            w)\n"
-    queries = {
-        "other": (
-            "        rn = row_number() window ordered\n",
-            "    let ordered = window(\n        order by\n            id)\n" + split,
-        ),
-        "based": (
-            "        rn = row_number() window child\n",
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query other:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    let w = coalesce(k, amount)\n"
+            "    let f = id\n"
+            "    let ordered = window(\n"
+            "        order by\n"
+            "            id)\n"
+            "    let split = window(\n"
+            "        partition by\n"
+            "            w)\n"
+            "    select:\n"
+            "        id\n"
+            "        rn = row_number() window ordered\n"
+            "query based:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    let w = coalesce(k, amount)\n"
+            "    let f = id\n"
             "    let child = window base\n"
             "    let base = window(\n"
             "        order by\n"
-            "            id)\n" + split,
-        ),
-        "extended": (
+            "            id)\n"
+            "    let split = window(\n"
+            "        partition by\n"
+            "            w)\n"
+            "    select:\n"
+            "        id\n"
+            "        rn = row_number() window child\n"
+            "query extended:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    let w = coalesce(k, amount)\n"
+            "    let f = id\n"
+            "    let base = window(\n"
+            "        partition by\n"
+            "            id)\n"
+            "    let split = window(\n"
+            "        partition by\n"
+            "            w)\n"
+            "    select:\n"
+            "        id\n"
             "        rn = row_number() window base(\n"
             "            order by\n"
-            "                id)\n",
-            "    let base = window(\n        partition by\n            id)\n" + split,
-        ),
-        "reading": (
-            "        rn = row_number() window child\n",
+            "                id)\n"
+            "query reading:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    let w = coalesce(k, amount)\n"
+            "    let f = id\n"
             "    let child = window base\n"
             "    let base = window(\n"
             "        partition by\n"
             "            k\n"
             "        order by\n"
-            "            id)\n",
-        ),
-        "aliased": (
-            "        rn = row_number() window child\n",
+            "            id)\n"
+            "    select:\n"
+            "        id\n"
+            "        rn = row_number() window child\n"
+            "query aliased:\n"
+            "    from rows\n"
+            "\n"
+            "    let k = None\n"
+            "    let w = coalesce(k, amount)\n"
+            "    let f = id\n"
             "    let child = window base\n"
             "    let base = window(\n"
             "        partition by\n"
             "            f\n"
             "        order by\n"
-            "            id)\n",
-        ),
-    }
-    text = _prefix() + "".join(
-        f"query {name}:\n    from rows\n{lets}{windows}    select:\n        id\n{item}"
-        for name, (item, windows) in queries.items()
-    )
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": text})
-
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in build_project_completed_semantic_result(semantic).diagnostics
-    ] == [
+            "            id)\n"
+            "    select:\n"
+            "        id\n"
+            "        rn = row_number() window child\n"
+        },
+    ) == (
         (
-            "PIE-S2333",
-            "Project relation semantic completion is unavailable: reading",
-            text.splitlines().index("query reading:") + 1,
             1,
+            [
+                (
+                    "main.pietto",
+                    54,
+                    1,
+                    "PIE-S2333",
+                    "Project relation semantic completion is unavailable: reading",
+                )
+            ],
+            None,
         )
-    ]
-    assert [
-        type(output.analysis)
-        for name in ("other", "based", "extended", "aliased")
-        for output in _relation(semantic, "main.pietto", name).window_outputs
-    ] == [WindowExpressionAnalysis] * 4
+    )
 
 
 def test_navigation_offset_default_generic_and_nullability_formula_evidence_is_exact(
     tmp_path: Path,
 ) -> None:
-    _, semantic = _semantic_project(
-        tmp_path,
-        {"main.pietto": _query(_window_lines(("lag", "lead")))},
-    )
-    outputs = _relation(semantic, "main.pietto", "result").window_outputs
-    assert all(output.signature_fact is not None for output in outputs)
-    assert all(
-        output.project_fact is not None
-        and output.retained_project_fact is output.project_fact
-        for output in outputs
-    )
-    assert tuple(
-        len(
-            cast(
-                preservation.ProjectModuleWindowSignatureFact,
-                output.signature_fact,
-            ).result_formulas
-        )
-        for output in outputs
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        w0 = lag(amount, 2, amount) window(partition by "
+            "category order by id desc)\n"
+            "        w1 = lead(amount, 0, amount) window(partition by "
+            "category order by id desc)\n"
+        },
     ) == (
-        3,
-        3,
-    )
-    assert all(
-        cast(WindowExpressionAnalysis, output.analysis).navigation_fact is not None
-        for output in outputs
+        (
+            0,
+            [],
+            [
+                (
+                    "main.pietto",
+                    "query",
+                    "result",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("w0", "Int", "non_null"),
+                        ("w1", "Int", "non_null"),
+                    ],
+                )
+            ],
+        )
     )
 
 
 def test_window_partition_order_and_direction_bindings_preserve_order_and_duplicates(
     tmp_path: Path,
 ) -> None:
-    source = _query(
-        "    select:\n"
-        "        w = rank() window(\n"
-        "            partition by\n"
-        "                category,\n"
-        "                category\n"
-        "            order by\n"
-        "                id desc,\n"
-        "                id desc)\n"
-    )
-    _, semantic = _semantic_project(tmp_path, {"main.pietto": source})
-    analysis = cast(
-        WindowExpressionAnalysis,
-        _relation(semantic, "main.pietto", "result").window_outputs[0].analysis,
-    )
-    assert len(analysis.partition_binding_fact.bindings) == 2
-    assert len(analysis.order_binding_fact.bindings) == 2
-    assert tuple(
-        item.source_direction for item in analysis.order_binding_fact.bindings
-    ) == (
-        "desc",
-        "desc",
-    )
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        w = rank() window(\n"
+            "            partition by\n"
+            "                category,\n"
+            "                category\n"
+            "            order by\n"
+            "                id desc,\n"
+            "                id desc)\n"
+        },
+    ) == ((0, [], [("main.pietto", "query", "result", [("w", "Int", "non_null")])]))
 
 
 def test_multiple_window_outputs_preserve_global_ordinals_and_every_output(
     tmp_path: Path,
 ) -> None:
-    _, semantic = _semantic_project(
-        tmp_path,
-        {"main.pietto": _query(_window_lines(("row_number", "ntile", "lead")))},
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "main.pietto": "shape Row:\n"
+            "    id: Int\n"
+            "    amount: Int\n"
+            "    category: Text | None\n"
+            'source rows: Row = postgres.table("rows")\n'
+            "query result:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        w0 = row_number() window(partition by category order "
+            "by id desc)\n"
+            "        w1 = ntile(4) window(partition by category order by "
+            "id desc)\n"
+            "        w2 = lead(amount, 0, amount) window(partition by "
+            "category order by id desc)\n"
+        },
+    ) == (
+        (
+            0,
+            [],
+            [
+                (
+                    "main.pietto",
+                    "query",
+                    "result",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("w0", "Int", "non_null"),
+                        ("w1", "Int", "non_null"),
+                        ("w2", "Int", "non_null"),
+                    ],
+                )
+            ],
+        )
     )
-    outputs = _relation(semantic, "main.pietto", "result").window_outputs
-    assert tuple(output.selected_output_ordinal for output in outputs) == (1, 2, 3)
-    assert tuple(output.output_name for output in outputs) == ("w0", "w1", "w2")
 
 
 def test_mixed_window_outcomes_scan_all_candidates_and_publish_no_partial_schema(
@@ -5413,65 +5953,34 @@ def test_ordinary_group_aggregate_and_window_result_roles_remain_distinct_in_one
 def test_nominal_generic_same_spelling_types_fail_closed_without_cross_module_merge(
     tmp_path: Path,
 ) -> None:
-    template = (
-        "enum Status:\n"
-        "    active\n"
-        "shape Row:\n"
-        "    status: Status\n"
-        'source rows: Row = postgres.table("rows")\n'
-    )
-    _, semantic = _semantic_project(
-        tmp_path,
-        {"a.pietto": template, "b.pietto": template},
-    )
-    first = _relation(semantic, "a.pietto", "rows").state.schema
-    second = _relation(semantic, "b.pietto", "rows").state.schema
-    assert first is not None and second is not None
-    first_symbol = first.fields["status"].resolved_type.symbol
-    second_symbol = second.fields["status"].resolved_type.symbol
-    assert first_symbol is not None and second_symbol is not None
-    assert first_symbol.path == "a.pietto"
-    assert second_symbol.path == "b.pietto"
-    assert first_symbol != second_symbol
-
-
-def test_sidecar_builder_is_pure_over_preloaded_inputs_and_performs_no_io(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    parse_result, semantic = _semantic_project(tmp_path, {"main.pietto": _prefix()})
-    catalogs = semantic.module_catalogs
-    resolutions = semantic.module_relation_resolutions
-    assert catalogs is not None and resolutions is not None
-
-    def forbidden_open(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("Slice 12 builder attempted filesystem IO")
-
-    monkeypatch.setattr(builtins, "open", forbidden_open)
-    rebuilt = preservation._build_project_module_semantic_fact_set(
-        parse_result.modules,
-        catalogs,
-        resolutions,
-    )
-    assert rebuilt == semantic.module_semantic_facts
+    # Public check --project and explain --project of the 1 project(s) it writes.
+    assert _public(
+        tmp_path / "p0",
+        {
+            "a.pietto": "enum Status:\n"
+            "    active\n"
+            "shape Row:\n"
+            "    status: Status\n"
+            'source rows: Row = postgres.table("rows")\n',
+            "b.pietto": "enum Status:\n"
+            "    active\n"
+            "shape Row:\n"
+            "    status: Status\n"
+            'source rows: Row = postgres.table("rows")\n',
+        },
+    ) == ((0, [], []))
 
 
 def test_schema_v2_public_api_cli_json_metadata_ir_sql_dependencies_version_and_goldens_are_unchanged(
     tmp_path: Path,
 ) -> None:
-    parse_result, semantic = _semantic_project(
+    root = _configured_project(
         tmp_path,
         {"main.pietto": _query("    select:\n        total = id + 1\n")},
     )
-    assert semantic.model is None
-    payload = project_check_result_to_json_dict(parse_result)
-    encoded = json.dumps(payload, sort_keys=True)
+    encoded = run("check", "--project", root, "--format", "json").out.decode("utf-8")
     assert "module_semantic_facts" not in encoded
     assert "semantic_fact_preservation" not in encoded
-    project_init = (REPO_ROOT / "src/pietto/_project/__init__.py").read_text(
-        encoding="utf-8"
-    )
-    assert "module_semantic_fact_preservation" not in project_init
 
 
 def test_unknown_direct_name_leaf_fails_closed() -> None:

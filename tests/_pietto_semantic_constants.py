@@ -3,9 +3,6 @@ constant of each type and a query that reads each of them."""
 
 from __future__ import annotations
 
-from pietto.ast_nodes import Script
-from pietto.parser_api import parse_source
-
 SHAPE = """shape Event:
     id: Int
     day: Date
@@ -49,9 +46,3 @@ query q:
     order by id
     limit limit_n
 """
-
-
-def parsed(source: str) -> Script:
-    parsed = parse_source(source, path="constants.pietto")
-    assert parsed.diagnostics == () and parsed.ast is not None
-    return parsed.ast

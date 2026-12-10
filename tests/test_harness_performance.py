@@ -311,7 +311,7 @@ def _real_caller(seed: int) -> None:
     forms.generate(seed, "narrow")
 
 
-def test_summary_counts_entries_verifier_runs_and_self_time(tmp_path: Path) -> None:
+def test_summary_counts_entries_and_self_time(tmp_path: Path) -> None:
     # A module outside both the product and the tests, as a library that
     # calls back into the product.
     third = tmp_path / "third_party.py"
@@ -343,20 +343,11 @@ def test_summary_counts_entries_verifier_runs_and_self_time(tmp_path: Path) -> N
     real = [key for key in callers if key[2] == "_real_caller"]
     assert len(real) == 1 and Path(real[0][0]).resolve() == Path(__file__).resolve()
     assert callers[real[0]][0] == 2
-    bodies = {
-        "generate": (code.co_filename, code.co_firstlineno),
-        "absent": (str(HERE / "nowhere.py"), 1),
-    }
-    summary = perf.summarize(stats, Path(forms.__file__), bodies)
+    summary = perf.summarize(stats, Path(forms.__file__))
     # Only the two calls from a test file are top-level: not the call with
     # no recorded caller, not the library's callback, and not the
     # generator's calls of its own functions.
     assert summary["top_level_calls"] == 2
-    assert summary["verifier_runs"] == {"generate": 4, "absent": 0}
-    assert summary["verifier_runs_per_top_level_call"] == {
-        "generate": 2.0,
-        "absent": 0.0,
-    }
     assert summary["most_called"]
     assert all(
         entry["function"].startswith("tests/_pietto_harness_generated_forms.py:")
@@ -374,7 +365,7 @@ def test_profile_witness_parses_two_generated_modules() -> None:
 
     for seed in (0, 1):
         text = forms.module_text(forms.generate(seed, "narrow"), "postgres")
-        assert parse_source(text).ast is not None
+        assert parse_source(text).diagnostics == ()
 
 
 def test_a_profiled_node_runs_alone_and_measures_its_own_work(tmp_path: Path) -> None:
@@ -394,7 +385,7 @@ def test_a_profiled_node_runs_alone_and_measures_its_own_work(tmp_path: Path) ->
             str(out),
         ],
         cwd=ROOT,
-        env=perf._child_environment(ROOT),
+        env=perf._child_environment(),
         capture_output=True,
         text=True,
         timeout=600,
@@ -404,10 +395,11 @@ def test_a_profiled_node_runs_alone_and_measures_its_own_work(tmp_path: Path) ->
     result = json.loads(out.read_text(encoding="utf-8"))
     assert result["collected"] == [WITNESS] and result["outcome"] == "passed"
     assert sorted(result["phases"]) == ["call", "setup", "teardown"]
-    assert Path(result["product"]) == (ROOT / "src" / "pietto").resolve()
-    assert "verifier_bodies_error" not in result and result["verifier_runs"]
-    assert set(result["verifier_runs"].values()) == {0}  # a parse verifies nothing
-    assert result["top_level_calls"] == 2  # ANTLR's callbacks are not counted
+    import pietto
+
+    # The child ran the installed package, the one this process imports.
+    assert Path(result["product"]) == Path(pietto.__file__).resolve().parent
+    assert result["top_level_calls"] == 2  # the extension's own work is not counted
     entries = pstats.Stats(str(stats)).stats  # type: ignore[attr-defined]
     parses = [
         values[1]

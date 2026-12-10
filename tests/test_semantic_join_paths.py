@@ -1,19 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
-
+from _pietto_project_check import _check
+from _pietto_semantic_check import check
 from _pietto_semantic_join_facts import located
-from pietto._project import check as project_check
-from pietto._project.model import build_empty_project_semantic_result
-from pietto._project.project_completed_semantics import (
-    build_project_completed_semantic_result,
-)
-from pietto.errors import Diagnostic, Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
-
 
 # A single-file JOIN without `on` (other than CROSS): a declared relationship
 # never joins by itself, so the JOIN names its FROM input and the relation of
@@ -117,14 +110,14 @@ def _owners(source: str) -> list[tuple[int, str]]:
 
 
 def _errors_by_relation(
-    source: str, diagnostics: tuple[Diagnostic, ...]
-) -> dict[str, tuple[Diagnostic, ...]]:
+    source: str, diagnostics: tuple[Any, ...]
+) -> dict[str, tuple[Any, ...]]:
     """The ERROR diagnostics of `source`, by the table or query holding them."""
 
     owners = _owners(source)
-    found: dict[str, tuple[Diagnostic, ...]] = {}
+    found: dict[str, tuple[Any, ...]] = {}
     for item in diagnostics:
-        if item.severity is Severity.ERROR:
+        if item.severity == "error":
             name = next(
                 name
                 for number, name in reversed(owners)
@@ -134,14 +127,12 @@ def _errors_by_relation(
     return found
 
 
-def _single_file_errors(source: str) -> dict[str, tuple[Diagnostic, ...]]:
-    parsed = parse_source(source, path="main.pietto")
-    assert parsed.ast is not None, parsed.diagnostics
-    return _errors_by_relation(source, analyze(parsed.ast).diagnostics)
+def _single_file_errors(source: str) -> dict[str, tuple[Any, ...]]:
+    return _errors_by_relation(source, check(source).diagnostics)
 
 
 @pytest.fixture(scope="module")
-def resolution() -> dict[str, tuple[Diagnostic, ...]]:
+def resolution() -> dict[str, tuple[Any, ...]]:
     return _single_file_errors(_RESOLUTION_SOURCE)
 
 
@@ -217,7 +208,7 @@ _FAILURES = (
     ("query", "items"), _FAILURES, ids=[case[0] for case in _FAILURES]
 )
 def test_single_file_relationship_join_failures_name_their_cause(
-    resolution: dict[str, tuple[Diagnostic, ...]],
+    resolution: dict[str, tuple[Any, ...]],
     query: str,
     items: tuple[tuple[str, str, str], ...],
 ) -> None:
@@ -302,24 +293,15 @@ query q_hidden:
 
 
 def test_inferred_join_causes_are_the_project_cause_texts_at_the_same_join(
-    tmp_path: Path,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    root = tmp_path / "agreement"
-    root.mkdir()
-    (root / "pietto.toml").write_text(
-        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
-    )
-    (root / "main.pietto").write_text(_AGREEMENT_SOURCE, encoding="utf-8")
-    project = build_project_completed_semantic_result(
-        build_empty_project_semantic_result(
-            project_check.check_project_parse_only(root)
-        )
-    )
     prefix = "Project relation semantic completion is unavailable: "
     causes = [
-        (item.message, item.location.line, item.location.column)
-        for item in project.diagnostics
-        if item.code == "PIE-S2333"
+        (message, line, column)
+        for code, _path, line, column, message in _check(
+            tmp_path, capsys, {"main.pietto": _AGREEMENT_SOURCE}
+        )
+        if code == "PIE-S2333"
     ]
     reported = [
         (f"{prefix}{name} ({item.message})", item.location.line, item.location.column)

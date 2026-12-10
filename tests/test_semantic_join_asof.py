@@ -21,31 +21,8 @@ from _pietto_semantic_join_asof import (
     TIME,
     asof_query,
 )
-from pietto._asof_join import (
-    ASOF_KIND_MESSAGE,
-    ASOF_SOURCE_MESSAGE,
-    AsofForm,
-    asof_form,
-    lower_latest_rows,
-)
-from pietto._project.check import check_project_parse_only
-from pietto._project.model import build_empty_project_semantic_result
-from pietto._project.project_completed_semantics import (
-    build_project_completed_semantic_result,
-)
-from pietto.ast_nodes import (
-    AnyExpr,
-    BinaryExpr,
-    ComparisonExpr,
-    DottedNameExpr,
-    QueryDef,
-    Script,
-    UnaryExpr,
-)
-from pietto.errors import Diagnostic, Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
-from pietto.semantic.model import CheckMode
+import _pietto_cli_public as cli_public
+from _pietto_semantic_check import check
 
 _OTHER = (
     "An asof `on` takes only field `==` keys and one time test; filter the "
@@ -73,11 +50,10 @@ _BOTH = "select order_id = orders.id, c = price.amount_cents"
 
 
 def _diagnostics(source: str) -> list[tuple[int, str, str]]:
-    parsed = parse_source(source, path="asof.pietto")
-    found = (
-        parsed.diagnostics if parsed.ast is None else analyze(parsed.ast).diagnostics
-    )
-    return [(item.location.line, item.code, item.message) for item in found]
+    return [
+        (item.location.line, item.code, item.message)
+        for item in check(source, "asof.pietto").diagnostics
+    ]
 
 
 @pytest.mark.parametrize("kind", ["left", "inner"])
@@ -474,24 +450,30 @@ def test_a_type_refusal_of_an_asof_test_is_at_the_whole_test(
     )
     column = source.splitlines()[JOIN_LINE - 1].index(test) + 1
     expected = [("PIE-S2336", (JOIN_LINE, column, JOIN_LINE, column + len(test)))]
-    parsed = parse_source(source, path="main.pietto")
-    assert parsed.ast is not None
-    for found in (
-        analyze(parsed.ast).diagnostics,
-        _project_found(tmp_path / "p", source),
-    ):
-        assert [
+    assert [
+        (
+            item.code,
             (
-                item.code,
-                (
-                    item.location.line,
-                    item.location.column,
-                    item.location.end_line,
-                    item.location.end_column,
-                ),
-            )
-            for item in found
-        ] == expected
+                item.location.line,
+                item.location.column,
+                item.location.end_line,
+                item.location.end_column,
+            ),
+        )
+        for item in check(source).diagnostics
+    ] == expected
+    assert [
+        (
+            item["code"],
+            (
+                item["location"]["line"],
+                item["location"]["column"],
+                item["location"]["end_line"],
+                item["location"]["end_column"],
+            ),
+        )
+        for item in _project_found(tmp_path / "p", source)
+    ] == expected
 
 
 _DEFS = (
@@ -561,32 +543,25 @@ def test_one_asof_join_per_query_and_asof_stays_a_name() -> None:
     assert _diagnostics(named) == []
 
 
-@pytest.mark.parametrize("mode", list(CheckMode))
-def test_every_asof_refusal_is_an_error_in_every_check_mode(mode: CheckMode) -> None:
+@pytest.mark.parametrize("mode", ["loose", "checked", "strict"])
+def test_every_asof_refusal_is_an_error_in_every_check_mode(mode: str) -> None:
     source = asof_query(
         f"asof left join price on {KEY} and orders.ordered_at > price.valid_from"
     )
-    parsed = parse_source(source, path="asof.pietto")
-    assert parsed.ast is not None
-    found = analyze(parsed.ast, mode_override=mode).diagnostics
-    assert [(item.code, item.severity) for item in found] == [
-        ("PIE-S2336", Severity.ERROR)
-    ]
+    found = check(source, "asof.pietto", "--check-mode", mode).diagnostics
+    assert [(item.code, item.severity) for item in found] == [("PIE-S2336", "error")]
 
 
-def _project_found(root: Path, source: str) -> tuple[Diagnostic, ...]:
+def _project_found(root: Path, source: str) -> list[dict[str, Any]]:
+    """The JSON diagnostics of `check --project` of a one-file project."""
     root.mkdir()
-    (root / "pietto.toml").write_text(
-        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
-    )
-    (root / "main.pietto").write_text(source, encoding="utf-8")
-    return build_project_completed_semantic_result(
-        build_empty_project_semantic_result(check_project_parse_only(root))
-    ).diagnostics
+    project = cli_public.project(root, {"main.pietto": source})
+    result = cli_public.run("check", "--project", str(project), "--format", "json")
+    return result.json["diagnostics"]
 
 
 def _project_diagnostics(root: Path, source: str) -> list[tuple[str, str]]:
-    return [(item.code, item.message) for item in _project_found(root, source)]
+    return [(item["code"], item["message"]) for item in _project_found(root, source)]
 
 
 def test_a_file_and_a_project_admit_the_asof_join_example(tmp_path: Path) -> None:
@@ -698,7 +673,11 @@ _UNLOWERED = {
     ),
 }
 _NOT_YET = ("PIE-S2336", "asof JOIN is not available in projects yet.")
-_SOURCE_ONLY = ("PIE-S2386", ASOF_SOURCE_MESSAGE)
+_SOURCE_ONLY = (
+    "PIE-S2386",
+    "asof JOIN joins only a source: one latest row is proved by the source "
+    "shape's unique(...).",
+)
 _VALUES_TYPE = (
     "PIE-S2361",
     "VALUES column type must be Bool, Int, Float or Text, optionally followed by "
@@ -736,9 +715,6 @@ def test_a_project_lowers_an_asof_join_only_where_normalization_takes_its_any(
         source = source.replace("ordered_at >= price", "ordered_at > price")
         source = source.replace("n.n >= rate", "n.n > rate")
     assert _project_diagnostics(tmp_path / "p", source) == [expected]
-    parsed = parse_source(source, path="main.pietto")
-    assert parsed.ast is not None
-    assert lower_latest_rows(parsed.ast) is parsed.ast
 
 
 _PARENT = (
@@ -794,9 +770,7 @@ def test_an_unlowered_project_asof_join_keeps_its_kind_refusal(
 
     source = SHAPES.format(connector="postgres") + "\nquery q:\n" + _UNLOWERED[name]
     source = source.replace("asof left join", "asof right join")
-    assert _project_diagnostics(tmp_path / "p", source) == [
-        ("PIE-S2336", ASOF_KIND_MESSAGE)
-    ]
+    assert _project_diagnostics(tmp_path / "p", source) == [("PIE-S2336", _KIND)]
 
 
 @pytest.mark.parametrize("name", ["beside_a_let", "in_let_body"])
@@ -846,83 +820,27 @@ def test_a_project_admits_an_aggregate_when_the_asof_keys_match_a_unique_key(
 
 
 @pytest.mark.parametrize(
-    ("lines", "relation"),
+    "lines",
     [
-        ("    let price = prices\n    asof left join price", "prices"),
-        ("    let p = prices\n    let price = p\n    asof left join price", "prices"),
-        ("    asof inner join prices", "prices"),
+        "    let price = prices\n    asof left join price",
+        "    let p = prices\n    let price = p\n    asof left join price",
+        "    asof inner join prices",
     ],
     ids=["let", "let_chain", "direct"],
 )
 def test_a_project_lowers_an_asof_join_to_its_latest_row_test(
-    lines: str, relation: str
+    tmp_path: Path, lines: str
 ) -> None:
+    """A project admits the asof JOIN through a let, a let chain or directly;
+    a refused form is not lowered and keeps its own refusal."""
+
     target = lines.rsplit(" ", 1)[1]
     source = SHAPES.format(connector="postgres") + (
         f"\nquery q:\n    from orders\n{lines} on orders.product_id == "
         f"{target}.product_id and orders.ordered_at >= {target}.valid_from\n"
         "    select order_id = orders.id\n"
     )
-    parsed = parse_source(source, path="asof.pietto")
-    assert parsed.ast is not None
-    lowered = lower_latest_rows(parsed.ast)
-    (clause,) = _query(lowered).join_clauses
-    assert clause.on_clause is not None
-    on = clause.on_clause.expression
-    assert type(on) is BinaryExpr and on.operator == "and"
-    authored, latest = on.left, on.right
-    (written,) = _query(parsed.ast).join_clauses
-    assert written.on_clause is not None
-    assert authored is written.on_clause.expression
-    assert type(latest) is UnaryExpr and latest.operator == "not"
-    found = latest.operand
-    assert type(found) is AnyExpr
-    assert (found.binding_name, found.relation_name) == (
-        "_pietto_asof_later_1",
-        relation,
-    )
-    later = found.binding_name
-    assert _tests(found.predicate) == [
-        ("orders.product_id", "==", f"{later}.product_id"),
-        ("orders.ordered_at", ">=", f"{later}.valid_from"),
-        (f"{later}.valid_from", ">", f"{target}.valid_from"),
+    assert _project_diagnostics(tmp_path / "admitted", source) == []
+    assert _project_diagnostics(tmp_path / "strict", source.replace(">=", ">")) == [
+        ("PIE-S2336", _STRICT)
     ]
-    spans = [node.span for node in _nodes(latest)]
-    assert all(span.occurrence for span in spans)
-    assert len(set(spans)) == len(spans)
-    # Semantics reads the authored form: the latest-row test is no conjunct of it.
-    form = asof_form(clause, {"orders"}, "orders")
-    assert type(form) is AsofForm
-    assert [
-        (".".join(a.parts), ".".join(b.parts)) for a, b in (*form.keys, form.time)
-    ] == [
-        ("orders.product_id", f"{target}.product_id"),
-        ("orders.ordered_at", f"{target}.valid_from"),
-    ]
-    # A refused form is not lowered.
-    strict = parse_source(source.replace(">=", ">"), path="asof.pietto")
-    assert strict.ast is not None
-    assert lower_latest_rows(strict.ast) is strict.ast
-
-
-def _tests(node: object) -> list[tuple[str, str, str]]:
-    if type(node) is BinaryExpr and node.operator == "and":
-        return [*_tests(node.left), *_tests(node.right)]
-    assert type(node) is ComparisonExpr
-    assert type(node.left) is DottedNameExpr and type(node.right) is DottedNameExpr
-    return [(".".join(node.left.parts), node.operator, ".".join(node.right.parts))]
-
-
-def _query(script: Script) -> QueryDef:
-    query = script.definitions[-1]
-    assert type(query) is QueryDef
-    return query
-
-
-def _nodes(node: Any) -> list[Any]:
-    found = [node]
-    for name in ("operand", "predicate", "left", "right"):
-        child = getattr(node, name, None)
-        if child is not None:
-            found.extend(_nodes(child))
-    return found

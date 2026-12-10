@@ -68,7 +68,7 @@ def test_connector_catalog_is_exact_and_static(
 def test_dependencies_and_sqlglot_boundary_are_unchanged() -> None:
     project = tomllib.loads(_read("pyproject.toml"))
 
-    assert project["project"]["dependencies"] == ["antlr4-python3-runtime==4.13.2"]
+    assert project["project"]["dependencies"] == []
     assert "sqlglot" not in _read("pyproject.toml").lower()
     assert 'name = "sqlglot"' not in _read("uv.lock")
 

@@ -1,35 +1,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 import pietto.cli as cli
-from pietto.errors import Severity
-from pietto.ir import (
-    AggregateCallIR,
-    FieldId,
-    FieldRefIR,
-    LiteralIR,
-    NullabilityIR,
-    RelationIR,
-    ScriptIR,
-    SourceSpan,
-    SymbolId,
-    SymbolNamespace,
-    TypeKindIR,
-    TypeRefIR,
-    build_ir,
-)
-from pietto.ir.model import OrderDirectionIR, OrderItemIR
-from pietto.parser_api import parse_file
-from pietto.semantic import analyze
-from pietto.sql import SqlResult, emit_postgres_sql
-from pietto.sql.mysql import emit_mysql_sql
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,45 +14,6 @@ POSTGRES_INPUT = Path("tests/fixtures/phase21/postgres_group_by_aggregate.pietto
 
 MYSQL_INPUT = Path("tests/fixtures/phase21/mysql_group_by_aggregate.pietto")
 
-SPAN = SourceSpan(
-    path="phase21-group-by-hardening.pietto",
-    line=1,
-    column=1,
-    end_line=1,
-    end_column=2,
-)
-
-OWNER = SymbolId(SymbolNamespace.RELATION, "orders")
-
-INT_NON_NULL = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Int",
-    canonical_name="Int",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
-
-FLOAT_NULLABLE = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Float",
-    canonical_name="Float",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NULLABLE,
-)
-
-TEXT_NON_NULL = TypeRefIR(
-    symbol=None,
-    canonical_symbol=None,
-    declared_name="Text",
-    canonical_name="Text",
-    kind=TypeKindIR.BUILTIN,
-    canonical_kind=TypeKindIR.BUILTIN,
-    nullability=NullabilityIR.NON_NULL,
-)
 
 DIALECT_CASES = (
     (POSTGRES_INPUT, "postgres", "postgres.table", 'FROM "grouped_orders"'),
@@ -687,45 +625,6 @@ def test_downstream_from_grouped_cli_json_defines_the_grouped_relation_as_a_cte(
     assert downstream_sql.count("GROUP BY") == 1
     assert "(SELECT" not in downstream_sql
     assert "FROM (" not in downstream_sql
-
-
-@pytest.mark.parametrize(
-    ("input_path", "emitter"),
-    [
-        (POSTGRES_INPUT, emit_postgres_sql),
-        (MYSQL_INPUT, emit_mysql_sql),
-    ],
-)
-@pytest.mark.parametrize(
-    "case",
-    [
-        "unresolved_group_key",
-        "non_field_group_key",
-        "duplicate_group_key",
-        "grouped_order_by",
-        "non_grouped_projection",
-        "pure_grouped_output",
-        "unsupported_aggregate",
-    ],
-)
-def test_malformed_grouped_ir_direct_emitters_fail_closed_with_pie_b1000(
-    input_path: Path,
-    emitter: Callable[[ScriptIR], SqlResult],
-    case: str,
-) -> None:
-    script_ir = _compile(input_path)
-    relation = _relation_ir(script_ir, "revenue_by_status")
-    bad_relation = _malformed_grouped_relation(relation, case)
-    definitions = tuple(
-        bad_relation if definition is relation else definition
-        for definition in script_ir.definitions
-    )
-
-    result = emitter(ScriptIR(definitions=definitions))
-
-    assert result.artifacts == ()
-    assert len(result.diagnostics) == 1
-    assert result.diagnostics[0].code == "PIE-B1000"
 
 
 @pytest.mark.parametrize(
@@ -2247,106 +2146,6 @@ def test_invalid_numeric_literal_aggregate_json_output_does_not_replace_file(
     assert result["output"] == {"path": str(output_path), "written": False}
     assert output_path.read_text(encoding="utf-8") == "old SQL\n"
     assert not tuple(tmp_path.glob("*.tmp"))
-
-
-def _compile(path: Path) -> ScriptIR:
-    parse_result = parse_file(REPO_ROOT / path)
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic_result = analyze(parse_result.ast)
-    assert all(
-        diagnostic.severity is not Severity.ERROR
-        for diagnostic in semantic_result.diagnostics
-    )
-
-    ir_result = build_ir(parse_result.ast, semantic_result.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir
-
-
-def _relation_ir(script_ir: ScriptIR, name: str) -> RelationIR:
-    matches = [
-        definition
-        for definition in script_ir.definitions
-        if isinstance(definition, RelationIR) and definition.name == name
-    ]
-    assert len(matches) == 1
-    return matches[0]
-
-
-def _malformed_grouped_relation(relation: RelationIR, case: str) -> RelationIR:
-    if case == "unresolved_group_key":
-        return replace(
-            relation, group_keys=(replace(relation.group_keys[0], field=None),)
-        )
-    if case == "non_field_group_key":
-        return replace(
-            relation, group_keys=cast(tuple[FieldRefIR, ...], (_literal(1),))
-        )
-    if case == "duplicate_group_key":
-        return replace(
-            relation, group_keys=(relation.group_keys[0], relation.group_keys[0])
-        )
-    if case == "grouped_order_by":
-        return replace(
-            relation,
-            order_by=(
-                OrderItemIR(
-                    expression=_field("customer_id", TEXT_NON_NULL),
-                    direction=OrderDirectionIR.ASC,
-                    span=SPAN,
-                ),
-            ),
-        )
-    if case == "non_grouped_projection":
-        projection = relation.projections[0]
-        return replace(
-            relation,
-            projections=(
-                replace(
-                    projection,
-                    name="customer_id",
-                    expression=_field("customer_id", TEXT_NON_NULL),
-                ),
-                *relation.projections[1:],
-            ),
-        )
-    if case == "pure_grouped_output":
-        return replace(relation, projections=(relation.projections[0],))
-    if case == "unsupported_aggregate":
-        projection = relation.projections[2]
-        assert isinstance(projection.expression, AggregateCallIR)
-        return replace(
-            relation,
-            projections=(
-                *relation.projections[:2],
-                replace(
-                    projection,
-                    expression=replace(
-                        projection.expression,
-                        function="kurtosis",
-                        value_type=FLOAT_NULLABLE,
-                    ),
-                ),
-            ),
-        )
-    raise AssertionError(f"Unknown malformed grouped IR case: {case}")
-
-
-def _literal(value: int) -> LiteralIR:
-    return LiteralIR(span=SPAN, value_type=INT_NON_NULL, value=value)
-
-
-def _field(name: str, value_type: TypeRefIR) -> FieldRefIR:
-    return FieldRefIR(
-        span=SPAN,
-        value_type=value_type,
-        name=name,
-        qualifier=(),
-        field=FieldId(owner=OWNER, name=name),
-    )
 
 
 def _grouped_source(connector: str, body: str) -> str:

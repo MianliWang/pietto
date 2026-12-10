@@ -785,11 +785,13 @@ Since Slice11 the target denominator is 60 cases and 181 public documents per
 target, including the admitted window families, the DISTINCT/ORDER/LIMIT result
 boundaries, the six SET forms and their exact non-support boundaries.
 Default pytest remains offline; it runs the fixture/observer/config/receipt unit
-checks without Docker or database discovery. Real execution is explicit:
+checks without Docker or database discovery. Real execution is explicit and
+installs the given maturin wheel of the checkout (CI passes its run's own) into
+a fresh environment, whose children must load only its glue and extension:
 
 ```text
-UV_PYTHON=3.13.13 uv run python tests/_pietto_target_conformance.py run --target postgres --pins tests/phase66_target_pins.json --evidence-dir /tmp/pietto-target-postgres-new --run-id local-check --run-attempt 1
-UV_PYTHON=3.13.13 uv run python tests/_pietto_target_conformance.py run --target mysql --pins tests/phase66_target_pins.json --evidence-dir /tmp/pietto-target-mysql-new --run-id local-check --run-attempt 1
+UV_PYTHON=3.13.13 uv run python tests/_pietto_target_conformance.py run --target postgres --wheel dist/pietto-*.whl --pins tests/phase66_target_pins.json --evidence-dir /tmp/pietto-target-postgres-new --run-id local-check --run-attempt 1
+UV_PYTHON=3.13.13 uv run python tests/_pietto_target_conformance.py run --target mysql --wheel dist/pietto-*.whl --pins tests/phase66_target_pins.json --evidence-dir /tmp/pietto-target-mysql-new --run-id local-check --run-attempt 1
 ```
 
 Use new owned evidence directories outside the repository. The fixed pins,
@@ -1649,74 +1651,23 @@ no-fallback controls), two failing resolutions and four damaged-installation
 checks; `compat` compares the current and archived S17 installed capability
 matrices, refuses unknown envelopes before SQLite, a recognized schema damage and
 an S18 v7 workspace under the archived S16 runtime, and separates S17 compiled
-code (refused) from a fresh current subject (accepted); `native` runs the original
-S17 joined histories per route, entry and origin in each route's own selected
-installation, routed union captures with no-fallback controls, source deletion,
-a real sink lost reply and the driver-free Arrow tail (publication query, S13
-restart window, retained consumer, reclaim and the Arrow-only refusal of new
-extraction and R2). Registered workers force `PSYCOPG_IMPL=binary`; the damaged
-binary is also observed without that override. Production edits change the
-semantic build identity, so bundles and installed witnesses use the final code.
+code (refused) from a fresh current subject (accepted). Its `native` family
+(the S17 joined histories in each route's installation, the routed union, a real
+sink lost reply and the driver-free Arrow tail) drove the Python job modules and
+retired with them at the native switch. Registered workers force
+`PSYCOPG_IMPL=binary`; the damaged binary is also observed without that
+override. Production edits change the semantic build identity, so bundles and
+installed witnesses use the final code.
 
 
 ## Phase68 S19 joint-assurance validation
 
-[S19](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-19.md) keeps one cumulative dispatch ledger. Ordinary
-tests have no Arrow, database or network: the independently derived required
-matrix equals the producer owners' `native_manifest`/`r2_families`, the five
-inventory damages, evidence classes, the bounded joint model and the J01/J02,
-storage, matrix and equal-guarantee laws on controlled facts, each damage rejected
-by its designated law. Real evidence runs through `scripts/phase68_slice19_probe.py`
-with the harness parent in the union recipe prefix (checkout `src` first, never a
-witness) and every witness in its own route installation: `install` (S18 recipes on
-the current wheel), `compat` (archived S16 refusal and the B19 predecessor from
-their original wheel bytes), `matrix --part i/n` (one owned database per part for
-ordinary, guarded and R2 cells; `--drift` and `--joint` add the fresh-guard refusal
-and the J01/J02/J09 histories), `joint` (the unchanged S18 12-cell history),
-`storage --origin` (the connected J03–J10 history with real Arrow chunks and real
-SIGKILL cuts; J08 coordinator units run in the postgres_rows installation because
-S18's submit preflight requires the selected route drivers), `tuning` (one
-serial/concurrent pair per route, exclusive window; it records the largest set of
-identified native sessions open at one instant before the sink is seen pushing
-back),
-`controls` (the original S03/S09/S08 adapter control families) and `consumer`.
-`check` re-consumes one campaign directory: every cell's raw under the original
-S10/S14 laws, each origin's source-offline tail, every matrix part and the
-campaign's own tuning runs finished with their database removed, and every damage
-family on copies of the real raw, each rejected by its designated law.
-
-With `--queue DIR`, the matrix parts of one target share one claim directory
-instead of a fixed interleaved slice (each part still passes its own distinct
-`--part i/n` label, which `check` requires). Every part walks the R2-admitted declarations
-(the long cells) first, each class in manifest order, and takes a declaration only by
-exclusively creating its claim file, so each declaration is claimed exactly once
-whatever the completion order. A claim is dispatch, not evidence: the union of the
-parts' checked records must still equal the independently derived inventory, which
-`matrix_verdict` (the matrix section of `check`, callable for one target's parts)
-judges. The `--joint` part walks only the R2 class, so its J01/J02/J09 histories,
-which mutate the source and therefore run last in that database, start when that
-class is exhausted rather than after the queue drains. The
-[post-Phase68 performance interlude](spec/post-phase68-performance-interlude-v1.md)
-records the queue and its attempts; the accepted campaign is recorded in that
-interlude's evidence instance.
-
-`consumer` is the local entry for CI-only installed consumers other than the
-interop cells: with explicit `GITHUB_RUN_ID`/`GITHUB_RUN_ATTEMPT` labels it runs
-package smoke with the arrow-ready `--extra-env` cell, the Arrow readiness and
-installed result-product consumers with their `ci_validation.py` checks, and the
-real-consumer `prepare`/`replay`/`verify`. The five `interop-X` package smoke
-cells and their `tests/_pietto_results_interop.py` consumers run in
-`checks_twelve` and `checks_thirteen`; a local run of them uses those jobs'
-commands.
-Replay consumes archived receipts only under their original identity, which equals
-local `HEAD` only before the next commit; nothing is rewritten and the reports are
-LOCAL provenance. The caller names the receipts: `--receipts DIR`,
-`--receipt-audit FILE` (that run's minimal audit record: `head`, `run`, `attempt`
-and each artifact's `name`/`digest`) and `--receipt-identity COMMIT RUN_ID ATTEMPT`,
-refused before any write unless they agree; `check` judges the consumer under the
-same `--receipt-identity`. Package metadata/extras changes must run it before a seal.
-Production edits change the semantic build identity, so bundles and installed
-witnesses would use the final code.
+[S19](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-19.md) keeps one cumulative dispatch ledger. Its
+joint-assurance campaign (`scripts/phase68_slice19_probe.py`, the matrix producer
+and checker, and the tests of their laws) drove the Python job modules and
+retired with them at the native switch; the S19 record above keeps its laws and
+evidence. Its `consumer` family, a local run of CI's installed-consumer steps,
+went with it: those steps run in `ci.yml`'s jobs.
 
 
 ## Phase68 S20 completion-audit validation

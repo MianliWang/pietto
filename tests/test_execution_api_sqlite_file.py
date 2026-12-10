@@ -11,7 +11,6 @@ that need POSIX skip themselves."""
 from __future__ import annotations
 
 import copy
-import dataclasses
 import importlib.util
 import json
 import math
@@ -29,14 +28,9 @@ from typing import Any
 
 import pytest
 
-import _pietto_execution_api as api
 import _pietto_sql_sqlite as files
 
 from pietto import execution
-from pietto._project import project_sqlite_result as results
-from pietto.execution import _sqlite as route
-from pietto.sql.sqlite import QUALIFIED_SQLITE_BUILD
-from _pietto_cli_python_route import on_python, python_route
 
 SCHEMA = (
     "CREATE TABLE orders (id INTEGER NOT NULL, amount INTEGER NOT NULL,"
@@ -51,22 +45,6 @@ FILTERED = """query q(low: Int, word: Text | None):
         note
         ok
         price
-"""
-GROUPED = """query result(v: Int, t: Text):
-    from orders
-    where amount > v
-    group by:
-        ok
-    select:
-        ok
-        n = count()
-        d = count_distinct(note)
-        a = avg(amount)
-        s = sum(id)
-        low = min(price)
-    having n > 0 or t == "x"
-    order by:
-        ok
 """
 SUM = "query result:\n    from orders\n    select:\n        s = sum(id)\n"
 WINDOW_SUM = SUM.replace("sum(id)", "sum(id) window(order by id)")
@@ -89,16 +67,7 @@ COLUMNS = (
     ("ok", "bool", False),
     ("price", "double", False),
 )
-GROUPED_COLUMNS = (
-    ("ok", "bool", False),
-    ("n", "int64", False),
-    ("d", "int64", False),
-    ("a", "double", True),
-    ("s", "int64", True),
-    ("low", "double", True),
-)
 FIRST = (1, "a", True, 1.5)
-GROUPS = [(False, 1, 0, 7.0, 2, 2.5), (True, 2, 2, 7.0, 4, -1.0)]
 # Applied to each native cell: see the `native` fixture.
 NATIVE = pytest.mark.usefixtures("native")
 
@@ -136,12 +105,6 @@ def _compiled(
 @pytest.fixture(scope="module")
 def filtered_query(tmp_path_factory: pytest.TempPathFactory) -> execution.CompiledQuery:
     return _compiled(tmp_path_factory.mktemp("filtered") / "p")
-
-
-@pytest.fixture(scope="module")
-def python_filtered_query(tmp_path_factory):
-    """`filtered_query` built on Python's route, for the tests pinned to it."""
-    return on_python(filtered_query, tmp_path_factory)
 
 
 def _database(
@@ -367,63 +330,6 @@ def _joined_database(
     return path
 
 
-def test_compile_query_compiles_a_join(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A third source that the query does not read leaves its contract entry.
-    python_route(monkeypatch)
-    header = files.JOINED_HEADER + ('\nsource spare: Order = sqlite.table("spare")\n')
-    document = files.joined_contract()
-    document["sources"].append(files.source_entry("spare"))
-    root = files.write(tmp_path / "p", JOINED, document, header)
-    query = execution.compile_query(
-        root,
-        module="main.pietto",
-        kind="query",
-        name="joined",
-        dialect="sqlite",
-        emission_contract="contract.json",
-    )
-    assert (query.dialect, query.parameters, query.slots) == ("sqlite", (), ())
-    assert query.emission is not None
-    assert b'"sql":"SELECT `s0`.`id` AS `id`, `s1`.`name` AS `name` FROM' in (
-        query.emission
-    )
-    facts = route.execution_facts(query._template)
-    assert [(s.name, s.keys) for s in facts.sources] == [
-        ("orders", ()),
-        ("customers", (((0,), True),)),
-    ]
-    assert (facts.joined, facts.aggregated) == (True, False)
-    # Defence 9 refuses a JOIN as any query, before any file (Windows CI).
-    missing = tmp_path / "absent.db"
-    monkeypatch.setattr(route.platform, "machine", lambda: "aarch64")
-    access = execution.SQLiteFileInput(missing)
-    assert _refusal(query, access=access, parameters={}) == (
-        "PIE-R2002",
-        "SQLITE_BUILD",
-    )
-    assert not missing.exists()
-    # The authorizer allows each source's contract columns, and nothing else.
-    attempt = route.SQLiteAttempt(facts, "x.db", (), None)
-    read, ok, deny = sqlite3.SQLITE_READ, sqlite3.SQLITE_OK, sqlite3.SQLITE_DENY
-    allowed = [
-        (read, "orders", "note", "main", None),
-        (read, "customers", "rate", "main", None),
-        (read, "customers", "", "main", None),
-        (sqlite3.SQLITE_PRAGMA, "table_list", "customers", None, None),
-        (sqlite3.SQLITE_PRAGMA, "integrity_check", "orders", None, None),
-    ]
-    denied = [
-        (read, "customers", "note", "main", None),
-        (read, "orders", "rate", "main", None),
-        (read, "spare", "id", "main", None),
-        (sqlite3.SQLITE_PRAGMA, "table_list", "spare", None, None),
-    ]
-    assert [attempt._authorize(*c) for c in allowed] == [ok] * len(allowed)
-    assert [attempt._authorize(*c) for c in denied] == [deny] * len(denied)
-
-
 @NATIVE
 def test_a_result_wider_than_a_database_route_batch_is_delivered_whole(
     tmp_path: Path,
@@ -541,56 +447,6 @@ def test_each_source_of_a_join_passes_every_defence(
 
 
 @NATIVE
-def test_a_joined_read_stops_after_the_batch_that_crosses_the_limits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    python_route(monkeypatch)
-    pa = _pyarrow()
-    # Each order matches every customer of its `ok`: the JOIN fans out.
-    body = JOINED.replace("orders.id == c.id", "orders.ok == c.vip")
-    query = _joined(tmp_path / "p", body)
-    customers = ((1, "a", 1, 0.5), (2, "b", 1, 1.0), (3, "c", 0, 1.5))
-    path = _joined_database(tmp_path / "joined.db", customers=customers)
-    read: list[int] = []
-    bind = results.bind_result
-
-    def counted(pa: Any, rows: Any, columns: Any) -> Any:
-        read.append(len(rows))
-        return bind(pa, rows, columns)
-
-    monkeypatch.setattr(results, "bind_result", counted)
-    # The read measures each batch as delivery does: two batches' bytes
-    # exactly, and the third crosses.
-    single = execution.ExecutionLimits(batch_rows=1)
-    with _handle(query, path, parameters={}, limits=single) as result:
-        charges = [pa.record_batch(batch).nbytes for batch in result]
-    assert len(charges) == 5
-    for limits, delivered in (
-        (execution.ExecutionLimits(batch_rows=1, max_rows=2), [1, 1]),
-        (execution.ExecutionLimits(batch_rows=2, max_bytes=1), []),
-        (execution.ExecutionLimits(batch_rows=1, max_bytes=sum(charges[:2])), [1, 1]),
-        (execution.ExecutionLimits(batch_rows=1, batch_bytes=1), []),
-    ):
-        read.clear()
-        sizes = []
-        handle = _handle(query, path, parameters={}, limits=limits)
-        with pytest.raises(execution.AttemptFailed) as failed:
-            with handle as result:
-                for batch in result:
-                    sizes.append(pa.record_batch(batch).num_rows)
-        assert failed.value.failure.code == "PIE-R3004"
-        assert sizes == delivered
-        # The read stopped with the batch that delivery refused.
-        assert read == [limits.batch_rows] * (len(delivered) + 1)
-    _judged(
-        _handle(query, path, parameters={}),
-        [(1, "a"), (1, "b"), (2, "c"), (3, "a"), (3, "b")],
-        JOINED_COLUMNS,
-        ordered=False,
-    )
-
-
-@NATIVE
 def test_a_batch_is_charged_the_nbytes_its_consumer_imports(tmp_path: Path) -> None:
     """On whichever install runs it, `outcome.bytes` is the sum of the
     delivered batches' `nbytes`, and a batch carries a validity bitmap only
@@ -681,80 +537,6 @@ def test_an_error_past_the_stop_of_a_joined_read_may_not_be_seen(
     assert (failed.value.failure.code, sizes) == (code, delivered)
 
 
-def test_request_checks_refuse_in_order_before_any_file_opens(
-    python_filtered_query: execution.CompiledQuery,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    python_route(monkeypatch)
-    filtered_query = python_filtered_query
-    query = filtered_query
-    missing = tmp_path / "absent.db"
-    file = execution.SQLiteFileInput(missing)
-    pg = execution.PostgresAccess("127.0.0.1", 5432, "d", "u", "p")
-    good: dict[str, Any] = {"access": file, "parameters": ARGUMENTS}
-    postgres = execution.compile_query(
-        api.write_example(tmp_path / "example"),
-        module="main.pietto",
-        kind="table",
-        name="active_items",
-        dialect="postgres",
-        emission_contract="contract.json",
-    )
-    cases: list[tuple[dict[str, Any], tuple[str, str]]] = [
-        ({"route": None}, ("PIE-R1001", "PUBLIC_ROUTE_REQUIRED")),
-        (
-            {"route": "postgres_rows", "access": pg},
-            ("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"),
-        ),
-        ({"route": "duckdb_arrow"}, ("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE")),
-        ({"access": None}, ("PIE-R1001", "PUBLIC_ACCESS_REQUIRED")),
-        ({"access": pg}, ("PIE-R1002", "PUBLIC_ACCESS_TYPE")),
-        ({"access": str(missing)}, ("PIE-R1002", "PUBLIC_ACCESS_TYPE")),
-        ({"premise": ()}, ("PIE-R1002", "PUBLIC_PREMISE_TYPE")),
-        ({"limits": None}, ("PIE-R1001", "PUBLIC_LIMITS_REQUIRED")),
-        ({"isolation": None}, ("PIE-R1001", "PUBLIC_ISOLATION_REQUIRED")),
-        ({"values": [1]}, ("PIE-R1002", "PUBLIC_VALUES_TYPE")),
-        ({"parameters": {1: 2}}, ("PIE-R1002", "PUBLIC_PARAMETERS_TYPE")),
-        ({"values": (1,)}, ("PIE-R1006", "BINDING_SLOTS")),
-        ({"parameters": {"low": 4}}, ("PIE-R1006", "BINDING_PARAMETERS")),
-        (
-            {"parameters": {"low": True, "word": "a"}},
-            ("PIE-R1006", "BINDING_PARAMETER:0:Int"),
-        ),
-        (
-            {"parameters": {"low": 4, "word": "a\0"}},
-            ("PIE-R1006", "BINDING_PARAMETER:1:Text"),
-        ),
-        (
-            {"access": execution.SQLiteFileInput(b"x.db")},
-            ("PIE-R1002", "EXECUTION_ACCESS"),
-        ),
-        ({"access": execution.SQLiteFileInput("")}, ("PIE-R1002", "EXECUTION_ACCESS")),
-        (
-            {"access": execution.SQLiteFileInput("a\0.db")},
-            ("PIE-R1002", "EXECUTION_ACCESS"),
-        ),
-        ({"access": execution.SQLiteFileInput(7)}, ("PIE-R1002", "EXECUTION_ACCESS")),
-        ({"isolation": "serializable"}, ("PIE-R1002", "EXECUTION_ISOLATION")),
-        (
-            {"limits": execution.ExecutionLimits(seconds=0)},
-            ("PIE-R1002", "EXECUTION_LIMITS"),
-        ),
-    ]
-    for change, expected in cases:
-        assert _refusal(query, **(good | change)) == expected, change
-    assert _refusal(postgres, **good) == ("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE")
-    # Defence 9: another platform or build is refused last, before any file.
-    monkeypatch.setattr(route.platform, "machine", lambda: "aarch64")
-    assert _refusal(query, **good) == ("PIE-R2002", "SQLITE_BUILD")
-    monkeypatch.undo()
-    forged = dataclasses.replace(QUALIFIED_SQLITE_BUILD, release="3.53.2")
-    monkeypatch.setattr("pietto.sql.sqlite.QUALIFIED_SQLITE_BUILD", forged)
-    assert _refusal(query, **good) == ("PIE-R2002", "SQLITE_BUILD")
-    assert list(tmp_path.glob("absent*")) == []
-
-
 @pytest.mark.skipif(
     sys.platform == "win32", reason="Windows cannot remove the working directory"
 )
@@ -778,25 +560,6 @@ def test_a_float_parameter_is_finite_before_any_file_opens(tmp_path: Path) -> No
         refused = _refusal(query, access=access, parameters={"x": value})
         assert refused == ("PIE-R1006", "BINDING_PARAMETER:0:Float"), value
     assert not (tmp_path / "absent.db").exists()
-
-
-def test_a_forged_template_or_another_code_identity_is_refused(
-    python_filtered_query: execution.CompiledQuery,
-    monkeypatch,
-) -> None:
-    python_route(monkeypatch)
-    filtered_query = python_filtered_query
-    forged = object.__new__(execution.CompiledQuery)
-    for slot in execution.CompiledQuery.__slots__:
-        object.__setattr__(forged, slot, getattr(filtered_query, slot))
-    template = filtered_query._template
-    good = {"access": execution.SQLiteFileInput("x.db"), "parameters": ARGUMENTS}
-    object.__setattr__(
-        forged, "_template", route.SQLiteTemplate(template.emission, ("other",))
-    )
-    assert _refusal(forged, **good) == ("PIE-R1005", "COMPILED_COMPATIBILITY")
-    object.__setattr__(forged, "_template", route.SQLiteTemplate(None, ()))
-    assert _refusal(forged, **good) == ("PIE-R1004", "BINDING_ARTIFACT")
 
 
 def test_a_bundle_refuses_a_sqlite_query(
@@ -849,47 +612,6 @@ def test_a_filtered_query_returns_its_rows_and_leaves_the_file_unchanged(
 
 
 @NATIVE
-def test_the_aggregates_run_in_one_snapshot_of_a_wal_file(tmp_path: Path) -> None:
-    """A WAL file whose -wal holds the rows: the size counts it, and SQLite
-    leaves the -wal and -shm files beside it, as the effects table states."""
-    _pyarrow()
-    query = _compiled(tmp_path / "p", GROUPED, _contract(id=(0, MAX)))
-    path = tmp_path / "orders.db"
-    writer = sqlite3.connect(path)
-    try:
-        writer.execute("PRAGMA journal_mode = WAL")
-        writer.execute("PRAGMA wal_autocheckpoint = 0")
-        writer.execute(SCHEMA)
-        writer.executemany("INSERT INTO orders VALUES (?, ?, ?, ?, ?)", ROWS)
-        writer.commit()
-        main = path.stat().st_size
-        wal = Path(str(path) + "-wal").stat().st_size
-        assert wal > main
-        arguments = {"v": 4, "t": "x"}
-        if _held_elsewhere(_handle(query, path, parameters=arguments)):
-            return
-        _judged(_handle(query, path, parameters=arguments), GROUPS, GROUPED_COLUMNS)
-        refused = _handle(query, path, parameters=arguments)
-        limit = main + wal - 1
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(route, "MAX_FILE_BYTES", limit)
-            failure = _failed(refused).failure
-        assert (failure.code, failure.detail) == ("PIE-R3004", "SQLITE_FILE_LIMIT")
-    finally:
-        writer.close()
-    # The last writer checkpointed and removed its -wal and -shm files; a
-    # read-only reader of a WAL file creates them again and leaves them.
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["orders.db", "p"]
-    _judged(_handle(query, path, parameters=arguments), GROUPS, GROUPED_COLUMNS)
-    assert sorted(p.name for p in tmp_path.iterdir()) == [
-        "orders.db",
-        "orders.db-shm",
-        "orders.db-wal",
-        "p",
-    ]
-
-
-@NATIVE
 def test_a_symbolic_link_resolves_before_a_parent_step(
     filtered_query: execution.CompiledQuery, tmp_path: Path
 ) -> None:
@@ -920,54 +642,6 @@ def test_a_path_the_system_does_not_read_as_a_file_is_refused(
         "PIE-R2004",
         "SQLITE_FILE_TYPE",
     )
-
-
-@NATIVE
-@pytest.mark.parametrize("stage", ["source", "query"])
-@pytest.mark.parametrize("end", ["DEADLINE", "CANCELLED"])
-def test_a_stop_between_fetches_still_rolls_back(
-    python_filtered_query: execution.CompiledQuery,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    stage: str,
-    end: str,
-) -> None:
-    """A deadline or cancel() that the Python check finds while the text scan
-    or the statement still has rows to fetch: the cursor is closed first, so
-    the interrupt cannot stop ROLLBACK."""
-    python_route(monkeypatch)
-    filtered_query = python_filtered_query
-    _pyarrow()
-    rows = (*ROWS, (4, 9, "a", 0, 0.0), (5, 9, "a", 1, 0.25))
-    path = _database(tmp_path / "orders.db", rows)
-    handle = _handle(filtered_query, path, parameters={"low": 0, "word": "a"})
-    monkeypatch.setattr(route, "FETCH_ROWS", 1)
-    real = route.SQLiteAttempt._checkpoint
-    seen: list[bool] = []
-
-    def checkpoint(attempt: Any) -> None:
-        if attempt.session_id is not None:
-            seen.append(attempt._checking)
-            # The first check of the source runs before its text scan.
-            if seen.count(True) == 2 if stage == "source" else not seen[-1]:
-                if end == "CANCELLED":
-                    # As if from another thread during the last fetch.
-                    handle.cancel()
-                else:
-                    attempt.deadline_expired = True
-        real(attempt)
-
-    monkeypatch.setattr(route.SQLiteAttempt, "_checkpoint", checkpoint)
-    failed = _failed(handle)
-    assert failed.failure.code == ("PIE-R3001" if end == "DEADLINE" else "PIE-R3009")
-    outcome = handle.outcome
-    assert (outcome.end, outcome.transaction, outcome.cleanup) == (
-        end,
-        "ROLLBACK_ACK",
-        "CLOSED",
-    )
-    assert outcome.cleanup_failures == () and outcome.cancel_sent
-    assert seen[-1] is (stage == "source")
 
 
 @NATIVE
@@ -1218,84 +892,6 @@ def test_immutable_would_read_old_rows_where_the_route_reads_the_last_commit(
 
 
 @NATIVE
-@pytest.mark.parametrize("mode", ["delete", "wal"])
-def test_a_writer_during_the_attempt_changes_nothing_it_reads(
-    mode: str,
-    python_filtered_query: execution.CompiledQuery,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Defence 7: after the integrity check and before any row is read, a
-    writer replaces the source with a table the checks refuse. In
-    rollback-journal mode the attempt's read lock fails its commit; in WAL
-    mode it commits, and the attempt keeps its snapshot of schema and data,
-    which the next attempt no longer sees."""
-    python_route(monkeypatch)
-    filtered_query = python_filtered_query
-    _pyarrow()
-    path = _database(
-        tmp_path / "orders.db", ROWS, SCHEMA, f"PRAGMA journal_mode = {mode}"
-    )
-    handle = _handle(filtered_query, path)
-    real = route.SQLiteAttempt._checkpoint
-    writes: list[object] = []
-
-    def checkpoint(attempt: Any) -> None:
-        if attempt.session_id is not None and not writes:
-            with closing(sqlite3.connect(path, timeout=0)) as writer:
-                try:
-                    writer.execute("DROP TABLE orders")
-                    writer.execute(TYPED)
-                    writer.execute("INSERT INTO orders VALUES (1, 'x', 'a', 2, 'y')")
-                    writer.commit()
-                    writes.append("COMMIT")
-                except sqlite3.OperationalError as error:
-                    writes.append(error.sqlite_errorcode)
-        real(attempt)
-
-    monkeypatch.setattr(route.SQLiteAttempt, "_checkpoint", checkpoint)
-    _judged(handle, [FIRST])
-    monkeypatch.undo()
-    if mode == "delete":
-        assert writes == [sqlite3.SQLITE_BUSY]
-        _judged(_handle(filtered_query, path), [FIRST])
-    else:
-        assert writes == ["COMMIT"]
-        failure = _failed(_handle(filtered_query, path)).failure
-        assert (failure.code, failure.detail) == (R2007, "SQLITE_SOURCE_OBJECT")
-
-
-@NATIVE
-@pytest.mark.parametrize(
-    ("limit", "detail"),
-    [
-        ("MAX_SOURCE_ROWS", "SQLITE_SOURCE_LIMIT"),
-        ("MAX_FILE_BYTES", "SQLITE_FILE_LIMIT"),
-    ],
-)
-def test_the_file_and_row_limits_refuse_before_the_statement(
-    python_filtered_query: execution.CompiledQuery,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    limit: str,
-    detail: str,
-) -> None:
-    python_route(monkeypatch)
-    filtered_query = python_filtered_query
-    _pyarrow()
-    path = _database(tmp_path / "orders.db")
-    bound = {
-        "MAX_SOURCE_ROWS": len(ROWS) - 1,
-        "MAX_FILE_BYTES": path.stat().st_size - 1,
-    }
-    monkeypatch.setattr(route, limit, bound[limit])
-    failure = _failed(_handle(filtered_query, path)).failure
-    assert (failure.code, failure.detail) == ("PIE-R3004", detail)
-    monkeypatch.setattr(route, limit, bound[limit] + 1)
-    assert _table(_pyarrow(), _handle(filtered_query, path)).num_rows == 1
-
-
-@NATIVE
 def test_windows_run_on_the_route(tmp_path: Path) -> None:
     """The ranking functions pass the authorizer, and each window's result
     column is checked as its document describes it."""
@@ -1385,68 +981,6 @@ def test_range_proved_arithmetic_runs_on_a_file_that_holds_its_ranges(
     past = _database(tmp_path / "past.db", _row(amount=101))
     failure = _failed(_handle(query, past, parameters=None)).failure
     assert (failure.code, failure.detail) == (R2007, "SQLITE_SOURCE_VALUES")
-
-
-def _armed(monkeypatch: pytest.MonkeyPatch, react: Any) -> None:
-    """Every SQLite step calls the progress handler, and `react` runs as the
-    deadline check once the session holds its snapshot."""
-    monkeypatch.setattr(route, "PROGRESS_STEPS", 1)
-
-    def expired(self: Any) -> bool:
-        return self.session_id is not None and react(self)
-
-    monkeypatch.setattr(route.SQLiteAttempt, "_expired", expired)
-
-
-@NATIVE
-def test_the_deadline_interrupts_a_running_statement(
-    python_filtered_query: execution.CompiledQuery,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    python_route(monkeypatch)
-    filtered_query = python_filtered_query
-    _pyarrow()
-    path = _database(tmp_path / "orders.db")
-    handle = _handle(filtered_query, path)
-    _armed(monkeypatch, lambda attempt: True)
-    failed = _failed(handle)
-    assert (failed.failure.code, failed.failure.detail) == (
-        "PIE-R3001",
-        "SQLITE_ERRORCODE_9",
-    )
-    outcome = handle.outcome
-    assert (outcome.end, outcome.transaction, outcome.cleanup) == (
-        "DEADLINE",
-        "ROLLBACK_ACK",
-        "CLOSED",
-    )
-    assert outcome.deadline_expired and outcome.cancel_sent
-
-
-@NATIVE
-def test_cancel_interrupts_a_running_statement(
-    python_filtered_query: execution.CompiledQuery,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    python_route(monkeypatch)
-    filtered_query = python_filtered_query
-    _pyarrow()
-    path = _database(tmp_path / "orders.db")
-    handle = _handle(filtered_query, path)
-
-    def cancel(attempt: Any) -> bool:
-        handle.cancel()
-        return False
-
-    _armed(monkeypatch, cancel)
-    failed = _failed(handle)
-    assert failed.failure.code == "PIE-R3009"
-    outcome = handle.outcome
-    assert outcome.end == "CANCELLED" and not outcome.deadline_expired
-    assert outcome.cancel_requested and outcome.cancel_sent and outcome.cancel_observed
-    assert outcome.transaction == "ROLLBACK_ACK"
 
 
 @NATIVE

@@ -2,15 +2,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
+from _pietto_cli_public import emit_sql
+from _pietto_semantic_check import check, projections
 
 import pietto.cli as cli
-from pietto.ast_nodes import QueryDef, Script, TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import EffectiveNullability, SemanticResult, TypeKind, analyze
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -25,7 +23,7 @@ SOURCE_PREFIX = (
 
 
 def test_grouped_semantic_schema_for_bare_key_and_aggregates() -> None:
-    script = _parse(
+    source = (
         SOURCE_PREFIX + "table grouped_orders:\n"
         "    from orders\n"
         "    group by:\n"
@@ -36,25 +34,19 @@ def test_grouped_semantic_schema_for_bare_key_and_aggregates() -> None:
         "        revenue = sum(amount)\n"
         "        average_score = avg(score)\n"
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    result = check(source)
 
     assert _errors(result) == []
-    assert list(schema.fields) == ["status", "total", "revenue", "average_score"]
-    _assert_field(schema.fields["status"], "Text", EffectiveNullability.NON_NULL)
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NON_NULL)
-    _assert_field(schema.fields["revenue"], "Int", EffectiveNullability.NULLABLE)
-    _assert_field(
-        schema.fields["average_score"],
-        "Float",
-        EffectiveNullability.NULLABLE,
-    )
+    assert list(_schema(source)) == ["status", "total", "revenue", "average_score"]
+    _assert_field(source, "status", "Text", "non_null")
+    _assert_field(source, "total", "Int", "non_null")
+    _assert_field(source, "revenue", "Int", "nullable")
+    _assert_field(source, "average_score", "Float", "nullable")
 
 
 def test_grouped_semantic_schema_for_qualified_key_and_alias() -> None:
-    script = _parse(
+    source = (
         SOURCE_PREFIX + "query grouped_orders:\n"
         "    from orders\n"
         "    group by:\n"
@@ -63,19 +55,17 @@ def test_grouped_semantic_schema_for_qualified_key_and_alias() -> None:
         "        bucket = orders.region\n"
         "        score_total = sum(score)\n"
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    result = check(source)
 
     assert _errors(result) == []
-    assert list(schema.fields) == ["bucket", "score_total"]
-    _assert_field(schema.fields["bucket"], "Text", EffectiveNullability.NULLABLE)
-    _assert_field(schema.fields["score_total"], "Float", EffectiveNullability.NULLABLE)
+    assert list(_schema(source)) == ["bucket", "score_total"]
+    _assert_field(source, "bucket", "Text", "nullable")
+    _assert_field(source, "score_total", "Float", "nullable")
 
 
 def test_equivalent_bare_and_qualified_group_keys_diagnose_later_duplicate() -> None:
-    script = _parse(
+    source = (
         SOURCE_PREFIX + "table grouped_orders:\n"
         "    from orders\n"
         "    group by:\n"
@@ -85,20 +75,16 @@ def test_equivalent_bare_and_qualified_group_keys_diagnose_later_duplicate() -> 
         "        status\n"
         "        total = count()\n"
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    result = check(source)
 
     assert _errors(result) == [
         ("PIE-S2317", "Duplicate GROUP BY key: orders.status"),
     ]
-    _assert_field(schema.fields["status"], "Text", EffectiveNullability.NON_NULL)
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NON_NULL)
 
 
 def test_unknown_group_key_suppresses_dependent_projection_cascade() -> None:
-    script = _parse(
+    source = (
         SOURCE_PREFIX + "table grouped_orders:\n"
         "    from orders\n"
         "    group by:\n"
@@ -107,22 +93,17 @@ def test_unknown_group_key_suppresses_dependent_projection_cascade() -> None:
         "        missing\n"
         "        total = count()\n"
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    result = check(source)
 
     assert _errors(result) == [
         ("PIE-S2102", "Unknown field: missing"),
     ]
     assert "PIE-S2318" not in _error_codes(result)
-    assert schema.fields["missing"].resolved_type.kind is TypeKind.UNKNOWN
-    assert schema.fields["missing"].nullability is EffectiveNullability.UNKNOWN
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NON_NULL)
 
 
 def test_non_grouped_plain_projection_is_rejected_with_unknown_schema_field() -> None:
-    script = _parse(
+    source = (
         SOURCE_PREFIX + "table grouped_orders:\n"
         "    from orders\n"
         "    group by:\n"
@@ -131,21 +112,16 @@ def test_non_grouped_plain_projection_is_rejected_with_unknown_schema_field() ->
         "        customer_id\n"
         "        total = count()\n"
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    result = check(source)
 
     assert _errors(result) == [
         ("PIE-S2318", "Grouped projection is not a GROUP BY key: customer_id"),
     ]
-    assert schema.fields["customer_id"].resolved_type.kind is TypeKind.UNKNOWN
-    assert schema.fields["customer_id"].nullability is EffectiveNullability.UNKNOWN
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NON_NULL)
 
 
 def test_scalar_group_key_expression_projection_keeps_its_checked_type() -> None:
-    script = _parse(
+    source = (
         SOURCE_PREFIX + "table grouped_orders:\n"
         "    from orders\n"
         "    group by:\n"
@@ -154,18 +130,16 @@ def test_scalar_group_key_expression_projection_keeps_its_checked_type() -> None
         "        label = lower(status)\n"
         "        total = count()\n"
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    result = check(source)
 
     assert _errors(result) == []
-    _assert_field(schema.fields["label"], "Text", EffectiveNullability.NON_NULL)
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NON_NULL)
+    _assert_field(source, "label", "Text", "non_null")
+    _assert_field(source, "total", "Int", "non_null")
 
 
 def test_unaliased_grouped_aggregate_projection_is_rejected_and_suppressed() -> None:
-    script = _parse(
+    source = (
         SOURCE_PREFIX + "table grouped_orders:\n"
         "    from orders\n"
         "    group by:\n"
@@ -174,20 +148,16 @@ def test_unaliased_grouped_aggregate_projection_is_rejected_and_suppressed() -> 
         "        status\n"
         "        count()\n"
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    result = check(source)
 
     assert _errors(result) == [
         ("PIE-S2313", "Aggregate count() projection requires an explicit alias"),
     ]
-    assert list(schema.fields) == ["status"]
-    _assert_field(schema.fields["status"], "Text", EffectiveNullability.NON_NULL)
 
 
 def test_pure_grouping_without_aggregate_is_deferred_but_schema_is_known() -> None:
-    script = _parse(
+    source = (
         SOURCE_PREFIX + "table grouped_orders:\n"
         "    from orders\n"
         "    group by:\n"
@@ -195,31 +165,26 @@ def test_pure_grouping_without_aggregate_is_deferred_but_schema_is_known() -> No
         "    select:\n"
         "        status\n"
     )
-    relation = _relation(script)
 
-    result = analyze(script)
-    schema = result.model.relation_row_schemas[relation]
+    result = check(source)
 
     assert _errors(result) == [
         ("PIE-S2320", "Grouped output without an aggregate is not supported yet"),
     ]
-    _assert_field(schema.fields["status"], "Text", EffectiveNullability.NON_NULL)
 
 
 @pytest.mark.parametrize("order_item", ["sum(amount) desc", "orders.status"])
 def test_unsupported_grouped_order_by_items_emit_s2321(order_item: str) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table grouped_orders:\n"
-            "    from orders\n"
-            "    group by:\n"
-            "        status\n"
-            "    select:\n"
-            "        status\n"
-            "        total = count()\n"
-            "    order by:\n"
-            f"        {order_item}\n"
-        )
+    result = check(
+        SOURCE_PREFIX + "table grouped_orders:\n"
+        "    from orders\n"
+        "    group by:\n"
+        "        status\n"
+        "    select:\n"
+        "        status\n"
+        "        total = count()\n"
+        "    order by:\n"
+        f"        {order_item}\n"
     )
 
     assert _errors(result) == [
@@ -271,13 +236,11 @@ def test_grouped_relation_over_a_source_without_a_shape_checks_by_field_name(
     body: str,
     expected: tuple[str, str, int, int],
 ) -> None:
-    result = analyze(
-        _parse(
-            'source items = postgres.table("shop.items")\n'
-            "query q:\n"
-            "    from items\n"
-            "    group by kind\n" + body
-        )
+    result = check(
+        'source items = postgres.table("shop.items")\n'
+        "query q:\n"
+        "    from items\n"
+        "    group by kind\n" + body
     )
 
     # Before: no grouping rule was checked over a row of unknown type, and SQL
@@ -290,7 +253,7 @@ def test_grouped_relation_over_a_source_without_a_shape_checks_by_field_name(
             diagnostic.location.column,
         )
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ] == [expected]
 
 
@@ -298,15 +261,13 @@ def test_grouped_relation_over_a_source_without_a_shape_checks_by_field_name(
 def test_grouped_order_by_over_a_source_without_a_shape_is_refused_whole(
     key: str,
 ) -> None:
-    result = analyze(
-        _parse(
-            'source items = postgres.table("shop.items")\n'
-            "query q:\n"
-            "    from items\n"
-            "    group by kind\n"
-            "    select:\n        kind\n        n = count()\n"
-            f"    order by {key}\n"
-        )
+    result = check(
+        'source items = postgres.table("shop.items")\n'
+        "query q:\n"
+        "    from items\n"
+        "    group by kind\n"
+        "    select:\n        kind\n        n = count()\n"
+        f"    order by {key}\n"
     )
 
     # As before, whatever the key: emission does not take such a relation.
@@ -318,7 +279,7 @@ def test_grouped_order_by_over_a_source_without_a_shape_is_refused_whole(
             diagnostic.location.column,
         )
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ] == [
         (
             "PIE-S2321",
@@ -331,18 +292,16 @@ def test_grouped_order_by_over_a_source_without_a_shape_is_refused_whole(
 
 
 def test_duplicate_group_key_over_a_source_without_a_shape_is_refused() -> None:
-    result = analyze(
-        _parse(
-            'source items = postgres.table("shop.items")\n'
-            "query q:\n"
-            "    from items\n"
-            "    group by:\n"
-            "        kind\n"
-            "        items.kind\n"
-            "    select:\n"
-            "        kind\n"
-            "        n = count()\n"
-        )
+    result = check(
+        'source items = postgres.table("shop.items")\n'
+        "query q:\n"
+        "    from items\n"
+        "    group by:\n"
+        "        kind\n"
+        "        items.kind\n"
+        "    select:\n"
+        "        kind\n"
+        "        n = count()\n"
     )
 
     assert [
@@ -353,7 +312,7 @@ def test_duplicate_group_key_over_a_source_without_a_shape_is_refused() -> None:
             diagnostic.location.column,
         )
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ] == [("PIE-S2317", "Duplicate GROUP BY key: items.kind", 6, 9)]
 
 
@@ -393,16 +352,14 @@ def test_grouped_aggregate_invalid_shapes_match_phase20_behavior(
     projection: str,
     expected: tuple[str, str],
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE_PREFIX + "table grouped_orders:\n"
-            "    from orders\n"
-            "    group by:\n"
-            "        status\n"
-            "    select:\n"
-            "        status\n"
-            f"        {projection}\n"
-        )
+    result = check(
+        SOURCE_PREFIX + "table grouped_orders:\n"
+        "    from orders\n"
+        "    group by:\n"
+        "        status\n"
+        "    select:\n"
+        "        status\n"
+        f"        {projection}\n"
     )
 
     assert _errors(result) == [expected]
@@ -503,40 +460,30 @@ def _valid_grouped_source() -> str:
     )
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _relation(script: Script) -> TableDef | QueryDef:
-    relation = script.definitions[-1]
-    assert isinstance(relation, (TableDef, QueryDef))
-    return relation
-
-
-def _errors(result: SemanticResult) -> list[tuple[str, str]]:
+def _errors(result: Any) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
-def _error_codes(result: SemanticResult) -> list[str]:
+def _error_codes(result: Any) -> list[str]:
     return [code for code, _message in _errors(result)]
 
 
+def _schema(source: str) -> dict[str, tuple[str, str]]:
+    """The last relation's select items' (type, nullability), from `explain`."""
+    items = list(projections(source).values())[-1]
+    return {
+        name: (item.type.name, item.type.nullability) for name, item in items.items()
+    }
+
+
 def _assert_field(
-    field: object,
-    expected_type: str,
-    expected_nullability: EffectiveNullability,
+    source: str, name: str, expected_type: str, expected_nullability: str
 ) -> None:
-    typed_field = cast("object", field)
-    assert getattr(typed_field, "resolved_type").kind is TypeKind.BUILTIN
-    assert getattr(typed_field, "resolved_type").name == expected_type
-    assert getattr(typed_field, "nullability") is expected_nullability
+    assert _schema(source)[name] == (expected_type, expected_nullability)
 
 
 def _write(tmp_path: Path, name: str, source: str) -> Path:
@@ -552,8 +499,10 @@ def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
 
 
 @pytest.mark.parametrize("use_let", [False, True])
-def test_join_group_keys_keep_self_join_occurrences_distinct(use_let: bool) -> None:
-    script = _parse(
+def test_join_group_keys_keep_self_join_occurrences_distinct(
+    tmp_path: Path, use_let: bool
+) -> None:
+    source = (
         SOURCE_PREFIX + "query grouped_orders:\n"
         "    from orders\n"
         "    let peer = orders\n"
@@ -569,23 +518,21 @@ def test_join_group_keys_keep_self_join_occurrences_distinct(use_let: bool) -> N
         "    order by:\n"
         "        peer_status\n"
     )
-    result = analyze(script)
-    # The model keeps the relation whose `let` input names are resolved.
-    relation = cast(QueryDef, result.model.relation_symbols["grouped_orders"])
-    schema = result.model.relation_row_schemas[relation]
+    result = check(source)
 
     assert result.diagnostics == ()
-    assert list(schema.fields) == ["original_status", "peer_status", "total"]
-    assert not schema.is_unknown
-    _assert_field(
-        schema.fields["original_status"], "Text", EffectiveNullability.NON_NULL
-    )
-    _assert_field(schema.fields["peer_status"], "Text", EffectiveNullability.NON_NULL)
-    _assert_field(schema.fields["total"], "Int", EffectiveNullability.NON_NULL)
+    # Single-file explain does not describe JOIN relations (PIE-I1000): the
+    # two occurrences of `status` stay two keys in the emitted SQL.
+    emitted = emit_sql(tmp_path, source, "postgres")
+    assert emitted.code == 0, emitted
+    assert (
+        'GROUP BY\n    "orders"."status",\n    "peer"."status"\nORDER BY\n'
+        '    "peer"."status" ASC;\n'
+    ) in emitted.text
 
 
 def test_join_group_key_bare_and_qualified_reads_share_one_identity() -> None:
-    script = _parse(
+    result = check(
         SOURCE_PREFIX + "shape Label:\n"
         "    label: Text\n"
         'source labels: Label = postgres.table("labels")\n'
@@ -600,14 +547,8 @@ def test_join_group_key_bare_and_qualified_reads_share_one_identity() -> None:
         "        label\n"
         "        total = count()\n"
     )
-    result = analyze(script)
-    relation = _relation(script)
-    assert relation.group_by_clause is not None
-    later_key = relation.group_by_clause.items[1].key
 
     assert _errors(result) == [("PIE-S2317", "Duplicate GROUP BY key: peer.label")]
     diagnostic = result.diagnostics[0]
-    assert (diagnostic.location.line, diagnostic.location.column) == (
-        later_key.span.line,
-        later_key.span.column,
-    )
+    # At the later key, `peer.label`.
+    assert (diagnostic.location.line, diagnostic.location.column) == (18, 9)

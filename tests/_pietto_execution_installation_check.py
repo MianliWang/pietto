@@ -30,7 +30,6 @@ CORE = {
             encoding="utf-8"
         )
     )["project"]["version"],
-    "antlr4-python3-runtime": "4.13.2",
 }
 ARROW = {**CORE, "pyarrow": "26.0.1"}
 POSTGRES = {**ARROW, "psycopg": "3.3.9", "psycopg-binary": "3.3.9"}
@@ -61,7 +60,6 @@ EXTRAS = {
 # Artifact Requires-Dist: (name, requirement extras, specifier, extra marker).
 REQUIRES = frozenset(
     {
-        ("antlr4-python3-runtime", (), "==4.13.2", None),
         ("pyarrow", (), "==26.0.1", "arrow"),
         ("pyarrow", (), "==26.0.1", "execute-postgres"),
         ("psycopg", ("binary",), "==3.3.9", "execute-postgres"),

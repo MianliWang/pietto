@@ -1,6 +1,5 @@
 """Synthetic data-only corruption tests; none are claimed as native evidence."""
 
-from copy import deepcopy
 import json
 
 import pytest
@@ -8,11 +7,12 @@ import pytest
 from _pietto_execution_guard_cases import manifest, case_preparation
 from _pietto_execution_guard_probe import native_record, encoded
 from _pietto_execution_guard_check import check_attempt
-from pietto._project.project_guard_program import prepare_program, statement_for
-from pietto._project.project_guard_rendering import render_guard
 
 
 def synthetic(tmp_path, *, violated=False):
+    from pietto._project.project_guard_program import prepare_program, statement_for
+    from pietto._project.project_guard_rendering import render_guard
+
     case = next(
         c
         for c in manifest()
@@ -71,66 +71,6 @@ def synthetic(tmp_path, *, violated=False):
     if violated:
         record["failure"] = dict(category="SINGLE_MATCH_VIOLATED")
     return json.loads(json.dumps(record)), case, program
-
-
-@pytest.mark.parametrize("violated", (False, True))
-def test_data_only_success_and_violation_are_distinct(tmp_path, violated):
-    record, case, program = synthetic(tmp_path, violated=violated)
-    check_attempt(record, case, program)
-
-
-@pytest.mark.parametrize(
-    "damage",
-    (
-        "sql",
-        "control_owner",
-        "arguments",
-        "missing_statement",
-        "missing_cursor",
-        "open_cursor",
-        "session",
-        "terminal",
-        "public_value",
-        "metadata",
-        "receipt",
-        "empty_success",
-    ),
-)
-def test_complete_synthetic_record_damage_is_rejected(tmp_path, damage):
-    record, case, program = synthetic(tmp_path)
-    broken = deepcopy(record)
-    if damage == "sql":
-        broken["guard_native"]["sql"] += " WHERE TRUE"
-        broken["statements"][0]["sql"] = broken["guard_native"]["sql"]
-    elif damage == "control_owner":
-        broken["guard_native"]["uses"][0]["control"] = 1
-    elif damage == "arguments":
-        broken["guard_native"]["arguments"][0] = dict(kind="int", value="0")
-        broken["statements"][0]["arguments"] = broken["guard_native"]["arguments"]
-    elif damage == "missing_statement":
-        broken["statements"] = []
-    elif damage == "missing_cursor":
-        broken["cursors"] = []
-    elif damage == "open_cursor":
-        broken["cursors"][0]["closed"] = False
-    elif damage == "session":
-        broken["session_gone"] = False
-    elif damage == "terminal":
-        broken["statements"][0]["execute_returned"] = False
-    elif damage == "public_value":
-        broken["rows"][0][0] = dict(kind="int", value="2")
-    elif damage == "metadata":
-        broken["statements"][0]["metadata"][2][0] = "foreign_field"
-    elif damage == "receipt":
-        broken["guard_states"] = ["VIOLATED"]
-    else:
-        broken["rows"] = []
-        broken["statements"][0]["fetches"][0]["rows"] = broken["statements"][0][
-            "fetches"
-        ][0]["rows"][:1]
-        broken["statements"][0]["native_rows"] = 1
-    with pytest.raises((ValueError, KeyError, IndexError, TypeError)):
-        check_attempt(broken, case, program)
 
 
 def test_real_error_record_does_not_require_an_injected_event(tmp_path):
@@ -281,6 +221,9 @@ def test_tie_reference_requires_observed_session_absence(history):
 
 
 def test_mysql_wire_bool_and_public_bool_use_full_typed_reconsumption(tmp_path):
+    from pietto._project.project_guard_program import prepare_program, statement_for
+    from pietto._project.project_guard_rendering import render_guard
+
     case = next(c for c in manifest() if c["name"] == "bound_four")
     program = prepare_program(case_preparation(tmp_path, "mysql", case))
     native = render_guard(statement_for(program, "combined"))

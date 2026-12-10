@@ -1,3 +1,7 @@
+"""JOIN row filters (where over a joined row), as `check --project` reports
+them: each read resolves in the joined bindings or fails with the single-file
+diagnostic, and a where predicate must be Bool."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -5,30 +9,13 @@ from typing import cast
 
 import pytest
 
+from _pietto_cli_public import project, run
 import _pietto_project_completion_ledger as slice7
+from _pietto_semantic_check import check
 from pietto._project import project_completion as completion
 from pietto._project import project_completed_semantics as completed_semantics
 from pietto._project import project_joined_row_filter as row_filter
-from pietto._project import project_scalar_namespaces as namespaces
-from pietto._project import project_scalar_references as references
-from pietto._project.model import ProjectRowFieldNullability
-from pietto._project.module_semantic_fact_preservation import (
-    ProjectModuleCandidateBucketStatus,
-)
-from pietto._project.project_ir_properties import ProjectIRPropertyAvailability
-from pietto._project.project_ir_relational_properties import (
-    ProjectIROutputRelationalProperties,
-)
-from pietto.ast_nodes import (
-    CallExpr,
-    ComparisonExpr,
-    IsNullExpr,
-    QueryDef,
-)
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
-from pietto.semantic.model import EffectiveNullability, ValueTypeKind
+from pietto.semantic.model import EffectiveNullability
 
 
 FILTER_SOURCE = """query where_base_qualified:
@@ -238,180 +225,133 @@ def _result(
     return matches[0]
 
 
-def _error_codes(result: row_filter.ProjectJoinedRowFilterResult) -> tuple[str, ...]:
-    return tuple(
-        diagnostic.code
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+@pytest.fixture(scope="module")
+def row_errors(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> dict[str, tuple[tuple[str, str], ...]]:
+    """Each FILTER_SOURCE query's `check --project` diagnostics before its
+    `select:` (its from, let, join and where lines), as (code, message)."""
+    files = slice7._project_files()
+    files["c.pietto"] += FILTER_SOURCE
+    result = run(
+        "check",
+        "--project",
+        project(tmp_path_factory.mktemp("filters"), files),
+        "--format",
+        "json",
     )
+    assert result.code == 1 and result.err == b"", result
+    owners: dict[int, str] = {}
+    name = None
+    for number, line in enumerate(files["c.pietto"].splitlines(), 1):
+        if line.startswith("query "):
+            name = line.removeprefix("query ").removesuffix(":")
+        elif line == "    select:":
+            name = None
+        elif name is not None and name.startswith("where_"):
+            owners[number] = name
+    found: dict[str, tuple[tuple[str, str], ...]] = {
+        name: () for name in owners.values()
+    }
+    for item in result.json["diagnostics"]:
+        name = owners.get(item["location"]["line"])
+        if item["location"]["path"] == "c.pietto" and name is not None:
+            found[name] += ((item["code"], item["message"]),)
+    return found
 
 
 def test_generic_adapter_retains_exact_post_let_fields_lets_and_function_identity(
-    built: _Built,
+    row_errors: dict[str, tuple[tuple[str, str], ...]],
 ) -> None:
+    # Base, target and binding reads, a let chain over a LEFT JOIN, and a
+    # builtin call all resolve in the joined row and type as Bool.
     for name in (
         "where_base_qualified",
         "where_target_unqualified",
         "where_binding_qualified",
+        "where_let_chain",
+        "where_builtin_call",
     ):
-        result = _result(built, name)
-        assert type(result) is row_filter.ProjectConcreteJoinedRowFilter
-        analysis = result.expression_analysis
-        assert type(analysis) is namespaces.ProjectConcreteJoinedNamespaceExpression
-        assert analysis.namespace is result.joined_semantics.post_let
-        assert result.where_clause is not None
-        assert analysis.expression is result.where_clause.expression
-        assert analysis.value_type.resolved_type.name == "Bool"
-        assert all(
-            type(resolution) is references.ProjectScalarReferenceResolution
-            and resolution.status is ProjectModuleCandidateBucketStatus.CONCRETE
-            for resolution in analysis.resolutions
-        )
-
-    let_result = _result(built, "where_let_chain")
-    assert type(let_result) is row_filter.ProjectConcreteJoinedRowFilter
-    let_analysis = let_result.expression_analysis
-    assert type(let_analysis) is namespaces.ProjectConcreteJoinedNamespaceExpression
-    assert tuple(type(resolution) for resolution in let_analysis.resolutions) == (
-        namespaces.ProjectJoinedLetReferenceResolution,
-        namespaces.ProjectJoinedLetReferenceResolution,
-    )
-    assert tuple(
-        resolution.target.occurrence.binding.name
-        for resolution in let_analysis.resolutions
-        if type(resolution) is namespaces.ProjectJoinedLetReferenceResolution
-    ) == ("adjusted", "floor")
-    assert let_analysis.namespace.let_values is let_result.joined_semantics.let_values
-    for resolution in let_analysis.resolutions:
-        assert isinstance(resolution, namespaces.ProjectJoinedLetReferenceResolution)
-        value = resolution.target
-        leaves = references.scalar_field_reference_leaves(value.occurrence.expression)
-        assert len(value.resolutions) == len(leaves)
-        assert all(
-            retained.reference.expression is leaf
-            and retained.reference.environment
-            is value.namespace.binding_environment.scalar_environment
-            and retained.target is not None
-            and value.value_types[leaf] is retained.target.value_type
-            for retained, leaf in zip(value.resolutions, leaves, strict=True)
-        )
-    rebuilt = namespaces.build_project_joined_let_namespaces(
-        let_analysis.namespace.binding_environment
-    )
-    assert type(rebuilt) is namespaces.ProjectConcreteJoinedLetNamespaces
-    assert tuple(value.value_type for value in rebuilt.values) == tuple(
-        value.value_type for value in let_analysis.namespace.let_values
-    )
-
-    call_result = _result(built, "where_builtin_call")
-    assert type(call_result) is row_filter.ProjectConcreteJoinedRowFilter
-    call_analysis = call_result.expression_analysis
-    assert type(call_analysis) is namespaces.ProjectConcreteJoinedNamespaceExpression
-    expression = call_analysis.expression
-    assert type(expression) is ComparisonExpr and type(expression.left) is CallExpr
-    assert call_analysis.resolutions == ()
-    assert expression.left.callee not in call_analysis.value_types
+        assert row_errors[name] == (), name
 
 
 @pytest.mark.parametrize(
     ("name", "status"),
     (
-        ("where_ambiguous", ProjectModuleCandidateBucketStatus.AMBIGUOUS),
-        ("where_unknown_field", ProjectModuleCandidateBucketStatus.ABSENT),
-        ("where_projection_alias", ProjectModuleCandidateBucketStatus.ABSENT),
-        ("where_relation_name_fallback", ProjectModuleCandidateBucketStatus.ABSENT),
+        (
+            "where_ambiguous",
+            ("PIE-S2335", "Ambiguous field: id; write customers.id or purchase.id"),
+        ),
+        ("where_unknown_field", ("PIE-S2102", "Unknown field: missing")),
+        ("where_projection_alias", ("PIE-S2102", "Unknown field: projected")),
+        ("where_relation_name_fallback", ("PIE-S2102", "Unknown field: orders.amount")),
     ),
 )
 def test_where_visibility_blockers_remain_complete_and_fail_closed(
-    built: _Built,
+    row_errors: dict[str, tuple[tuple[str, str], ...]],
     name: str,
-    status: ProjectModuleCandidateBucketStatus,
+    status: tuple[str, str],
 ) -> None:
-    result = _result(built, name)
-    assert type(result) is row_filter.ProjectNonConcreteJoinedRowFilter
-    assert result.reason is (
-        row_filter.ProjectJoinedRowFilterNonConcreteReason.NAMESPACE_EXPRESSION_NON_CONCRETE
-    )
-    analysis = result.expression_analysis
-    assert type(analysis) is namespaces.ProjectNonConcreteJoinedNamespaceExpression
-    assert analysis.value_type is None
-    assert len(analysis.blocking_resolutions) == 1
-    assert analysis.blocking_resolutions[0].status is status
-    # A read of no field is an unknown field, typed around as in a single
-    # file; an ambiguous read keeps its lookup facts and reports itself.
-    ambiguous = status is ProjectModuleCandidateBucketStatus.AMBIGUOUS
-    assert (analysis.kernel_value_type is None) is ambiguous
-    assert _error_codes(result) == (("PIE-S2335",) if ambiguous else ("PIE-S2102",))
-    assert result.post_filter is result.preservation is None
-    assert result.fields == ()
+    # A select alias and the joined relation's own name are not visible to
+    # where; an ambiguous bare name names both bindings.
+    assert row_errors[name] == (status,)
 
 
 @pytest.mark.parametrize(
     ("name", "code"),
     (
-        ("where_invalid_operator", "PIE-S2105"),
-        ("where_unknown_function", "PIE-S2103"),
-        ("where_invalid_window_call", "PIE-S2103"),
+        (
+            "where_invalid_operator",
+            (
+                "PIE-S2105",
+                "Invalid operands for operator +: expected numeric operands; "
+                "use `concat(...)` with `Text(n)` to join Text values",
+            ),
+        ),
+        ("where_unknown_function", ("PIE-S2103", "Unknown function: not_a_builtin")),
+        (
+            "where_invalid_window_call",
+            (
+                "PIE-S2103",
+                "Window function needs a `window` specification: row_number "
+                "(write `row_number() window(order by ...)` in a SELECT item)",
+            ),
+        ),
     ),
 )
 def test_existing_kernel_and_invalid_window_behavior_remain_fail_closed(
-    built: _Built,
+    row_errors: dict[str, tuple[tuple[str, str], ...]],
     name: str,
-    code: str,
+    code: tuple[str, str],
 ) -> None:
-    result = _result(built, name)
-    assert type(result) is row_filter.ProjectNonConcreteJoinedRowFilter
-    analysis = result.expression_analysis
-    assert type(analysis) is namespaces.ProjectNonConcreteJoinedNamespaceExpression
-    assert analysis.kernel_value_type is not None
-    assert analysis.value_type is None
-    assert _error_codes(result) == (code,)
+    assert row_errors[name] == (code,)
 
 
 def test_predicate_consumer_accepts_bool_and_rejects_only_known_non_bool(
-    built: _Built,
+    row_errors: dict[str, tuple[tuple[str, str], ...]],
 ) -> None:
-    nullable = _result(built, "where_nullable_comparison")
-    is_null = _result(built, "where_is_null")
-    is_not_null = _result(built, "where_is_not_null")
-    for result in (nullable, is_null, is_not_null):
-        assert type(result) is row_filter.ProjectConcreteJoinedRowFilter
-        assert result.kind is row_filter.ProjectJoinedRowFilterKind.AUTHORED_WHERE
-        assert result.expression_analysis is not None
-        assert result.expression_analysis.value_type.resolved_type.name == "Bool"
-    assert type(nullable) is row_filter.ProjectConcreteJoinedRowFilter
-    assert type(is_null) is row_filter.ProjectConcreteJoinedRowFilter
-    assert nullable.expression_analysis is not None
-    assert (
-        nullable.expression_analysis.value_type.nullability
-        is EffectiveNullability.UNKNOWN
-    )
-    assert is_null.expression_analysis is not None
-    assert type(is_null.expression_analysis.expression) is IsNullExpr
-
+    # A nullable comparison and IS [NOT] NULL over a LEFT JOIN are Bool.
+    for name in (
+        "where_nullable_comparison",
+        "where_is_null",
+        "where_is_not_null",
+        "where_equality_no_refinement",
+    ):
+        assert row_errors[name] == (), name
     for name in ("where_known_int", "where_known_text"):
-        result = _result(built, name)
-        assert type(result) is row_filter.ProjectNonConcreteJoinedRowFilter
-        assert result.reason is (
-            row_filter.ProjectJoinedRowFilterNonConcreteReason.KNOWN_NON_BOOL_PREDICATE
+        assert row_errors[name] == (
+            ("PIE-S2202", "Expected Bool expression in where clause"),
         )
-        assert _error_codes(result) == ("PIE-S2202",)
-        assert result.diagnostics[0].message == (
-            "Expected Bool expression in where clause"
-        )
-
-    unknown = _result(built, "where_unknown_field")
-    assert type(unknown) is row_filter.ProjectNonConcreteJoinedRowFilter
-    assert "PIE-S2202" not in _error_codes(unknown)
-    aggregate = _result(built, "where_aggregate")
-    assert type(aggregate) is row_filter.ProjectNonConcreteJoinedRowFilter
-    assert aggregate.reason is (
-        row_filter.ProjectJoinedRowFilterNonConcreteReason.INVALID_PREDICATE_CONTEXT
+    # An unknown field's type is unknown, never a non-Bool.
+    assert row_errors["where_unknown_field"] == (
+        ("PIE-S2102", "Unknown field: missing"),
     )
-    assert _error_codes(aggregate) == ("PIE-S2308",)
-    assert aggregate.diagnostics[0].message == (
-        "Aggregate sum() is not allowed in where clause; "
-        "use it only as a direct aliased select projection"
+    assert row_errors["where_aggregate"] == (
+        (
+            "PIE-S2308",
+            "Aggregate sum() is not allowed in where clause; "
+            "use it only as a direct aliased select projection",
+        ),
     )
 
 
@@ -433,70 +373,6 @@ def test_three_valued_effect_is_declarative_and_distinct_from_nullability(
             truth=row_filter.ProjectSQLPredicateTruth.UNKNOWN,
             retain_row=True,
         )
-
-
-def test_preservation_witness_reuses_exact_slice6_properties_and_nulling(
-    built: _Built,
-) -> None:
-    result = _result(built, "where_is_not_null")
-    equality = _result(built, "where_equality_no_refinement")
-    assert type(result) is row_filter.ProjectConcreteJoinedRowFilter
-    assert type(equality) is row_filter.ProjectConcreteJoinedRowFilter
-    joined = result.joined_semantics
-    witness = result.preservation
-    bridge = joined.property_bridge
-    assert witness.joined_semantics is joined
-    assert witness.input_property_bridge is bridge
-    assert witness.fields is joined.fields is result.fields
-    assert witness.multiplicity is row_filter.ProjectJoinedRowMultiplicity.BAG
-    assert bridge.relational is witness.input_property_bridge.relational
-    assert type(bridge.relational) is ProjectIROutputRelationalProperties
-    assert bridge.relational.output is joined.final_output
-    assert witness.input_property_bridge.keys is bridge.keys
-    assert witness.input_property_bridge.fds is bridge.fds
-    assert witness.input_property_bridge.fd_index is bridge.fd_index
-    assert witness.input_property_bridge.grain is bridge.grain
-    assert witness.input_property_bridge.null_extension is bridge.null_extension
-    assert witness.input_property_bridge.ordering is bridge.ordering
-    assert bridge.ordering.availability is ProjectIRPropertyAvailability.UNKNOWN
-
-    right_id = next(
-        field
-        for field in result.fields
-        if field.joined_field.evidence.name == "id" and field.nulling_joins
-    )
-    assert right_id.joined_field.evidence.nullability is (
-        ProjectRowFieldNullability.NON_NULL
-    )
-    assert right_id.effective_nullability is ProjectRowFieldNullability.NULLABLE
-    assert right_id.scalar_field.value_type.nullability is (
-        EffectiveNullability.NULLABLE
-    )
-    assert right_id is next(
-        field for field in joined.fields if field.joined_field is right_id.joined_field
-    )
-    assert result.where_clause is not None
-    assert result.expression_analysis is not None
-    assert result.where_clause.expression is result.expression_analysis.expression
-
-    equality_bridge = equality.joined_semantics.property_bridge
-    assert equality.preservation.input_property_bridge is equality_bridge
-    assert equality_bridge.relational.output is equality.joined_semantics.final_output
-    assert tuple(map(id, equality_bridge.keys)) == tuple(
-        map(id, equality.preservation.input_property_bridge.keys)
-    )
-    assert tuple(map(id, equality_bridge.fds)) == tuple(
-        map(id, equality.preservation.input_property_bridge.fds)
-    )
-    assert tuple(map(id, equality_bridge.relational.value_classes)) == tuple(
-        map(id, equality.preservation.input_property_bridge.relational.value_classes)
-    )
-    assert tuple(map(id, equality_bridge.grain.factors)) == tuple(
-        map(id, equality.preservation.input_property_bridge.grain.factors)
-    )
-    assert tuple(map(id, equality_bridge.grain.dependencies)) == tuple(
-        map(id, equality.preservation.input_property_bridge.grain.dependencies)
-    )
 
 
 def test_completion_admission_is_exact_canonical_and_ledger_preserving(
@@ -546,32 +422,6 @@ def test_completion_admission_is_exact_canonical_and_ledger_preserving(
     )
 
 
-def _single_input_decision(body: str) -> tuple[bool, tuple[str, ...]]:
-    parsed = parse_source(
-        SINGLE_INPUT_PREFIX + "query filtered:\n" + body,
-        path="single-input-where.pietto",
-    )
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    result = analyze(parsed.ast)
-    definition = cast(QueryDef, result.model.relation_symbols["filtered"])
-    assert definition.where_clause is not None
-    value_type = result.model.expression_value_types.get(
-        definition.where_clause.expression
-    )
-    errors = tuple(
-        diagnostic.code
-        for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
-    )
-    concrete = (
-        not errors
-        and value_type is not None
-        and value_type.kind is ValueTypeKind.KNOWN
-        and value_type.resolved_type.name == "Bool"
-    )
-    return concrete, errors
-
-
 @pytest.mark.parametrize(
     ("joined_name", "body", "expected_code"),
     (
@@ -608,17 +458,19 @@ def _single_input_decision(body: str) -> tuple[bool, tuple[str, ...]]:
     ),
 )
 def test_equivalent_single_input_where_decisions_remain_compatible(
-    built: _Built,
+    row_errors: dict[str, tuple[tuple[str, str], ...]],
     joined_name: str,
     body: str,
     expected_code: str | None,
 ) -> None:
-    public_concrete, public_errors = _single_input_decision(body)
-    joined = _result(built, joined_name)
-    joined_concrete = type(joined) is row_filter.ProjectConcreteJoinedRowFilter
-    assert joined_concrete is public_concrete
-    if expected_code is None:
-        assert public_errors == _error_codes(joined) == ()
-    else:
-        assert expected_code in public_errors
-        assert _error_codes(joined) == (expected_code,)
+    single = tuple(
+        (item.code, item.message)
+        for item in check(
+            SINGLE_INPUT_PREFIX + "query filtered:\n" + body,
+            "single-input-where.pietto",
+        ).diagnostics
+    )
+    assert tuple(code for code, _ in single) == (
+        () if expected_code is None else (expected_code,)
+    )
+    assert row_errors[joined_name] == single

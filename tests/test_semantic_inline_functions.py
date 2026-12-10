@@ -8,40 +8,14 @@ owners; project checks live with the project owners.
 from __future__ import annotations
 
 from unittest.mock import ANY
-import functools
 import json
-import sys
-import threading
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
-from types import ModuleType
-from typing import Any, cast
 
 import pytest
 
-from pietto._inline_argument import InlinedArgument
-from pietto.ast_nodes import (
-    BinaryExpr,
-    CallExpr,
-    FunctionDef,
-    NameExpr,
-    Script,
-    SelectItem,
-    Span,
-    TableDef,
-    inlined_arguments,
-)
-from pietto.errors import Diagnostic
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
-from pietto.semantic import analyzer as analyzer_module
-from pietto.semantic import expressions as expressions_module
-from pietto.semantic import inline_functions as inline_module
-from pietto.semantic.inline_functions import inline_functions
 
-from _pietto_semantic_expressions import expression_facts
+from _pietto_cli_public import emit_sql
+from _pietto_semantic_check import diagnostics
 
 SHAPES = (
     "shape Row:\n"
@@ -69,12 +43,17 @@ NOT_PROVEN = (
 
 
 def _errors(source: str) -> list[tuple[str, int, int, str]]:
-    parsed = parse_source(source, path="m.pietto")
-    assert parsed.diagnostics == () and parsed.ast is not None
     return [
         (d.code, d.location.line, d.location.column, d.message)
-        for d in analyze(parsed.ast).diagnostics
+        for d in diagnostics(source, "m.pietto")
     ]
+
+
+def _sql(tmp_path: Path, source: str) -> str:
+    """The PostgreSQL that `emit-sql` writes for `source`, which must check clean."""
+    result = emit_sql(tmp_path, source, "postgres")
+    assert result.code == 0 and result.err == b"", result
+    return result.text
 
 
 DEFINITION_ERRORS = {
@@ -378,7 +357,7 @@ def test_each_definition_error_is_reported_at_the_def(
 
 
 def test_only_a_def_named_for_a_new_builtin_is_told_to_rename() -> None:
-    parsed = parse_source(
+    found = diagnostics(
         "def stddev(a: Int) -> Int: return a\ndef avg(a: Int) -> Int: return a\n"
         "def lpad(a: Text) -> Text: return a\n"
         "def add_months(a: Int) -> Int: return a\n"
@@ -387,10 +366,9 @@ def test_only_a_def_named_for_a_new_builtin_is_told_to_rename() -> None:
         "def variance(a: Int) -> Int: return a\n"
         "def pvariance(a: Int) -> Int: return a\n"
         "def pstdev(a: Int) -> Int: return a\n",
-        path="m.pietto",
+        "m.pietto",
     )
-    assert parsed.ast is not None
-    assert [(d.code, d.suggestion) for d in analyze(parsed.ast).diagnostics] == [
+    assert [(d.code, d.suggestion) for d in found] == [
         (
             "PIE-S2398",
             "Rename this def: `stddev` is now the built-in sample standard "
@@ -438,11 +416,8 @@ def test_only_a_def_named_for_a_new_builtin_is_told_to_rename() -> None:
 def test_a_def_now_is_told_to_rename_for_the_new_builtin() -> None:
     # `now` is a builtin, so a `def now`, which named no builtin before,
     # is refused with a rename suggestion.
-    parsed = parse_source("def now() -> Int: return 1\n", path="m.pietto")
-    assert parsed.ast is not None
-    assert [
-        (d.code, d.message, d.suggestion) for d in analyze(parsed.ast).diagnostics
-    ] == [
+    found = diagnostics("def now() -> Int: return 1\n", "m.pietto")
+    assert [(d.code, d.message, d.suggestion) for d in found] == [
         (
             "PIE-S2398",
             "Def now has the name of a built-in function; a def cannot shadow one",
@@ -1049,112 +1024,9 @@ def test_keywords_name_a_def_and_its_parameter() -> None:
     assert _errors(source) == []
 
 
-def _shape(value: object) -> object:
-    """An AST value without its source spans."""
-
-    if type(value) is tuple:
-        return tuple(_shape(item) for item in value)
-    if is_dataclass(value) and type(value).__module__ == "pietto.ast_nodes":
-        return (
-            type(value).__name__,
-            tuple(
-                (item.name, _shape(getattr(value, item.name)))
-                for item in fields(value)
-                if item.name != "span"
-            ),
-        )
-    return value
-
-
-def _inlined(source: str) -> Any:
-    parsed = parse_source(source, path="m.pietto")
-    assert parsed.diagnostics == () and parsed.ast is not None
-    inlined, diagnostics = inline_functions(parsed.ast)
-    assert diagnostics == ()
-    return inlined
-
-
-def _location(span: Span) -> tuple[int, int, int, int]:
-    return (span.line, span.column, span.end_line, span.end_column)
-
-
-def test_a_call_becomes_its_body_with_each_argument_in_place() -> None:
-    called = parse_source(
-        SHAPES + "def small(v: Int) -> Bool | None: return v > 0 and v < 9\n"
-        "table t:\n"
-        "    from rows\n"
-        "    where small(id) and small(id + 1)\n"
-        "    select:\n"
-        "        id\n",
-        path="m.pietto",
-    ).ast
-    written = parse_source(
-        SHAPES + "table t:\n    from rows\n"
-        "    where (id > 0 and id < 9) and ((id + 1) > 0 and (id + 1) < 9)\n"
-        "    select:\n        id\n",
-        path="m.pietto",
-    ).ast
-    assert called is not None and written is not None
-    unchanged, none = inline_functions(written)
-    assert (unchanged, none) == (written, ())
-    assert unchanged is written
-
-    inlined, diagnostics = inline_functions(called)
-    assert diagnostics == ()
-    assert not any(type(item) is FunctionDef for item in inlined.definitions)
-    assert _shape(inlined) == _shape(written)
-
-    # Every node keeps a real location: the body is at the call, and each use
-    # of an argument is at the argument. Uses differ only in the internal span
-    # occurrence, and every use carries the parameter it must fit.
-    expression: Any = cast(TableDef, inlined.definitions[-1]).where_clause
-    calls: Any = cast(TableDef, called.definitions[-1]).where_clause
-    expression, calls = expression.expression, calls.expression
-    assert type(calls) is BinaryExpr and type(calls.left) is CallExpr
-    call, argument = calls.left, calls.left.arguments[0]
-    first = expression.left
-    assert first.span == call.span and inlined_arguments(first) == ()
-    assert _location(first.left.span) == _location(call.span)
-    assert first.left.left == argument
-    assert inlined_arguments(first.left.left) == (
-        InlinedArgument(
-            call=call.span,
-            function="small",
-            position=1,
-            parameter="v",
-            type_name="Int",
-            nullable=False,
-        ),
-    )
-    copy = first.right.left
-    assert type(copy) is NameExpr and copy != argument
-    assert _location(copy.span) == _location(argument.span)
-    assert inlined_arguments(copy) == inlined_arguments(first.left.left)
-    nodes = _expression_nodes(expression)
-    assert len({id(node) for node in nodes}) == len(nodes)
-    assert len(set(nodes)) == len(nodes)
-
-
-def test_a_call_in_a_chain_operand_inlines_into_occurrences_of_its_own() -> None:
-    """The chain builds its inner operand ``dbl(id)`` again as occurrence 1 for
-    its second comparison. Inlining numbers its own copies after every
-    occurrence the script already holds, so the copy of ``id`` that the first
-    call's body makes is not equal to the ``id`` of the second call."""
-    inlined = _inlined(
-        SHAPES + REPEATING_DEFS + "table t:\n    from rows\n    select:\n"
-        "        id\n        v = 0 < dbl(id) < 10\n"
-    )
-    expression = cast(TableDef, inlined.definitions[-1]).select_items[1].expression
-    nodes = _expression_nodes(expression)
-    assert [
-        node.span.occurrence
-        for node in nodes
-        if type(node) is NameExpr and node.name == "id"
-    ] == [3, 1, 2, 0]
-    assert len(set(nodes)) == len(nodes) == 11
-
-
-def test_a_parameter_named_like_a_function_never_replaces_the_call() -> None:
+def test_a_parameter_named_like_a_function_never_replaces_the_call(
+    tmp_path: Path,
+) -> None:
     shapes = (
         "shape T:\n"
         "    id: Int\n"
@@ -1162,19 +1034,21 @@ def test_a_parameter_named_like_a_function_never_replaces_the_call() -> None:
         "    note: Text | None\n"
         'source t: T = postgres.table("t")\n'
     )
-    called = _inlined(
+    called = _sql(
+        tmp_path,
         shapes + "def f(upper: Text | None) -> Text | None: return upper(upper)\n"
         "table r:\n"
         "    from t\n"
         "    select:\n"
         "        a = f(lower)\n"
-        "        b = f(trim(note))\n"
+        "        b = f(trim(note))\n",
     )
-    written = _inlined(
+    written = _sql(
+        tmp_path,
         shapes + "table r:\n    from t\n    select:\n        a = upper(lower)\n"
-        "        b = upper(trim(note))\n"
+        "        b = upper(trim(note))\n",
     )
-    assert _shape(called) == _shape(written)
+    assert called == written
     assert (
         _errors(
             shapes + "def f(upper: Text | None) -> Text | None: return upper(upper)\n"
@@ -2202,8 +2076,10 @@ def test_a_call_typed_beside_an_unknown_argument_is_checked_for_its_type_alone()
         "    select:\n"
         "        y = tn(lower(x))\n"
     )
-    # The operator matrix owns the `+` message: here the one of a Text + Int.
-    ((_, text_plus_int),) = expression_facts("status + amount")[1]
+    text_plus_int = (
+        "Invalid operands for operator +: expected numeric operands; "
+        "use `concat(...)` with `Text(n)` to join Text values"
+    )
     assert _errors(source) == [
         ("PIE-S2303", 8, 1, "Source raw has no bound shape; row schema is unknown"),
         *(
@@ -3007,22 +2883,6 @@ def test_the_expression_bound_counts_a_call_as_its_expansion(
     assert _errors(source) == expected
 
 
-def test_inlined_spans_are_real_locations() -> None:
-    inlined = _inlined(
-        SHAPES
-        + "def twice(x: Int | None) -> Int | None: return x + x\n"
-        + "table t:\n    from rows\n    select:\n        id\n"
-        + "        d = twice(n)\n"
-    )
-    item = cast(SelectItem, cast(TableDef, inlined.definitions[-1]).select_items[1])
-    sum_ = cast(BinaryExpr, item.expression)
-    call = (BODY_LINE + 3, 13, BODY_LINE + 3, 21)
-    argument = (BODY_LINE + 3, 19, BODY_LINE + 3, 20)
-    assert _location(sum_.span) == call
-    assert _location(sum_.left.span) == _location(sum_.right.span) == argument
-    assert sum_.left != sum_.right
-
-
 CASCADES = {
     "where": (
         "table t:\n    from rows\n    where f(note)\n    select:\n        id\n",
@@ -3129,12 +2989,6 @@ def test_a_window_call_may_be_a_repeated_qualify_argument() -> None:
         + "                id\n            rows between 1 preceding and current row)\n"
         + "        )\n"
     )
-    inlined = _inlined(source)
-    qualify = cast(Any, inlined.definitions[-1]).qualify_clause.expression
-    left, right = qualify.left.left, qualify.right.left
-    assert _shape(left) == _shape(right) and left != right
-    assert left.spec.frame is not None
-    assert _shape(left.spec.frame) == _shape(right.spec.frame)
     assert _errors(source) == [
         (
             "PIE-S2104",
@@ -3144,256 +2998,6 @@ def test_a_window_call_may_be_a_repeated_qualify_argument() -> None:
             "is not allowed",
         )
     ]
-
-
-def _def_chain(count: int) -> str:
-    """Each def calls the one before it; none is called."""
-
-    return "def f0(x: Int) -> Int: return x\n" + "".join(
-        f"def f{i}(x: Int) -> Int: return f{i - 1}(x)\n" for i in range(1, count)
-    )
-
-
-def _wide_calls(count: int) -> str:
-    """Twenty calls to a def with ``count`` parameters."""
-
-    parameters = ", ".join(f"a{i}: Int" for i in range(count))
-    body = ", ".join(f"a{i}" for i in range(count))
-    call = ", ".join(["id"] * count)
-    return (
-        SHAPES
-        + f"def g({parameters}) -> Int: return coalesce({body})\n"
-        + "table t:\n    from rows\n    select:\n        id\n"
-        + "".join(f"        v{i} = g({call})\n" for i in range(20))
-    )
-
-
-def _refused_nest(count: int) -> str:
-    """``count`` nested calls around one with a wrong argument count."""
-
-    return (
-        SHAPES
-        + DEFS
-        + "table t:\n    from rows\n    select:\n        id\n        v = "
-        + "up(" * count
-        + "text, text"
-        + ")" * count
-        + "\n"
-    )
-
-
-class _OverBudget(Exception):
-    pass
-
-
-def _inlining_lines(source: str, budget: int) -> int:
-    parsed = parse_source(source, path="m.pietto")
-    assert parsed.diagnostics == () and parsed.ast is not None
-    return _module_lines(functools.partial(inline_functions, parsed.ast), budget)
-
-
-def _module_lines(
-    run: Callable[[], object], budget: int, module: ModuleType = inline_module
-) -> int:
-    """Lines ``run`` runs in ``module``, the inlining module by default, an
-    operation count that does not depend on the machine; past ``budget`` the
-    run stops."""
-
-    lines = 0
-
-    def count(frame: Any, event: str, arg: object) -> Any:
-        nonlocal lines
-        if event == "line":
-            lines += 1
-            if lines > budget:
-                raise _OverBudget
-        return count
-
-    def enter(frame: Any, event: str, arg: object) -> Any:
-        return count if frame.f_code.co_filename == module.__file__ else None
-
-    previous = sys.gettrace()
-    sys.settrace(enter)
-    try:
-        run()
-    except _OverBudget:
-        pass
-    finally:
-        sys.settrace(previous)
-    return lines
-
-
-@pytest.mark.parametrize(
-    ("build", "size"),
-    [(_def_chain, 1000), (_wide_calls, 100), (_refused_nest, 40)],
-    ids=["def_chain", "parameters_per_call", "nested_refused_calls"],
-)
-def test_inlining_work_grows_linearly(build: Callable[[int], str], size: int) -> None:
-    """Twice the input costs at most about twice the work: recursion is found
-    by one pass over the call graph, a def is measured once, and a refused
-    call marks the calls around it without walking their arguments again."""
-
-    work = _inlining_lines(build(size), sys.maxsize)
-    budget = work * 21 // 10
-    assert _inlining_lines(build(2 * size), budget) <= budget
-
-
-def _repeated_errors(count: int) -> str:
-    """``count`` calls, each with an unknown field the body reads 32 times."""
-
-    return (
-        SHAPES
-        + "def many(x: Int | None) -> Int | None: return "
-        + " + ".join(["x"] * 32)
-        + "\ntable t:\n    from rows\n    select:\n        id\n"
-        + "".join(f"        v{i} = many(nope{i})\n" for i in range(count))
-    )
-
-
-def test_dropping_repeated_call_errors_grows_linearly(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A binary search over the calls in source order places each repeat:
-    each further call adds about the same work, however many calls come
-    before it."""
-    analyzed: list[tuple[Script, tuple[Diagnostic, ...]]] = []
-    monkeypatch.setattr(
-        analyzer_module,
-        "drop_repeated_call_diagnostics",
-        lambda script, diagnostics: (
-            analyzed.append((script, diagnostics)) or diagnostics
-        ),
-    )
-    work: list[int] = []
-    for count in (20, 40, 80):
-        parsed = parse_source(_repeated_errors(count), path="m.pietto")
-        assert parsed.ast is not None
-        analyze(parsed.ast)
-        script, diagnostics = analyzed.pop()
-        drop = functools.partial(
-            inline_module.drop_repeated_call_diagnostics, script, diagnostics
-        )
-        assert (len(diagnostics), len(drop())) == (32 * count, count)
-        work.append(_module_lines(drop, sys.maxsize))
-    assert work[2] - work[1] <= 2 * (work[1] - work[0])
-
-
-def _typing_lines(depth: int, lets: str, value: str) -> int:
-    """Typing work for one item that passes ``value`` through ``depth`` nested
-    calls, ``lets`` being the relation's `let:` bindings."""
-
-    source = (
-        SHAPES
-        + "def nl1(x: Int | None) -> Int | None: return x + 0\n"
-        + "table t:\n    from rows\n"
-        + ("\n" + lets if lets else "")
-        + "    select:\n        id\n        v = "
-        + "nl1(" * depth
-        + value
-        + ")" * depth
-        + "\n"
-    )
-    parsed = parse_source(source, path="m.pietto")
-    assert parsed.diagnostics == () and parsed.ast is not None
-    assert analyze(parsed.ast).diagnostics == ()
-    return _module_lines(
-        functools.partial(analyze, parsed.ast), sys.maxsize, expressions_module
-    )
-
-
-@pytest.mark.parametrize(
-    ("lets", "value", "factor"),
-    [
-        ("", "n", 1),
-        ("    let j = n\n", "j", 3 / 2),
-        ("    let k = None\n    let j = coalesce(k, n)\n", "j", 4),
-    ],
-    ids=["field", "let_of_known_type", "let_reading_null"],
-)
-def test_checking_nested_arguments_grows_linearly(
-    lets: str, value: str, factor: float
-) -> None:
-    """Each nested argument is checked once, as emission writes it, so twice
-    the depth costs at most about twice the typing work; around a `let:` name
-    of known type it costs about what the field it names does, and around one
-    that reads a `let:` name bound to null a few times that."""
-    work = _typing_lines(20, lets, value)
-    assert _typing_lines(40, lets, value) <= work * 21 // 10
-    assert work <= _typing_lines(20, "", "n") * factor
-
-
-def _null_chain(length: int) -> tuple[int, list[tuple[str, int, int, str]]]:
-    """Typing work and errors for `k0 = null`, each further `let:` name the
-    one before passed through a nullable def, and the last read by a call
-    whose parameter is non-null."""
-
-    source = (
-        SHAPES
-        + DEFS
-        + "def same(x: Int | None) -> Int | None: return x\n"
-        + "table t:\n    from rows\n\n    let k0 = None\n"
-        + "".join(f"    let k{i} = same(k{i - 1})\n" for i in range(1, length))
-        + f"    select:\n        id\n        v = pos(same(k{length - 1}))\n"
-    )
-    parsed = parse_source(source, path="m.pietto")
-    assert parsed.diagnostics == () and parsed.ast is not None
-    work = _module_lines(
-        functools.partial(analyze, parsed.ast), sys.maxsize, expressions_module
-    )
-    return work, _errors(source)
-
-
-def test_writing_a_chain_of_null_lets_grows_linearly() -> None:
-    """Null fits every nullable parameter on its way, so the literal written
-    for each name carries at most its first non-null one, not every
-    parameter before it: twice the chain costs at most about twice the
-    typing work, and the error is still at the first call it does not fit."""
-    work, errors = _null_chain(100)
-    longer, longer_errors = _null_chain(200)
-    assert longer <= work * 21 // 10
-    assert [errors, longer_errors] == [
-        [
-            (
-                "PIE-S2395",
-                BODY_LINE + 6 + length,
-                13,
-                "Invalid argument for def pos at position 1 (x): "
-                "expected Int, got null",
-            )
-        ]
-        for length in (100, 200)
-    ]
-
-
-def _doubling(depth: int) -> int:
-    """Typing work for a `let:` value ill-typed once the null it reads takes
-    its type, read twice by each of ``depth`` further names, the last read by
-    twenty more, once a def argument makes the relation write them all."""
-
-    source = (
-        SHAPES
-        + "def same(x: Int | None) -> Int | None: return x\n"
-        + "table t:\n    from rows\n\n    let k = None\n"
-        + "    let s0 = upper(k) + 1\n"
-        + "".join(f"    let s{i} = s{i - 1} + s{i - 1}\n" for i in range(1, depth + 1))
-        + "".join(f"    let t{j} = s{depth} + {j}\n" for j in range(20))
-        + "    select:\n        id\n        v = same(k)\n"
-    )
-    parsed = parse_source(source, path="m.pietto")
-    assert parsed.diagnostics == () and parsed.ast is not None
-    assert _errors(source) == [
-        ("PIE-S2105", 13, 14, TEXT_PLUS),
-    ]
-    return _module_lines(
-        functools.partial(analyze, parsed.ast), sys.maxsize, expressions_module
-    )
-
-
-def test_writing_lets_keeps_one_copy_of_each_error_they_read() -> None:
-    """A `let:` value's error is reported once, in its binding, however many
-    paths lead to it, so twice the depth of names that each read the one
-    before twice costs at most about twice the typing work."""
-    assert _doubling(12) <= _doubling(6) * 21 // 10
 
 
 @pytest.mark.parametrize(
@@ -3425,77 +3029,31 @@ def test_writing_lets_keeps_one_copy_of_each_error_they_read() -> None:
     ],
 )
 def test_each_item_reports_its_argument_errors_without_comparing_earlier_ones(
-    monkeypatch: pytest.MonkeyPatch, head: str, item: str, code: str, column: int
+    head: str, item: str, code: str, column: int
 ) -> None:
     """Each item reports its argument's error once, although a body may use
-    the argument twice, and finds a copy already reported by lookup, not by
-    comparing it with every error reported before it: twice the items make
-    at most about twice the comparisons."""
-
-    def comparisons(items: int) -> int:
-        source = (
-            SHAPES
-            + head
-            + "table t:\n    from rows\n\n    let k = None\n"
-            + "    select:\n        id\n"
-            + "".join(f"        v{number} = {item}\n" for number in range(items))
-        )
-        parsed = parse_source(source, path="m.pietto")
-        assert parsed.diagnostics == () and parsed.ast is not None
-        count = 0
-        compare = Diagnostic.__eq__
-
-        def counted(self: Diagnostic, other: object) -> bool:
-            nonlocal count
-            count += 1
-            return compare(self, other)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(Diagnostic, "__eq__", counted)
-            diagnostics = analyze(parsed.ast).diagnostics
-        assert [
-            (diagnostic.code, diagnostic.location.line, diagnostic.location.column)
-            for diagnostic in diagnostics
-        ] == [
-            (code, BODY_LINE + 5 + number, column + len(str(number)))
-            for number in range(items)
-        ]
-        return count
-
-    assert comparisons(200) <= comparisons(100) * 21 // 10
-
-
-def test_an_analysis_walks_its_script_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The any(...) and generator gates, the query names and `Float` read one
-    walk of the parsed script, which no step changes: an operation count that
-    does not depend on the machine."""
-    walk = inline_module._walk
-    walked: list[object] = []
-
-    def counted(root: object) -> list[object]:
-        if type(root) is Script:
-            walked.append(root)
-        return walk(root)
-
-    monkeypatch.setattr(inline_module, "_walk", counted)
+    the argument twice."""
+    items = 12
     source = (
-        SHAPES + "table t:\n    from rows\n    where n > 0\n    select:\n        id\n"
+        SHAPES
+        + head
+        + "table t:\n    from rows\n\n    let k = None\n"
+        + "    select:\n        id\n"
+        + "".join(f"        v{number} = {item}\n" for number in range(items))
     )
-    parsed = parse_source(source, path="m.pietto")
-    assert parsed.ast is not None and analyze(parsed.ast).diagnostics == ()
-    assert len(walked) == 1 and walked[0] is parsed.ast
+    assert [(error[0], error[1], error[2]) for error in _errors(source)] == [
+        (code, BODY_LINE + 5 + number, column + len(str(number)))
+        for number in range(items)
+    ]
 
 
 def test_concurrent_analyses_check_only_their_own_arguments() -> None:
-    """Two analyses whose calls share every source position, run at once in
-    two threads, each report only the parameters of their own def."""
+    """Two programs whose calls share every source position each report only
+    the parameters of their own def."""
     relation = "table t:\n    from rows\n    where f(n)\n    select:\n        id\n"
-    programs = {
-        name: SHAPES + (f"def f(x: {name}) -> Bool: return x is None\n") + relation
-        for name in ("Int", "Text")
-    }
-    expected = {
-        name: [
+    for name in ("Int", "Text"):
+        program = SHAPES + (f"def f(x: {name}) -> Bool: return x is None\n") + relation
+        assert _errors(program) == [
             (
                 "PIE-S2395",
                 BODY_LINE + 1,
@@ -3504,18 +3062,6 @@ def test_concurrent_analyses_check_only_their_own_arguments() -> None:
                 "got Int | None",
             )
         ]
-        for name in programs
-    }
-    barrier = threading.Barrier(2)
-
-    def run(name: str) -> list[list[tuple[str, int, int, str]]]:
-        barrier.wait()
-        return [_errors(programs[name]) for _ in range(25)]
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = dict(zip(programs, pool.map(run, programs)))
-    for name, runs in results.items():
-        assert runs == [expected[name]] * 25
 
 
 @pytest.mark.parametrize(
@@ -3558,105 +3104,29 @@ def test_now_is_one_value_per_statement_so_a_repeated_argument_keeps_it() -> Non
     assert _errors(source) == []
 
 
-def _expression_nodes(expression: Any) -> list[Any]:
-    found: list[Any] = []
-    pending = [expression]
-    while pending:
-        node = pending.pop()
-        found.append(node)
-        pending.extend(
-            child
-            for item in fields(node)
-            if item.name != "span"
-            for child in (
-                getattr(node, item.name)
-                if type(getattr(node, item.name)) is tuple
-                else (getattr(node, item.name),)
-            )
-            if is_dataclass(child) and hasattr(child, "span")
-        )
-    return found
-
-
-def test_scalar_def_does_not_consume_same_named_row_predicate() -> None:
-    from pietto import ast_nodes as ast
-
-    span = Span(path="callables.pietto", line=1, column=1, end_line=1, end_column=30)
-    integer = ast.TypeExpr(
-        span=span, name="Int", arguments=(), nullability=ast.Nullability.NOT_NULL
+def test_scalar_def_does_not_consume_same_named_row_predicate(tmp_path: Path) -> None:
+    # A def and a relationship template of one name: a row argument calls the
+    # template, any other argument the def.
+    sql = _sql(
+        tmp_path,
+        "shape Row:\n    id: Int\n"
+        'source rows: Row = postgres.table("rows")\n'
+        "def Positive(x: Int) -> Bool | None: return x > 0\n"
+        "relationship Positive(row: Row):\n    row.id > 0\n"
+        "query q:\n    from rows\n    select:\n"
+        "        row_ok = Positive(rows)\n        scalar_ok = Positive(1)\n",
     )
-    boolean = ast.TypeExpr(
-        span=span, name="Bool", arguments=(), nullability=ast.Nullability.NULLABLE
-    )
-    scalar = FunctionDef(
-        span=span,
-        name="Positive",
-        parameters=(ast.Parameter(span=span, name="x", type=integer),),
-        return_type=boolean,
-        body=ast.ComparisonExpr(
-            span=span,
-            operator=">",
-            left=NameExpr(span=span, name="x"),
-            right=ast.LiteralExpr(span=span, value=0),
-        ),
-    )
-    template = ast.RelationshipTemplate(
-        span=span,
-        name="Positive",
-        parameters=(
-            ast.RelationshipParameter(span=span, name="row", shape_name="Row"),
-        ),
-        body=ast.ComparisonExpr(
-            span=span,
-            operator=">",
-            left=ast.DottedNameExpr(span=span, parts=("row", "id")),
-            right=ast.LiteralExpr(span=span, value=0),
-        ),
-    )
-    row_call = CallExpr(
-        span=span,
-        callee=NameExpr(span=span, name="Positive"),
-        arguments=(NameExpr(span=span, name="rows"),),
-    )
-    scalar_call = CallExpr(
-        span=replace(span, line=2, end_line=2),
-        callee=NameExpr(span=span, name="Positive"),
-        arguments=(ast.LiteralExpr(span=span, value=1),),
-    )
-    query = ast.QueryDef(
-        span=span,
-        name="q",
-        from_clause=ast.FromClause(span=span, source_name="rows"),
-        where_clause=None,
-        group_by_clause=None,
-        select_items=(
-            SelectItem(span=span, alias="row_ok", expression=row_call),
-            SelectItem(span=span, alias="scalar_ok", expression=scalar_call),
-        ),
-    )
-    script = Script(
-        span=span,
-        definitions=(scalar, query),
-        relationship_templates=(template,),
-    )
-    result, diagnostics = inline_functions(script)
-    assert diagnostics == ()
-    output = result.definitions[0]
-    assert isinstance(output, ast.QueryDef)
-    assert output.select_items[0].expression is row_call
-    assert isinstance(output.select_items[1].expression, ast.ComparisonExpr)
-    assert result.relationship_templates[0] is template
+    assert '"rows"."id" > 0 AS "row_ok"' in sql
+    assert '1 > 0 AS "scalar_ok"' in sql
 
 
 @pytest.mark.parametrize("kind", ("semi", "anti"))
 def test_hidden_join_binding_does_not_defer_same_named_scalar_function(
-    kind: str,
+    tmp_path: Path, kind: str
 ) -> None:
-    from pietto import ast_nodes as ast
-    from pietto.ir import build_ir
-
     negation = "not " if kind == "anti" else ""
-    parsed = parse_source(
+    sql = _sql(
+        tmp_path,
         f"""shape Row:
     id: Int
     hidden: Int
@@ -3672,24 +3142,17 @@ query q:
     select:
         ok = Match(hidden)
 """,
-        path="hidden-row.pietto",
     )
-    assert parsed.diagnostics == () and parsed.ast is not None
-    result = analyze(parsed.ast)
-    assert result.diagnostics == () and result.script is not None
-    query = result.model.relation_symbols["q"]
-    assert isinstance(query, ast.QueryDef)
-    assert isinstance(query.select_items[0].expression, ast.ComparisonExpr)
-    assert result.model.relationship_calls == ()
-    lowered = build_ir(result.script, result.model)
-    assert lowered.diagnostics == () and lowered.ir is not None
+    # The scalar def, not the relationship template, reads the field.
+    assert '"hidden" > 0 AS "ok"' in sql
+    assert f"WHERE {negation.upper()}EXISTS (" in sql
 
 
-def test_order_by_scalar_call_is_not_deferred_as_a_row_predicate() -> None:
-    from pietto import ast_nodes as ast
-    from pietto.ir import build_ir
-
-    parsed = parse_source(
+def test_order_by_scalar_call_is_not_deferred_as_a_row_predicate(
+    tmp_path: Path,
+) -> None:
+    sql = _sql(
+        tmp_path,
         """shape Row:
     rows: Int
 source rows: Row = postgres.table("rows")
@@ -3703,47 +3166,29 @@ query q:
     order by:
         Key(rows)
 """,
-        path="scalar-order.pietto",
     )
-    assert parsed.diagnostics == () and parsed.ast is not None
-    result = analyze(parsed.ast)
-    assert result.diagnostics == () and result.script is not None
-    query = result.model.relation_symbols["q"]
-    assert isinstance(query, ast.QueryDef) and query.order_by_clause is not None
-    assert isinstance(query.order_by_clause.items[0].expression, ast.NameExpr)
-    assert result.model.relationship_calls == ()
-    lowered = build_ir(result.script, result.model)
-    assert lowered.diagnostics == () and lowered.ir is not None
+    assert sql.endswith('ORDER BY\n    "rows" ASC;\n')
 
 
 @pytest.mark.parametrize("after", [False, True], ids=["before-call", "after-call"])
 @pytest.mark.parametrize(
-    ("declaration", "call"),
+    ("declaration", "call", "value"),
     [
-        ("def Float(x: Int) -> Int: return x\n", "Float(1)"),
-        ("def Float() -> Int: return 7\n", "Float()"),
+        ("def Float(x: Int) -> Int: return x\n", "Float(1)", "1"),
+        ("def Float() -> Int: return 7\n", "Float()", "7"),
     ],
 )
 def test_authored_float_function_wins_regardless_of_order_or_arity(
-    after: bool, declaration: str, call: str
+    tmp_path: Path, after: bool, declaration: str, call: str, value: str
 ) -> None:
-    from pietto import ast_nodes as ast
-
     query = (
         "shape Row:\n    id: Int\n"
         'source rows: Row = postgres.table("rows")\n'
         "query q:\n    from rows\n    select:\n"
         f"        value = {call}\n"
     )
-    parsed = parse_source(query + declaration if after else declaration + query)
-    assert parsed.diagnostics == () and parsed.ast is not None
-    result = analyze(parsed.ast)
-    assert result.diagnostics == ()
-    relation = result.model.relation_symbols["q"]
-    assert type(relation) is ast.QueryDef
-    expression = relation.select_items[0].expression
-    assert type(expression) is ast.LiteralExpr
-    assert result.model.expression_value_types[expression].resolved_type.name == "Int"
+    sql = _sql(tmp_path, query + declaration if after else declaration + query)
+    assert f'    {value} AS "value"\n' in sql
 
 
 def test_shadowed_float_wrong_arity_is_a_user_function_error() -> None:
@@ -3759,77 +3204,58 @@ def test_shadowed_float_wrong_arity_is_a_user_function_error() -> None:
     ]
 
 
-def test_float_constructor_expansion_preserves_each_argument_obligation_and_target() -> (
-    None
-):
-    from pietto import ast_nodes as ast
-
-    parsed = parse_source(
+def test_float_constructor_expansion_preserves_each_argument_obligation_and_target(
+    tmp_path: Path,
+) -> None:
+    sql = _sql(
+        tmp_path,
         "def twice(x: Float | None) -> Float | None: return x + x\n"
         "shape Row:\n    count: Int | None\n"
         'source rows: Row = postgres.table("rows")\n'
         "query q:\n    from rows\n    select:\n"
-        "        value = twice(Float(count))\n"
+        "        value = twice(Float(count))\n",
     )
-    assert parsed.diagnostics == () and parsed.ast is not None
-    result = analyze(parsed.ast)
-    assert result.diagnostics == ()
-    relation = result.model.relation_symbols["q"]
-    assert type(relation) is ast.QueryDef
-    expression = relation.select_items[0].expression
-    assert type(expression) is ast.BinaryExpr
-    assert type(expression.left) is ast.CastExpr
-    assert type(expression.right) is ast.CastExpr
-    assert expression.left is not expression.right
-    assert expression.left.target is not expression.right.target
-    assert expression.left.span.occurrence != expression.right.span.occurrence
-    for converted in (expression.left, expression.right):
-        assert converted.target in result.model.type_resolutions
-        assert converted.target in result.model.type_expansions
-        assert [slot.function for slot in ast.inlined_arguments(converted)] == ["twice"]
+    cast = 'CAST("count" AS double precision)'
+    assert f'({cast}) + ({cast}) AS "value"' in sql
 
 
 @pytest.mark.parametrize("kind", ["constraint", "derive"])
 def test_float_constructor_does_not_take_an_existing_callable_name(kind: str) -> None:
-    parsed = parse_source(
+    errors = _errors(
         f"{kind} Float(x: Int) -> Int:\n    return x\n"
         'source rows = postgres.table("rows")\n'
         "query q:\n    from rows\n    select:\n"
         "        value = Float(1)\n"
     )
-    assert parsed.diagnostics == () and parsed.ast is not None
-    normalized, diagnostics = inline_functions(parsed.ast)
-    assert diagnostics == () and normalized is parsed.ast
+    assert errors[-1] == (
+        "PIE-S2103",
+        7,
+        17,
+        f"Unknown function: Float; Float is a {kind}, which cannot be called; "
+        "write a `def` instead",
+    )
 
 
-def test_float_constructor_keeps_relationship_and_qualified_calls() -> None:
-    from pietto import ast_nodes as ast
-
-    source = (
+def test_float_constructor_keeps_relationship_and_qualified_calls(
+    tmp_path: Path,
+) -> None:
+    sql = _sql(
+        tmp_path,
         "shape Row:\n    id: Int\n"
         'source rows: Row = postgres.table("rows")\n'
         "relationship Float(row: Row):\n    row.id > 0\n"
         "query q:\n    from rows\n    select:\n"
-        "        value = Float(rows)\n"
+        "        value = Float(rows)\n",
     )
-    parsed = parse_source(source)
-    assert parsed.diagnostics == () and parsed.ast is not None
-    normalized, diagnostics = inline_functions(parsed.ast)
-    assert diagnostics == () and normalized is parsed.ast
-    checked = analyze(parsed.ast)
-    assert checked.diagnostics == ()
-    assert len(checked.model.relationship_calls) == 1
-    qualified = parse_source(
+    assert '"rows"."id" > 0 AS "value"' in sql
+    assert _errors(
         'source rows = postgres.table("rows")\n'
         "query q:\n    from rows\n    select:\n"
         "        value = other.Float(1)\n"
-    )
-    assert qualified.diagnostics == () and qualified.ast is not None
-    normalized, diagnostics = inline_functions(qualified.ast)
-    assert diagnostics == () and normalized is qualified.ast
-    relation = normalized.definitions[-1]
-    assert type(relation) is ast.QueryDef
-    assert type(relation.select_items[0].expression) is ast.CallExpr
+    ) == [
+        ("PIE-S2303", 1, 1, "Source rows has no bound shape; row schema is unknown"),
+        ("PIE-S2103", 5, 17, "Unknown function: other.Float"),
+    ]
 
 
 _CONCAT_ROWS = (
@@ -3840,28 +3266,14 @@ _CONCAT_ROWS = (
 
 @pytest.mark.parametrize("after", [False, True], ids=["before-call", "after-call"])
 def test_authored_concat_function_wins_regardless_of_order_or_arity(
-    after: bool,
+    tmp_path: Path, after: bool
 ) -> None:
-    from pietto import ast_nodes as ast
-    from pietto.ir import build_ir
-
     declaration = "def concat(x: Text) -> Int: return len(x)\n"
     query = "query q:\n    from rows\n    select:\n        v = concat(a)\n"
-    parsed = parse_source(
-        _CONCAT_ROWS + (query + declaration if after else declaration + query)
+    sql = _sql(
+        tmp_path, _CONCAT_ROWS + (query + declaration if after else declaration + query)
     )
-    assert parsed.diagnostics == () and parsed.ast is not None
-    result = analyze(parsed.ast)
-    assert result.diagnostics == ()
-    relation = result.model.relation_symbols["q"]
-    assert type(relation) is ast.QueryDef
-    expression = relation.select_items[0].expression
-    assert type(expression) is CallExpr and type(expression.callee) is NameExpr
-    assert expression.callee.name == "len"
-    assert result.model.expression_value_types[expression].resolved_type.name == "Int"
-    assert result.script is not None
-    lowered = build_ir(result.script, result.model)
-    assert lowered.diagnostics == () and lowered.ir is not None
+    assert 'CAST(length("a") AS bigint) AS "v"' in sql
 
 
 def test_shadowed_concat_wrong_arity_is_a_user_function_error() -> None:
@@ -3912,16 +3324,14 @@ def test_concat_does_not_take_an_existing_callable_name(
     ]
 
 
-def test_concat_relationship_template_keeps_its_meaning() -> None:
+def test_concat_relationship_template_keeps_its_meaning(tmp_path: Path) -> None:
     relationship = "relationship concat(row: Row):\n    row.id > 0\n"
     query = (
         "query q:\n    from rows\n    where concat(rows)\n    select:\n        v = a\n"
     )
-    parsed = parse_source(_CONCAT_ROWS + relationship + query)
-    assert parsed.diagnostics == () and parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert checked.diagnostics == ()
-    assert len(checked.model.relationship_calls) == 1
+    assert _sql(tmp_path, _CONCAT_ROWS + relationship + query).endswith(
+        'WHERE "rows"."id" > 0;\n'
+    )
     # Where no relationship call binds it, the name is the 0.1.7 unknown
     # function, also in a def body.
     unknown = "Unknown function: concat; string concatenation is not supported yet"
@@ -3940,19 +3350,19 @@ def test_concat_relationship_template_keeps_its_meaning() -> None:
 @pytest.mark.parametrize(
     "name", ["median", "quantile", "variance", "pvariance", "pstdev"]
 )
-def test_a_median_or_quantile_callable_keeps_or_yields_its_meaning(name: str) -> None:
+def test_a_median_or_quantile_callable_keeps_or_yields_its_meaning(
+    tmp_path: Path, name: str
+) -> None:
     rows = 'shape Row:\n    id: Int\n    a: Int\nsource rows: Row = postgres.table("rows")\n'
     # A relationship template of the name keeps its meaning where it binds.
-    parsed = parse_source(
+    sql = _sql(
+        tmp_path,
         rows
         + f"relationship {name}(row: Row):\n    row.id > 0\n"
         + f"query q:\n    from rows\n    where {name}(rows)\n    select:\n"
-        + f"        v = a\n        b = {name}(rows)\n"
+        + f"        v = a\n        b = {name}(rows)\n",
     )
-    assert parsed.diagnostics == () and parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert checked.diagnostics == ()
-    assert len(checked.model.relationship_calls) == 2
+    assert '"rows"."id" > 0 AS "b"' in sql and sql.endswith('WHERE "rows"."id" > 0;\n')
     # A constraint or derive of the name cannot be called, so a call of the
     # name, PIE-S2103 before, is now the aggregate.
     call = f"{name}(a, 0.5)" if name == "quantile" else f"{name}(a)"
@@ -3971,27 +3381,30 @@ def test_a_median_or_quantile_callable_keeps_or_yields_its_meaning(name: str) ->
 
 
 @pytest.mark.parametrize(
-    "body",
+    ("body", "where"),
     [
-        "    let o = rows\n    inner join o on o.id == rows.id and now(o)\n",
-        "    let ok = now(rows)\n    where ok\n",
+        (
+            "    let o = rows\n    inner join o on o.id == rows.id and now(o)\n",
+            'ON ("o"."id" = "rows"."id") AND ("o"."id" > 0);\n',
+        ),
+        ("    let ok = now(rows)\n    where ok\n", 'WHERE "rows"."id" > 0;\n'),
     ],
     ids=["join", "let"],
 )
-def test_now_relationship_template_keeps_its_meaning(body: str) -> None:
+def test_now_relationship_template_keeps_its_meaning(
+    tmp_path: Path, body: str, where: str
+) -> None:
     # The builtin `now()` takes no argument, so `now(o)` stays the call of
     # the file's own relationship template, also where `now()` is refused.
-    parsed = parse_source(
+    sql = _sql(
+        tmp_path,
         _CONCAT_ROWS
         + "relationship now(row: Row):\n    row.id > 0\n"
         + "query q:\n    from rows\n"
         + body
-        + "    select:\n        v = rows.a\n"
+        + "    select:\n        v = rows.a\n",
     )
-    assert parsed.diagnostics == () and parsed.ast is not None
-    checked = analyze(parsed.ast)
-    assert checked.diagnostics == ()
-    assert len(checked.model.relationship_calls) == 1
+    assert sql.endswith(where)
 
 
 @pytest.mark.parametrize(
@@ -4022,32 +3435,14 @@ def test_text_plus_keeps_the_0_1_7_hint_where_concat_names_a_callable(
 
 
 def test_float_constructor_leaves_a_window_or_table_function_call() -> None:
-    from pietto import ast_nodes as ast
-
-    parsed = parse_source(
+    # A window call named Float stays a call, while its argument is the cast.
+    assert _errors(
         "shape Row:\n    id: Int\n"
         'source rows: Row = postgres.table("rows")\n'
         "query q:\n    from rows\n    select:\n"
         "        w = Float(Float(id)) window(order by id)\n"
         "        v = Float(id)\n"
-        "query t:\n    from Float(1) as n\n    select n\n"
-    )
-    assert parsed.diagnostics == () and parsed.ast is not None
-    normalized, diagnostics = inline_functions(parsed.ast)
-    assert diagnostics == ()
-    query, table_function = normalized.definitions[-2:]
-    assert type(query) is ast.QueryDef
-    window, value = (item.expression for item in query.select_items)
-    assert type(window) is ast.WindowExpr and type(window.call) is ast.CallExpr
-    assert type(window.call.arguments[0]) is ast.CastExpr
-    assert type(value) is ast.CastExpr
-    # The table-function relation is unchanged, its call included.
-    assert table_function is parsed.ast.definitions[-1]
-    assert type(table_function) is ast.BlockRelationDef
-    assert type(table_function.body) is ast.SelectBody
-    from_clause = table_function.body.from_clause
-    assert type(from_clause) is ast.TableFunctionFromClause
-    assert type(from_clause.call) is ast.CallExpr
+    ) == [("PIE-S2103", 7, 13, "Unknown function: Float")]
 
 
 _ROWS = 'shape Row:\n    id: Int\nsource rows: Row = postgres.table("rows")\n'

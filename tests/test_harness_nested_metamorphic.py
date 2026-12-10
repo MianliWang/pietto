@@ -20,9 +20,9 @@ import sys
 
 import pytest
 
+import _pietto_cli_public as cli_public
 import _pietto_execution_nested_oracle as oracle
 import _pietto_harness_nested_metamorphic as laws
-from pietto._project.check import check_project_parse_only
 
 # Pure test helpers: no storage, native, Arrow, generated, golden or package premise.
 pytestmark = pytest.mark.ci_workload("general-runtime")
@@ -577,7 +577,7 @@ def test_every_member_renders_a_parseable_project(tmp_path, leaves):
         assert files["pietto.toml"].startswith("schema_version = 2\n")
         for name, text in files.items():
             (root / name).write_text(text, encoding="utf-8")
-        assert check_project_parse_only(root).ok, member.name
+        assert cli_public.run("check", "--project", root).code == 0, member.name
         source, spec = files["main.pietto"], member.spec
         lines = [line for line in source.splitlines() if "unnest(" in line]
         if isinstance(spec, oracle.Collect):

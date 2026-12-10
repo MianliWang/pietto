@@ -1,43 +1,152 @@
+"""A project query's JOIN bindings, as `check --project` reads a select item
+that refers to them: a qualified name by its binding's name only (not the
+relation's), a bare name where one binding has the field, an ambiguity where
+two do, and each binding of a repeated or intermediate relation on its own."""
+
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 from pathlib import Path
-import re
 
 import pytest
 
+from _pietto_project_check import _check
+from dataclasses import dataclass, replace
 from _pietto_ir_join_differential import PRIMARY_MAIN_SOURCE, _build
-from _pietto_repo_facts import REPOSITORY_FACTS
 from pietto._project import project_query_block as query_blocks
 from pietto._project import project_scalar_bindings as scalar_bindings
 from pietto._project import project_scalar_references as scalar_references
 from pietto._project.module_carrier import ProjectCompilationMode
-from pietto._project.module_semantic_fact_preservation import (
-    ProjectModuleCandidateBucketStatus,
-)
 from pietto._project.project_ir_construction import (
     ProjectIRConcreteSingleRelationFragment,
 )
-from pietto._project.project_current_joins import (
-    ProjectCurrentJoinRegion,
-    ProjectCurrentBinaryJoin,
-)
+from pietto._project.project_current_joins import ProjectCurrentJoinRegion
 from pietto._project.project_completed_semantics import (
     ProjectConcreteCompletedSemanticResult,
 )
-from pietto._project.project_ir_properties import ProjectIRJoinedRowField
-from pietto.ast_nodes import (
-    BinaryExpr,
-    CallExpr,
-    DottedNameExpr,
-    NameExpr,
-    Span,
-)
-from pietto.semantic.model import EffectiveNullability
+from pietto.ast_nodes import DottedNameExpr, Span
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-PRODUCTION = REPO_ROOT / "src/pietto/_project/project_scalar_bindings.py"
+_BASE = """shape CustomerRow:
+    id: Int
+    customer_key = unique(id)
+shape OrderRow:
+    id: Int
+    customer_id: Int
+    product_id: Int
+    amount: Int | None
+    order_key = unique(id)
+shape ReturnRow:
+    id: Int
+    customer_id: Int
+    amount: Int | None
+    return_key = unique(id)
+shape ProfileRow:
+    id: Int
+    label: Text
+    profile_key = unique(id)
+source customers: CustomerRow = postgres.table("customers")
+source orders: OrderRow = postgres.table("orders")
+source returns: ReturnRow = postgres.table("returns")
+source profiles: ProfileRow = postgres.table("profiles")
+query orders_by_customer:
+    from orders
+    group by:
+        customer_id
+    select:
+        customer_id
+        total = sum(amount)
+        order_count = count()
+query returns_by_customer:
+    from returns
+    group by:
+        customer_id
+    select:
+        customer_id
+        total = sum(amount)
+relationship orders_customer(orders: OrderRow, customer: CustomerRow):
+    orders.customer_id == customer.id
+relationship customer_profiles(customer: CustomerRow, profile: ProfileRow):
+    customer.id == profile.id
+"""
+_HEADS = {
+    "direct": "    from orders\n    let customer = customers\n"
+    "    left join customer on orders_customer(orders, customer)\n",
+    "profile": "    from customers\n    let profile = profiles\n"
+    "    inner join profile on customer_profiles(customers, profile)\n",
+    "multihop": "    from customers\n    let coarse_orders = orders_by_customer\n"
+    "    inner join coarse_orders on customers.id == coarse_orders.customer_id\n"
+    "    let coarse_returns = returns_by_customer\n"
+    "    inner join coarse_returns on coarse_orders.customer_id == coarse_returns.customer_id\n",
+    "repeated": "    from customers\n    let first_orders = orders_by_customer\n"
+    "    inner join first_orders on customers.id == first_orders.customer_id\n"
+    "    let second_orders = orders_by_customer\n"
+    "    inner join second_orders on customers.id == second_orders.customer_id\n",
+}
+_QUERY_LINE = _BASE.count("\n") + 1
+
+
+def _project(head: str, expression: str) -> str:
+    return _BASE + f"query q:\n{_HEADS[head]}    select:\n        x = {expression}\n"
+
+
+def _at(head: str, code: str, message: str) -> list[tuple[str, str, int, int, str]]:
+    """The one diagnostic at select item x of query q."""
+    return [
+        (code, "main.pietto", _QUERY_LINE + _HEADS[head].count("\n") + 2, 13, message)
+    ]
+
+
+def _unknown(head: str, name: str) -> list[tuple[str, str, int, int, str]]:
+    return _at(head, "PIE-S2102", f"Unknown field: {name}")
+
+
+def _ambiguous(
+    head: str, name: str, first: str, second: str
+) -> list[tuple[str, str, int, int, str]]:
+    message = f"Ambiguous field: {name}; write {first}.{name} or {second}.{name}"
+    return _at(head, "PIE-S2335", message)
+
+
+_EXPECTED = {
+    ("direct", "customer.id"): [],
+    ("direct", "orders.product_id"): [],
+    ("direct", "product_id"): [],
+    ("direct", "orders.customer_id + customer.id"): [],
+    ("direct", "missing.id"): _unknown("direct", "missing.id"),
+    ("direct", "customer.missing"): _unknown("direct", "customer.missing"),
+    ("direct", "customers.id"): _unknown("direct", "customers.id"),
+    ("direct", "customer.nested.id"): _unknown("direct", "customer.nested.id"),
+    ("direct", "missing"): _unknown("direct", "missing"),
+    ("direct", "id"): _ambiguous("direct", "id", "orders", "customer"),
+    ("profile", "len(profile.label)"): [],
+    ("profile", "not_a_builtin(profile.label)"): _at(
+        "profile", "PIE-S2103", "Unknown function: not_a_builtin"
+    ),
+    ("multihop", "order_count"): [],
+    ("multihop", "coarse_orders.order_count"): [],
+    ("multihop", "coarse_returns.customer_id"): [],
+    ("multihop", "orders_by_customer.order_count"): _unknown(
+        "multihop", "orders_by_customer.order_count"
+    ),
+    ("multihop", "customer_id"): _ambiguous(
+        "multihop", "customer_id", "coarse_orders", "coarse_returns"
+    ),
+    ("repeated", "first_orders.total"): [],
+    ("repeated", "second_orders.total"): [],
+    ("repeated", "total"): _ambiguous(
+        "repeated", "total", "first_orders", "second_orders"
+    ),
+}
+
+
+@pytest.mark.parametrize(("head", "expression"), tuple(_EXPECTED))
+def test_a_select_item_reads_the_join_bindings_by_their_names(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], head: str, expression: str
+) -> None:
+    files = {"main.pietto": _project(head, expression)}
+    assert _check(tmp_path, capsys, files) == _EXPECTED[head, expression]
+
+
 PROFILE_SOURCE = """
 shape ProfileRow:
     id: Int
@@ -131,19 +240,6 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> _Built:
     )
 
 
-def _reference(
-    environment: scalar_bindings.ProjectJoinedScalarBindingEnvironment,
-    expression: NameExpr | DottedNameExpr,
-) -> scalar_references.ProjectScalarReferenceResolution:
-    return scalar_bindings.resolve_project_joined_scalar_reference(
-        environment,
-        scalar_references.ProjectScalarReferenceOccurrence(
-            environment=environment.scalar_environment,
-            expression=expression,
-        ),
-    )
-
-
 def _binding(
     environment: scalar_bindings.ProjectJoinedScalarBindingEnvironment,
     name: str,
@@ -153,271 +249,6 @@ def _binding(
     )
     assert len(matches) == 1
     return matches[0]
-
-
-def test_exact_current_bindings_and_introduction_uses_are_reused(
-    built: _Built,
-) -> None:
-    environment = built.direct
-    assert environment.row_source is environment.scalar_environment.row_source
-    assert environment.region is environment.row_source.region
-    assert environment.ledger is environment.region.ledger
-    assert all(
-        retained.binding is original
-        for retained, original in zip(
-            environment.bindings,
-            environment.ledger.bindings,
-            strict=True,
-        )
-    )
-    assert tuple(
-        binding.binding.identity.binding_position for binding in environment.bindings
-    ) == (
-        0,
-        1,
-    )
-    assert (
-        environment.bindings[0].introduction_use
-        is (environment.region.joins[0].input_uses[0])
-    )
-    assert (
-        environment.bindings[1].introduction_use
-        is (environment.region.joins[0].input_uses[1])
-    )
-    assert tuple(item.position for item in environment.bindings[0].fields) == (
-        0,
-        1,
-        2,
-        3,
-    )
-    assert tuple(item.position for item in environment.bindings[1].fields) == (4,)
-    assert environment.hidden_fields == ()
-    assert all(
-        type(item.source_field) is ProjectIRJoinedRowField
-        and item.source_field.introduction_use is binding.introduction_use
-        for binding in environment.bindings
-        for item in binding.fields
-    )
-    target_id = environment.bindings[1].fields[0]
-    assert target_id.evidence.nullability.value == "non_null"
-    assert target_id.value_type.nullability is EffectiveNullability.NULLABLE
-
-
-def test_qualified_lookup_uses_binding_name_only_and_exact_field_occurrence(
-    built: _Built,
-) -> None:
-    environment = built.direct
-    customer_id = DottedNameExpr(span=_span(1), parts=("customer", "id"))
-    concrete = _reference(environment, customer_id)
-    assert concrete.status is ProjectModuleCandidateBucketStatus.CONCRETE
-    assert concrete.target is environment.scalar_environment.fields[4]
-    assert concrete.target is _binding(environment, "customer").fields[0]
-
-    orders_product = _reference(
-        environment,
-        DottedNameExpr(span=_span(2), parts=("orders", "product_id")),
-    )
-    assert orders_product.status is ProjectModuleCandidateBucketStatus.CONCRETE
-    assert orders_product.target is environment.scalar_environment.fields[2]
-
-    for expression in (
-        DottedNameExpr(span=_span(3), parts=("missing", "id")),
-        DottedNameExpr(span=_span(4), parts=("customer", "missing")),
-        DottedNameExpr(span=_span(5), parts=("customers", "id")),
-        DottedNameExpr(span=_span(6), parts=("customer", "nested", "id")),
-    ):
-        absent = _reference(environment, expression)
-        assert absent.status is ProjectModuleCandidateBucketStatus.ABSENT
-        assert absent.candidates == ()
-    customer = _binding(environment, "customer").binding
-    assert customer.name == "customer"
-    assert customer.relation_name == "customers"
-
-
-def test_unqualified_lookup_is_complete_ordered_and_winner_free(built: _Built) -> None:
-    environment = built.direct
-    unique = _reference(
-        environment,
-        NameExpr(span=_span(10), name="product_id"),
-    )
-    absent = _reference(
-        environment,
-        NameExpr(span=_span(11), name="missing"),
-    )
-    ambiguous = _reference(
-        environment,
-        NameExpr(span=_span(12), name="id"),
-    )
-    assert unique.status is ProjectModuleCandidateBucketStatus.CONCRETE
-    assert unique.target is environment.scalar_environment.fields[2]
-    assert absent.status is ProjectModuleCandidateBucketStatus.ABSENT
-    assert absent.target is None
-    assert ambiguous.status is ProjectModuleCandidateBucketStatus.AMBIGUOUS
-    expected = (
-        environment.scalar_environment.fields[0],
-        environment.scalar_environment.fields[4],
-    )
-    assert all(
-        actual is retained
-        for actual, retained in zip(ambiguous.candidates, expected, strict=True)
-    )
-    assert ambiguous.target is None
-
-
-def test_explicit_intermediate_binding_keeps_all_fields_and_exact_uses(
-    built: _Built,
-) -> None:
-    environment = built.multihop
-    assert isinstance(environment.region, ProjectCurrentJoinRegion)
-    assert tuple(binding.binding.name for binding in environment.bindings) == (
-        "customers",
-        "coarse_orders",
-        "coarse_returns",
-    )
-    assert tuple(item.position for item in environment.visible_fields) == (
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-    )
-    assert environment.hidden_fields == ()
-    middle = _binding(environment, "coarse_orders")
-    assert tuple(item.evidence.name for item in middle.fields) == (
-        "customer_id",
-        "total",
-        "order_count",
-    )
-    first, second = environment.region.joins
-    assert isinstance(first, ProjectCurrentBinaryJoin) and isinstance(
-        second, ProjectCurrentBinaryJoin
-    )
-    assert middle.introduction_use is first.input_uses[1]
-    assert second.left_input is first.properties.relational
-    assert first.use is not second.use
-    assert first.condition.use is first.use and second.condition.use is second.use
-    assert all(
-        type(item.source_field) is ProjectIRJoinedRowField
-        and item.source_field.introduction_use is middle.introduction_use
-        for item in middle.fields
-    )
-    bare = _reference(environment, NameExpr(span=_span(20), name="order_count"))
-    qualified = _reference(
-        environment,
-        DottedNameExpr(span=_span(21), parts=("coarse_orders", "order_count")),
-    )
-    wrong_qualifier = _reference(
-        environment,
-        DottedNameExpr(span=_span(22), parts=("orders_by_customer", "order_count")),
-    )
-    target = _reference(
-        environment,
-        DottedNameExpr(span=_span(23), parts=("coarse_returns", "customer_id")),
-    )
-    assert (
-        bare.status is qualified.status is ProjectModuleCandidateBucketStatus.CONCRETE
-    )
-    assert bare.target is qualified.target is middle.fields[2]
-    assert wrong_qualifier.status is ProjectModuleCandidateBucketStatus.ABSENT
-    assert wrong_qualifier.candidates == () and wrong_qualifier.target is None
-    assert target.status is ProjectModuleCandidateBucketStatus.CONCRETE
-    assert target.target is environment.scalar_environment.fields[4]
-
-
-def test_repeated_relation_bindings_keep_distinct_occurrences(built: _Built) -> None:
-    environment = built.repeated
-    first_binding = _binding(environment, "first_orders")
-    second_binding = _binding(environment, "second_orders")
-    assert first_binding.binding is not second_binding.binding
-    assert first_binding.binding.relation_name == second_binding.binding.relation_name
-    assert first_binding.introduction_use is not second_binding.introduction_use
-
-    first = _reference(
-        environment,
-        DottedNameExpr(span=_span(30), parts=("first_orders", "total")),
-    )
-    second = _reference(
-        environment,
-        DottedNameExpr(span=_span(31), parts=("second_orders", "total")),
-    )
-    ambiguous = _reference(
-        environment,
-        NameExpr(span=_span(32), name="total"),
-    )
-    assert first.status is second.status is ProjectModuleCandidateBucketStatus.CONCRETE
-    assert first.target is not None and second.target is not None
-    assert first.target is environment.scalar_environment.fields[2]
-    assert second.target is environment.scalar_environment.fields[5]
-    assert first.target.source_field is not second.target.source_field
-    assert first.target.evidence is second.target.evidence
-    assert ambiguous.status is ProjectModuleCandidateBucketStatus.AMBIGUOUS
-    assert ambiguous.candidates[0] is first.target
-    assert ambiguous.candidates[1] is second.target
-    assert ambiguous.target is None
-
-
-def test_slice4_resolutions_feed_unchanged_slice3_type_kernel(built: _Built) -> None:
-    direct = built.direct
-    left = DottedNameExpr(span=_span(40), parts=("orders", "customer_id"))
-    right = DottedNameExpr(span=_span(41), parts=("customer", "id"))
-    arithmetic = BinaryExpr(
-        span=_span(42),
-        left=left,
-        operator="+",
-        right=right,
-    )
-    arithmetic_result = scalar_references.analyze_project_scalar_expression(
-        environment=direct.scalar_environment,
-        expression=arithmetic,
-        resolutions=(_reference(direct, left), _reference(direct, right)),
-    )
-    assert type(arithmetic_result) is scalar_references.ProjectConcreteScalarTypeResult
-    assert arithmetic_result.value_type.resolved_type.name == "Int"
-
-    profile = built.profile
-    argument = DottedNameExpr(span=_span(43), parts=("profile", "label"))
-    call = CallExpr(
-        span=_span(44),
-        callee=NameExpr(span=_span(45), name="len"),
-        arguments=(argument,),
-    )
-    call_result = scalar_references.analyze_project_scalar_expression(
-        environment=profile.scalar_environment,
-        expression=call,
-        resolutions=(_reference(profile, argument),),
-    )
-    assert type(call_result) is scalar_references.ProjectConcreteScalarTypeResult
-    assert call_result.value_type.resolved_type.name == "Int"
-    assert call_result.diagnostics == ()
-
-    ambiguous_expression = NameExpr(span=_span(46), name="id")
-    ambiguous = _reference(direct, ambiguous_expression)
-    blocked = scalar_references.analyze_project_scalar_expression(
-        environment=direct.scalar_environment,
-        expression=ambiguous_expression,
-        resolutions=(ambiguous,),
-    )
-    assert type(blocked) is scalar_references.ProjectNonConcreteScalarTypeResult
-    assert (
-        blocked.reason
-        is scalar_references.ProjectScalarTypeNonConcreteReason.REFERENCE_RESOLUTION_NON_CONCRETE
-    )
-    assert blocked.blocking_resolutions == (ambiguous,)
-    assert blocked.value_type is None
-
-    invalid_call = CallExpr(
-        span=_span(47),
-        callee=NameExpr(span=_span(48), name="not_a_builtin"),
-        arguments=(argument,),
-    )
-    invalid = scalar_references.analyze_project_scalar_expression(
-        environment=profile.scalar_environment,
-        expression=invalid_call,
-        resolutions=(_reference(profile, argument),),
-    )
-    assert type(invalid) is scalar_references.ProjectNonConcreteScalarTypeResult
-    assert [diagnostic.code for diagnostic in invalid.diagnostics] == ["PIE-S2103"]
 
 
 def test_joined_binding_scope_rejects_ordinary_and_foreign_roots(built: _Built) -> None:
@@ -437,43 +268,4 @@ def test_joined_binding_scope_rejects_ordinary_and_foreign_roots(built: _Built) 
         replace(
             _binding(local, "profile"),
             introduction_use=_binding(foreign, "profile").introduction_use,
-        )
-
-
-def test_slice4_scope_dependency_and_contract_are_exact() -> None:
-    facts = REPOSITORY_FACTS.python(PRODUCTION)
-    assert scalar_bindings.__all__ == ()
-    for required in (
-        "ProjectRelationBindingOccurrence",
-        "ProjectRelationJoinUseLedger",
-        "ProjectScalarReferenceResolution",
-        "ProjectIRJoinedRowField",
-    ):
-        assert required in facts.identifiers
-    assert re.search(r"^class .*BindingIdentity", facts.text, re.MULTILINE) is None
-    assert "Mapping[str" not in facts.text
-    for forbidden in (
-        "rowschema",
-        "synthetic",
-        "letbinding",
-        "shadow",
-        "projection_alias",
-        "qualify",
-        "serializer",
-        "registry",
-        "cache",
-        "executor",
-    ):
-        assert forbidden not in facts.text.casefold()
-
-    for relative in (
-        "src/pietto/_project/project_query_block.py",
-        "src/pietto/_project/project_scalar_references.py",
-        "src/pietto/_project/project_relationship_uses.py",
-        "src/pietto/_project/project_ir_joins.py",
-        "src/pietto/_project/project_ir_properties.py",
-    ):
-        assert not any(
-            name.endswith(".project_scalar_bindings")
-            for name in REPOSITORY_FACTS.python(REPO_ROOT / relative).imported_modules
         )

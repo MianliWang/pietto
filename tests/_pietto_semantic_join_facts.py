@@ -1,73 +1,57 @@
 """Single-file JOIN facts for semantic tests of the fan-out rule.
 
-They are read from one analyzed file the way the analyzer's JOIN phases read
-it: a relation's JOIN facts, admitted `let` values and relationship calls.
+They are read from the public `pietto check` of one file: a relation's
+fan-out diagnostics are those of the rule's codes inside its definition.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
-from pietto.ast_nodes import Expression, QueryDef, Script, TableDef
-from pietto.errors import Diagnostic
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticModel, analyze
-from pietto.semantic.join_fanout import join_fanout_diagnostics
+from _pietto_semantic_check import check
+
+FANOUT_CODES = frozenset({"PIE-S2318", "PIE-S2320", "PIE-S2381"})
 
 
 @dataclass(frozen=True, slots=True)
 class JoinScript:
-    """One analyzed single file."""
+    """One checked single file."""
 
-    script: Script
-    model: SemanticModel
+    source: str
+    diagnostics: tuple[Any, ...]
 
-    def relation(self, name: str) -> TableDef | QueryDef:
-        definition = self.model.relation_symbols[name]
-        assert isinstance(definition, (TableDef, QueryDef))
-        return definition
+    def fanout(self, query: str) -> tuple[Any, ...]:
+        """The fan-out diagnostics of the table or query `query`."""
 
-    def fanout(self, query: str) -> tuple[Diagnostic, ...]:
-        """Run the fan-out rule over a relation's JOIN facts, admitted `let`
-        values and relationship calls, as the analyzer reads them."""
-
-        definition = self.relation(query)
-        scope = self.model.let_scopes.get(definition)
-        lets: Mapping[str, Expression] = (
-            {}
-            if scope is None
-            else {
-                binding.name: binding.expression
-                for binding in scope.bindings
-                if binding.name in scope.value_types
-            }
+        lines = self.source.split("\n")
+        start = next(
+            number
+            for number, line in enumerate(lines, 1)
+            if line.split(":")[0] in (f"query {query}", f"table {query}")
         )
-        return join_fanout_diagnostics(
-            definition,
-            self.model.relation_joins[definition],
-            type_symbols=self.model.type_symbols,
-            source_row_schemas=self.model.source_row_schemas,
-            let_expressions=lets,
-            type_expansions=self.model.type_expansions,
-            relationship_calls=self.model.relationship_calls,
+        end = next(
+            (
+                number
+                for number, line in enumerate(lines[start:], start + 1)
+                if line and not line[0].isspace()
+            ),
+            len(lines) + 1,
+        )
+        return tuple(
+            item
+            for item in self.diagnostics
+            if item.code in FANOUT_CODES and start <= item.location.line < end
         )
 
 
 def join_script(source: str, *, path: str = "joins.pietto") -> JoinScript:
-    """Parse and analyze `source`."""
+    """Check `source`."""
 
-    parsed = parse_source(source, path=path)
-    assert parsed.ast is not None, parsed.diagnostics
-    semantic = analyze(parsed.ast)
-    script = semantic.script
-    assert script is not None
-    return JoinScript(script=script, model=semantic.model)
+    return JoinScript(source=source, diagnostics=check(source, path).diagnostics)
 
 
-def located(
-    diagnostics: tuple[Diagnostic, ...],
-) -> list[tuple[str, str, int, int]]:
+def located(diagnostics: tuple[Any, ...]) -> list[tuple[str, str, int, int]]:
     return [
         (item.code, item.message, item.location.line, item.location.column)
         for item in diagnostics

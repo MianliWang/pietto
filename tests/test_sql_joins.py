@@ -447,34 +447,6 @@ def document_forge(outcome):
 # An INNER JOIN's own ON narrows a nullable Bool field that is an AND conjunct
 # of its own, or the operand of an `is not None` conjunct, as a single file
 # does; the same test in WHERE narrows nothing (docs/language.md).
-NULLABLE_BOOL_ON = (
-    "query result:\n    from rows\n    let o = rows\n"
-    "    inner join o on {on}\n{where}    select:\n"
-    "        a = rows.id\n        f = o.flag\n"
-)
-
-
-@pytest.mark.parametrize("target", TARGETS)
-def test_a_narrowing_its_own_on_does_not_prove_is_blocked(
-    tmp_path, monkeypatch, target
-):
-    """Emission narrows a port only where its own ON proves it: with that proof
-    grafted away, the semantic NON NULL of `o.flag` is refused, never published."""
-    from pietto._project import project_sql_emission_joins as joining
-
-    monkeypatch.setattr(joining, "null_rejected_ports", lambda *args: frozenset())
-    item = probe.join_fixture(target, "W_join_shapes", "inner")
-    header = item["source"].split("query result:", 1)[0]
-    body = NULLABLE_BOOL_ON.format(on="rows.id == o.id and o.flag", where="")
-    _, outcome = probe.build_case(
-        tmp_path, header + body, item["contract"], item["policy"]
-    )
-    published = document_forge(outcome)
-    assert (published["status"], published["diagnostics"]) == ("BLOCKED", [])
-    assert [
-        (b["code"], b["subject"]["detail"], b["location"])
-        for b in published["blockers"]
-    ] == [("PIE-B1002", "join_output_nullability_drift", None)]
 
 
 def _float_rows(tmp_path, target, body):

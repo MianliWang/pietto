@@ -1,49 +1,16 @@
 from __future__ import annotations
 
 import re
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
 from _pietto_repo_facts import REPOSITORY_FACTS
 
-import pietto.ir as ir_api
-import pietto.parser_api as parser_api
-import pietto.semantic as semantic_api
-from pietto.errors import Diagnostic, Severity
-from pietto.ir import CallIR, RelationIR, ScriptIR, SourceIR, build_ir
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
-from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult, emit_postgres_sql
+from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult
 
 EXAMPLE_PATHS = tuple(sorted(Path("examples").rglob("*.pietto")))
 assert EXAMPLE_PATHS
-
-PIPELINE_SOURCE = (
-    "type Email = Text\n"
-    "enum Status:\n"
-    "    active\n"
-    "constraint valid_email(email: Text) -> Bool:\n"
-    "    return email is not None\n"
-    "derive normalize_email(email: Text) -> Text:\n"
-    "    return lower(trim(email))\n"
-    "shape User:\n"
-    "    id: UUID\n"
-    "    email: Text\n"
-    "    active: Bool\n"
-    'source users: User = postgres.table("users")\n'
-    "table active_users:\n"
-    "    from users\n"
-    "    where active == True\n"
-    "    select:\n"
-    "        id\n"
-    "        normalized_email = lower(trim(email))\n"
-    "query active_user_emails:\n"
-    "    from active_users\n"
-    '    where matches(normalized_email, "@")\n'
-    "    select:\n"
-    "        normalized_email\n"
-)
 
 
 def test_sql_models_are_frozen_and_tuple_backed() -> None:
@@ -60,101 +27,6 @@ def test_sql_models_are_frozen_and_tuple_backed() -> None:
         artifact.sql = "SELECT 1"  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
         result.artifacts = ()  # type: ignore[misc]
-
-
-def test_sql_entry_point_accepts_script_ir_without_running_earlier_stages(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    script_ir = _compile_ir(PIPELINE_SOURCE)
-
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("SQL emission must consume ScriptIR directly")
-
-    monkeypatch.setattr(parser_api, "parse_source", unexpected_call)
-    monkeypatch.setattr(semantic_api, "analyze", unexpected_call)
-    monkeypatch.setattr(ir_api, "build_ir", unexpected_call)
-
-    result = emit_postgres_sql(script_ir)
-
-    assert [artifact.name for artifact in result.artifacts] == [
-        "active_users",
-        "active_user_emails",
-    ]
-    assert result.diagnostics == ()
-
-
-def test_empty_and_metadata_only_ir_are_successful_noops() -> None:
-    full_ir = _compile_ir(PIPELINE_SOURCE)
-    users = _source(full_ir, "users")
-    invalid_users = replace(
-        users,
-        connector=replace(users.connector, name="unsupported.table"),
-    )
-    metadata_ir = ScriptIR(
-        definitions=tuple(
-            invalid_users if definition is users else definition
-            for definition in full_ir.definitions
-            if not isinstance(definition, RelationIR)
-        )
-    )
-
-    assert emit_postgres_sql(ScriptIR(definitions=())) == SqlResult((), ())
-    assert emit_postgres_sql(metadata_ir) == SqlResult((), ())
-
-
-def test_supported_artifacts_and_ordered_backend_diagnostics_can_coexist() -> None:
-    script_ir = _compile_ir(
-        PIPELINE_SOURCE + 'source backup: User = postgres.table("backup")\n'
-        "table bad_connector:\n"
-        "    from backup\n"
-        "    select:\n"
-        "        email\n"
-        "query bad_expression:\n"
-        "    from active_users\n"
-        "    select:\n"
-        "        normalized = lower(normalized_email)\n"
-    )
-    backup = _source(script_ir, "backup")
-    bad_expression = _relation(script_ir, "bad_expression")
-    projection = bad_expression.projections[0]
-    assert isinstance(projection.expression, CallIR)
-
-    invalid_backup = replace(
-        backup,
-        connector=replace(backup.connector, name="unsupported.table"),
-    )
-    invalid_expression = replace(
-        bad_expression,
-        projections=(
-            replace(
-                projection,
-                expression=replace(projection.expression, callee="unsupported"),
-            ),
-        ),
-    )
-    definitions = tuple(
-        invalid_backup
-        if definition is backup
-        else invalid_expression
-        if definition is bad_expression
-        else definition
-        for definition in script_ir.definitions
-    )
-
-    result = emit_postgres_sql(ScriptIR(definitions=definitions))
-
-    assert [artifact.name for artifact in result.artifacts] == [
-        "active_users",
-        "active_user_emails",
-    ]
-    assert [
-        (diagnostic.code, _diagnostic_definition_name(diagnostic))
-        for diagnostic in result.diagnostics
-    ] == [
-        ("PIE-B1000", "bad_connector"),
-        ("PIE-B1000", "bad_expression"),
-    ]
 
 
 def test_implemented_backend_diagnostics_match_documented_codes() -> None:
@@ -231,40 +103,3 @@ def test_sql_backend_has_no_forbidden_integration_or_runtime_features() -> None:
         for path in Path("src/pietto/sql").rglob("*.py")
         if "UNION" in path.read_text(encoding="utf-8")
     ] == ["src/pietto/sql/mysql_relations.py"]
-
-
-def _compile_ir(source: str) -> ScriptIR:
-    parse_result = parse_source(source, path="sql-postgres-api.pietto")
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic_result = analyze(parse_result.ast)
-    assert all(
-        diagnostic.severity is not Severity.ERROR
-        for diagnostic in semantic_result.diagnostics
-    )
-    ir_result = build_ir(parse_result.ast, semantic_result.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir
-
-
-def _source(script_ir: ScriptIR, name: str) -> SourceIR:
-    return next(
-        definition
-        for definition in script_ir.definitions
-        if isinstance(definition, SourceIR) and definition.name == name
-    )
-
-
-def _relation(script_ir: ScriptIR, name: str) -> RelationIR:
-    return next(
-        definition
-        for definition in script_ir.definitions
-        if isinstance(definition, RelationIR) and definition.name == name
-    )
-
-
-def _diagnostic_definition_name(diagnostic: Diagnostic) -> str:
-    head = diagnostic.message.split(".", maxsplit=1)[0]
-    return head.rsplit(": ", maxsplit=1)[-1]

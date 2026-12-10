@@ -5,13 +5,6 @@ from pathlib import Path
 
 import _pietto_cli_public as cli_public
 import pietto
-import pytest
-import pietto.ir as ir_api
-import pietto.parser_api as parser_api
-import pietto.semantic as semantic_api
-from pietto.errors import Severity
-from pietto.ir import ScriptIR, build_ir
-from pietto.sql.mysql import emit_mysql_sql
 
 METADATA_SOURCE = (
     "type Email = Text\n"
@@ -95,41 +88,3 @@ def test_pietto_sql_exports_no_mysql_backend_or_generic_dispatch() -> None:
     ):
         assert name not in sql_api.__all__
         assert not hasattr(sql_api, name)
-
-
-# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
-
-
-def test_mysql_backend_does_not_run_frontend_or_ir_builder(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    script_ir = _compile_ir(RELATION_SOURCE)
-
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("MySQL backend must consume ScriptIR directly")
-
-    monkeypatch.setattr(parser_api, "parse_source", unexpected_call)
-    monkeypatch.setattr(semantic_api, "analyze", unexpected_call)
-    monkeypatch.setattr(ir_api, "build_ir", unexpected_call)
-
-    result = emit_mysql_sql(script_ir)
-
-    assert [artifact.name for artifact in result.artifacts] == ["first", "second"]
-    assert result.diagnostics == ()
-
-
-def _compile_ir(source: str) -> ScriptIR:
-    parse_result = parser_api.parse_source(source, path="mysql-api.pietto")
-    assert parse_result.diagnostics == ()
-    assert parse_result.ast is not None
-
-    semantic_result = semantic_api.analyze(parse_result.ast)
-    assert all(
-        diagnostic.severity is not Severity.ERROR
-        for diagnostic in semantic_result.diagnostics
-    )
-    ir_result = build_ir(parse_result.ast, semantic_result.model)
-    assert ir_result.diagnostics == ()
-    assert ir_result.ir is not None
-    return ir_result.ir

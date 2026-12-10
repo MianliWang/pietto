@@ -25,7 +25,7 @@ Query bundles are exported, loaded, refused and re-run under a changed copy
 of the code in `consumer`, and in `postgres` one bundle whose project is
 deleted is loaded once and run step by step while the reader's privilege is
 revoked and granted again. Ordinary pytest never runs a family; it runs the
-consumer cases against the checkout and the checker.
+consumer cases against the installed package and the checker.
 """
 
 from __future__ import annotations
@@ -110,7 +110,7 @@ if case == "identity":
         module="main.pietto", kind="table", name="active_items", dialect="postgres",
         emission_contract="contract.json", literal_policy="bind-safe"))
     bundled = pe.load_bundle(exported.payload, **records(exported))
-    result.update(metadata=version("antlr4-python3-runtime"),
+    result.update(metadata=version("pietto"),
         records=[exported.pin, exported.producer, exported.compatibility],
         origin=bundled.origin)
     print(json.dumps(result))
@@ -353,8 +353,8 @@ elif case == "refused":
     result["after_open"] = loaded()
     psycopg = sys.modules.get("psycopg")
     result["psycopg_file"] = getattr(psycopg, "__file__", None)
-    from pietto import _dispatch
-    result["native"] = _dispatch.claimed("api.execution")
+    from importlib.util import find_spec
+    result["pyarrow"] = find_spec("pyarrow") is not None
 elif case == "rows":
     import pyarrow as pa
 
@@ -758,7 +758,7 @@ def connect(**fields):
     pathlib.Path(__file__).with_name("connected").write_text("yes")
     raise RuntimeError("shadow")
 """
-FAKE_METADATA = "Metadata-Version: 2.1\nName: antlr4-python3-runtime\nVersion: 9.9.9\n"
+FAKE_METADATA = "Metadata-Version: 2.1\nName: pietto\nVersion: 9.9.9\n"
 
 
 def environment(extra=None):
@@ -874,11 +874,11 @@ def consumer_cases(python, work, *, path=()):
     unopened execute load nothing and connect nowhere; request refusals;
     refused environment before the driver (and before PyArrow can open the
     key log); a shadowing psycopg copy; a psycopg_c copy that calls itself
-    binary, never imported (refused before psycopg is imported, or natively
-    no psycopg module is imported: RG-D-L3N2-2); the ANTLR label, the export records
-    and a load under a stray dist-info in the working directory; query
+    binary, never imported (no psycopg module is imported: RG-D-L3N2-2; the
+    worker records whether PyArrow is findable); the pietto label, the export
+    records and a load under a stray dist-info in the working directory; query
     bundles, their records and refusals and explicit values; a code change
-    between an export and a load. `path` puts a checkout first."""
+    between an export and a load. `path` puts its entries first."""
     from _pietto_execution_api import write_example, write_psycopg_c
 
     work.mkdir(parents=True)
@@ -954,10 +954,10 @@ def consumer_cases(python, work, *, path=()):
     record["copy_received"] = (copy / "received").exists()
     facts["psycopg_c"] = record
     stray = work / "stray"
-    info = stray / "antlr4_python3_runtime-9.9.9.dist-info"
+    info = stray / "pietto-9.9.9.dist-info"
     info.mkdir(parents=True)
     (info / "METADATA").write_text(FAKE_METADATA)
-    (info / "RECORD").write_text("antlr4/__init__.py,,\n")
+    (info / "RECORD").write_text("pietto/__init__.py,,\n")
     facts["identity"] = {
         where: case(
             python,
@@ -2506,7 +2506,7 @@ def main():
     parser.add_argument("--cache", type=Path)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "src")]
+    sys.path[:0] = [str(ROOT / "tests")]
     if args.family == "check":
         import _pietto_execution_api_check as check
 

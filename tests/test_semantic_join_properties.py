@@ -1,48 +1,30 @@
+"""A project query's JOIN row, as `check --project` reads it: every field of
+every binding stays a distinct occurrence, and each JOIN kind's nulling,
+an inner JOIN's match proof and each input's field types reach the reads
+after it."""
+
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
 
+from _pietto_cli_public import project, run
 from _pietto_ir_join_differential import PRIMARY_MAIN_SOURCE, _build
 from pietto._project import check as project_check
 from pietto._project import project_joined_row_semantics as joined_semantics
 from pietto._project import project_scalar_namespaces as scalar_namespaces
 from pietto._project.model import (
-    ProjectRelationRowSchemaReason,
-    ProjectRelationRowSchemaStatus,
-    ProjectRowFieldNullability,
     ProjectSemanticResult,
     build_empty_project_semantic_result,
 )
-from pietto._project.module_attribution import (
-    ProjectModuleAttributionFactSet,
-    ProjectModuleProjectionKind,
-    ProjectModuleRowFieldKind,
-)
+from pietto._project.module_attribution import ProjectModuleAttributionFactSet
 from pietto._project.project_completed_semantics import (
     ProjectConcreteCompletedSemanticResult,
     build_project_completed_semantic_result,
 )
-from pietto._project.project_current_joins import (
-    ProjectCurrentBinaryJoin,
-    ProjectCurrentJoinGrainWitness,
-)
-from pietto._project.project_final_outputs import (
-    ProjectCompletedEffectiveOutput,
-    ProjectConcreteNoJoinReplay,
-)
-from pietto._project.project_ir_joins import (
-    ProjectIRJoinUnavailableProperty,
-)
-from pietto._project.project_ir_properties import (
-    ProjectIRPropertyAvailability,
-    ProjectIRProvidedNullExtension,
-)
-from pietto._project.project_multifact import ProjectCurrentMultiFactRegion
-from pietto._project.project_query_block import ProjectCurrentJoinedRowSource
-from pietto._project.project_row_keys import ProjectRowUniquenessStrength
 
 
 BRIDGE_SOURCE = """
@@ -179,150 +161,219 @@ def _concrete(
     return result
 
 
-def test_exact_current_properties_and_post_let_roots_are_retained(
-    built: _Built,
-) -> None:
-    namespaces = built.namespaces["let_attached_join"]
-    assert type(namespaces) is scalar_namespaces.ProjectConcreteJoinedLetNamespaces
-    result = _concrete(built, "let_attached_join")
-    (region,) = tuple(
-        item
-        for item in built.completed.effective_outputs.current_regions
-        if item is namespaces.binding_environment.region
-    )
-    expected_region = result.multifact_region
-    assert type(expected_region) is ProjectCurrentMultiFactRegion
-    assert expected_region.region is region
-    assert region.input_scope is not None
-    block = namespaces.binding_environment.scalar_environment.query_block
-    assert block.owner_bridge.owner is region.ledger.owner
-    assert block.row_source is result.row_source
-    assert type(result.row_source) is ProjectCurrentJoinedRowSource
-    assert result.row_source.base_verification is built.completed.verification
-    assert region.operative == tuple(
-        condition
-        for condition in built.completed.roots.join_conditions.entries
-        if condition.ledger is region.ledger
-    )
-    assert all(
-        join.condition is condition
-        for join, condition in zip(region.joins, region.operative, strict=True)
-    )
-    bridge = result.property_bridge
-    assert result.namespaces is namespaces
-    assert result.post_let is namespaces.post_let
-    assert result.let_values is namespaces.values
-    assert result.row_source is namespaces.binding_environment.row_source
-    assert result.final_output is result.row_source.final_output
-    assert result.multifact_region is expected_region
-    assert bridge.multifact_region is expected_region
-    assert bridge.properties is expected_region.final_properties
-    assert bridge.properties.join is result.row_source.region.joins[-1]
-    assert bridge.relational is bridge.properties.relational
-    assert bridge.null_extension is bridge.properties.null_extension
-    assert bridge.ordering is bridge.properties.ordering
-    assert bridge.keys is bridge.relational.keys
-    assert bridge.fds is bridge.relational.fds
-    assert bridge.fd_index is bridge.relational.fd_index
-    assert bridge.grain is bridge.relational.grain
-    historical = result.row_source.historical_semantic_facts.state
-    assert historical.status is ProjectRelationRowSchemaStatus.DEFERRED
-    assert historical.reason is ProjectRelationRowSchemaReason.AUTHORED_JOIN_DEFERRED
+# Reads after the BRIDGE_SOURCE joins; `inc` takes a non-null Int, so
+# PIE-S2395 names each read the JOIN leaves nullable.
+READ_SOURCE = """def inc(x: Int) -> Int | None: return x + 1
+query nn_inner:
+    from orders
+    let returned = returns
+    inner join returned on nullable_amounts(orders, returned)
+    select:
+        a = inc(orders.amount)
+        b = inc(returned.amount)
+query nn_let_attached:
+    from orders
+    let customer = customers
+    left join customer on orders_customer_unique_target(orders, customer)
+    let maybe_customer = customer.id
+    select:
+        a = inc(amount)
+        b = inc(customer.id)
+        c = inc(maybe_customer)
+        d = inc(orders.id)
+query nn_multihop_left:
+    from customers
+    let ordered = orders
+    left join ordered on customer_orders_raw(customers, ordered)
+    let returned = returns
+    left join returned on composite_raw(ordered, returned)
+    select:
+        a = inc(customers.id)
+        b = inc(ordered.id)
+        c = inc(returned.id)
+query nn_multihop_full:
+    from customers
+    let ordered = orders
+    left join ordered on customer_orders_raw(customers, ordered)
+    let returned = returns
+    full join returned on composite_raw(ordered, returned)
+    select:
+        a = inc(customers.id)
+        b = inc(ordered.id)
+        c = inc(returned.id)
+query nn_unique_inner:
+    from orders
+    let customer = customers
+    inner join customer on orders_customer_unique_target(orders, customer)
+    select:
+        a = inc(orders.id)
+        b = inc(customer.id)
+query occurrences_left:
+    from orders
+    let customer = customers
+    left join customer on orders_customer_unique_target(orders, customer)
+    select:
+        id
+        first = orders.id
+        second = customer.id
+        rest = orders.customer_id + orders.product_id
+query renamed_reads:
+    from customers
+    let renamed = direct_renamed_orders
+    inner join renamed on customers.id == renamed.customer_key
+    select:
+        a = inc(renamed.customer_key)
+        b = inc(renamed.raw_amount)
+        c = renamed.amount
+query computed_reads:
+    from customers
+    let computed = computed_orders
+    inner join computed on customers.id == computed.customer_id
+    let derived = let_orders
+    inner join derived on customers.id == derived.customer_id
+    select:
+        a = inc(computed.customer_id)
+        b = inc(computed.adjusted)
+        c = inc(derived.adjusted)
+"""
+NULLABLE = (
+    "PIE-S2395",
+    "Invalid argument for def inc at position 1 (x): expected Int, got Int | None",
+)
+
+
+@pytest.fixture(scope="module")
+def reported(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> dict[str, list[tuple[str, str, str]]]:
+    """`check --project` on PRIMARY_MAIN_SOURCE + BRIDGE_SOURCE + READ_SOURCE:
+    each declaration's diagnostics as (code, message, the line's text)."""
+    text = PRIMARY_MAIN_SOURCE + BRIDGE_SOURCE + READ_SOURCE
+    root = project(tmp_path_factory.mktemp("joined-reads"), {"main.pietto": text})
+    result = run("check", "--project", root, "--format", "json")
+    assert result.code == 1 and result.err == b"", result
+    lines = text.splitlines()
+    owners = []
+    name = ""
+    for line in lines:
+        if line and not line.startswith(" "):
+            name = line.split()[1].split("(")[0].removesuffix(":")
+        owners.append(name)
+    found: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    for item in result.json["diagnostics"]:
+        line = item["location"]["line"]
+        found[owners[line - 1]].append(
+            (item["code"], item["message"], lines[line - 1].strip())
+        )
+    return found
 
 
 def test_every_final_occurrence_is_covered_once_without_duplicate_collapse(
-    built: _Built,
+    reported: dict[str, list[tuple[str, str, str]]],
 ) -> None:
-    result = _concrete(built, "unique_target_left")
-    scalar_fields = result.namespaces.binding_environment.scalar_environment.fields
-    joined_fields = result.final_output.row_shape.fields
-    property_fields = result.property_bridge.relational.fields
-    assert len(result.fields) == len(scalar_fields) == len(joined_fields) == 5
-    assert tuple(item.scalar_field for item in result.fields) == scalar_fields
-    assert tuple(item.joined_field for item in result.fields) == joined_fields
-    assert tuple(item.property_field for item in result.fields) == property_fields
-    assert tuple(item.joined_field.field_position for item in result.fields) == tuple(
-        range(5)
-    )
-    ids = tuple(
-        item for item in result.fields if item.joined_field.evidence.name == "id"
-    )
-    assert len(ids) == 2
-    assert ids[0].joined_field is not ids[1].joined_field
-    assert ids[0].property_field is not ids[1].property_field
-    assert ids[0].canonical_field is not ids[1].canonical_field
+    # Both `id` fields stay in the joined row: a bare read names both, a
+    # qualified read finds each, and the other fields resolve.
+    assert reported["occurrences_left"] == [
+        ("PIE-S2335", "Ambiguous field: id; write orders.id or customer.id", "id")
+    ]
 
 
 def test_nullability_coheres_for_original_inner_left_and_transitive_cases(
-    built: _Built,
+    reported: dict[str, list[tuple[str, str, str]]],
 ) -> None:
-    inner = _concrete(built, "nullable_inner_join")
-    matched_amounts = tuple(
-        item for item in inner.fields if item.joined_field.evidence.name == "amount"
-    )
-    assert len(matched_amounts) == 2
-    assert all(
-        item.joined_field.evidence.nullability is ProjectRowFieldNullability.NULLABLE
-        and item.effective_nullability is ProjectRowFieldNullability.NON_NULL
-        and item.scalar_field.value_type.nullability.value
-        == item.effective_nullability.value
-        for item in matched_amounts
-    )
+    # An inner JOIN on nullable amounts proves both non-null.
+    assert reported["nn_inner"] == []
+    assert reported["nn_unique_inner"] == []
+    # A LEFT JOIN nulls its target, and a let over it; the base keeps its own.
+    assert reported["nn_let_attached"] == [
+        (*NULLABLE, "a = inc(amount)"),
+        (*NULLABLE, "b = inc(customer.id)"),
+        (*NULLABLE, "c = inc(maybe_customer)"),
+    ]
+    # Each later JOIN nulls what it nulls, transitively through the middle.
+    assert reported["nn_multihop_left"] == [
+        (*NULLABLE, "b = inc(ordered.id)"),
+        (*NULLABLE, "c = inc(returned.id)"),
+    ]
+    assert reported["nn_multihop_full"] == [
+        (*NULLABLE, "a = inc(customers.id)"),
+        (*NULLABLE, "b = inc(ordered.id)"),
+        (*NULLABLE, "c = inc(returned.id)"),
+    ]
 
-    left = _concrete(built, "let_attached_join")
-    base_amount = next(
-        item
-        for item in left.fields
-        if item.joined_field.evidence.name == "amount" and not item.nulling_joins
-    )
-    target_id = left.fields[-1]
-    assert (
-        base_amount.joined_field.evidence.nullability
-        is ProjectRowFieldNullability.NULLABLE
-    )
-    assert base_amount.effective_nullability is ProjectRowFieldNullability.NULLABLE
-    assert (
-        target_id.joined_field.evidence.nullability
-        is ProjectRowFieldNullability.NON_NULL
-    )
-    assert target_id.effective_nullability is ProjectRowFieldNullability.NULLABLE
-    assert len(target_id.nulling_joins) == 1
 
-    multihop = _concrete(built, "source_multihop_left")
-    assert (
-        type(multihop.property_bridge.null_extension) is ProjectIRProvidedNullExtension
-    )
-    nulled = tuple(item for item in multihop.fields if item.nulling_joins)
-    assert nulled
-    assert all(
-        item.effective_nullability is ProjectRowFieldNullability.NULLABLE
-        for item in nulled
-    )
-    first, second = multihop.row_source.region.joins
-    assert isinstance(first, ProjectCurrentBinaryJoin)
-    assert second.left_input is first.properties.relational
-    middle = multihop.fields[1:5]
-    assert all(item.nulling_joins == (first.node.ref,) for item in middle)
-    assert all(item.nulling_joins == (second.node.ref,) for item in multihop.fields[5:])
+def test_source_and_renamed_relation_lineage_reuse_exact_attribution(
+    reported: dict[str, list[tuple[str, str, str]]],
+) -> None:
+    # A renamed relation output joins and reads by its output names only.
+    assert "renamed_upstream_join" not in reported
+    assert reported["renamed_reads"] == [
+        (*NULLABLE, "b = inc(renamed.raw_amount)"),
+        ("PIE-S2102", "Unknown field: renamed.amount", "c = renamed.amount"),
+    ]
+    assert reported["source_multihop_left"] == [
+        (
+            "PIE-S2335",
+            "Ambiguous field: id; write customers.id, ordered.id or returned.id",
+            "id",
+        )
+    ]
 
-    full = _concrete(built, "source_multihop_full")
-    first_full, second_full = full.row_source.region.joins
-    assert isinstance(first_full, ProjectCurrentBinaryJoin)
-    assert second_full.left_input is first_full.properties.relational
-    assert all(
-        item.nulling_joins == (first_full.node.ref, second_full.node.ref)
-        and item.effective_nullability is ProjectRowFieldNullability.NULLABLE
-        for item in full.fields[1:5]
-    )
 
-    no_nulling = _concrete(built, "unique_target_inner")
-    unavailable = no_nulling.property_bridge.null_extension
-    assert type(unavailable) is ProjectIRJoinUnavailableProperty
-    assert unavailable.availability is ProjectIRPropertyAvailability.NOT_APPLICABLE
-    assert (
-        no_nulling.property_bridge.ordering.availability
-        is ProjectIRPropertyAvailability.UNKNOWN
+def test_computed_and_let_inputs_retain_completed_field_authority(
+    reported: dict[str, list[tuple[str, str, str]]],
+) -> None:
+    # A computed output and a selected let join as inputs and keep their
+    # completed types.
+    assert "computed_upstream_join" not in reported
+    assert "let_upstream_join" not in reported
+    unknown = (
+        "PIE-S2395",
+        "Invalid argument for def inc at position 1 (x): "
+        "expected Int, got Int of unknown nullability",
     )
+    assert reported["computed_reads"] == [
+        (*unknown, "b = inc(computed.adjusted)"),
+        (*unknown, "c = inc(derived.adjusted)"),
+    ]
+
+
+def test_repeated_and_unselected_occurrences_keep_distinct_rows_and_shared_roots(
+    reported: dict[str, list[tuple[str, str, str]]],
+) -> None:
+    # Two bindings of one source stay two occurrences, and an unselected
+    # middle binding's fields stay in the row.
+    assert reported["repeated_source_join"] == [
+        (
+            "PIE-S2335",
+            "Ambiguous field: id; write customers.id, first_orders.id "
+            "or second_orders.id",
+            "id",
+        )
+    ]
+    assert reported["source_multihop_full"] == [
+        (
+            "PIE-S2335",
+            "Ambiguous field: id; write customers.id, ordered.id or returned.id",
+            "id",
+        )
+    ]
+
+
+def test_let_success_absence_and_failure_attach_without_partial_stage(
+    reported: dict[str, list[tuple[str, str, str]]],
+) -> None:
+    assert "let_attached_join" not in reported
+    assert reported["unique_target_left"] == [
+        ("PIE-S2335", "Ambiguous field: id; write orders.id or customer.id", "id")
+    ]
+    assert reported["invalid_let_stage_join"] == [
+        (
+            "PIE-S2330",
+            "Let binding cannot reference itself: bad",
+            "let bad = bad + amount",
+        )
+    ]
 
 
 ENUM_JOIN_SOURCE = """enum Status:
@@ -345,7 +396,11 @@ relationship order_customer(order: Order, customer: Customer):
     {kind} join c{condition}    select:
         id = {left}.id
 """
+
+
 ENUM_JOIN_ON = " on orders.customer_id == c.id\n"
+
+
 ENUM_JOIN_FORMS = {
     **{
         f"{kind}_on": (kind, ENUM_JOIN_ON)
@@ -360,22 +415,24 @@ ENUM_JOIN_FORMS = {
 
 
 def _completed_diagnostics(root: Path, source: str) -> list[tuple[str, str, int, int]]:
-    root.mkdir(parents=True)
-    (root / "pietto.toml").write_text(
-        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
+    """`check --project` on a project of `source` as (code, message, line, column)."""
+    result = run(
+        "check",
+        "--project",
+        project(root, {"main.pietto": source}),
+        "--format",
+        "json",
     )
-    (root / "main.pietto").write_text(source)
-    parsed = project_check.check_project_parse_only(root)
-    assert parsed.ok
-    located = []
-    for item in build_project_completed_semantic_result(
-        build_empty_project_semantic_result(parsed)
-    ).diagnostics:
-        assert item.location is not None
-        located.append(
-            (item.code, item.message, item.location.line, item.location.column)
+    assert result.err == b"", result
+    return [
+        (
+            item["code"],
+            item["message"],
+            item["location"]["line"],
+            item["location"]["column"],
         )
-    return located
+        for item in result.json["diagnostics"]
+    ]
 
 
 @pytest.mark.parametrize("form", ENUM_JOIN_FORMS)
@@ -447,11 +504,17 @@ def test_a_relation_output_with_an_enum_field_joins_whatever_its_nullability(
 
 
 ENUM_GROUPED = "    group by:\n        orders.id\n        c.status\n"
+
+
 ENUM_WINDOW = "        rn = row_number() window(partition by {} order by {})\n"
+
+
 ENUM_LET = (
     "query q:\n    let x:\n        from orders\n        select:\n"
     "            id\n            customer_id\n            status\n"
 )
+
+
 # (before SELECT, after its first output, expected diagnostics) per read of
 # c.status after a LEFT JOIN, as docs/language.md states them: each is checked
 # as a single file checks a read of an enum field.
@@ -624,228 +687,6 @@ def test_a_relation_let_with_an_enum_field_is_a_join_input(
         assert _completed_diagnostics(tmp_path / f"{position}", source) == []
         without_field = source.replace("            status\n", "")
         assert _completed_diagnostics(tmp_path / f"{position}-", without_field) == []
-
-
-def test_source_and_renamed_relation_lineage_reuse_exact_attribution(
-    built: _Built,
-) -> None:
-    source = _concrete(built, "source_multihop_left")
-    assert all(
-        item.canonical_field.kind is ProjectModuleRowFieldKind.SOURCE_FIELD
-        and item.source_origin is not None
-        and item.source_origin.source_field is item.canonical_field
-        and item.output_attribution is None
-        and item.lineage is not None
-        and item.lineage.paths[0].root_field is item.canonical_field
-        for item in source.fields
-    )
-    assert all(item.source_roots == (item.canonical_field,) for item in source.fields)
-
-    renamed = _concrete(built, "renamed_upstream_join")
-    relation_fields = tuple(
-        item
-        for item in renamed.fields
-        if item.canonical_field.kind is ProjectModuleRowFieldKind.RELATION_OUTPUT
-    )
-    assert tuple(item.canonical_field.name for item in relation_fields) == (
-        "customer_key",
-        "raw_amount",
-    )
-    assert all(
-        item.output_attribution is not None
-        and item.output_attribution.identity is item.canonical_field
-        and built.attribution.find_relation_output_field(item.canonical_field)
-        == (item.output_attribution,)
-        for item in relation_fields
-    )
-    assert relation_fields[0].lineage is not None
-    assert relation_fields[1].lineage is not None
-    assert (
-        relation_fields[0].lineage.paths[0].hops[0].projection_kind
-        is ProjectModuleProjectionKind.RENAMED
-    )
-    assert (
-        relation_fields[1].lineage.paths[0].hops[0].projection_kind
-        is ProjectModuleProjectionKind.RENAMED
-    )
-
-
-@pytest.mark.parametrize(
-    "name, producer",
-    (
-        ("computed_upstream_join", "computed_orders"),
-        ("let_upstream_join", "let_orders"),
-    ),
-)
-def test_computed_and_let_inputs_retain_completed_field_authority(
-    built: _Built, name: str, producer: str
-) -> None:
-    result = _concrete(built, name)
-    (entry,) = tuple(
-        item
-        for item in built.completed.effective_outputs.entries
-        if item.owner.definition.name == producer
-    )
-    assert type(entry) is ProjectCompletedEffectiveOutput
-    assert type(entry.root) is ProjectConcreteNoJoinReplay
-    assert entry.root.owner is entry.owner
-    assert entry.root.base_entry is entry.base_entry
-    assert entry.dependencies is entry.base_entry.dependencies
-    assert not entry.schema.is_unknown
-    fields = result.fields[1:]
-    (historical,) = built.attribution.find_row_lineage(fields[0].canonical_field.owner)
-    assert historical.status is not ProjectRelationRowSchemaStatus.CONCRETE
-    assert tuple(item.canonical_field.name for item in fields) == (
-        "customer_id",
-        "adjusted",
-    )
-    for item, original in zip(fields, entry.fields, strict=True):
-        current = item.current_input
-        assert current is not None
-        assert current.authority.entry is entry
-        assert current.original is original
-        assert original.owner is entry.owner
-        assert (
-            current.evidence
-            is entry.schema.fields[original.output_name]
-            is original.field
-        )
-        assert item.canonical_field is original.identity
-        assert item.lineage is item.source_roots is item.output_attribution is None
-    assert type(result.row_source) is ProjectCurrentJoinedRowSource
-    (condition,) = result.row_source.region.operative
-    # The hand-written equality matches the declared customer key, not a key
-    # of the derived input.
-    (equality,) = condition.mandatory_equalities
-    assert equality.calls == () and equality.left.binding.name == "customers"
-    (match,) = condition.key_matches
-    assert match.binding is equality.left.binding and match.equalities == (equality,)
-
-
-def test_repeated_and_unselected_occurrences_keep_distinct_rows_and_shared_roots(
-    built: _Built,
-) -> None:
-    repeated = _concrete(built, "repeated_source_join")
-    environment = repeated.namespaces.binding_environment
-    first = next(
-        item for item in environment.bindings if item.binding.name == "first_orders"
-    )
-    second = next(
-        item for item in environment.bindings if item.binding.name == "second_orders"
-    )
-    first_semantics = tuple(
-        item
-        for item in repeated.fields
-        if any(item.scalar_field is field for field in first.fields)
-    )
-    second_semantics = tuple(
-        item
-        for item in repeated.fields
-        if any(item.scalar_field is field for field in second.fields)
-    )
-    assert len(first_semantics) == len(second_semantics) == 4
-    for left, right in zip(first_semantics, second_semantics, strict=True):
-        assert left.joined_field is not right.joined_field
-        assert left.property_field is not right.property_field
-        assert left.introduction_use is not right.introduction_use
-        assert left.canonical_field is right.canonical_field
-        assert left.source_roots == right.source_roots
-
-    multihop = _concrete(built, "source_multihop_left")
-    environment = multihop.namespaces.binding_environment
-    assert environment.hidden_fields == ()
-    (middle,) = tuple(
-        item for item in environment.bindings if item.binding.name == "ordered"
-    )
-    unselected = tuple(
-        item
-        for item in multihop.fields
-        if any(item.scalar_field is field for field in middle.fields)
-    )
-    assert tuple(item.scalar_field for item in unselected) == middle.fields
-    assert len(unselected) == 4
-    assert all(item.lineage is not None and item.lineage.paths for item in unselected)
-    first, second = multihop.row_source.region.joins
-    assert isinstance(first, ProjectCurrentBinaryJoin)
-    assert second.left_input is first.properties.relational
-    assert all(item.introduction_use is first.input_uses[1] for item in unselected)
-
-
-def test_let_success_absence_and_failure_attach_without_partial_stage(
-    built: _Built,
-) -> None:
-    with_let = built.namespaces["let_attached_join"]
-    no_let = built.namespaces["unique_target_left"]
-    invalid = built.namespaces["invalid_let_stage_join"]
-    assert type(with_let) is scalar_namespaces.ProjectConcreteJoinedLetNamespaces
-    assert type(no_let) is scalar_namespaces.ProjectConcreteJoinedLetNamespaces
-    assert type(invalid) is scalar_namespaces.ProjectNonConcreteJoinedLetNamespaces
-    assert _concrete(built, "let_attached_join").post_let is with_let.post_let
-    no_let_result = _concrete(built, "unique_target_left")
-    assert no_let_result.post_let is no_let.post_let
-    assert no_let_result.let_values == ()
-    blocked = _result(built, "invalid_let_stage_join")
-    assert type(blocked) is joined_semantics.ProjectNonConcreteJoinedRowSemantics
-    assert (
-        blocked.reason
-        is joined_semantics.ProjectJoinedRowSemanticsNonConcreteReason.LET_NAMESPACE_NON_CONCRETE
-    )
-    assert blocked.upstream_blocker is invalid
-    assert blocked.post_let is None
-    assert blocked.property_bridge is None
-    assert blocked.fields == ()
-
-
-def test_historical_join_owner_never_receives_new_field_identity_or_state(
-    built: _Built,
-) -> None:
-    result = _concrete(built, "let_attached_join")
-    owner = result.row_source.region.ledger.owner
-    historical = result.row_source.historical_semantic_facts
-    assert historical.owner is owner
-    assert historical.state.status is ProjectRelationRowSchemaStatus.DEFERRED
-    assert (
-        historical.state.reason is ProjectRelationRowSchemaReason.AUTHORED_JOIN_DEFERRED
-    )
-    assert (
-        built.attribution.find_relation_output_fields(
-            result.final_output.row_shape.relation.identity
-        )
-        == ()
-    )
-    assert all(
-        item.canonical_field.owner != result.final_output.row_shape.relation.identity
-        for item in result.fields
-    )
-
-
-def test_current_keys_fds_and_grain_keep_real_input_evidence(built: _Built) -> None:
-    strict = _concrete(built, "unique_target_inner").property_bridge
-    nullable = _concrete(built, "source_multihop_full").property_bridge
-    assert strict.keys and all(
-        key.strength is ProjectRowUniquenessStrength.STRICT for key in strict.keys
-    )
-    assert nullable.keys and all(
-        key.strength is ProjectRowUniquenessStrength.LAX for key in nullable.keys
-    )
-    for bridge in (strict, nullable):
-        assert bridge.fds
-        assert bridge.fd_index.facts is bridge.fds
-        assert all(
-            fact.output is bridge.relational.output and fact.supports
-            for fact in bridge.fds
-        )
-        assert bridge.grain.factors and bridge.grain.active
-        assert all(
-            any(active is factor.identity for factor in bridge.grain.factors)
-            for active in bridge.grain.active
-        )
-        join = bridge.properties.join
-        witness = bridge.grain.witness
-        assert isinstance(witness, ProjectCurrentJoinGrainWitness)
-        assert witness.condition is join.condition
-        assert witness.left is join.left_input.grain
-        assert witness.right is join.right_input.grain
 
 
 def test_current_properties_reject_foreign_roots_and_field_grafts(

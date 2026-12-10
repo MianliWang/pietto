@@ -574,16 +574,6 @@ def _grouped_relation(
     )
 
 
-def _valid_satisfying_source() -> str:
-    return _grouped_relation(
-        projections=(
-            "region",
-            "total_amount = sum(amount)",
-        ),
-        satisfying="total_amount > 1000",
-    )
-
-
 def _errors(result: Analysis) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)

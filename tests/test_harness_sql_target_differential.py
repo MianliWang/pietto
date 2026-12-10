@@ -14,16 +14,6 @@ import _pietto_sql_emission as probe
 import _pietto_target_conformance as facility
 import _pietto_target_conformance_cases as cases
 import _pietto_target_conformance_facility as facility_tests
-from pietto._project import project_sql_emission as emitter
-from pietto._project import project_sql_emission_ast as sql_ast
-from pietto._project import project_sql_emission_joins as joins
-import _pietto_sql_emission_portable as portable
-import _pietto_sql_emission_pure_boundary as pure
-from pietto._project.project_sql_emission import serialize_project_sql_emission
-from pietto._project.project_sql_emission_rendering import render_join_sql
-from pietto._project.project_sql_emission_verification import (
-    verify_project_sql_emission,
-)
 
 TARGETS = ("postgres", "mysql")
 CASE = "M_metamorphic_composition"
@@ -60,6 +50,12 @@ RELATION_CASES = (
 
 def _build(root: Path, item: dict[str, Any]) -> tuple[Any, Any]:
     return probe.build_case(root, item["source"], item["contract"], item["policy"])
+
+
+def _compiled(root: Path, item: dict[str, Any]) -> dict[str, Any]:
+    """The public emission document of one fixture (`pietto.compiler.compile_sql`)."""
+    _, data = probe.compile_case(root, item["source"], item["contract"], item["policy"])
+    return probe.decode_public(data)
 
 
 def _oracle_rows(target: str, case: str, variant: str) -> list[Any]:
@@ -128,10 +124,9 @@ def test_metamorphic_premises_are_real_verified_emissions(
     root = tmp_path_factory.mktemp("slice15-premises-" + target)
     sql = {}
     for variant in probe.VARIANTS[CASE]:
-        _, outcome = _build(root / variant, probe.fixture(target, CASE, variant))
-        assert outcome.status == probe.expected_status(CASE, variant, target)
-        assert outcome.status == "VERIFIED"
-        document = probe.decode_public(serialize_project_sql_emission(outcome))
+        document = _compiled(root / variant, probe.fixture(target, CASE, variant))
+        assert document["status"] == probe.expected_status(CASE, variant, target)
+        assert document["status"] == "VERIFIED"
         _, labels, _ = cases.metamorphic_expectation(target, variant)
         assert [c["label"] for c in document["columns"]] == list(labels)
         assert document["request"]["owner"] == {
@@ -140,6 +135,24 @@ def test_metamorphic_premises_are_real_verified_emissions(
             "name": "result",
         }
         sql[variant] = document["sql"]
+    # The two UNION ALL forms are different programs with one law between them.
+    assert sql["union_filter_outer"] != sql["union_filter_operands"]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_metamorphic_premises_carry_their_observation_and_join_inputs(
+    tmp_path_factory: pytest.TempPathFactory, target: str
+) -> None:
+    # port-crate (l5harness): the internal emission observation and join AST of
+    # real fixtures; a Rust crate test replaces it before the Python modules go.
+    from pietto._project import project_sql_emission_ast as sql_ast
+    from pietto._project import project_sql_emission_joins as joins
+    import _pietto_sql_emission_portable as portable
+    import _pietto_sql_emission_pure_boundary as pure
+
+    root = tmp_path_factory.mktemp("slice15-observation-" + target)
+    for variant in probe.VARIANTS[CASE]:
+        _, outcome = _build(root / variant, probe.fixture(target, CASE, variant))
         artifact = outcome.artifact
         assert artifact is not None
         data = portable.export_emission_observation(
@@ -168,8 +181,6 @@ def test_metamorphic_premises_are_real_verified_emissions(
             record.fields["producer"] == pure.Ref("join_body", 0)
             for record in decoded.view.kind("join_input")
         )
-    # The two UNION ALL forms are different programs with one law between them.
-    assert sql["union_filter_outer"] != sql["union_filter_operands"]
 
 
 @pytest.mark.parametrize("policy", ("named_preserve", "named_bind"))
@@ -191,16 +202,17 @@ def test_alpha_renaming_and_unused_context_emit_identical_sql(
             "query result:\n    from renamed_stage\n    select:\n"
             "        id = carried\n"
         )
-        return _build(root / name, item)[1]
+        return _compiled(root / name, item)
 
-    original = _build(root / "original", base)[1].artifact
-    renamed = emitted("renamed", "id").artifact
-    other = emitted("other", "decoy").artifact
-    assert original is not None and renamed is not None and other is not None
-    assert renamed.rendered.sql == original.rendered.sql
-    assert renamed.parameter_uses == original.parameter_uses
+    original = _compiled(root / "original", base)
+    renamed = emitted("renamed", "id")
+    other = emitted("other", "decoy")
+    assert original["sql"] is not None and renamed["sql"] is not None
+    assert other["sql"] is not None
+    assert renamed["sql"] == original["sql"]
+    assert renamed["parameter_uses"] == original["parameter_uses"]
     # Renaming onto another column is a different program, never an alias.
-    assert other.rendered.sql != original.rendered.sql
+    assert other["sql"] != original["sql"]
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -209,6 +221,15 @@ def test_coordinated_drift_and_constructor_faults_meet_the_independent_walk(
     monkeypatch: pytest.MonkeyPatch,
     target: str,
 ) -> None:
+    # port-forge (owner 2026-12-07T05:33Z): drifts the internal AST and the
+    # constructor; a forge-port lane ports it before the Python modules go.
+    from pietto._project import project_sql_emission as emitter
+    from pietto._project import project_sql_emission_ast as sql_ast
+    from pietto._project.project_sql_emission_rendering import render_join_sql
+    from pietto._project.project_sql_emission_verification import (
+        verify_project_sql_emission,
+    )
+
     root = tmp_path_factory.mktemp("slice15-independence-" + target)
     item = probe.fixture(target, CASE, "join_chain_accumulated")
     artifact = _build(root / "base", item)[1].artifact

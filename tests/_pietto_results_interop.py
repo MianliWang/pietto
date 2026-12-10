@@ -7,15 +7,23 @@ or another target is present. Before it exits it checks its own report with
 ``verify_report``: the versions equal the pins and every case is exact. That
 check belongs to this witness; the adapters check no target version at run time
 (D80.05).
+
+Its batches are real ResultBatch objects of the installed wheel. In the
+arrow-ready cell, the only one that holds the route's pinned duckdb (D80.05),
+the public DuckDB route (pietto.execution.execute, route="duckdb_arrow")
+produces each batch whose fields are all of the types it returns. The
+extension's batch over a PyArrow batch (pietto._native._result_batch, the
+reconstructor of ResultBatch.__reduce__) gives every other batch: those of the
+target cells, and those whose Int16 and Int32 widths, large_string,
+decimal256, UUID, nested and repeated-label fields no database-free route
+returns.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import replace
 from datetime import date, datetime
 from decimal import Context, Decimal, localcontext
 import gc
@@ -37,11 +45,10 @@ from typing import Any, cast
 from unittest import mock
 from uuid import UUID
 
-from pietto._project.project_arrow_result import PYARROW as ARROW_PIN
-
 ROOT = Path(__file__).resolve().parents[1]
 FORMAT = "pietto.interop-consumer.v1"
-PYARROW = ARROW_PIN[1]
+# The PyArrow that the arrow extra pins (pyproject.toml).
+PYARROW = "26.0.1"
 # A literal reader of the five interop extras' pins: it changes with them.
 PINS = {
     "pandas": "3.1.1",
@@ -84,7 +91,6 @@ COMMON = (
     "missing_extra",
     "inert",
     "unwrapped_failure",
-    "kinds",
     "deeper",
     "envelope_nulls",
 )
@@ -272,36 +278,321 @@ NESTED_KINDS_ROWS = [
 NESTED_WIDE_ROWS = [(7, ((Decimal("1.00"),),))]
 # Outer-JOIN rows: a missing container (None), distinct from an empty one.
 OUTER_ROWS = [(1, None), (2, ((5, 6),)), (3, ((),)), (1, None), (2, ((5, 6),))]
-# Arrow types and the admission row kind() gives each: PL.47 adds UUID,
-# decimal256 and one level of nesting, and every other shape stays refused.
-KINDS = [
-    ["int16", "Int"],
-    ["int8", None],
-    ["uint64", None],
-    ["float", None],
-    ["decimal128(38, 2)", "Decimal"],
-    ["decimal256(10, 2)", "Decimal256"],
-    ["date64[ms]", None],
-    ["timestamp[us, tz=UTC]", None],
-    ["timestamp[ns]", None],
-    ["extension<arrow.uuid>", "UUID"],
-    ["fixed_size_binary[16]", None],
-    ["binary", None],
-    [NESTED, "nested"],
+# The labels and producer rows of the product's fixtures, as 0.2.3's
+# _pietto_results_product and _pietto_results_nested gave them (postgres).
+SCALAR_LABELS = (
+    "renamed",
+    "maybe_integer",
+    "active",
+    "maybe_flag",
+    "measure",
+    "maybe_ratio",
+)
+TEXT_LABELS = ("renamed", "maybe_text", "number", "flag", "ratio")
+DECIMAL_LABELS = ("renamed", "optional", "number", "flag", "ratio", "label")
+TEMPORAL_LABELS = ("occurred_at", "maybe_time", "key_value", "maybe_key")
+SCALAR_ROWS = [
+    [9007199254740993, 9007199254740993, False, True, 0.0, 0.0],
+    [9007199254740993, None, True, None, -0.0, None],
+    [-9007199254740993, -9007199254740993, False, True, 0.0, 0.0],
+    [0, None, True, None, -0.0, None],
+    [-1, -1, False, True, 0.125, 0.125],
+    [-9223372036854775808, None, True, None, 5e-324, None],
     [
-        "list<item: struct<u: extension<arrow.uuid>, d: decimal256(40, 2)> not null>",
-        "nested",
+        9223372036854775807,
+        9223372036854775807,
+        False,
+        True,
+        1.7976931348623157e308,
+        1.7976931348623157e308,
     ],
-    ["list<item: struct<i: int64>>", None],
-    ["list<element: struct<i: int64> not null>", None],
-    ["large_list<item: struct<i: int64> not null>", None],
-    ["list<item: int64 not null>", None],
-    ["list<item: struct<> not null>", None],
-    ["list<item: struct<f: float> not null>", None],
-    [DEEPER, None],
-    ["struct<i: int64>", None],
-    ["null", None],
 ]
+TEXT_ROWS = [
+    ["", None, 7, True, -0.0],
+    ["a", "a", 7, True, -0.0],
+    ["A", None, 7, True, -0.0],
+    ["中", "中", 7, True, -0.0],
+    ["😀", None, 7, True, -0.0],
+    ["é", "é", 7, True, -0.0],
+    ["é", None, 7, True, -0.0],
+    ["x", "x", 7, True, -0.0],
+    ["x ", None, 7, True, -0.0],
+    [" \t", " \t", 7, True, -0.0],
+    ["repeat", None, 7, True, -0.0],
+    ["repeat", "repeat", 7, True, -0.0],
+    ["abcdef中😀", None, 7, True, -0.0],
+]
+DECIMAL_ROWS = [
+    [Decimal("999999999999999999999999999999999999.99"), None],
+    [
+        Decimal("-999999999999999999999999999999999999.99"),
+        Decimal("999999999999999999999999999999999999.99"),
+    ],
+    [Decimal("-0.00"), Decimal("0.00")],
+    [Decimal("0.01"), None],
+    [Decimal("0.0100"), Decimal("0.01")],
+    [Decimal("-0.01"), Decimal("-0.01")],
+]
+WIDE_ROWS = [
+    [
+        Decimal("99999999999999999999999999999999999.999999999999999999999999999999"),
+        None,
+    ],
+    [
+        Decimal("-99999999999999999999999999999999999.999999999999999999999999999999"),
+        Decimal("99999999999999999999999999999999999.999999999999999999999999999999"),
+    ],
+    [Decimal("-0E-30"), Decimal("0E-30")],
+    [Decimal("1E-30"), None],
+    [Decimal("1.00E-30"), Decimal("1E-30")],
+    [Decimal("-1E-30"), Decimal("-1E-30")],
+]
+TEMPORAL_ROWS = [
+    [
+        datetime(1000, 1, 1, 0, 0),
+        None,
+        UUID("00112233-4455-6677-8899-aabbccddeeff"),
+        None,
+    ],
+    [
+        datetime(1969, 12, 31, 23, 59, 59, 999999),
+        datetime(1969, 12, 31, 23, 59, 59, 999999),
+        UUID("00000000-0000-0000-0000-000000000000"),
+        UUID("00000000-0000-0000-0000-000000000000"),
+    ],
+    [
+        datetime(1970, 1, 1, 0, 0),
+        datetime(1970, 1, 1, 0, 0),
+        UUID("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+        UUID("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+    ],
+    [
+        datetime(1970, 1, 1, 0, 0, 0, 1),
+        None,
+        UUID("01234567-89ab-cdef-fedc-ba9876543210"),
+        None,
+    ],
+    [
+        datetime(2000, 2, 29, 12, 34, 56, 123456),
+        datetime(2000, 2, 29, 12, 34, 56, 123456),
+        UUID("00110022-0033-0044-0055-006600770088"),
+        UUID("00110022-0033-0044-0055-006600770088"),
+    ],
+    [
+        datetime(2024, 2, 29, 23, 59, 59, 999999),
+        None,
+        UUID("00112233-4455-6677-8899-aabbccddeeff"),
+        None,
+    ],
+    [
+        datetime(9000, 1, 1, 0, 0, 0, 1),
+        datetime(9000, 1, 1, 0, 0, 0, 1),
+        UUID("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+        UUID("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+    ],
+    [
+        datetime(9999, 12, 31, 23, 59, 59, 499999),
+        datetime(9999, 12, 31, 23, 59, 59, 499999),
+        UUID("00000000-0000-0000-0000-000000000000"),
+        UUID("00000000-0000-0000-0000-000000000000"),
+    ],
+    [
+        datetime(1970, 1, 1, 0, 0),
+        None,
+        UUID("00112233-4455-6677-8899-aabbccddeeff"),
+        None,
+    ],
+    [
+        datetime(1970, 1, 1, 0, 0),
+        None,
+        UUID("00112233-4455-6677-8899-aabbccddeeff"),
+        None,
+    ],
+]
+FINITE_ROWS = [
+    [
+        1,
+        222,
+        9007199254740993,
+        False,
+        -0.0,
+        "",
+        "é",
+        Decimal("12.34"),
+        Decimal("9876543210.987654321098765432109876543210"),
+        datetime(1969, 12, 31, 23, 59, 59, 999999),
+        UUID("00112233-4455-6677-8899-aabbccddeeff"),
+        UUID("ffeeddcc-bbaa-9988-7766-554433221100"),
+        -7,
+    ],
+    [
+        0,
+        0,
+        -9007199254740993,
+        True,
+        0.0,
+        "é",
+        "😀",
+        Decimal("0.00"),
+        Decimal("0E-30"),
+        datetime(2000, 2, 29, 12, 34, 56, 123456),
+        UUID("00000000-0000-0000-0000-000000000000"),
+        UUID("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+        9,
+    ],
+    [
+        1,
+        None,
+        9007199254740993,
+        None,
+        -0.0,
+        None,
+        "é",
+        None,
+        Decimal("9876543210.987654321098765432109876543210"),
+        None,
+        UUID("00112233-4455-6677-8899-aabbccddeeff"),
+        None,
+        -7,
+    ],
+    [
+        1,
+        222,
+        9007199254740993,
+        False,
+        -0.0,
+        "",
+        "é",
+        Decimal("12.34"),
+        Decimal("9876543210.987654321098765432109876543210"),
+        datetime(1969, 12, 31, 23, 59, 59, 999999),
+        UUID("00112233-4455-6677-8899-aabbccddeeff"),
+        UUID("ffeeddcc-bbaa-9988-7766-554433221100"),
+        -7,
+    ],
+]
+NESTED_ROWS = [
+    (7, ((7, 7), (True, True), ("a", "a"))),
+    (7, ((7, 7), (True, True), ("a", "a"))),
+    (0, ((), (), ())),
+    (1, ((5,), (None,), (None,))),
+    (2, ((-9223372036854775808, 9223372036854775807), (False, True), ("😀😀😀", ""))),
+]
+# Each batch's fields: label, Arrow type and nullability.
+FIELDS = {
+    "numeric": [
+        ("i64", "int64", False),
+        ("f64", "double", False),
+        ("flag", "bool", False),
+        ("maybe", "int64", True),
+        ("i16", "int16", False),
+        ("i32", "int32", False),
+    ],
+    "scalar": [
+        ("renamed", "int64", False),
+        ("maybe_integer", "int64", True),
+        ("active", "bool", False),
+        ("maybe_flag", "bool", True),
+        ("measure", "double", False),
+        ("maybe_ratio", "double", True),
+    ],
+    "text32": [
+        ("renamed", "string", False),
+        ("maybe_text", "string", True),
+        ("number", "int16", False),
+        ("flag", "bool", False),
+        ("ratio", "double", False),
+    ],
+    "text64": [
+        ("renamed", "large_string", False),
+        ("maybe_text", "large_string", True),
+        ("number", "int16", False),
+        ("flag", "bool", False),
+        ("ratio", "double", False),
+    ],
+    "decimal": [
+        ("renamed", "decimal128(38, 2)", False),
+        ("optional", "decimal128(38, 2)", True),
+    ],
+    "date": [("event_date", "date32[day]", True)],
+    "timestamp": [
+        ("selected_0", "timestamp[us]", False),
+        ("selected_1", "timestamp[us]", True),
+    ],
+    "finite": [
+        ("repeated", "int16", False),
+        ("selected_medium", "int32", True),
+        ("selected_large", "int64", False),
+        ("selected_flag", "bool", True),
+        ("selected_ratio", "double", False),
+        ("repeated", "string", True),
+        ("selected_wide_text", "large_string", False),
+        ("selected_amount", "decimal128(9, 2)", True),
+        ("selected_wide_amount", "decimal256(65, 30)", False),
+        ("selected_stamp", "timestamp[us]", True),
+        ("selected_identifier", "extension<arrow.uuid>", False),
+        ("selected_binary_identifier", "fixed_size_binary[16]", True),
+        ("repeated", "int16", False),
+    ],
+    "temporal": [
+        ("occurred_at", "timestamp[us]", False),
+        ("maybe_time", "timestamp[us]", True),
+        ("key_value", "extension<arrow.uuid>", False),
+        ("maybe_key", "extension<arrow.uuid>", True),
+    ],
+    "nested": [
+        ("renamed", "int64", False),
+        (
+            "c",
+            "list<item: struct<i: int64 not null, b: bool, t: string> not null>",
+            False,
+        ),
+    ],
+    "wide": [
+        ("renamed", "decimal256(65, 30)", False),
+        ("optional", "decimal256(65, 30)", True),
+    ],
+    "nested_uuid": [
+        ("renamed", "int64", False),
+        (
+            "c",
+            "list<item: struct<i: int64 not null, u: extension<arrow.uuid>> not null>",
+            False,
+        ),
+    ],
+    "nested_kinds": [
+        ("renamed", "int64", False),
+        (
+            "c",
+            "list<item: struct<i: int64 not null, r: double, a: decimal128(9, 2), s: timestamp[us], d: date32[day], u: extension<arrow.uuid>> not null>",
+            False,
+        ),
+    ],
+    "nested_wide": [
+        ("renamed", "int64", False),
+        ("c", "list<item: struct<d: decimal256(40, 2) not null> not null>", False),
+    ],
+    "outer": [
+        ("id", "int64", False),
+        ("retained", "list<item: struct<id: int64 not null> not null>", True),
+    ],
+    "labels": [
+        ("same", "int64", False),
+        ("same", "double", False),
+        ("flag", "bool", False),
+        ("maybe", "int64", True),
+        ("i16", "int16", False),
+        ("i32", "int32", False),
+    ],
+    "same_type_labels": [
+        ("same", "int64", False),
+        ("f64", "double", False),
+        ("flag", "bool", False),
+        ("same", "int64", True),
+        ("i16", "int16", False),
+        ("i32", "int32", False),
+    ],
+}
 FILTER = "filter the record out with a where"
 FLOAT = (
     "outside the float64-exact range of ±2**53; convert the field with"
@@ -311,24 +602,6 @@ FLOAT = (
 
 def pinned(top):
     return f'install the versions that "pietto[arrow,{EXTRA[top]}]" pins'
-
-
-def _helper(name):
-    path = Path(__file__).with_name(name + ".py").resolve()
-    if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, path)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-    filename = sys.modules[name].__file__
-    if filename is None or Path(filename).resolve() != path:
-        raise ValueError("foreign result helper")
-    return cast(Any, sys.modules[name])
-
-
-def _product():
-    return _helper("_pietto_results_product")
 
 
 def cases_of(cell):
@@ -348,230 +621,258 @@ def cases_of(cell):
 # ---------------------------------------------------------------- fixtures
 
 
-def numeric_fixture(directory, target="postgres"):
-    """One real query over six numeric fields (NUMERIC): name, kind, width, nullable."""
-    from pietto._project.project_result_binding import (
-        ProducerObservation,
-        bind_producer,
-    )
-    from pietto._project.project_result_contract import build_result_contract
-    from pietto._project.project_sql_emission import emit_project_sql
+# The batches the public DuckDB route produces, and each field type's Pietto
+# type and route representation (docs/spec/duckdb-arrow-route-v1.md).
+DUCKDB = ("scalar", "decimal", "date", "timestamp")
+DUCKDB_TYPES = {
+    "int64": (
+        "Int",
+        {"kind": "arrow_int64"},
+        {"kind": "int_range", "min": str(-(2**63)), "max": str(2**63 - 1)},
+    ),
+    "bool": ("Bool", {"kind": "arrow_bool"}, {"kind": "bool01"}),
+    "double": (
+        "Float",
+        {"kind": "arrow_float64"},
+        {"kind": "finite_float", "format": "binary64"},
+    ),
+    "decimal128(38, 2)": (
+        "Decimal(38, 2)",
+        {"kind": "arrow_decimal128", "precision": 38, "scale": 2},
+        {"kind": "decimal", "precision": 38, "scale": 2},
+    ),
+    "date32[day]": ("Date", {"kind": "arrow_date32"}, {"kind": "date"}),
+    "timestamp[us]": (
+        "Timestamp",
+        {"kind": "arrow_timestamp_us"},
+        {"kind": "timestamp"},
+    ),
+}
+# The DuckDB input's row number: the query orders by it, so each batch keeps
+# its producer rows' order.
+ORDINAL = "pietto_row"
 
-    p = _product()
-    text = "shape Row:\n" + "".join(
-        f"    {name}: {kind}{' | None' if nullable else ''}\n"
-        for name, kind, _bits, nullable in NUMERIC
-    )
-    text += f'source rows: Row = {target}.table("opaque.result.fixture")\n'
-    text += "table result:\n    from rows\n    select:\n"
-    text += "".join(f"        {name}\n" for name, *_ in NUMERIC)
-    checked = p.build_neutral(directory, {"main.pietto": text})
-    document = json.loads(p.emission_input(target))
-    fields, observed = [], []
-    for i, (name, kind, bits, nullable) in enumerate(NUMERIC):
-        if kind == "Int":
-            bits = cast(int, bits)
-            lower, upper = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
-            storage = p.width_storage(target, bits)
-            domain = {"kind": "int_range", "min": str(lower), "max": str(upper)}
-            carrier = "int"
-        elif kind == "Bool":
-            storage, domain, carrier = "pg_bool", {"kind": "bool01"}, "bool"
-            lower = upper = None
-        else:
-            storage = "pg_float8"
-            domain = {"kind": "finite_float", "format": "binary64"}
-            carrier, lower = "float", None
-            upper = None
-        fields.append(
-            {
-                "ordinal": i,
-                "name": name,
-                "column": name,
-                "representation": {
-                    "storage": {"kind": storage},
-                    "nullable": nullable,
-                    "domain": domain,
-                },
-            }
-        )
-        observed.append(
-            ProducerObservation(
+
+def arrow_types(pa):
+    """Each Arrow type of FIELDS, by its str()."""
+
+    def listed(*fields):
+        return pa.list_(pa.field("item", pa.struct(list(fields)), nullable=False))
+
+    def child(name, kind, nullable=True):
+        return pa.field(name, kind, nullable=nullable)
+
+    i = child("i", pa.int64(), False)
+    return {
+        str(t): t
+        for t in (
+            pa.int16(),
+            pa.int32(),
+            pa.int64(),
+            pa.bool_(),
+            pa.float64(),
+            pa.string(),
+            pa.large_string(),
+            pa.decimal128(9, 2),
+            pa.decimal128(38, 2),
+            pa.decimal256(65, 30),
+            pa.date32(),
+            pa.timestamp("us"),
+            pa.uuid(),
+            pa.binary(16),
+            listed(i, child("b", pa.bool_()), child("t", pa.string())),
+            listed(i, child("u", pa.uuid())),
+            listed(
                 i,
-                name,
-                target,
-                storage,
-                lower,
-                upper,
-                domain=domain["kind"],
-                carrier=carrier,
-            )
-        )
-    document["sources"][0]["fields"] = fields
-    result = emit_project_sql(checked, json.dumps(document).encode())
-    assert result.status == "VERIFIED" and result.artifact is not None
-    contract = build_result_contract(checked)
-    return bind_producer(contract, result.artifact, tuple(observed))
-
-
-def date_fixture(directory, target="postgres"):
-    from pietto._project.project_result_binding import (
-        ProducerObservation,
-        bind_producer,
-    )
-    from pietto._project.project_result_output import prepare_output
-    from pietto._project.project_sql_emission import emit_project_sql
-
-    p = _product()
-    source = (
-        "shape Row:\n    day: Date | None\n"
-        f'source rows: Row = {target}.table("opaque.result.fixture")\n'
-        "table result:\n    from rows\n    select:\n        event_date = day\n"
-    )
-    document = json.loads(p.temporal_input(target))
-    (item,) = document["sources"][0]["fields"][:1]
-    item.update(name="day", column="day")
-    item["representation"] = {
-        "storage": {"kind": "pg_date"},
-        "nullable": True,
-        "domain": {"kind": "date"},
-    }
-    document["sources"][0]["fields"] = [item]
-    checked = p.build_neutral(directory, {"main.pietto": source})
-    outcome = emit_project_sql(checked, json.dumps(document).encode())
-    assert outcome.status == "VERIFIED" and outcome.artifact is not None
-    output = prepare_output(outcome.artifact)
-    return bind_producer(
-        output.contract,
-        outcome.artifact,
-        (
-            ProducerObservation(
-                0, "event_date", target, "pg_date", domain="date", carrier="date"
+                child("r", pa.float64()),
+                child("a", pa.decimal128(9, 2)),
+                child("s", pa.timestamp("us")),
+                child("d", pa.date32()),
+                child("u", pa.uuid()),
             ),
-        ),
-        output=output,
+            listed(child("d", pa.decimal256(40, 2), False)),
+            listed(child("id", pa.int64(), False)),
+        )
+    }
+
+
+def stored(pa, kind):
+    """The type with each UUID as its 16-byte storage."""
+    if kind == pa.uuid():
+        return pa.binary(16)
+    if pa.types.is_list(kind):
+        item = kind.value_field
+        return pa.list_(item.with_type(stored(pa, item.type)))
+    if pa.types.is_struct(kind):
+        return pa.struct([f.with_type(stored(pa, f.type)) for f in kind.fields])
+    return kind
+
+
+def held(value, kind):
+    """A producer value as its Arrow storage holds it: a UUID as its 16 bytes
+    and a container (its child columns) as the records of its children."""
+    if isinstance(value, UUID):
+        return value.bytes
+    if value is None or not hasattr(kind, "value_type"):
+        return value
+    labels = [f.name for f in kind.value_type.fields]
+    return [
+        {
+            k: v.bytes if isinstance(v, UUID) else v
+            for k, v in zip(labels, r, strict=True)
+        }
+        for r in zip(*value, strict=True)
+    ]
+
+
+def extension_batch(pa, fields):
+    """The extension's ResultBatch over a PyArrow batch of these fields."""
+    from pietto import _native
+
+    types = arrow_types(pa)
+    schema = pa.schema([pa.field(n, types[t], nullable=null) for n, t, null in fields])
+
+    def make(rows):
+        arrays = [
+            pa.array([held(r[i], f.type) for r in rows], stored(pa, f.type)).cast(
+                f.type
+            )
+            for i, f in enumerate(schema)
+        ]
+        return _native._result_batch(
+            pa.RecordBatch.from_arrays(arrays, schema=schema), False
+        )
+
+    return make
+
+
+def duckdb_batch(pa, directory, fields):
+    """The one batch the public DuckDB route returns for these producer rows:
+    a query that selects every field, in order, from a DuckDB Arrow input."""
+    from pietto import execution
+
+    shape = [(ORDINAL, "int64", False), *fields]
+    source = "shape Row:\n" + "".join(
+        f"    {n}: {DUCKDB_TYPES[t][0]}{' | None' if null else ''}\n"
+        for n, t, null in shape
     )
-
-
-def timestamp_fixture(directory, target="postgres"):
-    from pietto._project.project_result_binding import bind_producer
-
-    p = _product()
-    _checked, _meaning, artifact, neutral = p.temporal_premise(
-        directory, target, projection=(0, 1)
+    source += 'source rows: Row = duckdb.arrow("rows")\n'
+    source += "table result:\n    from rows\n    select:\n"
+    source += "".join(f"        {n}\n" for n, *_ in fields)
+    source += f"    order by {ORDINAL}\n"
+    contract = {
+        "format": "pietto.emission-contract.v1",
+        "target": {"family": "duckdb", "release": "2.0.1"},
+        "sources": [
+            {
+                "selector": {"module": "main.pietto", "kind": "source", "name": "rows"},
+                "relation": {"namespace": "arrow", "name": "rows"},
+                "scan": "arrow_registration",
+                "fields": [
+                    {
+                        "ordinal": i,
+                        "name": n,
+                        "column": n,
+                        "representation": {
+                            "storage": DUCKDB_TYPES[t][1],
+                            "nullable": null,
+                            "domain": DUCKDB_TYPES[t][2],
+                        },
+                    }
+                    for i, (n, t, null) in enumerate(shape)
+                ],
+                "premises": [
+                    {"key": key, "scope": "source", "value": True}
+                    for key in ("row_domain_matches", "read_only_object")
+                ],
+            }
+        ],
+        "environment": [
+            {"key": "client_encoding", "scope": "statement", "value": "UTF8"}
+        ],
+    }
+    directory.mkdir(parents=True)
+    (directory / "pietto.toml").write_text(
+        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
     )
-    observed = tuple(
-        replace(o, ordinal=i, label=f"selected_{i}")
-        for i, o in enumerate(p.temporal_observations(target)[:2])
+    (directory / "main.pietto").write_text(source, encoding="utf-8")
+    (directory / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    query = execution.compile_query(
+        directory,
+        module="main.pietto",
+        kind="table",
+        name="result",
+        dialect="duckdb",
+        emission_contract="contract.json",
     )
-    return bind_producer(neutral, artifact, observed)
+    types = arrow_types(pa)
 
+    def make(rows):
+        columns = {ORDINAL: pa.array(range(len(rows)), pa.int64())}
+        columns |= {
+            n: pa.array([r[i] for r in rows], types[t])
+            for i, (n, t, _null) in enumerate(fields)
+        }
+        table = pa.table(columns)
+        access = execution.DuckDBArrowInput("rows", table)
+        with execution.execute(
+            query, route="duckdb_arrow", access=access, premise=None
+        ) as result:
+            schema = pa.schema(result)
+            batches = list(result)
+        if [[f.name, str(f.type), f.nullable] for f in schema] != [
+            list(f) for f in fields
+        ]:
+            raise AssertionError(f"the DuckDB route returned {schema}")
+        if not batches:
+            # An empty result has no batch: the extension's batch of the route's schema.
+            return extension_batch(pa, fields)([])
+        (item,) = batches
+        return item
 
-def outer_fixture(directory):
-    """The real binding of an outer JOIN that keeps a nullable collection."""
-    from pietto._project.project_execution_reader import bind_postgres_output
-    from pietto._project.project_result_output import prepare_output
-    from pietto._project.project_sql_emission import emit_project_sql
-
-    plan = _helper("_pietto_plan_nested")
-    verified = plan.nested_plan(directory, plan.retained_outer_sources())
-    contract = json.dumps(plan.retained_unnest_contract()).encode()
-    outcome = emit_project_sql(verified, contract)
-    assert outcome.status == "VERIFIED" and outcome.artifact is not None
-    output = prepare_output(outcome.artifact)
-    return bind_postgres_output(
-        output, _helper("_pietto_results_nested").metadata(output)
-    )
+    return make
 
 
 def fixtures(root):
-    """Arrow bindings of real queries and the producer rows each batch takes."""
-    from pietto._project import project_arrow_result as a
-
-    p = _product()
-    nested = _helper("_pietto_results_nested")
+    """Each batch's maker and the producer rows it takes."""
+    pa: Any = importlib.import_module("pyarrow")
     root.mkdir(parents=True, exist_ok=True)
-    numeric = numeric_fixture(root / "numeric")
-    scalar = p.scalar_fixture(root / "scalar", "postgres")[3]
-    text = p.text_fixture(root / "text", "postgres")[3]
-    decimal = p.decimal_fixture(root / "decimal", "postgres", 38, 2)[3]
-    finite = p.finite_fixture(root / "finite", "postgres")[4]
-    temporal = p.temporal_fixture(root / "temporal", "postgres")[4]
-
-    def labels(*ordinals):
-        return tuple(
-            a.ArrowFieldLabelRequest(f.field, "same") if i in ordinals else None
-            for i, f in enumerate(numeric.fields)
-        )
-
-    return {
-        "numeric": (a.bind_arrow(numeric), NUMERIC_ROWS["values"]),
-        "scalar": (a.bind_arrow(scalar), p.scalar_rows("postgres")),
-        "text32": (p.text_arrow(text, 32), p.text_rows("postgres")),
-        "text64": (p.text_arrow(text, 64), p.text_rows("postgres")),
-        "decimal": (p.decimal_arrow(decimal), p.decimal_rows("postgres", 38, 2)),
-        "date": (a.bind_arrow(date_fixture(root / "date")), DATE_ROWS),
-        "timestamp": (
-            a.bind_arrow(timestamp_fixture(root / "timestamp")),
-            [row[:2] for row in p.temporal_rows("postgres")],
-        ),
-        "finite": (
-            a.bind_arrow(finite, **p.finite_policy(finite)),
-            p.finite_rows("postgres"),
-        ),
-        "temporal": (a.bind_arrow(temporal), p.temporal_rows("postgres")),
-        "nested": (
-            a.bind_arrow(nested.real(p, root / "nested", nested.IBT)),
-            list(nested.ROWS),
-        ),
-        "wide": (
-            p.decimal_arrow(p.decimal_fixture(root / "wide", "postgres", 65, 30)[3]),
-            p.decimal_rows("postgres", 65, 30),
-        ),
-        "nested_uuid": (
-            a.bind_arrow(
-                nested.real(
-                    p, root / "nested-uuid", (("i", "Int8", False), ("u", "UUID", True))
-                )
-            ),
-            NESTED_UUID_ROWS,
-        ),
-        "nested_kinds": (
-            a.bind_arrow(nested.real(p, root / "nested_kinds", KIDS)),
-            NESTED_KINDS_ROWS,
-        ),
-        "nested_wide": (
-            a.bind_arrow(
-                nested.real(p, root / "nested_wide", (("d", "Decimal(40, 2)", False),))
-            ),
-            NESTED_WIDE_ROWS,
-        ),
-        "outer": (a.bind_arrow(outer_fixture(root / "outer")), OUTER_ROWS),
+    # The route needs its pinned duckdb, which only the arrow-ready cell holds.
+    route = importlib.util.find_spec("duckdb") is not None
+    rows = {
+        "numeric": NUMERIC_ROWS["values"],
+        "scalar": SCALAR_ROWS,
+        "text32": TEXT_ROWS,
+        "text64": TEXT_ROWS,
+        "decimal": DECIMAL_ROWS,
+        "date": DATE_ROWS,
+        "timestamp": [row[:2] for row in TEMPORAL_ROWS],
+        "finite": FINITE_ROWS,
+        "temporal": TEMPORAL_ROWS,
+        "nested": NESTED_ROWS,
+        "wide": WIDE_ROWS,
+        "nested_uuid": NESTED_UUID_ROWS,
+        "nested_kinds": NESTED_KINDS_ROWS,
+        "nested_wide": NESTED_WIDE_ROWS,
+        "outer": OUTER_ROWS,
         # Fields 0 and 1 differ in type; fields 0 and 3 are both int64.
-        "labels": (
-            a.bind_arrow(numeric, field_labels=labels(0, 1)),
-            NUMERIC_ROWS["values"],
-        ),
-        "same_type_labels": (
-            a.bind_arrow(numeric, field_labels=labels(0, 3)),
-            NUMERIC_ROWS["values"],
-        ),
+        "labels": NUMERIC_ROWS["values"],
+        "same_type_labels": NUMERIC_ROWS["values"],
+    }
+    return {
+        name: (
+            duckdb_batch(pa, root / name, FIELDS[name])
+            if route and name in DUCKDB
+            else extension_batch(pa, FIELDS[name]),
+            taken,
+        )
+        for name, taken in rows.items()
     }
 
 
-def batch(binding, rows):
-    """A real ResultBatch: the owner's managed batch through the private _batch,
-    remade as the extension's batch of the same rows where api.execution runs
-    native (pietto.execution.ResultBatch is then the extension's class)."""
-    from pietto import _dispatch
-    from pietto._project.project_arrow_interop import build_managed_batch
-    from pietto.execution._handle import _batch
-
-    python = _batch(build_managed_batch(binding, rows))
-    if not _dispatch.claimed("api.execution"):
-        return python
-    pa: Any = importlib.import_module("pyarrow")
-    return _dispatch.native()._result_batch(pa.record_batch(python), False)
+def batch(make, rows):
+    """A real ResultBatch of these producer rows (see fixtures)."""
+    return make(rows)
 
 
 # ---------------------------------------------------------------- observation
@@ -861,85 +1162,44 @@ def common_cases(cell, fx):
         sorted(m for m in sys.modules if m.partition(".")[0] == top),
     ]
 
-    pa: Any = importlib.import_module("pyarrow")
-    common: Any = importlib.import_module("pietto.interop._common")
-    observations["kinds"] = [[str(t), common.kind(pa, t)] for t in kind_types(pa)]
+    # No query yields a field nested beyond one level (PIE-S2803), so the
+    # extension's batch holds one: every function refuses that field in each
+    # parameter, before its target import.
+    from pietto import _native
 
-    # No query yields a field nested beyond one level (PIE-S2803), so the one
-    # read returns a mocked batch: every function refuses that field in each
-    # parameter, before its target import. The extension never calls that
-    # read, so where api.interop runs native it gets its own batch of the type.
-    deeper = pa.array([], kind_types(pa)[KINDS.index([DEEPER, None])])
+    pa: Any = importlib.import_module("pyarrow")
+    one = pa.field("item", pa.struct([pa.field("i", pa.int64())]), nullable=False)
+    item = pa.field("item", pa.struct([pa.field("x", pa.list_(one))]), nullable=False)
+    deeper = pa.array([], pa.list_(item))
+    assert str(deeper.type) == DEEPER
     count = pa.array([], pa.int64())
     fields = [pa.field("c", deeper.type)]
     fields += [pa.field(label, pa.int64(), nullable=False) for label in ("i", "j")]
     deep = pa.record_batch([deeper, count, count], schema=pa.schema(fields))
-    from pietto import _dispatch
-
-    read = mock.patch.object(common, "read", lambda item: (pa, deep))
-    b = numeric
-    if _dispatch.claimed("api.interop"):
-        read, b = nullcontext(), _dispatch.native()._result_batch(deep, False)
-    with read:
-        observations["deeper"] = [
-            refusal(lambda: interop.to_pandas(b), b),
-            refusal(lambda: interop.to_polars(b), b),
-            refusal(lambda: interop.to_numpy(b, 0), b),
-            refusal(lambda: interop.to_scipy_csr(b, 0, 1, 2, (1, 1)), b),
-            refusal(lambda: interop.to_scipy_csr(b, 1, 0, 2, (1, 1)), b),
-            refusal(lambda: interop.to_scipy_csr(b, 1, 2, 0, (1, 1)), b),
-            refusal(lambda: interop.plot_line(b, 0, 1, ax=ax), b),
-            refusal(lambda: interop.plot_scatter(b, 1, 0, ax=ax), b),
-        ]
+    b = _native._result_batch(deep, False)
+    observations["deeper"] = [
+        refusal(lambda: interop.to_pandas(b), b),
+        refusal(lambda: interop.to_polars(b), b),
+        refusal(lambda: interop.to_numpy(b, 0), b),
+        refusal(lambda: interop.to_scipy_csr(b, 0, 1, 2, (1, 1)), b),
+        refusal(lambda: interop.to_scipy_csr(b, 1, 0, 2, (1, 1)), b),
+        refusal(lambda: interop.to_scipy_csr(b, 1, 2, 0, (1, 1)), b),
+        refusal(lambda: interop.plot_line(b, 0, 1, ax=ax), b),
+        refusal(lambda: interop.plot_scatter(b, 1, 0, ax=ax), b),
+    ]
 
     # A null is skipped and keeps its record's number: field 3 is nullable.
     def envelope(values):
         item = batch(fx["numeric"][0], [[0, 0.0, True, v, 0, 1] for v in values])
-        data = pa.record_batch(item)
-        return lambda: common.check_envelope("plot_line", data, "y", 3, "Int"), item
+        return lambda: interop.plot_line(item, 0, 3, ax=ax), item
 
     held, outside = envelope([None, B53, None, -B53]), envelope([None, -B53 - 1])
-    observations["envelope_nulls"] = [held[0](), refusal(*outside)]
+    if "matplotlib" in CELLS[cell]:
+        drawn = type(held[0]()).__name__
+    else:
+        drawn = refusal(*held)
+    observations["envelope_nulls"] = [drawn, refusal(*outside)]
     return observations
-
-
-def kind_types(pa):
-    """The Arrow types of KINDS, in its order."""
-
-    def listed(*fields, name="item", nullable=False, large=False):
-        item = pa.field(name, pa.struct(list(fields)), nullable=nullable)
-        return (pa.large_list if large else pa.list_)(item)
-
-    one = pa.field("i", pa.int64())
-    return [
-        pa.int16(),
-        pa.int8(),
-        pa.uint64(),
-        pa.float32(),
-        pa.decimal128(38, 2),
-        pa.decimal256(10, 2),
-        pa.date64(),
-        pa.timestamp("us", "UTC"),
-        pa.timestamp("ns"),
-        pa.uuid(),
-        pa.binary(16),
-        pa.binary(),
-        listed(
-            pa.field("i", pa.int64(), nullable=False),
-            pa.field("b", pa.bool_()),
-            pa.field("t", pa.string()),
-        ),
-        listed(pa.field("u", pa.uuid()), pa.field("d", pa.decimal256(40, 2))),
-        listed(one, nullable=True),
-        listed(one, name="element"),
-        listed(one, large=True),
-        pa.list_(pa.field("item", pa.int64(), nullable=False)),
-        listed(),
-        listed(pa.field("f", pa.float32())),
-        listed(pa.field("x", listed(one))),
-        pa.struct([one]),
-        pa.null(),
-    ]
 
 
 def frame_cases(cell, fx):
@@ -1326,7 +1586,6 @@ def expected_common(cell):
             False,
             [],
         ],
-        "kinds": KINDS,
         "deeper": [
             _value_error(
                 f"to_pandas: field 0 ('c') has Arrow type {DEEPER};"
@@ -1361,7 +1620,7 @@ def expected_common(cell):
             ),
         ],
         "envelope_nulls": [
-            None,
+            "Line2D" if "matplotlib" in CELLS[cell] else _missing("plot_line")[1:],
             _value_error(
                 f"plot_line: y field 3 ('maybe') has {-B53 - 1} in record 1, {FLOAT}"
             ),
@@ -1494,29 +1753,21 @@ def ops_oracle(values):
 
 def frame_inputs():
     """The labels and producer rows of each matrix batch, without PyArrow."""
-    p = _product()
     return {
         "numeric": ([n for n, *_ in NUMERIC], NUMERIC_ROWS["values"]),
-        "scalar": (list(p.SCALAR_LABELS), p.scalar_rows("postgres")),
-        "text32": (list(p.TEXT_LABELS), p.text_rows("postgres")),
-        "text64": (list(p.TEXT_LABELS), p.text_rows("postgres")),
-        "decimal": (
-            list(p.DECIMAL_LABELS[:2]),
-            p.decimal_rows("postgres", 38, 2),
-        ),
+        "scalar": (list(SCALAR_LABELS), SCALAR_ROWS),
+        "text32": (list(TEXT_LABELS), TEXT_ROWS),
+        "text64": (list(TEXT_LABELS), TEXT_ROWS),
+        "decimal": (list(DECIMAL_LABELS[:2]), DECIMAL_ROWS),
         "date": (["event_date"], DATE_ROWS),
-        "timestamp": (
-            ["selected_0", "selected_1"],
-            [row[:2] for row in p.temporal_rows("postgres")],
-        ),
-        **relief_inputs(p),
+        "timestamp": (["selected_0", "selected_1"], [row[:2] for row in TEMPORAL_ROWS]),
+        **relief_inputs(),
     }
 
 
-def relief_inputs(p):
+def relief_inputs():
     """The labels and producer rows of RELIEF's batches as to_pandas holds them:
     a UUID as its 16 bytes and a container as the records of its children."""
-    n = _helper("_pietto_results_nested")
 
     def held(value):
         return value.bytes if isinstance(value, UUID) else value
@@ -1532,11 +1783,11 @@ def relief_inputs(p):
             for key, box in rows
         ]
 
-    temporal = [[held(v) for v in row] for row in p.temporal_rows("postgres")]
+    temporal = [[held(v) for v in row] for row in TEMPORAL_ROWS]
     return {
-        "temporal": (list(p.TEMPORAL_LABELS[:4]), temporal),
-        "wide": (list(p.DECIMAL_LABELS[:2]), p.decimal_rows("postgres", 65, 30)),
-        "nested": (["renamed", "c"], records(n.ROWS, ("i", "b", "t"))),
+        "temporal": (list(TEMPORAL_LABELS), temporal),
+        "wide": (list(DECIMAL_LABELS[:2]), WIDE_ROWS),
+        "nested": (["renamed", "c"], records(NESTED_ROWS, ("i", "b", "t"))),
         "nested_uuid": (["renamed", "c"], records(NESTED_UUID_ROWS, ("i", "u"))),
         "nested_kinds": (
             ["renamed", "c"],
@@ -1768,7 +2019,7 @@ def expected_numpy():
     rows = NUMPY_ROWS
     written = [rows[1], *rows[1:]]
     refused = "to_numpy: column field %s has Arrow type %s; " + NUMPY_ADMITS + "%s"
-    ratio = [row[4] for row in _product().scalar_rows("postgres")]
+    ratio = [row[4] for row in SCALAR_ROWS]
     expected = {
         "matrix": {
             "fields": [
@@ -1789,7 +2040,7 @@ def expected_numpy():
             _value_error(
                 refused
                 % (
-                    f"0 ({_product().DECIMAL_LABELS[0]!r})",
+                    f"0 ({DECIMAL_LABELS[0]!r})",
                     "decimal128(38, 2)",
                     TO_FRAME,
                 )

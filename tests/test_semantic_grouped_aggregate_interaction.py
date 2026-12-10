@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import pytest
+from _pietto_semantic_check import check, projections
 
-from pietto.ast_nodes import TableDef
-from pietto.errors import Severity
 from pietto.parser_api import parse_source
-from pietto.semantic import EffectiveNullability, analyze
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -24,24 +22,17 @@ SOURCE_PREFIX = (
 )
 
 
-def _parse(source: str):
-    result = parse_source(source, path="phase37-slice9-grouped-hardening.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
 def _parser_codes(source: str) -> list[str]:
-    result = parse_source(source, path="phase37-slice9-grouped-hardening.pietto")
+    result = parse_source(source)
     return [diagnostic.code for diagnostic in result.diagnostics]
 
 
 def _semantic_error_codes(source: str) -> list[str]:
-    result = analyze(_parse(source))
+    result = check(source)
     return [
         diagnostic.code
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
@@ -285,20 +276,11 @@ def test_grouped_sql_like_aggregate_syntax_remains_parser_rejected(
 
 
 def test_group_key_scalar_beside_aggregate_keeps_type_and_result_scope() -> None:
-    parsed = _parse(
-        _grouped_relation(
-            projections=("label = lower(region)", "total = count()"),
-            satisfying='label != "blocked"',
-            order_items=("label asc",),
-        )
+    source = _grouped_relation(
+        projections=("label = lower(region)", "total = count()"),
+        satisfying='label != "blocked"',
+        order_items=("label asc",),
     )
-    semantic = analyze(parsed)
-    assert semantic.diagnostics == ()
-    script = semantic.script or parsed
-    relation = script.definitions[-1]
-    assert isinstance(relation, TableDef)
-    field = semantic.model.relation_row_schemas[relation].fields["label"]
-    assert (field.resolved_type.name, field.nullability) == (
-        "Text",
-        EffectiveNullability.NON_NULL,
-    )
+    assert check(source).diagnostics == ()
+    label = list(projections(source).values())[-1]["label"]
+    assert (label.type.name, label.type.nullability) == ("Text", "non_null")

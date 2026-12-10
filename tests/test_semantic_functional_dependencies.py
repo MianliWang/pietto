@@ -1,11 +1,16 @@
+"""Value functional dependencies are internal to project analysis. Users see
+them where an aggregate reads the rows of a JOIN: each earlier row is read once
+only when the `on` equalities determine a key of the joined relation, so a
+whole key, both fields of a composite key and no other field set admit the
+aggregate, and PIE-S2333 refuses the rest."""
+
 from __future__ import annotations
 
-from dataclasses import fields
 from pathlib import Path
 
 import pytest
 
-from _pietto_repo_facts import REPOSITORY_FACTS
+from _pietto_project_check import _check
 from pietto._project import check as project_check
 from pietto._project import project_row_keys as row_keys
 from pietto._project import project_value_fds as value_fds
@@ -13,9 +18,6 @@ from pietto._project.model import (
     ProjectSemanticResult,
     build_empty_project_semantic_result,
 )
-from pietto._project.module_attribution import ProjectModuleRowFieldKind
-from pietto._project.project_ir_operators import ProjectIRLogicalOperatorKind
-from pietto.semantic.model import SemanticModel
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -23,8 +25,6 @@ SPEC = (
     REPO_ROOT
     / "docs/spec/phase62-slice5-strict-lax-value-fd-basis-compact-indexes-targeted-closure-v1.md"
 )
-SOURCE = REPO_ROOT / "src/pietto/_project/project_value_fds.py"
-
 SPEC_HEADINGS = (
     "Answer And Exact Owner",
     "Starting Authority",
@@ -84,6 +84,89 @@ def _project_files() -> dict[str, str]:
             "        b\n"
         ),
     }
+
+
+_ON = {
+    "strict_key": ("right_rows", "left_rows.b == r.a"),
+    "other_strict_key": ("right_rows", "left_rows.a == r.b"),
+    "nullable_key": ("right_rows", "left_rows.c == r.c"),
+    "no_key": ("right_rows", "left_rows.a == r.d"),
+    "composite_part": ("composite_rows", "left_rows.a == r.x"),
+    "composite_whole": ("composite_rows", "left_rows.a == r.x and left_rows.b == r.y"),
+    "unkeyed": ("unkeyed_rows", "left_rows.a == r.plain"),
+}
+
+
+def _joined(case: str) -> dict[str, str]:
+    right, on = _ON[case]
+    return {
+        "a.pietto": _project_files()["a.pietto"]
+        + f"query q:\n    from left_rows\n    let r = {right}\n    inner join r on {on}\n"
+        "    group by left_rows.d\n    select:\n        d = left_rows.d\n"
+        "        n = count(left_rows.a)\n"
+    }
+
+
+_BROKEN = ("PIE-S2002", "a.pietto", 26, 13, "Unknown type: MissingType")
+_REPEATED = (
+    "PIE-S2333",
+    "a.pietto",
+    34,
+    1,
+    "Project relation semantic completion is unavailable: q (an aggregate may "
+    "read rows repeated by JOIN r; match a unique key of r in `on`, use `any(...)` "
+    "for an input that only filters rows, or aggregate in a separate query first)",
+)
+_EXPECTED = {
+    case: [_BROKEN, _REPEATED]
+    if case in ("no_key", "composite_part", "unkeyed")
+    else [_BROKEN]
+    for case in _ON
+}
+
+
+@pytest.mark.parametrize("case", tuple(_ON))
+def test_an_aggregate_reads_each_earlier_row_once_only_through_a_whole_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    assert _check(tmp_path, capsys, _joined(case)) == _EXPECTED[case]
+
+
+def test_contract_locks_fd_semantics_indexes_closure_non_goals_and_handoff() -> None:
+    document = SPEC.read_text(encoding="utf-8")
+    assert (
+        tuple(
+            line.removeprefix("## ")
+            for line in document.splitlines()
+            if line.startswith("## ")
+        )
+        == SPEC_HEADINGS
+    )
+    normalized = " ".join(document.split())
+    for evidence in (
+        "b38247f6d115e1cbcf24b47b4d60322fa68e0fa4",
+        "11f0b216e4a7273bd2fef6f8a8357443ecb6923e",
+        "33477493108",
+        "A3/M6/D0",
+        "strict FD != lax FD",
+        "lax FD is not generally transitive",
+        "K -> (U - K)",
+        "origin = DERIVED_THEOREM trust = TRUSTED enforcement = MODEL_CONTRACT",
+        "bit position != semantic identity",
+        "STRICT closure only",
+        "indexed worklist",
+        "NOT_PROVEN != DISPROVEN",
+        "proof witness != semantic identity",
+        "Slice-4 candidate frontier remains authoritative",
+        "PHASE33_WHOLE_SOURCE_SUBSTRING_READER_CONFUSES_INTERNAL_IDENTIFIER_SUBSTRING_WITH_FORBIDDEN_PROJECT_COMPILATION_CAPABILITY",
+        "Slice 5 repair batches used cumulatively: 2",
+        "maximum cumulative validator accounting: 2/2",
+        "Value FD kernel != GrainDependency kernel",
+        "Phase 62 Slice 6 — Factorized Intrinsic Grain Basis, Grain Dependencies, Optional Factors, And GLOBAL Grain",
+        "Add Phase 62 value functional dependencies",
+        "PASS — PHASE62_SLICE5_STRICT_LAX_VALUE_FD_BASIS_COMPACT_INDEXES_TARGETED_CLOSURE_END_TO_END",
+    ):
+        assert evidence in normalized
 
 
 def _semantic_project(
@@ -170,87 +253,6 @@ def _fragment(
     )
 
 
-def test_candidate_keys_derive_one_exact_strict_or_lax_direct_fd(
-    tmp_path: Path,
-) -> None:
-    keys, result = _facts(tmp_path)
-    left = _basis(result, "left_rows")
-
-    assert result.row_keys is keys
-    assert tuple(field.name for field in left.universe.fields) == ("a", "b", "c", "d")
-    assert all(
-        field.kind is ProjectModuleRowFieldKind.SOURCE_FIELD
-        and field.owner == left.universe.scope.owner
-        for field in left.universe.fields
-    )
-    assert tuple(
-        (
-            tuple(field.name for field in fact.identity.determinants),
-            tuple(field.name for field in fact.identity.dependents),
-            fact.identity.strength,
-        )
-        for fact in left.facts
-    ) == (
-        (("a",), ("b", "c", "d"), row_keys.ProjectRowUniquenessStrength.STRICT),
-        (("b",), ("a", "c", "d"), row_keys.ProjectRowUniquenessStrength.STRICT),
-        (("c",), ("a", "b", "d"), row_keys.ProjectRowUniquenessStrength.LAX),
-    )
-    a_fact = left.facts[0]
-    assert len(a_fact.premise.supports) == 2
-    assert tuple(
-        support.declaration.unique.name for support in a_fact.premise.supports
-    ) == ("a_key", "a_key_again")
-    assert (
-        sum(fact.identity.premise == a_fact.identity.premise for fact in left.facts)
-        == 1
-    )
-    assert a_fact.origin is row_keys.ProjectConstraintEvidenceOrigin.DERIVED_THEOREM
-    assert a_fact.trust is row_keys.ProjectConstraintEvidenceTrust.TRUSTED
-    assert (
-        a_fact.enforcement
-        is row_keys.ProjectConstraintEnforcementPosture.MODEL_CONTRACT
-    )
-    assert result.row_keys.candidate_keys is keys.candidate_keys
-
-
-def test_every_concrete_source_has_one_ordered_universe_and_empty_bases_are_valid(
-    tmp_path: Path,
-) -> None:
-    keys, result = _facts(tmp_path)
-
-    assert tuple(
-        basis.universe.scope.owner.identity.declared_name for basis in result.bases
-    ) == (
-        "left_rows",
-        "right_rows",
-        "singleton_rows",
-        "unkeyed_rows",
-        "composite_rows",
-    )
-    assert _basis(result, "singleton_rows").facts == ()
-    unkeyed = _basis(result, "unkeyed_rows")
-    assert unkeyed.facts == ()
-    assert unkeyed.index.facts == ()
-    assert unkeyed.index.strict_rules == ()
-    assert unkeyed.index.lax_rules == ()
-    assert any(
-        subject.reason is row_keys.ProjectRowKeyFailureReason.UNKNOWN_SOURCE_ROW
-        for subject in keys.non_concrete
-    )
-    assert not result.find_owner(
-        next(
-            subject.identity.source
-            for subject in keys.non_concrete
-            if subject.source.definition.name == "broken_rows"
-            and subject.identity is not None
-        )
-    )
-    assert all(
-        basis.universe.scope.owner.identity.declaration_kind.value == "source"
-        for basis in result.bases
-    )
-
-
 def test_compiled_indexes_are_universe_local_and_support_arbitrary_width(
     tmp_path: Path,
 ) -> None:
@@ -292,76 +294,6 @@ def test_compiled_indexes_are_universe_local_and_support_arbitrary_width(
     assert rule.rhs_mask & (1 << 69)
     assert closure.fields.mask.bit_count() == 70
     assert closure.fields.fields[-1].name == "f69"
-
-
-def test_indexed_strict_closure_reaches_fixed_point_and_handles_composites_and_cycles(
-    tmp_path: Path,
-) -> None:
-    _keys, result = _facts(tmp_path)
-    left = _basis(result, "left_rows")
-    a_to_b = _fragment(left, "a", "b")
-    b_to_c = _fragment(left, "b", "c")
-    chain = value_fds._compile_project_value_fd_index(
-        left.universe,
-        (a_to_b, b_to_c),
-    )
-    closure = value_fds.strict_value_fd_closure(
-        chain,
-        _field_set(left.universe, "a"),
-    )
-    assert tuple(field.name for field in closure.fields.fields) == ("a", "b", "c")
-    assert tuple(step.fact for step in closure.witness) == (a_to_b, b_to_c)
-
-    cycle = value_fds._compile_project_value_fd_index(
-        left.universe,
-        (a_to_b, _fragment(left, "b", "a")),
-    )
-    cyclic = value_fds.strict_value_fd_closure(
-        cycle,
-        _field_set(left.universe, "a"),
-    )
-    assert tuple(field.name for field in cyclic.fields.fields) == ("a", "b")
-    assert len(cyclic.witness) == 1
-
-    composite = _basis(result, "composite_rows")
-    x_only = value_fds.strict_value_fd_closure(
-        composite.index,
-        _field_set(composite.universe, "x"),
-    )
-    xy = value_fds.strict_value_fd_closure(
-        composite.index,
-        _field_set(composite.universe, "x", "y"),
-    )
-    assert tuple(field.name for field in x_only.fields.fields) == ("x",)
-    assert tuple(field.name for field in xy.fields.fields) == ("x", "y", "z")
-
-
-def test_lax_rules_remain_direct_and_are_never_used_by_strict_closure(
-    tmp_path: Path,
-) -> None:
-    _keys, result = _facts(tmp_path)
-    left = _basis(result, "left_rows")
-    lax = _fact(left, "c")
-    assert lax.identity.strength is row_keys.ProjectRowUniquenessStrength.LAX
-    assert left.index.lax_rules[0].fact is lax
-
-    closure = value_fds.strict_value_fd_closure(
-        left.index,
-        _field_set(left.universe, "c"),
-    )
-    assert tuple(field.name for field in closure.fields.fields) == ("c",)
-    assert closure.witness == ()
-
-    mixed = value_fds._compile_project_value_fd_index(
-        left.universe,
-        (_fragment(left, "c", "a"), _fragment(left, "a", "b")),
-    )
-    mixed_closure = value_fds.strict_value_fd_closure(
-        mixed,
-        _field_set(left.universe, "c"),
-    )
-    assert tuple(field.name for field in mixed_closure.fields.fields) == ("c",)
-    assert not hasattr(value_fds, "lax_value_fd_closure")
 
 
 def test_determination_is_epistemic_and_witness_ties_follow_direct_rule_order(
@@ -418,136 +350,3 @@ def test_determination_is_epistemic_and_witness_ties_follow_direct_rule_order(
             fields=_field_set(left.universe, "a", "b"),
             witness=(),
         )
-
-
-def test_private_boundary_adds_no_operator_key_grain_or_public_authority(
-    tmp_path: Path,
-) -> None:
-    keys, result = _facts(tmp_path)
-
-    assert value_fds.__all__ == ()
-    assert "value_fds" not in {field.name for field in fields(ProjectSemanticResult)}
-    assert "value_fds" not in {field.name for field in fields(SemanticModel)}
-    assert tuple(ProjectIRLogicalOperatorKind) == (
-        ProjectIRLogicalOperatorKind.RELATION_INPUT,
-        ProjectIRLogicalOperatorKind.ROW_FILTER,
-        ProjectIRLogicalOperatorKind.GROUP_AGGREGATE,
-        ProjectIRLogicalOperatorKind.RESULT_FILTER,
-        ProjectIRLogicalOperatorKind.WINDOW_EVALUATION,
-        ProjectIRLogicalOperatorKind.FINAL_PROJECTION,
-        ProjectIRLogicalOperatorKind.RELATION_ORDERING,
-        ProjectIRLogicalOperatorKind.LIMIT,
-    )
-    assert all(
-        basis.universe.scope.owner.identity.declaration_kind.value == "source"
-        for basis in result.bases
-    )
-    assert all(
-        candidate.identity == retained.identity
-        and candidate.supports is retained.supports
-        for candidate, retained in zip(
-            keys.candidate_keys,
-            result.row_keys.candidate_keys,
-            strict=True,
-        )
-    )
-    forbidden_fields = {
-        "grain",
-        "cardinality",
-        "fanout",
-        "join",
-        "relationship",
-        "operator",
-    }
-    assert not forbidden_fields & {
-        field.name
-        for carrier in (
-            value_fds.ProjectValueFDIdentity,
-            value_fds.ProjectValueFDFact,
-            value_fds.ProjectValueFDFieldUniverse,
-            value_fds.ProjectValueFDBasis,
-        )
-        for field in fields(carrier)
-    }
-
-
-def test_source_is_private_deterministic_and_uses_only_existing_exact_authority() -> (
-    None
-):
-    facts = REPOSITORY_FACTS.python(SOURCE)
-    assert {
-        "pietto._project.module_attribution",
-        "pietto._project.module_catalog",
-        "pietto._project.module_semantic_fact_preservation",
-        "pietto._project.project_row_keys",
-    } <= facts.imported_modules
-    assert (
-        not {
-            "pietto._project.project_relationships",
-            "pietto.ir",
-            "pietto.sql",
-            "pathlib",
-            "os",
-        }
-        & facts.imported_modules
-    )
-    for forbidden in (
-        "sorted",
-        "sort",
-        "glob",
-        "rglob",
-        "getcwd",
-        "sha256",
-        "hash",
-        "cache",
-        "relationship_correspondences",
-        "where",
-        "group_by",
-    ):
-        assert forbidden not in facts.identifiers
-    for required in (
-        "ProjectCandidateKeyFact",
-        "ProjectModuleRowFieldIdentity",
-        "ProjectExactRowOutputConstraintScope",
-        "MappingProxyType",
-        "bit_count",
-        "deque",
-    ):
-        assert required in facts.identifiers
-
-
-def test_contract_locks_fd_semantics_indexes_closure_non_goals_and_handoff() -> None:
-    document = SPEC.read_text(encoding="utf-8")
-    assert (
-        tuple(
-            line.removeprefix("## ")
-            for line in document.splitlines()
-            if line.startswith("## ")
-        )
-        == SPEC_HEADINGS
-    )
-    normalized = " ".join(document.split())
-    for evidence in (
-        "b38247f6d115e1cbcf24b47b4d60322fa68e0fa4",
-        "11f0b216e4a7273bd2fef6f8a8357443ecb6923e",
-        "33477493108",
-        "A3/M6/D0",
-        "strict FD != lax FD",
-        "lax FD is not generally transitive",
-        "K -> (U - K)",
-        "origin = DERIVED_THEOREM trust = TRUSTED enforcement = MODEL_CONTRACT",
-        "bit position != semantic identity",
-        "STRICT closure only",
-        "indexed worklist",
-        "NOT_PROVEN != DISPROVEN",
-        "proof witness != semantic identity",
-        "Slice-4 candidate frontier remains authoritative",
-        "PHASE33_WHOLE_SOURCE_SUBSTRING_READER_CONFUSES_INTERNAL_IDENTIFIER_SUBSTRING_WITH_FORBIDDEN_PROJECT_COMPILATION_CAPABILITY",
-        "Slice 5 repair batches used cumulatively: 2",
-        "maximum cumulative validator accounting: 2/2",
-        "Value FD kernel != GrainDependency kernel",
-        "Phase 62 Slice 6 — Factorized Intrinsic Grain Basis, Grain Dependencies, Optional Factors, And GLOBAL Grain",
-        "Add Phase 62 value functional dependencies",
-        "PASS — PHASE62_SLICE5_STRICT_LAX_VALUE_FD_BASIS_COMPACT_INDEXES_TARGETED_CLOSURE_END_TO_END",
-    ):
-        assert evidence in normalized

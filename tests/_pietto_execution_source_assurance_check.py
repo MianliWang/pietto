@@ -17,15 +17,6 @@ import struct
 import _pietto_execution_source_assurance_cases as cases
 from _pietto_execution_rows_cases import expected as old_expected, seven_rows
 from _pietto_execution_rows_probe import oracle_values, prior
-from pietto._project.project_execution import ExecutionLimits
-from pietto._project.project_execution_source import (
-    ObservedSource,
-    admit_observed_sources,
-)
-from pietto._project.project_refinement import prepare_refinement, TieRefinement
-from pietto._project.project_refinement_enumeration import Enumeration
-from pietto._project.project_refinement_verification import verify_native
-from pietto._project.project_result_output import source_read_columns
 
 BIG = 9007199254740993
 DEFAULT = 9007199254740995
@@ -148,6 +139,12 @@ def row_counter(rows):
 
 
 def rebound_admission(query, record):
+    from pietto._project.project_execution_source import (
+        ObservedSource,
+        admit_observed_sources,
+    )
+    from pietto._project.project_result_output import source_read_columns
+
     data = record["admission"]
     observations = []
     for position, (req, observed) in enumerate(
@@ -209,6 +206,11 @@ def expected_uses(page, query):
 
 
 def check_record(item, config, directory, *, prefix=False):
+    from pietto._project.project_execution import ExecutionLimits
+    from pietto._project.project_refinement import prepare_refinement, TieRefinement
+    from pietto._project.project_refinement_enumeration import Enumeration
+    from pietto._project.project_refinement_verification import verify_native
+
     case, variant = item["case"], item["variant"]
     artifact = cases.original(directory, config["target"], case, variant)
     binding = None

@@ -57,14 +57,6 @@ JSON_FIXTURES = frozenset(
         "emit_sql_active_users.json",
         "emit_sqlite_single_file.json",
         "phase12_mysql_order_limit_composition.json",
-        "project_explain_v1_failure.json",
-        "project_explain_v1_success.json",
-    }
-)
-MODEL_JSON_FIXTURES = frozenset(
-    {
-        "project_explain_v1_failure.json",
-        "project_explain_v1_success.json",
     }
 )
 CLASSIFIED_FIXTURES = SQL_FIXTURES | JSON_FIXTURES
@@ -262,7 +254,7 @@ def _inventory_errors(
 
 def _input_errors(repo_root: Path) -> tuple[str, ...]:
     errors: list[str] = []
-    input_owned_fixtures = CLASSIFIED_FIXTURES - MODEL_JSON_FIXTURES
+    input_owned_fixtures = CLASSIFIED_FIXTURES
     unmapped = sorted(input_owned_fixtures - FIXTURE_INPUTS.keys())
     extra_mappings = sorted(FIXTURE_INPUTS.keys() - input_owned_fixtures)
 
@@ -308,11 +300,6 @@ def audit(repo_root: Path = REPO_ROOT) -> tuple[str, ...]:
     inventory = _fixture_inventory(golden_root)
     references, reference_errors = _collect_references(repo_root)
     return (
-        *(
-            ()
-            if MODEL_JSON_FIXTURES <= JSON_FIXTURES
-            else ("model JSON fixtures must be classified JSON fixtures",)
-        ),
         *reference_errors,
         *_inventory_errors(inventory, references),
         *_input_errors(repo_root),

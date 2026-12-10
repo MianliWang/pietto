@@ -21,9 +21,9 @@ from uuid import UUID
 
 import pytest
 
+import _pietto_cli_public as cli_public
 import _pietto_execution_nested_oracle as oracle
 import _pietto_results_nested_ipc_oracle as ipc
-from pietto._project.check import check_project_parse_only
 
 # Pure test helpers: no storage, native, Arrow, generated, golden or package premise.
 pytestmark = pytest.mark.ci_workload("general-runtime")
@@ -348,7 +348,7 @@ def test_every_program_renders_a_parseable_v2_project(tmp_path, leaves):
         assert files["pietto.toml"].startswith("schema_version = 2\n")
         for name, text in files.items():
             (root / name).write_text(text, encoding="utf-8")
-        assert check_project_parse_only(root).ok, item.name
+        assert cli_public.run("check", "--project", root).code == 0, item.name
         source = files["main.pietto"]
         lines = [line for line in source.splitlines() if "unnest(" in line]
         assert all(unnest.match(line) for line in lines), item.name

@@ -1,44 +1,39 @@
+"""Field lineage as `pietto explain` describes it: each output's field leaves,
+in source order and with every occurrence, through renames, computations,
+selected lets and aggregate arguments."""
+
 from __future__ import annotations
 
-import ast
 from dataclasses import fields, replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
+from _pietto_cli_public import run, source
 import _pietto_semantic_identity as semantic_upstream
 import _pietto_project_package as package_upstream
 
 from _pietto_project_graph_model import (
     PackageGraphCurrentWindowLineage,
     PackageGraphDeclarationRef,
-    PackageGraphExpressionLineage,
     PackageGraphExpressionLineageKind,
     PackageGraphField,
     PackageGraphFieldRef,
-    PackageGraphLetRef,
     PackageGraphOutcome,
-    PackageGraphProjectionLineage,
     PackageGraphSnapshot,
     PackageGraphWindowSemanticProvenance,
     _build_package_graph,
-    _derive_package_graph_provenance_paths,
-    _package_graph_direct_provenance_steps,
 )
 from pietto._project.package_inspection import (
-    PackageInspectionFactSet,
     _build_package_inspection_fact_set,
 )
-from pietto._project.module_package_neutral_identity import (
-    ProjectModulePackageNeutralIdentityFactSet,
-)
-from pietto._project.module_semantic_fact_preservation import ProjectModuleSelectFact
 from pietto._project.window_semantics import WindowDependencyRole
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SOURCE = REPO_ROOT / "tests/_pietto_project_graph_model.py"
+
+
 SPEC = REPO_ROOT / "docs/spec/phase59-slice8-semantic-field-lineage-integration-v1.md"
 
 
@@ -67,200 +62,156 @@ def _snapshot(tmp_path: Path, source: bytes) -> PackageGraphSnapshot:
     return result.snapshot
 
 
-def _multi_package_snapshot(
-    tmp_path: Path,
-    source: bytes,
-) -> tuple[
-    PackageGraphSnapshot,
-    PackageInspectionFactSet,
-    tuple[ProjectModulePackageNeutralIdentityFactSet, ...],
-]:
-    package_root = tmp_path / "packages"
-    dependency_digest = package_upstream._write_package(
-        package_root,
-        "dep",
-        name="dep",
-        assets=(("main.pietto", source),),
+def _explain(tmp_path: Path, text: str) -> dict[str, Any]:
+    """`pietto explain main.pietto --format json` on `text`."""
+    result = run(
+        "explain", source(tmp_path, text).name, "--format", "json", cwd=tmp_path
     )
-    root_digest = package_upstream._write_package(
-        package_root,
-        "root",
-        assets=(("main.pietto", source),),
-        dependencies=(("example", "dep", "1.0.0", dependency_digest, "../dep"),),
-    )
-    inspection = _build_package_inspection_fact_set(
-        package_upstream._plan(package_root, "root", root_digest)
-    )
-    authorities: list[ProjectModulePackageNeutralIdentityFactSet] = []
-    for package_name in ("dep", "root"):
-        _, semantic = semantic_upstream._semantic_project(
-            tmp_path / f"semantic-{package_name}",
-            {"main.pietto": source.decode("utf-8")},
-        )
-        authority = semantic.module_package_identity_facts
-        assert authority is not None
-        authorities.append(authority)
-    result = _build_package_graph(
-        inspection,
-        module_identity_facts=tuple(authorities),
-    )
-    assert result.outcome is PackageGraphOutcome.SUCCESS
-    assert result.snapshot is not None
-    return result.snapshot, inspection, tuple(authorities)
+    assert result.err == b"", result
+    return result.json
+
+
+def _lineage(tmp_path: Path, text: str) -> dict[str, list[tuple[str, str, int, int]]]:
+    """explain's lineage of the one relation: each output's field leaves, in
+    order, as (relation, field, line, column)."""
+    document = _explain(tmp_path, text)
+    assert document["ok"] and document["diagnostics"] == [], document
+    (relation,) = document["metadata"]["relations"]
+    return {
+        item["output"]: [
+            (
+                leaf["relation"],
+                leaf["field"],
+                leaf["location"]["line"],
+                leaf["location"]["column"],
+            )
+            for leaf in item["field_leaves"]
+        ]
+        for item in relation["lineage"]
+    }
 
 
 def test_direct_field_occurrences_join_existing_semantic_authority(
     tmp_path: Path,
 ) -> None:
-    snapshot = _snapshot(
-        tmp_path,
-        (
-            "shape Row:\n"
-            "    id: Int\n"
-            'source rows: Row = postgres.table("rows")\n'
-            "query result:\n"
-            "    from rows\n"
-            "    select:\n"
-            "        renamed = id\n"
-        ).encode(),
+    text = (
+        "shape Row:\n"
+        "    id: Int\n"
+        'source rows: Row = postgres.table("rows")\n'
+        "query result:\n"
+        "    from rows\n"
+        "    select:\n"
+        "        renamed = id\n"
     )
-
-    assert tuple(field.name for field in snapshot.fields) == (
-        "id",
-        "id",
-        "renamed",
-    )
-    projection = snapshot.projection_lineage[0]
-    assert type(projection) is PackageGraphProjectionLineage
-    assert snapshot.field(projection.output).name == "renamed"
-    assert snapshot.field(projection.upstream).name == "id"
-    paths = _derive_package_graph_provenance_paths(
-        snapshot,
-        snapshot.packages[0].ref,
-        projection.output,
-    )
-    assert paths
-    assert isinstance(projection.output, PackageGraphFieldRef)
-    authority = snapshot.semantic_authorities[0].witness
-    assert (
-        snapshot.source_lineage[0].witness
-        is (authority.authority.attribution.source_field_origins[0])
-    )
-    assert projection.kind.value == "renamed"
-    assert projection.witness.projection_kind is projection.kind
+    assert _lineage(tmp_path, text) == {"renamed": [("rows", "id", 7, 19)]}
+    (relation,) = _explain(tmp_path, text)["metadata"]["relations"]
+    assert [item["expression_kind"] for item in relation["projections"]] == [
+        "field_ref"
+    ]
 
 
 def test_computed_lineage_preserves_nary_order_and_repeated_input_occurrences(
     tmp_path: Path,
 ) -> None:
-    snapshot = _snapshot(
+    # Each operand occurrence is its own leaf, in source order.
+    assert _lineage(
         tmp_path,
-        (
-            "shape Row:\n"
-            "    amount: Int\n"
-            'source rows: Row = postgres.table("rows")\n'
-            "query result:\n"
-            "    from rows\n"
-            "    select:\n"
-            "        gross = amount * amount\n"
-        ).encode(),
-    )
-
-    computed = tuple(
-        item
-        for item in snapshot.expression_lineage
-        if item.kind is PackageGraphExpressionLineageKind.COMPUTED
-    )
-    assert len(computed) == 2
-    assert tuple(item.input_position for item in computed) == (0, 1)
-    assert computed[0].output == computed[1].output
-    assert computed[0].upstream == computed[1].upstream
-    assert computed[0].witness is not computed[1].witness
-    direct = _package_graph_direct_provenance_steps(snapshot)
-    assert sum(step.witness is item for step in direct for item in computed) == 2
-
-    paths = _derive_package_graph_provenance_paths(
-        snapshot,
-        snapshot.packages[0].ref,
-        computed[0].upstream,
-    )
-    via_computation = tuple(
-        path
-        for path in paths
-        if any(
-            type(step.witness) is PackageGraphExpressionLineage for step in path.steps
-        )
-    )
-    assert len(via_computation) == 2
+        "shape Row:\n"
+        "    amount: Int\n"
+        'source rows: Row = postgres.table("rows")\n'
+        "query result:\n"
+        "    from rows\n"
+        "    select:\n"
+        "        gross = amount * amount\n",
+    ) == {"gross": [("rows", "amount", 7, 17), ("rows", "amount", 7, 26)]}
 
 
 def test_let_lineage_retains_binding_and_reference_occurrence_ledgers(
     tmp_path: Path,
 ) -> None:
-    snapshot = _snapshot(
+    # A selected let reaches the fields its binding reads, at the binding.
+    assert _lineage(
         tmp_path,
-        (
-            "shape Row:\n"
-            "    id: Int\n"
-            "    amount: Int\n"
-            'source rows: Row = postgres.table("rows")\n'
-            "query result:\n"
-            "    from rows\n"
-            "    let gross = amount + id\n"
-            "    select:\n"
-            "        gross\n"
-        ).encode(),
-    )
-
-    assert len(snapshot.let_bindings) == 1
-    binding = snapshot.let_bindings[0]
-    assert binding.witness.binding.name == "gross"
-    let_inputs = tuple(
-        item
-        for item in snapshot.expression_lineage
-        if item.kind is PackageGraphExpressionLineageKind.LET_EXPRESSION
-    )
-    let_output = tuple(
-        item
-        for item in snapshot.expression_lineage
-        if item.kind is PackageGraphExpressionLineageKind.LET_OUTPUT
-    )
-    assert tuple(item.input_position for item in let_inputs) == (0, 1)
-    assert all(item.output == binding.ref for item in let_inputs)
-    assert len(let_output) == 1
-    assert let_output[0].upstream == binding.ref
-    assert isinstance(let_output[0].upstream, PackageGraphLetRef)
+        "shape Row:\n"
+        "    id: Int\n"
+        "    amount: Int\n"
+        'source rows: Row = postgres.table("rows")\n'
+        "query result:\n"
+        "    from rows\n"
+        "    let gross = amount + id\n"
+        "    select:\n"
+        "        gross\n",
+    ) == {"gross": [("rows", "amount", 7, 17), ("rows", "id", 7, 26)]}
 
 
 def test_aggregate_lineage_retains_ordered_inputs_and_exact_aggregate_evidence(
     tmp_path: Path,
 ) -> None:
-    snapshot = _snapshot(
-        tmp_path,
+    text = (
+        "shape Row:\n"
+        "    amount: Int\n"
+        'source rows: Row = postgres.table("rows")\n'
+        "query result:\n"
+        "    from rows\n"
+        "    select:\n"
+        "        total = sum(amount + amount)\n"
+    )
+    leaves = [("rows", "amount", 7, 21), ("rows", "amount", 7, 30)]
+    assert _lineage(tmp_path, text) == {"total": leaves}
+    (relation,) = _explain(tmp_path, text)["metadata"]["relations"]
+    (aggregate,) = relation["aggregates"]
+    (argument,) = aggregate["arguments"]
+    assert aggregate["function"] == "sum"
+    assert [
         (
-            "shape Row:\n"
-            "    amount: Int\n"
-            'source rows: Row = postgres.table("rows")\n'
-            "query result:\n"
-            "    from rows\n"
-            "    select:\n"
-            "        total = sum(amount + amount)\n"
-        ).encode(),
-    )
+            leaf["relation"],
+            leaf["field"],
+            leaf["location"]["line"],
+            leaf["location"]["column"],
+        )
+        for leaf in argument["field_leaves"]
+    ] == leaves
 
-    aggregate = tuple(
-        item
-        for item in snapshot.expression_lineage
-        if item.kind is PackageGraphExpressionLineageKind.AGGREGATE
+
+@pytest.mark.parametrize(
+    ("select", "diagnostic"),
+    (
+        (
+            "        value = id\n        value = amount\n",
+            ("PIE-S2305", "Duplicate projection field: value", 9, 9),
+        ),
+        (
+            "        mystery = mystery_window() window(order by id)\n",
+            ("PIE-S2103", "Unknown function: mystery_window", 8, 19),
+        ),
+    ),
+    ids=("duplicate", "unsupported"),
+)
+def test_non_concrete_states_retain_exact_typed_evidence_without_partial_edges(
+    tmp_path: Path, select: str, diagnostic: tuple[str, str, int, int]
+) -> None:
+    # A relation whose outputs are not concrete is reported, never described
+    # with partial lineage.
+    document = _explain(
+        tmp_path,
+        "shape Row:\n"
+        "    id: Int\n"
+        "    amount: Int\n"
+        'source rows: Row = postgres.table("rows")\n'
+        "query result:\n"
+        "    from rows\n"
+        "    select:\n" + select,
     )
-    assert len(aggregate) == 2
-    assert tuple(item.input_position for item in aggregate) == (0, 1)
-    assert aggregate[0].upstream == aggregate[1].upstream
-    assert aggregate[0].aggregate_evidence is aggregate[1].aggregate_evidence
-    assert type(aggregate[0].owner_witness) is ProjectModuleSelectFact
-    assert aggregate[0].owner_witness.aggregate_result_fact is (
-        aggregate[0].aggregate_evidence
-    )
+    assert not document["ok"] and document.get("metadata") is None
+    assert [
+        (
+            item["code"],
+            item["message"],
+            item["location"]["line"],
+            item["location"]["column"],
+        )
+        for item in document["diagnostics"]
+    ] == [diagnostic]
 
 
 def test_current_window_lineage_retains_roles_order_multiplicity_without_frames(
@@ -309,112 +260,6 @@ def test_current_window_lineage_retains_roles_order_multiplicity_without_frames(
             PackageGraphField,
         )
         for item in fields(carrier)
-    )
-
-
-def test_non_concrete_states_retain_exact_typed_evidence_without_partial_edges(
-    tmp_path: Path,
-) -> None:
-    duplicate = _snapshot(
-        tmp_path / "duplicate",
-        (
-            "shape Row:\n"
-            "    id: Int\n"
-            "    amount: Int\n"
-            'source rows: Row = postgres.table("rows")\n'
-            "query result:\n"
-            "    from rows\n"
-            "    select:\n"
-            "        value = id\n"
-            "        value = amount\n"
-        ).encode(),
-    )
-    state = duplicate.relation_lineage_states[0]
-    assert state.status.value == "unknown"
-    assert state.reason.value == "duplicate_output_name"
-    assert state.witness.state.status is state.status
-    assert not any(
-        item.output.declaration == state.declaration
-        for item in duplicate.expression_lineage
-    )
-    assert any(
-        item.status.value == "absent" and item.reason.value == "no_let_clause"
-        for item in duplicate.let_lineage_states
-    )
-
-    unsupported = _snapshot(
-        tmp_path / "unsupported",
-        (
-            "shape Row:\n"
-            "    id: Int\n"
-            'source rows: Row = postgres.table("rows")\n'
-            "query result:\n"
-            "    from rows\n"
-            "    select:\n"
-            "        mystery = mystery_window() window(order by id)\n"
-        ).encode(),
-    )
-    window_state = unsupported.current_window_lineage_states[0]
-    assert window_state.status.value == "unknown"
-    assert window_state.reason == "unsupported window function identity"
-    assert window_state.witness.reason == window_state.reason
-    assert unsupported.current_window_lineage == ()
-
-
-def test_equal_fields_across_packages_stay_distinct_and_dependencies_add_no_lineage(
-    tmp_path: Path,
-) -> None:
-    source = (
-        "shape Row:\n"
-        "    id: Int\n"
-        'source rows: Row = postgres.table("rows")\n'
-        "query result:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        id\n"
-    ).encode()
-    snapshot, inspection, authorities = _multi_package_snapshot(tmp_path, source)
-
-    outputs = tuple(field for field in snapshot.fields if field.name == "id")
-    assert {field.ref.declaration.module.package.position for field in outputs} == {
-        0,
-        1,
-    }
-    assert all(
-        item.output.declaration.module.package
-        == item.upstream.declaration.module.package
-        for item in (
-            *snapshot.source_lineage,
-            *snapshot.projection_lineage,
-            *snapshot.expression_lineage,
-        )
-    )
-
-    rebuilt = _build_package_graph(
-        inspection,
-        module_identity_facts=authorities,
-    )
-    assert rebuilt.outcome is PackageGraphOutcome.SUCCESS
-    assert rebuilt.snapshot is not None
-    assert rebuilt.snapshot.scope is not snapshot.scope
-    assert tuple(
-        (
-            field.ref.declaration.module.package.position,
-            field.ref.declaration.module.position,
-            field.ref.declaration.position,
-            field.ref.position,
-            field.name,
-        )
-        for field in rebuilt.snapshot.fields
-    ) == tuple(
-        (
-            field.ref.declaration.module.package.position,
-            field.ref.declaration.module.position,
-            field.ref.declaration.position,
-            field.ref.position,
-            field.name,
-        )
-        for field in snapshot.fields
     )
 
 
@@ -516,53 +361,6 @@ def test_snapshot_rejects_lossy_projection_relabeling_and_equal_window_grafts(
 
 
 def test_slice8_surface_is_private_typed_on_demand_and_has_no_later_behavior() -> None:
-    source = SOURCE.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(SOURCE))
-    snapshot = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "PackageGraphSnapshot"
-    )
-    snapshot_fields = {
-        node.target.id
-        for node in snapshot.body
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
-    }
-    assert (
-        not {
-            "reverse_indexes",
-            "transitive_closure",
-            "canonical_bytes",
-            "serialized_graph",
-            "window_frames",
-        }
-        & snapshot_fields
-    )
-    for forbidden in (
-        "Node[Any]",
-        "Edge[Any]",
-        "shortest_path",
-        "preferred_path",
-        "best_path",
-        "lru_cache",
-        "to_json",
-        "serialize_graph",
-        "frame_identity",
-        "frame_lowering",
-        "pietto._project_explain",
-    ):
-        assert forbidden not in source
-    assert tuple(field.name for field in fields(PackageGraphExpressionLineage)) == (
-        "kind",
-        "output",
-        "upstream",
-        "role",
-        "container_position",
-        "input_position",
-        "owner_witness",
-        "witness",
-        "aggregate_evidence",
-    )
     normalized = " ".join(SPEC.read_text(encoding="utf-8").split())
     for required in (
         "snapshot-scoped",

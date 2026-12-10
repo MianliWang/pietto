@@ -251,7 +251,7 @@ def _facts(wheel: bytes) -> dict:
             }
     return {
         "prefix": PREFIX,
-        "distributions": {"pietto": VERSION, "antlr4_python3_runtime": "4.13.2"},
+        "distributions": {"pietto": VERSION},
         "direct_url": {"url": "file://" + WHEEL},
         "wheel_sha256": hashlib.sha256(wheel).hexdigest(),
         "origins": origins,
@@ -298,7 +298,7 @@ def _cell(wheel: bytes) -> dict:
 def test_cell_law_accepts_a_clean_core_cell_and_names_each_rejection():
     wheel = _wheel()
     cell = _cell(wheel)
-    assert check.check_cell(cell, wheel)["distributions"] == 2
+    assert check.check_cell(cell, wheel)["distributions"] == 1
     foreign = hashlib.sha256(b"same-version module of another wheel").hexdigest()
     cases = {
         "D3_foreign_origin": lambda e: check.DAMAGES["D3_foreign_origin"][0](e),

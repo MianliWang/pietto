@@ -20,7 +20,6 @@ _CHECK_KEYS = {
     "diagnostics",
     "cli_errors",
 }
-_EMIT_KEYS = _CHECK_KEYS | {"dialect", "artifacts", "output"}
 
 
 def test_parse_source_accepts_exact_utf8_byte_budget() -> None:
@@ -168,21 +167,6 @@ def test_check_json_source_budget_preserves_v1_schema(
     assert diagnostic["severity"] == "error"
 
 
-def test_emit_sql_source_budget_stops_before_later_stages(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    path = _write_oversized_source(tmp_path)
-
-    assert cli.main(["emit-sql", str(path), "--dialect", "postgres"]) == 1
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "PIE-P1006 error:" in captured.err
-    assert "Traceback" not in captured.err
-
-
 def test_emit_sql_output_source_budget_preserves_existing_file(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -209,82 +193,6 @@ def test_emit_sql_output_source_budget_preserves_existing_file(
     assert captured.out == ""
     assert "PIE-P1006 error:" in captured.err
     assert output.read_bytes() == b"original SQL\n"
-
-
-def test_emit_sql_json_source_budget_preserves_v1_and_does_not_create_output(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    path = _write_oversized_source(tmp_path)
-    output = tmp_path / "out.sql"
-
-    assert (
-        cli.main(
-            [
-                "emit-sql",
-                str(path),
-                "--dialect",
-                "postgres",
-                "--format=json",
-                "--output",
-                str(output),
-            ]
-        )
-        == 1
-    )
-
-    result = _read_json_document(capsys)
-    assert set(result) == _EMIT_KEYS
-    assert result["schema_version"] == 1
-    assert result["command"] == "emit-sql"
-    assert result["ok"] is False
-    assert result["cli_errors"] == []
-    assert result["artifacts"] == []
-    assert result["output"] == {"path": str(output), "written": False}
-    diagnostic = cast(list[dict[str, object]], result["diagnostics"])[0]
-    assert diagnostic["code"] == "PIE-P1006"
-    assert diagnostic["severity"] == "error"
-    assert not output.exists()
-
-
-def test_emit_sql_json_token_budget_preserves_v1_and_output_safety(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    path = tmp_path / "too-many-tokens.pietto"
-    path.write_text("+" * (_TOKEN_LIMIT + 1), encoding="utf-8")
-    output = tmp_path / "out.sql"
-
-    assert (
-        cli.main(
-            [
-                "emit-sql",
-                str(path),
-                "--dialect",
-                "postgres",
-                "--format",
-                "json",
-                "--output",
-                str(output),
-            ]
-        )
-        == 1
-    )
-
-    result = _read_json_document(capsys)
-    assert set(result) == _EMIT_KEYS
-    assert result["schema_version"] == 1
-    assert result["command"] == "emit-sql"
-    assert result["ok"] is False
-    assert result["cli_errors"] == []
-    assert result["artifacts"] == []
-    assert result["output"] == {"path": str(output), "written": False}
-    diagnostic = cast(list[dict[str, object]], result["diagnostics"])[0]
-    assert diagnostic["code"] == "PIE-P1007"
-    assert diagnostic["severity"] == "error"
-    assert not output.exists()
 
 
 def _write_oversized_source(tmp_path: Path) -> Path:

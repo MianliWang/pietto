@@ -212,9 +212,6 @@ def test_generation_children_run_serially_with_their_own_deadlines(
     ) -> bytes:
         calls.append((argv, cwd, timeout))
         if argv[0] == "uv":
-            if argv[1] == "build":
-                with zipfile.ZipFile(Path(argv[-1]) / "pietto.whl", "w") as archive:
-                    archive.writestr("pietto/__init__.py", b"")
             return b""
         if argv[2] == "-c":
             return b'{"stdout": ""}'
@@ -238,18 +235,23 @@ def test_generation_children_run_serially_with_their_own_deadlines(
             )
         },
     }
+    wheel = tmp_path / "pietto.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("pietto/__init__.py", b"")
+        archive.writestr("pietto/_native.abi3.so", b"extension")
     with pytest.raises(subprocess.TimeoutExpired):
-        facility.installed_generation("postgres", tmp_path, expected)
+        facility.installed_generation("postgres", tmp_path, expected, wheel)
     scratch = tmp_path / "private" / "scratch"
     python = str(tmp_path / "private" / "venv" / "bin" / "python")
+    # The run's own wheel is installed as given; nothing is built from the checkout.
     assert [call[0][:2] for call in calls] == [
-        ["uv", "build"],
         ["uv", "pip"],
         [python, "-I"],
         [python, "-I"],
         [python, "-I"],
     ]
-    legacy, emission, console = calls[2:]
+    assert "--no-deps" in calls[0][0]
+    legacy, emission, console = calls[1:]
     assert legacy[0][2] == "-c" and legacy[1:] == (scratch, 30)
     assert emission == (
         [python, "-I", str(scratch / "emission_probe.py"), "postgres"],
@@ -555,46 +557,48 @@ def valid_receipts(
             "output": None,
         }
         stdout = json.dumps(legacy) + "\n"
-        members = expected["package_members"]
+        # The wheel: the tree's glue and one extension module.
+        members = expected["package_members"] | {"pietto/_native.abi3.so": "e" * 64}
+
+        def origins(names: frozenset[str]) -> dict[str, dict[str, str]]:
+            return {
+                name: {"member": member, "sha256": members[member]}
+                for name, member in (
+                    (
+                        name,
+                        "pietto/__init__.py"
+                        if name == "pietto"
+                        else "pietto/_native.abi3.so"
+                        if name == "pietto._native"
+                        else name.replace(".", "/") + ".py",
+                    )
+                    for name in sorted(names)
+                )
+            }
+
         generation = {
             "exit_code": 0,
             "stdout": stdout,
             "stderr": "",
-            "origins": {
-                "pietto": {
-                    "member": "pietto/__init__.py",
-                    "sha256": members["pietto/__init__.py"],
-                },
-                "pietto.cli": {
-                    "member": "pietto/cli.py",
-                    "sha256": members["pietto/cli.py"],
-                },
-                "pietto.sql." + target: {
-                    "member": "pietto/sql/" + target + ".py",
-                    "sha256": members["pietto/sql/" + target + ".py"],
-                },
-            },
+            "origins": origins(facility.GENERATION_MODULES),
             "console_sha256": "c" * 64,
             "isolated": 1,
             "version": facility.CANDIDATE_VERSION,
-            "runtime_version": "4.13.2",
+            "identity": True,
             "wheel_sha256": "d" * 64,
             "wheel_members": members,
             "source_sha256": facility.digest(cases.legacy_source(target).encode()),
             "stdout_sha256": facility.digest(stdout.encode()),
         }
-        from pietto._project.project_sql_emission import serialize_project_sql_emission
-
         probe = facility.emission
         emission_records = []
         for item in probe.generation_inputs(target):
-            _, outcome = probe.build_case(
+            _, public = probe.compile_case(
                 tmp_path_factory.mktemp("synthetic-emission"),
                 item["source"],
                 item["contract"],
                 item["policy"],
             )
-            public = serialize_project_sql_emission(outcome)
             emission_records.append(
                 {
                     "id": item["id"],
@@ -610,24 +614,7 @@ def valid_receipts(
         generation["emission"] = {
             "records": emission_records,
             "isolated": 1,
-            "origins": {
-                "pietto._project.project_sql_emission" + suffix: {
-                    "member": "pietto/_project/project_sql_emission" + suffix + ".py",
-                    "sha256": members[
-                        "pietto/_project/project_sql_emission" + suffix + ".py"
-                    ],
-                }
-                for suffix in (
-                    "",
-                    "_contract",
-                    "_ast",
-                    "_rendering",
-                    "_verification",
-                    "_scopes",
-                    "_parameters",
-                    "_inspection",
-                )
-            },
+            "origins": origins(facility.EMISSION_MODULES),
             "probe_sha256": expected["harness"][
                 facility.EMISSION_PROBE.relative_to(facility.ROOT).as_posix()
             ],
@@ -640,21 +627,7 @@ def valid_receipts(
         generation["console"] = {
             "records": console_records,
             "isolated": 1,
-            "origins": {
-                name: {
-                    "member": member,
-                    "sha256": members[member],
-                }
-                for name, member in (
-                    (
-                        name,
-                        "pietto/__init__.py"
-                        if name == "pietto"
-                        else name.replace(".", "/") + ".py",
-                    )
-                    for name in sorted(facility.CONSOLE_MODULES)
-                )
-            },
+            "origins": origins(facility.CONSOLE_MODULES),
             "probe_sha256": expected["harness"][
                 facility.EMISSION_PROBE.relative_to(facility.ROOT).as_posix()
             ],
@@ -1468,6 +1441,7 @@ def test_data_only_receipt_controls_have_nonempty_positive_denominators(
         "identity",
         "metadata",
         "origin",
+        "extension_identity",
         "cleanup",
         "cleanup_journal",
         "network",
@@ -1516,6 +1490,9 @@ def test_receipt_corruption_is_rejected_without_any_resource(
         receipt["generation"]["origins"]["pietto.cli"]["member"] = (
             "checkout/src/pietto/cli.py"
         )
+    elif mutation == "extension_identity":
+        # R-L5-6: the extension's code identity is not its build's marker.
+        receipt["generation"]["identity"] = False
     elif mutation == "cleanup":
         receipt["cleanup"]["status"] = "unknown"
     elif mutation == "image_contract":
@@ -1763,7 +1740,7 @@ def test_test_dependency_group_preserves_runtime_metadata() -> None:
     import tomllib
 
     project = tomllib.loads((facility.ROOT / "pyproject.toml").read_text())
-    assert project["project"]["dependencies"] == ["antlr4-python3-runtime==4.13.2"]
+    assert project["project"]["dependencies"] == []
     assert project["dependency-groups"]["target-conformance"] == [
         "psycopg[binary]==3.3.9",
         "mysql-connector-python==26.10.0",
@@ -1861,7 +1838,8 @@ def test_mysql_connection_keeps_ca_verification_and_explicit_modern_tls(
     "mutation",
     (
         "emission_origin",
-        "missing_inspection_origin",
+        "missing_extension_origin",
+        "foreign_extension",
         "source_hash",
         "contract_hash",
         "probe_hash",
@@ -1890,13 +1868,13 @@ def test_new_installed_public_chain_corruptions_are_rejected(
     emission = receipt["generation"]["emission"]
     record = emission["records"][0]
     if mutation == "emission_origin":
-        emission["origins"]["pietto._project.project_sql_emission"]["member"] = (
-            "checkout/project_sql_emission.py"
-        )
-    elif mutation == "missing_inspection_origin":
-        # Slice12: the generation child must have imported the inspection module
-        # from the installed wheel; a receipt without that origin is incomplete.
-        del emission["origins"]["pietto._project.project_sql_emission_inspection"]
+        emission["origins"]["pietto.compiler"]["member"] = "checkout/compiler.py"
+    elif mutation == "missing_extension_origin":
+        # The generation child must have loaded the wheel's extension (R-L5-6);
+        # a receipt without that origin is incomplete.
+        del emission["origins"]["pietto._native"]
+    elif mutation == "foreign_extension":
+        emission["origins"]["pietto._native"]["sha256"] = "f" * 64
     elif mutation == "source_hash":
         record["source_sha256"] = "0" * 64
     elif mutation == "contract_hash":
@@ -1937,9 +1915,7 @@ def test_new_installed_public_chain_corruptions_are_rejected(
     # Slice13: the installed-console chain is verified with the same strictness.
     console = receipt["generation"]["console"]
     if mutation == "console_origin":
-        console["origins"]["pietto._project.project_sql_emission_cli"]["member"] = (
-            "checkout/project_sql_emission_cli.py"
-        )
+        console["origins"]["pietto.cli"]["member"] = "checkout/cli.py"
     elif mutation == "console_public":
         # A real API artifact, but not the one produced from the same input.
         console["records"][0]["public_sha256"] = emission["records"][1]["public_sha256"]
@@ -2374,21 +2350,17 @@ def test_the_series_case_is_submitted_and_checked_against_its_own_oracle(
 def collect_documents(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> dict[str, dict[str, Any]]:
-    from pietto._project.project_sql_emission import serialize_project_sql_emission
-
     probe = facility.emission
     documents = {}
     for variant in probe.COLLECT_VARIANTS:
         item = probe.fixture("postgres", "L_relation_collect", variant)
-        _, outcome = probe.build_case(
+        _, public = probe.compile_case(
             tmp_path_factory.mktemp("collect"),
             item["source"],
             item["contract"],
             item["policy"],
         )
-        documents[variant] = probe.decode_public(
-            serialize_project_sql_emission(outcome)
-        )
+        documents[variant] = probe.decode_public(public)
     return documents
 
 
@@ -2631,15 +2603,13 @@ def test_the_collect_oracle_is_stated_from_the_authored_rows() -> None:
 
 
 def test_mysql_refuses_each_collect_read_of_every_variant(tmp_path: Path) -> None:
-    from pietto._project.project_sql_emission import serialize_project_sql_emission
-
     probe = facility.emission
     for variant in probe.COLLECT_VARIANTS:
         item = probe.fixture("mysql", "L_relation_collect", variant)
-        _, outcome = probe.build_case(
+        _, public = probe.compile_case(
             tmp_path / variant, item["source"], item["contract"], item["policy"]
         )
-        document = probe.decode_public(serialize_project_sql_emission(outcome))
+        document = probe.decode_public(public)
         reads = item["source"].count(" = collect ")
         assert (
             probe.expected_status("L_relation_collect", variant, "mysql")
@@ -2698,10 +2668,8 @@ def test_a_receipt_row_with_an_unknown_cell_is_incomplete() -> None:
 def test_retained_collection_native_oracle_and_container_damage(tmp_path, variant):
     probe = facility.emission
     item = probe.fixture("postgres", "L_retained_collection", variant)
-    _, outcome = probe.build_case(tmp_path / "pg", item["source"], item["contract"])
-    from pietto._project.project_sql_emission import serialize_project_sql_emission
-
-    document = probe.decode_public(serialize_project_sql_emission(outcome))
+    _, public = probe.compile_case(tmp_path / "pg", item["source"], item["contract"])
+    document = probe.decode_public(public)
     assert document["status"] == "VERIFIED"
     rows, names, types = cases.retained_expectation(variant)
     value = _observation("postgres", document["sql"], deepcopy(rows), names, types)
@@ -2723,11 +2691,12 @@ def test_retained_collection_native_oracle_and_container_damage(tmp_path, varian
         with pytest.raises(ValueError):
             cases.check_retained_collection(damaged, document, variant)
     item = probe.fixture("mysql", "L_retained_collection", variant)
-    _, refused = probe.build_case(tmp_path / "mysql", item["source"], item["contract"])
-    assert refused.artifact is None
-    cases.check_retained_refusal(
-        probe.decode_public(serialize_project_sql_emission(refused)), variant
+    _, refused = probe.compile_case(
+        tmp_path / "mysql", item["source"], item["contract"]
     )
+    refusal = probe.decode_public(refused)
+    assert refusal["artifact"] is None
+    cases.check_retained_refusal(refusal, variant)
 
 
 def test_retained_fixture_is_available_in_the_isolated_copied_probe(tmp_path):

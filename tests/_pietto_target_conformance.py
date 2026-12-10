@@ -262,43 +262,37 @@ for name,module in tuple(sys.modules.items()):
    index=path.parts.index("site-packages")
    member="/".join(path.parts[index+1:])
    origins[name]={"member":member,"sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
+from pietto import _native
+marker=pathlib.Path(_native.__file__).with_name("_native.marker").read_text(encoding="ascii")
 print(json.dumps({"exit_code":status,"stdout":out.getvalue(),"stderr":err.getvalue(),"origins":origins,
  "console_sha256":hashlib.sha256(console.read_bytes()).hexdigest(),"isolated":sys.flags.isolated,
- "version":importlib.metadata.version("pietto"),"runtime_version":importlib.metadata.version("antlr4-python3-runtime")},ensure_ascii=False))
+ "version":importlib.metadata.version("pietto"),"identity":_native.code_identity()==marker},ensure_ascii=False))
 """
+# The modules each installed child must have loaded from the wheel (R-L5-6: the
+# glue and the extension, nothing else of the package).
+GENERATION_MODULES = frozenset({"pietto", "pietto.cli", "pietto._native"})
+
+
+def wheel_members(wheel: Path) -> dict[str, str]:
+    """The run's own maturin wheel: its package members by SHA-256."""
+    with zipfile.ZipFile(wheel) as archive:
+        return {
+            name: digest(archive.read(name))
+            for name in archive.namelist()
+            if name.startswith("pietto/") and not name.endswith("/")
+        }
 
 
 def installed_generation(
-    target: str, directory: Path, expected: dict[str, Any]
+    target: str, directory: Path, expected: dict[str, Any], wheel: Path
 ) -> dict[str, Any]:
-    build = directory / "private" / "wheel"
-    build.mkdir()
-    command(["uv", "build", "--wheel", "--out-dir", str(build)], cwd=ROOT, timeout=120)
-    wheels = tuple(build.glob("*.whl"))
-    if len(wheels) != 1:
-        raise ValueError("wheel denominator mismatch")
-    wheel = wheels[0]
-    with zipfile.ZipFile(wheel) as archive:
-        members = {
-            name: digest(archive.read(name))
-            for name in archive.namelist()
-            if name.startswith("pietto/") and name.endswith(".py")
-        }
-    if members != expected["package_members"]:
+    members = wheel_members(wheel)
+    if glue_members(members) != expected["package_members"]:
         raise ValueError("wheel is not the candidate source")
     environment = directory / "private" / "venv"
     venv.EnvBuilder(with_pip=False).create(environment)
     python = environment / "bin/python"
-    lock = tomllib.loads((ROOT / "uv.lock").read_text())
-    antlr = [
-        package
-        for package in lock["package"]
-        if package["name"] == "antlr4-python3-runtime"
-    ]
-    if len(antlr) != 1:
-        raise ValueError("runtime lock denominator mismatch")
-    hashes = " ".join("--hash=" + item["hash"] for item in antlr[0]["wheels"])
-    requirements = f"pietto @ {wheel.as_uri()} --hash=sha256:{digest(wheel.read_bytes())}\nantlr4-python3-runtime=={antlr[0]['version']} {hashes}\n"
+    requirements = f"pietto @ {wheel.resolve().as_uri()} --hash=sha256:{digest(wheel.read_bytes())}\n"
     command(
         [
             "uv",
@@ -307,6 +301,7 @@ def installed_generation(
             "--python",
             str(python),
             "--require-hashes",
+            "--no-deps",
             "-r",
             "-",
         ],
@@ -380,11 +375,13 @@ def verify_generation(
         or generation.get("stderr") != ""
         or generation.get("isolated") != 1
         or generation.get("version") != CANDIDATE_VERSION
-        or generation.get("runtime_version") != "4.13.2"
+        or generation.get("identity") is not True
     ):
         raise ValueError("installed compiler generation failed")
+    members = generation.get("wheel_members")
     if (
-        generation.get("wheel_members") != expected["package_members"]
+        type(members) is not dict
+        or glue_members(members) != expected["package_members"]
         or generation.get("source_sha256")
         != digest(cases.legacy_source(target).encode())
         or generation.get("stdout_sha256") != digest(generation["stdout"].encode())
@@ -393,16 +390,12 @@ def verify_generation(
     for field in ("wheel_sha256", "console_sha256"):
         if re.fullmatch(r"[0-9a-f]{64}", str(generation.get(field))) is None:
             raise ValueError("missing wheel transfer identity")
-    origins = generation.get("origins", {})
-    if not {"pietto", "pietto.cli", "pietto.sql." + target} <= origins.keys():
-        raise ValueError("same-child installed origins incomplete")
-    for value in origins.values():
-        if (
-            set(value) != {"member", "sha256"}
-            or value["member"] not in expected["package_members"]
-            or expected["package_members"][value["member"]] != value["sha256"]
-        ):
-            raise ValueError("foreign installed import or member")
+    verify_installed_origins(
+        generation.get("origins", {}),
+        members,
+        GENERATION_MODULES,
+        "same-child installed origins incomplete",
+    )
     document = json.loads(generation["stdout"], object_pairs_hook=pairs)
     if (
         set(document)
@@ -430,56 +423,54 @@ def verify_generation(
         {"kind": "relation", "name": "legacy_rows", "sql": cases.legacy_sql(target)}
     ]:
         raise ValueError("wrong legacy query artifact")
-    verify_emission_generation(generation["emission"], target, expected)
+    verify_emission_generation(generation["emission"], target, expected, members)
     verify_console_generation(
-        generation["console"], target, expected, generation["emission"]["records"]
+        generation["console"],
+        target,
+        expected,
+        generation["emission"]["records"],
+        members,
     )
 
 
-def verify_installed_origins(origins, expected, required, failure):
-    if not required <= origins.keys():
+def glue_members(members: dict[str, str]) -> dict[str, str]:
+    return {name: sha for name, sha in members.items() if name.endswith(".py")}
+
+
+def verify_installed_origins(origins, members, required, failure):
+    if type(origins) is not dict or not required <= origins.keys():
         raise ValueError(failure)
     for name, origin in origins.items():
         if (
-            set(origin) != {"member", "sha256"}
-            or origin["member"] not in expected["package_members"]
-            or origin["sha256"] != expected["package_members"][origin["member"]]
+            type(origin) is not dict
+            or set(origin) != {"member", "sha256"}
+            or origin["member"] not in members
+            or origin["sha256"] != members[origin["member"]]
         ):
             raise ValueError("foreign emission installed origin")
         module_member = name.replace(".", "/")
-        if origin["member"] not in {
-            module_member + ".py",
-            module_member + "/__init__.py",
-        }:
+        member = origin["member"]
+        if member not in {module_member + ".py", module_member + "/__init__.py"} and (
+            member.partition(".")[0] != module_member
+            or not member.endswith((".so", ".pyd"))
+        ):
             raise ValueError("emission module/member identity mismatch")
 
 
-EMISSION_MODULES = frozenset(
-    "pietto._project.project_sql_emission" + suffix
-    for suffix in (
-        "",
-        "_contract",
-        "_ast",
-        "_rendering",
-        "_verification",
-        "_scopes",
-        "_parameters",
-        "_inspection",
-    )
-)
-# The installed console loads the production emission owners; the private
-# inspection view is consumed only by the probe's generation child.
-CONSOLE_MODULES = (
-    EMISSION_MODULES - {"pietto._project.project_sql_emission_inspection"}
-) | {
-    "pietto",
-    "pietto.cli",
-    "pietto._project.project_sql_emission_cli",
-}
+# The public compile API's child and the installed console's child: the glue
+# that each entry point imports and the extension that answers it.
+EMISSION_MODULES = frozenset({"pietto", "pietto.compiler", "pietto._native"})
+CONSOLE_MODULES = GENERATION_MODULES
 EXIT_CODES = {"VERIFIED": 0, "BLOCKED": 1, "INPUT_REJECTED": 2}
+# BLOCKED variants whose project the public compile rejects before emission.
+SEMANTIC_REJECTIONS = {
+    "arity_mismatch": "PIE-S2342",
+    "type_mismatch": "PIE-S2343",
+    "rejected": "PIE-S2363",
+}
 
 
-def verify_console_generation(value, target, expected, api_records):
+def verify_console_generation(value, target, expected, api_records, members):
     if (
         set(value)
         != {
@@ -501,7 +492,7 @@ def verify_console_generation(value, target, expected, api_records):
         raise ValueError("missing console transfer identity")
     verify_installed_origins(
         value["origins"],
-        expected,
+        members,
         CONSOLE_MODULES,
         "same-child console origins incomplete",
     )
@@ -556,7 +547,7 @@ def verify_console_generation(value, target, expected, api_records):
             raise ValueError("console text presentation mismatch")
 
 
-def verify_emission_generation(value, target, expected):
+def verify_emission_generation(value, target, expected, members):
     if (
         set(value)
         != {"records", "origins", "isolated", "probe_sha256", "config_sha256"}
@@ -569,7 +560,7 @@ def verify_emission_generation(value, target, expected):
         raise ValueError("emission probe/config input substitution")
     verify_installed_origins(
         value["origins"],
-        expected,
+        members,
         EMISSION_MODULES,
         "same-child emission origins incomplete",
     )
@@ -693,6 +684,13 @@ def verify_emission_generation(value, target, expected):
                 ("PIE-B1003", "query_parameter_type_not_admitted_on_target")
             ] * declared:
                 raise ValueError("wrong typed parameter refusal taxonomy")
+        elif status == "BLOCKED" and record["variant"] in SEMANTIC_REJECTIONS:
+            # The public compile checks the project first: an arity or type
+            # mismatch and a rejected VALUES body are semantic errors, not blockers.
+            if document["blockers"] != [] or [
+                (item["code"], item["severity"]) for item in document["diagnostics"]
+            ] != [(SEMANTIC_REJECTIONS[record["variant"]], "error")]:
+                raise ValueError("wrong semantic rejection taxonomy")
         elif status == "BLOCKED":
             code = (
                 "PIE-B1003"
@@ -753,17 +751,14 @@ def verify_emission_generation(value, target, expected):
                     "float_distinct": "PIE-B1003",
                     "order_expression": "PIE-B1003",
                     # Slice11: R22 refuses a physical representation mismatch
-                    # at emission; arity and logical type mismatches stay
-                    # upstream semantic rejections. Phase72: MySQL refuses a
+                    # at emission (arity and logical type mismatches stay
+                    # upstream semantic rejections). Phase72: MySQL refuses a
                     # Float INTERSECT/EXCEPT at the set body.
                     "physical_mismatch": "PIE-B1002",
                     "float_intersect_all": "PIE-B1003",
-                    "arity_mismatch": "PIE-B1003",
-                    "type_mismatch": "PIE-B1003",
                     # Phase70 S06: MySQL refuses a statement without a physical
-                    # source; a rejected VALUES body never reaches a plan.
+                    # source.
                     "top": "PIE-B1003",
-                    "rejected": "PIE-B1003",
                     # Phase70 S15: MySQL refuses generate_series, joined or not.
                     "ascending": "PIE-B1003",
                     "joined": "PIE-B1003",
@@ -1647,7 +1642,7 @@ def run_target(args: argparse.Namespace, pins: dict[str, Any], pins_digest: str)
             args.target, pins["targets"][args.target], args.evidence_dir
         )
         receipt["generation"] = installed_generation(
-            args.target, args.evidence_dir, expected
+            args.target, args.evidence_dir, expected, args.wheel
         )
         os.environ["PSYCOPG_IMPL"] = "binary"
         receipt["drivers"] = driver_info(pins)
@@ -1787,6 +1782,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--run-attempt", type=int, required=True)
     parser.add_argument("--case", action="append", choices=cases.CASE_IDS)
+    # The run's own maturin wheel (the A/B step's), installed for every child.
+    parser.add_argument("--wheel", type=Path)
     parser.add_argument("--artifact-digest", default="")
     parser.add_argument("--artifact-id", default="")
     parser.add_argument("--compiler-status")
@@ -1800,8 +1797,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("invalid run identity")
         pins, pins_digest = load_pins(args.pins)
         if args.mode == "run":
-            if args.target is None:
-                raise ValueError("run requires one target")
+            if args.target is None or args.wheel is None:
+                raise ValueError("run requires one target and the run's wheel")
             return run_target(args, pins, pins_digest)
         if (
             args.expected_commit is None

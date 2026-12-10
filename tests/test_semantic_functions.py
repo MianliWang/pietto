@@ -1,32 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from copy import deepcopy
-from dataclasses import fields, is_dataclass
 from unittest.mock import ANY
 
 import pytest
-from antlr4 import ParserRuleContext
-from antlr4.Token import Token
-
-from pietto.ast_nodes import (
-    BinaryExpr,
-    CallExpr,
-    Expression,
-    MembershipExpr,
-    Script,
-    TableDef,
-)
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import (
-    CheckMode,
-    EffectiveNullability,
-    SemanticResult,
-    TypeKind,
-    ValueTypeKind,
-    analyze,
-)
+from _pietto_semantic_check import check, projections
 
 SOURCE = (
     "shape User:\n"
@@ -38,92 +15,76 @@ SOURCE = (
 
 @pytest.mark.parametrize("function_name", ["lower", "trim"])
 def test_text_transform_function_returns_text(function_name: str) -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            f"        value = {function_name}(email)\n"
-        )
+    source = (
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        f"        value = {function_name}(email)\n"
     )
-    expression = _call(result)
-    value_type = result.model.expression_value_types[expression]
 
-    assert result.diagnostics == ()
-    assert value_type.kind is ValueTypeKind.KNOWN
-    assert value_type.resolved_type.kind is TypeKind.BUILTIN
-    assert value_type.resolved_type.name == "Text"
-    assert value_type.nullability is EffectiveNullability.NULLABLE
+    assert check(source).diagnostics == ()
+    value = projections(source)["projected"]["value"]
+    assert (value.expression_kind, value.type.status) == ("call", "known")
+    assert (value.type.kind, value.type.name) == ("builtin", "Text")
+    assert value.type.nullability == "nullable"
 
 
 def test_nested_lower_trim_returns_text_and_records_inner_call() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            "        value = lower(trim(email))\n"
-        )
+    source = (
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        "        value = lower(trim(email))\n"
+        "        inner = trim(email)\n"
     )
-    expression = _call(result)
-    inner = expression.arguments[0]
-    assert isinstance(inner, CallExpr)
 
-    assert result.diagnostics == ()
-    assert result.model.expression_value_types[expression].resolved_type.name == "Text"
-    assert result.model.expression_value_types[inner].resolved_type.name == "Text"
+    assert check(source).diagnostics == ()
+    assert _types(source) == [("Text", "nullable"), ("Text", "nullable")]
 
 
 def test_len_returns_int() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            "        length = len(email)\n"
-        )
+    source = (
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        "        length = len(email)\n"
     )
-    expression = _call(result)
 
-    assert result.diagnostics == ()
-    assert result.model.expression_value_types[expression].resolved_type.name == "Int"
+    assert check(source).diagnostics == ()
+    assert [name for name, _ in _types(source)] == ["Int"]
 
 
 def test_scalar_functions_keep_their_approved_types() -> None:
-    result = analyze(
-        _parse(
-            "shape Values:\n"
-            "    id: Int\n"
-            "    amount: Decimal\n"
-            "    ratio: Float\n"
-            "    opened_on: Date | None\n"
-            "    opened_at: Timestamp\n"
-            'source values: Values = postgres.table("values")\n'
-            "table projected:\n"
-            "    from values\n"
-            "    let scale = 2\n"
-            '    let unit = "month"\n'
-            "    select:\n"
-            "        decimal = round(amount, scale)\n"
-            "        float = round(ratio)\n"
-            "        day = date_trunc(unit, opened_on)\n"
-            '        minute = date_trunc("minute", opened_at)\n'
-            "        id_text = Text(id)\n"
-        )
+    source = (
+        "shape Values:\n"
+        "    id: Int\n"
+        "    amount: Decimal\n"
+        "    ratio: Float\n"
+        "    opened_on: Date | None\n"
+        "    opened_at: Timestamp\n"
+        'source values: Values = postgres.table("values")\n'
+        "table projected:\n"
+        "    from values\n"
+        "    let scale = 2\n"
+        '    let unit = "month"\n'
+        "    select:\n"
+        "        decimal = round(amount, scale)\n"
+        "        float = round(ratio)\n"
+        "        day = date_trunc(unit, opened_on)\n"
+        '        minute = date_trunc("minute", opened_at)\n'
+        "        id_text = Text(id)\n"
     )
-    table = _table(result)
 
-    assert result.diagnostics == ()
-    assert [
-        result.model.expression_value_types[item.expression].resolved_type.name
-        for item in table.select_items
-    ] == ["Decimal", "Float", "Date", "Timestamp", "Text"]
-    assert (
-        result.model.expression_value_types[
-            table.select_items[2].expression
-        ].nullability
-        is EffectiveNullability.NULLABLE
-    )
+    assert check(source).diagnostics == ()
+    types = _types(source)
+    assert [name for name, _ in types] == [
+        "Decimal",
+        "Float",
+        "Date",
+        "Timestamp",
+        "Text",
+    ]
+    assert types[2][1] == "nullable"
 
 
 _DATE_TRUNC = (
@@ -155,17 +116,15 @@ _DATE_TRUNC = (
 def test_date_trunc_refusals_name_the_quoted_unit(
     call: str, expected: list[tuple[str, str]]
 ) -> None:
-    result = analyze(
-        _parse(
-            "shape Values:\n"
-            "    id: Int\n"
-            "    opened_on: Date\n"
-            "    opened_at: Timestamp\n"
-            'source values: Values = postgres.table("values")\n'
-            "query q:\n"
-            "    from values\n"
-            f"    select cut = {call}\n"
-        )
+    result = check(
+        "shape Values:\n"
+        "    id: Int\n"
+        "    opened_on: Date\n"
+        "    opened_at: Timestamp\n"
+        'source values: Values = postgres.table("values")\n'
+        "query q:\n"
+        "    from values\n"
+        f"    select cut = {call}\n"
     )
 
     assert [(d.code, d.message) for d in result.diagnostics] == expected
@@ -201,18 +160,16 @@ _ROUND = (
 def test_round_refusals_name_the_decimal_digits(
     call: str, expected: list[tuple[str, str]]
 ) -> None:
-    result = analyze(
-        _parse(
-            "shape Values:\n"
-            "    id: Int\n"
-            "    ratio: Float\n"
-            "    amount: Decimal(12, 4)\n"
-            "    name: Text\n"
-            'source values: Values = postgres.table("values")\n'
-            "query q:\n"
-            "    from values\n"
-            f"    select cut = {call}\n"
-        )
+    result = check(
+        "shape Values:\n"
+        "    id: Int\n"
+        "    ratio: Float\n"
+        "    amount: Decimal(12, 4)\n"
+        "    name: Text\n"
+        'source values: Values = postgres.table("values")\n'
+        "query q:\n"
+        "    from values\n"
+        f"    select cut = {call}\n"
     )
 
     assert [(d.code, d.message) for d in result.diagnostics] == expected
@@ -250,28 +207,26 @@ _BARE_ROUND = [("PIE-S2104", "Invalid arguments for function round")]
 def test_round_adds_nothing_to_a_missing_name(
     body: str, expected: list[tuple[str, str]]
 ) -> None:
-    result = analyze(
-        _parse(
-            "shape Values:\n"
-            "    amount: Decimal(12, 4)\n"
-            'source values: Values = postgres.table("values")\n'
-            'source raw = postgres.table("raw")\n'
-            "query q:\n" + body
-        ),
-        mode_override=CheckMode.LOOSE,
+    result = check(
+        "shape Values:\n"
+        "    amount: Decimal(12, 4)\n"
+        'source values: Values = postgres.table("values")\n'
+        'source raw = postgres.table("raw")\n'
+        "query q:\n" + body,
+        "main.pietto",
+        "--check-mode",
+        "loose",
     )
 
     assert [(d.code, d.message) for d in result.diagnostics] == expected
 
 
 def test_string_agg_checks_a_known_bad_delimiter_beside_an_unknown_value() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            "        summary = string_agg(None, count, order by count)\n"
-        )
+    result = check(
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        "        summary = string_agg(None, count, order by count)\n"
     )
 
     assert [(item.code, item.message) for item in result.diagnostics] == [
@@ -315,15 +270,13 @@ def test_string_agg_checks_a_known_bad_delimiter_beside_an_unknown_value() -> No
 def test_string_agg_refuses_a_null_argument_and_a_missing_order(
     call: str, expected: str
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    let nothing = None\n"
-            "    select:\n"
-            f"        summary = {call}\n",
-            path="main.pietto",
-        )
+    result = check(
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        "    let nothing = None\n"
+        "    select:\n"
+        f"        summary = {call}\n",
+        "main.pietto",
     )
 
     assert [
@@ -355,13 +308,11 @@ def test_internal_order_is_refused_outside_ordinary_string_agg(expression: str) 
         if expression.startswith("f(")
         else ""
     )
-    result = analyze(
-        _parse(
-            prefix + SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            f"        value = {expression}\n"
-        )
+    result = check(
+        prefix + SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        f"        value = {expression}\n"
     )
 
     assert any(
@@ -371,43 +322,34 @@ def test_internal_order_is_refused_outside_ordinary_string_agg(expression: str) 
 
 
 def test_string_agg_remains_legal_beside_an_unrelated_def() -> None:
-    result = analyze(
-        _parse(
-            "def f(value: Int) -> Int:\n    return value\n"
-            + SOURCE
-            + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            '        summary = string_agg(email, ",", order by count desc, count)\n'
-        )
+    result = check(
+        "def f(value: Int) -> Int:\n    return value\n" + SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        '        summary = string_agg(email, ",", order by count desc, count)\n'
     )
 
     assert result.diagnostics == ()
 
 
 def test_text_constructor_keeps_authored_def_priority_and_rejects_non_int() -> None:
-    shadowed = analyze(
-        _parse(
-            "def Text(value: Int) -> Int:\n    return value\n"
-            + SOURCE
-            + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            "        value = Text(count)\n"
-        )
+    shadowed = (
+        "def Text(value: Int) -> Int:\n    return value\n"
+        + SOURCE
+        + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        "        value = Text(count)\n"
     )
-    expression = _table(shadowed).select_items[0].expression
 
-    assert shadowed.diagnostics == ()
-    assert shadowed.model.expression_value_types[expression].resolved_type.name == "Int"
+    assert check(shadowed).diagnostics == ()
+    assert [name for name, _ in _types(shadowed)] == ["Int"]
 
-    refused = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            "        value = Text(email)\n"
-        )
+    refused = check(
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        "        value = Text(email)\n"
     )
     assert [(item.code, item.message) for item in refused.diagnostics] == [
         (
@@ -428,13 +370,11 @@ def test_text_constructor_keeps_authored_def_priority_and_rejects_non_int() -> N
 def test_text_constructor_reports_its_own_conversion_hint(
     value: str, source: str
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            f"        value = Text({value})\n"
-        )
+    result = check(
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        f"        value = Text({value})\n"
     )
 
     assert [(item.code, item.message) for item in result.diagnostics] == [
@@ -447,38 +387,31 @@ def test_text_constructor_reports_its_own_conversion_hint(
 
 
 def test_matches_returns_bool_and_is_valid_where_predicate() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            '    where matches(email, "^[a-z]+$")\n'
-            "    select:\n"
-            "        email\n"
-        )
+    source = (
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        '    where matches(email, "^[a-z]+$")\n'
+        "    select:\n"
+        "        email\n"
+        '        matched = matches(email, "^[a-z]+$")\n'
     )
-    expression = _where_expression(result)
-    assert isinstance(expression, CallExpr)
 
-    assert result.diagnostics == ()
-    assert result.model.expression_value_types[expression].resolved_type.name == "Bool"
+    assert check(source).diagnostics == ()
+    assert _types(source)[1][0] == "Bool"
 
 
 def test_unknown_function_reports_pie_s2103() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            "        value = normalize(email)\n"
-        )
+    result = check(
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        "        value = normalize(email)\n"
     )
-    expression = _call(result)
 
     assert [
         (diagnostic.code, diagnostic.severity, diagnostic.message)
         for diagnostic in result.diagnostics
-    ] == [("PIE-S2103", Severity.ERROR, "Unknown function: normalize")]
-    assert result.model.expression_value_types[expression].kind is ValueTypeKind.UNKNOWN
+    ] == [("PIE-S2103", "error", "Unknown function: normalize")]
 
 
 _AGGREGATES = (
@@ -626,13 +559,11 @@ _NOW = "write `now()`, the UTC time when the query runs"
 def test_unknown_function_of_a_sql_or_python_habit_names_the_pietto_form(
     call: str, hint: str
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            f"        value = {call}\n"
-        )
+    result = check(
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        f"        value = {call}\n"
     )
 
     assert [
@@ -645,13 +576,11 @@ def test_unknown_function_of_a_sql_or_python_habit_names_the_pietto_form(
 def test_a_variance_habit_hint_is_also_the_json_suggestion(
     call: str, hint: str
 ) -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            f"        value = {call}\n"
-        )
+    result = check(
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        f"        value = {call}\n"
     )
 
     assert [(d.code, d.suggestion) for d in result.diagnostics] == [("PIE-S2103", hint)]
@@ -670,38 +599,25 @@ _EVENTS = (
 def test_now_is_a_never_none_timestamp_in_select_items_and_where() -> None:
     """`now()` is the UTC Timestamp of the running query, never None; a
     WHERE reads it in a comparison chain and `date_of(now())` is its date."""
-    result = analyze(
-        _parse(
-            _EVENTS + "table projected:\n"
-            "    from events\n"
-            "    where start <= now() < stop\n"
-            "    select:\n"
-            "        seen = now()\n"
-            "        day = date_of(now())\n"
-        )
+    source = (
+        _EVENTS + "table projected:\n"
+        "    from events\n"
+        "    where start <= now() < stop\n"
+        "    select:\n"
+        "        seen = now()\n"
+        "        day = date_of(now())\n"
     )
 
-    assert result.diagnostics == ()
-    seen, day = (item.expression for item in _table(result).select_items)
-    types = result.model.expression_value_types
-    assert (types[seen].resolved_type.name, types[seen].nullability) == (
-        "Timestamp",
-        EffectiveNullability.NON_NULL,
-    )
-    assert (types[day].resolved_type.name, types[day].nullability) == (
-        "Date",
-        EffectiveNullability.NON_NULL,
-    )
+    assert check(source).diagnostics == ()
+    assert _types(source) == [("Timestamp", "non_null"), ("Date", "non_null")]
 
 
 def test_now_takes_no_argument() -> None:
-    result = analyze(
-        _parse(
-            _EVENTS + "table projected:\n"
-            "    from events\n"
-            "    select:\n"
-            "        seen = now(start)\n"
-        )
+    result = check(
+        _EVENTS + "table projected:\n"
+        "    from events\n"
+        "    select:\n"
+        "        seen = now(start)\n"
     )
 
     assert [(d.code, d.message) for d in result.diagnostics] == [
@@ -775,7 +691,7 @@ def test_now_outside_select_items_and_where_is_refused_where_it_stands(
 ) -> None:
     lines = (_EVENTS + "table projected:\n    from events\n" + body).splitlines()
     line = next(n for n, text in enumerate(lines, 1) if "now()" in text)
-    result = analyze(_parse("\n".join(lines) + "\n"))
+    result = check("\n".join(lines) + "\n")
 
     assert [
         (d.code, d.location.line, d.location.column, d.message)
@@ -801,19 +717,17 @@ def test_now_outside_select_items_and_where_is_refused_where_it_stands(
 def test_now_outside_a_relation_is_refused_where_it_stands(
     source: str, message: str
 ) -> None:
-    result = analyze(_parse(source))
+    result = check(source)
 
     assert [(d.code, d.message) for d in result.diagnostics] == [("PIE-S2387", message)]
 
 
 def test_wrong_argument_count_reports_pie_s2104() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            "        value = lower(email, email)\n"
-        )
+    result = check(
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        "        value = lower(email, email)\n"
     )
 
     assert [
@@ -827,13 +741,11 @@ def test_wrong_argument_count_reports_pie_s2104() -> None:
 
 
 def test_wrong_argument_type_reports_pie_s2104() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            "        value = lower(count)\n"
-        )
+    result = check(
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        "        value = lower(count)\n"
     )
 
     assert [
@@ -848,105 +760,61 @@ def test_wrong_argument_type_reports_pie_s2104() -> None:
 
 
 def test_unknown_argument_suppresses_call_diagnostic() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            "        value = lower(missing)\n"
-        )
+    result = check(
+        SOURCE + "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        "        value = lower(missing)\n"
     )
-    expression = _call(result)
 
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2102"]
-    assert result.model.expression_value_types[expression].kind is ValueTypeKind.UNKNOWN
-    assert (
-        result.model.expression_value_types[expression.arguments[0]].kind
-        is ValueTypeKind.UNKNOWN
-    )
 
 
 def test_call_diagnostic_uses_call_span() -> None:
-    script = _parse(
+    result = check(
         SOURCE + "table projected:\n"
         "    from users\n"
         "    select:\n"
         "        value = normalize(email)\n",
-        path="functions.pietto",
+        "functions.pietto",
     )
-    result = analyze(script)
-    expression = _call(result)
     diagnostic = result.diagnostics[0]
 
     assert diagnostic.code == "PIE-S2103"
-    assert diagnostic.location.path == expression.span.path == "functions.pietto"
+    assert diagnostic.location.path == "functions.pietto"
     assert (
         diagnostic.location.line,
         diagnostic.location.column,
         diagnostic.location.end_line,
         diagnostic.location.end_column,
-    ) == (
-        expression.span.line,
-        expression.span.column,
-        expression.span.end_line,
-        expression.span.end_column,
-    )
-
-
-def test_function_typing_does_not_mutate_input_ast() -> None:
-    script = _parse(
-        SOURCE + "table projected:\n"
-        "    from users\n"
-        "    select:\n"
-        "        value = lower(email)\n"
-    )
-    original = deepcopy(script)
-
-    analyze(script)
-
-    assert script == original
+    ) == (8, 17, 8, 33)
 
 
 def test_q1_closed_builtin_catalog_has_typed_nullable_results() -> None:
-    result = analyze(
-        _parse(
-            "shape User:\n"
-            "    name: Text | None\n"
-            "    amount: Decimal | None\n"
-            "    count: Int | None\n"
-            "    happened_at: Timestamp | None\n"
-            'source users: User = postgres.table("users")\n'
-            "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            '        normalized = replace(upper(name), "A", "a")\n'
-            "        fragment = substr(name, 1, 2)\n"
-            '        present = contains(name, "a")\n'
-            "        magnitude = abs(amount)\n"
-            "        direction = sign(count)\n"
-            "        day_number = day(happened_at)\n"
-            "        civil_date = date_of(happened_at)\n"
-        )
-    )
-    table = _table(result)
-    types = tuple(
-        result.model.expression_value_types[item.expression]
-        for item in table.select_items
+    source = (
+        "shape User:\n"
+        "    name: Text | None\n"
+        "    amount: Decimal | None\n"
+        "    count: Int | None\n"
+        "    happened_at: Timestamp | None\n"
+        'source users: User = postgres.table("users")\n'
+        "table projected:\n"
+        "    from users\n"
+        "    select:\n"
+        '        normalized = replace(upper(name), "A", "a")\n'
+        "        fragment = substr(name, 1, 2)\n"
+        '        present = contains(name, "a")\n'
+        "        magnitude = abs(amount)\n"
+        "        direction = sign(count)\n"
+        "        day_number = day(happened_at)\n"
+        "        civil_date = date_of(happened_at)\n"
     )
 
-    assert result.diagnostics == ()
-    assert tuple(value_type.resolved_type.name for value_type in types) == (
-        "Text",
-        "Text",
-        "Bool",
-        "Decimal",
-        "Int",
-        "Int",
-        "Date",
-    )
-    assert all(
-        value_type.nullability is EffectiveNullability.NULLABLE for value_type in types
-    )
+    assert check(source).diagnostics == ()
+    assert _types(source) == [
+        (name, "nullable")
+        for name in ("Text", "Text", "Bool", "Decimal", "Int", "Int", "Date")
+    ]
 
 
 _SAME_VALUE_SOURCE = (
@@ -975,74 +843,58 @@ _SAME_VALUE_SOURCE = (
 def test_same_value_is_a_bool_that_is_never_none() -> None:
     # Each cell of the operands' nullability gives a non-null Bool, and the
     # operands compare as for `==`.
-    result = analyze(
-        _parse(
-            _SAME_VALUE_SOURCE + "table projected:\n"
-            "    from items\n"
-            "    where same_value(owner_id, count)\n"
-            "    select:\n"
-            "        both_values = same_value(count, id)\n"
-            "        left_null = same_value(owner_id, count)\n"
-            "        right_null = same_value(count, owner_id)\n"
-            "        both_null = same_value(owner_id, owner_id)\n"
-            "        numbers = same_value(amount, ratio)\n"
-            '        texts = same_value(code, "x")\n'
-            '        day = same_value(opened_on, "2024-01-02")\n'
-            '        label = same_value(status, "open")\n'
-            "        typed_null = same_value(count + None, owner_id)\n"
-        )
-    )
-    table = _table(result)
-    types = tuple(
-        result.model.expression_value_types[expression]
-        for expression in (
-            *(item.expression for item in table.select_items),
-            _where_expression(result),
-        )
+    source = (
+        _SAME_VALUE_SOURCE + "table projected:\n"
+        "    from items\n"
+        "    where same_value(owner_id, count)\n"
+        "    select:\n"
+        "        both_values = same_value(count, id)\n"
+        "        left_null = same_value(owner_id, count)\n"
+        "        right_null = same_value(count, owner_id)\n"
+        "        both_null = same_value(owner_id, owner_id)\n"
+        "        numbers = same_value(amount, ratio)\n"
+        '        texts = same_value(code, "x")\n'
+        '        day = same_value(opened_on, "2024-01-02")\n'
+        '        label = same_value(status, "open")\n'
+        "        typed_null = same_value(count + None, owner_id)\n"
     )
 
-    assert result.diagnostics == ()
-    assert {
-        (value_type.resolved_type.name, value_type.nullability) for value_type in types
-    } == {("Bool", EffectiveNullability.NON_NULL)}
+    assert check(source).diagnostics == ()
+    assert set(_types(source)) == {("Bool", "non_null")}
 
 
 def test_same_value_in_join_on_matches_no_key() -> None:
     # NULL-safe equality may match many rows of a unique key that admits NULL,
     # so it is no key match and an aggregate over the JOIN is refused.
-    def check(predicate: str) -> list[tuple[str, int]]:
-        result = analyze(
-            _parse(
-                _SAME_VALUE_SOURCE + "query joined:\n"
-                "    from items\n"
-                "    let tag = tags\n"
-                f"    left join tag on {predicate}\n"
-                "    group by items.id\n"
-                "    select:\n"
-                "        id = items.id\n"
-                "        total = sum(items.count)\n"
-            )
+    def joined(predicate: str) -> list[tuple[str, int]]:
+        result = check(
+            _SAME_VALUE_SOURCE + "query joined:\n"
+            "    from items\n"
+            "    let tag = tags\n"
+            f"    left join tag on {predicate}\n"
+            "    group by items.id\n"
+            "    select:\n"
+            "        id = items.id\n"
+            "        total = sum(items.count)\n"
         )
         return [(item.code, item.location.line) for item in result.diagnostics]
 
-    assert check("tag.id == items.owner_id") == []
-    assert check("same_value(tag.id, items.owner_id)") == [("PIE-S2381", 27)]
+    assert joined("tag.id == items.owner_id") == []
+    assert joined("same_value(tag.id, items.owner_id)") == [("PIE-S2381", 27)]
 
 
 def test_same_value_in_where_does_not_reject_unmatched_left_join_rows() -> None:
     # `same_value(tag.item_id, items.owner_id)` is True for an unmatched row
     # whose `owner_id` is None, so WHERE keeps it, as `==` would not.
     def warnings(predicate: str) -> list[str]:
-        result = analyze(
-            _parse(
-                _SAME_VALUE_SOURCE + "query joined:\n"
-                "    from items\n"
-                "    let tag = tags\n"
-                "    left join tag on tag.item_id == items.id\n"
-                f"    where {predicate}\n"
-                "    select:\n"
-                "        id = items.id\n"
-            )
+        result = check(
+            _SAME_VALUE_SOURCE + "query joined:\n"
+            "    from items\n"
+            "    let tag = tags\n"
+            "    left join tag on tag.item_id == items.id\n"
+            f"    where {predicate}\n"
+            "    select:\n"
+            "        id = items.id\n"
         )
         return [item.code for item in result.diagnostics]
 
@@ -1101,15 +953,13 @@ def test_same_value_in_where_does_not_reject_unmatched_left_join_rows() -> None:
 def test_same_value_refuses_none_and_operands_that_do_not_compare(
     call: str, message: str
 ) -> None:
-    result = analyze(
-        _parse(
-            _SAME_VALUE_SOURCE + "table projected:\n"
-            "    from items\n"
-            "    let nothing = None\n"
-            "    select:\n"
-            f"        value = {call}\n",
-            path="main.pietto",
-        )
+    result = check(
+        _SAME_VALUE_SOURCE + "table projected:\n"
+        "    from items\n"
+        "    let nothing = None\n"
+        "    select:\n"
+        f"        value = {call}\n",
+        "main.pietto",
     )
 
     assert [
@@ -1119,29 +969,25 @@ def test_same_value_refuses_none_and_operands_that_do_not_compare(
     # Operands that `same_value` refuses for their types, `==` refuses too.
     if "comparable" in message:
         operands = call.removeprefix("same_value(").removesuffix(")")
-        compared = analyze(
-            _parse(
-                _SAME_VALUE_SOURCE
-                + "table projected:\n"
-                "    from items\n"
-                "    select:\n"
-                "        value = {} == {}\n".format(*operands.split(", "))
-            )
+        compared = check(
+            _SAME_VALUE_SOURCE
+            + "table projected:\n"
+            "    from items\n"
+            "    select:\n"
+            "        value = {} == {}\n".format(*operands.split(", "))
         )
         assert [item.code for item in compared.diagnostics] == ["PIE-S2105"]
 
 
 def test_same_value_refuses_none_reaching_it_through_a_def_argument() -> None:
-    result = analyze(
-        _parse(
-            _SAME_VALUE_SOURCE + "def eqs(x: Int | None, y: Int | None) -> Bool:\n"
-            "    return same_value(x, y)\n"
-            "table projected:\n"
-            "    from items\n"
-            "    select:\n"
-            "        value = eqs(None, count)\n",
-            path="main.pietto",
-        )
+    result = check(
+        _SAME_VALUE_SOURCE + "def eqs(x: Int | None, y: Int | None) -> Bool:\n"
+        "    return same_value(x, y)\n"
+        "table projected:\n"
+        "    from items\n"
+        "    select:\n"
+        "        value = eqs(None, count)\n",
+        "main.pietto",
     )
 
     assert [(item.code, item.message) for item in result.diagnostics] == [
@@ -1169,37 +1015,21 @@ _CONCAT_SOURCE = (
 
 
 def test_concat_joins_text_and_is_null_when_any_argument_is() -> None:
-    result = analyze(
-        _parse(
-            _CONCAT_SOURCE + '        pair = concat(code, "-")\n'
-            "        triple = concat(code, note, tag)\n"
-            "        nulled = concat(code, None)\n"
-            '        framed = concat("[", tag, "]")\n'
-        )
-    )
-    table = _table(result)
-    types = tuple(
-        result.model.expression_value_types[item.expression]
-        for item in table.select_items
+    source = (
+        _CONCAT_SOURCE + '        pair = concat(code, "-")\n'
+        "        triple = concat(code, note, tag)\n"
+        "        nulled = concat(code, None)\n"
+        '        framed = concat("[", tag, "]")\n'
     )
 
-    assert result.diagnostics == ()
-    assert {value_type.resolved_type.name for value_type in types} == {"Text"}
-    assert tuple(value_type.nullability for value_type in types) == (
-        EffectiveNullability.NON_NULL,
-        EffectiveNullability.NULLABLE,
-        EffectiveNullability.NULLABLE,
-        EffectiveNullability.NON_NULL,
-    )
     # A None argument is read as a Text, as for the other Text builtins.
-    null_argument = table.select_items[2].expression
-    assert isinstance(null_argument, CallExpr)
-    assert (
-        result.model.expression_value_types[
-            null_argument.arguments[1]
-        ].resolved_type.name
-        == "Text"
-    )
+    assert check(source).diagnostics == ()
+    assert _types(source) == [
+        ("Text", "non_null"),
+        ("Text", "nullable"),
+        ("Text", "nullable"),
+        ("Text", "non_null"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1233,7 +1063,7 @@ def test_concat_joins_text_and_is_null_when_any_argument_is() -> None:
 def test_concat_refuses_one_argument_and_a_non_text_argument(
     call: str, message: str
 ) -> None:
-    result = analyze(_parse(_CONCAT_SOURCE + f"        value = {call}\n"))
+    result = check(_CONCAT_SOURCE + f"        value = {call}\n")
 
     assert [(d.code, d.message) for d in result.diagnostics] == [("PIE-S2104", message)]
 
@@ -1255,34 +1085,26 @@ _PAD_SOURCE = (
 
 
 def test_lpad_and_add_months_keep_their_types_and_none() -> None:
-    result = analyze(
-        _parse(
-            _PAD_SOURCE + '        padded = lpad(code, 5, "0")\n'
-            '        tagged = lpad(tag, qty, " ")\n'
-            '        noted = lpad(note, 3, "雪")\n'
-            '        nulled = lpad(None, 3, "x")\n'
-            "        later = add_months(due, 1)\n"
-            "        stamped = add_months(date_of(at), qty)\n"
-            "        unset = add_months(None, 1)\n"
-        )
-    )
-    types = tuple(
-        result.model.expression_value_types[item.expression]
-        for item in _table(result).select_items
+    source = (
+        _PAD_SOURCE + '        padded = lpad(code, 5, "0")\n'
+        '        tagged = lpad(tag, qty, " ")\n'
+        '        noted = lpad(note, 3, "雪")\n'
+        '        nulled = lpad(None, 3, "x")\n'
+        "        later = add_months(due, 1)\n"
+        "        stamped = add_months(date_of(at), qty)\n"
+        "        unset = add_months(None, 1)\n"
     )
 
-    assert result.diagnostics == ()
-    assert tuple(
-        (value_type.resolved_type.name, value_type.nullability) for value_type in types
-    ) == (
-        ("Text", EffectiveNullability.NON_NULL),
-        ("Text", EffectiveNullability.NON_NULL),
-        ("Text", EffectiveNullability.NULLABLE),
-        ("Text", EffectiveNullability.NULLABLE),
-        ("Date", EffectiveNullability.NULLABLE),
-        ("Date", EffectiveNullability.NON_NULL),
-        ("Date", EffectiveNullability.NULLABLE),
-    )
+    assert check(source).diagnostics == ()
+    assert _types(source) == [
+        ("Text", "non_null"),
+        ("Text", "non_null"),
+        ("Text", "nullable"),
+        ("Text", "nullable"),
+        ("Date", "nullable"),
+        ("Date", "non_null"),
+        ("Date", "nullable"),
+    ]
 
 
 _FILL = 'fill must be a one-character Text literal, such as "0"'
@@ -1334,7 +1156,7 @@ _RJUST = (
 def test_lpad_and_add_months_refuse_their_variants(
     call: str, code: str, message: str
 ) -> None:
-    result = analyze(_parse(_PAD_SOURCE + f"        value = {call}\n"))
+    result = check(_PAD_SOURCE + f"        value = {call}\n")
 
     assert [(d.code, d.message) for d in result.diagnostics] == [(code, message)]
 
@@ -1355,14 +1177,12 @@ def test_lpad_and_add_months_refuse_their_variants(
 def test_concat_is_text_in_a_condition_over_a_row_of_unknown_type(
     body: str, expected: tuple[str, str]
 ) -> None:
-    result = analyze(
-        _parse(
-            'source items = postgres.table("items")\nquery q:\n    from items\n' + body
-        )
+    result = check(
+        'source items = postgres.table("items")\nquery q:\n    from items\n' + body
     )
 
     assert [
-        (d.code, d.message) for d in result.diagnostics if d.severity is Severity.ERROR
+        (d.code, d.message) for d in result.diagnostics if d.severity == "error"
     ] == [expected]
 
 
@@ -1387,41 +1207,35 @@ _EXTREMA_SOURCE = (
 def test_max_and_min_of_two_values_keep_their_type_and_are_none_when_either_is() -> (
     None
 ):
-    result = analyze(
-        _parse(
-            _EXTREMA_SOURCE + "    select:\n"
-            "        hi = max(a, b)\n"
-            "        lo = min(a, 3)\n"
-            "        tie = max(a, a)\n"
-            "        word = min(t, u)\n"
-            "        ratio = max(x, 1.5)\n"
-            "        day = min(d, d)\n"
-            "        nested = max(a, min(b, 3))\n"
-            "        late = max(ts, ts2)\n"
-            "        key = min(uu, uu)\n"
-            "        both = max(flag, flag)\n"
-            # 766 expression nodes, within the bound of 1000.
-            "        five = max(a, max(a, max(a, max(a, a))))\n"
-        )
+    source = (
+        _EXTREMA_SOURCE + "    select:\n"
+        "        hi = max(a, b)\n"
+        "        lo = min(a, 3)\n"
+        "        tie = max(a, a)\n"
+        "        word = min(t, u)\n"
+        "        ratio = max(x, 1.5)\n"
+        "        day = min(d, d)\n"
+        "        nested = max(a, min(b, 3))\n"
+        "        late = max(ts, ts2)\n"
+        "        key = min(uu, uu)\n"
+        "        both = max(flag, flag)\n"
+        # 766 expression nodes, within the bound of 1000.
+        "        five = max(a, max(a, max(a, max(a, a))))\n"
     )
-    types = [
-        result.model.expression_value_types[item.expression]
-        for item in _table(result).select_items
-    ]
 
-    assert result.diagnostics == ()
-    assert [(item.resolved_type.name, item.nullability) for item in types] == [
-        ("Int", EffectiveNullability.NULLABLE),
-        ("Int", EffectiveNullability.NON_NULL),
-        ("Int", EffectiveNullability.NON_NULL),
-        ("Text", EffectiveNullability.NULLABLE),
-        ("Float", EffectiveNullability.NON_NULL),
-        ("Date", EffectiveNullability.NON_NULL),
-        ("Int", EffectiveNullability.NULLABLE),
-        ("Timestamp", EffectiveNullability.NULLABLE),
-        ("UUID", EffectiveNullability.NON_NULL),
-        ("Bool", EffectiveNullability.NON_NULL),
-        ("Int", EffectiveNullability.NON_NULL),
+    assert check(source).diagnostics == ()
+    assert _types(source) == [
+        ("Int", "nullable"),
+        ("Int", "non_null"),
+        ("Int", "non_null"),
+        ("Text", "nullable"),
+        ("Float", "non_null"),
+        ("Date", "non_null"),
+        ("Int", "nullable"),
+        ("Timestamp", "nullable"),
+        ("UUID", "non_null"),
+        ("Bool", "non_null"),
+        ("Int", "non_null"),
     ]
 
 
@@ -1473,15 +1287,13 @@ _NEST = (
 def test_max_and_min_refuse_none_values_that_do_not_compare_and_more_arguments(
     lets: str, call: str, expected: tuple[str, str, int]
 ) -> None:
-    result = analyze(
-        _parse(_EXTREMA_SOURCE + lets + f"    select:\n        value = {call}\n")
-    )
+    result = check(_EXTREMA_SOURCE + lets + f"    select:\n        value = {call}\n")
     code, message, column = expected
 
     assert [
         (d.code, d.message, d.location.line, d.location.column)
         for d in result.diagnostics
-        if d.severity is Severity.ERROR
+        if d.severity == "error"
     ] == [(code, message, 16 + bool(lets), column)]
 
 
@@ -1526,21 +1338,19 @@ def test_max_and_min_refuse_none_values_that_do_not_compare_and_more_arguments(
 def test_a_none_that_reaches_max_or_min_through_a_def_is_reported_at_the_def_call(
     body: str, call: str, expected: tuple[str, str, int]
 ) -> None:
-    result = analyze(
-        _parse(
-            "def bigger(x: Int, y: Int | None) -> Int | None: return "
-            + body
-            + "\n"
-            + _EXTREMA_SOURCE
-            + f"    select:\n        value = {call}\n"
-        )
+    result = check(
+        "def bigger(x: Int, y: Int | None) -> Int | None: return "
+        + body
+        + "\n"
+        + _EXTREMA_SOURCE
+        + f"    select:\n        value = {call}\n"
     )
     code, message, column = expected
 
     assert [
         (d.code, d.message, d.location.line, d.location.column)
         for d in result.diagnostics
-        if d.severity is Severity.ERROR
+        if d.severity == "error"
     ] == [(code, message, 17, column)]
 
 
@@ -1549,19 +1359,15 @@ def test_a_same_file_callable_named_max_or_min_keeps_the_meaning_it_had() -> Non
     `max` call to the aggregate's arity check, as before; a `def` of the name
     is refused as before."""
 
-    shadowed = analyze(
-        _parse(
-            "constraint max(value: Int, other: Int) -> Bool: return value > other\n"
-            + _EXTREMA_SOURCE
-            + "    select:\n        value = max(a, a)\n"
-        )
+    shadowed = check(
+        "constraint max(value: Int, other: Int) -> Bool: return value > other\n"
+        + _EXTREMA_SOURCE
+        + "    select:\n        value = max(a, a)\n"
     )
-    defined = analyze(
-        _parse(
-            "def min(x: Int, y: Int) -> Int: return x if x < y else y\n"
-            + _EXTREMA_SOURCE
-            + "    select:\n        value = min(a, a)\n"
-        )
+    defined = check(
+        "def min(x: Int, y: Int) -> Int: return x if x < y else y\n"
+        + _EXTREMA_SOURCE
+        + "    select:\n        value = min(a, a)\n"
     )
 
     assert [(d.code, d.message) for d in shadowed.diagnostics] == [
@@ -1577,36 +1383,28 @@ def test_a_same_file_callable_named_max_or_min_keeps_the_meaning_it_had() -> Non
 
 def test_abs_keeps_its_argument_type_and_nullability() -> None:
     # A null argument is read as a Decimal.
-    result = analyze(
-        _parse(
-            "type Age = Int\n"
-            "shape User:\n"
-            "    count: Int\n"
-            "    score: Float | None\n"
-            "    age: Age\n"
-            "    amount: Decimal | None\n"
-            "    name: Text\n"
-            'source users: User = postgres.table("users")\n'
-            "table projected:\n"
-            "    from users\n"
-            "    where abs(count)\n"
-            "    select:\n"
-            "        a = abs(count)\n"
-            "        b = abs(score)\n"
-            "        c = abs(age)\n"
-            "        d = abs(-1.5)\n"
-            "        e = abs(amount)\n"
-            "        f = abs(None)\n"
-            "        g = abs(name)\n"
-        )
+    shapes = (
+        "type Age = Int\n"
+        "shape User:\n"
+        "    count: Int\n"
+        "    score: Float | None\n"
+        "    age: Age\n"
+        "    amount: Decimal | None\n"
+        "    name: Text\n"
+        'source users: User = postgres.table("users")\n'
+        "table projected:\n"
+        "    from users\n"
     )
-    table = _table(result)
-    types = tuple(
-        result.model.expression_value_types[item.expression]
-        for item in table.select_items
+    items = (
+        "    select:\n"
+        "        a = abs(count)\n"
+        "        b = abs(score)\n"
+        "        c = abs(age)\n"
+        "        d = abs(-1.5)\n"
+        "        e = abs(amount)\n"
+        "        f = abs(None)\n"
     )
-
-    assert [(t.resolved_type.name, t.nullability.value) for t in types[:6]] == [
+    assert _types(shapes + items) == [
         ("Int", "non_null"),
         ("Float", "nullable"),
         ("Int", "non_null"),
@@ -1614,7 +1412,9 @@ def test_abs_keeps_its_argument_type_and_nullability() -> None:
         ("Decimal", "nullable"),
         ("Decimal", "nullable"),
     ]
-    assert types[6].kind is ValueTypeKind.UNKNOWN
+    result = check(
+        shapes + "    where abs(count)\n" + items + "        g = abs(name)\n"
+    )
     assert [
         (d.code, d.message, d.location.line, d.location.column)
         for d in result.diagnostics
@@ -1631,25 +1431,15 @@ def test_abs_keeps_its_argument_type_and_nullability() -> None:
 
     # No signature fixes its type beside an argument of unknown type, such as
     # a field of a source without a shape; as a condition it is a number.
-    result = analyze(
-        _parse(
-            'source items = postgres.table("items")\n'
-            "table projected:\n"
-            "    from items\n"
-            "    where abs(t)\n"
-            "    select:\n"
-            "        a = abs(t) * 2\n"
-            "        b = abs(t) in (1.5, 2.5)\n"
-        )
+    result = check(
+        'source items = postgres.table("items")\n'
+        "table projected:\n"
+        "    from items\n"
+        "    where abs(t)\n"
+        "    select:\n"
+        "        a = abs(t) * 2\n"
+        "        b = abs(t) in (1.5, 2.5)\n"
     )
-    product, membership = (item.expression for item in _table(result).select_items)
-    assert isinstance(product, BinaryExpr)
-    assert isinstance(membership, MembershipExpr)
-
-    assert [
-        result.model.expression_value_types[call].kind
-        for call in (product.left, membership.value)
-    ] == [ValueTypeKind.UNKNOWN, ValueTypeKind.UNKNOWN]
     assert [
         (d.code, d.message, d.location.line, d.location.column)
         for d in result.diagnostics
@@ -1664,55 +1454,9 @@ def test_abs_keeps_its_argument_type_and_nullability() -> None:
     ]
 
 
-def test_function_semantic_results_do_not_expose_antlr_nodes() -> None:
-    result = analyze(
-        _parse(
-            SOURCE + "table projected:\n"
-            "    from users\n"
-            "    select:\n"
-            "        value = lower(trim(email))\n"
-        )
-    )
-
-    _assert_no_antlr_nodes(result)
-
-
-def _parse(source: str, *, path: str | None = None) -> Script:
-    result = parse_source(source, path=path)
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _table(result: SemanticResult) -> TableDef:
-    definition = result.model.relation_symbols["projected"]
-    assert isinstance(definition, TableDef)
-    return definition
-
-
-def _where_expression(result: SemanticResult) -> Expression:
-    table = _table(result)
-    assert table.where_clause is not None
-    return table.where_clause.expression
-
-
-def _call(result: SemanticResult) -> CallExpr:
-    expression = _table(result).select_items[0].expression
-    assert isinstance(expression, CallExpr)
-    return expression
-
-
-def _assert_no_antlr_nodes(value: object) -> None:
-    assert not isinstance(value, ParserRuleContext)
-    assert not isinstance(value, Token)
-    assert not type(value).__module__.startswith("pietto.generated")
-    if is_dataclass(value):
-        for field in fields(value):
-            _assert_no_antlr_nodes(getattr(value, field.name))
-    elif isinstance(value, Mapping):
-        for key, item in value.items():
-            _assert_no_antlr_nodes(key)
-            _assert_no_antlr_nodes(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _assert_no_antlr_nodes(item)
+def _types(source: str) -> list[tuple[str, str]]:
+    """The select items' (type, nullability) of relation `projected`, from `explain`."""
+    return [
+        (item.type.name, item.type.nullability)
+        for item in projections(source)["projected"].values()
+    ]

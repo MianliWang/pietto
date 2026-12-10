@@ -32,19 +32,24 @@ from _pietto_project_join import (
 )
 from _pietto_project_single_match import _asymmetric_source, _limited_source, _request
 from _pietto_cli_python_route import python_route
+from _pietto_project_check import _check
 
 
 def test_default_authored_compilation_has_no_implicit_single_match(
-    tmp_path: Path,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    completed = _completed(
-        tmp_path,
-        BASE + "query result:\n    from lhs\n    let r = rhs\n"
-        "    where any(True for r in r)\n    select:\n        id = lhs.id\n",
+    # An authored `any(...)` asks for no single match: no PIE-S2337 warning.
+    assert (
+        _check(
+            tmp_path,
+            capsys,
+            {
+                "main.pietto": BASE + "query result:\n    from lhs\n    let r = rhs\n"
+                "    where any(True for r in r)\n    select:\n        id = lhs.id\n"
+            },
+        )
+        == []
     )
-    assert completed.ok and not completed.diagnostics
-    assert completed.single_matches.requests == ()
-    assert completed.single_matches.obligations == ()
 
 
 @pytest.mark.parametrize("kind", ("inner", "left", "right", "full"))

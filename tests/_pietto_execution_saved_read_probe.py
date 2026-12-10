@@ -10,13 +10,15 @@ checked Arrow replay runs only in the Arrow-only replay profile.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import json
 import os
 import sys
 
 import _pietto_execution_capture_probe as s12
-from pietto._project.project_job_replay import Delivery, SavedScopeEnd
+
+if TYPE_CHECKING:  # importing this module stays collectable on an install without them
+    from pietto._project.project_job_replay import Delivery, SavedScopeEnd
 
 ROOT = Path(__file__).resolve().parents[1]
 # -I children start without tests/ on sys.path; the store verifier is a test helper.
@@ -116,6 +118,8 @@ def arrow_free(monkeypatch=None):
 
 def issue(replay, rows) -> Delivery:
     """The next item, which must be an issued delivery."""
+    from pietto._project.project_job_replay import Delivery
+
     item = replay.next(rows, operation=op())
     assert isinstance(item, Delivery)
     return item
@@ -123,6 +127,8 @@ def issue(replay, rows) -> Delivery:
 
 def end(replay, rows=1) -> SavedScopeEnd:
     """The next item, which must be the saved-scope end."""
+    from pietto._project.project_job_replay import SavedScopeEnd
+
     item = replay.next(rows, operation=op())
     assert isinstance(item, SavedScopeEnd)
     return item
@@ -130,6 +136,8 @@ def end(replay, rows=1) -> SavedScopeEnd:
 
 def drain(replay, rows) -> tuple[list[tuple[int, int]], SavedScopeEnd]:
     """Issue and acknowledge until the saved scope ends; returns extents and end."""
+    from pietto._project.project_job_replay import SavedScopeEnd
+
     extents = []
     while True:
         item = replay.next(rows, operation=op())

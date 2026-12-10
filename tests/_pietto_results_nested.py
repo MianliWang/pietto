@@ -216,6 +216,36 @@ def collected(
     from pietto._project.project_scalar_meaning import acquire_scalar_meaning
     from pietto._project.project_sql_emission import emit_project_sql
 
+    text, contract = collected_input(
+        p,
+        children,
+        alone=alone,
+        closed=closed,
+        ordered=ordered,
+        where=where,
+        kid_where=kid_where,
+    )
+    checked = p.build_neutral(directory, {"main.pietto": text})
+    outcome = emit_project_sql(
+        checked, contract, scalar_meaning=acquire_scalar_meaning(checked)
+    )
+    assert outcome.status == "VERIFIED" and outcome.artifact is not None
+    return prepare_output(outcome.artifact)
+
+
+def collected_input(
+    p,
+    children=IBT,
+    *,
+    alone=False,
+    closed=False,
+    ordered=False,
+    where=None,
+    kid_where=None,
+):
+    """`collected`'s module text and emission contract bytes, built without
+    the product: the contract bytes are the Collect request's accepted bytes."""
+
     def leaf(key):
         if key.startswith("Decimal(") and key.endswith(")"):
             precision, scale = (int(value.strip()) for value in key[8:-1].split(","))
@@ -266,7 +296,6 @@ def collected(
         + "        c = collect members\n"
         + ("    order by:\n        rows.id desc\n    limit 4\n" if ordered else "")
     )
-    checked = p.build_neutral(directory, {"main.pietto": text})
     document = json.loads(p.emission_input("postgres"))
     rows = document["sources"][0]
     rows["fields"] = rows["fields"][:1]
@@ -301,13 +330,7 @@ def collected(
     document["environment"].append(
         {"key": "identifier_case", "scope": "statement", "value": "quoted_exact"}
     )
-    outcome = emit_project_sql(
-        checked,
-        json.dumps(document).encode(),
-        scalar_meaning=acquire_scalar_meaning(checked),
-    )
-    assert outcome.status == "VERIFIED" and outcome.artifact is not None
-    return prepare_output(outcome.artifact)
+    return text, json.dumps(document).encode()
 
 
 def metadata(output):

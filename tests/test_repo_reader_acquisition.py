@@ -25,10 +25,8 @@ MIGRATED_OWNER_PATHS = tuple(
         "tests/test_semantic_aggregate_signature_algebra_facts.py",
         "tests/test_semantic_expression_stage_clause_capability_facts.py",
         "tests/test_semantic_fail_closed_capability_lookup.py",
-        "tests/test_semantic_logical_type_literal_parameter_nullability_inventory.py",
         "tests/test_semantic_capability_fact_parity.py",
         "tests/test_semantic_capability_facts.py",
-        "tests/test_semantic_scalar_function_operator_signature_facts.py",
     )
 )
 

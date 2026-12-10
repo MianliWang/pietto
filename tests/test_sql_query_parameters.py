@@ -18,204 +18,20 @@ import os
 import re
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import pytest
 
-import _pietto_sql_emission as probe
-from _pietto_sql_query_parameters import parameterized_case as _case
 from _pietto_sql_query_parameters import (
     typed_case,
 )
 from pietto import _batch_output as batch_output
 from pietto import cli
 from pietto._project import project_sql_emission_cli as emission_cli
-from pietto._project import project_sql_emission_rows as rows
-from pietto._project.project_sql_emission_verification import (
-    verify_project_sql_emission,
-)
-from pietto._project.project_sql_plan import ProjectSQLPlan
-from pietto._project.project_sql_plan_expressions import ProjectSQLParameterRead
-from pietto._project.project_sql_plan_verification import (
-    ProjectSQLPlanVerificationIssue,
-    verify_project_sql_plan,
-)
 from pietto.compiler import compile_all_sql, compile_sql
 from _pietto_cli_python_route import python_route
-
-
-REUSE = """query result(low: Int, flag2: Bool | None):
-    from rows
-    let next = low + 1
-    where id > low and id != 7 and id >= low and flag2 is None
-    select:
-        display_text = text
-        again = low
-"""
-
-
-def test_verifiers_reject_a_forged_parameter_image(tmp_path: Path) -> None:
-    checked, outcome = _case(tmp_path, "postgres", REUSE, "preserve_literals")
-    artifact = outcome.artifact
-    assert artifact is not None
-    assert verify_project_sql_emission(artifact, artifact.request).verified
-    reordered = replace(artifact, parameter_uses=artifact.parameter_uses[::-1])
-    assert not verify_project_sql_emission(reordered, reordered.request).verified
-
-    plan = checked.plan
-    assert type(plan) is ProjectSQLPlan
-    object.__setattr__(plan, "parameters", plan.parameters[::-1])
-    again = verify_project_sql_plan(
-        plan,
-        checked.completed,
-        checked.analysis_bundle,
-        checked.selected_owner,
-        literal_policy=checked.literal_policy,
-    )
-    assert again.issues == (ProjectSQLPlanVerificationIssue.QUERY_PARAMETERS,)
-
-
-WINDOWS = """query result(k: Int, d: Int, v: Int):
-    from rows
-    select:
-        id
-        a = lag(id, k, d) window(order by id)
-        b = ntile(k) window(order by id)
-        c = nth_value(id, k) window(order by id rows between unbounded preceding and unbounded following)
-        e = lag(v) window(order by id)
-"""
-
-
-# The counts of WINDOWS rendered as value placeholders: consistent bytes.
-FORGED_COUNT = {
-    "postgres": 'LAG("s0"."order.id", CAST($1 AS pg_catalog.int8), CAST($2',
-    "mysql": "LAG(`s0`.`order.id`, CAST(? AS SIGNED), CAST(? AS SIGNED))",
-}
-
-
-@pytest.mark.parametrize("target", ("postgres", "mysql"))
-def test_verifiers_reject_forged_window_parameters(
-    tmp_path: Path, target: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import _pietto_sql_emission_portable as portable
-    from pietto._project import project_sql_emission_windows as windowing
-    from pietto._project.project_sql_emission_ast import SQLRowQuery, row_value_roots
-    from pietto._project.project_sql_emission_rendering import render_row_sql
-
-    checked, outcome = _case(tmp_path, target, WINDOWS, "preserve_literals")
-    artifact = outcome.artifact
-    assert artifact is not None
-    query = artifact.ast
-    assert type(query) is SQLRowQuery
-    # The closed observation schema has no parameter read; export refuses it.
-    observed = portable.export_emission_observation(artifact, artifact.request)
-    assert observed.status is portable.ObservationStatus.OUTSIDE_SCHEMA
-
-    def refused(owner: Any, name: str, value: Any) -> bool:
-        original = getattr(owner, name)
-        object.__setattr__(owner, name, value)
-        try:
-            return not verify_project_sql_emission(artifact, artifact.request).verified
-        finally:
-            object.__setattr__(owner, name, original)
-
-    # MySQL refuses CAST(? AS SIGNED) as a LAG or NTILE count, and PostgreSQL's
-    # count is int4: the verifier re-derives the count tokens on its own.
-    assert not refused(artifact, "rendered", render_row_sql(query))
-    with monkeypatch.context() as patch:
-        patch.setattr(windowing, "COUNT_ROLES", frozenset())
-        forged = render_row_sql(query)
-    assert FORGED_COUNT[target] in forged.sql.decode()
-    assert refused(artifact, "rendered", forged)
-
-    # Each parameter leaf claiming another valid-looking realization.
-    leaves = {
-        root.role: root.parameter
-        for root in row_value_roots(query)
-        if type(root) is windowing.WindowArgument and root.parameter is not None
-    }
-    offset, value = leaves["offset"].realization, leaves["value"].realization
-    for leaf, realization in (
-        (leaves["offset"], replace(offset, domain=dict(offset.domain, min="-1"))),
-        (leaves["default"], leaves["bucket"].realization),
-        (
-            leaves["value"],
-            replace(
-                value,
-                domain=dict(value.domain, min="0", max="100"),
-                proven_int_range=(0, 100),
-            ),
-        ),
-    ):
-        assert refused(leaf, "realization", realization)
-    assert verify_project_sql_emission(artifact, artifact.request).verified
-
-    # A lost plan read, and a read naming another non-null `Int` parameter.
-    plan = checked.plan
-    assert type(plan) is ProjectSQLPlan
-    roles = {a.role.value: a for a in plan.window_arguments if a.parameter is not None}
-    for argument, parameter in (
-        (roles["default"], None),
-        (roles["offset"], plan.parameters[1]),
-    ):
-        original = argument.parameter
-        object.__setattr__(argument, "parameter", parameter)
-        again = verify_project_sql_plan(
-            plan,
-            checked.completed,
-            checked.analysis_bundle,
-            checked.selected_owner,
-            literal_policy=checked.literal_policy,
-        )
-        object.__setattr__(argument, "parameter", original)
-        assert again.issues == (ProjectSQLPlanVerificationIssue.QUERY_PARAMETERS,)
-
-
-def _let_case(directory: Path, target: str, limit: int | None = None) -> Any:
-    item = probe.fixture(target, "Q_query_parameters", "let_bind")
-    contract = json.loads(item["contract"])
-    if limit is not None:
-        contract["environment"].append(
-            {
-                "key": "resource_limits",
-                "scope": "statement",
-                "value": {"parameters": limit},
-            }
-        )
-    return probe.build_case(
-        directory, item["source"], probe.encoded(contract).decode(), item["policy"]
-    )
-
-
-def test_the_plan_verifier_rederives_a_read_inside_a_let(tmp_path: Path) -> None:
-    checked, outcome = _let_case(tmp_path, "postgres")
-    artifact = outcome.artifact
-    assert artifact is not None
-    # The emission verifier re-reads every stage's occurrence order.
-    swapped = replace(artifact, parameter_uses=artifact.parameter_uses[::-1])
-    assert not verify_project_sql_emission(swapped, swapped.request).verified
-    plan = checked.plan
-    assert type(plan) is ProjectSQLPlan
-    selected = checked.selected_owner
-    (read,) = [
-        e
-        for e in plan.expressions
-        if type(e) is ProjectSQLParameterRead
-        and e.site.owner is not selected
-        and e.parameter.ordinal == 1
-    ]
-    # A well-formed swap to the other header entry of the same query.
-    object.__setattr__(read, "parameter", plan.parameters[0])
-    again = verify_project_sql_plan(
-        plan,
-        checked.completed,
-        checked.analysis_bundle,
-        selected,
-        literal_policy=checked.literal_policy,
-    )
-    assert not again.verified
 
 
 class _Run(NamedTuple):
@@ -447,9 +263,14 @@ class _Emits:
     output path; what the chain gets there as 0.2.1 emitted it, and what it
     gets (``_refusal``); how many Date declarations it has and whether it
     reads an upstream query; a step on each project before the runs (its
-    root, its output path and the test's monkeypatch); and whether the batch
-    limit is set midway between the sizes of the chain's batch and the batch
-    as 0.2.1 emitted it."""
+    root, its output path and the test's monkeypatch); the size of the batch
+    as 0.2.1 emitted it, where the batch limit is set midway between it and
+    the size of the chain's batch; and the head of each other item's text
+    rendering that 0.2.1 wrote on standard output after the chain's.
+
+    What 0.2.1 emitted is recorded: the chain run with the law of the typed
+    cells forced (``mysql_typed_cells`` true, so that no Date declaration is
+    refused) on the pure 0.2.3 release under CPython 3.13."""
 
     run: Callable[[Path, Path], _Run]
     control: tuple[int, str | None]
@@ -457,7 +278,8 @@ class _Emits:
     declarations: int = 1
     upstream: bool = True
     prepare: Callable[[Path, Path, pytest.MonkeyPatch], object] | None = None
-    limit: bool = False
+    limit: int | None = None
+    others: tuple[bytes, ...] = ()
 
 
 _STDOUT = "standard output could not be written"
@@ -523,17 +345,17 @@ _ONCE_A_QUERY_EMITS: dict[str, _Emits] = {
         ),
         prepare=_unnamed_module,
     ),
-    "batch_limit_fits": _Emits(_batch_of, (2, _LIMIT), limit=True),
+    "batch_limit_fits": _Emits(_batch_of, (2, _LIMIT), limit=54777),
     "batch_limit_declarations": _Emits(
         _batch_of,
         (0, None),
         typed=(2, _LIMIT),
         declarations=64,
         upstream=False,
-        limit=True,
+        limit=21102,
     ),
     "batch_limit_refused": _Emits(
-        _batch_of, (1, None), typed=(2, _LIMIT), prepare=_unreviewed, limit=True
+        _batch_of, (1, None), typed=(2, _LIMIT), prepare=_unreviewed, limit=1002
     ),
     "output_path": _Emits(
         lambda root, _: _emitted_by(root, f"--output={root / 'contract.json'}"),
@@ -630,7 +452,9 @@ _ONCE_A_QUERY_EMITS: dict[str, _Emits] = {
         prepare=_directory,
     ),
     "batch_text_beside": _Emits(
-        lambda root, _: _emitted_by(root, "--all", "--format=text"), (0, None)
+        lambda root, _: _emitted_by(root, "--all", "--format=text"),
+        (0, None),
+        others=(b"pietto.sql-emission.v1 VERIFIED",),
     ),
     "batch_text_beside_stdout_full": _Emits(
         lambda root, output: _printed_by(
@@ -686,29 +510,12 @@ def test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query(
     for name, where in (
         ("typed", ""),
         ("where", "    where id > 1\n"),
-        ("control", ""),
     ):
         body = f"query result({header}):\n{read}{where}    select:\n        id\n"
         typed_case(tmp_path / name, "mysql", body + upstream)
         roots[name] = tmp_path / name / "mysql"
         outputs[name] = tmp_path / f"{name}-output" / "artifact"
         outputs[name].parent.mkdir()
-
-    def run(name: str, call: Callable[[Path, Path], Any]) -> Any:
-        if name != "control":
-            return call(roots[name], outputs[name])
-        # The chain as 0.2.1 emitted it: the law of the typed cells forced, so
-        # that no Date declaration is refused.
-        with monkeypatch.context() as patch:
-            patch.setattr(rows, "mysql_typed_cells", lambda plan: True)
-            return call(roots[name], outputs[name])
-
-    def size(root: Path, _: Path) -> int:
-        return len(
-            compile_all_sql(
-                root, dialect="mysql", emission_contract="contract.json"
-            ).document
-        )
 
     def listed(name: str) -> list[str]:
         return sorted(os.listdir(outputs[name].parent))
@@ -717,12 +524,13 @@ def test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query(
         for name in roots:
             if row.prepare is not None:
                 row.prepare(roots[name], outputs[name], monkeypatch)
-        if row.limit:
-            typed, control = (run(name, size) for name in ("typed", "control"))
-            monkeypatch.setattr(emission_cli, "MAX_BATCH_BYTES", (typed + control) // 2)
-        existed = {name: output.exists() for name, output in outputs.items()}
+        if row.limit is not None:
+            typed = len(_batch_of(roots["typed"], outputs["typed"]).stdout)
+            monkeypatch.setattr(
+                emission_cli, "MAX_BATCH_BYTES", (typed + row.limit) // 2
+            )
         before = listed("typed")
-        runs: dict[str, _Run] = {name: run(name, row.run) for name in roots}
+        runs = {name: row.run(roots[name], outputs[name]) for name in roots}
         after = listed("typed")
     finally:
         for output in outputs.values():
@@ -744,7 +552,7 @@ def test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query(
             result.written,
         )
 
-    chain, control = runs["typed"], runs["control"]
+    chain = runs["typed"]
     assert selected(chain) == selected(runs["where"])
     assert _refusal(chain) == row.typed
     assert not chain.written and after == before
@@ -767,17 +575,13 @@ def test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query(
         # In --format text, the BLOCKED document is rendered on standard
         # error alone; standard output gets every other item's rendering, as
         # 0.2.1 wrote it after the chain's.
-        assert _renderings(chain.stdout) == _renderings(control.stdout)[1:]
+        assert _renderings(chain.stdout) == list(row.others)
         assert [
             line for line in chain.stderr.splitlines() if line.startswith("blocker ")
         ] == [
             "blocker PIE-B1003 UNSUPPORTED_RULE:"
             " query_parameter_type_not_admitted_on_target (main.pietto:9:14)"
         ]
-    assert _refusal(control) == row.control
-    assert control.written == (outputs["control"].exists() and not existed["control"])
-    if row.control == (0, None):
-        assert control.stdout.startswith((b"{", b"pietto.sql-emission.v2 VERIFIED\n"))
 
 
 class _Cell(NamedTuple):

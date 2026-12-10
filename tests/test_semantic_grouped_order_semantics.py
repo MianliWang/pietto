@@ -1,15 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import cast
+from typing import Any
 
 import pytest
+from _pietto_cli_public import emit_sql
+from _pietto_semantic_check import check
 
 import pietto.cli as cli
-from pietto.ast_nodes import NameExpr, Script, TableDef
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import SemanticResult, analyze
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -48,12 +46,10 @@ def test_grouped_order_accepts_supported_selected_outputs(
         if projection == "region"
         else ("region", projection, "total_orders = count()")
     )
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=projections,
-                order_items=(f"{order_item} desc",),
-            )
+    result = check(
+        _grouped_relation(
+            projections=projections,
+            order_items=(f"{order_item} desc",),
         )
     )
 
@@ -62,50 +58,41 @@ def test_grouped_order_accepts_supported_selected_outputs(
 
 @pytest.mark.parametrize("order_item", ["region", "region asc", "region desc"])
 def test_grouped_order_accepts_existing_direction_syntax(order_item: str) -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=("region", "total_orders = count()"),
-                order_items=(order_item,),
-            )
+    result = check(
+        _grouped_relation(
+            projections=("region", "total_orders = count()"),
+            order_items=(order_item,),
         )
     )
 
     assert _errors(result) == []
 
 
-def test_grouped_order_preserves_duplicate_items_and_source_order_in_ast() -> None:
-    script = _parse(
-        _grouped_relation(
-            projections=("region", "total = count()"),
-            order_items=("total desc", "region", "total asc"),
-        )
+def test_grouped_order_preserves_duplicate_items_and_source_order_in_ast(
+    tmp_path: Path,
+) -> None:
+    source = _grouped_relation(
+        projections=("region", "total = count()"),
+        order_items=("total desc", "region", "total asc"),
     )
-    relation = cast(TableDef, script.definitions[-1])
-    assert relation.order_by_clause is not None
 
-    assert [
-        (
-            cast(NameExpr, item.expression).name,
-            item.direction,
-        )
-        for item in relation.order_by_clause.items
-    ] == [
-        ("total", "desc"),
-        ("region", None),
-        ("total", "asc"),
+    assert _errors(check(source)) == []
+    result = emit_sql(tmp_path, source, "postgres")
+    assert result.code == 0, result
+    order = result.text.split("ORDER BY\n", 1)[1]
+    assert [line.strip() for line in order.splitlines()] == [
+        "COUNT(*) DESC,",
+        '"region" ASC,',
+        "COUNT(*) ASC;",
     ]
-    assert _errors(analyze(script)) == []
 
 
 def test_grouped_satisfying_and_accepted_order_by_are_semantically_valid() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=("region", "total = sum(amount + tax)"),
-                satisfying="total > 1000",
-                order_items=("total desc", "region asc"),
-            )
+    result = check(
+        _grouped_relation(
+            projections=("region", "total = sum(amount + tax)"),
+            satisfying="total > 1000",
+            order_items=("total desc", "region asc"),
         )
     )
 
@@ -127,12 +114,10 @@ def test_grouped_satisfying_and_accepted_order_by_are_semantically_valid() -> No
     ],
 )
 def test_grouped_order_rejects_unsupported_item_shapes(order_item: str) -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=("region", "total = count()"),
-                order_items=(order_item,),
-            )
+    result = check(
+        _grouped_relation(
+            projections=("region", "total = count()"),
+            order_items=(order_item,),
         )
     )
 
@@ -145,26 +130,21 @@ def test_grouped_order_rejects_unsupported_item_shapes(order_item: str) -> None:
 
 
 def test_grouped_order_ordinal_remains_parser_owned() -> None:
-    result = parse_source(
+    result = check(
         _grouped_relation(
             projections=("region", "total = count()"),
             order_items=("1",),
-        ),
-        path="phase27-grouped-order.pietto",
+        )
     )
 
-    assert result.ast is None
-    assert result.diagnostics
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-P1000"]
 
 
 def test_grouped_order_rejects_original_name_for_renamed_group_key() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=("r = region", "total = count()"),
-                order_items=("region",),
-            )
+    result = check(
+        _grouped_relation(
+            projections=("r = region", "total = count()"),
+            order_items=("region",),
         )
     )
 
@@ -177,12 +157,10 @@ def test_grouped_order_rejects_original_name_for_renamed_group_key() -> None:
 
 
 def test_grouped_order_preserves_duplicate_projection_primary_diagnostic() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=("region", "region = count()"),
-                order_items=("region",),
-            )
+    result = check(
+        _grouped_relation(
+            projections=("region", "region = count()"),
+            order_items=("region",),
         )
     )
 
@@ -192,12 +170,10 @@ def test_grouped_order_preserves_duplicate_projection_primary_diagnostic() -> No
 
 
 def test_grouped_order_preserves_invalid_aggregate_primary_diagnostic() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=("region", "bad_total = sum(status)"),
-                order_items=("bad_total",),
-            )
+    result = check(
+        _grouped_relation(
+            projections=("region", "bad_total = sum(status)"),
+            order_items=("bad_total",),
         )
     )
 
@@ -215,12 +191,10 @@ def test_grouped_order_preserves_invalid_aggregate_primary_diagnostic() -> None:
 
 
 def test_grouped_order_rejects_unsupported_computed_projection_output() -> None:
-    result = analyze(
-        _parse(
-            _grouped_relation(
-                projections=("region", "doubled = amount + amount", "total = count()"),
-                order_items=("doubled",),
-            )
+    result = check(
+        _grouped_relation(
+            projections=("region", "doubled = amount + amount", "total = count()"),
+            order_items=("doubled",),
         )
     )
 
@@ -277,18 +251,11 @@ def _grouped_relation(
     )
 
 
-def _parse(source: str) -> Script:
-    result = parse_source(source, path="phase27-grouped-order.pietto")
-    assert result.diagnostics == ()
-    assert result.ast is not None
-    return result.ast
-
-
-def _errors(result: SemanticResult) -> list[tuple[str, str]]:
+def _errors(result: Any) -> list[tuple[str, str]]:
     return [
         (diagnostic.code, diagnostic.message)
         for diagnostic in result.diagnostics
-        if diagnostic.severity is Severity.ERROR
+        if diagnostic.severity == "error"
     ]
 
 
@@ -302,13 +269,11 @@ def _write(tmp_path: Path, name: str, text: str) -> Path:
 def test_grouped_standalone_constant_order_alias_keeps_positional_key_refusal(
     value: str,
 ) -> None:
-    parsed = parse_source(
+    semantic = check(
         "shape Order:\n    region: Text\n    amount: Int\n"
         'source orders: Order = postgres.table("orders")\n'
         + f"query q:\n    from orders\n    group by amount\n    select fixed = {value}, n = count()\n    order by fixed\n"
     )
-    assert parsed.ast is not None and parsed.diagnostics == ()
-    semantic = analyze(parsed.ast)
-    assert [d.code for d in semantic.diagnostics if d.severity is Severity.ERROR] == [
+    assert [d.code for d in semantic.diagnostics if d.severity == "error"] == [
         "PIE-S2380"
     ]

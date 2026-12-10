@@ -1,21 +1,9 @@
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping
-from dataclasses import FrozenInstanceError, fields, is_dataclass
-from pathlib import Path
-from typing import cast
 
-import pytest
-from antlr4 import ParserRuleContext
-from antlr4.Token import Token
-
-import pietto.cli as cli
-from pietto.ast_nodes import Node
 from pietto.ir import (
     AggregateCallIR,
     ComparisonIR,
-    ExpressionIR,
     FieldId,
     FieldRefIR,
     LiteralIR,
@@ -32,12 +20,6 @@ from pietto.ir import (
     TypeRefIR,
 )
 
-SOURCE_PREFIX = (
-    "shape Order:\n"
-    "    region: Text\n"
-    "    amount: Int\n"
-    'source orders: Order = postgres.table("orders")\n'
-)
 SPAN = SourceSpan(
     path="phase25-satisfying-ir.pietto",
     line=1,
@@ -84,16 +66,6 @@ BOOL_NON_NULL = TypeRefIR(
 )
 
 
-def test_result_predicate_ir_is_frozen_and_frontend_independent() -> None:
-    predicate = ResultPredicateIR(expression=_amount_sum_gt_1000(), span=SPAN)
-
-    assert isinstance(predicate.expression, ExpressionIR)
-    assert predicate.span is SPAN
-    _assert_no_frontend_objects(predicate)
-    with pytest.raises(FrozenInstanceError):
-        setattr(predicate, "span", SPAN)
-
-
 def test_constructed_ir_fixture_models_aggregate_alias_normalization_shape() -> None:
     """Constructed IR preserves the same normalized aggregate predicate shape."""
 
@@ -134,51 +106,6 @@ def test_constructed_ir_fixture_models_group_key_alias_normalization_shape() -> 
     assert left.name == "region"
     assert left.name != "r"
     assert left.field == FieldId(owner=ORDERS, name="region")
-
-
-def test_emit_sql_text_invalid_satisfying_still_fails_before_ir_and_sql(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    path = _write(tmp_path, "satisfying.pietto", _invalid_satisfying_source())
-    _forbid_ir_and_sql(monkeypatch)
-
-    assert cli.main(["emit-sql", str(path), "--dialect", "postgres"]) == 1
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "PIE-S2324 error: Unknown select output in having: missing" in captured.err
-
-
-def test_emit_sql_json_invalid_satisfying_still_fails_without_artifacts(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    path = _write(tmp_path, "satisfying.pietto", _invalid_satisfying_source())
-    _forbid_ir_and_sql(monkeypatch)
-
-    assert (
-        cli.main(
-            [
-                "emit-sql",
-                str(path),
-                "--dialect",
-                "postgres",
-                "--format=json",
-            ]
-        )
-        == 1
-    )
-
-    captured = capsys.readouterr()
-    assert captured.err == ""
-    result = cast(dict[str, object], json.loads(captured.out))
-    assert result["ok"] is False
-    assert result["artifacts"] == []
-    diagnostics = cast(list[dict[str, object]], result["diagnostics"])
-    assert [diagnostic["code"] for diagnostic in diagnostics] == ["PIE-S2324"]
 
 
 def _amount_sum_gt_1000() -> ComparisonIR:
@@ -232,52 +159,3 @@ def _constructed_relation(predicate: ResultPredicateIR) -> RelationIR:
         span=SPAN,
         result_predicate=predicate,
     )
-
-
-def _invalid_satisfying_source() -> str:
-    return (
-        SOURCE_PREFIX + "table revenue:\n"
-        "    from orders\n"
-        "    group by:\n"
-        "        region\n"
-        "    select:\n"
-        "        region\n"
-        "        total_amount = sum(amount)\n"
-        "    having:\n"
-        "        missing > 1000\n"
-    )
-
-
-def _write(tmp_path: Path, name: str, source: str) -> Path:
-    path = tmp_path / name
-    path.write_text(source, encoding="utf-8")
-    return path
-
-
-def _forbid_ir_and_sql(monkeypatch: pytest.MonkeyPatch) -> None:
-    def unexpected_call(*args: object, **kwargs: object) -> object:
-        del args, kwargs
-        raise AssertionError("invalid satisfying must fail before IR and SQL")
-
-    monkeypatch.setattr(cli.ir_api, "build_ir", unexpected_call)
-    monkeypatch.setattr(cli.sql_api, "emit_postgres_sql", unexpected_call)
-
-
-def _assert_no_frontend_objects(value: object, seen: set[int] | None = None) -> None:
-    seen = set() if seen is None else seen
-    identity = id(value)
-    if identity in seen:
-        return
-    seen.add(identity)
-
-    assert not isinstance(value, (Node, ParserRuleContext, Token))
-    if is_dataclass(value):
-        for field in fields(value):
-            _assert_no_frontend_objects(getattr(value, field.name), seen)
-    elif isinstance(value, Mapping):
-        for key, item in value.items():
-            _assert_no_frontend_objects(key, seen)
-            _assert_no_frontend_objects(item, seen)
-    elif isinstance(value, (tuple, list, set, frozenset)):
-        for item in value:
-            _assert_no_frontend_objects(item, seen)

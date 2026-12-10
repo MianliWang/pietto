@@ -28,10 +28,8 @@ Two workloads, kept apart because they measure different things:
   within a timeout. The nodes come from a file, one node id per line, whose
   path and SHA-256 the report records; there is no default list. The
   profile window is each node's setup, call and teardown, not collection.
-  Each node reports its phase seconds under the profiler, the runs of the
-  complete verifier bodies of tests/_pietto_project_verification_bodies.py
-  beside their count per top-level call, the product functions called most
-  often, the top self time, and the child processes it started, so that a
+  Each node reports its phase seconds under the profiler, the product
+  functions called most often, the top self time, and the child processes it started, so that a
   child-dominated node is recorded as such. A top-level call is a call of a
   product function from a frame of a file under the profiled checkout's
   ``tests`` directory; a callback from the standard library or a
@@ -291,17 +289,6 @@ _CHILD_WAIT = {("subprocess.py", "wait")}
 _CHILD_COMMUNICATE = {("subprocess.py", "communicate")}
 
 
-def verifier_bodies() -> dict[str, tuple[str, int]]:
-    """The complete verifier bodies that the verification budget counts
-    (tests/_pietto_project_verification_bodies.py), by code location."""
-    import _pietto_project_verification_bodies as verification
-
-    return {
-        name: (body.__code__.co_filename, body.__code__.co_firstlineno)
-        for name, body in verification.BODIES.items()
-    }
-
-
 def read_nodes(path: Path) -> tuple[tuple[str, ...], dict[str, str]]:
     """The node ids of a nodes file, one per line in its order, blank lines
     dropped, and the file's path and SHA-256; an empty list is refused."""
@@ -348,7 +335,6 @@ def _where(key: tuple[str, int, str], root: Path) -> str:
 def summarize(
     stats: pstats.Stats,
     product: Path,
-    bodies: dict[str, tuple[str, int]],
     root: Path = ROOT,
     top: int = TOP,
 ) -> dict[str, Any]:
@@ -374,15 +360,6 @@ def summarize(
                 for caller, counts in callers.items()
                 if tests(caller[0]) and not inside(caller[0])
             )
-    located = {
-        (str(Path(filename).resolve()), line): calls
-        for (filename, line, _), (_, calls, _, _, _) in entries.items()
-        if not filename.startswith(("~", "<"))
-    }
-    runs = {
-        name: located.get((str(Path(filename).resolve()), line), 0)
-        for name, (filename, line) in bodies.items()
-    }
     product_calls = sorted(
         (
             (calls, key)
@@ -410,10 +387,6 @@ def summarize(
     waited = max(matching(_CHILD_WAIT, 3), matching(_CHILD_COMMUNICATE, 3))
     return {
         "top_level_calls": top_level,
-        "verifier_runs": runs,
-        "verifier_runs_per_top_level_call": {
-            name: share(count) for name, count in runs.items()
-        },
         "most_called": [
             {
                 "function": _where(key, root),
@@ -480,15 +453,11 @@ def profile_node(node: str, checkout: Path, stats_path: Path) -> dict[str, Any]:
         return result
     failed = [p for p, v in window.phases.items() if v["outcome"] != "passed"]
     result["outcome"] = "passed" if not failed and code == 0 else "failed"
-    try:
-        bodies = verifier_bodies()
-    except Exception as error:  # an older or newer checkout may lack them
-        bodies, result["verifier_bodies_error"] = {}, repr(error)
     import pietto
 
     product = Path(pietto.__file__).resolve().parent
     result["product"] = str(product)
-    result.update(summarize(pstats.Stats(str(stats_path)), product, bodies, checkout))
+    result.update(summarize(pstats.Stats(str(stats_path)), product, checkout))
     result["child_dominated"] = (
         result["child_wait_seconds"] > 0.5 * result["window_seconds"]
         if result["window_seconds"]
@@ -530,18 +499,16 @@ def environment(checkout: Path) -> dict[str, Any]:
     }
 
 
-def _child_environment(checkout: Path) -> dict[str, str]:
-    """The node's environment: this one, with the checkout's sources first
-    and no pytest options or worker state inherited."""
+def _child_environment() -> dict[str, str]:
+    """The node's environment: this one, with no pytest options or worker
+    state inherited. The node imports the installed ``pietto``, never the
+    checkout's sources, which hold no ``_native``."""
     names = ("PYTEST_ADDOPTS", "PYTEST_CURRENT_TEST", "PYTEST_XDIST_WORKER")
-    child = {
+    return {
         key: value
         for key, value in os.environ.items()
         if key not in names and not key.startswith("PYTEST_XDIST_")
     }
-    paths = [str(checkout / "src"), child.get("PYTHONPATH", "")]
-    child["PYTHONPATH"] = os.pathsep.join(path for path in paths if path)
-    return child
 
 
 def profile(
@@ -586,7 +553,7 @@ def profile(
                     str(out),
                 ],
                 cwd=checkout,
-                env=_child_environment(checkout),
+                env=_child_environment(),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -695,6 +662,7 @@ def compare(base: dict[str, Any], other: dict[str, Any]) -> tuple[list[str], lis
 
 
 def _verifier_runs(result: dict[str, Any]) -> str:
+    # Only a profile of a pure checkout (before the switch) counted verifier runs.
     if "verifier_bodies_error" in result or "verifier_runs" not in result:
         return "bodies missing"
     return str(sum(result["verifier_runs"].values()))

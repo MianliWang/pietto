@@ -132,6 +132,7 @@ def _injected_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, 
         expected_commit=None,
         run_id="injected",
         run_attempt=1,
+        wheel=tmp_path / "pietto.whl",
     )
     assert facility.run_target(args, pins, pins_digest) == 1
     receipt, _ = facility.read_json(

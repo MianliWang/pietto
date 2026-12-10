@@ -7,7 +7,6 @@ and the SQLite adapter emits the tier 1 forms or refuses by its rules.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -16,9 +15,6 @@ import pytest
 
 import _pietto_sql_sqlite as sqlite
 from _pietto_sql_duckdb import FIELDS, HEADER, PROJECTION, contract, source_entry, write
-from pietto._project import project_sql_emission_cli as emission_cli
-from pietto._project import project_sqlite_emission as adapter
-from pietto._project import project_sqlite_sql as adapter_sql
 from pietto.compiler import compile_sql
 
 # Each target's release, its storage kind of each logical type (DuckDB keeps
@@ -881,61 +877,6 @@ def test_arithmetic_over_an_unfitting_field_has_no_range_rule(tmp_path: Path) ->
     )
 
 
-def test_the_sql_ast_writes_no_comment_and_the_minimum_once() -> None:
-    """A unary minus before a minus is in parentheses, never `--`, which
-    starts a comment, and 9223372036854775808 is a literal only right after
-    a unary minus, where SQLite reads the INTEGER minimum. Only `avg` and
-    `sum` read arithmetic; every other aggregate reads a column."""
-    sql = adapter_sql
-    column, five = sql.SQLiteColumn(0, None), sql.SQLiteLiteral(5, None)
-    minimum = sql.SQLiteLiteral(2**63, None)
-    values = (
-        sql.SQLiteNegative(minimum, None),
-        sql.SQLiteNegative(sql.SQLiteNegative(five, None), None),
-        sql.SQLiteArithmetic("-", column, sql.SQLiteNegative(five, None), None),
-        sql.SQLiteNegative(sql.SQLiteAbs(column, None), None),
-    )
-    results = tuple(
-        sql.SQLiteResult(value, label, None, None)
-        for value, label in zip(values, "abcd")
-    )
-    select = sql.SQLiteSelect(
-        "t", ("x",), results, None, (), None, (), None, None, None
-    )
-    rendered, _tokens = sql.render(select)
-    assert rendered == (
-        b"SELECT -9223372036854775808 AS `a`, -(-5) AS `b`, `s0`.`x` - (-5) AS `c`,"
-        b" -ABS(`s0`.`x`) AS `d` FROM `main`.`t` AS `s0`"
-    )
-    labels = tuple("abcd")
-    assert sql.ast_rules_hold(select, labels, frozenset(), frozenset())
-    negative = sql.SQLiteNegative(column, None)
-    for function in ("avg", "sum"):
-        total = dataclasses.replace(
-            select,
-            results=(
-                sql.SQLiteResult(
-                    sql.SQLiteAggregate(function, negative, False, None),
-                    "a",
-                    None,
-                    None,
-                ),
-            ),
-        )
-        assert sql.ast_rules_hold(total, ("a",), frozenset(), frozenset())
-    for value in (
-        minimum,
-        sql.SQLiteArithmetic("/", column, five, None),
-        sql.SQLiteNegative(sql.SQLiteLiteral(2**63 + 1, None), None),
-        sql.SQLiteAggregate("min", negative, False, None),
-        sql.SQLiteAggregate("count", negative, False, None),
-    ):
-        changed = dataclasses.replace(
-            select, results=(dataclasses.replace(results[0], value=value),)
-        )
-        assert not sql.ast_rules_hold(changed, ("a",), frozenset(), frozenset())
-
-
 WINDOWED = """query result(v: Int):
     from orders
     where amount > v
@@ -1138,75 +1079,6 @@ def test_a_window_needs_the_operator_environment(tmp_path: Path) -> None:
     )
 
 
-def test_the_ast_rules_keep_each_window_to_its_tier(tmp_path: Path) -> None:
-    """The AST's own window rules: a `sum` in a monotone frame, a ranking
-    without a frame, `COLLATE BINARY` at a `Text` key, and no GROUP BY or
-    aggregate beside a window."""
-    root = sqlite.write(tmp_path / "project", WINDOWED, _ranged("0", str(2**63 - 1)))
-    outcome, _ = emission_cli.emit_project(
-        root,
-        "main.pietto",
-        "query",
-        "result",
-        "sqlite",
-        "contract.json",
-        emission_cli.POLICIES["preserve"],
-    )
-    assert type(outcome) is adapter.SQLiteEmission and outcome.artifact is not None
-    ast = outcome.artifact.ast
-    labels = tuple(result.label for result in ast.results)
-
-    def window(label: str) -> adapter_sql.SQLiteWindow:
-        (value,) = (result.value for result in ast.results if result.label == label)
-        assert type(value) is adapter_sql.SQLiteWindow
-        return value
-
-    def holds(label: str, value: object, **change: object) -> bool:
-        results = tuple(
-            dataclasses.replace(r, value=value) if r.label == label else r
-            for r in ast.results
-        )
-        changed = dataclasses.replace(ast, results=results, **change)
-        texts = frozenset({(0, 2)})
-        return adapter_sql.ast_rules_hold(changed, labels, texts, frozenset())
-
-    rank, count, total = window("r"), window("k"), window("s")
-    assert count.frame is not None and total.frame is not None
-    sliding = dataclasses.replace(
-        total.frame, unit="rows", start=("offset_preceding", 1)
-    )
-    assert holds("s", total)
-    assert holds("k", dataclasses.replace(count, frame=sliding))
-    assert not holds("s", dataclasses.replace(total, frame=sliding))
-    # `count()` with no key keeps the default frame (D78.16).
-    whole = dataclasses.replace(window("c"), partition_by=())
-    assert holds("c", whole)
-    assert not holds("c", dataclasses.replace(whole, frame=sliding))
-    # A window reads a column, never arithmetic.
-    assert total.argument is not None
-    negative = adapter_sql.SQLiteNegative(total.argument, None)
-    assert not holds("s", dataclasses.replace(total, argument=negative))
-    assert not holds("r", dataclasses.replace(rank, frame=count.frame))
-    (partition,) = rank.partition_by
-    unbound = dataclasses.replace(partition, collate=False)
-    assert not holds("r", dataclasses.replace(rank, partition_by=(unbound,)))
-    key = adapter_sql.SQLiteKey(adapter_sql.SQLiteColumn(0, None), False, None, None)
-    assert not holds("r", rank, group_by=(key,))
-    # A window reads one source, never JOINed rows.
-    on = adapter_sql.SQLiteComparison(
-        "=",
-        adapter_sql.SQLiteColumn(0, None, 1),
-        adapter_sql.SQLiteColumn(0, None, 0),
-        False,
-        None,
-    )
-    join = adapter_sql.SQLiteJoin("INNER", ast.table, ast.columns, on, None, None)
-    assert holds("r", rank, joins=())
-    assert not holds("r", rank, joins=(join,))
-    # An aggregate rendered after every window.
-    assert not holds("t", adapter_sql.SQLiteAggregate("count", None, False, None))
-
-
 def test_field_and_parameter_types_outside_the_tier(tmp_path: Path) -> None:
     header = sqlite.HEADER.replace("price: Float", "price: Decimal(10, 2)")
     body = "query result(d: Decimal(10, 2)):\n    from orders\n    select:\n"
@@ -1292,72 +1164,6 @@ def test_a_source_of_another_family_and_contract_schema_errors(
         }
         paths = [e["path"] for e in refused["cli_errors"]]
         assert paths[: len(expected)] == expected
-
-
-def test_the_verifier_refuses_a_changed_artifact(tmp_path: Path) -> None:
-    root = sqlite.write(tmp_path / "project", GROUPED, sqlite.contract())
-    outcome, _ = emission_cli.emit_project(
-        root,
-        "main.pietto",
-        "query",
-        "result",
-        "sqlite",
-        "contract.json",
-        emission_cli.POLICIES["preserve"],
-    )
-    assert type(outcome) is adapter.SQLiteEmission and outcome.artifact is not None
-    artifact = outcome.artifact
-    assert adapter.verify_artifact(artifact)
-    ast = artifact.ast
-    changed = (
-        dataclasses.replace(artifact, sql=artifact.sql.replace(b"DESC", b"ASC ")),
-        dataclasses.replace(artifact, ast=dataclasses.replace(ast, order_by=())),
-        dataclasses.replace(
-            artifact, ast=dataclasses.replace(ast, group_by=ast.group_by[:0])
-        ),
-        dataclasses.replace(artifact, document=artifact.document.replace(b"2", b"3")),
-    )
-    for item in changed:
-        assert not adapter.verify_artifact(item)
-        document = json.loads(
-            emission_cli.serialize_emission(dataclasses.replace(outcome, artifact=item))
-        )
-        assert details(document) == [("PIE-B1008", "artifact_correspondence")]
-    # The AST's own rules keep a HAVING to GROUP BY keys and aggregates, with
-    # COLLATE BINARY at a Text comparison and a count_distinct of a Text.
-    labels = tuple(result.label for result in ast.results)
-
-    def holds(having: object, **change: object) -> bool:
-        changed = dataclasses.replace(ast, having=having, **change)
-        return adapter_sql.ast_rules_hold(
-            changed, labels, frozenset({(0, 2)}), frozenset()
-        )
-
-    key, one = ast.group_by[0].value, adapter_sql.SQLiteLiteral(1, None)
-    assert type(key) is adapter_sql.SQLiteColumn
-    count = adapter_sql.SQLiteAggregate("count", None, False, None)
-    distinct = adapter_sql.SQLiteAggregate("count_distinct", key, True, None)
-    assert holds(adapter_sql.SQLiteComparison(">", distinct, one, False, None))
-    text = adapter_sql.SQLiteComparison(
-        "=", key, adapter_sql.SQLiteLiteral("a", None), True, None
-    )
-    assert holds(text)
-    assert not holds(dataclasses.replace(text, collate=False))
-    assert not holds(adapter_sql.SQLiteNot(text, None))
-    assert not holds(adapter_sql.SQLiteIsNull(key, False, None))
-    assert not holds(
-        adapter_sql.SQLiteComparison(
-            ">", dataclasses.replace(distinct, collate=False), one, False, None
-        )
-    )
-    assert not holds(
-        adapter_sql.SQLiteComparison(
-            ">", adapter_sql.SQLiteColumn(0, None), one, False, None
-        )
-    )
-    assert not holds(
-        adapter_sql.SQLiteComparison(">", count, one, False, None), group_by=()
-    )
 
 
 # S13a: INNER and LEFT JOINs of sqlite.table sources (T3 b).
@@ -1692,49 +1498,6 @@ def test_joined_arithmetic_reads_its_own_input_s_int_range(
         assert (status, details(emitted)) == ("BLOCKED", expected)
     else:
         assert status == "VERIFIED", emitted
-
-
-def test_the_verifier_refuses_a_changed_join(tmp_path: Path) -> None:
-    root = sqlite.write(
-        tmp_path / "project", LEFT_JOIN, joined_contract(), JOINED_HEADER
-    )
-    outcome, _ = emission_cli.emit_project(
-        root,
-        "main.pietto",
-        "query",
-        "result",
-        "sqlite",
-        "contract.json",
-        emission_cli.POLICIES["preserve"],
-    )
-    assert type(outcome) is adapter.SQLiteEmission and outcome.artifact is not None
-    ast = outcome.artifact.ast
-    labels = tuple(result.label for result in ast.results)
-    (join,) = ast.joins
-    assert type(join.on) is adapter_sql.SQLiteLogical
-    equality = join.on.left
-    assert type(equality) is adapter_sql.SQLiteComparison
-
-    def holds(**change: object) -> bool:
-        changed = dataclasses.replace(ast, joins=(dataclasses.replace(join, **change),))
-        texts = frozenset({(0, 2), (1, 1)})
-        return adapter_sql.ast_rules_hold(changed, labels, texts, frozenset())
-
-    assert holds()
-    assert not holds(kind="RIGHT")
-    assert not holds(on=dataclasses.replace(equality, operator="<"))
-    assert not holds(on=dataclasses.replace(equality, right=equality.left))
-    for column in (
-        adapter_sql.SQLiteColumn(0, None, 2),
-        adapter_sql.SQLiteColumn(4, None, 1),
-    ):
-        result = dataclasses.replace(ast.results[0], value=column)
-        assert not adapter_sql.ast_rules_hold(
-            dataclasses.replace(ast, results=(result, *ast.results[1:])),
-            labels,
-            frozenset({(0, 2), (1, 1)}),
-            frozenset(),
-        )
 
 
 def test_a_join_needs_the_operator_environment(tmp_path: Path) -> None:

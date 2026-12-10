@@ -14,15 +14,9 @@ from pathlib import Path
 
 import pytest
 
+from _pietto_project_check import _check
+from _pietto_semantic_check import check
 from _pietto_semantic_join_facts import JoinScript, join_script, located
-from pietto._project import check as project_check
-from pietto._project.model import build_empty_project_semantic_result
-from pietto._project.project_completed_semantics import (
-    build_project_completed_semantic_result,
-)
-from pietto.errors import Severity
-from pietto.parser_api import parse_source
-from pietto.semantic import analyze
 
 _FANOUT_SOURCE: str = """shape Order:
     id: Int
@@ -555,7 +549,7 @@ def test_an_aggregate_that_may_read_repeated_rows_is_refused_at_its_call(
     fanout: JoinScript, query: str, call: str, message: str
 ) -> None:
     diagnostics = fanout.fanout(query)
-    assert all(item.severity is Severity.ERROR for item in diagnostics)
+    assert all(item.severity == "error" for item in diagnostics)
     assert located(diagnostics) == [("PIE-S2381", message, *_at(query, call))]
 
 
@@ -629,26 +623,15 @@ _STRICTER = ("fr4", "fr5", "fr10", "fr14", "fr17")
 
 
 def test_fanout_messages_are_the_project_cause_clause(
-    fanout: JoinScript, tmp_path: Path
+    fanout: JoinScript, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    root = tmp_path / "fanout"
-    root.mkdir()
-    (root / "pietto.toml").write_text(
-        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
-    )
-    (root / "main.pietto").write_text(_FANOUT_SOURCE, encoding="utf-8")
-    project = build_project_completed_semantic_result(
-        build_empty_project_semantic_result(
-            project_check.check_project_parse_only(root)
-        )
-    )
     clauses: dict[str, str] = {}
-    for item in project.diagnostics:
+    for item in _check(tmp_path, capsys, {"main.pietto": _FANOUT_SOURCE}):
         match = re.fullmatch(
             r"Project relation semantic completion is unavailable: (\w+) \((.*)\)",
-            item.message,
+            item[4],
         )
-        assert item.code == "PIE-S2333" and match is not None, item
+        assert item[0] == "PIE-S2333" and match is not None, item
         clauses[match.group(1)] = match.group(2)
     names = tuple(query for query, _, _ in _SAME_REMEDY)
     assert tuple(clauses) == names
@@ -683,9 +666,7 @@ def test_analyzer_keeps_each_aggregate_and_self_binding_separate(
         repeated = count(repeated_value)
 """
     )
-    parsed = parse_source(source, path="fanout-bindings.pietto")
-    assert parsed.ast is not None, parsed.diagnostics
-    result = analyze(parsed.ast)
+    result = check(source, "fanout-bindings.pietto")
     line = source.splitlines().index("        repeated = count(repeated_value)") + 1
     assert located(result.diagnostics) == [
         ("PIE-S2381", _repeated("JOIN peer", _match(other)), line, 20)
@@ -711,9 +692,7 @@ def test_refined_left_subtree_cannot_determine_an_earlier_cross_input(
         n = count(orders.id)
 """
     )
-    parsed = parse_source(source, path="fanout-refined.pietto")
-    assert parsed.ast is not None, parsed.diagnostics
-    result = analyze(parsed.ast)
+    result = check(source, "fanout-refined.pietto")
     expected = (
         []
         if grouped == "r"
@@ -735,9 +714,8 @@ def test_an_asof_join_repeats_no_earlier_row_but_may_repeat_a_joined_one() -> No
     join = f"asof left join price on {KEY} and {TIME}"
 
     def found(select: str) -> list[tuple[str, str]]:
-        parsed = parse_source(asof_query(join, select=select), path="asof.pietto")
-        assert parsed.ast is not None
-        return [(item.code, item.message) for item in analyze(parsed.ast).diagnostics]
+        diagnostics = check(asof_query(join, select=select), "asof.pietto").diagnostics
+        return [(item.code, item.message) for item in diagnostics]
 
     assert found("select total = sum(orders.amount)") == []
     assert found("select total = sum(price.amount_cents)") == [
@@ -802,28 +780,21 @@ _KEY_TYPE_ON = {
 
 
 def _key_type_diagnostics(
-    tmp_path: Path, query: str
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], query: str
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     """The single-file and the project diagnostics of ``query`` over
     `_KEY_TYPES_SOURCE`."""
 
     source = _KEY_TYPES_SOURCE + query
-    parsed = parse_source(source, path="key-types.pietto")
-    assert parsed.ast is not None, parsed.diagnostics
-    root = tmp_path / "key-types"
-    root.mkdir()
-    (root / "pietto.toml").write_text(
-        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
-    )
-    (root / "main.pietto").write_text(source, encoding="utf-8")
-    project = build_project_completed_semantic_result(
-        build_empty_project_semantic_result(
-            project_check.check_project_parse_only(root)
-        )
-    )
     return (
-        [(item.code, item.message) for item in analyze(parsed.ast).diagnostics],
-        [(item.code, item.message) for item in project.diagnostics],
+        [
+            (item.code, item.message)
+            for item in check(source, "key-types.pietto").diagnostics
+        ],
+        [
+            (item[0], item[4])
+            for item in _check(tmp_path, capsys, {"main.pietto": source})
+        ],
     )
 
 
@@ -839,7 +810,7 @@ def _unmatched_key(join: str, binding: str) -> str:
 
 @pytest.mark.parametrize("case", tuple(_KEY_TYPE_ON))
 def test_an_on_equality_matches_a_key_only_where_it_keeps_its_distinctions(
-    tmp_path: Path, case: str
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str
 ) -> None:
     """A Float compared with an Int or a Decimal key, either way round and in
     a relationship body, or an `Any` with an Int or an `Any` key, matches no
@@ -851,6 +822,7 @@ def test_an_on_equality_matches_a_key_only_where_it_keeps_its_distinctions(
     on, admitted = _KEY_TYPE_ON[case]
     single, project = _key_type_diagnostics(
         tmp_path,
+        capsys,
         f"query q:\n    from txns\n    let a = accounts\n    inner join a on {on}\n"
         "    group by a.grp\n    select:\n        grp = a.grp\n"
         "        n = count(txns.id)\n        total = sum(txns.v)\n",
@@ -873,7 +845,7 @@ def test_an_on_equality_matches_a_key_only_where_it_keeps_its_distinctions(
     ),
 )
 def test_a_left_join_pins_an_earlier_key_only_where_it_keeps_its_distinctions(
-    tmp_path: Path, on: str, admitted: bool
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], on: str, admitted: bool
 ) -> None:
     """A LEFT JOIN whose `on` matches a key of the earlier accounts lets an
     aggregate read each txns row once; a project reads that match by the
@@ -882,6 +854,7 @@ def test_a_left_join_pins_an_earlier_key_only_where_it_keeps_its_distinctions(
 
     single, project = _key_type_diagnostics(
         tmp_path,
+        capsys,
         f"query q:\n    from accounts\n    left join txns on {on}\n"
         "    group by accounts.grp\n    select:\n        grp = accounts.grp\n"
         "        total = sum(txns.v)\n",
@@ -907,8 +880,7 @@ def test_a_where_call_matches_a_key_only_where_it_keeps_its_distinctions(
         f"    where {call}(txns, a)\n    group by a.grp\n    select:\n"
         "        grp = a.grp\n        total = sum(txns.v)\n"
     )
-    parsed = parse_source(source, path="key-types-where.pietto")
-    assert parsed.ast is not None, parsed.diagnostics
-    assert [(item.code, item.message) for item in analyze(parsed.ast).diagnostics] == (
+    diagnostics = check(source, "key-types-where.pietto").diagnostics
+    assert [(item.code, item.message) for item in diagnostics] == (
         [] if admitted else [("PIE-S2381", _repeated("JOIN a", _match("a")))]
     )
