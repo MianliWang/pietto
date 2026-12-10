@@ -729,7 +729,8 @@ The outcome's `transaction` is `COMMIT_ACK` once the result is read and
 is read when the attempt opens, an early `close()` ends `STOPPED_EARLY`
 with `COMMIT_ACK`.
 
-Effects. `execute()` imports `sqlite3` and opens one `:memory:` database.
+Effects. `execute()` opens one `:memory:` database of the wheel's own
+SQLite (`0.2.3` imported `sqlite3` for it).
 An opening attempt reads the file and its `-wal` file and holds SQLite's
 read lock until it closes the connection, at the latest at its deadline: in
 WAL mode the caller's writers go on and the attempt keeps its snapshot; in

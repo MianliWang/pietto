@@ -180,13 +180,13 @@ licenses, Pietto takes the one named first.
 ## GitHub source archive
 
 The archive of a tagged release contains the whole repository tree: everything
-listed above, plus the following. GitHub's automatic `v0.2.3` source tar.gz,
-when the tag is published, can have the same file name as that version's sdist;
+listed above, plus the following. GitHub's automatic `v0.2.4` source tar.gz,
+when the tag is published, is not an sdist, which `0.2.4` does not publish;
 its contents include `tools/`, `tests/` and `docs/`. The existing `v0.1.1`
 archive belongs to its published commit and remains its own historical artifact.
 The Pietto logo artwork it contains in `docs/assets/brand/` is © Mianli Wang,
 all rights reserved, and is not covered by the MIT License that applies to the
-code; neither the wheel nor the sdist contains it.
+code; no wheel contains it.
 
 | Material | Location | Upstream | License text |
 | --- | --- | --- | --- |

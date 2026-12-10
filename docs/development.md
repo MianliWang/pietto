@@ -64,10 +64,7 @@ refusals. It has no `#` or `##` heading, every diagnostic code keeps its
 `PIE-` prefix, and every `pietto` block is written as `pietto fmt` writes it;
 `UV_PYTHON=3.13.13 uv run python scripts/release_notes.py check` checks this, and the docs gates
 read the fragments as they read `docs/release-notes.md`. A later slice that
-changes the same notes edits the fragment. Until `0.2.4`, a fragment that
-describes only the native build goes in `docs/release-notes.d/native/` under
-the same name and rules: `check` checks it, and the release commit of
-`0.2.4` assembles it with the other fragments. The release commit runs
+changes the same notes edits the fragment. The release commit runs
 `UV_PYTHON=3.13.13 uv run python scripts/release_notes.py assemble --version X --title T`, which
 puts `## T — X` above the previous release in `docs/release-notes.md`, follows
 it with the fragments ordered by phase, slice and topic, and deletes them; it
@@ -505,9 +502,9 @@ but for RG-SW-23's registered cell; the MySQL witness
 port `tests/_pietto_execution_rows_public.py`; the Phase70 joint
 acceptance on both engines; and the DuckDB matrix's public producer
 `tests/_pietto_execution_duckdb_native_public.py`, whose public sub-cases
-pass but RD-R-W9-51's and the one whose shadowing `_duckdb` module the
-route no longer checks. The probes cell runs after the other cells and
-before the server cells, and each starts with the host's load below 8 and
+pass but RD-R-W9-51's and RD-PL150-5's, the one whose shadowing
+`_duckdb` module the route no longer checks. The probes cell runs after
+the other cells and before the server cells, and each starts with the host's load below 8 and
 the sandbox pools paused; the server cells read the oracle's bytes from a
 cache that the lead refills from a live oracle before the Gate 2, byte
 for byte against any entry it holds; an entry counts only where its key,

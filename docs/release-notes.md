@@ -5,6 +5,604 @@ the newest first. The notes of `0.1.2` to `0.2.2`, published before the
 Phase82 freeze, are in the [archive](release-notes-archive.md), unchanged,
 with every heading and anchor.
 
+## The native switch public alpha release notes — 0.2.4
+
+**Status:** These notes cover `0.2.4`, the switch of Pietto to its native
+build. It is still a public alpha: the package keeps the
+`Development Status :: 2 - Pre-Alpha` classifier, and its GitHub release is
+a pre-release (PL.153 (1)). Until the first stable release no release owes
+compatibility with an earlier one
+([compatibility policy](spec/compatibility-policy-v1.md#before-the-first-stable-release)):
+`0.2.3` is the regression oracle, and each difference from it is listed
+below in one line. Publication requires the four accepted wheels on GitHub
+and PyPI, `SHA256SUMS` on GitHub and the annotated `v0.2.4` tag; there is
+no sdist. `0.2.4` requires CPython 3.13 or later. The compiler and CLI are
+qualified on CPython 3.13 and 3.14 for Linux x86-64 and are compile-only on
+Windows x86-64 with CPython 3.13; Linux aarch64 and macOS arm64 install and
+are not verified, and the [support matrix](spec/support-matrix-v1.md)
+states every cell.
+
+### Breaking changes and repairs against 0.2.3
+
+These changes against `0.2.3` can change what a program, a script or an
+environment that worked with `0.2.3` gets. The correctness and fail-open
+repairs among them are listed here, as the compatibility policy lists such
+[repairs](spec/compatibility-policy-v1.md#correctness-and-fail-open-repairs).
+To keep the behaviour of `0.2.3`, pin that exact version, for example
+`pip install "pietto==0.2.3"`, or
+`pip install "pietto[execute-postgres]==0.2.3"` with an extra.
+
+- **The Python implementation is retired.** `parse_source(...).ast`,
+  `pietto.semantic`, `pietto.ir`, `pietto.sql.emit_postgres_sql`,
+  `pietto.generated` and `pietto.indentation` are gone, and with them the
+  tool contract that `0.2.3` kept for the VS Code extension's sync script;
+  `antlr4-python3-runtime` leaves the install. See
+  [The Python implementation is retired](#the-python-implementation-is-retired).
+- **CPython 3.13 or later.** On CPython 3.12 an installer keeps `0.2.3`.
+  See [CPython 3.13 or later](#cpython-313-or-later).
+- **Only four native wheels, and no sdist.** CPython 3.13 or later on Linux
+  x86-64 or aarch64 with glibc 2.28 or later, macOS arm64 11.0 or later and
+  Windows x86-64. Free-threaded CPython, another Python implementation,
+  musl, macOS x86-64 and Windows arm64 get no `0.2.4`; an installer there
+  finds `0.2.3` or nothing. See
+  [Native wheels for four platforms, and no sdist](#native-wheels-for-four-platforms-and-no-sdist).
+- **Known differences from `0.2.3`.** A few inputs that `0.2.3` accepted
+  are refused: a server certificate that names the host only in its common
+  name; a bundle exported before an installed file's `RECORD` row was
+  edited, and a package that holds a directory that cannot be listed; a
+  SQLite file that the calling process itself holds open; an ADBC driver
+  library whose bytes are not those that its `RECORD` lists; the job store
+  on Linux aarch64. A `VerifiedExport` behaves differently as a Python
+  object, a DuckDB error after the first chunk comes before any batch, on
+  CPython 3.14 a few values follow CPython 3.13.13's tables, after a
+  syntax error the parser can report other diagnostics with the same
+  codes, `pietto lsp` can answer at other times when its input comes
+  faster than it reads or breaks off, `pietto.compiler` words its answer
+  to a project path that holds NUL differently, and some nesting limits
+  differ
+  ([Nesting limits in the native build](#nesting-limits-in-the-native-build)).
+  See [Known differences from 0.2.3](#known-differences-from-023).
+- **The extras pin no Python driver.** `execute-postgres`, `execute-mysql`
+  and `execute-duckdb` install PyArrow alone, and `execute-postgres-adbc`
+  PyArrow and `adbc-driver-postgresql`; `psycopg`,
+  `mysql-connector-python`, `duckdb` and `adbc-driver-manager` are no longer
+  pinned or checked, and only `adbc-driver-manager` still comes in, as the
+  driver package's own dependency. See
+  [PostgreSQL without psycopg](#postgresql-without-psycopg),
+  [MySQL without mysql-connector-python](#mysql-without-mysql-connector-python),
+  [DuckDB without the duckdb package](#duckdb-without-the-duckdb-package) and
+  [ADBC without adbc-driver-manager](#adbc-without-adbc-driver-manager).
+- **SQLite's qualification follows the wheel.** `sqlite_file` and the job
+  store run and check the wheel's own SQLite, so on Linux x86-64 the
+  interpreter's SQLite no longer matters. See
+  [Native wheels for four platforms, and no sdist](#native-wheels-for-four-platforms-and-no-sdist).
+- **Three contract sentences restated.** The command line's usage text,
+  the certificate checks of `postgres_rows` and `mysql_rows`, and the
+  SQLite that `sqlite_file`, the job store and reference sinks run are
+  stated without CPython's `argparse`, libpq's, OpenSSL's or `sqlite3`'s
+  wording; what they promise is unchanged. See
+  [The Python implementation is retired](#the-python-implementation-is-retired).
+- **Compiled bundles and saved jobs** made under `0.2.3` or earlier are
+  refused, as with every release: `load_bundle` refuses such a bundle with
+  PIE-R1005, and every call given such a saved job but `inspect_job`
+  refuses it with PIE-R1009 `JOB_COMPATIBILITY`. Recompile from source, or
+  keep an exact `pietto==0.2.3` environment for them.
+- **Repairs.** An installed code file that cannot be read refuses the
+  code identity with PIE-R1005 `COMPILED_CODE_ORIGIN` instead of failing
+  with PIE-R1999
+  ([an unreadable installed code file](#an-unreadable-installed-code-file-refuses-the-code-identity));
+  `mysql_rows` trusts only the caller's `ca_file`, no longer the system's
+  CA store as well, a fail-open repair
+  ([`mysql_rows` and its CA file](#mysql_rows-trusts-only-the-callers-ca-file));
+  a project that reads a member of a relation cycle in a WHERE reports the
+  cycle's PIE-S2302 where `0.2.3` stopped with an internal error
+  ([a read of a relation cycle member](#a-read-of-a-relation-cycle-member));
+  and `pietto --help` no longer calls `pietto lsp` alpha
+  ([the help text](#pietto---help-no-longer-calls-pietto-lsp-alpha)).
+
+### Highlights
+
+- **One implementation, the same bytes.** The compiler, the CLI,
+  `pietto lsp`, execution and `pietto.interop`'s checks run natively, and
+  give `0.2.3`'s stdout, stderr, exit codes, JSON, SQL and files byte for
+  byte on the reference interpreter, on every one of the conformance
+  corpus's 75,382 cells but for the breaking changes and repairs above,
+  the version that `pietto --version` and `pietto lsp` print, and a
+  compiled bundle's identity records, which name the build.
+- **Four platforms.** Native wheels for Linux x86-64 and aarch64, macOS
+  arm64 and Windows x86-64; Linux aarch64 and macOS arm64 install and are
+  not verified, as with `0.2.3`.
+- **No runtime dependency.** The core package needs no other distribution.
+- **The editor vocabulary.** The wheel carries `pietto/vocabulary.json` for
+  the VS Code extension ([the vocabulary file](#the-vocabulary-file),
+  alpha).
+
+### Upgrading from 0.2.3
+
+- **Python names.** Replace `pietto.sql.emit_postgres_sql(build_ir(...))`
+  with `pietto emit-sql FILE --dialect postgres` or, for a project,
+  `pietto.compiler.compile_sql(...)`; use `parse_source(source).diagnostics`
+  for diagnostics only.
+- **Environments off the four wheels.** Upgrading there keeps `0.2.3`; pin
+  it explicitly to make that visible.
+- **Extras.** Unchanged names; each pins only what its route loads (above).
+- **`antlr4-python3-runtime`, `psycopg`, `psycopg-binary`,
+  `mysql-connector-python` and `duckdb`** stay installed after an upgrade
+  until removed; nothing of Pietto uses them (`adbc-driver-manager` stays
+  as `adbc-driver-postgresql`'s own dependency).
+- **Bundles and saved jobs.** Export again from the projects with `0.2.4`;
+  restart every process that imported Pietto.
+
+### The native build
+
+Pietto's wheel holds the extension module `pietto._native`, which the
+Rust workspace under `rust/` builds, beside the Python package that calls
+it. A checkout builds it with `maturin build --release --locked`, with
+maturin 1.16.0 installed by hash from `ci/maturin-requirements.txt`, the
+Rust toolchain that `rust-toolchain.toml` pins and a C/C++ compiler; an
+install whose extension cannot be imported fails at import.
+
+An install identifies its code by its build: its compiled bundles and
+saved jobs carry the digest that its build recorded while every installed
+code file keeps the bytes that its wheel's `RECORD` lists, and a new
+identity after an installed file changes.
+
+Every change of Pietto is built and tested natively in CI: the Rust
+crates' tests run on Linux x86-64 and aarch64, macOS arm64 and Windows
+x86-64, the native wheel is built and smoked on each of them, and the
+whole test suite and the package checks run on the Linux x86-64 native
+wheel.
+
+### The compiler in the native build
+
+Pietto now compiles in Rust: `check`, `explain`, `fmt` and
+`migrate` of single files; `emit-sql` of single files for PostgreSQL,
+MySQL and SQLite; `check` and `fmt` of projects, their relation column
+view and their Explain; `emit-sql` of projects, `compile_sql` and
+`compile_all_sql` for PostgreSQL and MySQL; and `pietto lsp`. Each gives
+the bytes that `0.2.3` gives, its diagnostics, SQL and JSON
+included, but for the [known differences](#known-differences-from-023).
+
+### `pietto --help` no longer calls `pietto lsp` alpha
+
+`pietto --help` now describes the `lsp` command as "serve editor
+diagnostics over the Language Server Protocol", without the "(alpha)"
+that `0.2.3` printed: from the freeze release `0.2.3` its protocol is
+frozen, and only the editor features that
+[editor support](editor-lsp.md) names stay alpha. Only the help text
+changes, as [the CLI](spec/compatibility-policy-v1.md#the-cli) allows
+in a `0.2.x` release; the command, its options and its output are
+unchanged.
+
+### An unreadable installed code file refuses the code identity
+
+This is a correctness repair: as the
+[compatibility policy](spec/compatibility-policy-v1.md#correctness-and-fail-open-repairs)
+asks, the release notes list it at the top (PL.144 (3)).
+
+An install whose package holds a code file that cannot be read, such
+as a directory named like a module (`*.py`), now refuses the installed
+code's identity, as a symlinked code file already refused it: every call that reads the identity, such as
+`compile_query`, `load_bundle` and `execute`, refuses with the detail
+`COMPILED_CODE_ORIGIN`. Before, it failed on the `OSError` of the read,
+which the execution API reported as the unclassified PIE-R1999. An install
+whose code files can all be read keeps its identity.
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-R1005 | `compile_query` or `load_bundle` on an install whose package holds a `*.py` entry that cannot be read | PIE-R1999 | PIE-R1005 `COMPILED_CODE_ORIGIN` |
+
+### `mysql_rows` trusts only the caller's CA file
+
+This is a fail-open repair: as the
+[compatibility policy](spec/compatibility-policy-v1.md#correctness-and-fail-open-repairs)
+asks, the release notes list it at the top (PL.100 (iii), PL.147).
+
+`MySQLAccess.ca_file` is the one trust anchor that `mysql_rows` promises.
+In `0.2.3` the pinned `mysql-connector-python` also trusted the
+system's default CAs (OpenSSL's default store, which `SSL_CERT_FILE` and
+`SSL_CERT_DIR` can name), so it sent the handshake response, with the
+account's credentials, to a server whose certificate chained only to one of
+them. The connection's TLS context now trusts only `ca_file`. The TLS
+versions, the certificate and host name checks and the refusal of a
+`ca_file` that cannot be read are unchanged but for the
+[known differences](#known-differences-from-023).
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-R2004 | `mysql_rows` against a server whose certificate chains to a system CA and not to `ca_file` | connects | PIE-R2004 `CONNECTION_FAILED` in the TLS handshake |
+
+### Execution and interop in the native build
+
+Pietto now also runs its runtime in Rust:
+`compile_query`, `export_bundle` and `load_bundle`; `execute` on every
+route, with its handles and batches; the workspace, job and sink calls,
+`save` and `relay_live`, publication and R2, `open_saved_read` and
+`verified_export`; the six functions of `pietto.interop`; and project
+`emit-sql`, `compile_sql` and `compile_all_sql` for SQLite and DuckDB.
+Each gives the bytes that `0.2.3` gives, its refusals included,
+but for the [known differences](#known-differences-from-023). `ResultBatch`, `ResultHandle`,
+`SavedRead` and `VerifiedExport` are the native module's classes, which
+carry the documented surface of `0.2.3`'s: their docs,
+signatures and dataclass fields, subclassing and the interpreter's own
+`TypeError` for a call that does not bind.
+
+The drivers are compiled into the native module, their versions pinned
+in its code identity, while each route still needs its extra and refuses
+a missing one as `0.2.3` did: `postgres_rows` and `mysql_rows`
+use the native module's own clients, with TLS through `rustls` trusting
+only the caller's CA; `sqlite_file`, the job store and the sink use the
+native build's own SQLite 3.53.1; `duckdb_arrow` runs DuckDB `2.0.1`
+with `icu`, `json` and `parquet` beside its core functions, as the
+`duckdb` package does, so its extensions and collations are
+`0.2.3`'s; and `postgres_adbc` loads the installed
+`adbc-driver-postgresql` library through ADBC's C interface. Pietto
+never opens a job store, sink or SQLite file through two SQLite
+copies on Pietto's own paths.
+
+### The command line in the native build
+
+Pietto now reads the command line in Rust: every `pietto`
+command and `pietto.compiler` parse their arguments with Pietto's
+own port of `argparse`, which gives the values that the running
+interpreter's `argparse` gives and writes its usage, help and error
+texts at the terminal's width. On a CPython release outside those whose
+`argparse` it was read from, 3.13.12 to 3.13.18 and 3.14.0 to 3.14.10,
+those texts may differ from that release's own.
+
+### Nesting limits in the native build
+
+The native build bounds how deeply an expression may nest with limits of
+its own, so that deep nesting is refused rather than overflowing the
+stack. They follow the limits that Python's recursion set in `0.2.3` on
+CPython 3.13.13, where `pietto.execution.compile_query` also moves them
+with the caller's Python frames and `sys.getrecursionlimit()`, and the
+native build refuses as `0.2.3` does, but earlier in these cases:
+
+- a joined query's `on` that chains a comparison and Boolean fields with
+  `and`, as `on rows.id == r.id and rows.flag and rows.flag`: one level
+  earlier;
+- in a project with `schema_version = 1`, a `let` value chained with `+`
+  that only `select` reads, in `pietto lsp`: one level earlier;
+- `compile_query` after `sys.setrecursionlimit` raises the limit past
+  1000 plus the caller's frames: the limits that 1000 sets;
+- a nest that a closing token ends, such as parentheses, `abs(abs(…))`,
+  `coalesce(…, 1)`, `id + (id + (…))` or `id in (id in (…))`: 6 to 20
+  levels earlier than a `0.2.3` process that parses it for the first
+  time, and earlier still than one that has parsed such nests before;
+- a chain of unary operators before `any(…)` or before an aggregate's
+  arguments after `order by`, in some positions, such as a type argument
+  or a select item, as `- - … any(id for c in rows)`: one level
+  earlier.
+
+### The vocabulary file
+
+The wheel now carries `pietto/vocabulary.json`, which
+`importlib.resources.files("pietto").joinpath("vocabulary.json")` reads:
+the token and rule names of the generated lexer and parser and the
+built-in function, type, aggregate and window function names. The Pietto
+extension for VS Code reads it in place of `pietto.generated` and the
+semantic modules, which `0.2.4` retires. It is alpha and for the editor
+extension only: its name, location and format may change in any release,
+as [editor support](editor-lsp.md#the-vocabulary-file-alpha)
+states.
+
+### ADBC without adbc-driver-manager
+
+`pietto[execute-postgres-adbc]` no longer pins `adbc-driver-manager`: the
+`postgres_adbc` route loads the driver library of the pinned
+`adbc-driver-postgresql==1.13.0` with the ADBC driver manager built into the
+wheel, finds the driver package without importing it, and neither checks
+nor imports `adbc_driver_manager`. The driver package still installs its
+own `adbc-driver-manager` dependency, of whatever version it accepts, where
+`0.2.3` refused any version but `1.13.0` with `PIE-R2002`
+`POSTGRES_ADBC_DRIVER_PROFILE`. A shadowing `adbc_driver_postgresql` package
+is still refused with that code, now before it is imported, and the driver
+library must still be the file that the pinned distribution's `RECORD`
+lists.
+
+### A read of a relation cycle member
+
+When a table or query reads a member of a relation cycle, such as a
+relation `let` that reads itself, with an `in` or `scalar` read in its
+WHERE, `check`, `explain` and `emit-sql` of the project now report the
+cycle's PIE-S2302, and a `scalar` read's PIE-S2348 as for a read of any
+failing relation. `0.2.3` stopped there with an internal ValueError
+(`explain` and `emit-sql` refused the project).
+
+### DuckDB without the duckdb package
+
+`pietto[execute-duckdb]` now installs `pyarrow==26.0.1` alone: the
+`duckdb_arrow` route runs the DuckDB `2.0.1` engine built into the wheel,
+so the extra no longer installs `duckdb` and the route neither checks nor
+imports a `duckdb` or `_duckdb` module. An environment without the package
+runs the route, and an installed one of another release, `2.0.0` from
+`0.2.2` included, or a shadowing copy changes nothing: `0.2.3` refused them
+with `PIE-R2001` `EXECUTION_DEPENDENCY_MISSING` or `PIE-R2002`
+`EXECUTION_DRIVER_VERSION`. The engine must still report `v2.0.1` and its
+source id (`PIE-R2002` `DUCKDB_DRIVER_PROFILE`). `THIRD_PARTY_NOTICES.md` no
+longer lists the `duckdb` package; the engine's own notices stay under
+"Native wheels".
+
+### Known differences from 0.2.3
+
+Until the first stable release no release owes compatibility with an
+earlier one
+([compatibility policy](spec/compatibility-policy-v1.md#before-the-first-stable-release)):
+`0.2.3` is the regression oracle, and `0.2.4` differs from it only where
+its own answer is also correct. Each difference is one line here; those
+that a conformance corpus cell or a reproducer test shows are also rows of
+`tests/conformance/register.toml`, named in parentheses.
+
+- `postgres_rows` and `mysql_rows` with a `ca_file` refuse in the TLS
+  handshake, with `PIE-R2004` `CONNECTION_FAILED`, a server certificate
+  that names the host only in its common name, which libpq or OpenSSL
+  accepted, and any other certificate that Pietto's TLS client refuses
+  (RG-SW-23, RG-SW-23-MYSQL).
+- `postgres_rows` neither checks nor imports psycopg, so `PSYCOPG_IMPL`, a
+  findable `psycopg_c` or another psycopg no longer refuses
+  ([PostgreSQL without psycopg](#postgresql-without-psycopg); RG-D-L3N2-2).
+- `postgres_adbc` refuses a driver library whose bytes differ from what
+  `adbc-driver-postgresql`'s `RECORD` lists, with the detail
+  `POSTGRES_ADBC_DRIVER_PROFILE`, where `0.2.3` loaded it (RD-R-W9-42).
+- A `sqlite_file` input, a workspace's `store.sqlite` or a reference sink's
+  `sink.sqlite` that another descriptor of the calling process holds open
+  is refused before it is opened, with `PIE-R2004` `SQLITE_FILE_IN_PROCESS`,
+  `PIE-R1009` `WORKSPACE_IN_PROCESS` or `SINK_IN_PROCESS`, since two copies
+  of SQLite in one process can corrupt it
+  ([one SQLite per file](execution.md#sqlite-file-route)) (RD-R-W9-35).
+- `duckdb_arrow` fails at the first read, with no batch, when DuckDB raises
+  an error after the result's first chunk, where `0.2.3` first delivered
+  the batches that DuckDB had buffered; both fail with `PIE-R3003`
+  (RD-R-W9-51).
+- `duckdb_arrow` neither checks nor imports duckdb or `_duckdb`, so a
+  shadowing `_duckdb` module first on `sys.path` or another duckdb
+  release no longer stops a query, which runs the engine built into the
+  wheel ([DuckDB without the duckdb package](#duckdb-without-the-duckdb-package);
+  RD-PL150-5).
+- On Linux aarch64 `create_workspace` refuses the wheel's SQLite build with
+  `PIE-R1009` `WORKSPACE_PROFILE_SQLITE`, where `0.2.3` accepted a
+  qualified ext4 mount (RG-SW-15).
+- An installed code file whose `RECORD` row was edited while the file is
+  unchanged gives the code a new identity, so `load_bundle` refuses a bundle
+  exported before with `PIE-R1005` `PUBLIC_BUNDLE_CODE_IDENTITY`; a
+  directory under the package that cannot be listed makes `compile_query`
+  and `load_bundle` refuse with `PIE-R1005` (RG-SW-13).
+- A `VerifiedExport` has the default `repr`, `dataclasses.replace`,
+  `asdict` and `astuple` raise `AttributeError` on it, and calling the
+  class raises `TypeError`; its fields and the rows it delivers are the
+  same (RG-SW-14).
+- On CPython 3.14 and later Pietto answers as `0.2.3` does on CPython
+  3.13.13 where `0.2.3` followed the interpreter: a `Timestamp` constant or
+  `--set` value at `24:00:00` is refused, and module import names and R2's
+  `purpose` are read with Unicode 15.1's tables.
+- After a syntax error the parser can report other diagnostics than
+  `0.2.3`, and both refuse the source with the same diagnostic codes:
+  the first diagnostic can name an earlier token or another expectation,
+  as `Unexpected 'f0'.` where `0.2.3` reported
+  `Unexpected 'f0'; expected 'in'.`; in a deep nest that also holds a
+  syntax error, either one can report
+  `Parser recursion limit exceeded while processing source.` where the
+  other reports the syntax error; and the follow-on diagnostics can be
+  fewer or other ones.
+- Nesting depth stays bounded, and a too-deep expression or project module
+  is refused with the same diagnostics, but some thresholds differ from
+  `0.2.3`'s ([nesting limits](#nesting-limits-in-the-native-build)).
+- `compile_sql` and `compile_all_sql` of `pietto.compiler`, given a
+  project path that holds a NUL character, return `INPUT_REJECTED` with
+  the `project_root` error "Project root does not exist or is not
+  accessible." where `0.2.3` said "Project root could not be pinned."
+- `pietto lsp` still analyses only when its input falls idle, but it
+  reads faster than `0.2.3`: when a client writes faster than the server
+  reads, it can publish diagnostics earlier and answer deferred requests
+  in another order, and when the input breaks or ends, requests still
+  waiting for an idle point can go unanswered where `0.2.3` answered
+  them, or the other way round. Every answer that both give and the
+  diagnostics of each document version are the same.
+- Compiled bundles and saved jobs that an earlier release made are refused,
+  as between any two releases: `load_bundle` with `PIE-R1005`, and every
+  call given such a saved job but `inspect_job` with `PIE-R1009`
+  `JOB_COMPATIBILITY`.
+
+### MySQL without mysql-connector-python
+
+`pietto[execute-mysql]` now installs `pyarrow==26.0.1` alone: the
+`mysql_rows` route connects with the MySQL client built into the wheel, so
+the extra no longer installs `mysql-connector-python` and the route neither
+checks nor imports it. An environment without it runs the route, and an
+installed one of another version or a shadowing `mysql` package changes
+nothing: `0.2.3` refused them with `PIE-R2001`
+`EXECUTION_DEPENDENCY_MISSING` or `PIE-R2002` `EXECUTION_DRIVER_VERSION`.
+The route checks PyArrow instead: an absent one is `PIE-R2001` and another
+release `PIE-R2002`, before any connection, and a job of the route is
+refused for them when it is submitted. `THIRD_PARTY_NOTICES.md` no longer
+lists `mysql-connector-python`.
+
+### Native wheels for four platforms, and no sdist
+
+`0.2.4` publishes four wheels, each a `cp313-abi3` wheel that installs on
+CPython 3.13 or later ([CPython 3.13 or later](#cpython-313-or-later)), and
+no sdist (PL.143 (7)):
+
+| Platform | Wheel tag | Support |
+| --- | --- | --- |
+| Linux x86-64, glibc 2.28 or later | `manylinux_2_28_x86_64` | as `0.2.3` claimed it |
+| Windows x86-64 | `win_amd64` | as `0.2.3` claimed it: compile-only |
+| Linux aarch64, glibc 2.28 or later | `manylinux_2_28_aarch64` | installs; not verified |
+| macOS arm64, macOS 11.0 or later | `macosx_11_0_arm64` | installs; not verified |
+
+The [support matrix](spec/support-matrix-v1.md#interpreters-and-platforms)
+keeps every claim that `0.2.3` made on CPython 3.13 and 3.14 and adds no
+qualified cell; the package
+classifiers still name Linux and Windows only. There is no wheel for
+free-threaded CPython such as `3.14t`, for another Python implementation,
+for Linux with musl or with glibc before 2.28, for macOS x86-64, for
+Windows arm64 or for another architecture. With no sdist, an installer
+there does not build Pietto from source: it finds `0.2.3`'s pure wheel or
+installs nothing: pip 26.1.1 and uv 0.11.19 both resolve to that wheel
+there, measured offline, but on free-threaded CPython, where only pip was
+measured. CPython 3.15 installs the abi3 wheel, and nothing is
+verified there.
+
+Each wheel builds in Pietto's native code, its own SQLite 3.53.1 and its
+DuckDB engine with the extensions that the `duckdb==2.0.1` package of
+`0.2.3` loads, `core_functions`, `icu`, `json` and `parquet`. The
+execution extras pin only what their route loads: PyArrow, and for
+`execute-postgres-adbc` also `adbc-driver-postgresql`, whose driver
+library that route loads. The native build imports none of `psycopg`,
+`mysql-connector-python`, `duckdb` or `adbc-driver-manager`, and no route
+checks them ([PostgreSQL without psycopg](#postgresql-without-psycopg)).
+
+SQLite's qualification now follows the wheel, not the interpreter.
+`sqlite_file` and the job store check the SQLite that the wheel carries,
+the measured build of SQLite 3.53.1 compiled by the release recipe, and no
+longer the SQLite that CPython's `sqlite3` links. On Linux x86-64 an
+interpreter whose own SQLite did not qualify, such as one that links the
+system's SQLite, now passes the check. On every other platform
+`sqlite_file` still refuses with `PIE-R2002` `SQLITE_BUILD`, and the job
+store stays unavailable: on Linux aarch64 `create_workspace` refuses with
+`PIE-R1009` `WORKSPACE_PROFILE_SQLITE`, a known difference, on macOS with
+`WORKSPACE_PROFILE_PLATFORM`, and on Windows reading a workspace or
+saved-result name from `pietto.execution` raises `ModuleNotFoundError` for
+`fcntl`, both as in `0.2.3`. Saved results, relay, jobs, R2 and
+`sqlite_file` stay alpha, qualified on CPython 3.13.13.
+
+Each wheel carries in its `.dist-info/licenses/` the license texts of the
+code that it builds in, which `THIRD_PARTY_NOTICES.md` lists under Native
+wheels: the Rust crates and the Rust standard library, DuckDB and the code
+that it bundles, and the C++ runtime of the wheel's platform. The ANTLR
+texts leave the wheel with the generated parser that `0.2.3` shipped.
+
+### PostgreSQL without psycopg
+
+`pietto[execute-postgres]` now installs `pyarrow==26.0.1` alone: the
+`postgres_rows` route connects with the PostgreSQL client built into the
+wheel, so the extra no longer installs `psycopg[binary]`, and the route
+neither checks nor imports psycopg, psycopg-binary or a `psycopg_c`
+module. An environment without psycopg runs the route, and an installed
+psycopg of another version, a shadowing copy, `PSYCOPG_IMPL` and a
+findable `psycopg_c` change nothing: `0.2.3` refused them with
+`PIE-R2001` `EXECUTION_DEPENDENCY_MISSING`, `PIE-R2002`
+`EXECUTION_DRIVER_VERSION` or `PIE-R2002` `POSTGRES_DRIVER_LIBRARY`. An
+absent PyArrow is still `PIE-R2001` and another release `PIE-R2002`,
+before any connection, and a job of the route is refused for them when it
+is submitted. `THIRD_PARTY_NOTICES.md` no longer lists psycopg or
+psycopg-binary.
+
+### CPython 3.13 or later
+
+`0.2.4` requires CPython 3.13 or later; Python 3.12 users stay on `0.2.3`.
+Its wheels are `cp313-abi3` wheels that declare `Requires-Python: >=3.13`
+(PL.149 (2)), so pip and uv on CPython 3.12 resolve `pietto` to
+`0.2.3`'s pure wheel, which keeps working there, and refuse a `0.2.4` wheel
+named on the command line for its Python requirement. On CPython 3.12 a
+daemon thread still inside a call into the native extension when the
+interpreter exits can end the process with `SIGABRT` (CPython gh-87135,
+fixed from 3.13), which the extension cannot prevent.
+
+### The Python implementation is retired
+
+`0.2.4` switches Pietto to its native build. Every install now runs the
+compiler, the CLI, `pietto lsp`, execution and the checks of
+`pietto.interop` in the extension module `pietto._native`, and the Python
+implementation that `0.2.3` shipped has left the package. `0.2.3` is the
+regression oracle, not a contract
+([before the first stable release](spec/compatibility-policy-v1.md#before-the-first-stable-release)):
+for every program, project, request and file, `0.2.4` gives the bytes that
+`0.2.3` gives on CPython 3.13.13 on Linux x86-64, its stdout and stderr,
+exit codes, JSON, SQL, diagnostic texts and written files, but for the
+[breaking changes and repairs](#breaking-changes-and-repairs-against-023)
+and the [known differences from 0.2.3](#known-differences-from-023), the
+version that `pietto --version` and `pietto lsp`'s `serverInfo` print, and
+a compiled bundle's identity records (`QueryBundle`'s `pin`, `producer`
+and `compatibility`), which name the build. The
+conformance corpus in `tests/conformance/` checks this against `0.2.3`'s
+stored outcomes (on every change of Pietto, CI compares a fixed subset
+of 399 of its 75,382 cells on CPython 3.13.13 on Linux x86-64: 366 of
+the CLI's commands and `pietto.compiler`, 3 bundle exports, 8 of
+`pietto lsp` and 22 execution sessions; Linux aarch64 then runs the
+same 399 cells against that run's Linux x86-64 outcomes, and macOS arm64
+the same 399 and Windows x86-64 the 369 that are neither `pietto lsp`
+cells nor execution sessions against `0.2.3` on the same runner, macOS's
+execution sessions against the Linux x86-64 outcomes; aarch64 and macOS
+refuse the two `sqlite_file` sessions by design with PIE-R2002
+`SQLITE_BUILD`, as the comparison expects).
+
+The switch retires the Python names that only the Python implementation
+gave a meaning (PL.109 (7)); `0.2.3`'s documentation marked them
+deprecated:
+
+- the `.ast` of the result of `pietto.parser_api.parse_source(source)` and
+  the AST objects behind it; `parse_source(source).diagnostics` stays;
+- `pietto.semantic`, `pietto.ir` and their exports, among them `analyze`,
+  `build_ir` and `ScriptIR`, and `pietto.sql.emit_postgres_sql`, which
+  took that IR: compile with `pietto emit-sql` or
+  [`pietto.compiler`](spec/python-compile-api-v1.md) instead;
+  `pietto.sql`'s `SqlArtifact`, `SqlArtifactKind` and `SqlResult` stay;
+- `pietto.generated` and `pietto.indentation`, and with them the tool
+  contract that `0.2.3` kept for the VS Code extension's sync script. The package
+  carries the [vocabulary file](editor-lsp.md#the-vocabulary-file-alpha)
+  `pietto/vocabulary.json` for the extension instead, an alpha surface
+  whose name and format may change in any release;
+- every other module of the Python implementation, none of them public:
+  341 files and 371,767 lines are deleted from `src/pietto`, the
+  generated parser moves to `tools/parser_oracle/` for development only,
+  and 23 small Python modules stay, which call the extension.
+
+The [compatibility policy](spec/compatibility-policy-v1.md#python-surface-and-module-boundary)
+lists the Python names that stay public. `antlr4-python3-runtime` leaves
+the install: the core package depends on no other distribution.
+
+`pietto.execution`'s `ResultBatch`, `ResultHandle`, `SavedRead` and
+`VerifiedExport` are now classes of the extension module. They keep their
+names, documentation, signatures and data; how a `VerifiedExport` object
+behaves as a Python object differs, as the known differences state.
+
+Three contract sentences written in the Python implementation's terms are
+restated without changing what they promise:
+
+- the command line's usage messages are the text of the running
+  interpreter's `argparse` as Pietto has read it, for CPython 3.13.12 to
+  3.13.18 and 3.14.0 to 3.14.10; a later micro version
+  prints the text of the newest one read in its minor version, and CPython
+  3.15 or later that of 3.14.10
+  ([Python compile API](spec/python-compile-api-v1.md#equality-law));
+- `postgres_rows` checks a server's certificate with Pietto's own TLS
+  client, no longer with libpq, and `mysql_rows` no longer with OpenSSL
+  ([TLS](spec/support-matrix-v1.md#tls));
+- `sqlite_file`, the job store and reference sinks run the SQLite that the
+  wheel carries, no longer the standard library's `sqlite3`
+  ([SQLite file route](execution.md#sqlite-file-route)).
+
+`0.2.4` also requires CPython 3.13 or later: on CPython 3.12 an installer
+keeps `0.2.3` ([CPython 3.13 or later](#cpython-313-or-later)).
+
+The releases after `0.2.4` stay `0.2.x` until the work of Phases 84 to 89
+has shipped. They follow the compatibility policy's rules on repairs and
+how they are listed, although no release before the first stable one owes
+compatibility, and the breaking items planned after the switch, such as
+Nullability v2, wait for `0.3.0`
+([the releases after `0.2.4`](spec/compatibility-policy-v1.md#the-releases-after-024)).
+
+### Known limitations of 0.2.4
+
+- The check that refuses a SQLite file held by the calling process reads
+  `/proc/self/fd`; where it cannot, or when the file is opened after
+  Pietto's open, it is not seen: do not open these files with another
+  SQLite library in a process that runs Pietto calls on them
+  ([SQLite file route](execution.md#sqlite-file-route)).
+- The parser can take much longer than `0.2.3` to refuse a source with a
+  long run of tokens that it must skip, such as `from` repeated inside a
+  `union all:` block: the diagnostic is the same, but the time grows with
+  the square of the run's length, about 39 s against `0.2.3`'s 2.4 s at
+  20,000 repetitions. A fix is planned.
+- Linux aarch64 and macOS arm64 are not verified; Windows stays
+  compile-only.
+- CPython 3.15 installs and nothing is verified there.
+- The [known limitations of 0.2.3](#known-limitations-of-023) that the
+  subsections above do not change still hold, MySQL beyond the cadence,
+  MySQL enum values and the key-choice bounds among them.
+
 ## The 0.2.x freeze public alpha release notes — 0.2.3
 
 **Status:** These notes cover `0.2.3`, the freeze release of the `0.2.x`

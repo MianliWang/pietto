@@ -9,9 +9,9 @@ their own ([SQLite single files](#sqlite-single-files),
 [DuckDB local path](#duckdb-local-path)), and
 [Platforms and qualification](#platforms-and-qualification) gathers what the
 other pages claim for each platform.
-It describes `0.2.4`, whose changes the fragments in
-`docs/release-notes.d/` give until its release commit assembles them into
-the [release notes](release-notes.md). Each row was recorded by running one
+It describes `0.2.4`, whose
+[release notes](release-notes.md#the-native-switch-public-alpha-release-notes--024)
+give each change. Each row was recorded by running one
 plain example of the family through these commands, with a project emission
 contract that declares every premise
 ([project SQL emission](project-package.md#project-sql-emission)). A cell

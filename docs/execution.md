@@ -1,18 +1,18 @@
 # Execution
 
-**Version:** This document describes the public API of the `0.2.3`
+**Version:** This document describes the public API of the `0.2.4`
 candidate. Release availability is established only when the exact accepted
-files appear on the versioned GitHub pre-release and PyPI `0.2.3` channels.
+files appear on the versioned GitHub pre-release and PyPI `0.2.4` channels.
 The published `0.1.2` distributions select `pyarrow==25.0.1`; the published
 `0.1.3`, `0.1.4`, `0.1.5`, `0.1.6`, `0.1.7`, `0.1.8`, `0.1.9`
 and `0.1.10` distributions select `pyarrow==26.0.0`, and the published
-`0.1.11`, `0.1.12`, `0.2.0`, `0.2.1` and `0.2.2` distributions and `0.2.3` select `pyarrow==26.0.1`. The published `0.1.5` distributions select
+`0.1.11`, `0.1.12`, `0.2.0`, `0.2.1`, `0.2.2` and `0.2.3` distributions and `0.2.4` select `pyarrow==26.0.1`. The published `0.1.5` distributions select
 `mysql-connector-python==26.7.0`, `adbc-driver-postgresql==1.12.0` and
 `adbc-driver-manager==1.12.0`; the published `0.1.6`, `0.1.7`, `0.1.8`,
-`0.1.9`, `0.1.10`, `0.1.11`, `0.1.12`, `0.2.0`, `0.2.1` and `0.2.2` distributions and `0.2.3` select `mysql-connector-python==26.10.0` and
-`1.13.0` of both ADBC packages; `0.2.0` added the `execute-duckdb` extra with
-`duckdb==2.0.0`, which `0.2.1` and `0.2.2` keep; `0.2.3` selects the DuckDB
-maintenance's `duckdb==2.0.1` (D79.32). The historical `0.1.1` wheel does
+`0.1.9`, `0.1.10`, `0.1.11`, `0.1.12`, `0.2.0`, `0.2.1`, `0.2.2` and `0.2.3` distributions select `mysql-connector-python==26.10.0` and
+`1.13.0` of both ADBC packages, and `0.2.4` selects `adbc-driver-postgresql==1.13.0` alone; `0.2.0` added the `execute-duckdb` extra with
+`duckdb==2.0.0`, which `0.2.1` and `0.2.2` keep; the published `0.2.3` selects the DuckDB
+maintenance's `duckdb==2.0.1` (D79.32), and `0.2.4` builds DuckDB `2.0.1` into the wheel. The historical `0.1.1` wheel does
 not provide this surface.
 
 The dependency maintenance of `0.1.11` pins `pyarrow==26.0.1` and
@@ -151,7 +151,7 @@ database execution or supported Windows execution profile.
 
 ## Install
 
-The `0.2.3` distribution exposes `pietto.execution`. Install the extra of the
+The `0.2.4` distribution exposes `pietto.execution`. Install the extra of the
 route you use from PyPI into a fresh virtual environment:
 
 ```bash
@@ -164,7 +164,7 @@ pip install "pietto[execute-postgres]"
 | `execute-postgres-adbc` | `postgres_adbc` | `adbc-driver-postgresql==1.13.0`, whose driver library the ADBC driver manager built into the wheel loads; the driver package's own `adbc-driver-manager` dependency is installed but never imported (`0.2.3` adds `adbc-driver-manager==1.13.0`) |
 | `execute-mysql` | `mysql_rows` | nothing more: the MySQL client is built into the wheel (`0.2.3` adds `mysql-connector-python==26.10.0`) |
 | `execute-duckdb` | `duckdb_arrow` | nothing more: the DuckDB engine is built into the wheel (`0.2.3` adds `duckdb==2.0.1`, the published `0.2.2` `2.0.0`) |
-| `arrow` | `sqlite_file` | nothing more: SQLite comes with Python |
+| `arrow` | `sqlite_file` | nothing more: SQLite is built into the wheel (`0.2.3` uses the SQLite that CPython's `sqlite3` links) |
 
 Each extra also selects `pyarrow==26.0.1` (the published `0.1.10` selects
 `26.0.0`), because captured results are Arrow IPC; saved-result use without any database driver needs only `pietto[arrow]`.
@@ -2013,8 +2013,8 @@ or a successful semantic check alone establishes none of those premises.
   environment that built it); there is no migration between versions. The
   identity is read from the installed files at each call, so restart running
   processes after the installed code changes.
-  A bundle or saved-job record made under `0.2.2` or earlier is refused under
-  `0.2.3` by the changed code identity: `load_bundle` refuses such a bundle's
+  A bundle or saved-job record made under `0.2.3` or earlier is refused under
+  `0.2.4` by the changed code identity: `load_bundle` refuses such a bundle's
   records with `PIE-R1005`, and every call given such a `job` but
   `inspect_job` refuses it with `PIE-R1009` and `detail`
   `JOB_COMPATIBILITY`: `save` or `save_recoverable` with that `job`,
@@ -2023,8 +2023,8 @@ or a successful semantic check alone establishes none of those premises.
   preserved; use their matching old environment. Pietto supplies no
   migration or rewrite.
   `0.1.11` changed compiled marks from `(7, 1, 7, 1)` to `(8, 1, 8, 1)`
-  once, and `0.1.12`, `0.2.0`, `0.2.1`, `0.2.2` and `0.2.3` keep them.
-  Keep `pietto==0.2.2` for its retained bundles and jobs; a new matching
+  once, and `0.1.12`, `0.2.0`, `0.2.1`, `0.2.2`, `0.2.3` and `0.2.4` keep
+  them. Keep `pietto==0.2.3` for its retained bundles and jobs; a new matching
   environment requires recompilation from source.
   Recompiling does not convert saved results or rerun a query. Reading old
   results follows their separate format, code-identity and trust contract;
