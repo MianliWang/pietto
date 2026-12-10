@@ -10,7 +10,7 @@ separate SQLite project adapter, with `having`, `count_distinct`, `avg` of an
 except `sum` in single files, and (in tier 1b) the read-only execution of a
 caller's SQLite file. It is qualified only for SQLite `3.53.1` with the
 source id and the 46 compile options of the measured build, under CPython
-3.13.13 and 3.12.13 on Linux x86-64; every other build and platform is not
+3.13.13 on Linux x86-64; every other build and platform is not
 qualified, and there the SQL text is the same but nothing runs.
 
 From the freeze release `0.2.3`, the emission side changes only as the

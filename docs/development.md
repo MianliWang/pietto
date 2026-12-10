@@ -96,13 +96,14 @@ on the remote, the GitHub release a draft or public, and PyPI without some of
 the wheels. A rerun then stops at its remote check, so the operator finishes
 the release by hand. Before it tags, `--execute` checks three green runs on the
 release commit. Natural CI is the one `push` run of `ci.yml` on `main`, attempt 1,
-with exactly `--ci-jobs` jobs, all successful (43 from CI topology 6). The
-Windows workflow, which holds the native 3.13 context too from topology 6
-(PL.145), runs on no push (PL.140), so once `main` is the release
+with exactly `--ci-jobs` jobs, all successful (45 from CI topology 7,
+PL.153 (4)). The Windows workflow, which from topology 7 holds only the
+Windows jobs, on a Windows wheel of its own (PL.153 (4)), runs on no push
+(PL.140), so once `main` is the release
 commit and its natural CI is green, the operator dispatches it on `main`
 (`gh workflow run windows.yml --ref main`), which triggers CI under the
 release's authorization; `--execute` then needs its one `workflow_dispatch`
-run on that commit, attempt 1, with all 19 jobs successful, and every other
+run on that commit, attempt 1, with all 7 jobs successful, and every other
 Windows run on that commit, such as a daily run while it was `main`'s head,
 completed and green on attempt 1. From L4 the release wheels' workflow,
 `rust-release.yml`, runs on no push either (PL.141 (3)): the operator
@@ -175,9 +176,10 @@ package-smoke audits locally only when their owned risk surfaces change, and
 the other [native checks](#native-validation) when their input closure changes.
 Natural CI remains the final independent Python 3.13 and 3.14 coverage owner:
 `.github/workflows/ci.yml` on each push and pull request, and, from CI topology 5
-(PL.140), its nine Windows jobs in `.github/workflows/windows.yml`, which runs
-each day on `main`'s head and on each release commit. From the `0.3.0`
-switch every Python job of both runs a wheel built from the commit.
+(PL.140), its Windows jobs, seven from topology 7 (PL.153 (4)), in
+`.github/workflows/windows.yml`, which runs each day on `main`'s head and on
+each release commit. From the `0.2.4` switch every Python job of both runs a
+wheel built from the commit.
 The current runtime shards (six per Python) and completion consumers are
 specified by [CI governance](architecture/ci-workload-governance-v1.md); older monolithic
 and no-gain records below retain their historical applicability.
@@ -298,7 +300,7 @@ unmarked or special nodes stay local; only explicitly declared ordinary
 `general-runtime` nodes may appear in Teach's exact plan subset, never one of
 `tests/test_harness_validation_runner_receiver.py`, which tests these rules
 (`LOCAL_ACCEPTANCE_FILES`). The plan keeps
-the seven existing partitions and proves each remote/local complement is complete
+the six existing partitions and proves each remote/local complement is complete
 and disjoint. Teach runs only static gates and its nonempty subset using
 `scripts/ci_validation.py run --nodes-file`, on the wheel that Gate 2 built
 (PL.143 (11)): `validation_runner_receiver.py create --wheel` binds that
@@ -324,12 +326,13 @@ coverage.
 
 ## Native validation
 
-From the `0.3.0` switch, Pietto is the Rust workspace `rust/` under the glue
+From the `0.2.4` switch, Pietto is the Rust workspace `rust/` under the glue
 package `src/pietto`, and `pyproject.toml` builds its one wheel with maturin,
 its build back end (`[tool.maturin]`; PL.109 (3) and the
 [Phase90 route](phases/phase-90/route.md)). Every Gate 2 validation builds
-that wheel and runs the authoritative validation on it; with the other checks
-below, that is the validation. The native checks are:
+that wheel, or takes an earlier Gate 2's as below, and runs the
+authoritative validation on it; with the other checks below, that is the
+validation. The native checks are:
 
 - `cargo fmt --manifest-path rust/Cargo.toml --all --check`;
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`, run in
@@ -397,8 +400,14 @@ One more tool lands with L3: `scripts/vendor_duckdb.py` rebuilds
 compares and writes nothing; Gate 2 and natural CI's `Native / Rust lint`
 run it before the crate graph.
 
-The wheel and the validation on it run in every Gate 2. The other native
-checks' input closure is `rust/`; the build back end, `[build-system]` and
+The validation on the wheel runs in every Gate 2, and so does the wheel's
+build, but for a Gate 2 whose candidate differs from the commit of the
+newest passing Gate 2 only in `docs/`, `tests/` and `AGENTS.md`, and in no
+file of the input closure below, and whose image id and build script are
+that Gate 2's: it may take that Gate 2's wheel, checked by its sha256,
+instead of building it again. A release's Gate 2 and one that runs the
+native checks with no change in their closure always build it (PL.154 (1)).
+The other native checks' input closure is `rust/`; the build back end, `[build-system]` and
 `[tool.maturin]` in `pyproject.toml`, with `ci/maturin-requirements.txt` and
 the root `rust-toolchain.toml`; `src/pietto/**/*.py`, the glue that the build
 hashes into its code identity; the root `.gitignore`, which maturin's walk of
@@ -406,8 +415,10 @@ hashes into its code identity; the root `.gitignore`, which maturin's walk of
 `.rustfmt.toml`, which cargo and `rustfmt` would read; the checks' own tools,
 `scripts/crate_graph.py`, `scripts/privacy_scan.py`, `scripts/dump_parse.py`,
 `scripts/gen_parser_tables.py`, `scripts/gen_vocabulary.py` and
-`scripts/vendor_duckdb.py`, with the `tools/parser_oracle/` they read; and the
-full-corpus comparison's divergence register,
+`scripts/vendor_duckdb.py`, with the `tools/parser_oracle/` they read,
+`grammar/Pietto.g4`, the source of the oracle parser that it holds, and
+`uv.lock`, which locks the tools; and the full-corpus comparison's
+divergence register,
 `tests/conformance/register.toml`. As the generated, golden and package checks
 do, they join the one authoritative validation on the integration host, with
 the Rust toolchain that `rust-toolchain.toml` pins and a C/C++ compiler,
@@ -454,30 +465,53 @@ From L3 Gate 2 builds its native wheel by the release recipe: in the PyPA
 clean export of the candidate with `SOURCE_DATE_EPOCH` its commit's time,
 so that its bundled SQLite is the qualified build (PL.138 (8), PL.143 (4),
 PL.144 (6)); a rehearsal's wheel of the same tree, checked by sha256, is
-its cross-check. When the tree holds `rust/crates/pietto-execution`, Gate 2
-also runs, on that wheel and with the sandbox's tools and stored bytes at
-the commit that it records: PL.123's SQLite campaign on the candidate's
-tests and the drivers' requalification under r19's 3.5 B (PL.141 (2)),
-the carried SQL-text cells and the 1,212 engine cells against PostgreSQL
-and MySQL under PL.14's slot locks; the full corpus's database-free
-execution cells; the tests of `pietto-execution` and `pietto-jobs`, built
-in the same image and run on the host's qualified ext4, their two
-qualified-storage tests first; and the server cells, the PostgreSQL and
+its cross-check. From L5 the recipe is the tree's own
+`tools/native/release/build-manylinux.sh`, as the release workflow runs it.
+L3's and L4's Gate 2 also ran, on that wheel, PL.123's SQLite campaign on
+the candidate's tests and the drivers' requalification under r19's 3.5 B
+(PL.141 (2)): the carried SQL-text cells, compared with the Python
+implementation, and the 1,212 engine cells. From L5 every Python cell runs
+on the wheel and no Python implementation is left to compare with: the
+carried cells retire, the engine cells stay and the probes cell below
+joins them, and the SQLite campaign's evidence is the validation's qualified storage and
+`tests/test_execution_api_sqlite_file.py` with
+`--pietto-sqlite-class=qualified`, admitting no skip, in an environment of
+the wheel with the `execute-duckdb` extra and the `engine-oracle`
+dependency group. In that environment Gate 2 also runs the `duckdb_arrow`
+route's pytest owner `tests/test_execution_api_duckdb_arrow.py` with
+`tests/test_sql_duckdb_emission.py`, admitting no skip and no failure.
+With the full-corpus comparison, Gate 2 runs, on that wheel and with the
+sandbox's tools and stored bytes at the commit that it records: the full
+corpus's database-free execution cells; the 1,212 engine cells against
+PostgreSQL and MySQL under PL.14's slot locks; the tests of
+`pietto-execution` and `pietto-jobs`, built in the same image and run on
+the host's qualified ext4, their two qualified-storage tests first; from
+L5 the probes cell, which joins the engine cells in the drivers'
+requalification (PL.141 (2)); and the server cells, the PostgreSQL and
 MySQL routes' owner tests of `pietto-exec` in release builds, one
 container per engine, whose records and server logs must equal the
-`0.2.3` oracle's. The server cells start with the host's load below 8 and
-the sandbox pools paused, and read the oracle's bytes from a cache that
-the lead refills from a live oracle before the Gate 2, byte for byte
-against any entry it holds; an entry counts only where its key, the
-digest of every input of the oracle's run, equals the run's, and a run
-whose bytes depend on the clock is never cached. Every difference fails
-the Gate 2 unless the candidate's register holds it. On that wheel,
-installed where `pietto._dispatch.implementation()` is `native` with the
-`execute-duckdb` extra, Gate 2 also runs the `duckdb_arrow` route's
-pytest owner `tests/test_execution_api_duckdb_arrow.py` with
-`tests/test_sql_duckdb_emission.py`, admitting no skip and no failure,
-since every other pytest environment that holds the extra runs the pure
-build.
+`0.2.3` oracle's. The probes cell runs the tree's execution probes on the
+wheel, in fresh prefixes made from the lock's exact wheels under CPython
+3.13.13, those that need a server against the pinned PostgreSQL 18.6 and
+MySQL 8.4.12 images under PL.14's slot locks, each family judged by its
+own checker, and every family must be accepted: the six families of
+`tests/_pietto_execution_api_probe.py`, among them `postgres_tls`, the
+TLS cells of both PostgreSQL routes with two CAs and three server
+certificates that the cell makes at run time, equal to `0.2.3`'s facts
+but for RG-SW-23's registered cell; the MySQL witness
+`tests/_pietto_execution_api_mysql_native.py`; the rows routes' public
+port `tests/_pietto_execution_rows_public.py`; the Phase70 joint
+acceptance on both engines; and the DuckDB matrix's public producer
+`tests/_pietto_execution_duckdb_native_public.py`, whose public sub-cases
+pass but RD-R-W9-51's and the one whose shadowing `_duckdb` module the
+route no longer checks. The probes cell runs after the other cells and
+before the server cells, and each starts with the host's load below 8 and
+the sandbox pools paused; the server cells read the oracle's bytes from a
+cache that the lead refills from a live oracle before the Gate 2, byte
+for byte against any entry it holds; an entry counts only where its key,
+the digest of every input of the oracle's run, equals the run's, and a
+run whose bytes depend on the clock is never cached. Every other
+difference fails the Gate 2 unless the candidate's register holds it.
 
 From L4 the release recipe is in the tree, and its workflow
 `.github/workflows/rust-release.yml` runs each day on `main`'s head and, by
@@ -628,8 +662,10 @@ Docker, engine lock, network access or new dependency is used, and no
 PostgreSQL or MySQL statement runs.
 
 The target is one measured build: release `3.53.1` together with the source id
-and compile options that `QUALIFIED_SQLITE_BUILD` in `src/pietto/sql/sqlite.py`
-records. A
+and compile options that `QUALIFIED_SQLITE_BUILD` in `tests/_pietto_sql_sqlite.py`
+records, the interpreter's SQLite with `COMPILER=clang-22.1.3` (pietto-sql's
+constant of that name records the wheel's build, which differs only in
+`COMPILER=`). A
 version alone is no identity, and the job store's constant is neither imported
 nor borrowed. PL.47 qualifies it under CPython 3.13.13 and 3.12.13, which
 link that build alike; the authoritative pytest gate runs the cells under
@@ -793,15 +829,16 @@ fresh `-I -B` interpreter, the no-effect cell in a network namespace with
 empty `HOME`, `TMPDIR` and working directory, and adds two public cells,
 cancellation from another thread and a deadline; `judge` judges the facts
 of one run, or compares two runs, with the frozen checker's own matchers
-against the regenerated oracle. Preregistration v9 froze the four helpers
+against the regenerated oracle. Preregistration v10 froze the four helpers
 with v8's `expected.json`, unchanged, and ran `run` and `judge` once on
 `0.2.4`'s native wheel on CPython 3.13.13, beside `pietto-execution`'s
 session witness `the_session_reads_back_what_0_2_3_sets`, which reads
 the extensions, settings and catalogs on the route's own connection:
 every public sub-case passed but C24's `overflow after batches forward`
-(RD-R-W9-51), and
+(RD-R-W9-51) and C03 c, whose shadowing `_duckdb` module the route no
+longer checks or loads, so its query completes (RD-PL150-5), and
 cancellation and the deadline ended as `CANCELLED` and `DEADLINE` (its one
-unit accepted on its first attempt on 2026-12-08).
+unit accepted on its first attempt on 2026-12-09).
 `_pietto_execution_duckdb_native_check.py` judges only the saved outputs,
 rows as bags, as tie classes under `order by`, as sub-multisets of the
 boundary class at a `limit` and as sub-multisets of the whole result where

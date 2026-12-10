@@ -109,9 +109,9 @@ records them. The DuckDB `2.0.1` upgrade (D79.32) moved the pin, the
 engine profile, the contract target and one read-back name, and
 preregistration v8 ran the native matrix again on `2.0.1` (every unit accepted
 on its first attempt on 2026-11-27). From `0.2.4` the route runs in the native
-extension, and preregistration v9 ran the matrix's public sub-cases there
+extension, and preregistration v10 ran the matrix's public sub-cases there
 through `pietto.execution`'s public names (its one unit accepted on its first
-attempt on 2026-12-08).
+attempt on 2026-12-09).
 
 ## Admission
 
@@ -1103,8 +1103,8 @@ directories, the extension and file cells in a network namespace with no
 interface but `lo`; the same probe ran on `2.0.0` beside it. It is not
 qualification evidence; preregistration v8's run is (every unit accepted on its
 first attempt on 2026-11-27), and for the native engine of `0.2.4`
-preregistration v9's (its one unit accepted on its first attempt on
-2026-12-08). Its raw outputs are owner-held working records
+preregistration v10's (its one unit accepted on its first attempt on
+2026-12-09). Its raw outputs are owner-held working records
 outside Git.
 
 - **Identity.** The installed `duckdb` `2.0.1` (`cp312-abi3`,
@@ -1165,7 +1165,7 @@ outside Git.
   those that follow the environment, `async_threads` and
   `http_client_pool_capacity` the cores and `secret_directory` `HOME`, and
   `duckdb_api`, which reads `rust` where the package reads `python/3.13`.
-  Preregistration v9's Rust probe, `pietto-execution`'s session witness,
+  Preregistration v10's Rust probe, `pietto-execution`'s session witness,
   asserts the extensions, the collations and both counts.
 
 ### B2 pin facts (T00)

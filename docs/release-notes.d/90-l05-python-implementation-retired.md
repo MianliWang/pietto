@@ -12,7 +12,16 @@ exit codes, JSON, SQL, diagnostic texts and written files, but for the
 [known differences from 0.2.3](#known-differences-from-023) and the version
 that `pietto --version` and `pietto lsp`'s `serverInfo` print. The
 conformance corpus in `tests/conformance/` checks this against `0.2.3`'s
-stored outcomes (<<FILL `90-PG`'s natural CI: the cells per family>>).
+stored outcomes (on every change of Pietto, CI compares a fixed subset
+of 399 of its 75,382 cells on CPython 3.13.13 on Linux x86-64: 366 of
+the CLI's commands and `pietto.compiler`, 3 bundle exports, 8 of
+`pietto lsp` and 22 execution sessions; Linux aarch64 then runs the
+same 399 cells against that run's Linux x86-64 outcomes, and macOS arm64
+the same 399 and Windows x86-64 the 369 that are neither `pietto lsp`
+cells nor execution sessions against `0.2.3` on the same runner, macOS's
+execution sessions against the Linux x86-64 outcomes; aarch64 and macOS
+refuse the two `sqlite_file` sessions by design with PIE-R2002
+`SQLITE_BUILD`, as the comparison expects).
 
 The switch retires the Python names that only the Python implementation
 gave a meaning (PL.109 (7)); `0.2.3`'s documentation marked them

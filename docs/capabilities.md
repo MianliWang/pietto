@@ -9,9 +9,9 @@ their own ([SQLite single files](#sqlite-single-files),
 [DuckDB local path](#duckdb-local-path)), and
 [Platforms and qualification](#platforms-and-qualification) gathers what the
 other pages claim for each platform.
-It describes `0.2.3`, whose
-[release notes](release-notes.md#the-02x-freeze-public-alpha-release-notes--023)
-give each change. Each row was recorded by running one
+It describes `0.2.4`, whose changes the fragments in
+`docs/release-notes.d/` give until its release commit assembles them into
+the [release notes](release-notes.md). Each row was recorded by running one
 plain example of the family through these commands, with a project emission
 contract that declares every premise
 ([project SQL emission](project-package.md#project-sql-emission)). A cell
@@ -174,14 +174,14 @@ refused alike for every target.
   alpha); before a statement that joins sources and aggregates, it checks
   each source's declared keys. A single file is never run.
 - **Support.** The SQL text and its goldens are tested wherever CI runs
-  (CPython 3.12, 3.13 and 3.14, 3.14 not in `0.2.2`). The native cells
+  (CPython 3.13 and 3.14, 3.14 not in `0.2.2`). The native cells
   qualify the SQL in process on one measured SQLite library only: release
   `3.53.1`, source id `2026-05-05
   10:34:17 c88b22011a54b4f6fbd149e9f8e4de77658ce58143a1af0e3785e4e6475127e9`
   and the 46 compile options that `QUALIFIED_SQLITE_BUILD` in
   `rust/crates/pietto-sql/src/sql/sqlite.rs` records, with the release
   recipe's compiler, the SQLite that the Linux x86-64 wheel carries from
-  `0.2.4`, observed under CPython 3.13.13 and 3.12.13 on Linux. A version
+  `0.2.4`, observed under CPython 3.13.13 on Linux. A version
   number alone is not that identity, and every
   other build, the SQLite of setup-python's interpreters in hosted CI,
   Windows and macOS included, is not qualified
@@ -205,7 +205,7 @@ limited, and with `Int` and `Float` arithmetic in the final projection.
 Other JOINs, other computed values and other aggregates are BLOCKED, an
 input table of more than 1,048,576 rows, or inputs whose columns named by
 the sources' fields measure more than 256 MiB together (read by the query or
-not), are refused, and it is qualified only with CPython 3.12 and
+not), are refused, and it is qualified only with CPython
 3.13 on Linux x86-64 with glibc 2.28 or later (see *Support* below).
 `0.2.0` and `0.2.1` carry only its first part, B1: a direct projection with
 at most one comparison of an `Int` field with one non-null `Int` parameter,
@@ -281,8 +281,8 @@ the legend above.
   the several inputs and JOINs, every unit accepted on 2026-11-18, all
   on `duckdb` `2.0.0`, then preregistration v8's on `2.0.1` (every unit
   accepted on its first attempt on 2026-11-27), on CPython 3.13.13 and 3.12.13,
-  and for `0.2.4`'s native engine preregistration v9's public sub-cases on
-  CPython 3.13.13 (its one unit accepted on its first attempt on 2026-12-08),
+  and for `0.2.4`'s native engine preregistration v10's public sub-cases on
+  CPython 3.13.13 (its one unit accepted on its first attempt on 2026-12-09),
   Linux x86-64, and the `arrow-ready` cell of natural CI, which runs one B1,
   three B2 and three second-tier queries. Other DuckDB releases and platforms
   are not qualified.
@@ -302,34 +302,34 @@ claims, and this page stays a hand-kept snapshot.
   qualified there, only within the Python versions, pins and builds that the
   cell names.
 - **CI-tested**: hosted CI runs the capability's tests there, on CPython
-  3.12, 3.13 and 3.14 (3.14 not in `0.2.2`), and that is no support claim.
+  3.13 and 3.14 (3.14 not in `0.2.2`), and that is no support claim.
   On Linux, CI runs every test area; on Windows, it runs the parser,
-  semantic, IR, plan, SQL, project, CLI and results tests and those of the
+  semantic, IR, SQL, project, CLI and results tests and those of the
   SQLite file route, which there assert its refusal, with no optional extra
   installed, and smoke-tests the installed wheel (the
   [Windows workflow](../.github/workflows/windows.yml), which runs each day
   and on each release commit,
   [Phase81 scope](roadmap.md#phase81-scope)).
 - **supported**: the page claims that the capability works there, on the
-  evidence that CI gathers there: on Linux, CPython 3.12.14 and 3.13.15 with
-  every test area; on Windows, CPython 3.12.10 and 3.13.15, without an
+  evidence that CI gathers there: on Linux, CPython 3.13.15 with
+  every test area; on Windows, CPython 3.13.15, without an
   optional extra.
 - **not claimed**: no page claims it; the cell says where a page states that
   it does not work.
 
 | Capability | Linux x86-64 | Windows x86-64 | macOS | Stated in |
 | --- | --- | --- | --- | --- |
-| Compiler and CLI: `check`, `emit-sql`, `fmt` and `explain` of single files and projects, with PostgreSQL and MySQL SQL | qualified: CPython 3.12 and 3.13, and 3.14 not in `0.2.2` | supported; not in `0.2.2` | not claimed | [Install](../README.md#install), [Installing a release](project-package.md#installing-a-release) |
+| Compiler and CLI: `check`, `emit-sql`, `fmt` and `explain` of single files and projects, with PostgreSQL and MySQL SQL | qualified: CPython 3.13 and 3.14, 3.14 not in `0.2.2` | supported; not in `0.2.2` | not claimed | [Install](../README.md#install), [Installing a release](project-package.md#installing-a-release) |
 | `emit-sql --project ROOT --all --output DIR` | qualified on supported Linux filesystems | supported on CPython 3.12.4 or later: written by path into owner-only directories (with no access list on a volume that keeps none, such as FAT32 or exFAT), with DIR's ancestors resolved by path; not in `0.2.2` | not claimed: not supported; batch stdout, one `--output FILE` or `compile_all_sql(...)` instead | [Project SQL emission](project-package.md#project-sql-emission), [What works now](../README.md#what-works-now), [project CLI JSON v2](spec/project-cli-json-v2.md) |
 | Python compile API: `compile_sql`, `compile_all_sql` (alpha) | supported; not in `0.2.2` | supported; not in `0.2.2` | not claimed | [Python compile API](spec/python-compile-api-v1.md), [Install](../README.md#install), the [CI workflow](../.github/workflows/ci.yml) |
 | `pietto lsp` (alpha) | supported; not in `0.2.2` | supported, not in `0.2.2`; the extension's `windows-latest` job runs its integration tests against PyPI's `0.2.2` wheel | not claimed | [Editor support](editor-lsp.md), [Install](../README.md#install), [Phase81 scope](roadmap.md#phase81-scope), the [CI workflow](../.github/workflows/ci.yml) |
 | SQLite SQL text and goldens (`emit-sql FILE --dialect sqlite`) | CI-tested | CI-tested | not claimed | [SQLite single files](#sqlite-single-files) |
-| SQLite SQL text, as qualified by running it in process in the tests | qualified only on release `3.53.1` with the source id and the 46 compile options that `QUALIFIED_SQLITE_BUILD` in `rust/crates/pietto-sql/src/sql/sqlite.rs` records, under CPython 3.13.13 and 3.12.13; every other build, the SQLite of setup-python's interpreters in hosted CI included, is not qualified; natural CI's `Qualified 3.13` job also runs the native cells on uv's CPython 3.13.13 | not claimed: not qualified | not claimed: not qualified | [SQLite single files](#sqlite-single-files), [SQLite target validation](development.md#sqlite-target-validation) |
+| SQLite SQL text, as qualified by running it in process in the tests | qualified only on release `3.53.1` with the source id and the 46 compile options that `QUALIFIED_SQLITE_BUILD` in `rust/crates/pietto-sql/src/sql/sqlite.rs` records, under CPython 3.13.13; every other build, the SQLite of setup-python's interpreters in hosted CI included, is not qualified; natural CI's `Qualified 3.13` job also runs the native cells on uv's CPython 3.13.13 | not claimed: not qualified | not claimed: not qualified | [SQLite single files](#sqlite-single-files), [SQLite target validation](development.md#sqlite-target-validation) |
 | PostgreSQL and MySQL execution: `postgres_rows`, `postgres_adbc` and `mysql_rows`, with the workspace and saved-result calls (alpha) | qualified: CPython 3.13.13 with the lock's exact artifacts on the qualified integration host, PostgreSQL 18.6 and MySQL 8.4.12; the workspace and saved-result calls also need the job store's exact SQLite build and ext4 mounted read-write | not claimed: not qualified, and not refused; the workspace and saved-result names raise `ModuleNotFoundError` for `fcntl` when read | not claimed: the workspace and saved-result calls are Linux-only | [Support matrix](execution.md#support-matrix), [Known limitations](execution.md#known-limitations), row 3 of [Validation runner acceptance](spec/validation-runner-acceptance-v1.md) |
-| `sqlite_file` route with the `arrow` extra (alpha) | runs only on release `3.53.1` with the measured source id and compile options, on x86-64; qualified in process under CPython 3.13.13 and 3.12.13 | not claimed: refused | not claimed: refused | [SQLite file route](execution.md#sqlite-file-route), [SQLite target validation](development.md#sqlite-target-validation) |
+| `sqlite_file` route with the `arrow` extra (alpha) | runs only on release `3.53.1` with the measured source id and compile options, on x86-64; qualified in process under CPython 3.13.13 | not claimed: refused | not claimed: refused | [SQLite file route](execution.md#sqlite-file-route), [SQLite target validation](development.md#sqlite-target-validation) |
 | DuckDB emission (`--dialect duckdb`) | CI-tested | CI-tested | not claimed | [DuckDB local path](#duckdb-local-path) |
-| `duckdb_arrow` route with the `execute-duckdb` extra (alpha) | qualified: CPython 3.13.13 and 3.12.13 with `duckdb==2.0.1` (the published `0.2.2`: `2.0.0`) and `pyarrow==26.0.1`, glibc 2.28 or later; CI runs the request checks and seven real queries | not claimed: not qualified | not claimed: not qualified | [Support matrix](execution.md#support-matrix), [DuckDB native qualification](development.md#duckdb-native-qualification) |
-| `pietto.interop` with an `interop-*` extra beside `arrow` (alpha) | qualified: only the pins of its table with `pyarrow==26.0.1`, CPython 3.12 and 3.13, glibc 2.28 or later | not claimed: not qualified; CI runs only the interop tests that need no PyArrow | not claimed: not qualified | [Installing](interop.md#installing), the [CI workflow](../.github/workflows/ci.yml) |
+| `duckdb_arrow` route with the `execute-duckdb` extra (alpha) | qualified: CPython 3.13.13 with DuckDB `2.0.1` built into the wheel (`0.2.3`: `duckdb==2.0.1`, the published `0.2.2`: `2.0.0`) and `pyarrow==26.0.1`, glibc 2.28 or later; CI runs the request checks and seven real queries | not claimed: not qualified | not claimed: not qualified | [Support matrix](execution.md#support-matrix), [DuckDB native qualification](development.md#duckdb-native-qualification) |
+| `pietto.interop` with an `interop-*` extra beside `arrow` (alpha) | qualified: only the pins of its table with `pyarrow==26.0.1`, CPython 3.13, glibc 2.28 or later | not claimed: not qualified; CI runs only the interop tests that need no PyArrow | not claimed: not qualified | [Installing](interop.md#installing), the [CI workflow](../.github/workflows/ci.yml) |
 
 - From `0.2.4` every row describes the native build, the only
   implementation that a release ships. It gives the bytes that `0.2.3`'s

@@ -261,11 +261,6 @@ EXACT = (
         "![Package version {n}](https://img.shields.io/badge/package-{n}-",
     ),
     ("README.md", "**Version {o}, public alpha.**", "**Version {n}, public alpha.**"),
-    (
-        "README.md",
-        "./dist/pietto-{o}-py3-none-any.whl",
-        "./dist/pietto-{n}-py3-none-any.whl",
-    ),
 )
 # README links stay on blob/main and tree/main between releases; the release commit pins
 # every one of them (0.1.11 pinned nine blob/main links by hand), the post-release docs commit

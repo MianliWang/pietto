@@ -86,7 +86,7 @@ TOKEN = re.compile(r"[A-Za-z0-9_-]{20,}")
 CI_VARIABLES = ("CI", "GITHUB_ACTIONS")
 # Natural CI's Windows jobs, in a workflow of their own since topology 5 (PL.140):
 # the Windows wheel (topology 7, SW-05) and three shards of each Python, 3.13 and
-# 3.14 (0.3.0 requires 3.13, SW-28).
+# 3.14 (0.2.4 requires 3.13, PL.149 (2)).
 WINDOWS_WORKFLOW = ".github/workflows/windows.yml"
 WINDOWS_JOBS = 7
 # The release recipe's four native wheels off every push (PL.141 (3)): each platform's two

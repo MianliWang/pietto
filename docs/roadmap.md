@@ -74,7 +74,7 @@ map.
 | 87 | Catalog/constraints/statistics/runtime-data-quality/chase |
 | 88 | Compile-time logical optimizer: memo, join-order/hypergraph search and equivalence rewrites over a closed rule set; automatic flatten |
 | 89 | SQL-expressible physical strategies for the Phase88 optimizer: Yannakakis semi-join reduction and exact predicate transfer; WCOJ and Free Join need an execution engine and stay out |
-| 90 | The Rust rewrite in sub-phases 90A–90H: a Rust core behind a PyO3 shell, byte parity with the last `0.2.x` release, native wheel matrix; releases `0.3.0` |
+| 90 | The Rust rewrite in sub-phases 90A–90H: a Rust core behind a PyO3 shell, byte parity with `0.2.3`, native wheel matrix; releases `0.2.4` (PL.152) |
 
 On 2026-11-26 the owner changed `AGENTS.md`: Pietto has a compile-time
 optimizer and never a runtime one, so rows 88 and 89 work inside that
@@ -123,10 +123,12 @@ conditional authorization, PL.124 (3) as PL.127 reads it, after Phase82's
 freeze (PL.137); its wheel and sdist, identified by its `SHA256SUMS`, are
 the anchor of the Rust stage's reference. The release
 ledger REL covers every `0.2.x` release after the freeze release and
-before `0.3.0` (PL.98 (4), PL.127).
+before `0.2.4` (PL.98 (4), PL.127).
 Phase82 and Phase83 also used `0.2.x`, and no release is called `1.0`:
-every release before Phase90 is a `0.2.x`, and Phase90, the Rust rewrite,
-releases as `0.3.0` (PL.51). The extension follows its own version line.
+Phase90, the Rust rewrite, releases as `0.3.0` (PL.51), which PL.152 (1)
+renumbers `0.2.4`, and every release until the work of Phases 84–89 has
+shipped is a `0.2.x`, `0.3.0` being the release after it (PL.152 (2)). The
+extension follows its own version line.
 
 `0.2.0` requires PostgreSQL and MySQL within the MySQL cadence below, one
 local analysis path (the limited DuckDB path of Phase79, not a complete third
@@ -428,7 +430,7 @@ weeks (PL.119), and Phases 84, 87, 88 and 89 are built on Rust after full
 parity (PL.117); Phase86's Gate 1 chooses between waiting for Rust and thin
 glue. Rust lands on `main` layer by layer behind a second build entry, while
 the default install stays the Python implementation and every release stays
-a `0.2.x`. One switch after full parity releases `0.3.0`, retires the Python
+a `0.2.x`. One switch after full parity releases `0.2.4`, retires the Python
 implementation and ships native wheels for Linux x86-64 and aarch64, macOS
 arm64 and Windows x86-64, qualified only on the frozen matrix.
 
@@ -437,17 +439,18 @@ On 2026-12-04 the owner kept two parts out of that move (PL.138 (2),
 goes through PyArrow and its glue stays Python, and `postgres_adbc` loads
 the C++ driver of the user's PyPI package through ADBC's C interface.
 
-The port is equal byte for byte to the last `0.2.x` release before `0.3.0`,
+The port is equal byte for byte to the last `0.2.x` release before `0.2.4`,
 anchored to the freeze release with every later repair registered, in every
 output, diagnostic texts and JSON included, with CPython 3.13.13's behaviour
 as the reference; the [Phase82 freeze ledger](#phase82-freeze-ledger) gains
-the rows, columns and clauses that check it. `0.3.0` carries only the
+the rows, columns and clauses that check it. `0.2.4` carries only the
 parity switch and what the switch needs (PL.117). The compile-time
 optimizer of Phases 88 and 89 and Phase87's field that verifies declared
 keys are built on Rust after full parity, off by default and first released
-after `0.3.0`, so neither `0.3.0` nor a `0.2.x` release carries them; the
-field's default turns on in the breaking release after its first release.
-`0.3.0` retires, as breaking items, the interfaces that only the Python
+in a `0.2.x` after the switch (PL.152 (2)), so the switch does not carry
+them; the field's default turns on in the breaking release after its first
+release.
+`0.2.4` retires, as breaking items, the interfaces that only the Python
 implementation gives meaning: `parser_api`'s AST objects,
 `pietto.generated`, `pietto.indentation`, the `pietto.semantic` and
 `pietto.ir` exports and `pietto.sql.emit_postgres_sql` over IR objects;
@@ -470,6 +473,18 @@ row that the lead approves, and `0.3.x` keeps `0.2.x`'s rules except for
 the compatibility they promise, the last `0.2.x` wheel staying the
 regression reference until `0.4.0`; the byte equality and the parity
 switch in this section read so.
+
+On 2026-12-08 the owner also renumbered the releases (PL.152): the switch,
+planned as `0.3.0`, is `0.2.4`, and every release until the work of Phases
+84–89 has shipped is a `0.2.x`, the first releases of Phase87's field and
+of the optimizer of Phases 88 and 89 among them; `0.3.0` is the release
+after all of it, and what PL.143 (6) kept for `0.4.0`, Nullability v2 and
+the optimizer's default among it, waits for `0.3.0`, as the lead reads
+PL.152 (2). Where this page says `0.3.0` for the switch it reads `0.2.4`,
+a `0.2.x` for a release before the switch reads a release before `0.2.4`,
+a `0.3.x` reads a `0.2.x` after `0.2.4`, `0.4.0` reads `0.3.0`, and the
+last `0.2.x` release or wheel is `0.2.3`, which stays the regression
+reference.
 
 On 2026-11-29 the owner chose that the stage builds Rust in a sandbox off
 `main` by the flow of Google's `migrate-to-rust` skill (PL.112). There no
@@ -515,7 +530,7 @@ to the owner under `AGENTS.md`.
 | 90F-D | Rust drivers and TLS behind the Python orchestration, `postgres_adbc` through the user's C++ driver (PL.138 (3)), requalified | the drivers |
 | 90F-R | Execution orchestration, results, jobs and `pietto.interop`'s checks and refusals, its data through PyArrow (PL.138 (2)) | the runtime |
 | 90G | The CLI and its argparse-compatible front end, `pietto lsp`, the final shell, the wheels of the four platforms and the final CI | the public surfaces |
-| 90H | The switch: the parity gate, the removal of the Python implementation, the maturin back end and `0.3.0` | `90-PG`, `90-SW` |
+| 90H | The switch: the parity gate, the removal of the Python implementation, the maturin back end and `0.2.4` | `90-PG`, `90-SW` |
 
 The events are `90-C1`, when project checks go
 live in the native build; `90-CP`, compiler-core parity, when the native
@@ -525,9 +540,9 @@ parity gate, when a candidate with the native default equals the last
 `0.2.x` release on every corpus cell outside the registered divergences and
 the converted test suite passes natural CI; `90-BL`, the last point at which
 a breaking item joins the next breaking release, a point that PL.117
-places after `0.3.0`; and `90-SW`, the switch commit, which makes the
+places after `0.2.4`; and `90-SW`, the switch commit, which makes the
 native implementation the default, removes the Python one, moves the build
-back end to maturin and releases `0.3.0`.
+back end to maturin and releases `0.2.4`.
 
 Until `90-PG` the native build's default output changes only for parity:
 work built on Rust sits behind new names or options that are off by default
@@ -537,24 +552,25 @@ opens a registered lag, and every Gate 2 and natural CI compares the native
 build with its reference, where an unregistered difference blocks. Where a
 record names Phase90's Gate 1 as a latest point, the lead reads it as the
 point before the `90-SW` landing on `main`, when the owner approves
-`0.3.0`, and for the breaking items that the switch does not need and the
-optimizer's default as `90-BL`, which lies after `0.3.0` (PL.109, PL.112,
+`0.2.4`, and for the breaking items that the switch does not need and the
+optimizer's default as `90-BL`, which lies after `0.2.4` (PL.109, PL.112,
 PL.117).
 
 ### Package compilation (PC)
 
 On 2026-12-05 the owner chose to open the `def` and `relationship` import
 and export items of PACKAGE_ROOT modules, which PL.98 (2) kept refused, in
-the first `0.3.x` after `0.3.0`, through the full package compilation, the
+the release after the switch `0.2.4`, which PL.152 (1) numbers `0.2.5`,
+through the full package compilation, the
 package-compilation work package that PL.98 (2) names, and asked for it
-fast; that `0.3.x` waits for it (PL.143 (8), (9), (13)). The work package
+fast; that release waits for it (PL.143 (8), (9), (13)). The work package
 PC compiles a `schema_version = 4` root's package tree as one project, with
 semantic imports across packages, and reuses the existing checks and SQL
 emission, with no grammar change and no new output member. Its Gate 1
 answers, its rows from PC.01 and its own ledger under PL.15 are recorded
 with its batch. It is built in Rust in the sandbox, on a line of its own
-beside L2–L5 that yields to `0.3.0`'s work, and it reaches `main` as one
-batch, with one Gate 2 and one natural CI, after `0.3.0` is published.
+beside L2–L5 that yields to `0.2.4`'s work, and it reaches `main` as one
+batch, with one Gate 2 and one natural CI, after `0.2.4` is published.
 
 ### Tests and maintenance
 
@@ -609,7 +625,7 @@ before its owner's Gate 1 takes it.
 | The E4B `count`s that M1-4's fix leaves refused on MySQL: one under any other WHERE (`where x + w > 0.0`, `where id > 1`), beside an aggregate other than such a `count` (`count()`, `max(y)`) or a `let`, ordered, under HAVING, of a `let` name, a `count_distinct` and a composition, and under `bind_safe_literals` any such `count` under a WHERE | no target: kept refused and stated (owner, 2026-12-03; PL.130 (4), PL.132; [E4B's cells](language.md#mysql-float-wider-cells)) |
 | Every other position of PostgreSQL's E4 on MySQL, outside E4B's positions, such as two levels of nesting, `/` or an aggregate other than `count` of an operation, a `*` beside a header parameter or `Float` arithmetic in a JOIN `on` | no target (MC.04, MC.10, PL.68, PL.76) |
 | The MySQL order of a key computed from enum values, a `nullif`, a `coalesce` or a conditional, which sorts by label text where an enum field over an `ENUM` column sorts by declaration order, and the MySQL comparison of enum values, which compares label text where PostgreSQL compares declaration order ([Sources and relations](language.md#sources-and-relations)) | the MySQL emission owner, at a Gate 1 after the Phase82 freeze; known limitations until then (owner for a `nullif` and for a comparison, the lead's reading for a `coalesce` and a conditional, 2026-12-04; PL.133 (3), (4), (5)) |
-| `verify_project_sql_plan` runs 38 times in one `compile_query` call on a one-relation fixture on PostgreSQL and 70 on MySQL, since that call's emission (32 checks; 64 on MySQL) and the serialization of its document in `pietto.execution` (5) run outside any call scope, beside the one check of its `prepare_live_template` scope; since [Phase81 P15](phases/phase-81/route.md#p15-record), `emit-sql --project` and `compile_sql` check each plan once per call | `0.3.0`, the Rust rewrite, to which Phase81's P16 moved it ([completion audit](phases/phase-81/completion-audit.md#open-items-and-deferrals)); reused only inside one public call (PL.40, D15; PL.50 Q6) |
+| `verify_project_sql_plan` runs 38 times in one `compile_query` call on a one-relation fixture on PostgreSQL and 70 on MySQL, since that call's emission (32 checks; 64 on MySQL) and the serialization of its document in `pietto.execution` (5) run outside any call scope, beside the one check of its `prepare_live_template` scope; since [Phase81 P15](phases/phase-81/route.md#p15-record), `emit-sql --project` and `compile_sql` check each plan once per call | `0.2.4`, the Rust rewrite (PL.152 (1)), to which Phase81's P16 moved it ([completion audit](phases/phase-81/completion-audit.md#open-items-and-deferrals)); reused only inside one public call (PL.40, D15; PL.50 Q6) |
 
 ## Phase82 freeze ledger
 
@@ -641,7 +657,7 @@ the lead's plan for Phase81–90, which Phase82's Gate 1 records (PL.99
 | The release notes' history before the freeze, which keeps its file layout until then | archived (`ARCHIVED`): the notes of `0.1.2` to `0.2.2` moved verbatim, with every heading and anchor, into the [archive](release-notes-archive.md) (Phase82 P09) | PL.40 (D10), PL.51 |
 | Compiled replay and live analysis give different JOIN key and grain facts for equal SQL bytes | decided (PL.61): live semantic analysis is the only authority, and adapters read the facts only from the verified plan; JF's J2 aligned the compiled replay with the same law, PL.113's root fix keyed a grouped query by its GROUP BY items, JF closed with J3 (PL.118), C2b added the proofs that the owner asked for on 2026-12-02 and the widening of `key_matches` (PL.129), and Phase82 audits the closed decision | Phase74 handoff, Phase76 reminder 8, PL.61, PL.62, PL.113, PL.118, PL.129 |
 | A forged compiled aggregate whose argument reads a `let:` name in a form that `compile_query` refuses for that aggregate, such as `sum(t)` with `let t = value % 2`, loads with consistent SQL | fixed: `load_bundle` refuses such a bundle (`PIE-R1004`): the compiled replay and its semantic verifier judge a `let:` name that is a whole aggregate argument by the value it holds, except under `min` and `max`, which read it as a field, judge one inside an aggregate argument by the value written in place (PL.48 (1); the bundle of `sum(d + 1)` after `let d = id * 2` loads, and the one edited to `id % 2` is refused), refuse a computed `let:` value as an aggregate `order by` key, or in the test or the summed field of a conditional count or sum and the test of `any` or `all` over a group, and read a window's value only from a field; a `let:` name that only renames a field reads as that field, so an edited bundle that reads one where `compile_query` refuses the name, such as `median(d)` with `let d = value`, loads as a known equivalence of the field form, `median(value)`, with equivalent SQL; Phase82 audits the closed row | Phase74 handoff, Phase76 reminder 8, PL.70 |
-| The VS Code extension's sync script imports the generated lexer and parser from `pietto.generated` and two functions from `pietto.indentation`, modules that no public contract names | decided (PL.99 (4), PL.109 (7)): a limited tool contract names only what the script reads, and the other modules are internal; the contract is `0.2.x`-only and bound to the implementation, and `0.3.0` retires it with `pietto.generated`, `pietto.indentation` and `parser_api`'s AST objects, after which the script reads a vocabulary export | PL.38, PL.44, PL.99, PL.109 |
+| The VS Code extension's sync script imports the generated lexer and parser from `pietto.generated` and two functions from `pietto.indentation`, modules that no public contract names | decided (PL.99 (4), PL.109 (7)): a limited tool contract names only what the script reads, and the other modules are internal; the contract lasts only until the switch and is bound to the implementation, and the switch, `0.2.4` (PL.152 (1)), retires it with `pietto.generated`, `pietto.indentation` and `parser_api`'s AST objects, after which the script reads a vocabulary export | PL.38, PL.44, PL.99, PL.109, PL.152 |
 | The fixed civil `Timestamp` meaning of a `now()` output; the statement time that R2 records and `recover` binds | frozen (`FREEZE_CURRENT`) with the result contract and R2's alpha clause, whose fixed side keeps one UTC statement time per generation, read once and bound by every page (Phase82 P08 record, M3-4) | D77.42, D77.49; [Phase77 audit](phases/phase-77/completion-audit.md) |
 | MySQL R2 refuses every form that `0.1.11` refused (`PUBLIC_R2_UNQUALIFIED_FORM`, by rule two) and every paired form (`PUBLIC_R2_PAIRED_FORM`) | a support-matrix row (`SUPPORT_MATRIX_ROW`) with the refusals as they stand, since D19 qualified nothing (PL.106); the [support matrix](spec/support-matrix-v1.md#refusals) lists them | D77.46, D77.67, D77.68 |
 | MySQL forms that open only byte for byte as a paired form (Wave A) | a support-matrix row (`SUPPORT_MATRIX_ROW`): the [support matrix](spec/support-matrix-v1.md#mysql-paired-forms) lists the paired forms, and no Wave A form was replaced by a structural law (Phase82 P03 refusal checks, row 24's list) | D77.36; [Phase77 audit](phases/phase-77/completion-audit.md) |
@@ -650,7 +666,7 @@ the lead's plan for Phase81–90, which Phase82's Gate 1 records (PL.99
 | `RequestRejected` also carries the PIE-R2xxx refusals of the checks that `execute()` runs itself (`PIE-R2003` on `mysql_rows` and `postgres_adbc`, `PIE-R2001` and `PIE-R2002` of the loaded PyArrow on `duckdb_arrow`, `PIE-R2002` `SQLITE_BUILD` on `sqlite_file`), and the PIE-R1004 width refusal (`LIMIT`) covers only the PostgreSQL and MySQL routes | frozen (`FREEZE_CURRENT`) with the execution error classes ([Errors](execution.md#errors), [diagnostics](spec/diagnostics.md)) | D79.11; [Phase79 B1 audit](phases/phase-79/completion-audit.md) |
 | The MySQL project `sum(Int)` forms that the MySQL catch-up work package MC did not open, and the E4 forms that neither E4's narrow cell nor E4B opens, `Float` arithmetic in a JOIN `on` (PL.68) and a `*` beside a header parameter (PL.76) among them | the support matrix states MySQL as unsupported for each, or gives it a target after the freeze | MC.10, PL.68, PL.76; [MC completion audit](mysql-catchup/completion-audit.md#handoff) |
 | Whether PostgreSQL fails a statement over an out-of-range `Float` value that the plan may leave uncomputed, as in the shapes that E4B keeps refused because the plan fixes their computed rows (a `let` that a WHERE beside it does not read, a comparison beside another WHERE condition): the [`Float` law](language.md#float-values) does not say, while the `Int` law says that whether and when such a statement fails depends on the plan ([Aggregates and grouping](language.md#aggregates-and-grouping)) | decided (PL.101 (5)): the `Float` law's PostgreSQL side is documented as the `Int` law is written, with no change of behavior; an uncertainty of `main`, not an observed defect | PL.75 (2), PL.101; [MC completion audit](mysql-catchup/completion-audit.md#e4b) |
-| A field of the PostgreSQL and MySQL deployment premises that verifies the declared keys only, off by default | decided (PL.101 (6), as PL.109 and PL.117 revise it): built on Rust after full parity and first released after `0.3.0`, not within `0.2.x`, with today's bytes while it is off; its default turns on in the breaking release after the field's first release | PL.101, PL.109, PL.117 |
+| A field of the PostgreSQL and MySQL deployment premises that verifies the declared keys only, off by default | decided (PL.101 (6), as PL.109, PL.117 and PL.152 (2) revise it): built on Rust after full parity and first released in a `0.2.x` after the switch `0.2.4`, with today's bytes while it is off; its default turns on in the breaking release after the field's first release | PL.101, PL.109, PL.117, PL.152 |
 | Statements that the emitted SQL keeps an authored form or order, such as a correlated read never rewritten to a JOIN or decorrelated, `not in` never an ANTI JOIN, and the authored JOIN order | frozen for the default compile; an explicitly enabled compile-time optimizer option may emit a form proven equivalent to the authored one that `language.md` lists for that option, while results, diagnostics, types, nullability and the errors a statement can raise stay as promised | owner, 2026-11-26; PL.102, PL.105 |
 | The reference that the Rust stage ports to: the standing in it of diagnostic texts and JSON bytes, and its release, interpreter and environment | decided (PL.109 (5), (6)): the compatibility policy states that the reference compares every output byte for byte, diagnostic texts and JSON bytes included, while what a user may rely on stays as each contract states it; and it states the reference's anchor, interpreter and environment: the freeze release's wheel and sdist by their published SHA-256 values, CPython 3.13.13 and the corpus environment; the in-tree implementation is the daily reference, the freeze release the anchor, and each difference between them a registered repair, addition or opening; a contract clause in CPython's terms reads as byte-identical to the reference release on the reference interpreter; and refusal depths stay outside byte parity until the depth question is answered. These clauses govern only the `0.2.x` line and the stage's own parity target and promise no compatibility across versions before `1.0` (PL.100 (ix)) | PL.100, PL.109, PL.116 |
 

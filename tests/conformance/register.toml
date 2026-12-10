@@ -9,6 +9,16 @@ schema = "conformance-register-1"
 stage = "switched"
 
 [[row]]
+id = "RD-PL150-5"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "RD-PL150-5, 2026-12-09T05:2xZ; PL.150 (5)" }
+reproducer = "rust/crates/pietto-execution/tests/forge_l5fp_exec3/test_execution_api_duckdb_arrow.rs::test_a_shadowed_or_unowned_duckdb_module_changes_nothing"
+reason = "duckdb_arrow with a module _duckdb first on sys.path that no file of the installed duckdb distribution records (sub-case C03 c of the DuckDB native matrix, preregistration v10: a shadow that leaves a marker and raises if it runs). Python checks before any import that the pinned duckdb 2.0.1 distribution records the _duckdb that would load, so it refuses the shadow without loading it (AttemptFailed PIE-R2002 EXECUTION_DRIVER_VERSION, phase driver, outcome FAILED). The native build runs the DuckDB 2.0.1 engine built into the wheel: the execute-duckdb extra no longer installs duckdb, and the route neither checks a duckdb distribution nor imports duckdb or _duckdb, a check kept only for 0.2.3's sake (PL.150 (5); the release note DuckDB without the duckdb package), so the query completes: COMPLETE, recorded source EOF and its 5 rows. The sub-case may differ only in raised and O, and only as that completion; its modules (no _duckdb loaded) and its marker (the shadow never ran) are still judged and equal."
+
+[[row]]
 id = "RD-R-W9-35"
 category = "KNOWN_DIFFERENCE"
 between = "anchor~current"
@@ -687,7 +697,7 @@ cells = ["exec.session::surface::surface/module/pietto.sql::E0"]
 match = { count = 1, ids_sha256 = "943c419e929377dd98f4cb9957474c1f1c3b45d158832cf5cf8a9c72a47f624a" }
 approved = { by = "lead", record = "lead 2026-12-07T06:27Z (l5harness queue); PL.109 (7)" }
 switch = "switch-l5"
-authority = "PL.109 (7); docs/spec/compatibility-policy-v1.md (retired public names); docs/release-notes.d/90-l05-python-implementation-retired.md (0.3.0 breaking list)"
+authority = "PL.109 (7); docs/spec/compatibility-policy-v1.md (retired public names); docs/release-notes.d/90-l05-python-implementation-retired.md (0.2.4 breaking list)"
 reason = "The pietto.sql module surface loses emit_postgres_sql with the Python implementation (PL.109 (7): it took pietto.ir's ScriptIR, which retires with pietto.semantic and pietto.ir); its listing of the module's public names and signatures is the only corpus cell that observes a PL.109 (7) retirement. Compile with pietto emit-sql or pietto.compiler instead."
 
 [[row]]

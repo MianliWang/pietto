@@ -496,20 +496,21 @@ uv run pietto --help
 uv run python scripts/validate.py
 ```
 
-To try an extra, build a wheel and install it with the extra into a separate
-environment:
+To try an extra, build the native wheel (this needs the Rust toolchain that
+`rust-toolchain.toml` pins and a C/C++ compiler) and install it with the
+extra into a separate environment:
 
 ```bash
 uv build --wheel
 uv venv /tmp/pietto-arrow
-uv pip install --python /tmp/pietto-arrow/bin/python "./dist/pietto-0.2.3-py3-none-any.whl[arrow]"
+uv pip install --python /tmp/pietto-arrow/bin/python "$(ls ./dist/pietto-*-cp313-abi3-*.whl)[arrow]"
 ```
 
 ## License
 
 Pietto is released under the
 [MIT License](https://github.com/MianliWang/pietto/blob/main/LICENSE).
-Third-party material in the wheel, the sdist and the source archive is listed
+Third-party material in the wheels and the source archive is listed
 in [THIRD_PARTY_NOTICES.md](https://github.com/MianliWang/pietto/blob/main/THIRD_PARTY_NOTICES.md),
 with the original license texts in
 [LICENSES/](https://github.com/MianliWang/pietto/tree/main/LICENSES).

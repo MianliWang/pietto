@@ -68,7 +68,7 @@ CI policy or placement. An unmarked node is local. A node is remote eligible
 only when it has an explicit `ci_workload("general-runtime")` declaration,
 resolves to the ordinary core descriptor and is not in
 `tests/test_harness_validation_runner_receiver.py`, which tests these rules;
-every special descriptor remains local. The seven existing partition names are
+every special descriptor remains local. The six existing partition names are
 retained. For every partition the
 acceptance plan names an exact remote subset and its local complement; an empty
 side has an explicit no-op receipt. A gap, overlap, foreign node, changed
@@ -83,7 +83,7 @@ stays host-owned work.
 
 Teach may run only the five `validate.GATES[:5]` static commands and nonempty
 remote plan subsets through the bounded `ci_validation --nodes-file` path. From
-the `0.3.0` switch, which leaves no Python implementation to test, both sides
+the `0.2.4` switch, which leaves no Python implementation to test, both sides
 run them on the wheel that the Gate 2 built (PL.143 (11)). The manifest binds
 that wheel's file name and SHA-256 and admits only a `manylinux_2_28` x86-64
 wheel: the digest-pinned image builds that tag, and Teach's glibc 2.34 meets
@@ -100,7 +100,7 @@ has no GitHub write credential, model token or private key. The integration
 host retains independent collection, every local complement, storage positives,
 Docker/native work, generated and golden audits, package/installed-consumer
 checks, and the final acceptance decision. Natural CI remains the final
-Python 3.12/3.13/3.14 owner.
+Python 3.13/3.14 owner.
 
 `validation_runner_receiver.py bootstrap-observe` is the bootstrap producer:
 it checks the live published main ref against local `origin/main`, the expected
@@ -158,7 +158,7 @@ Gate 2 seal remain separate host-owned work.
 - **Accepted core**: the integration host's canonical `.venv`, protected as
   Development requires (no environment rebuild, and command-scoped
   `UV_PYTHON=3.13.13 UV_NO_SYNC=1 UV_LOCKED=1`). Installing the candidate's
-  wheel over it, as the validator's `--wheel` does from the `0.3.0` switch, is
+  wheel over it, as the validator's `--wheel` does from the `0.2.4` switch, is
   not a rebuild. A disposable environment that
   another runner builds for one job is not the accepted core. Building it is
   never a rebuild of the accepted core, and it does not breach Development's
@@ -201,9 +201,9 @@ because rows 0 and 0b are not satisfied.
 | Row | Domain or premise | Premise | Integration host (WSL2 laptop) | Allocated compute node (SciNet Teach cluster) | Hosted CI runner |
 | --- | --- | --- | --- | --- | --- |
 | 0 | Gate 2 candidate reach | Runs the exact candidate tree before the seal, without publishing it or triggering external CI, and returns every result with its digest to the integration host | Satisfied | Not established: no acceptance tool exists; development-loop candidate runs are non-authoritative | Not satisfied: runs only on pushed commits |
-| 0b | Same interpreter patch | Runs the same interpreter patch as the integration host's report checker; report contexts are compared by strict equality, full `python_version` included | Satisfied: CPython 3.13.13 | Satisfied: CPython 3.13.13 in the preflight and the report contexts | Not satisfied: CPython 3.12.14, 3.13.15 and 3.14.10 |
+| 0b | Same interpreter patch | Runs the same interpreter patch as the integration host's report checker; report contexts are compared by strict equality, full `python_version` included | Satisfied: CPython 3.13.13 | Satisfied: CPython 3.13.13 in the preflight and the report contexts | Not satisfied: CPython 3.13.15 and 3.14.10 |
 | 1 | Static gates | Locked environment, CPython 3.13.13, Node availability recorded (Pyright needs it), the same candidate tree | Satisfied | Not verified; not planned | — |
-| 2 | General pytest | CPython 3.13.13 with CPython 3.12.13 and a CPython 3.14 on `PATH` (domain `[[3,12],[3,13],[3,14]]` since Phase81 P04; the receiver's environment assertion checks only the 3.12.13, and a runner without a 3.14 is refused when its reports are reconciled, since their domain differs), Java 21, complete Git history, basetemp and acquisition roots on runner-local storage, a worker plan within the runner's resource limit (a job's allocation, or the validator worker count approved for the integration host) | Satisfied; the CPython 3.14 on `PATH` observed on 2026-11-18 by Phase81 P04's runs | Not qualified: no acceptance tool or qualified environment record; the preflight found CPython 3.12.13 on `PATH`, Java 21 and complete Git history | — |
+| 2 | General pytest | CPython 3.13.13 with a CPython 3.14 on `PATH` (domain `[[3,13],[3,14]]` from the `0.2.4` switch, whose `scripts/ci_validation.py` supports only CPython 3.13 and 3.14, and `[[3,12],[3,13],[3,14]]` from Phase81 P04 until then; the receiver's environment assertion checks no interpreter on `PATH`, and a runner without a 3.14 is refused when its reports are reconciled, since their domain differs), Java 21, complete Git history, basetemp on runner-local storage, a worker plan within the runner's resource limit (a job's allocation, or the validator worker count approved for the integration host) | Satisfied; the CPython 3.14 on `PATH` observed on 2026-11-18 by Phase81 P04's runs | Not qualified: no acceptance tool or qualified environment record; the preflight found CPython 3.12.13 on `PATH`, Java 21 and complete Git history | — |
 | 3 | Storage positives | Linux, the exact qualified SQLite build, ext4 mounted read-write without `nobarrier` or `barrier=0` | Satisfied | Not satisfied: the jobs' temporary root is tmpfs, so their storage positives were counted as `PIETTO_NOT_RUN` skips | — |
 | 4 | Docker and native campaigns | `/var/run/docker.sock`, linux/amd64, pinned images, qualified storage | Satisfied | Not satisfied: needs row 3 | — |
 | 5 | Generated audit | Java 21, `tools/antlr-4.13.2-complete.jar` matching its recorded SHA-256, the generator input closure | Satisfied | Not verified; not planned | — |
@@ -211,7 +211,7 @@ because rows 0 and 0b are not satisfied.
 | 7 | Package, Arrow and installed consumers | The build backend and the locked dependency wheels, the pinned pyarrow included, from the package index or, on a runner without network, from an offline cache or wheelhouse | Satisfied | Not planned | — |
 | 8 | Steps that need GitHub credentials or network | Authorized GitHub credentials and network access | Satisfied | Not satisfied: holds no credentials (R10); compute nodes have no network (observed 2026-10-09T03:29Z) | — |
 | 9 | SQLite native qualification of single-file and project SQL and of the `sqlite_file` route | Linux, and for the route x86-64; the interpreter that runs pytest links the exact SQLite build of D78.03, release `3.53.1` with its source id and compile options together; in process on `:memory:` or on test-owned files under pytest's base temporary directory, with no storage, Docker or network premise | Satisfied: CPython 3.13.13 and 3.12.13 link that build (observed under 3.13.13 on 2026-11-10 by Phase78 Q0 and the S03 cells, and under both on 2026-11-16 by B2 S05, the S09 cells and the route's S12 cells) | Not observed | — |
-| 10 | DuckDB in-process native qualification | Linux x86-64 with glibc 2.28 or later; CPython 3.13.13 with the locked `[arrow,execute-duckdb]` closure, `duckdb` `2.0.1` and `pyarrow` `26.0.1` from the hashed allowlist; in process, with no storage, Docker, engine lock or network premise | Satisfied: CPython 3.13.13 with the installed wheel and that closure (observed under 3.13.13 and 3.12.13 on 2026-11-14 by the Phase79 S06 units with `duckdb` `2.0.0`, and with `2.0.1` by preregistration v8's units, every unit accepted on its first attempt on 2026-11-27; on CPython 3.13.13 with `0.2.4`'s native wheel by preregistration v9's unit, accepted on its first attempt on 2026-12-08) | Not observed | — |
+| 10 | DuckDB in-process native qualification | Linux x86-64 with glibc 2.28 or later; CPython 3.13.13 with the locked `[arrow,execute-duckdb]` closure, `duckdb` `2.0.1` and `pyarrow` `26.0.1` from the hashed allowlist; in process, with no storage, Docker, engine lock or network premise | Satisfied: CPython 3.13.13 with the installed wheel and that closure (observed under 3.13.13 and 3.12.13 on 2026-11-14 by the Phase79 S06 units with `duckdb` `2.0.0`, and with `2.0.1` by preregistration v8's units, every unit accepted on its first attempt on 2026-11-27; on CPython 3.13.13 with `0.2.4`'s native wheel by preregistration v10's unit, accepted on its first attempt on 2026-12-09) | Not observed | — |
 
 The observed storage profile decides row 3; a declared storage environment
 class never satisfies it. The authoritative validator declares the `qualified`
@@ -308,4 +308,4 @@ runners executing natural CI keep the permissions their workflow declares.
   no validation rule. The authoritative validation still runs exactly once per
   candidate, and independent full collection, complete coverage, auxiliary
   audits selected by their input closure, protection of the accepted core and
-  natural CI as the final Python 3.12, 3.13 and 3.14 owner are unchanged.
+  natural CI as the final Python 3.13 and 3.14 owner are unchanged.

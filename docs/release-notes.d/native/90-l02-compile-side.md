@@ -7,10 +7,3 @@ view and their Explain; `emit-sql` of projects, `compile_sql` and
 `compile_all_sql` for PostgreSQL and MySQL; and `pietto lsp`. Each gives
 the bytes that the pure build gives, its diagnostics, SQL and JSON
 included.
-
-CI compares the two implementations: on every change of Pietto the
-native wheels of Linux x86-64 and aarch64, macOS arm64 and Windows
-x86-64 each run part of the conformance corpus in `tests/conformance/`
-through both on their own platform, Windows without its LSP cells, and
-each day and on each release commit the parity harness runs the same
-part in the whole test suite on the Linux x86-64 native wheel.

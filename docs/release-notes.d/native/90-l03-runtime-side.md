@@ -43,8 +43,3 @@ and imports no psycopg module, so no copy runs; none reaches another server:
 | RD-R-W9-35 | a SQLite file, `store.sqlite` or `sink.sqlite` that another descriptor of the process holds open, on Linux | opens it, and waits on a lock that its own `sqlite3` connection holds (`sqlite_file`: PIE-R3001 at the deadline) | refuses before it opens the file: PIE-R2004 `SQLITE_FILE_IN_PROCESS`, PIE-R1009 `WORKSPACE_IN_PROCESS` or `SINK_IN_PROCESS` |
 | RD-R-W9-42 | `postgres_adbc` when the installed driver library is not the file that its `RECORD` lists with its current bytes | loads it anyway | refuses before loading it, as for another installed version (`POSTGRES_ADBC_DRIVER_PROFILE`) |
 | RD-R-W9-51 | `duckdb_arrow` with an error that DuckDB raises after the result's first chunk | delivers the batches that DuckDB had buffered, then fails | fails at the first read, with no batch; both with PIE-R3003 `DUCKDB_FLOAT_OVERFLOW` |
-
-CI compares the two implementations on the execution sessions too: on
-every change of Pietto the native wheels of Linux x86-64 and aarch64 and
-macOS arm64 each run part of the conformance corpus's execution cells
-through both on their own platform.

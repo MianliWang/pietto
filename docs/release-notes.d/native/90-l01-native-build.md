@@ -24,6 +24,6 @@ PIE-R1009 `JOB_COMPATIBILITY`.
 
 Every change of Pietto is built and tested natively in CI: the Rust
 crates' tests run on Linux x86-64 and aarch64, macOS arm64 and Windows
-x86-64, the native wheel is built and smoked on each of them, and each
-day and on each release commit the whole test suite and the package
-checks run on the Linux x86-64 native wheel.
+x86-64, the native wheel is built and smoked on each of them, and the
+whole test suite and the package checks run on the Linux x86-64 native
+wheel.

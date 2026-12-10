@@ -458,7 +458,7 @@ def load_register(path: Path) -> dict:
             bool(
                 re.fullmatch(
                     r"RG-[0-9A-Z]+(?:-[0-9A-Z]+)*"
-                    + (r"|RD-R-W9-[0-9]+" if known else ""),
+                    + (r"|RD-(?:R-W9|PL[0-9]+)-[0-9]+" if known else ""),
                     name,
                 )
             ),
