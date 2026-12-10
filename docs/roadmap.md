@@ -578,8 +578,8 @@ Its slices reach `main` after the `0.2.4` release commit as one batch, with
 one Gate 2 and one natural CI (PC.03).
 The next phase, PC2, package-root completion, follows PC (PL.151 (2)):
 it opens refusals that PC leaves on `schema_version = 4` roots, its
-release is `0.2.6` (PL.152 (1)), and its Gate 1 answers and rows are
-recorded with its batch, which lands after PC's.
+release is `0.2.5`, with PC (PL.156 (2)), and its Gate 1 answers and
+rows are recorded with its batch, which lands after PC's.
 
 PC leaves these to later owners. PC2's Gate 1 chooses which of these rows
 it takes, and the owners and latest points named here stand for the rest:
@@ -648,7 +648,7 @@ before its owner's Gate 1 takes it.
 | The E4B `count`s that M1-4's fix leaves refused on MySQL: one under any other WHERE (`where x + w > 0.0`, `where id > 1`), beside an aggregate other than such a `count` (`count()`, `max(y)`) or a `let`, ordered, under HAVING, of a `let` name, a `count_distinct` and a composition, and under `bind_safe_literals` any such `count` under a WHERE | no target: kept refused and stated (owner, 2026-12-03; PL.130 (4), PL.132; [E4B's cells](language.md#mysql-float-wider-cells)) |
 | Every other position of PostgreSQL's E4 on MySQL, outside E4B's positions, such as two levels of nesting, `/` or an aggregate other than `count` of an operation, a `*` beside a header parameter or `Float` arithmetic in a JOIN `on` | no target (MC.04, MC.10, PL.68, PL.76) |
 | The MySQL order of a key computed from enum values, a `nullif`, a `coalesce` or a conditional, which sorts by label text where an enum field over an `ENUM` column sorts by declaration order, and the MySQL comparison of enum values, which compares label text where PostgreSQL compares declaration order ([Sources and relations](language.md#sources-and-relations)) | the MySQL emission owner, at a Gate 1 after the Phase82 freeze; known limitations until then (owner for a `nullif` and for a comparison, the lead's reading for a `coalesce` and a conditional, 2026-12-04; PL.133 (3), (4), (5)) |
-| `verify_project_sql_plan` runs 38 times in one `compile_query` call on a one-relation fixture on PostgreSQL and 70 on MySQL, since that call's emission (32 checks; 64 on MySQL) and the serialization of its document in `pietto.execution` (5) run outside any call scope, beside the one check of its `prepare_live_template` scope; since [Phase81 P15](phases/phase-81/route.md#p15-record), `emit-sql --project` and `compile_sql` check each plan once per call | PC2's measurement slice, at its Gate 1: Phase81's P16 moved it to the Rust rewrite ([completion audit](phases/phase-81/completion-audit.md#open-items-and-deferrals)), and `0.2.4`, a parity switch, did not take it ([Phase90 audit](phases/phase-90/completion-audit.md#debts-and-untaken-items)); reused only inside one public call (PL.40, D15; PL.50 Q6) |
+| `verify_project_sql_plan` runs 38 times in one `compile_query` call on a one-relation fixture on PostgreSQL and 70 on MySQL, since that call's emission (32 checks; 64 on MySQL) and the serialization of its document in `pietto.execution` (5) run outside any call scope, beside the one check of its `prepare_live_template` scope; since [Phase81 P15](phases/phase-81/route.md#p15-record), `emit-sql --project` and `compile_sql` check each plan once per call | a release after `0.2.5`, at its Gate 1 (PL.156: PC2's measurement slice, S5, stays out of `0.2.5`): Phase81's P16 moved it to the Rust rewrite ([completion audit](phases/phase-81/completion-audit.md#open-items-and-deferrals)), and `0.2.4`, a parity switch, did not take it ([Phase90 audit](phases/phase-90/completion-audit.md#debts-and-untaken-items)); reused only inside one public call (PL.40, D15; PL.50 Q6) |
 
 ## Phase82 freeze ledger
 

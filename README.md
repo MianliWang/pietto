@@ -443,8 +443,7 @@ starts; none of it is a promise or a date.
 
 | Release | Planned |
 | --- | --- |
-| `0.2.5` | Package compilation: `def` and `relationship` imports and exports of package modules |
-| `0.2.6` | Package-root completion: what `0.2.5` still refuses on `schema_version = 4` package roots |
+| `0.2.5` | Package compilation: `def` and `relationship` imports and exports of package modules, and package-root completion: `fmt --project`, relation columns, `pietto lsp`, `collect` and `unnest`, and `compile_query` on `schema_version = 4` package roots |
 | later `0.2.x` | The work of Phases 84 to 89: remote assets and trust, dependency resolution, more adapters, catalog facts and the compile-time optimizer |
 | `0.3.0` | The next breaking release, once the work of Phases 84 to 89 has shipped in `0.2.x` releases |
 
