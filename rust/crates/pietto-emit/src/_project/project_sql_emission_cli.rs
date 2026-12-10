@@ -975,6 +975,8 @@ pub fn _prepare_emission_context_at(
     let depth = 999 - frames as usize;
     // The `except (TypeError, ValueError)` also catches what a step raises as a panic.
     let semantic = match catch_type_or_value_error(|| {
+        #[cfg(feature = "forge-hooks")]
+        crate::_project::forge_hooks::called("cli.build_empty_project_semantic_result");
         build_empty_project_semantic_result_at(
             &mut ast,
             &parsed,
@@ -1007,9 +1009,15 @@ pub fn _prepare_emission_context_at(
         return Err(_normalized_failure("BLOCKED", &diagnostics, &[], &[], None));
     }
     let ast = Arc::new(ast);
-    let ir = catch_type_or_value_error(|| build_project_query_block_ir(&completed, &ast))
-        .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?;
+    let ir = catch_type_or_value_error(|| {
+        #[cfg(feature = "forge-hooks")]
+        crate::_project::forge_hooks::called("cli.build_project_query_block_ir");
+        build_project_query_block_ir(&completed, &ast)
+    })
+    .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?;
     let bundle = catch_type_or_value_error(|| {
+        #[cfg(feature = "forge-hooks")]
+        crate::_project::forge_hooks::called("cli.verify_project_query_block_ir");
         verify_project_query_block_ir(&ir, &ast)
             .and_then(|verified| build_project_query_block_ir_analysis_bundle(&verified))
     })
@@ -1173,6 +1181,8 @@ pub fn _emit_owner_at(
         Ok(
             build_project_sql_plan(ast, &context.completed, &context.bundle, owner, policy)
                 .and_then(|plan| {
+                    #[cfg(feature = "forge-hooks")]
+                    crate::_project::forge_hooks::called("cli.verify_project_sql_plan");
                     verify_project_sql_plan(
                         ast,
                         &plan,

@@ -3213,8 +3213,9 @@ pub fn _build_phase62_verification(
 /// [`build_project_completed_semantic_result`] as Python runs it with its own frame at `depth`
 /// (frames from the console script's): Python's RecursionError when one of its walks needs a
 /// frame past the recursion limit, counted up front from the expressions
-/// ([`crate::_project::semantic_frames`]) or along its row typings (`PythonFrames`; the walk
-/// itself still runs to the end, and the caller answers as Python's handler does).
+/// ([`crate::_project::semantic_frames`]) or along its row typings (`run_python_frames`; the
+/// walk itself still runs to the end, a panic after it is that RecursionError too, and the
+/// caller answers as Python's handler does).
 ///
 /// # Errors
 /// That `RecursionError`.
@@ -3224,7 +3225,7 @@ pub fn build_project_completed_semantic_result_at(
     depth: usize,
 ) -> Result<ProjectCompletedSemanticResult, pyvalue::PyError> {
     use crate::_project::semantic_frames::{Pass, RECURSION_LIMIT, deepest_frame};
-    use pietto_semantic::semantic::expressions::{PythonFrames, take_python_recursion};
+    use pietto_semantic::semantic::expressions::run_python_frames;
     if _non_concrete_reason(semantic_result).is_none() {
         let scripts: Vec<_> = semantic_result
             .modules
@@ -3237,15 +3238,10 @@ pub fn build_project_completed_semantic_result_at(
             return Err(crate::_project::model::_recursion_error());
         }
     }
-    take_python_recursion();
-    let completed = {
-        let _frames = PythonFrames::enter(depth);
+    run_python_frames(depth, || {
         build_project_completed_semantic_result(ast, semantic_result)
-    };
-    if take_python_recursion() {
-        return Err(crate::_project::model::_recursion_error());
-    }
-    Ok(completed)
+    })
+    .ok_or_else(crate::_project::model::_recursion_error)
 }
 
 /// py: `_project/project_completed_semantics.py:2403`. Complete explicit-module Project

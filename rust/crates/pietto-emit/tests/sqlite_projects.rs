@@ -9,11 +9,14 @@
 //! The same replay runs `project_witnesses.jsonl` (`PIETTO_PROJECT_WITNESSES=<file>`): hand-made
 //! PostgreSQL and MySQL projects for paths no corpus cell reached, recorded from the 0.2.3 oracle
 //! by `stage2/prep/mutgap-core/dump_project_witnesses.py` (lane mutgap-core); none may be pending.
-//! Its last record (`stage2/prep/fzp1-l5/cases.json`, the same script) is a planning step that
-//! raises `ValueError`: 0.2.3's INPUT_REJECTED `emission_selector`, not a panic.
+//! Its 8th record, made by the same script, is a planning step that raises `ValueError`: 0.2.3's
+//! INPUT_REJECTED `emission_selector`, not a panic. The records after it name the `patch`, a step
+//! of the CLI that Python's test replaces with one raising `ValueError`; they were recorded on
+//! 0.2.3 with that step so replaced, and here the step's forge seam panics.
 
 use std::path::PathBuf;
 
+use pietto_emit::_project::forge_hooks::patch;
 use pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql_at;
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value};
@@ -85,6 +88,16 @@ fn replay(var: &str, fixture: &str) -> usize {
             panic!("argv")
         };
         let argv: Vec<String> = argv.iter().map(|a| s(a).replace("@ROOT@", at)).collect();
+        let Value::Object(fields) = &record else {
+            panic!("record")
+        };
+        let _patch = fields
+            .iter()
+            .find(|(key, _)| *key == Key::Str(PyStr::from("patch")))
+            .map(|(_, name)| {
+                let name: &'static str = format!("cli.{}", s(name)).leak();
+                patch(name, (|| panic!("ValueError: forged")) as fn())
+            });
         let found = match std::panic::catch_unwind(|| {
             run_project_emit_sql_at(
                 &argv.iter().map(pyvalue::PyStr::from).collect::<Vec<_>>(),

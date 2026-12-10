@@ -1572,3 +1572,31 @@ impl Enc for PositionOriginal<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// py: line 462 `if abs(value) >= _INTEGER_BOUND` (`10**MAX_DIGITS`): MAX_DIGITS digits
+    /// encode, one more is RESOURCE_LIMIT, either sign.
+    #[test]
+    fn a_py_int_past_max_digits_is_a_resource_limit() {
+        let ast = Ast::new();
+        let mut e = Encoder::new(&ast);
+        for negative in [false, true] {
+            let at = pyvalue::PyInt::from_decimal(negative, &"9".repeat(schema::MAX_DIGITS));
+            let value = at.unwrap().enc(&mut e, 0).unwrap();
+            let sign = if negative { "-" } else { "" };
+            let expected = format!("{sign}{}", "9".repeat(schema::MAX_DIGITS));
+            assert_eq!(
+                value,
+                value_of(Tag::Integer, Data::Text(PyStr::from(expected)))
+            );
+            let past = pyvalue::PyInt::from_decimal(
+                negative,
+                &format!("1{}", "0".repeat(schema::MAX_DIGITS)),
+            );
+            assert_eq!(past.unwrap().enc(&mut e, 0), Err(limit()));
+        }
+    }
+}

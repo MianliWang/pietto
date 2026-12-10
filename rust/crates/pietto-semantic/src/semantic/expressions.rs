@@ -2841,7 +2841,7 @@ thread_local! {
 
 /// `frames` more Python frames until it drops: placed in a Rust function whose Python twin
 /// holds that many frames (itself, a closure it calls) on the way to `infer_row_expression`.
-/// The outermost one gives the caller's depth ([`take_python_recursion`]).
+/// The outermost one gives the caller's depth ([`run_python_frames`]).
 #[must_use]
 pub struct PythonFrames(usize);
 
@@ -2859,10 +2859,44 @@ impl Drop for PythonFrames {
     }
 }
 
-/// Whether a row typing since the last call would have raised Python's RecursionError, at the
-/// depths [`PythonFrames`] gave (the walk itself runs to the end; the caller raises).
-pub fn take_python_recursion() -> bool {
-    PYTHON_RECURSION.replace(false)
+/// Runs `body` [`PythonFrames`] `frames` deep: `None` when a row typing in it would have raised
+/// Python's RecursionError (the walk itself runs to the end; the caller raises). Python stops at
+/// that frame, so a panic `body` raises after it (a later TypeError or ValueError) is `None` too.
+pub fn run_python_frames<T>(frames: usize, body: impl FnOnce() -> T) -> Option<T> {
+    PYTHON_RECURSION.set(false);
+    let ran = {
+        let _frames = PythonFrames::enter(frames);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
+    };
+    if PYTHON_RECURSION.replace(false) {
+        return None;
+    }
+    Some(ran.unwrap_or_else(|payload| std::panic::resume_unwind(payload)))
+}
+
+#[cfg(test)]
+mod python_frames_tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_after_a_recursion_is_the_recursion() {
+        assert_eq!(run_python_frames(3, || PYTHON_FRAMES.get()), Some(3));
+        assert_eq!(PYTHON_FRAMES.get(), 0);
+        let later = || -> u8 {
+            PYTHON_RECURSION.set(true);
+            panic!("ValueError: later")
+        };
+        assert_eq!(run_python_frames(1, later), None);
+        assert!(!PYTHON_RECURSION.get());
+        assert_eq!(run_python_frames(1, || PYTHON_RECURSION.set(true)), None);
+        let resumed =
+            std::panic::catch_unwind(|| run_python_frames::<u8>(1, || panic!("ValueError: x")));
+        assert_eq!(
+            resumed.unwrap_err().downcast_ref::<&str>(),
+            Some(&"ValueError: x")
+        );
+        assert_eq!(PYTHON_FRAMES.get(), 0);
+    }
 }
 
 /// The deepest Python frame `_infer` of `expression` reaches when it runs at frame `depth`,
