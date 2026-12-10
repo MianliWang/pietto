@@ -25,15 +25,12 @@ repository's. The backstops are the repository's _fragment_link_problems, which
                                             and that BEFORE did not already have (DEAD: a
                                             fragment that assembly deleted, or a link that
                                             assembly did not relocate)
-  release_prep.py manifest-digest ROOT LOG [--write]
-                                            join-differential common manifest digest
 """
 
 from __future__ import annotations
 
 from collections import Counter
 import importlib.util
-import json
 import os
 from pathlib import Path
 import re
@@ -249,11 +246,6 @@ EXACT = (
     ("pyproject.toml", "/tree/v{o}/docs", "/tree/v{n}/docs"),
     ("src/pietto/cli.py", '_FALLBACK_VERSION = "{o}"', '_FALLBACK_VERSION = "{n}"'),
     ("uv.lock", 'name = "pietto"\nversion = "{o}"', 'name = "pietto"\nversion = "{n}"'),
-    (
-        "tests/_pietto_results_consumer.py",
-        'distribution.version != "{o}"',
-        'distribution.version != "{n}"',
-    ),
     (
         "THIRD_PARTY_NOTICES.md",
         "For the {o} release candidate",
@@ -481,61 +473,6 @@ def audit(before_root: Path, after_root: Path) -> int:
     return 1 if problems else 0
 
 
-DIFFERS = re.compile(r"AssertionError: Common manifest differs in (\S+):$")
-CONSTANT = re.compile(
-    r'(EXPECTED_COMMON_MANIFEST_SHA256: str \| None = \(\n    ")([0-9a-f]{64})("\n\))'
-)
-
-
-def manifest_digest(root: Path, log: Path, write: bool) -> int:
-    lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
-    for index, line in enumerate(lines):
-        if (match := DIFFERS.search(line)) is not None:
-            break
-    else:
-        print(
-            "PROBLEM no 'Common manifest differs' failure in the log", file=sys.stderr
-        )
-        return 1
-    body = []
-    for line in lines[index + 1 :]:
-        if not line.startswith("E"):
-            break
-        body.append(line[1:])
-    indent = len(body[0]) - len(body[0].lstrip(" "))
-    manifest, _ = json.JSONDecoder().raw_decode("\n".join(row[indent:] for row in body))
-    sys.path.insert(0, str(root / "tests"))
-    from _pietto_project_join_differential import _digest  # the test's own digest
-
-    version = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))[
-        "project"
-    ]["version"]
-    digest = _digest(manifest)
-    print(
-        f"cell {match[1]}: package_version {manifest['package_version']}, digest {digest}"
-    )
-    if manifest["package_version"] != version:
-        print(
-            f"PROBLEM the cell reports {manifest['package_version']}, pyproject says {version}: "
-            "re-run `uv sync --locked` for this venv and run the test again",
-            file=sys.stderr,
-        )
-        return 1
-    if write:
-        path = root / "tests/_pietto_project_join_differential.py"
-        text = path.read_text(encoding="utf-8")
-        new, count = CONSTANT.subn(rf"\g<1>{digest}\g<3>", text)
-        if count != 1:
-            print(
-                f"PROBLEM the constant occurs {count} times, expected 1",
-                file=sys.stderr,
-            )
-            return 1
-        path.write_text(new, encoding="utf-8")
-        print(f"wrote {digest} to {path.relative_to(root)}; rerun the test to confirm")
-    return 0
-
-
 def main(argv: list[str]) -> int:
     command, *args = argv
     if command == "migrate":
@@ -546,8 +483,6 @@ def main(argv: list[str]) -> int:
         return fill(Path(args[0]), Path(args[1]), args[2])
     if command == "audit":
         return audit(Path(args[0]), Path(args[1]))
-    if command == "manifest-digest":
-        return manifest_digest(Path(args[0]), Path(args[1]), "--write" in args[2:])
     print(__doc__, file=sys.stderr)
     return 2
 

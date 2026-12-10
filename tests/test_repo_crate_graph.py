@@ -262,6 +262,21 @@ def test_every_locked_crate_is_exact_checksummed_licensed_and_old_enough(
     assert not [line for line in _check(tree) if line.startswith("cc 1.0.0: published")]
 
 
+@pytest.mark.parametrize(
+    "licence",
+    [
+        "GPL-3.0-or-later WITH GCC-exception-3.1",
+        "Apache-2.0 WITH GCC-exception-3.1",
+    ],
+)
+def test_a_toolchain_runtime_licence_is_refused_for_a_crate(
+    tree: Tree, licence: str
+) -> None:
+    # SW-26 admits GCC-exception-3.1 for the Linux wheels' GCC runtime only.
+    _get(tree["metadata"]["packages"], "cc")["license"] = licence
+    assert _check(tree) == [f"cc 1.0.0: licence {licence!r} is not allowed"]
+
+
 def test_a_path_package_outside_the_workspace_is_a_vendored_crate_with_its_patch(
     tree: Tree,
 ) -> None:
@@ -311,3 +326,24 @@ def test_a_licence_expression_is_allowed_when_one_choice_needs_only_allowed_lice
     expression: str, allowed: bool
 ) -> None:
     assert graph.satisfiable(expression, graph.LICENCES) is allowed
+
+
+def test_the_release_graph_enables_no_forge_feature_and_holds_no_dev_only_crate() -> (
+    None
+):
+    clean = (
+        "pietto-native v0.2.3 (/w/rust/crates/pietto-native)\n"
+        'pietto-native feature "duckdb"\n'
+        'arrow-array feature "ffi"\n'
+    )
+    assert graph.release_violations(clean) == []
+    assert graph.release_violations(
+        clean
+        + 'pietto-emit feature "forge-hooks"\n'
+        + 'pietto-emit feature "forge-hooks" (*)\n'
+        + "ruzstd v0.9.1\n"
+        + 'ruzstd feature "std"\n'
+    ) == [
+        "release graph: holds the dev-only ruzstd (l5vecslim)",
+        "release graph: pietto-emit enables the test-only forge-hooks",
+    ]

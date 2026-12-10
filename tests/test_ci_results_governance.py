@@ -6,6 +6,7 @@ from copy import deepcopy
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -20,8 +21,6 @@ ROOT = Path(__file__).resolve().parents[1]
 def universe():
     return sorted(
         [
-            *(p + "::test_existing" for p in ci.MATRIX_FILES),
-            *ci.STANDALONE_NODES,
             "tests/test_new.py::test_ordinary",
             "tests/test_new.py::test_other",
             "tests/test_new.py::test_third",
@@ -34,7 +33,7 @@ def universe():
 
 def test_new_ordinary_and_module_function_parameter_declarations_preserve_u():
     nodes = universe()
-    declaration = (("process-portability",), {"family": "plan"})
+    declaration = (("shared-acquisition",), {"family": "conformance"})
     indices = w.resolve(ci.POLICY, nodes, {nodes[-1]: []})
     ordinary = "tests/test_new.py::test_ordinary"
     marked = "tests/test_new.py::test_marked"
@@ -43,7 +42,7 @@ def test_new_ordinary_and_module_function_parameter_declarations_preserve_u():
     assert (
         ordinary
         in sum((placed[s] for s in placed if s.startswith("general-runtime-")), [])
-        and marked in placed["process-portability"]
+        and marked in placed["shared-acquisition"]
     )
     assert (
         sum(map(len, placed.values()))
@@ -60,12 +59,18 @@ def test_new_ordinary_and_module_function_parameter_declarations_preserve_u():
         (("unknown",), {}),
         ((True,), {}),
         ((), {}),
-        (("process-portability", "plan"), {}),
-        (("process-portability",), {"family": "unknown"}),
-        (("process-portability",), {"family": True}),
-        (("process-portability",), {"family": "plan", "dependency_profile": "arrow"}),
-        (("process-portability",), {"family": "plan", "acquisition_group": True}),
-        (("process-portability",), {"family": "plan", "shard": "process-portability"}),
+        (("shared-acquisition", "conformance"), {}),
+        (("shared-acquisition",), {"family": "unknown"}),
+        (("shared-acquisition",), {"family": True}),
+        (
+            ("shared-acquisition",),
+            {"family": "conformance", "dependency_profile": "arrow"},
+        ),
+        (("shared-acquisition",), {"family": "conformance", "acquisition_group": True}),
+        (
+            ("shared-acquisition",),
+            {"family": "conformance", "shard": "shared-acquisition"},
+        ),
     ],
 )
 def test_unknown_or_malformed_markers_do_not_become_general(args, kwargs):
@@ -75,16 +80,12 @@ def test_unknown_or_malformed_markers_do_not_become_general(args, kwargs):
         )
 
 
-def test_conflicts_and_legacy_contradictions_have_no_winner():
-    plan = (("process-portability",), {"family": "plan"})
-    emission = (("process-portability",), {"family": "emission"})
-    for node, marks in [
-        ("tests/test_new.py::test_marked", [plan, emission]),
-        (ci.STANDALONE_NODES[0], [emission]),
-        (ci.MATRIX_FILES[0] + "::test_existing", [plan]),
-    ]:
-        with pytest.raises(ValueError, match="conflict|contradict"):
-            w.resolve(ci.POLICY, universe(), {node: marks})
+def test_conflicting_markers_have_no_winner():
+    conformance = (("shared-acquisition",), {"family": "conformance"})
+    general = (("general-runtime",), {})
+    node = "tests/test_new.py::test_marked"
+    with pytest.raises(ValueError, match="conflict"):
+        w.resolve(ci.POLICY, universe(), {node: [conformance, general]})
 
 
 @pytest.mark.parametrize(
@@ -96,11 +97,9 @@ def test_conflicts_and_legacy_contradictions_have_no_winner():
         "duplicate_rule",
         "unknown_group",
         "unknown_profile",
-        "missing_mode",
-        "extra_mode",
     ],
 )
-def test_registry_and_legacy_errors_fail_before_execution(damage):
+def test_registry_errors_fail_before_execution(damage):
     policy = deepcopy(ci.POLICY)
     nodes = universe()
     if damage == "version_bool":
@@ -117,16 +116,11 @@ def test_registry_and_legacy_errors_fail_before_execution(damage):
             {"kind": req["kind"], "family": "another", "shards": ["general-runtime-1"]}
         )
     elif damage == "duplicate_rule":
-        policy["legacy_files"].append(deepcopy(policy["legacy_files"][0]))
+        policy["requirements"].append(deepcopy(policy["requirements"][0]))
     elif damage == "unknown_group":
         policy["requirements"][1]["acquisition_group"] = "unregistered"
-    elif damage == "unknown_profile":
-        policy["shards"][0]["dependency_profile"] = "install-something"
-    elif damage == "missing_mode":
-        nodes.remove(ci.STANDALONE_NODES[0])
     else:
-        nodes.append(ci.STANDALONE[0] + "[new-mode]")
-        nodes.sort()
+        policy["shards"][0]["dependency_profile"] = "install-something"
     with pytest.raises(ValueError):
         w.resolve(w.validate_policy(policy), nodes, {})
 
@@ -135,7 +129,7 @@ def test_new_family_requires_only_registration_and_approved_placement():
     policy = deepcopy(ci.POLICY)
     policy["requirements"].append(
         {
-            "kind": "process-portability",
+            "kind": "general-runtime",
             "family": "future-family",
             "acquisition_group": "",
             "dependency_profile": "core",
@@ -145,22 +139,20 @@ def test_new_family_requires_only_registration_and_approved_placement():
     indices = w.resolve(
         w.validate_policy(policy),
         universe(),
-        {node: [(("process-portability",), {"family": "future-family"})]},
+        {node: [(("general-runtime",), {"family": "future-family"})]},
     )
     with pytest.raises(ValueError, match="no approved placement"):
         w.place(policy, universe(), indices)
     policy["placements"].append(
         {
-            "kind": "process-portability",
+            "kind": "general-runtime",
             "family": "future-family",
-            "shards": ["process-portability"],
+            "shards": ["general-runtime-1"],
         }
     )
     assert (
         node
-        in w.place(w.validate_policy(policy), universe(), indices)[
-            "process-portability"
-        ]
+        in w.place(w.validate_policy(policy), universe(), indices)["general-runtime-1"]
     )
 
 
@@ -272,6 +264,40 @@ def history_sample(run, spread=0.0):
         },
         "cost": w.unavailable_cost("synthetic fixture"),
     }
+
+
+def test_inputs_name_rust_by_its_git_tree_and_a_changed_rust_has_none(
+    tmp_path, monkeypatch
+):
+    """rust/ enters the coverage inputs by its Git tree id at HEAD, beside the
+    bytes of rust/Cargo.lock; rust/ that differs from HEAD, a tracked change or an
+    untracked file that is not ignored, is refused (L3-RULINGS 23:46Z C)."""
+    git = ("git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t")
+    git += ("-c", "commit.gpgsign=false")
+    (tmp_path / "rust/crates/a").mkdir(parents=True)
+    (tmp_path / "rust/Cargo.lock").write_text("lock\n")
+    (tmp_path / "rust/crates/a/lib.rs").write_text("fn a() {}\n")
+    (tmp_path / ".gitignore").write_text("target/\n")
+    for command in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "t")):
+        subprocess.run((*git, *command), check=True)
+    tree = subprocess.run(
+        (*git, "rev-parse", "HEAD:rust"), check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert w.rust_tree(tmp_path) == tree
+    (tmp_path / "rust/target").mkdir()
+    (tmp_path / "rust/target/build").write_text("ignored\n")
+    assert w.rust_tree(tmp_path) == tree
+    for path, text in (("crates/a/lib.rs", "fn b() {}\n"), ("crates/a/new.rs", "")):
+        (tmp_path / "rust" / path).write_text(text)
+        with pytest.raises(ValueError, match="rust/ differs from HEAD"):
+            w.rust_tree(tmp_path)
+        subprocess.run((*git, "checkout", "-q", "--", "rust"), check=True)
+        subprocess.run((*git, "clean", "-q", "-f", "--", "rust"), check=True)
+    assert w.rust_tree(tmp_path) == tree
+    monkeypatch.setattr(w, "rust_tree", lambda root: "a" * 40)
+    first = w.input_identity(ROOT)
+    monkeypatch.setattr(w, "rust_tree", lambda root: "b" * 40)
+    assert w.input_identity(ROOT) != first
 
 
 def test_health_empty_one_worker_zero_denominators_and_partial_cost_are_honest():
@@ -485,7 +511,7 @@ def test_marker_registration_and_workflow_policy_are_connected():
     from _pietto_ci_workflow import job as _job
 
     workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-    for py, word in (("3.12", "twelve"), ("3.13", "thirteen"), ("3.14", "fourteen")):
+    for py, word in (("3.13", "thirteen"), ("3.14", "fourteen")):
         runtime = _job(workflow, "runtime_" + word)
         assert [
             line.strip()[2:]
@@ -647,9 +673,9 @@ def complete_history_fixture(run="37"):
             **collection["context"],
             "run_id": run,
             "python": py,
-            "python_version": w.minor(py) + ".13",
+            "python_version": py + ".13",
         }
-        domain = [[int(v) for v in w.minor(py).split(".")]]
+        domain = [[int(v) for v in py.split(".")]]
         shards = []
         for report in reports:
             report["context"] = context
@@ -731,8 +757,7 @@ def complete_history_fixture(run="37"):
             "collection": collection["collection"],
             "coverage": coverage,
             "shards": shards,
-            # The isolated consumer names its interpreter's minor.
-            "readiness": readiness_fixture({**context, "python": w.minor(py)}),
+            "readiness": readiness_fixture(context),
         }
     context = {
         "repository": "MianliWang/pietto",
@@ -1148,12 +1173,13 @@ def test_cost_needs_the_qualified_job_as_a_path_of_its_own():
     jobs = [job(name, 1) for name in names]
     cost = w.run_cost(run, jobs, ci.POLICY)
     assert not cost["complete"] and cost["missing_jobs"] == [w.QUALIFIED_JOB]
-    # It needs nothing and nothing needs it: its time is a path alone.
+    # It needs the Linux wheel and nothing needs it: a path of two jobs.
     cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 9)], ci.POLICY)
-    assert cost["complete"] and cost["longest_dependency_path_job_seconds"] == 540
+    assert cost["complete"] and cost["longest_dependency_path_job_seconds"] == 600
     cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0)], ci.POLICY)
-    # A Python's path is three jobs: one it needs, its completion, the aggregate.
-    assert cost["longest_dependency_path_job_seconds"] == 180
+    # A Python's path is four jobs: the Linux wheel (topology 7, SW-05), one job
+    # that installs it, its completion, the aggregate.
+    assert cost["longest_dependency_path_job_seconds"] == 240
     # A run of topology 4, with a Windows job, is not a run of this topology.
     windows = job("Windows 3.13 / sql-h-z", 1)
     cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0), windows], ci.POLICY)
@@ -1161,12 +1187,15 @@ def test_cost_needs_the_qualified_job_as_a_path_of_its_own():
     wheel, checks = "Native / wheel linux-x86_64", "Native / Rust checks"
     for minutes, path in (
         # A package job is on its Python's path to the aggregate.
-        ({"Package 3.13": 6}, 480),
-        # The Compiler and target jobs need no job (PL.146), and the Rust checks
-        # and the Linux wheel are paths of their own.
-        ({"Compiler 3.13": 7, checks: 2}, 540),
-        ({"Target mysql": 7, wheel: 3}, 480),
+        ({"Package 3.13": 6}, 540),
+        # The Compiler and target jobs need only the Linux wheel, which heads every
+        # Python's path; the Rust checks are a path of their own.
+        ({"Compiler 3.13": 7, checks: 2}, 600),
+        ({"Target mysql": 7, wheel: 3}, 660),
+        ({wheel: 9}, 720),
         ({checks: 12}, 720),
+        # The other platforms' wheels wait for the A/B job, which waits for the Linux wheel.
+        ({"Native / A/B linux-x86_64": 9, "Native / wheel macos-arm64": 3}, 780),
     ):
         jobs = [job(name, minutes.get(name, 1)) for name in names]
         cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0)], ci.POLICY)

@@ -6,6 +6,7 @@ import argparse
 from contextlib import closing
 import hashlib
 import importlib
+import importlib.util
 import json
 import math
 import os
@@ -36,14 +37,6 @@ POLICY = workloads.load_policy(ROOT / "ci/workloads.toml")
 POLICY_ID = workloads.policy_identity(POLICY)
 INPUT_ID = workloads.input_identity(ROOT)
 PARTITIONS = tuple(row["id"] for row in POLICY["shards"])
-# Compatibility fixture views come from data, never Phase-number source branches.
-MATRIX_FILES = tuple(row["path"] for row in POLICY["legacy_files"])
-STANDALONE = tuple(row["function"] for row in POLICY["legacy_nodes"])
-STANDALONE_NODES = tuple(
-    row["function"] + "[" + mode + "]"
-    for row in POLICY["legacy_nodes"]
-    for mode in row["modes"]
-)
 MANIFEST_PROPERTIES = frozenset(
     {"request_manifest", "cell_manifest", "phase66_request_manifest"}
 )
@@ -51,25 +44,16 @@ MANIFEST_PROPERTIES = frozenset(
 # managed build links the measured SQLite. `--python 3.13` checks the minor.
 QUALIFIED_PYTHON = "3.13.13"
 # The only skips that job admits, each with its reason: its `arrow` extra
-# installs neither the pinned duckdb of the engine oracle nor the ADBC driver.
+# does not install the pinned duckdb of the engine oracle.
 QUALIFIED_SKIPS = {
-    **{
-        ("tests.test_harness_generated_forms_engines", function): (
-            "the oracle needs the pinned duckdb"
-        )
-        for function in (
-            "test_generated_case_on_duckdb",
-            "test_null_order_case_on_duckdb",
-            "test_left_join_case_on_duckdb",
-        )
-    },
-    (
-        "tests.test_execution_api_save",
-        "test_adbc_save_cleanup_is_retained_until_explicit_retry",
-    ): (
-        "could not import 'adbc_driver_postgresql': "
-        "No module named 'adbc_driver_postgresql'"
-    ),
+    ("tests.test_harness_generated_forms_engines", function): (
+        "the oracle needs the pinned duckdb"
+    )
+    for function in (
+        "test_generated_case_on_duckdb",
+        "test_null_order_case_on_duckdb",
+        "test_left_join_case_on_duckdb",
+    )
 }
 
 
@@ -151,8 +135,7 @@ def runtime_context(
 ) -> dict[str, object]:
     if (
         platform.python_implementation() != "CPython"
-        or workloads.minor(python)
-        != f"{sys.version_info.major}.{sys.version_info.minor}"
+        or python != f"{sys.version_info.major}.{sys.version_info.minor}"
     ):
         raise ValueError("wrong primary Python runtime")
     actual = subprocess.check_output(
@@ -246,7 +229,7 @@ def verify_report(
             for v in domain
         )
         or len({tuple(v) for v in domain}) != len(domain)
-        or [int(v) for v in workloads.minor(context["python"]).split(".")] not in domain
+        or [int(v) for v in context["python"].split(".")] not in domain
     ):
         raise ValueError("invalid interpreter domain")
     requirements = report["requirements"]
@@ -271,12 +254,6 @@ def verify_report(
     ):
         raise ValueError("invalid full collection identity")
     if kind == "collection":
-        baseline = workloads.resolve(POLICY, nodes, {})
-        for node, actual, legacy in zip(
-            nodes, requirements["indices"], baseline, strict=True
-        ):
-            if node.split("::", 1)[0] in MATRIX_FILES and actual != legacy:
-                raise ValueError("forged legacy workload declaration")
         if identity != collection_identity(nodes, requirements["indices"]):
             raise ValueError("full collection mismatch")
         return nodes
@@ -703,18 +680,6 @@ def health_name(context, part):
     return f"ci-health-{context['run_id']}-{context['run_attempt']}-{context['python']}-{part}.json"
 
 
-def check_product(path, context):
-    probe = importlib.import_module("_pietto_results_product")
-    if path is None:
-        raise ValueError("missing required installed product evidence")
-    # As verify_readiness: the consumer names its interpreter's minor. Only the native
-    # context's product loads the extension, whose bytes its installed RECORD holds.
-    native = context["python"] == workloads.NATIVE
-    context = {**context, "python": workloads.minor(context["python"])}
-    report = read_report(path)
-    return probe.verify_report(report, context, probe.input_closure(ROOT), native)
-
-
 def check_qualified(junit: Path | None) -> None:
     """The `Qualified 3.13` job's checks. Before its tests: the interpreter
     patch, the job store's storage profile on the temporary root (Gate 2's
@@ -806,7 +771,6 @@ def qualified_skips(path: Path, files: list[str]) -> dict[str, int]:
 
 
 def complete_runtime(args, context, collection, reports, result):
-    check_product(args.product, context)
     if args.health_dir is None or args.readiness is None or args.summary is None:
         raise ValueError("missing required health/readiness/completion output")
     names = {health_name(context, p) for p in PARTITIONS}
@@ -874,7 +838,7 @@ def complete_health(args, context):
             value["context"] != expected
             or type(expected["python_version"]) is not str
             or re.fullmatch(
-                re.escape(workloads.minor(py)) + r"\.[0-9]+",
+                re.escape(py) + r"\.[0-9]+",
                 expected["python_version"],
             )
             is None
@@ -963,18 +927,16 @@ def main(argv: list[str] | None = None) -> int:
             "verify",
             "artifact",
             "check-arrow",
-            "check-product",
             "check-qualified",
             "health",
         ),
     )
-    parser.add_argument("--python", choices=workloads.RUNTIMES, required=True)
+    parser.add_argument("--python", choices=workloads.PYTHONS, required=True)
     parser.add_argument("--common", action="store_true")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--health", type=Path)
     parser.add_argument("--health-dir", type=Path)
     parser.add_argument("--readiness", type=Path)
-    parser.add_argument("--product", type=Path)
     parser.add_argument("--summary", type=Path)
     parser.add_argument("--history-file", type=Path, action="append", default=[])
     parser.add_argument("--compiler-status")
@@ -994,10 +956,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--junit", type=Path)
     args = parser.parse_args(argv)
     try:
-        if (
-            workloads.minor(args.python)
-            != f"{sys.version_info.major}.{sys.version_info.minor}"
-        ):
+        if args.python != f"{sys.version_info.major}.{sys.version_info.minor}":
             raise ValueError("wrong primary Python runtime")
         if args.action == "gates":
             print(
@@ -1019,13 +978,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.action == "health":
             return complete_health(args, context)
-        if args.action == "check-product":
-            check_product(args.report, context)
-            print("[ci-validation] installed Int product correspondence verified")
-            return 0
         if args.action == "check-arrow":
-            import importlib.util
-
             if importlib.util.find_spec("pyarrow") is not None:
                 raise ValueError("Arrow leaked into core environment")
             if args.report is None:
@@ -1068,8 +1021,6 @@ def main(argv: list[str] | None = None) -> int:
             report = read_report(args.report)
             if report.get("format") == FORMAT:
                 verify_report(report, context, report["kind"])
-            elif report.get("format") == "pietto.result-product.v1":
-                check_product(args.report, context)
             elif report.get("format") == workloads.READINESS_FORMAT:
                 workloads.verify_readiness(report, context, *readiness_inputs())
             elif report.get("format") == workloads.HEALTH_FORMAT:
@@ -1121,12 +1072,8 @@ def main(argv: list[str] | None = None) -> int:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         if os.environ.get("PYTEST_ADDOPTS") or os.environ.get("PYTEST_PLUGINS"):
             raise ValueError("ambient pytest selection/plugins are not allowed")
-        from pietto import _dispatch
-
-        # Coverage binds its runtime: only the native context runs a native install.
-        if (_dispatch.implementation() == "native") != (
-            args.python == workloads.NATIVE
-        ):
+        # Coverage binds its runtime: every context runs the installed extension.
+        if importlib.util.find_spec("pietto._native") is None:
             raise ValueError("wrong installed pietto implementation")
         if args.action == "run" and args.partition is None:
             raise ValueError("missing partition")

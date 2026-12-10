@@ -1,0 +1,6 @@
+# The PostgreSQL ADBC driver whose library pietto-exec's postgres_scripted cases load
+# (PIETTO_ADBC_LIBRARY), pinned by hash as uv.lock locks it for the execute-postgres-adbc extra:
+#   python3 -m pip install --require-hashes --no-deps --only-binary :all: --target DIR -r ci/adbc-postgresql-requirements.txt
+# adbc-driver-postgresql 1.13.0, its manylinux x86_64 wheel: the one runner that runs them.
+adbc-driver-postgresql==1.13.0 \
+    --hash=sha256:a86819ba7c79b1d067c4a5344358b4d346bab58e888d7879ed2b25d97cc59ba1

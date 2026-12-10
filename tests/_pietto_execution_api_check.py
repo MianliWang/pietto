@@ -245,36 +245,29 @@ def check_consumer_cases(cases: Any) -> None:
         )
         need(value.get("after_open") == [], "AMBIENT_LOADED_DRIVER")
         need(ambient[name].get("keylog_created") is False, "KEYLOG_OPENED")
+    # Neither a shadowing psycopg copy nor a psycopg_c copy that calls itself
+    # binary is ever imported (RG-D-L3N2-2, PL.149; l5pgdeps): the extension's
+    # client is compiled in and the route checks only PyArrow, so it connects
+    # to the sentinel, which never answers, and no copy receives a connection
+    # string. Without PyArrow it refuses the missing dependency first and
+    # connects nowhere.
     shadow = cases.get("shadow") or {}
-    value = refused(shadow, "PIE-R2002", "EXECUTION_DRIVER_VERSION", "SHADOW")
-    # The extension (RG-D-L3N2-2) finds the copy's file without running it.
-    need(value.get("psycopg_file") is None, "SHADOW_NOT_IMPORTED")
-    need(shadow.get("shadow_imported") is False, "SHADOW_NOT_IMPORTED")
-    need(shadow.get("shadow_connected") is False, "SHADOW_CONNECTED")
-    # A psycopg_c copy that calls itself binary is never imported, so it never
-    # receives a connection string: the extension (RG-D-L3N2-2, PL.149) imports
-    # no psycopg module and connects to the sentinel, which never answers.
-    # Without PyArrow it refuses the missing dependency first and connects nowhere.
     copy = cases.get("psycopg_c") or {}
-    value = result(copy, "PSYCOPG_C")
-    unopened(value)
-    if value.get("pyarrow") is True:
-        expected, connected = ("PIE-R2004", None), True
-        drivers = ["pyarrow"]
-    else:
-        need(value.get("pyarrow") is False, "PSYCOPG_C")
-        expected = ("PIE-R2001", "EXECUTION_DEPENDENCY_MISSING")
-        connected, drivers = False, []
-    need((value.get("code"), value.get("detail")) == expected, "PSYCOPG_C")
-    need(copy.get("connected") is connected, "PSYCOPG_C")
-    need(value.get("shown") is False and value.get("chained") is False, "CREDENTIAL")
-    outcome = value.get("outcome") or {}
+    for record, reason in ((shadow, "SHADOW"), (copy, "PSYCOPG_C")):
+        arrow = result(record, reason).get("pyarrow")
+        need(type(arrow) is bool, reason)
+        if arrow:
+            value = refused(record, "PIE-R2004", None, reason, connected=True)
+        else:
+            value = refused(record, "PIE-R2001", "EXECUTION_DEPENDENCY_MISSING", reason)
+        loaded = ["pyarrow"] if arrow else []
+        need(value.get("after_open") == loaded, reason + "_LOADED")
+        need(value.get("psycopg_file") is None, reason + "_IMPORTED")
     need(
-        (outcome.get("end"), outcome.get("transaction"), outcome.get("cleanup"))
-        == ("FAILED", "NOT_STARTED", "CLOSED"),
-        "PSYCOPG_C",
+        shadow.get("shadow_imported") is False
+        and shadow.get("shadow_connected") is False,
+        "SHADOW_IMPORTED",
     )
-    need(value.get("after_open") == drivers, "PSYCOPG_C_LOADED")
     need(
         copy.get("copy_imported") is False and copy.get("copy_received") is False,
         "PSYCOPG_C_IMPORTED",
@@ -422,11 +415,10 @@ def check_mysql(report: Any) -> Any:
         need(value.get("after") == [], "MYSQL_AMBIENT_IMPORT")
     shadow = result(report.get("shadow"), "MYSQL_SHADOW")
     need(shadow.get("before") == [], "MYSQL_SHADOW_IMPORT")
-    need(
-        shadow.get("open") == ["PIE-R2002", "EXECUTION_DRIVER_VERSION", False],
-        "MYSQL_SHADOW",
-    )
-    need(shadow.get("after") == ["mysql"], "MYSQL_SHADOW_IMPORT")
+    # The client is built into the wheel (l5depsdrop): a shadowing `mysql`
+    # package is never imported, and the attempt connects to the closed port.
+    need(shadow.get("open") == ["PIE-R2004", None, False], "MYSQL_SHADOW")
+    need(shadow.get("after") == ["pyarrow"], "MYSQL_SHADOW_IMPORT")
     return {"family": "mysql", "verdict": "ACCEPTED"}
 
 
@@ -461,7 +453,9 @@ def check_postgres_adbc(report: Any) -> Any:
         shadow.get("open") == ["PIE-R2002", "POSTGRES_ADBC_DRIVER_PROFILE", False],
         "ADBC_SHADOW",
     )
-    need(shadow.get("after") == ["adbc_driver_postgresql"], "ADBC_SHADOW_IMPORT")
+    # The driver package is found, never imported (l5depsdrop): the shadowing
+    # copy is refused before anything is imported.
+    need(shadow.get("after") == [], "ADBC_SHADOW_IMPORT")
     return {"family": "postgres_adbc", "verdict": "ACCEPTED"}
 
 
@@ -2043,9 +2037,9 @@ def check_postgres_adbc_native(report: Any) -> Any:
             and value.get("code") == "PIE-R2004"
             and value.get("shown") is False
             and value.get("chained") is False
-            and "adbc_driver_postgresql" in value.get("after_open", [])
-            and "adbc_driver_manager" in value.get("after_open", [])
-            and "psycopg" not in value.get("after_open", [])
+            # The driver package is found, never imported, and the manager is
+            # built into the wheel (l5depsdrop).
+            and value.get("after_open") == ["pyarrow"]
             and (
                 outcome.get("end"),
                 outcome.get("source"),

@@ -518,17 +518,11 @@ REFUSED_SELECTIONS = {
 def test_no_other_psycopg_implementation_receives_the_connection(
     example, tmp_path, sentinel, scenario
 ):
-    """Trust item 4: with PSYCOPG_IMPL unset psycopg imports a findable
-    psycopg_c first, so a copy that calls itself binary is refused before
-    psycopg is imported. Whatever it claims, the implementation psycopg
-    selected must be psycopg-binary's own module: the copy selected by an
-    import before PSYCOPG_IMPL=binary was set, or the ctypes fallback of a
-    binary that cannot be loaded, is refused before any connection value.
-
-    RG-D-L3N2-2 (PL.149): where api.execution runs native, the extension
-    checks the pinned distributions from their metadata and imports none of
-    psycopg's modules, so only the child's own import selects one; it connects
-    with its own client, and the password never reaches psycopg or the copy."""
+    """Trust item 4 (RG-D-L3N2-2, PL.149; l5pgdeps): the extension connects
+    with its own client and checks no psycopg distribution, so the route never
+    imports psycopg or a findable psycopg_c copy that calls itself binary; only
+    the child's own import ("imported") selects an implementation. No refusal,
+    and the password never reaches psycopg or the copy."""
     copy, selected = REFUSED_SELECTIONS[scenario]
     outcome, found, package = _select(
         example, tmp_path, scenario, "pietto", sentinel.port, copy=copy, src=LIBRARY
@@ -573,12 +567,10 @@ raise SystemExit("a psycopg_c copy was imported")
 
 
 def test_a_findable_psycopg_c_is_never_imported(example, tmp_path, sentinel):
-    """RG-D-L3N2-2 (PL.149): a psycopg_c copy first on sys.path whose import
-    would end the interpreter. Neither build imports it, and after the attempt
-    none of psycopg, psycopg_binary and psycopg_c is loaded. Python refuses
-    the findable copy before psycopg; where api.execution runs native, the
-    extension checks only the pinned distributions' metadata and its client
-    reaches the server."""
+    """RG-D-L3N2-2 (PL.149; l5pgdeps): a psycopg_c copy first on sys.path
+    whose import would end the interpreter is never imported, and after the
+    attempt none of psycopg, psycopg_binary and psycopg_c is loaded: the
+    extension checks only PyArrow and its client reaches the server."""
     package = tmp_path / "copy" / "psycopg_c"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text(LOUD_PSYCOPG_C)

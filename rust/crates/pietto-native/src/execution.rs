@@ -695,34 +695,6 @@ impl Dropped {
     }
 }
 
-/// The Holders' way back into Python at interpreter exit (R-L3-1): `closed` once [`close_gate`]
-/// ran, `passing` the Holders between the gate and the GIL.
-struct Gate {
-    closed: bool,
-    passing: usize,
-}
-
-static GATE: Mutex<Gate> = Mutex::new(Gate {
-    closed: false,
-    passing: 0,
-});
-static PASSED: std::sync::Condvar = std::sync::Condvar::new();
-
-/// Closes the gate and waits for the Holders already through it to hold the GIL. An atexit
-/// callback registered at module init, so it runs after the handlers registered later and
-/// before CPython ends the threads that take the GIL during finalization: 3.12 ends them with
-/// `pthread_exit`, whose forced unwind through a Holder's Rust frames aborts the process or
-/// blocks, where 3.13.13 and 3.14 hang them. A Holder that wakes later never takes the GIL
-/// again, as 0.2.3's daemon timer never ran again once finalization began.
-#[pyfunction]
-pub(crate) fn close_gate(py: Python<'_>) {
-    py.detach(|| {
-        let mut gate = lock(&GATE);
-        gate.closed = true;
-        drop(PASSED.wait_while(gate, |gate| gate.passing > 0));
-    });
-}
-
 /// The target of the Python thread that stands for the attempt's own thread ([`core::OwnerThread`]):
 /// it holds the attempt until that thread ends, as Python's timer held the owner, so a dropped
 /// handle keeps its session until then and interpreter exit waits for it (a non-daemon thread).
@@ -738,18 +710,7 @@ impl Holder {
             if let Some((_attempt, ended)) = held {
                 let _ = ended.recv();
             }
-            let mut gate = lock(&GATE);
-            if gate.closed {
-                drop(gate);
-                // Parked until the process exits.
-                loop {
-                    std::thread::park();
-                }
-            }
-            gate.passing += 1;
         });
-        lock(&GATE).passing -= 1;
-        PASSED.notify_all();
     }
 }
 
@@ -817,8 +778,7 @@ impl ResultHandle {
             // Taken out first: the join waits for a thread that takes the GIL to end. The owner
             // already waited up to 3 s for its own thread (py `self._timer.join(timeout=3)`).
             let thread = lock(&this.thread).take();
-            // Past the gate a woken Holder parks: nothing to wait for.
-            if let Some(thread) = thread.filter(|_| !lock(&GATE).closed) {
+            if let Some(thread) = thread {
                 thread.bind(py).call_method1("join", (3,))?;
             }
         }

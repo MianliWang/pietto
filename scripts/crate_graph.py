@@ -24,6 +24,14 @@ Crate policy:
   7. every other locked package's licence is satisfiable from LICENCES; CC0-1.0 also counts
      when no TARGETS build compiles the package;
   8. every other locked package was published at least 14 days before --now (default: now).
+Release graph (what the wheel builds: pietto-native's normal and build edges with every feature,
+on every target):
+  9. it enables no forge-* feature (test-only seams) and holds no DEV_ONLY crate.
+Toolchain runtimes (SW-26): the GCC runtime parts that gcc-toolset links into the Linux wheels
+(GPL-3.0-or-later WITH GCC-exception-3.1) and the Windows wheel's static MSVC runtime (Microsoft's
+distributable code) are admitted as toolchain runtimes only, never as a crate's licence, so rule 7
+refuses a crate under them; tools/native/release/check_wheel.py checks each wheel carries their
+notices. macOS's libc++ (Apache-2.0 WITH LLVM-exception) is within the list already.
 Prints one line per violation, sorted; exits 1 when there is any.
 """
 
@@ -103,6 +111,8 @@ UNSAFE = {
     "pietto-adbc": "R-W9-40",
 }
 VENDORED = {"duckdb": "R-W9-51"}
+# Third-party crates admitted as dev-dependencies only, each by its lead ruling.
+DEV_ONLY = {"ruzstd": "l5vecslim"}
 LICENCES = {
     "MIT",
     "Apache-2.0",
@@ -114,6 +124,7 @@ LICENCES = {
     "Zlib",
 }
 # PL.125 (3): an exception that only adds permissions leaves the licence it modifies.
+# GCC-exception-3.1 stays out: SW-26 admits it for the GCC toolchain runtime, not for crates.
 LICENCE_EXCEPTIONS = {"LLVM-exception"}
 TARGETS = (
     "x86_64-unknown-linux-gnu",
@@ -324,6 +335,20 @@ def violations(
     return sorted(set(found))
 
 
+def release_violations(tree: str) -> list[str]:
+    """Rule 9 over `cargo tree --edges normal,build,features --format {p}` lines of the shell."""
+    found = []
+    for line in tree.splitlines():
+        name, _, rest = line.partition(" ")
+        if rest.startswith('feature "forge-'):
+            found.append(
+                f"release graph: {name} enables the test-only {rest.split('"')[1]}"
+            )
+        elif name in DEV_ONLY:
+            found.append(f"release graph: holds the dev-only {name} ({DEV_ONLY[name]})")
+    return sorted(set(found))
+
+
 def cargo(rust: Path, *args: str) -> str:
     return subprocess.run(
         ["cargo", *args, "--locked", "--offline"],
@@ -372,7 +397,25 @@ def main(argv: list[str]) -> int:
             if line
         }
     cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
-    found = violations(rust, metadata, compiled, cargo_home, args.now)
+    release = cargo(
+        rust,
+        "tree",
+        "--package",
+        "pietto-native",
+        "--all-features",
+        "--target",
+        "all",
+        "--edges",
+        "normal,build,features",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}",
+    )
+    found = sorted(
+        violations(rust, metadata, compiled, cargo_home, args.now)
+        + release_violations(release)
+    )
     for line in found:
         print(line)
     return 1 if found else 0

@@ -470,7 +470,15 @@ bundled C/C++ fall under the crate policy: every registry requirement is
 exact; every locked package is a member, a crates.io package with a checksum
 or a vendored crate at `rust/vendor/<name>` with its reviewed patch; and each
 that is not a member has an allowed licence and was published at least 14
-days earlier. No document claims "100% safe Rust".
+days earlier. What the wheel builds, the shell's normal and build graph,
+enables no test-only `forge-*` feature and holds no crate admitted as a
+dev-dependency only, such as `ruzstd`. The toolchain runtimes that the wheels link are admitted as
+such, never as a crate's licence (SW-26): the GCC runtime parts that the
+Linux wheels' GCC toolset links in, under GPL-3.0-or-later WITH
+GCC-exception-3.1, and the Windows wheel's static MSVC runtime, under
+Microsoft's terms for Visual Studio's distributable code; each wheel carries
+their notices, which `tools/native/release/check_wheel.py` checks. No
+document claims "100% safe Rust".
 
 Rust tests live in their crates, and the cross-implementation conformance
 corpus in `tests/conformance/`. Output of the Rust sandbox enters `main` only
@@ -769,8 +777,9 @@ parameter, and an inner JOIN over a tuple of inputs. The generated forms'
 engine owner `tests/test_harness_generated_forms_engines.py` skips its
 DuckDB cells the same way, so its acceptance also counts those skips beside
 the passes; the integration host runs it in the `execute-duckdb`
-environment with `--pietto-sqlite-class=qualified` and admits no skip
-there. The `Qualified 3.13` job admits only those DuckDB skips in that
+environment with the `engine-oracle` dependency group, whose pinned
+`duckdb` the oracle needs and the extra no longer installs, with
+`--pietto-sqlite-class=qualified`, and admits no skip there. The `Qualified 3.13` job admits only those DuckDB skips in that
 file, each cell of the owner's three DuckDB test functions with its reason.
 [Validation runner acceptance](spec/validation-runner-acceptance-v1.md)
 row 10 states where the premise holds.
@@ -1153,7 +1162,7 @@ CI runtime 使用 `--durations=30 --durations-min=1`，另从实际 pytest repor
 ## 当前 CI workload governance 与 Phase67
 
 [CI governance v1](architecture/ci-workload-governance-v1.md) 取代R1的当前placement；旧段落保留历史。
-当前七个分区是 shared-acquisition/loadfile、process-portability/load（plan 与 emission 两个 family）、
+当前六个分区是 shared-acquisition/loadfile、
 general-runtime-1/2/3/4/5/loadfile（general-runtime/default 拆成五份，拆法见上面的治理文档，
 三分片的来历见[插段记录](spec/post-phase68-performance-interlude-v1.md)，五分片见治理文档）。普通local validator仍不改变selection；pytest.ini只注册marker。
 新special节点用ci_workload声明class/family/group/profile，registry负责placement；无placement即拒绝。

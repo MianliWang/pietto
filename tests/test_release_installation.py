@@ -36,15 +36,14 @@ from pietto import _extras as extras
 # The selections chosen by the S18 dispatch, stated independently of pyproject.
 EXTRAS = {
     "arrow": ["pyarrow==26.0.1"],
-    "execute-postgres": ["pyarrow==26.0.1", "psycopg[binary]==3.3.9"],
-    "execute-mysql": ["pyarrow==26.0.1", "mysql-connector-python==26.10.0"],
-    "execute-postgres-adbc": [
-        "pyarrow==26.0.1",
-        "adbc-driver-postgresql==1.13.0",
-        "adbc-driver-manager==1.13.0",
-    ],
+    # The row routes' clients, the ADBC driver manager and the DuckDB engine are
+    # compiled in (l5pgdeps, l5depsdrop): PyArrow, and the ADBC driver whose
+    # library the route loads.
+    "execute-postgres": ["pyarrow==26.0.1"],
+    "execute-mysql": ["pyarrow==26.0.1"],
+    "execute-postgres-adbc": ["pyarrow==26.0.1", "adbc-driver-postgresql==1.13.0"],
     # D79.02 and D80.05: each interop extra pins only its target library.
-    "execute-duckdb": ["pyarrow==26.0.1", "duckdb==2.0.1"],
+    "execute-duckdb": ["pyarrow==26.0.1"],
     "interop-pandas": ["pandas==3.1.1"],
     "interop-polars": ["polars==2.1.0"],
     "interop-numpy": ["numpy==2.5.5"],
@@ -55,13 +54,9 @@ ROUTES = ("execute-postgres", "execute-mysql", "execute-postgres-adbc")
 # The wheel depends on nothing; the ANTLR runtime is development-only (R-L5-5).
 CORE: set[str] = set()
 ARROW = CORE | {"pyarrow==26.0.1"}
-POSTGRES = ARROW | {
-    "psycopg==3.3.9",
-    "psycopg-binary==3.3.9 ; implementation_name != 'pypy'",
-    "typing-extensions==4.16.0 ; python_full_version < '3.13'",
-    "tzdata==2026.6 ; sys_platform == 'win32'",
-}
-MYSQL = ARROW | {"mysql-connector-python==26.10.0"}
+POSTGRES = ARROW
+MYSQL = ARROW
+# The driver's own dependency keeps the manager in the locked closure.
 ADBC = ARROW | {
     "adbc-driver-manager==1.13.0",
     "adbc-driver-postgresql==1.13.0",
@@ -73,9 +68,7 @@ CLOSURES = {
     ("execute-postgres",): POSTGRES,
     ("execute-mysql",): MYSQL,
     ("execute-postgres-adbc",): ADBC,
-    # psycopg's conditional typing-extensions edge is absorbed by ADBC's own.
-    ROUTES: (POSTGRES | MYSQL | ADBC)
-    - {"typing-extensions==4.16.0 ; python_full_version < '3.13'"},
+    ROUTES: POSTGRES | MYSQL | ADBC,
 }
 DRIVER_MODULES = (
     "psycopg",
@@ -90,7 +83,7 @@ DRIVER_MODULES = (
 def test_selections_are_exactly_the_dispatch_extras_and_core_is_unchanged():
     document = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
     project = document["project"]
-    assert (project["name"], project["requires-python"]) == ("pietto", ">=3.12")
+    assert (project["name"], project["requires-python"]) == ("pietto", ">=3.13")
     assert project["dependencies"] == []
     assert project["optional-dependencies"] == EXTRAS
     assert project["scripts"] == {"pietto": "pietto.cli:main"}
@@ -101,17 +94,13 @@ def test_selections_are_exactly_the_dispatch_extras_and_core_is_unchanged():
     assert "dependencies" not in package
     assert package["optional-dependencies"] == {
         "arrow": [{"name": "pyarrow"}],
-        "execute-mysql": [{"name": "mysql-connector-python"}, {"name": "pyarrow"}],
-        "execute-postgres": [
-            {"name": "psycopg", "extra": ["binary"]},
-            {"name": "pyarrow"},
-        ],
+        "execute-mysql": [{"name": "pyarrow"}],
+        "execute-postgres": [{"name": "pyarrow"}],
         "execute-postgres-adbc": [
-            {"name": "adbc-driver-manager"},
             {"name": "adbc-driver-postgresql"},
             {"name": "pyarrow"},
         ],
-        "execute-duckdb": [{"name": "duckdb"}, {"name": "pyarrow"}],
+        "execute-duckdb": [{"name": "pyarrow"}],
         "interop-matplotlib": [{"name": "matplotlib"}],
         "interop-numpy": [{"name": "numpy"}],
         "interop-pandas": [{"name": "pandas"}],
@@ -270,7 +259,7 @@ def _cell_closure(tmp_path, monkeypatch, cell, closure):
 @pytest.mark.parametrize(
     "cell,closure",
     (
-        ("execute-duckdb", "duckdb==2.0.1\npyarrow==26.0.1\n"),
+        ("execute-duckdb", "pyarrow==26.0.1\n"),
         ("interop-numpy", "numpy==2.5.5\npyarrow==26.0.1\n"),
     ),
 )
@@ -301,9 +290,9 @@ def test_a_cell_closure_outside_the_allowlists_fails_closed(
 
 
 def _qualified_wheel(url: str) -> bool:
-    """Whether CPython 3.12-3.14 on Linux glibc x86-64 may install this wheel."""
+    """Whether CPython 3.13-3.14 on Linux glibc x86-64 may install this wheel."""
     *_, abi, platforms = url.rsplit("/", 1)[1].removesuffix(".whl").split("-")
-    return abi in {"cp312", "cp313", "cp314", "abi3", "none"} and any(
+    return abi in {"cp313", "cp314", "abi3", "none"} and any(
         tag == "any" or re.fullmatch(r"manylinux\w*_x86_64", tag)
         for tag in platforms.split(".")
     )
@@ -372,14 +361,9 @@ def test_dropped_or_malformed_requirement_extras_never_match():
 # Each (before, after) route damage and the package_smoke failure that must
 # reject it.
 ROUTE_DAMAGE = {
-    # A route dependency loses its own requirement extra.
-    (
-        b"Requires-Dist: psycopg[binary]==3.3.9;",
-        b"Requires-Dist: psycopg==3.3.9;",
-    ): REQUIREMENTS_DIFFER,
     # A required route dependency is removed.
     (
-        b"Requires-Dist: mysql-connector-python==26.10.0; extra == 'execute-mysql'\n",
+        b"Requires-Dist: adbc-driver-postgresql==1.13.0; extra == 'execute-postgres-adbc'\n",
         b"",
     ): REQUIREMENTS_DIFFER,
     # An optional dependency is moved into the unconditional core.
@@ -388,8 +372,8 @@ ROUTE_DAMAGE = {
         b"Requires-Dist: pyarrow==26.0.1\n",
     ): REQUIREMENTS_DIFFER,
     (
-        b"Requires-Dist: adbc-driver-manager==1.13.0;",
-        b"Requires-Dist: adbc-driver-manager==1.12.0;",
+        b"Requires-Dist: adbc-driver-postgresql==1.13.0;",
+        b"Requires-Dist: adbc-driver-postgresql==1.12.0;",
     ): REQUIREMENTS_DIFFER,
     (
         b"adbc-driver-postgresql==1.13.0; extra == 'execute-postgres-adbc'",
@@ -403,7 +387,7 @@ ROUTE_DAMAGE = {
 }
 
 
-@pytest.mark.parametrize("kind", ("wheel", "sdist"))
+@pytest.mark.parametrize("kind", ("wheel",))
 @pytest.mark.parametrize("before,after", tuple(ROUTE_DAMAGE))
 def test_route_extra_metadata_damage_fails_each_artifact(tmp_path, kind, before, after):
     original = _metadata_bytes()
@@ -548,8 +532,8 @@ def _pins(requirements):
 
 
 def _rust_drivers(name):
-    """The `DRIVERS` pins a row route of pietto-exec checks, as (distribution,
-    version, module or None): the route's own selection after the switch."""
+    """The `DRIVERS` pins a route module of pietto-exec declares, as
+    (distribution, version, module or None)."""
     path = REPO_ROOT / "rust/crates/pietto-exec/src/_project" / name
     found = re.search(
         r"pub const DRIVERS: [^=]*= &\[(.*?)\];", path.read_text("utf-8"), re.S
@@ -561,37 +545,23 @@ def _rust_drivers(name):
 
 def test_each_route_checks_exactly_its_declared_selection():
     declared = {extra: _pins(EXTRAS[extra]) for extra in ROUTES}
-    pins = {
-        "execute-postgres": _rust_drivers("project_execution_postgres.rs"),
-        "execute-mysql": _rust_drivers("project_execution_mysql_native.rs"),
-        "execute-postgres-adbc": extras.ADBC_DRIVERS,
-    }
-    checked = {extra: {d: v for d, v, _m in pin} for extra, pin in pins.items()}
-    # psycopg[binary] is psycopg plus psycopg-binary of the same release.
-    assert checked["execute-postgres"] == {
-        "psycopg": "3.3.9",
-        "psycopg-binary": "3.3.9",
-    }
-    assert declared["execute-postgres"] == {"pyarrow": "26.0.1", "psycopg": "3.3.9"}
-    assert extras.PYARROW == (
-        "pyarrow",
-        declared["execute-postgres"]["pyarrow"],
-        "pyarrow",
+    # The row routes' clients are compiled in: each checks only its Arrow owner's
+    # PyArrow (pietto-exec tests/postgres_driver_selection.rs).
+    assert (
+        declared["execute-postgres"]
+        == declared["execute-mysql"]
+        == {"pyarrow": "26.0.1"}
     )
-    assert checked["execute-mysql"] == {
-        k: v for k, v in declared["execute-mysql"].items() if k != "pyarrow"
-    }
-    # The ADBC owner itself imports Arrow; the row routes leave Arrow to its owner.
-    assert checked["execute-postgres-adbc"] == declared["execute-postgres-adbc"]
-    modules = {m for pin in pins.values() for _d, _v, m in pin if m is not None}
-    assert modules == {
-        "psycopg",
-        "mysql.connector.connection",
-        "adbc_driver_postgresql",
-        "adbc_driver_manager",
-        "adbc_driver_manager._reader",
-        "pyarrow",
-    }
+    assert extras.PYARROW == ("pyarrow", "26.0.1", "pyarrow")
+    # The ADBC route checks its extra: the driver, whose library the extension
+    # checks against RECORD and loads (found, never imported), and PyArrow.
+    pins = _rust_drivers("project_execution_postgres_adbc_native.rs")
+    assert pins == extras.ADBC_DRIVERS
+    assert {d: v for d, v, _m in pins} == declared["execute-postgres-adbc"]
+    assert [m for _d, _v, m in pins] == [None, "pyarrow"]
+    assert extras.ADBC_ORIGINS == (
+        ("adbc-driver-postgresql", "1.13.0", "adbc_driver_postgresql"),
+    )
 
 
 def test_shipped_modules_import_no_driver_or_arrow(tmp_path: Path):

@@ -95,7 +95,7 @@ must then equal, is the [compatibility policy](compatibility-policy-v1.md)'s.
 | --- | --- | --- | --- | --- |
 | PostgreSQL | 18.6 | server 18.6, image `postgres:18.6-bookworm` by the digests in `tests/phase66_target_pins.json` | `{"family": "postgres", "release": "18.6"}` | Targets, DEP, Gate 2 |
 | MySQL | 8.4.12 | server 8.4.12, image `container-registry.oracle.com/mysql/community-server:8.4.12` by the digests in `tests/phase66_target_pins.json` | `{"family": "mysql", "release": "8.4.12"}` | Targets, MC families, MySQL witness |
-| DuckDB | 2.0.1 | `duckdb==2.0.1` with `pyarrow==26.0.1`; the engine reports `v2.0.1` with source id `8d78114e90` ([pin facts](duckdb-arrow-route-v1.md#duckdb-201-pin-facts-d7932)) | `{"family": "duckdb", "release": "2.0.1"}` | DuckDB v8 |
+| DuckDB | 2.0.1 | the engine built into the wheel, with `pyarrow==26.0.1`; it reports `v2.0.1` with source id `8d78114e90` ([pin facts](duckdb-arrow-route-v1.md#duckdb-201-pin-facts-d7932)) | `{"family": "duckdb", "release": "2.0.1"}` | DuckDB v8 |
 | SQLite | 3.53.1 as its exact build | source id `2026-05-05 10:34:17 c88b22011a54b4f6fbd149e9f8e4de77658ce58143a1af0e3785e4e6475127e9` and the 46 compile options of `QUALIFIED_SQLITE_BUILD` in `src/pietto/sql/sqlite.py` | `{"family": "sqlite", "release": "3.53.1"}` | SQLite native |
 
 Each extra pins exact releases, which the [execution guide](../execution.md#install)
@@ -126,10 +126,10 @@ When an existing extra's pin may move is the compatibility policy's.
 
 | Route | Target and pins | Status | Receipt |
 | --- | --- | --- | --- |
-| `postgres_rows` | PostgreSQL 18.6; `psycopg[binary]==3.3.9`; `pyarrow==26.0.1` | qualified on Linux x86-64, CPython 3.13.13 | DEP with `3.3.9`: TLS 18/18, bounded delivery, early close, cancellation and a typed `Timestamp`; nested results and the other column types last ran with the `0.1.10` pins ([support matrix](../execution.md#support-matrix)); Qualified 3.13 beside it |
-| `postgres_adbc` | PostgreSQL 18.6; `adbc-driver-postgresql==1.13.0`; `adbc-driver-manager==1.13.0`; `pyarrow==26.0.1` | qualified on Linux x86-64, CPython 3.13.13 | DEP: its TLS cells and the lifetime of an exported Arrow batch; Qualified 3.13 beside it |
-| `mysql_rows` | MySQL 8.4.12; `mysql-connector-python==26.10.0`; `pyarrow==26.0.1` | qualified on Linux x86-64, CPython 3.13.13 | MySQL witness |
-| `duckdb_arrow` | DuckDB 2.0.1 in process; `duckdb==2.0.1`; `pyarrow==26.0.1` | alpha on Linux x86-64, CPython 3.13.13 and 3.12.13, glibc 2.28 or later | DuckDB v8; CI's Arrow readiness cell runs seven real queries on CPython 3.12 and 3.13 |
+| `postgres_rows` | PostgreSQL 18.6; `pyarrow==26.0.1`; the client is built into the wheel | qualified on Linux x86-64, CPython 3.13.13 | DEP with `3.3.9`: TLS 18/18, bounded delivery, early close, cancellation and a typed `Timestamp`; nested results and the other column types last ran with the `0.1.10` pins ([support matrix](../execution.md#support-matrix)); Qualified 3.13 beside it |
+| `postgres_adbc` | PostgreSQL 18.6; `adbc-driver-postgresql==1.13.0`; `pyarrow==26.0.1`; the ADBC driver manager is built into the wheel | qualified on Linux x86-64, CPython 3.13.13 | DEP: its TLS cells and the lifetime of an exported Arrow batch; Qualified 3.13 beside it |
+| `mysql_rows` | MySQL 8.4.12; `pyarrow==26.0.1`; the client is built into the wheel | qualified on Linux x86-64, CPython 3.13.13 | MySQL witness |
+| `duckdb_arrow` | DuckDB 2.0.1 in process, built into the wheel; `pyarrow==26.0.1` | alpha on Linux x86-64, CPython 3.13.13 and 3.12.13, glibc 2.28 or later | DuckDB v8; CI's Arrow readiness cell runs seven real queries on CPython 3.12 and 3.13 |
 | `sqlite_file` | SQLite 3.53.1, the measured build, through the standard library's `sqlite3`; `pyarrow==26.0.1` | alpha on Linux x86-64, CPython 3.13.13 and 3.12.13 | SQLite native; Qualified 3.13 beside it |
 
 ### TLS

@@ -1719,7 +1719,8 @@ def test_ci_uses_strict_raw_same_run_receipt_transport() -> None:
         "  target_conformance_aggregate:\n", 1
     )[0]
     aggregate = workflow.split("  target_conformance_aggregate:\n", 1)[1]
-    assert aggregate.count("digest-mismatch: error") == 2
+    # This run's two receipts and the native wheel the receipt environment installs.
+    assert aggregate.count("digest-mismatch: error") == 3
     assert target.count("archive: false") == 1
     assert (
         "path: ${{ runner.temp }}/phase66-target/${{ matrix.target }}/phase66-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}.json"

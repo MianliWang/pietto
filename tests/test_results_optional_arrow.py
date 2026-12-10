@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-import tarfile
 import tomllib
 import zipfile
 
@@ -21,20 +21,6 @@ from _pietto_repo_package import (
     license_members,
     metadata_bytes,
     smoke,
-)
-
-
-RESULT_OWNERS = (
-    "project_result_contract",
-    "project_result_binding",
-    "project_arrow_result",
-    "project_result_contract_pure_boundary",
-    "project_result_contract_portable",
-    "project_scalar_meaning",
-    "project_result_reader",
-    "project_arrow_interop",
-    "project_result_ingress",
-    "project_result_ipc",
 )
 
 
@@ -62,7 +48,14 @@ def _artifact(
             for name in smoke._required_runtime_files("pietto"):
                 if not name.endswith(missing) or not missing:
                     archive.writestr(name, b"")
-            archive.writestr(info + "METADATA", metadata)
+            archive.writestr(
+                info + "METADATA",
+                metadata.replace(
+                    b"Description-Content-Type: text/markdown\n",
+                    b"Description-Content-Type: text/markdown; charset=UTF-8; variant=GFM\n",
+                )
+                + b"\n",
+            )
             archive.writestr(info + "WHEEL", "Wheel-Version: 1.0\n")
             archive.writestr(
                 info + "entry_points.txt",
@@ -70,33 +63,27 @@ def _artifact(
             )
             for name, content in licenses.items():
                 archive.writestr(f"{info}licenses/{name}", content)
+            # The maturin wheel's own members: the extension and its marker, each a
+            # RECORD row with its sha256, and the README as maturin spells it.
+            native = {
+                "pietto/_native.abi3.so": b"\x7fELF",
+                "pietto/_native.marker": b"0" * 64,
+            }
+            rows = []
+            for name, content in native.items():
+                archive.writestr(name, content)
+                digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest())
+                rows.append(
+                    f"{name},sha256={digest.rstrip(b'=').decode()},{len(content)}\n"
+                )
+            archive.writestr(info + "RECORD", "".join(rows))
         return path
-    path = tmp_path / f"{stem}.tar.gz"
-    members = {
-        name: b""
-        for name in smoke._required_runtime_files(f"{stem}/src/pietto")
-        if not missing or not name.endswith(missing)
-    }
-    members.update(
-        {
-            f"{stem}/PKG-INFO": metadata,
-            f"{stem}/pyproject.toml": project
-            or (REPO_ROOT / "pyproject.toml").read_bytes(),
-            f"{stem}/README.md": (REPO_ROOT / contract.readme).read_bytes(),
-        }
-    )
-    members.update({f"{stem}/{n}": c for n, c in licenses.items()})
-    with tarfile.open(path, "w:gz") as archive:
-        for name, data in members.items():
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            archive.addfile(info, io.BytesIO(data))
-    return path
+    raise AssertionError(f"no {kind} ships (SW-03)")
 
 
 def _inspect(path: Path, kind: str) -> None:
-    checker = smoke._inspect_wheel if kind == "wheel" else smoke._inspect_sdist
-    checker(path, smoke._project_contract())
+    assert kind == "wheel"
+    smoke._inspect_wheel(path, smoke._project_contract())
 
 
 def test_project_and_lock_select_exactly_one_optional_arrow_dependency():
@@ -123,7 +110,7 @@ def test_project_and_lock_select_exactly_one_optional_arrow_dependency():
         REPO_ROOT / "ci/phase67-arrow-compatibility-requirements.txt"
     ).read_text()
     assert "pyarrow==26.0.1" in verified
-    for tag in ("cp312-cp312", "cp313-cp313", "cp314-cp314"):
+    for tag in ("cp313-cp313", "cp314-cp314"):
         (tested,) = [
             w for w in arrow["wheels"] if tag + "-manylinux_2_28_x86_64.whl" in w["url"]
         ]
@@ -165,7 +152,7 @@ def test_locked_export_preserves_default_core_and_rejects_unknown_extra(
         assert ("pyarrow==26.0.1" in result.stdout) is (extra == "arrow")
 
 
-@pytest.mark.parametrize("kind", ("wheel", "sdist"))
+@pytest.mark.parametrize("kind", ("wheel",))
 @pytest.mark.parametrize(
     "requirement",
     (
@@ -236,8 +223,8 @@ METADATA_DAMAGE = {
     # Any current version becomes another one: "9" prefixes its value.
     (b"\nVersion: ", b"\nVersion: 9"): "artifact metadata Version is",
     (
-        b"Requires-Python: >=3.12",
         b"Requires-Python: >=3.13",
+        b"Requires-Python: >=3.14",
     ): "artifact metadata Requires-Python is",
     (
         b"Description-Content-Type: text/markdown",
@@ -250,7 +237,7 @@ METADATA_DAMAGE = {
 }
 
 
-@pytest.mark.parametrize("kind", ("wheel", "sdist"))
+@pytest.mark.parametrize("kind", ("wheel",))
 @pytest.mark.parametrize("before,after", tuple(METADATA_DAMAGE))
 def test_metadata_damage_fails_each_artifact(
     tmp_path: Path, kind: str, before: bytes, after: bytes
@@ -261,7 +248,7 @@ def test_metadata_damage_fails_each_artifact(
         _inspect(_artifact(tmp_path, kind, original.replace(before, after, 1)), kind)
 
 
-@pytest.mark.parametrize("kind", ("wheel", "sdist"))
+@pytest.mark.parametrize("kind", ("wheel",))
 @pytest.mark.parametrize(
     "damage,message",
     (("missing", "missing required files"), ("altered", "license file differs")),
@@ -275,22 +262,7 @@ def test_license_members_are_required_and_byte_exact(
         _inspect(artifact, kind)
 
 
-@pytest.mark.parametrize("kind", ("wheel", "sdist"))
-@pytest.mark.parametrize("owner", RESULT_OWNERS)
-def test_all_current_private_result_owners_are_required(
-    tmp_path: Path, kind: str, owner: str
-):
-    # Exactly this one owner is missing, whatever the artifact's prefix.
-    with pytest.raises(
-        smoke.SmokeFailure,
-        match=rf"missing required files: \S*pietto/_project/{owner}\.py$",
-    ):
-        _inspect(
-            _artifact(tmp_path, kind, metadata_bytes(), missing=owner + ".py"), kind
-        )
-
-
-def test_console_entry_is_checked_in_wheel_and_sdist(tmp_path: Path):
+def test_console_entry_is_checked_in_the_wheel(tmp_path: Path):
     with pytest.raises(smoke.SmokeFailure, match="console entry"):
         _inspect(
             _artifact(
@@ -300,15 +272,6 @@ def test_console_entry_is_checked_in_wheel_and_sdist(tmp_path: Path):
                 entry=b"[console_scripts]\npietto = pietto.cli:wrong\n",
             ),
             "wheel",
-        )
-    project = (
-        (REPO_ROOT / "pyproject.toml")
-        .read_bytes()
-        .replace(b"pietto.cli:main", b"pietto.cli:wrong")
-    )
-    with pytest.raises(smoke.SmokeFailure, match="console entry"):
-        _inspect(
-            _artifact(tmp_path, "sdist", metadata_bytes(), project=project), "sdist"
         )
 
 
@@ -371,7 +334,7 @@ assert importlib.util.find_spec('pietto.result') is None
 SINGLETON_DAMAGE = {
     b"Name: pietto": "artifact metadata Name is",
     b"Version": "artifact metadata Version is",
-    b"Requires-Python: >=3.12": "artifact metadata Requires-Python is",
+    b"Requires-Python: >=3.13": "artifact metadata Requires-Python is",
     b"Description-Content-Type: text/markdown": (
         "artifact metadata is missing Markdown README metadata"
     ),
@@ -381,7 +344,7 @@ SINGLETON_DAMAGE = {
 
 
 @pytest.mark.parametrize("field", tuple(SINGLETON_DAMAGE))
-@pytest.mark.parametrize("kind", ("wheel", "sdist"))
+@pytest.mark.parametrize("kind", ("wheel",))
 def test_duplicate_singleton_metadata_is_rejected(
     tmp_path: Path, field: bytes, kind: str
 ):
@@ -407,5 +370,7 @@ def test_main_rejects_dangling_extra_prefix_before_any_acquisition(
         pytest.fail("existing/symlink extra prefix reached acquisition")
 
     monkeypatch.setattr(smoke, "_run_command", forbidden)
-    assert smoke.main(["--extra-env", str(link)]) == 1
+    wheel = tmp_path / "pietto-0.0.0-cp312-abi3-linux_x86_64.whl"
+    wheel.write_bytes(b"native")
+    assert smoke.main(["--native-wheel", str(wheel), "--extra-env", str(link)]) == 1
     assert link.is_symlink() and not target.exists()

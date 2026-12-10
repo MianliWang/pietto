@@ -105,12 +105,6 @@ mod _native {
         // The ADBC route's driver library is found the same way (R-W9-40).
         let _ = pietto_exec::_project::project_execution_postgres_adbc_native::DRIVER_LIBRARY
             .set(super::execution::adbc_driver_library);
-        // Holder threads leave Python before finalization (R-L3-1); registered first, run last.
-        let gate = wrap_pyfunction!(super::execution::close_gate, module)?;
-        module
-            .py()
-            .import("atexit")?
-            .call_method1("register", (gate,))?;
         Ok(())
     }
 

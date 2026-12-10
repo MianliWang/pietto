@@ -4,12 +4,9 @@ import ast
 import base64
 import hashlib
 import inspect
-import io
 import json
-import shutil
 import subprocess
 import sys
-import tarfile
 import zipfile
 from pathlib import Path, PureWindowsPath
 
@@ -68,14 +65,16 @@ def test_main_refuses_an_existing_or_symlink_dist_dir_before_any_build(
         pytest.fail("an existing dist directory reached the build or its artifacts")
 
     monkeypatch.setattr(smoke, "_run_command", forbidden)
-    monkeypatch.setattr(smoke, "_find_artifacts", forbidden)
+    monkeypatch.setattr(smoke, "_inspect_wheel", forbidden)
+    native = tmp_path / "pietto-0.0.0-cp312-abi3-linux_x86_64.whl"
+    native.write_bytes(b"native")
     stale = tmp_path / "stale"
     stale.mkdir()
     (stale / "pietto-0.0.0-py3-none-any.whl").write_bytes(b"stale")
     link = tmp_path / "link"
     link.symlink_to(tmp_path / "absent", target_is_directory=True)
     for dist in (stale, link):
-        assert smoke.main(["--dist-dir", str(dist)]) == 1
+        assert smoke.main(["--native-wheel", str(native), "--dist-dir", str(dist)]) == 1
         assert "dist directory must begin at a new owned path" in (
             capsys.readouterr().err
         )
@@ -83,25 +82,18 @@ def test_main_refuses_an_existing_or_symlink_dist_dir_before_any_build(
     assert not (tmp_path / "absent").exists()
 
 
-def test_main_smokes_a_given_native_wheel_instead_of_building_one(
+def test_main_smokes_the_given_native_wheel_and_never_builds_one(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def forbidden(*args: object, **kwargs: object) -> None:
-        pytest.fail("a native wheel smoke built or inspected an sdist")
-
     stages: list[str] = []
     inspected: list[Path] = []
-    monkeypatch.setattr(smoke, "_find_artifacts", forbidden)
-    monkeypatch.setattr(smoke, "_inspect_sdist", forbidden)
     monkeypatch.setattr(
         smoke, "_run_command", lambda stage, *a, **k: stages.append(stage)
     )
     monkeypatch.setattr(
-        smoke,
-        "_inspect_wheel",
-        lambda wheel, _, native: inspected.append(wheel) if native else None,
+        smoke, "_inspect_wheel", lambda wheel, _: inspected.append(wheel)
     )
     monkeypatch.setattr(smoke, "_smoke_installed_cli", lambda *args: None)
     monkeypatch.setattr(smoke, "_check_installed_cell", lambda *args: None)
@@ -116,9 +108,14 @@ def test_main_smokes_a_given_native_wheel_instead_of_building_one(
     link.symlink_to(native)
     assert smoke.main(["--native-wheel", str(link)]) == 1
     assert "native wheel is not a regular file" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as exit_info:
+        smoke.main(["--dist-dir", str(tmp_path / "unbuilt")])
+    assert exit_info.value.code == 2
+    assert "the smoke requires --native-wheel" in capsys.readouterr().err
+    assert stages == ["create clean virtual environment", "install wheel"]
 
 
-def test_core_metadata_takes_the_readme_as_each_build_backend_writes_it() -> None:
+def test_core_metadata_takes_the_readme_as_maturin_writes_it() -> None:
     contract = smoke._project_contract()
     pure = metadata_bytes()
     native = (
@@ -128,15 +125,12 @@ def test_core_metadata_takes_the_readme_as_each_build_backend_writes_it() -> Non
         )
         + b"\n"
     )
-    smoke._validate_core_metadata(pure, contract)
-    smoke._validate_core_metadata(native, contract, native=True)
-    # Each artifact takes its own backend's spelling only.
-    for metadata, kind in ((native, False), (pure, True)):
-        with pytest.raises(smoke.SmokeFailure, match="Markdown README metadata"):
-            smoke._validate_core_metadata(metadata, contract, kind)
-    for swapped, kind in ((pure + b"\n", False), (native[:-1], True)):
-        with pytest.raises(smoke.SmokeFailure, match="declared README body"):
-            smoke._validate_core_metadata(swapped, contract, kind)
+    smoke._validate_core_metadata(native, contract)
+    # uv_build's spelling, the retired pure wheel's, is refused.
+    with pytest.raises(smoke.SmokeFailure, match="Markdown README metadata"):
+        smoke._validate_core_metadata(pure, contract)
+    with pytest.raises(smoke.SmokeFailure, match="declared README body"):
+        smoke._validate_core_metadata(native[:-1], contract)
 
 
 def test_the_native_wheel_records_its_marker_and_one_extension(tmp_path: Path) -> None:
@@ -173,22 +167,23 @@ def test_the_native_wheel_records_its_marker_and_one_extension(tmp_path: Path) -
             archive.writestr(f"{prefix}/RECORD", "".join(rows))
         return path
 
-    smoke._inspect_wheel(wheel(files, files), contract, native=True)
-    with pytest.raises(smoke.SmokeFailure, match="pure wheel carries native files"):
-        smoke._inspect_wheel(wheel(files, files), contract)
+    smoke._inspect_wheel(wheel(files, files), contract)
     unlisted = {k: v for k, v in files.items() if k != "pietto/_native.marker"}
     for recorded in (unlisted, {**files, "pietto/_native.marker": b"1" * 64}):
         with pytest.raises(smoke.SmokeFailure, match="RECORD does not hold"):
-            smoke._inspect_wheel(wheel(files, recorded), contract, native=True)
-    with pytest.raises(smoke.SmokeFailure, match="lacks its marker"):
-        smoke._inspect_wheel(wheel(unlisted, unlisted), contract, native=True)
+            smoke._inspect_wheel(wheel(files, recorded), contract)
+    # The pure wheel's guard became this check: a wheel without the extension fails.
+    pure = {k: v for k, v in unlisted.items() if k != "pietto/_native.abi3.so"}
+    for members in (unlisted, pure):
+        with pytest.raises(smoke.SmokeFailure, match="lacks its marker"):
+            smoke._inspect_wheel(wheel(members, members), contract)
 
 
-def test_builds_sdist_and_wheel_and_installs_a_non_editable_wheel() -> None:
+def test_installs_the_given_wheel_non_editable_and_builds_nothing() -> None:
     source = inspect.getsource(smoke.main)
 
-    for argument in ('"build"', '"--sdist"', '"--wheel"', '"--out-dir"'):
-        assert argument in source
+    for argument in ('"build"', '"--sdist"', '"--out-dir"'):
+        assert argument not in source
     assert '(sys.executable, "-m", "venv", str(venv_dir))' in source
     assert '"pip"' in source
     assert '"install"' in source
@@ -198,105 +193,11 @@ def test_builds_sdist_and_wheel_and_installs_a_non_editable_wheel() -> None:
     assert '"-e"' not in source
 
 
-def test_wheel_and_sdist_inventory_metadata_and_entry_point_are_checked(
-    tmp_path: Path,
-) -> None:
-    contract = smoke._project_contract()
-    sdist_prefix = f"{contract.name}-{contract.version}"
-    wheel = tmp_path / f"{sdist_prefix}-py3-none-any.whl"
-    sdist = tmp_path / f"{sdist_prefix}.tar.gz"
-    wheel_prefix = f"{sdist_prefix}.dist-info"
-    metadata = metadata_bytes()
-
-    with zipfile.ZipFile(wheel, mode="w") as archive:
-        for name in smoke._required_runtime_files("pietto"):
-            archive.writestr(name, b"")
-        archive.writestr(f"{wheel_prefix}/METADATA", metadata)
-        archive.writestr(f"{wheel_prefix}/WHEEL", b"Wheel-Version: 1.0\n")
-        for path, content in license_members().items():
-            archive.writestr(f"{wheel_prefix}/licenses/{path}", content)
-        archive.writestr(
-            f"{wheel_prefix}/entry_points.txt",
-            b"[console_scripts]\npietto = pietto.cli:main\n",
-        )
-
-    def write_sdist(*extra: str) -> None:
-        with tarfile.open(sdist, mode="w:gz") as archive:
-            licenses = {f"{sdist_prefix}/{p}": c for p, c in license_members().items()}
-            names = smoke._required_runtime_files(f"{sdist_prefix}/src/pietto") | {
-                f"{sdist_prefix}/PKG-INFO",
-                f"{sdist_prefix}/pyproject.toml",
-                f"{sdist_prefix}/README.md",
-                *licenses,
-                *extra,
-            }
-            for name in names:
-                content = metadata if name.endswith("PKG-INFO") else b""
-                if name.endswith("pyproject.toml"):
-                    content = (REPO_ROOT / "pyproject.toml").read_bytes()
-                elif name.endswith("README.md"):
-                    content = (REPO_ROOT / "README.md").read_bytes()
-                elif name in licenses:
-                    content = licenses[name]
-                info = tarfile.TarInfo(name)
-                info.size = len(content)
-                archive.addfile(info, io.BytesIO(content))
-
-    write_sdist()
-    smoke._inspect_wheel(wheel, contract)
-    smoke._inspect_sdist(sdist, contract)
-
-    # The pure-wheel guard: a native build's file fails either pure artifact.
-    with zipfile.ZipFile(wheel, mode="a") as archive:
-        archive.writestr("pietto/_native.abi3.so", b"")
-    with pytest.raises(smoke.SmokeFailure, match="pure wheel carries native files"):
-        smoke._inspect_wheel(wheel, contract)
-    write_sdist(f"{sdist_prefix}/src/pietto/_native.marker")
-    with pytest.raises(smoke.SmokeFailure, match="pure sdist carries native files"):
-        smoke._inspect_sdist(sdist, contract)
-
-
-def test_pure_artifacts_leave_out_a_native_build_left_in_the_source(
-    tmp_path: Path,
-) -> None:
-    """The pure-wheel guard: [tool.uv.build-backend] keeps the extension, under
-    each platform's suffix, and the implementation marker that a native build
-    leaves in src/pietto out of the pure sdist and wheel."""
-    source = tmp_path / "source"
-    for path in ("pyproject.toml", "README.md", *LICENSE_FILES):
-        (source / path).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(REPO_ROOT / path, source / path)
-    shutil.copytree(
-        REPO_ROOT / "src", source / "src", ignore=shutil.ignore_patterns("__pycache__")
-    )
-    for name in (
-        "_native.abi3.so",
-        "_native.cpython-313-x86_64-linux-gnu.so",
-        "_native.cp313-win_amd64.pyd",
-        "_native.abi3.dylib",
-        "_native.marker",
-    ):
-        (source / "src/pietto" / name).write_bytes(b"native")
-    dist = tmp_path / "dist"
-    subprocess.run(
-        ("uv", "build", "--offline", "--sdist", "--wheel", "--out-dir", str(dist)),
-        cwd=source,
-        check=True,
-        capture_output=True,
-    )
-    sdist, wheel = smoke._find_artifacts(dist)
-    contract = smoke._project_contract()
-    smoke._inspect_wheel(wheel, contract)
-    smoke._inspect_sdist(sdist, contract)
-
-
-def test_missing_generated_module_fails_artifact_inspection(tmp_path: Path) -> None:
+def test_missing_glue_module_fails_artifact_inspection(tmp_path: Path) -> None:
     contract = smoke._project_contract()
     wheel = tmp_path / f"{contract.name}-{contract.version}-py3-none-any.whl"
     prefix = f"{contract.name}-{contract.version}.dist-info"
-    required = smoke._required_runtime_files("pietto") - {
-        "pietto/generated/PiettoParser.py"
-    }
+    required = smoke._required_runtime_files("pietto") - {"pietto/compiler.py"}
 
     with zipfile.ZipFile(wheel, mode="w") as archive:
         for name in required:
@@ -310,7 +211,7 @@ def test_missing_generated_module_fails_artifact_inspection(tmp_path: Path) -> N
             b"[console_scripts]\npietto = pietto.cli:main\n",
         )
 
-    with pytest.raises(smoke.SmokeFailure, match="PiettoParser.py"):
+    with pytest.raises(smoke.SmokeFailure, match="pietto/compiler.py"):
         smoke._inspect_wheel(wheel, contract)
 
 
@@ -522,7 +423,6 @@ def test_project_declares_the_reviewed_classifiers_urls_and_keywords() -> None:
         "Operating System :: POSIX :: Linux",
         "Programming Language :: Python :: 3",
         "Programming Language :: Python :: 3 :: Only",
-        "Programming Language :: Python :: 3.12",
         "Programming Language :: Python :: 3.13",
         "Programming Language :: Python :: 3.14",
         "Topic :: Database",

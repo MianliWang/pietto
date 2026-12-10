@@ -22,7 +22,7 @@ duckdb = ["pietto-execution/duckdb"]
 # The only crate that depends on PyO3 (blueprint 2.2); exact pin per the crate policy.
 # extension-module: never link libpython (maturin sets the same through PYO3_BUILD_EXTENSION_MODULE),
 # so `cargo test --workspace --all-targets` links this lib's empty test harness on any host Python.
-pyo3 = { version = "=0.30.1", default-features = false, features = ["macros", "abi3-py312", "extension-module"] }
+pyo3 = { version = "=0.30.1", default-features = false, features = ["macros", "abi3-py313", "extension-module"] }
 # Seam S-C2 (route keys project.emit.<dialect> and api.compiler).
 pietto-emit = { path = "../pietto-emit" }
 # The running interpreter's version picks seam S-C2's argparse text (lead ruling R-W9-45).

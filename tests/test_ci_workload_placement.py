@@ -22,14 +22,7 @@ GENERAL = [f"general-runtime-{n}" for n in range(1, 6)]
 
 
 def _universe() -> list[str]:
-    legacy = [row["path"] + "::test_existing" for row in POLICY["legacy_files"]]
-    modes = [
-        row["function"] + "[" + mode + "]"
-        for row in POLICY["legacy_nodes"]
-        for mode in row["modes"]
-    ]
-    ordinary = [f"tests/test_{name}.py::test_{n}" for name in "ab" for n in range(3)]
-    return sorted([*legacy, *modes, *ordinary])
+    return [f"tests/test_{name}.py::test_{n}" for name in "ab" for n in range(3)]
 
 
 def test_general_runtime_nodes_alternate_and_every_node_is_placed_once():
@@ -75,8 +68,7 @@ def test_whole_files_stay_on_one_shard_and_dealt_nodes_even_out_the_rest():
 def test_reviewed_whole_files_are_current_ordinary_files_dealt_in_turn():
     general = next(p for p in POLICY["placements"] if p["kind"] == "general-runtime")
     whole = general["whole_files"]
-    legacy = {row["path"] for row in POLICY["legacy_files"]}
-    assert all((ROOT / path).is_file() and path not in legacy for path in whole)
+    assert all((ROOT / path).is_file() for path in whole)
     nodes = sorted(
         [*_universe(), *(p + f"::test_{n}" for p in whole for n in range(3))]
     )
@@ -122,7 +114,7 @@ def test_malformed_split_placements_fail_before_execution(damage):
     elif damage == "split_group":
         shared["shards"] = ["shared-acquisition", GENERAL[0]]
     elif damage == "load_shard":
-        general["shards"] = [*GENERAL, "process-portability"]
+        policy["shards"][-1]["scheduler"] = "load"
     elif damage == "whole_empty":
         general["whole_files"] = []
     elif damage == "whole_string":
@@ -134,6 +126,8 @@ def test_malformed_split_placements_fail_before_execution(damage):
     elif damage == "whole_single_shard":
         shared["whole_files"] = ["tests/test_a.py"]
     else:
-        policy["shards"].append({**policy["shards"][-1], "id": "general-runtime-6"})
+        policy["shards"] += [
+            {**policy["shards"][-1], "id": f"general-runtime-{n}"} for n in (6, 7)
+        ]
     with pytest.raises(ValueError):
         workloads.validate_policy(policy)

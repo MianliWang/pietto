@@ -5,7 +5,7 @@ imports Pietto from the installed wheel and nothing from the checkout, and
 tests/test_release_installation.py runs it on the checkout. It asserts public
 behaviour and pins no version: the CLI's JSON through `pietto.cli.main`, the
 Python compile API and its equality with the CLI, a compiled query that `execute`
-refuses before any connection and, where DuckDB is installed, a
+refuses before any connection and, where PyArrow is installed, a
 `duckdb_arrow` batch that each `pietto.interop` function converts, or refuses
 when its extra is missing.
 """
@@ -282,12 +282,13 @@ def main() -> int:
         check_compile_api(root)
         check_execute_refusal(root)
         ran["postgres"] = "cli json, compile api, refusal"
-        if all(importlib.util.find_spec(m) for m in ("pyarrow", "duckdb")):
+        # The route's engine is compiled in; its batches need PyArrow.
+        if importlib.util.find_spec("pyarrow"):
             ran["duckdb_arrow"] = check_duckdb_batch_and_interop(
                 project(Path(temporary) / "duckdb", "duckdb")
             )
         else:
-            ran["duckdb_arrow"] = "not run: needs pyarrow and duckdb"
+            ran["duckdb_arrow"] = "not run: needs pyarrow"
     print(f"[consumer-sample] {json.dumps(ran, sort_keys=True)}", flush=True)
     return 0
 

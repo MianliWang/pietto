@@ -70,7 +70,7 @@ def test_no_gain_closure_restores_exact_two_stage_typing_authority() -> None:
         "extraPaths": ["src"],
         "venvPath": ".",
         "venv": ".venv",
-        "pythonVersion": "3.12",
+        "pythonVersion": "3.13",
         "typeCheckingMode": "standard",
     }
     assert test_config == {

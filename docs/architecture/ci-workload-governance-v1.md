@@ -3,21 +3,20 @@
 ## 分类、placement与规范覆盖
 
 ci/workloads.toml 是小型versioned registry；class、family、acquisition/affinity group、dependency profile
-描述要求，placement才指定shard与native scheduler。支持shared-acquisition、process-portability、
+描述要求，placement才指定shard与native scheduler。支持shared-acquisition、
 general-runtime；默认ordinary无需逐node注册。当前profile core不安装Arrow。新依赖/affinity在入域前review，
 没有placement就actionable fail，不能自动装包/改workflow/遗漏测试。
 
 普通pytest通过pytest.ini注册ci_workload marker，不改变discovery/addopts/selection。例如：
 
 ```python
-@pytest.mark.ci_workload("process-portability", family="plan")
-def test_new_portability_case():
+@pytest.mark.ci_workload("shared-acquisition", family="conformance")
+def test_new_conformance_case():
     ...
 ```
 
 module/function/parameter marks全部参与；完全相同声明只形成一个effective requirement，任意矛盾拒绝，
-不是nearest/last-wins。legacy file与exact-node compatibility规则显式列在registry；只有写明父file规则的
-exact-node例外可覆盖它。重复同precedence、stale required file、现有六mode缺失/额外mode、marker矛盾均拒绝。
+不是nearest/last-wins。
 新family只需注册要求与placement，不往runner加Phase-number分支。
 
 full U从所有collected items独立产生，再解析要求；registry不是U。coverage v2以compact descriptor
@@ -28,7 +27,6 @@ v1只作历史，不允许宽松fallback。coverage仍≤8MiB，所有旧semanti
 | shard | requirement | scheduler |
 | --- | --- | --- |
 | shared-acquisition | compiler-differential cohort／named group | loadfile |
-| process-portability | process-portability / plan与emission | load |
 | general-runtime-1 | general-runtime / default 的一份（拆法见下段） | loadfile |
 | general-runtime-2 | general-runtime / default 的一份（拆法见下段） | loadfile |
 | general-runtime-3 | general-runtime / default 的一份（拆法见下段） | loadfile |
@@ -74,9 +72,9 @@ INSUFFICIENT_EVIDENCE。
 loadfile的发放顺序由`tests/conftest.py`的`pytest_xdist_make_scheduler`决定，覆盖本地validator与各loadfile分片：
 文件单元与stock loadfile相同，只先发registry中经review的`[[file_costs]]`估计（一次完整本地session里该文件
 setup/call/teardown秒数之和）最大的单元，未估计文件保持xdist按测试数的顺序；仍有未完成已估计文件的worker
-补充最小单元，避免重文件排在单节点长尾之后。registry `[[legacy_nodes]]`的standalone节点（CI已在load分片独立运行）
-在loadfile会话里各自成为单元并沿用所属文件的估计。估计只改变顺序，不选择、放置、跳过、重试或限时测试；路径必须是
-现有`tests/test_*.py`，畸形或重复即拒绝。health只能建议review，估计只经普通reviewed commit维护。load分片不变。
+补充最小单元，避免重文件排在单节点长尾之后。
+估计只改变顺序，不选择、放置、跳过、重试或限时测试；路径必须是
+现有`tests/test_*.py`，畸形或重复即拒绝。health只能建议review，估计只经普通reviewed commit维护。
 拓扑版本为3（owner 2026-12-03要求进一步拆分并行，缩短CI时长，[PL.128](../decisions.md)）：general-runtime拆成五份、两个portability分片合一后的分区ID与历史不同，health把这一差异作为拓扑差异呈现，不与旧分区数值硬比。
 拆分前的run没有`Compiler`、`Package`与Windows分片这些job名，成本不完整，history在有三次新拓扑的run之前保持INSUFFICIENT_EVIDENCE。
 拓扑版本为4（PL.121 (2)，Phase90 L1）：第四个completion context `3.13-native`，即在3.13的locked环境上以`--no-deps --reinstall`装入
@@ -127,6 +125,8 @@ coverage与health的job清单都不变，history的成本仍完整可比。估�
 wall仍为18.0分钟，由`Runtime 3.12 / general-runtime-2`、`Python 3.12`与aggregate定，同时运行至多39个job；这5个job在run开始后4.7分钟内结束（实测为16.6分钟），
 距aggregate起跑的余量由0.6分钟变为约12.5分钟。
 L3起拓扑仍为6，job数不变：重的差分测试随L3进入，四个`Native / tests <平台>`以`opt-level` 1构建而不拆分（每平台拆成三组会使同时想起跑的job超过约40个并发，缓存涨到约三倍，超过仓库10GB的上限）。lanes预测改`rust/`的push为23–30分钟（L3第一次冷跑45分钟，由macOS的测试定）；owner接受这类push超过20分钟，等L5实测合并后的拓扑（SW-05）再定，其余push预计靠手段viii守在约20分钟，待L3之后第一次不改`rust/`的push实测（owner 2026-12-07，[PL.148](../decisions.md) (3)，即本治理要求的单独拓扑授权）。
+
+拓扑版本为7（SW-05 (a)，本治理要求的单独拓扑授权；owner的答复与PL行由lead在落地前填入：PL.TBD）：切换后构建后端是maturin，`uv sync --locked`会在每个job里编译`rust/`，而Python实现已删除，不再有纯安装。(1) 两个Python的`Compiler`、`Package`、六个分片，`Qualified 3.13`与两个target job（共19个）needs `Native / wheel linux-x86_64`：该job在smoke之后把wheel上传为本run的artifact（保留1天）；这19个job与两个completion、aggregate都下载它，`uv sync --locked --no-install-project`之后以`uv pip install --no-deps`装入，再设`UV_NO_SYNC=1`，从不构建项目；`Native / Rust checks`只装locked环境。`Package`与`Qualified 3.13`以`package_smoke.py --native-wheel`检查并smoke这一wheel（必需文件即树里`src/pietto`的胶水），纯wheel与sdist退役（SW-03只出wheel）；target conformance以`--wheel`装同一wheel。(2) A/B在自己的job `Native / A/B linux-x86_64`（needs Linux wheel）：CPython 3.13.13的干净环境装wheel，在CI子集上对照0.2.3的存储结果（R-L5-6），并把本run的结果上传；其余三个平台的wheel job needs它，各在自己的3.13.13环境里以`--against`对照本run的Linux结果（平台差异要lead的`linux~platform`登记行）。(3) 原生3.13 context退役：两个context都装原生wheel；`windows.yml`的原生3.13部分删除，改由`Windows / wheel`每次run构建并smoke一个Windows wheel，六个Windows job needs它并装入；发布提交上的dispatch run因此有7个job（`WINDOWS_JOBS`）。(4) smoke以`_native.code_identity()`对照marker，不再经`_dispatch`（R-L5-6）。(5) 两个`Package`的已安装结果产品运行（completion消费的product报告）与aggregate的Phase67 consumer replay随其对象（已删除的私有模块）退役，见证是crate测试与语料（L3-RULINGS 2026-12-07T23:46Z B）；coverage报告的inputs以`rust/`在HEAD的Git tree id与`rust/Cargo.lock`绑定产品源码，`rust/`与HEAD不同（tracked改动或未忽略的untracked文件）即无身份（同C）。(7) `process-portability`分片退役：它的两个文件`tests/test_harness_{plan,sql_emission}_portability.py`在模块级导入已删除的`pietto._project`，余下函数由crate测试见证，两个standalone函数已在L5的harness改动中删除（L3-RULINGS 2026-12-08T00:10Z ALPHA-COMPAT (4)），分片在L5上必然为空，而空分区即拒绝；registry随之去掉`[[legacy_files]]`、`[[legacy_nodes]]`与`load`调度，两个Python各少一个runtime job，receiver的远程分区只剩shared-acquisition。per-push是32个job（加A/B一个）：t=0起跑6个原生job，Linux wheel结束后19个与A/B入队，A/B结束后另三个平台的wheel，同时运行至多27个。(6) 0.3.0要求CPython 3.13（owner 2026-12-08，SW-28 (b)）：3.12的`Compiler`、`Package`、七个分片、completion与三个Windows分片退役，`--common`的门移到`Compiler 3.13`，`PYTHONS`与解释器域只有3.13、3.14（运行器上的`python3.12`不再进域）。拓扑版本为7：job依赖与所装实现都变了，之前的run成本不可比，history在有三次拓扑7的run之前保持INSUFFICIENT_EVIDENCE。
 
 ## managed locality与观察
 

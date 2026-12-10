@@ -39,7 +39,6 @@ HELPERS = {
     "_pietto_sql_emission",
     "_pietto_target_conformance_cases",
     "_pietto_results_product",
-    "_pietto_results_consumer",
     "_pietto_results_conformance",
     "_pietto_results_nested",
     "_pietto_results_nested_interop",

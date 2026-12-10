@@ -9,9 +9,9 @@ check belongs to this witness; the adapters check no target version at run time
 (D80.05).
 
 Its batches are real ResultBatch objects of the installed wheel. In the
-arrow-ready cell, the only one that holds the route's pinned duckdb (D80.05),
-the public DuckDB route (pietto.execution.execute, route="duckdb_arrow")
-produces each batch whose fields are all of the types it returns. The
+arrow-ready cell the public DuckDB route (pietto.execution.execute,
+route="duckdb_arrow"; its engine is compiled in) produces each batch whose
+fields are all of the types it returns. The
 extension's batch over a PyArrow batch (pietto._native._result_batch, the
 reconstructor of ResultBatch.__reduce__) gives every other batch: those of the
 target cells, and those whose Int16 and Int32 widths, large_string,
@@ -833,12 +833,12 @@ def duckdb_batch(pa, directory, fields):
     return make
 
 
-def fixtures(root):
+def fixtures(root, cell):
     """Each batch's maker and the producer rows it takes."""
     pa: Any = importlib.import_module("pyarrow")
     root.mkdir(parents=True, exist_ok=True)
-    # The route needs its pinned duckdb, which only the arrow-ready cell holds.
-    route = importlib.util.find_spec("duckdb") is not None
+    # The route's batches belong to the arrow-ready cell (D80.05).
+    route = cell == "arrow"
     rows = {
         "numeric": NUMERIC_ROWS["values"],
         "scalar": SCALAR_ROWS,
@@ -1383,7 +1383,7 @@ def run_cases(cell, root):
     if "matplotlib" in CELLS[cell]:
         # Matplotlib's configuration and font cache stay in this run's scratch.
         os.environ["MPLCONFIGDIR"] = str(root / "matplotlib")
-    fx = fixtures(root)
+    fx = fixtures(root, cell)
     result = common_cases(cell, fx)
     if cell == "numpy":
         return result | numpy_cases(fx)
@@ -1806,7 +1806,7 @@ def _exact(actual, expected):
 
 def verify_report(report, *, cell, python, checkout):
     """Refuse every report that is not this cell's complete, exact witness."""
-    if cell not in CELLS or python not in ("3.12", "3.13", "3.14"):
+    if cell not in CELLS or python not in ("3.13", "3.14"):
         raise ValueError("interop cell")
     if (
         type(report) is not dict

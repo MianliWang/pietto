@@ -48,7 +48,7 @@ jobs:
       run:
         shell: bash
     env:
-      SMOKE_PYTHONS: "3.12.10 3.13.15 3.14.10"
+      SMOKE_PYTHONS: "3.13.15 3.14.10"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,7 +68,7 @@ jobs:
       - name: Set up the build Python (the abi3 floor; also runs the checks)
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12.10"
+          python-version: "3.13.15"
       - name: Build natively (macOS clang and libc++, Windows MSVC with a static CRT)
         if: runner.os != 'Linux'
         env:
@@ -129,7 +129,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: |
-            3.12.10
             3.13.15
             3.14.10
       - name: Set up uv
@@ -191,9 +190,9 @@ jobs:
 
   installs:
     # What an installer picks from the release set on each platform's runner, per interpreter:
-    # 3.12-3.14 must install the platform's abi3 wheel and load the extension; free-threaded 3.14t
-    # cannot load abi3 and must fall back to 0.2.3's py3-none-any wheel; 3.15 installs abi3 and
-    # gets the import smoke. Only 3.14t and 3.15 may be missing from a runner image: their two
+    # 3.13 and 3.14 must install the platform's abi3 wheel and load the extension; 3.12, below the
+    # abi3 floor and Requires-Python (SW-28), and free-threaded 3.14t, which cannot load abi3, must
+    # fall back to 0.2.3's py3-none-any wheel; 3.15 installs abi3 and gets the import smoke. Only 3.14t and 3.15 may be missing from a runner image: their two
     # setup steps alone continue on error, and install_matrix.py then reports them skipped.
     name: Installs ${{ matrix.platform }}
     needs: compare

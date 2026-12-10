@@ -3,7 +3,7 @@
     VENV_PYTHON -I tools/native/release/smoke.py REPO_ROOT
 
 Run with the interpreter of a clean venv holding only the wheel and its dependencies. Checks:
-the dispatch says native; the installed `pietto` script answers --version, file emit-sql,
+the extension pietto._native loads and names its code identity; the installed `pietto` script answers --version, file emit-sql,
 the README's project check and project emit-sql, and an LSP initialize/shutdown/exit round
 trip. Prints what ran; exit 1 on the first failure.
 """
@@ -148,12 +148,11 @@ def lsp() -> None:
 
 
 if __name__ == "__main__":
-    from pietto import _dispatch
+    # The switch retired pietto._dispatch: the extension itself must load.
+    from pietto import _native
 
-    if _dispatch.implementation() != "native":
-        raise SystemExit(
-            f"smoke: implementation is {_dispatch.implementation()!r}, not native"
-        )
+    if not _native.code_identity():
+        raise SystemExit("smoke: pietto._native has no code identity")
     if version("pietto") not in pietto("--version"):
         raise SystemExit("smoke: --version does not name the installed version")
     pietto(

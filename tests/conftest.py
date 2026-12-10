@@ -6,9 +6,7 @@ worker. This scheduler hands out the same file units, largest
 ``[[file_costs]]`` estimate in ``ci/workloads.toml`` first and then by test
 count. A worker that still has unfinished tests of an estimated file gets the
 smallest unit instead: xdist queues one more test before a worker starts its
-last one, and a heavy file must not wait behind it. Registry standalone nodes
-(``[[legacy_nodes]]`` modes, which CI already runs on ``load`` shards) are units
-of their own and inherit their file's estimate.
+last one, and a heavy file must not wait behind it.
 
 It also registers ``--pietto-storage-class``, the explicit storage environment
 class that ``tests/_pietto_execution_jobs_probe.py`` resolves and applies, and
@@ -37,14 +35,9 @@ class CostOrderedFileScheduling(LoadFileScheduling):
         config: pytest.Config,
         log: Producer | None,
         costs: dict[str, int],
-        independent: frozenset[str] = frozenset(),
     ) -> None:
         super().__init__(config, log)
         self.costs = costs
-        self.independent = independent
-
-    def _split_scope(self, nodeid: str) -> str:
-        return nodeid if nodeid in self.independent else super()._split_scope(nodeid)
 
     def _cost(self, scope: str) -> int:
         return self.costs.get(scope.split("::", 1)[0], 0)
@@ -100,11 +93,4 @@ def pytest_xdist_make_scheduler(
     workloads = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(workloads)
     policy = workloads.load_policy()
-    independent = frozenset(
-        row["function"] + "[" + mode + "]"
-        for row in policy["legacy_nodes"]
-        for mode in row["modes"]
-    )
-    return CostOrderedFileScheduling(
-        config, log, workloads.file_costs(policy), independent
-    )
+    return CostOrderedFileScheduling(config, log, workloads.file_costs(policy))

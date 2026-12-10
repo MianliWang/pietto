@@ -32,8 +32,11 @@ CORE = {
     )["project"]["version"],
 }
 ARROW = {**CORE, "pyarrow": "26.0.1"}
-POSTGRES = {**ARROW, "psycopg": "3.3.9", "psycopg-binary": "3.3.9"}
-MYSQL = {**ARROW, "mysql-connector-python": "26.10.0"}
+# The postgres_rows client is compiled in (l5pgdeps): its extra is PyArrow alone.
+POSTGRES = ARROW
+# So are the MySQL client, the ADBC driver manager (which the ADBC driver still
+# depends on) and the DuckDB engine (l5depsdrop).
+MYSQL = ARROW
 ADBC = {
     **ARROW,
     "adbc-driver-postgresql": "1.13.0",
@@ -62,14 +65,10 @@ REQUIRES = frozenset(
     {
         ("pyarrow", (), "==26.0.1", "arrow"),
         ("pyarrow", (), "==26.0.1", "execute-postgres"),
-        ("psycopg", ("binary",), "==3.3.9", "execute-postgres"),
         ("pyarrow", (), "==26.0.1", "execute-mysql"),
-        ("mysql-connector-python", (), "==26.10.0", "execute-mysql"),
         ("pyarrow", (), "==26.0.1", "execute-postgres-adbc"),
         ("adbc-driver-postgresql", (), "==1.13.0", "execute-postgres-adbc"),
-        ("adbc-driver-manager", (), "==1.13.0", "execute-postgres-adbc"),
         ("pyarrow", (), "==26.0.1", "execute-duckdb"),
-        ("duckdb", (), "==2.0.1", "execute-duckdb"),
         ("pandas", (), "==3.1.1", "interop-pandas"),
         ("polars", (), "==2.1.0", "interop-polars"),
         ("numpy", (), "==2.5.5", "interop-numpy"),
@@ -97,12 +96,10 @@ ROUTE_SELECTION = {
 }
 # Top-level modules each route's own driver check may load.
 ROUTE_MODULES = {
-    "postgres_rows": frozenset({"psycopg", "psycopg_binary"}),
-    "postgres_adbc": frozenset(
-        {"adbc_driver_postgresql", "adbc_driver_manager", "pyarrow"}
-    ),
-    # mysql-connector-python also ships its optional C extension module.
-    "mysql_rows": frozenset({"mysql", "_mysql_connector"}),
+    "postgres_rows": frozenset({"pyarrow"}),
+    # The ADBC driver's package is found, never imported (l5depsdrop).
+    "postgres_adbc": frozenset({"pyarrow"}),
+    "mysql_rows": frozenset({"pyarrow"}),
 }
 # Owners that must be wheel members and must have run from the wheel.
 OWNERS = tuple(
@@ -228,7 +225,7 @@ def _declarations(metadata: bytes) -> dict:
 def _same_declarations(found: dict) -> None:
     need(
         (found["name"], found["version"], found["requires_python"])
-        == (["pietto"], [CORE["pietto"]], [">=3.12"]),
+        == (["pietto"], [CORE["pietto"]], [">=3.13"]),
         "METADATA_IDENTITY",
     )
     need(
@@ -661,7 +658,7 @@ def _optional_into_core(e):
 
 def _route_dependency_removed(e):
     def edit(data):
-        return re.sub(rb"Requires-Dist: mysql-connector-python[^\n]*\n", b"", data)
+        return re.sub(rb"Requires-Dist: adbc-driver-postgresql[^\n]*\n", b"", data)
 
     e["wheel_bytes"] = _rewrite_wheel(e["wheel_bytes"], edit)
 

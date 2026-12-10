@@ -12,6 +12,7 @@ import math
 from pathlib import Path
 import re
 import statistics
+import subprocess
 import time
 import tomllib
 from typing import Any
@@ -24,14 +25,9 @@ HEALTH_FORMAT = "pietto.ci-workload-health.v1"
 READINESS_FORMAT = "pietto.arrow-readiness.v1"
 MAX_HEALTH_BYTES = 1024 * 1024
 # The CPython runtimes of natural CI, each with its own completion context; a
-# push's workflow health holds their summaries.
-PYTHONS = ("3.12", "3.13", "3.14")
-# The fourth completion context (topology 4, PL.121 (2)): CPython 3.13 with the
-# native wheel installed over the locked environment, on the same shards. From
-# topology 6 (SW-19) its jobs run in windows.yml, each day and on the release
-# commit, so no workflow health holds its summary.
-NATIVE = "3.13-native"
-RUNTIMES = (*PYTHONS, NATIVE)
+# push's workflow health holds their summaries. From topology 7 (SW-05) each
+# installs the run's Linux wheel, and topology 4's native 3.13 context retires.
+PYTHONS = ("3.13", "3.14")
 # Natural CI's native platforms, in ci.yml's matrix order.
 NATIVE_PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64")
 # A workflow report holds each Python's summary verbatim, each within
@@ -40,15 +36,11 @@ MAX_WORKFLOW_HEALTH_BYTES = (len(PYTHONS) + 1) * MAX_HEALTH_BYTES
 # Natural CI's job on uv's CPython 3.13.13 under the qualified classes
 # (PL.108); it needs no job and no job needs it.
 QUALIFIED_JOB = "Qualified 3.13"
-# One hosted job per runtime shard and Python: with this ceiling a run starts 39
-# jobs at once, 30 pure and 9 native, within the account's 40 concurrent jobs.
+# One hosted job per runtime shard and Python: with this ceiling a run holds at
+# most 29 jobs at once, the 21 that wait for the Linux wheel beside the 8 other
+# native jobs, within the account's 40 concurrent jobs.
 MAX_RUNTIME_SHARDS = 7
-KINDS = ("shared-acquisition", "process-portability", "general-runtime")
-
-
-def minor(runtime: str) -> str:
-    """The CPython minor a runtime context runs on."""
-    return runtime.removesuffix("-native")
+KINDS = ("shared-acquisition", "general-runtime")
 
 
 FIELDS = ("kind", "family", "acquisition_group", "dependency_profile")
@@ -152,8 +144,6 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
             "placements",
             "shards",
             "groups",
-            "legacy_files",
-            "legacy_nodes",
             "file_costs",
         },
         "registry",
@@ -186,8 +176,6 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
         "placements",
         "shards",
         "groups",
-        "legacy_files",
-        "legacy_nodes",
         "file_costs",
     ):
         require(type(policy[key]) is list and policy[key], "empty or malformed " + key)
@@ -237,7 +225,7 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
         )
         require(
             row["id"] not in shards
-            and row["scheduler"] in ("loadfile", "load")
+            and row["scheduler"] == "loadfile"
             and row["dependency_profile"] == "core",
             "duplicate shard, unsupported scheduler/profile",
         )
@@ -286,11 +274,6 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
                 req["dependency_profile"] == shards[shard]["dependency_profile"],
                 "dependency profile mismatch",
             )
-            if req["kind"] != "process-portability":
-                require(
-                    shards[shard]["scheduler"] == "loadfile",
-                    "only independent portability may use load",
-                )
         if req["acquisition_group"]:
             group_owners.setdefault(req["acquisition_group"], set()).update(targets)
         placements[key] = targets
@@ -302,51 +285,6 @@ def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
         set(group_owners) == set(groups),
         "managed group has no approved owner placement",
     )
-    files = {}
-    for row in policy["legacy_files"]:
-        exact(row, {"path", "kind", "family"}, "legacy file")
-        require(
-            all(type(v) is str and v for v in row.values()), "malformed legacy file"
-        )
-        require(
-            row["path"].startswith("tests/")
-            and row["path"].endswith(".py")
-            and ".." not in row["path"].split("/"),
-            "invalid legacy path",
-        )
-        require(
-            row["path"] not in files and (row["kind"], row["family"]) in requirements,
-            "duplicate or unknown legacy file rule",
-        )
-        files[row["path"]] = row
-    functions = set()
-    for row in policy["legacy_nodes"]:
-        exact(
-            row, {"function", "modes", "kind", "family", "exception_to"}, "legacy node"
-        )
-        require(
-            all(
-                type(row[k]) is str
-                for k in ("function", "kind", "family", "exception_to")
-            ),
-            "malformed node rule",
-        )
-        require(
-            row["function"] not in functions
-            and row["function"].split("::", 1)[0] == row["exception_to"]
-            and row["exception_to"] in files,
-            "duplicate node rule or unapproved file exception",
-        )
-        require((row["kind"], row["family"]) in requirements, "unknown node family")
-        modes = row["modes"]
-        require(
-            type(modes) is list
-            and modes
-            and all(type(m) is str and m for m in modes)
-            and len(modes) == len(set(modes)),
-            "malformed or duplicate required modes",
-        )
-        functions.add(row["function"])
     costs = set()
     for row in policy["file_costs"]:
         exact(row, {"path", "seconds"}, "file cost")
@@ -409,24 +347,9 @@ def resolve(
     policy: dict[str, Any], nodes: list[str], marks: dict[str, list[tuple[tuple, dict]]]
 ) -> list[int]:
     require(nodes == sorted(set(nodes)) and nodes, "invalid independent collection")
-    files = {r["path"]: r for r in policy["legacy_files"]}
-    require(
-        set(files) <= {n.split("::", 1)[0] for n in nodes},
-        "stale required file selector",
-    )
-    exceptions = {}
-    for rule in policy["legacy_nodes"]:
-        expected = {rule["function"] + "[" + mode + "]" for mode in rule["modes"]}
-        actual = {n for n in nodes if n.split("[", 1)[0] == rule["function"]}
-        require(actual == expected, "stale required mode selector")
-        exceptions.update({n: rule for n in expected})
     descriptors = table(policy)
     indices = []
     for node in nodes:
-        rule = exceptions.get(node) or files.get(node.split("::", 1)[0])
-        legacy = (
-            declared(policy, rule["kind"], {"family": rule["family"]}) if rule else None
-        )
         effective = []
         for args, kwargs in marks.get(node, []):
             require(len(args) == 1, "ci_workload requires one positional class")
@@ -435,15 +358,7 @@ def resolve(
             not effective or all(r == effective[0] for r in effective),
             "conflicting effective marker declarations",
         )
-        require(
-            legacy is None or not effective or legacy == effective[0],
-            "marker contradicts legacy requirement",
-        )
-        chosen = (
-            effective[0]
-            if effective
-            else legacy or declared(policy, "general-runtime", {})
-        )
+        chosen = effective[0] if effective else declared(policy, "general-runtime", {})
         indices.append(descriptors.index(chosen))
     return indices
 
@@ -495,13 +410,30 @@ def input_identity(root: Path = ROOT) -> str:
         *(root / "tests" / n for n in support),
         root / "pyproject.toml",
         root / "uv.lock",
+        root / "rust/Cargo.lock",
     ]
-    return digest(
-        {
-            p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in paths
-        }
-    )
+    files = {
+        p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in paths
+    }
+    return digest({**files, "rust/": rust_tree(root)})
+
+
+def rust_tree(root: Path = ROOT) -> str:
+    """rust/'s Git tree id at HEAD, the product's source (L3-RULINGS 2026-12-07
+    23:46Z C): naming its bytes costs no hashing of its 258 MB, and a rust/ that
+    differs from HEAD, tracked or untracked and not ignored, has no identity."""
+    git = ("git", "-C", str(root))
+    changed = subprocess.run(
+        (*git, "status", "--porcelain", "--untracked-files=all", "--", "rust"),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    require(not changed, "rust/ differs from HEAD")
+    return subprocess.run(
+        (*git, "rev-parse", "HEAD:rust"), check=True, capture_output=True, text=True
+    ).stdout.strip()
 
 
 def group_members(nodes: list[str]) -> dict[str, dict[str, Any]]:
@@ -731,9 +663,9 @@ def health_shape(value):
     )
     require(
         re.fullmatch(r"[0-9a-f]{40}", context["checkout"])
-        and context["python"] in RUNTIMES
+        and context["python"] in PYTHONS
         and re.fullmatch(
-            re.escape(minor(context["python"])) + r"\.[0-9]+",
+            re.escape(context["python"]) + r"\.[0-9]+",
             context["python_version"],
         ),
         "invalid runtime context",
@@ -766,7 +698,7 @@ def health_shape(value):
         )
         and domain == sorted(domain)
         and len({tuple(v) for v in domain if type(v) is list}) == len(domain)
-        and [int(v) for v in minor(context["python"]).split(".")] in domain,
+        and [int(v) for v in context["python"].split(".")] in domain,
         "invalid interpreter domain",
     )
     selection = exact(value["selection"], {"count", "sha256"}, "selection")
@@ -1031,9 +963,6 @@ def verify_shard_health(value, policy, coverage):
 
 
 def verify_readiness(value, context, script_sha, requirements_sha):
-    # The isolated consumer names its interpreter's minor; the native context's
-    # artifact names and its job bind the native install.
-    context = {**context, "python": minor(context["python"])}
     exact(
         value,
         {
@@ -1476,6 +1405,7 @@ def natural_jobs(policy: dict[str, Any]) -> set[str]:
         "Target mysql",
         "Target conformance aggregate",
         "Native / Rust checks",
+        "Native / A/B linux-x86_64",
         *(
             f"Native / {job} {p}"
             for job in ("wheel", "tests")
@@ -1510,8 +1440,11 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
     )
     critical = None
     if complete:
+        # Every Python job installs the Linux wheel, so waits for its job.
+        wheel = durations["Native / wheel linux-x86_64"]
         branches = [
-            max(
+            wheel
+            + max(
                 durations[f"Compiler {p}"],
                 durations[f"Package {p}"],
                 *(durations[f"Runtime {p} / {s['id']}"] for s in policy["shards"]),
@@ -1519,18 +1452,23 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
             + durations["Python " + p]
             for p in PYTHONS
         ]
-        # The qualified and native jobs need nothing and nothing needs them:
-        # paths of their own.
+        # The A/B job waits for the Linux wheel and the other platforms' wheel jobs
+        # for the A/B's outcomes.
+        ab = wheel + durations["Native / A/B linux-x86_64"]
+        # The qualified job waits for the wheel and nothing waits for it; the Rust
+        # checks and tests need nothing and nothing needs them: paths of their own.
         critical = max(
-            max(*branches, durations["Target postgres"], durations["Target mysql"])
+            max(
+                *branches,
+                wheel + durations["Target postgres"],
+                wheel + durations["Target mysql"],
+            )
             + durations["Target conformance aggregate"],
-            durations[QUALIFIED_JOB],
+            wheel + durations[QUALIFIED_JOB],
+            ab,
+            *(ab + durations[f"Native / wheel {p}"] for p in NATIVE_PLATFORMS[1:]),
             durations["Native / Rust checks"],
-            *(
-                durations[f"Native / {job} {p}"]
-                for job in ("wheel", "tests")
-                for p in NATIVE_PLATFORMS
-            ),
+            *(durations[f"Native / tests {p}"] for p in NATIVE_PLATFORMS),
         )
     return {
         "complete": complete,
@@ -2000,7 +1938,7 @@ def fetch_history(context, token, policy):
             historical_topology = {
                 "shards": [
                     {"id": shard["partition"]}
-                    for shard in value["runtimes"]["3.12"]["shards"]
+                    for shard in value["runtimes"][PYTHONS[0]]["shards"]
                 ]
             }
             value["cost"] = run_cost(run, old_jobs["jobs"], historical_topology)

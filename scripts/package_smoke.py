@@ -1,4 +1,4 @@
-"""Build, inspect, install, and smoke test Pietto release artifacts."""
+"""Inspect, install, and smoke test the native wheel CI built (it never builds one)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import tomllib
 import zipfile
@@ -304,7 +303,7 @@ DUCKDB_CONTRACT = """{
 """
 
 # The extras of each installed cell. A bare --extra-env path is the arrow-ready
-# cell, which carries the pinned DuckDB (D79.07); `interop-X=PATH` builds
+# cell, pietto[arrow,execute-duckdb] (D79.07); `interop-X=PATH` builds
 # pietto[arrow,interop-X] (D80.05). Each cell is pre-seeded with only the
 # allowlist blocks of its own locked closure.
 INTEROP_EXTRAS = (
@@ -336,19 +335,6 @@ OPTIONAL_ROOTS = frozenset(
         "numpy",
         "scipy",
         "matplotlib",
-    }
-)
-
-GENERATED_FILES = frozenset(
-    {
-        "Pietto.interp",
-        "Pietto.tokens",
-        "PiettoLexer.interp",
-        "PiettoLexer.py",
-        "PiettoLexer.tokens",
-        "PiettoParser.py",
-        "PiettoVisitor.py",
-        "__init__.py",
     }
 )
 
@@ -447,99 +433,19 @@ def _run_command(
     )
 
 
-# A native build's files, which [tool.uv.build-backend] keeps out of the pure artifacts: an
-# extension under any platform's suffix and the implementation marker.
+# A native build's files: an extension under any platform's suffix and the implementation
+# marker.
 NATIVE_FILE = re.compile(r"(?:.*/)?(?:[^/]*\.(?:so|pyd|dylib)|_native\.marker)")
 
 
-def _refuse_native_files(artifact: str, inventory: set[str]) -> None:
-    native = sorted(filter(NATIVE_FILE.fullmatch, inventory))
-    if native:
-        raise SmokeFailure(f"pure {artifact} carries native files: {', '.join(native)}")
-
-
-def _find_artifacts(dist_dir: Path) -> tuple[Path, Path]:
-    sdists = tuple(sorted(dist_dir.glob("*.tar.gz")))
-    wheels = tuple(sorted(dist_dir.glob("*.whl")))
-    if len(sdists) != 1 or len(wheels) != 1:
-        raise SmokeFailure(
-            "build must produce exactly one sdist and one wheel; "
-            f"found {len(sdists)} sdist and {len(wheels)} wheel files"
-        )
-    return sdists[0], wheels[0]
-
-
 def _required_runtime_files(prefix: str) -> frozenset[str]:
-    required = {
-        f"{prefix}/__init__.py",
-        f"{prefix}/cli.py",
-        f"{prefix}/compiler.py",
-        f"{prefix}/_batch_output.py",
-        f"{prefix}/parser_api.py",
-        f"{prefix}/vocabulary.json",
-        f"{prefix}/execution/__init__.py",
-        f"{prefix}/execution/_access.py",
-        f"{prefix}/execution/_duckdb.py",
-        f"{prefix}/execution/_errors.py",
-        f"{prefix}/execution/_handle.py",
-        f"{prefix}/execution/_query.py",
-        f"{prefix}/execution/_sqlite.py",
-        f"{prefix}/interop/__init__.py",
-        f"{prefix}/interop/_common.py",
-        f"{prefix}/interop/_matplotlib.py",
-        f"{prefix}/interop/_numpy.py",
-        f"{prefix}/interop/_pandas.py",
-        f"{prefix}/interop/_polars.py",
-        f"{prefix}/interop/_scipy.py",
-        f"{prefix}/_project_explain/__init__.py",
-        f"{prefix}/_project_explain/compatibility_matrix_projection.py",
-        f"{prefix}/_project_explain/composition.py",
-        f"{prefix}/_project_explain/extension_catalog_evidence_projection.py",
-        f"{prefix}/_project_explain/json_v1.py",
-        f"{prefix}/_project_explain/model.py",
-        f"{prefix}/_project_explain/package_requirement_projection.py",
-        f"{prefix}/_project_explain/portability_projection.py",
-        f"{prefix}/_project_explain/relation_columns.py",
-        f"{prefix}/_project_explain/runtime_builder.py",
-        f"{prefix}/_project_explain/text.py",
-        f"{prefix}/_project/package_capability_requirements.py",
-        f"{prefix}/_project/package_extension_signature_selectors.py",
-        f"{prefix}/_project/project_result_contract.py",
-        f"{prefix}/_project/project_result_binding.py",
-        f"{prefix}/_project/project_public_execution.py",
-        f"{prefix}/_project/project_duckdb_contract.py",
-        f"{prefix}/_project/project_duckdb_result.py",
-        f"{prefix}/_project/project_duckdb_emission.py",
-        f"{prefix}/_project/project_duckdb_sql.py",
-        f"{prefix}/_project/project_sqlite_result.py",
-        f"{prefix}/_project/project_arrow_result.py",
-        f"{prefix}/_project/project_result_contract_pure_boundary.py",
-        f"{prefix}/_project/project_result_contract_portable.py",
-        f"{prefix}/_project/project_scalar_meaning.py",
-        f"{prefix}/_project/project_result_reader.py",
-        f"{prefix}/_project/project_arrow_interop.py",
-        f"{prefix}/_project/project_result_ingress.py",
-        f"{prefix}/_project/project_result_ipc.py",
-        f"{prefix}/_project/project_capability_environment.py",
-        f"{prefix}/_project/extension_catalog_availability.py",
-        f"{prefix}/_project/extension_catalog_inspection.py",
-        f"{prefix}/_project/extension_catalog_inspection_pure_boundary.py",
-        f"{prefix}/_project/extension_signature_provider.py",
-        f"{prefix}/semantic/__init__.py",
-        f"{prefix}/semantic/extension_catalog.py",
-        f"{prefix}/semantic/extension_catalog_pure_boundary.py",
-        f"{prefix}/semantic/extension_catalog_pg_trgm.py",
-        f"{prefix}/semantic/extension_catalog_pgvector.py",
-        f"{prefix}/semantic/extension_signature_requirements.py",
-        f"{prefix}/ir/__init__.py",
-        f"{prefix}/sql/postgres.py",
-        f"{prefix}/sql/mysql.py",
-        f"{prefix}/sql/sqlite.py",
-        f"{prefix}/sql/sqlite_relations.py",
-        f"{prefix}/sql/sqlite_render.py",
-    }
-    required.update(f"{prefix}/generated/{name}" for name in GENERATED_FILES)
-    return frozenset(required)
+    # The glue: every file of the tree's src/pietto; the product is the extension.
+    root = REPO_ROOT / "src/pietto"
+    return frozenset(
+        f"{prefix}/{path.relative_to(root).as_posix()}"
+        for path in root.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    )
 
 
 def _missing_files(inventory: set[str], required: frozenset[str]) -> tuple[str, ...]:
@@ -583,19 +489,12 @@ def _dependency(value: str) -> tuple[str, tuple[str, ...], str, str, str | None]
     return re.sub(r"[-_.]+", "-", name).lower(), extras, operator, spec[2:], extra
 
 
-# The README's Markdown metadata as each build backend writes it, by whether the artifact
-# is the native wheel, with the bytes its body adds after the README: uv_build (the pure
-# artifacts) writes the README as is; maturin (the native wheel) names Markdown's default
-# charset and variant and ends the body with one more newline.
-README_SPELLINGS = {
-    False: ("text/markdown", b""),
-    True: ("text/markdown; charset=UTF-8; variant=GFM", b"\n"),
-}
+# The README's Markdown metadata as maturin writes it: Markdown's default charset and
+# variant, and one more newline after the README's body.
+README_SPELLING = ("text/markdown; charset=UTF-8; variant=GFM", b"\n")
 
 
-def _validate_core_metadata(
-    metadata_bytes: bytes, contract: ProjectContract, native: bool = False
-) -> None:
+def _validate_core_metadata(metadata_bytes: bytes, contract: ProjectContract) -> None:
     metadata = BytesParser(policy=policy.default).parsebytes(metadata_bytes)
     expected = {
         "Name": contract.name,
@@ -652,7 +551,7 @@ def _validate_core_metadata(
         raise SmokeFailure("artifact URL, classifier or keyword metadata differs")
 
     if contract.readme is not None:
-        spelling, tail = README_SPELLINGS[native]
+        spelling, tail = README_SPELLING
         if metadata.get_all("Description-Content-Type") != [spelling]:
             raise SmokeFailure("artifact metadata is missing Markdown README metadata")
         body = (REPO_ROOT / contract.readme).read_bytes().replace(b"\r\n", b"\n")
@@ -687,9 +586,7 @@ def _require_native_files(
             raise SmokeFailure(f"native wheel RECORD does not hold {member}")
 
 
-def _inspect_wheel(
-    wheel: Path, contract: ProjectContract, native: bool = False
-) -> None:
+def _inspect_wheel(wheel: Path, contract: ProjectContract) -> None:
     dist_info = f"{contract.name.replace('-', '_')}-{contract.version}.dist-info"
     metadata_path = f"{dist_info}/METADATA"
     entry_points_path = f"{dist_info}/entry_points.txt"
@@ -706,10 +603,7 @@ def _inspect_wheel(
                 raise SmokeFailure(
                     f"wheel is missing required files: {', '.join(missing)}"
                 )
-            if native:
-                _require_native_files(archive, dist_info, inventory)
-            else:
-                _refuse_native_files("wheel", inventory)
+            _require_native_files(archive, dist_info, inventory)
             for member, path in licenses.items():
                 if archive.read(member) != (REPO_ROOT / path).read_bytes():
                     raise SmokeFailure(f"wheel license file differs: {path}")
@@ -718,7 +612,7 @@ def _inspect_wheel(
     except (OSError, UnicodeError, zipfile.BadZipFile, KeyError) as error:
         raise SmokeFailure(f"cannot inspect wheel {wheel.name}: {error}") from error
 
-    _validate_core_metadata(metadata_bytes, contract, native)
+    _validate_core_metadata(metadata_bytes, contract)
     parser = configparser.ConfigParser()
     try:
         parser.read_string(entry_points_text)
@@ -729,57 +623,6 @@ def _inspect_wheel(
             "wheel console entry point does not match "
             f"pietto = {contract.console_entry}"
         )
-
-
-def _read_tar_member(archive: tarfile.TarFile, name: str) -> bytes:
-    member = archive.extractfile(name)
-    if member is None:
-        raise SmokeFailure(f"sdist member is not a regular file: {name}")
-    return member.read()
-
-
-def _inspect_sdist(sdist: Path, contract: ProjectContract) -> None:
-    prefix = f"{contract.name}-{contract.version}"
-    metadata_path = f"{prefix}/PKG-INFO"
-    required = _required_runtime_files(f"{prefix}/src/{contract.name}") | frozenset(
-        {
-            metadata_path,
-            f"{prefix}/pyproject.toml",
-        }
-    )
-    if contract.readme is not None:
-        required |= frozenset({f"{prefix}/{contract.readme}"})
-    licenses = {f"{prefix}/{path}": path for path in contract.license_files}
-    required |= frozenset(licenses)
-
-    try:
-        with tarfile.open(sdist, mode="r:gz") as archive:
-            inventory = set(archive.getnames())
-            missing = _missing_files(inventory, required)
-            if missing:
-                raise SmokeFailure(
-                    f"sdist is missing required files: {', '.join(missing)}"
-                )
-            _refuse_native_files("sdist", inventory)
-            for member, path in licenses.items():
-                if _read_tar_member(archive, member) != (REPO_ROOT / path).read_bytes():
-                    raise SmokeFailure(f"sdist license file differs: {path}")
-            metadata_bytes = _read_tar_member(archive, metadata_path)
-            project = _read_tar_member(archive, f"{prefix}/pyproject.toml").decode(
-                "utf-8"
-            )
-            if _project_contract(project) != contract:
-                raise SmokeFailure("sdist project metadata/console entry differs")
-            if (
-                contract.readme is not None
-                and _read_tar_member(archive, f"{prefix}/{contract.readme}")
-                != (REPO_ROOT / contract.readme).read_bytes()
-            ):
-                raise SmokeFailure("sdist README differs")
-    except (OSError, UnicodeError, tarfile.TarError, KeyError) as error:
-        raise SmokeFailure(f"cannot inspect sdist {sdist.name}: {error}") from error
-
-    _validate_core_metadata(metadata_bytes, contract)
 
 
 def _venv_python(venv_dir: Path) -> Path:
@@ -904,281 +747,19 @@ def _smoke_installed_cli(
     _copy_smoke_inputs(scratch_dir)
     environment = _clean_environment()
 
-    _run_command(
-        "installed private project explain JSON v1 import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto._project_explain.json_v1",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
+    # Each module of the glue imports from the installed wheel alone.
+    glue = sorted(
+        member[:-3].removesuffix("/__init__").replace("/", ".")
+        for member in _required_runtime_files("pietto")
+        if member.endswith(".py")
     )
     _run_command(
-        "installed private project explain composition import",
+        "installed glue imports",
         (
             str(_venv_python(venv_dir)),
             "-I",
             "-c",
-            "import pietto._project_explain.composition",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private project explain portability projection import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto._project_explain.portability_projection",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private project explain extension catalog evidence projection import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto._project_explain.extension_catalog_evidence_projection",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private project explain compatibility matrix projection import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto._project_explain.compatibility_matrix_projection",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private project explain package requirement projection import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto._project_explain.package_requirement_projection",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private project explain model import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            (
-                "import pietto._project_explain.model as project_explain_model; "
-                "assert project_explain_model.PROJECT_EXPLAIN_ARTIFACT_NAME "
-                "== 'Project Explain Artifact v1'; "
-                "assert project_explain_model.ProjectExplainFormat."
-                "PROJECT_EXPLAIN_V1.value == 'pietto.project-explain.v1'"
-            ),
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private extension catalog import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto.semantic.extension_catalog",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private extension catalog availability import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto._project.extension_catalog_availability",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private extension catalog inspection import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto._project.extension_catalog_inspection",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private extension catalog inspection pure evaluation",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            (
-                "from pietto._project.extension_catalog_inspection_pure_boundary "
-                "import ExtensionCatalogInspectionPureDocument, "
-                "ExtensionCatalogInspectionPureStatus, "
-                "evaluate_extension_catalog_inspection_document, "
-                "extension_catalog_inspection_pure_enumeration as e, "
-                "extension_catalog_inspection_pure_text as s, "
-                "extension_catalog_inspection_pure_tuple as t; "
-                "assert evaluate_extension_catalog_inspection_document("
-                "ExtensionCatalogInspectionPureDocument(root=t("
-                "s('extension_catalog_inspection'), "
-                "e('ExtensionCatalogInspectionFormat', "
-                "'pietto.extension-catalog-inspection.v1'), "
-                "s('consumer'), s('installed'), t(), t()))).status "
-                "is ExtensionCatalogInspectionPureStatus.OK"
-            ),
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private extension catalog pure evaluation",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            (
-                "from pietto.semantic.extension_catalog_pure_boundary "
-                "import ExtensionCatalogPureDocument, ExtensionCatalogPureStatus, "
-                "evaluate_extension_catalog_document; "
-                "assert evaluate_extension_catalog_document("
-                "ExtensionCatalogPureDocument(root=None)).status "
-                "is ExtensionCatalogPureStatus.MISSING_ROOT"
-            ),
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private pgvector extension catalog import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto.semantic.extension_catalog_pgvector",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private pg_trgm extension catalog import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto.semantic.extension_catalog_pg_trgm",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private extension signature provider import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto._project.extension_signature_provider",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private extension signature requirements import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto.semantic.extension_signature_requirements",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private package capability requirements import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto._project.package_capability_requirements",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private project capability environment import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto._project.project_capability_environment",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private package extension signature selectors import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto._project.package_extension_signature_selectors",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private project explain runtime builder import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto._project_explain.runtime_builder",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    _run_command(
-        "installed private project explain text import",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "import pietto._project_explain.text",
+            f"import importlib; [importlib.import_module(m) for m in {glue!r}]",
         ),
         cwd=scratch_dir,
         capture_output=True,
@@ -1305,22 +886,16 @@ def _smoke_installed_cli(
         project_explain_manifest
     )
     (project_explain_package / "main.pietto").write_bytes(project_explain_source)
-    digest_result = _run_command(
-        "installed project explain package digest",
-        (
-            str(_venv_python(venv_dir)),
-            "-I",
-            "-c",
-            "from pietto._project.package_loader import "
-            "_compute_package_content_sha256 as compute; "
-            f"print(compute({project_explain_manifest!r}, "
-            f"(('main.pietto', {project_explain_source!r}),)))",
-        ),
-        cwd=scratch_dir,
-        capture_output=True,
-        env=environment,
-    )
-    project_explain_digest = digest_result.stdout.decode("ascii").strip()
+    # No Pietto command computes the pin: docs/project-package.md's recipe.
+    digest = hashlib.sha256(b"pietto-package-content-v1\0")
+    for path, content in (
+        ("pietto-package.toml", project_explain_manifest),
+        ("main.pietto", project_explain_source),
+    ):
+        name = path.encode("utf-8")
+        digest.update(len(name).to_bytes(8, "big") + name)
+        digest.update(len(content).to_bytes(8, "big") + content)
+    project_explain_digest = digest.hexdigest()
     (project_explain_root / "pietto.toml").write_text(
         'schema_version = 4\n\n[package]\npath = "package"\n'
         'namespace = "example"\nname = "root"\nversion = "1.0.0"\n'
@@ -1765,8 +1340,6 @@ def _installed_check(wheel: Path, extra: str) -> None:
         _validate_core_metadata(
             archive.read(f"{contract.name}-{contract.version}.dist-info/METADATA"),
             contract,
-            # _inspect_wheel already refused a native file in the pure wheel.
-            "pietto/_native.marker" in archive.namelist(),
         )
     direct = json.loads(distribution.read_text("direct_url.json") or "null")
     url = direct.get("url") if isinstance(direct, dict) else None
@@ -1794,15 +1367,6 @@ def _installed_check(wheel: Path, extra: str) -> None:
                 status = error.code
         if status != 0:
             raise SmokeFailure("installed CLI failed")
-    for member in _required_runtime_files("pietto"):
-        if "/_project/project_" in member:
-            try:
-                importlib.import_module(member[:-3].replace("/", "."))
-            except ModuleNotFoundError as error:
-                # The job and saved-result modules need POSIX fcntl; Windows
-                # execution is NOTRUN, neither claimed nor newly refused.
-                if os.name != "nt" or error.name != "fcntl":
-                    raise
     if any(name == "pyarrow" or name.startswith("pyarrow.") for name in sys.modules):
         raise SmokeFailure("public/CLI/private import eagerly loaded PyArrow")
     if any(name.split(".", 1)[0] in OPTIONAL_ROOTS for name in sys.modules):
@@ -1812,14 +1376,9 @@ def _installed_check(wheel: Path, extra: str) -> None:
     for name, module in tuple(sys.modules.items()):
         if name == "pietto" or name.startswith("pietto."):
             _installed_path(Path(module.__file__))
-    antlr = importlib.import_module("antlr4")
-    dependencies = {
-        "antlr4-python3-runtime": {
-            "version": importlib.metadata.version("antlr4-python3-runtime"),
-            "path": str(_installed_path(Path(antlr.__file__))),
-        }
-    }
-    loader = importlib.import_module("pietto._project.project_arrow_result")._arrow
+    dependencies: dict[str, dict[str, str]] = {}
+    # The extension's own PyArrow check: the pinned modules or the route's refusal.
+    arrow, refusal = importlib.import_module("pietto._extras").pyarrow()
     if extra == "core":
         try:
             importlib.metadata.distribution("pyarrow")
@@ -1829,18 +1388,14 @@ def _installed_check(wheel: Path, extra: str) -> None:
             raise SmokeFailure("core installation contains PyArrow distribution")
         if importlib.util.find_spec("pyarrow") is not None:
             raise SmokeFailure("core installation can resolve PyArrow")
-        result_error = importlib.import_module(
-            "pietto._project.project_result_contract"
-        ).ResultError
-        try:
-            loader()
-        except result_error as error:
-            if str(error) != "ARROW_DEPENDENCY_MISSING":
-                raise SmokeFailure("unexpected missing Arrow diagnostic") from error
-        else:
+        if arrow is not None:
             raise SmokeFailure("missing Arrow dependency was accepted")
+        if refusal != ("PIE-R2001", "ARROW_DEPENDENCY_MISSING"):
+            raise SmokeFailure("unexpected missing Arrow diagnostic")
     else:
-        pa = loader()
+        if arrow is None:
+            raise SmokeFailure(f"installed PyArrow was refused: {refusal}")
+        pa = arrow[0]
         if (
             pa.__version__ != "26.0.1"
             or importlib.metadata.version("pyarrow") != "26.0.1"
@@ -2154,7 +1709,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--installed-check", choices=("core", *EXTRA_CELLS))
     parser.add_argument("--wheel", type=Path)
-    # The native context smokes the native wheel CI built instead of building one.
+    # The wheel CI built: no job builds one (its build back end, maturin, compiles rust/).
     parser.add_argument("--native-wheel", type=Path)
     args = parser.parse_args(argv)
     try:
@@ -2163,6 +1718,8 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("--installed-check requires --wheel")
             _installed_check(args.wheel, args.installed_check)
             return 0
+        if args.native_wheel is None:
+            parser.error("the smoke requires --native-wheel")
         cells = _extra_cells(args.extra_env)
         if args.dist_dir is not None and (
             args.dist_dir.exists() or args.dist_dir.is_symlink()
@@ -2179,29 +1736,11 @@ def main(argv: list[str] | None = None) -> int:
             dist_dir.mkdir()
             scratch_dir.mkdir()
 
-            if args.native_wheel is not None:
-                if not args.native_wheel.is_file() or args.native_wheel.is_symlink():
-                    raise SmokeFailure("native wheel is not a regular file")
-                wheel = Path(shutil.copy2(args.native_wheel, dist_dir))
-                print(f"[package-smoke] native wheel: {wheel.name}")
-            else:
-                _run_command(
-                    "build sdist and wheel",
-                    (
-                        "uv",
-                        "build",
-                        "--sdist",
-                        "--wheel",
-                        "--out-dir",
-                        str(dist_dir),
-                    ),
-                    cwd=REPO_ROOT,
-                )
-                sdist, wheel = _find_artifacts(dist_dir)
-                print(f"[package-smoke] built sdist: {sdist.name}")
-                print(f"[package-smoke] built wheel: {wheel.name}")
-                _inspect_sdist(sdist, contract)
-            _inspect_wheel(wheel, contract, args.native_wheel is not None)
+            if not args.native_wheel.is_file() or args.native_wheel.is_symlink():
+                raise SmokeFailure("native wheel is not a regular file")
+            wheel = Path(shutil.copy2(args.native_wheel, dist_dir))
+            print(f"[package-smoke] native wheel: {wheel.name}")
+            _inspect_wheel(wheel, contract)
             print("[package-smoke] artifact inventory and metadata verified")
 
             _run_command(

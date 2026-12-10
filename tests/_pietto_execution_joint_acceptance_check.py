@@ -28,7 +28,7 @@ OPERATIONS = ("execute", "save", "save_recoverable", "recover", "relay_live")
 INTERPRETER = ["CPython", "3.13.13", "Linux", "x86_64"]
 HEX64 = re.compile("[0-9a-f]{64}")
 # The release's wheels: the pure one and the native abi3 ones (support matrix).
-WHEEL = re.compile(r"pietto-[0-9][0-9a-z.]*-(py3-none-any|cp312-abi3-[a-z0-9_.]+)\.whl")
+WHEEL = re.compile(r"pietto-[0-9][0-9a-z.]*-(py3-none-any|cp313-abi3-[a-z0-9_.]+)\.whl")
 BIG = 9007199254740993
 TRAIL = "trail 😀  "
 TEXT = "雪?%s $1"

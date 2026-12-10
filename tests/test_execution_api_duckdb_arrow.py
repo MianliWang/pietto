@@ -1,7 +1,7 @@
 """The `duckdb_arrow` execution route: its request checks, the owned capture,
 the session and the attempt's lifecycle (docs/spec/duckdb-arrow-route-v1.md;
-D79.03, D79.04, D79.06 and AD79.01). Cells that need PyArrow, or PyArrow and
-the pinned duckdb, skip with a reason where those are not installed."""
+D79.03, D79.04, D79.06 and AD79.01). Cells that need PyArrow skip with a
+reason where it is not installed; the engine is compiled in (l5depsdrop)."""
 
 from __future__ import annotations
 
@@ -83,9 +83,7 @@ def _pyarrow() -> Any:
 
 
 def _engine() -> Any:
-    pa = _pyarrow()
-    pytest.importorskip("duckdb", reason="the session needs the pinned duckdb")
-    return pa
+    return _pyarrow()
 
 
 # One compile of each B1 query per module for the cells that only read it; a

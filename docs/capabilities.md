@@ -269,8 +269,9 @@ the legend above.
   route ([execution](execution.md#duckdb-arrow-route)).
 - **Support.** The emission is tested wherever CI runs, Windows included;
   the request checks run only on Linux, where CI runs the execution tests.
-  The route needs the `execute-duckdb` extra (`duckdb==2.0.1`,
-  `pyarrow==26.0.1`; the published `0.2.2` selects `duckdb==2.0.0`); its
+  The route needs the `execute-duckdb` extra (`pyarrow==26.0.1`; the engine
+  is built into the wheel, and `0.2.3` adds `duckdb==2.0.1`, the published
+  `0.2.2` `duckdb==2.0.0`); its
   native evidence is Phase79's in-process matrix,
   S06's for B1, every unit accepted on 2026-11-14 (D79.07), T06's for
   B2's first tier, every unit accepted on 2026-11-16 (PL.47), and U06's

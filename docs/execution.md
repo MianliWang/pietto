@@ -135,10 +135,10 @@ Linux-only (see [Known limitations](#known-limitations)).
 
 | Route | Selected target and dependencies | Explicit prerequisites | Qualified native evidence | Not claimed |
 | --- | --- | --- | --- | --- |
-| `postgres_rows` | PostgreSQL 18.6; `psycopg[binary]==3.3.9`; `pyarrow==26.0.1` (the published `0.1.10` selects `3.3.5` and `26.0.0`, and `0.1.11` to `0.2.2` select `3.3.8`) | One TCP host, `PostgresAccess`, `PostgresDeploymentPremise`, and SCRAM-SHA-256; TLS `require`, or `verify-full` against a caller-supplied `ca_file`. | Linux x86-64, CPython 3.13.13 with 3.3.5/26.0.0; the new pins passed the maintenance runs listed above. | Windows native execution; another PostgreSQL release, libpq closure or TLS profile (client certificates, revocation lists, `verify-ca`, a system CA store). |
-| `mysql_rows` | MySQL 8.4.12; `mysql-connector-python==26.10.0`; `pyarrow==26.0.1` (the published `0.1.10` selects `26.0.0`) | One TCP host, `MySQLAccess`, `MySQLDeploymentPremise`, and caller-supplied CA with certificate and server-identity verification. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another MySQL release, connector version or provider profile. |
-| `postgres_adbc` | PostgreSQL 18.6; `adbc-driver-postgresql==1.13.0`; `adbc-driver-manager==1.13.0`; `pyarrow==26.0.1` (the published `0.1.10` selects `26.0.0`) | PostgreSQL TCP access, deployment premise, SCRAM profile with the same two TLS profiles as `postgres_rows`, and the selected driver closure. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another ADBC/libpq closure, PostgreSQL release, TLS profile or platform. |
-| `duckdb_arrow` | DuckDB `2.0.1` in process; `duckdb==2.0.1`; `pyarrow==26.0.1` (the published `0.2.2` selects `duckdb==2.0.0`) | A query compiled with `--dialect duckdb` from one or more `duckdb.arrow` sources, a `DuckDBArrowInput(name, table)` or a tuple of them, one for each key, and `premise=None`. | Linux x86-64, CPython 3.13.13 and 3.12.13 with the locked closure: the in-process native matrices of Phase79 S06 for B1, T06 for B2's first tier and U06 for its second tier, every unit accepted on its first attempt on 2026-11-14 (D79.07), 2026-11-16 (PL.47) and 2026-11-18, on `duckdb` `2.0.0`; preregistration v8's run of that matrix on `2.0.1` (every unit accepted on its first attempt on 2026-11-27); and the `arrow-ready` cell of natural CI on CPython 3.12 and 3.13. | Any form beyond the [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md); another DuckDB release, Windows, macOS and platforms other than Linux x86-64 with glibc 2.28 or later. |
+| `postgres_rows` | PostgreSQL 18.6; `pyarrow==26.0.1`; the client is built into the wheel (`0.2.3` and earlier connect through `psycopg[binary]`: `3.3.9`, and the published `0.1.10` selects `3.3.5` and `26.0.0`, and `0.1.11` to `0.2.2` select `3.3.8`) | One TCP host, `PostgresAccess`, `PostgresDeploymentPremise`, and SCRAM-SHA-256; TLS `require`, or `verify-full` against a caller-supplied `ca_file`. | Linux x86-64, CPython 3.13.13 with 3.3.5/26.0.0; the new pins passed the maintenance runs listed above. | Windows native execution; another PostgreSQL release, libpq closure or TLS profile (client certificates, revocation lists, `verify-ca`, a system CA store). |
+| `mysql_rows` | MySQL 8.4.12; `pyarrow==26.0.1`; the client is built into the wheel (`0.2.3` and earlier connect through `mysql-connector-python==26.10.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | One TCP host, `MySQLAccess`, `MySQLDeploymentPremise`, and caller-supplied CA with certificate and server-identity verification. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another MySQL release, connector version or provider profile. |
+| `postgres_adbc` | PostgreSQL 18.6; `adbc-driver-postgresql==1.13.0`, whose driver library the ADBC driver manager built into the wheel loads; `pyarrow==26.0.1` (`0.2.3` and earlier also select `adbc-driver-manager==1.13.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | PostgreSQL TCP access, deployment premise, SCRAM profile with the same two TLS profiles as `postgres_rows`, and the selected driver closure. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another ADBC/libpq closure, PostgreSQL release, TLS profile or platform. |
+| `duckdb_arrow` | DuckDB `2.0.1` in process, built into the wheel; `pyarrow==26.0.1` (`0.2.3` selects `duckdb==2.0.1` and the published `0.2.2` `duckdb==2.0.0`) | A query compiled with `--dialect duckdb` from one or more `duckdb.arrow` sources, a `DuckDBArrowInput(name, table)` or a tuple of them, one for each key, and `premise=None`. | Linux x86-64, CPython 3.13.13 and 3.12.13 with the locked closure: the in-process native matrices of Phase79 S06 for B1, T06 for B2's first tier and U06 for its second tier, every unit accepted on its first attempt on 2026-11-14 (D79.07), 2026-11-16 (PL.47) and 2026-11-18, on `duckdb` `2.0.0`; preregistration v8's run of that matrix on `2.0.1` (every unit accepted on its first attempt on 2026-11-27); and the `arrow-ready` cell of natural CI on CPython 3.12 and 3.13. | Any form beyond the [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md); another DuckDB release, Windows, macOS and platforms other than Linux x86-64 with glibc 2.28 or later. |
 | `sqlite_file` | SQLite `3.53.1` with the measured source id and compile options, in process through the standard library's `sqlite3`; `pyarrow==26.0.1` | A query compiled with `--dialect sqlite` from one `sqlite.table` source or INNER and LEFT JOINs of them, `SQLiteFileInput(path)` naming a file of `STRICT` tables and `premise=None`. | Linux x86-64 under CPython 3.13.13 and 3.12.13, qualified by the route's native cells ([SQLite project mode](spec/sqlite-project-v1.md#qualification)). | Any other SQLite build or platform, which `execute()` refuses; the library's memory safety on a malformed file; any form beyond [SQLite project mode](spec/sqlite-project-v1.md). |
 
 The qualified profile is the integration host with the lock's exact artifacts.
@@ -160,10 +160,10 @@ pip install "pietto[execute-postgres]"
 
 | Extra | Route | Adds |
 | --- | --- | --- |
-| `execute-postgres` | `postgres_rows` | `psycopg[binary]==3.3.9` (the published `0.1.10` selects `3.3.5`, and `0.1.11` to `0.2.2` select `3.3.8`) |
-| `execute-postgres-adbc` | `postgres_adbc` | `adbc-driver-postgresql==1.13.0`, `adbc-driver-manager==1.13.0` |
-| `execute-mysql` | `mysql_rows` | `mysql-connector-python==26.10.0` |
-| `execute-duckdb` | `duckdb_arrow` | `duckdb==2.0.1` (the published `0.2.2` selects `2.0.0`) |
+| `execute-postgres` | `postgres_rows` | nothing more: the PostgreSQL client is built into the wheel (`0.2.3` adds `psycopg[binary]==3.3.9`) |
+| `execute-postgres-adbc` | `postgres_adbc` | `adbc-driver-postgresql==1.13.0`, whose driver library the ADBC driver manager built into the wheel loads; the driver package's own `adbc-driver-manager` dependency is installed but never imported (`0.2.3` adds `adbc-driver-manager==1.13.0`) |
+| `execute-mysql` | `mysql_rows` | nothing more: the MySQL client is built into the wheel (`0.2.3` adds `mysql-connector-python==26.10.0`) |
+| `execute-duckdb` | `duckdb_arrow` | nothing more: the DuckDB engine is built into the wheel (`0.2.3` adds `duckdb==2.0.1`, the published `0.2.2` `2.0.0`) |
 | `arrow` | `sqlite_file` | nothing more: SQLite comes with Python |
 
 Each extra also selects `pyarrow==26.0.1` (the published `0.1.10` selects
@@ -179,7 +179,7 @@ any connection: an absent pinned driver with `PIE-R2001`
 (`EXECUTION_DEPENDENCY_MISSING`) and another installed version with the route's
 version refusal `PIE-R2002`; another installed driver is never a fallback.
 An environment that keeps the pins of an earlier release, such as `pyarrow
-26.0.0` or `psycopg 3.3.5` from `0.1.10`, is refused with `PIE-R2002`;
+26.0.0` from `0.1.10`, is refused with `PIE-R2002`;
 upgrading `pietto` alone does not upgrade an extra's packages, so reinstall
 with the extra, for example `pip install -U "pietto[execute-postgres]"`.
 The published 3.3.5/26.0.0 extras were verified on CPython 3.13.13, Linux
@@ -1538,11 +1538,11 @@ the Arrow tables that your program supplies, in process, on DuckDB `2.0.1`.
 The [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md) states every rule; in
 short:
 
-- **Install.** `pip install "pietto[execute-duckdb]"` adds `duckdb==2.0.1`
-  and `pyarrow==26.0.1`. Another installed `duckdb` is refused when the
-  attempt opens (`PIE-R2002`), `2.0.0` from `0.2.2` included: upgrading
-  `pietto` alone leaves it in place, so reinstall with the extra, for example
-  `pip install -U "pietto[execute-duckdb]"`. An emission contract whose
+- **Install.** `pip install "pietto[execute-duckdb]"` adds
+  `pyarrow==26.0.1`. The DuckDB `2.0.1` engine is built into the wheel, so
+  an installed `duckdb` package of any release is neither checked nor
+  imported (`0.2.3` adds `duckdb==2.0.1` and refuses another installed one,
+  `2.0.0` from `0.2.2` included, with `PIE-R2002`). An emission contract whose
   target names `2.0.0` rather than `2.0.1` is BLOCKED with `PIE-B1003`.
 - **Query.** One `duckdb.arrow("key")` source of `Int`, `Text`, `Bool`,
   finite `Float`, `Date`, `Timestamp` and `Decimal(p, s)` fields, `p` at
@@ -1732,9 +1732,11 @@ route, cursor API or whole-result materializer.
   48 levels below a source, under a view that the reader has already read on a
   shorter path, is bounded only as part of that invocation path, `PIE-R3004`
   with `MYSQL_VIEW_SECURITY_LIMIT`.
-- **Selected dependency and ambient inputs.** Only
-  `mysql-connector-python==26.10.0`, its own `mysql.connector.connection` file,
-  and `pyarrow==26.0.1` are accepted. A missing selected dependency is
+- **Selected dependency and ambient inputs.** Only `pyarrow==26.0.1` is
+  accepted: the MySQL client is built into the wheel, so no
+  `mysql-connector-python` is checked or imported (`0.2.3` accepted only
+  `mysql-connector-python==26.10.0` and its own `mysql.connector.connection`
+  file). A missing selected dependency is
   `PIE-R2001`; a wrong, shadowed or unloadable selected file is `PIE-R2002`.
   `SSLKEYLOGFILE`, `OPENSSL_CONF` and `OPENSSL_MODULES` are refused before the
   private MySQL module imports `ssl`; their values are never read. Earlier
@@ -1747,8 +1749,10 @@ route, cursor API or whole-result materializer.
 ### PostgreSQL ADBC rows
 
 `postgres_adbc` reuses `PostgresAccess` and `PostgresDeploymentPremise`, but
-selects exactly `adbc-driver-postgresql==1.13.0`,
-`adbc-driver-manager==1.13.0` and `pyarrow==26.0.1`. It uses the same bound
+selects exactly `adbc-driver-postgresql==1.13.0` and `pyarrow==26.0.1`; the
+ADBC driver manager is built into the wheel, so no `adbc-driver-manager` is
+checked or imported (`0.2.3` also selects `adbc-driver-manager==1.13.0`). It
+uses the same bound
 query, `ResultHandle`, `ResultBatch`, schema protocol and `Outcome` as the
 other rows routes; it exposes no ADBC connection, reader, URI, driver path or
 fallback to `postgres_rows`. Its private bridge creates the route-bound ADBC
@@ -1760,7 +1764,8 @@ profile, including `require_auth=scram-sha-256`, and the same TLS profiles,
 `require` and `verify-full` against `ca_file`; an ADBC service witness is the
 acceptance evidence for a successful SCRAM exchange and pre-response rejection
 of non-SCRAM methods. The selected Linux driver library is checked as adjacent
-to the pinned driver module; Pietto makes no broader transitive-libpq or
+to the pinned driver package, which is found but never imported; Pietto makes
+no broader transitive-libpq or
 platform claim.
 
 ### PostgreSQL rows
@@ -1813,27 +1818,19 @@ file or certificate supplies a connection setting.
   modules it names) before any refusal; the refusal keeps libpq's OpenSSL
   from connecting under them. PyArrow reads `OPENSSL_CONF` and creates the
   `SSLKEYLOGFILE` file when it is imported, so a program that imports PyArrow
-  earlier has done so before Pietto can refuse the variables. `PSYCOPG_IMPL`
-  other than `binary` is refused with `PIE-R2002` before psycopg is imported,
-  because another implementation would load a system libpq.
-  `PSYCOPG_WAIT_FUNC`, which only selects psycopg's I/O wait function, is
-  accepted.
-- **Pinned driver and Arrow files.** The imported `psycopg` and `psycopg_binary` must be
-  files recorded by the installed `psycopg 3.3.9` and `psycopg-binary 3.3.9`
-  distributions, and the implementation psycopg selected must be
-  psycopg-binary's own module, whatever it calls itself; a shadowing copy on
-  `PYTHONPATH` or in the working directory is refused with `PIE-R2002` before it
-  receives any connection value. While `PSYCOPG_IMPL` is unset, psycopg prefers
-  a `psycopg_c` module to its binary implementation whenever one can be found:
-  an installed psycopg-c, which loads a system libpq, or a copy next to your
-  script, which would receive the password. So, with `PSYCOPG_IMPL` unset,
-  opening an attempt is refused with `PIE-R2002` if a `psycopg_c` module is
-  loaded or can be found; Pietto checks this without importing it, before it
-  imports psycopg. To keep psycopg-c installed, set `PSYCOPG_IMPL=binary`:
-  psycopg then imports only its binary implementation. This stops accidental
-  shadowing, not a deliberately constructed environment, which can run arbitrary
-  code anyway. Run scripts with `python -I` to keep the working directory and
-  `PYTHONPATH` out of the import path. PyArrow must be the installed
+  earlier has done so before Pietto can refuse the variables. `postgres_rows`
+  connects with the client built into the wheel: it imports no psycopg, so
+  `PSYCOPG_IMPL`, `PSYCOPG_WAIT_FUNC` and an installed or shadowing psycopg,
+  psycopg-binary or `psycopg_c` change nothing (`0.2.3` refused
+  `PSYCOPG_IMPL` other than `binary` and a findable `psycopg_c` with
+  `PIE-R2002`).
+- **Pinned driver and Arrow files.** A route's imported driver must be files
+  recorded by its pinned distribution; a shadowing copy on `PYTHONPATH` or in
+  the working directory is refused with `PIE-R2002` before it receives any
+  connection value. This stops accidental shadowing, not a deliberately
+  constructed environment, which can run arbitrary code anyway. Run scripts
+  with `python -I` to keep the working directory and `PYTHONPATH` out of the
+  import path. PyArrow must be the installed
   `pyarrow 26.0.1` distribution's own files: a missing package is `PIE-R2001`,
   and another release or a shadowing copy is `PIE-R2002`, before connecting.
 - **Code identity.** Each compile, bundle load and attempt identifies the
@@ -1959,11 +1956,6 @@ or a successful semantic check alone establishes none of those premises.
   the first `next()`; `max_rows` and `max_bytes` limit only what is delivered to
   you, and exceeding them refuses the whole batch (`PIE-R3004`) instead of
   truncating it. Use `limit` to bound the native result.
-- With `PSYCOPG_IMPL` unset, a psycopg-binary that cannot be loaded makes
-  psycopg fall back to its ctypes implementation, which searches for a system
-  libpq (running `ldconfig`, then compiler and linker tools found on `PATH`) and
-  loads it before Pietto refuses that implementation with `PIE-R2002`;
-  `PSYCOPG_IMPL=binary` prevents the fallback.
 - `Timestamp` and `UUID` source fields carry meaning only under the qualified
   physical mapping in [Language](language.md#timestamp-and-uuid-source-meaning):
   PostgreSQL `timestamp without time zone(6)` and `uuid`, MySQL `DATETIME(6)`

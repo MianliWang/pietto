@@ -1,10 +1,9 @@
 name: Windows
 
 # Natural CI's nine Windows jobs until topology 5 (PL.140), which took them
-# off every push, and the native 3.13 context's jobs until topology 6 (SW-19),
-# behind a Linux wheel job of their own: they run each day on main's head and,
-# by workflow_dispatch, on each release commit, which the release script
-# requires green.
+# off every push: they run each day on main's head and, by workflow_dispatch,
+# on each release commit, which the release script requires green. From
+# topology 7 (SW-05) they install the Windows wheel that the first job builds.
 on:
   schedule:
     - cron: "17 9 * * *"
@@ -14,173 +13,13 @@ permissions:
   contents: read
 
 jobs:
-  windows_twelve:
-    name: Windows 3.12 / ${{ matrix.shard }}
-    strategy:
-      fail-fast: false
-      matrix:
-        shard:
-          - sql-a-f-and-areas
-          - sql-g-and-semantic
-          - sql-h-z
-    runs-on: windows-latest
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          # 3.12 security releases ship no Windows build; 3.12.10 is the last one.
-          python-version: "3.12.10"
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: "0.11.19"
-          enable-cache: false
-          prune-cache: true
-      - name: Configure isolated interpreter environment
-        run: |
-          echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"
-          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
-          echo "UV_PYTHON=$pythonLocation/python.exe" >> "$GITHUB_ENV"
-      - name: Install locked environment
-        run: uv sync --locked
-      - name: Run one shard of the platform-neutral test areas
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          case "$SHARD" in
-            sql-a-f-and-areas) set -- tests/test_sql_[a-f]*.py \
-              tests/test_{parser,ir,plan,project,cli,results}_*.py \
-              tests/test_execution_api_sqlite_file.py ;;
-            sql-g-and-semantic) set -- tests/test_sql_g*.py tests/test_semantic_*.py ;;
-            sql-h-z) set -- tests/test_sql_[!a-g]*.py ;;
-            *) exit 1 ;;
-          esac
-          # Tests, not files, are dealt: one SQL file holds a third of the time.
-          uv run pytest -n 4 --dist=worksteal -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" "$@"
-      - name: Smoke test installed package
-        if: matrix.shard == 'sql-g-and-semantic'
-        run: uv run python scripts/package_smoke.py
-
-  windows_thirteen:
-    name: Windows 3.13 / ${{ matrix.shard }}
-    strategy:
-      fail-fast: false
-      matrix:
-        shard:
-          - sql-a-f-and-areas
-          - sql-g-and-semantic
-          - sql-h-z
-    runs-on: windows-latest
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13.15"
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: "0.11.19"
-          enable-cache: false
-          prune-cache: true
-      - name: Configure isolated interpreter environment
-        run: |
-          echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"
-          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
-          echo "UV_PYTHON=$pythonLocation/python.exe" >> "$GITHUB_ENV"
-      - name: Install locked environment
-        run: uv sync --locked
-      - name: Run one shard of the platform-neutral test areas
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          case "$SHARD" in
-            sql-a-f-and-areas) set -- tests/test_sql_[a-f]*.py \
-              tests/test_{parser,ir,plan,project,cli,results}_*.py \
-              tests/test_execution_api_sqlite_file.py ;;
-            sql-g-and-semantic) set -- tests/test_sql_g*.py tests/test_semantic_*.py ;;
-            sql-h-z) set -- tests/test_sql_[!a-g]*.py ;;
-            *) exit 1 ;;
-          esac
-          # Tests, not files, are dealt: one SQL file holds a third of the time.
-          uv run pytest -n 4 --dist=worksteal -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" "$@"
-      - name: Smoke test installed package
-        if: matrix.shard == 'sql-g-and-semantic'
-        run: uv run python scripts/package_smoke.py
-
-  windows_fourteen:
-    name: Windows 3.14 / ${{ matrix.shard }}
-    strategy:
-      fail-fast: false
-      matrix:
-        shard:
-          - sql-a-f-and-areas
-          - sql-g-and-semantic
-          - sql-h-z
-    runs-on: windows-latest
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14.10"
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: "0.11.19"
-          enable-cache: false
-          prune-cache: true
-      - name: Configure isolated interpreter environment
-        run: |
-          echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"
-          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
-          echo "UV_PYTHON=$pythonLocation/python.exe" >> "$GITHUB_ENV"
-      - name: Install locked environment
-        run: uv sync --locked
-      - name: Run one shard of the platform-neutral test areas
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          case "$SHARD" in
-            sql-a-f-and-areas) set -- tests/test_sql_[a-f]*.py \
-              tests/test_{parser,ir,plan,project,cli,results}_*.py \
-              tests/test_execution_api_sqlite_file.py ;;
-            sql-g-and-semantic) set -- tests/test_sql_g*.py tests/test_semantic_*.py ;;
-            sql-h-z) set -- tests/test_sql_[!a-g]*.py ;;
-            *) exit 1 ;;
-          esac
-          # Tests, not files, are dealt: one SQL file holds a third of the time.
-          uv run pytest -n 4 --dist=worksteal -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" "$@"
-      - name: Smoke test installed package
-        if: matrix.shard == 'sql-g-and-semantic'
-        run: uv run python scripts/package_smoke.py
-
-  native_wheel_linux:
-    name: Native / wheel linux-x86_64
-    runs-on: ubuntu-24.04
+  windows_wheel:
+    name: Windows / wheel
+    runs-on: windows-2025
     timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -228,128 +67,37 @@ jobs:
           maturin build --release --locked --interpreter python --out "$RUNNER_TEMP/wheel"
       - name: Smoke the native wheel in a clean environment
         run: |
-          uv venv --python "$pythonLocation/bin/python" "$RUNNER_TEMP/smoke"
-          # With the engine of the duckdb_arrow route, whose exec cells ci.yml's comparison runs.
-          for wheel in "$RUNNER_TEMP"/wheel/*.whl; do uv pip install --python "$RUNNER_TEMP/smoke/bin/python" "$wheel[execute-duckdb]"; done
-          # Native, and its identity the build's: the marker's digest (R-W9-52).
-          "$RUNNER_TEMP/smoke/bin/python" -I -c "import pathlib; from pietto import _dispatch; from pietto._project.project_compiled_loading import semantic_build_identity; assert _dispatch.implementation() == 'native'; marker = pathlib.Path(_dispatch._native()[0].__file__).with_name('_native.marker'); assert semantic_build_identity() == marker.read_text(encoding='ascii')"
-          "$RUNNER_TEMP/smoke/bin/pietto" emit-sql --dialect postgres examples/queries/active_user_emails.pietto
-      - name: Upload the native wheel for the native 3.13 jobs
+          uv venv --python python "$RUNNER_TEMP/smoke"
+          # uv takes the environment's directory (an interpreter path would need .exe).
+          for wheel in "$RUNNER_TEMP"/wheel/*.whl; do uv pip install --python "$RUNNER_TEMP/smoke" "$wheel"; done
+          # The extension, and its identity the build's: the marker's digest (R-W9-52).
+          "$RUNNER_TEMP/smoke/Scripts/python" -I -c "import pathlib; from pietto import _native; marker = pathlib.Path(_native.__file__).with_name('_native.marker'); assert _native.code_identity() == marker.read_text(encoding='ascii')"
+          "$RUNNER_TEMP/smoke/Scripts/pietto" emit-sql --dialect postgres examples/queries/active_user_emails.pietto
+      - name: Upload the native wheel for the Windows jobs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}-linux-x86_64
+          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}-windows-x86_64
           path: ${{ runner.temp }}/wheel/*.whl
           if-no-files-found: error
           overwrite: false
           include-hidden-files: false
           retention-days: 1
 
-  native_runtime_thirteen:
-    name: Native 3.13 / ${{ matrix.partition }}
-    needs: native_wheel_linux
+  windows_thirteen:
+    name: Windows 3.13 / ${{ matrix.shard }}
+    needs: windows_wheel
     strategy:
       fail-fast: false
       matrix:
-        partition:
-          - shared-acquisition
-          - process-portability
-          - general-runtime-1
-          - general-runtime-2
-          - general-runtime-3
-          - general-runtime-4
-          - general-runtime-5
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13.15"
-      - name: Set up Java
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: "21"
-          overwrite-settings: false
-          verify-signature: true
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: "0.11.19"
-          enable-cache: false
-          prune-cache: true
-      - name: Configure isolated interpreter environment
-        run: |
-          echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"
-          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
-          echo "UV_PYTHON=$pythonLocation/bin/python" >> "$GITHUB_ENV"
-      - name: Install locked environment
-        run: uv sync --locked
-      - name: Download the native wheel
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}-linux-x86_64
-          path: ${{ runner.temp }}/wheel
-          digest-mismatch: error
-      - name: Install the native wheel over the locked environment
-        run: |
-          uv pip install --python "$RUNNER_TEMP/pietto-venv/bin/python" --no-deps --reinstall "$RUNNER_TEMP"/wheel/*.whl
-          echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
-      - name: Run complete selected runtime partition
-        run: |
-          uv run python scripts/ci_validation.py run --python 3.13-native --partition ${{ matrix.partition }} \
-            --report "$RUNNER_TEMP/coverage-reports/ci-coverage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native-${{ matrix.partition }}.json" \
-            --health "$RUNNER_TEMP/health-reports/ci-health-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native-${{ matrix.partition }}.json"
-      - name: Upload exact coverage report
-        if: always()
-        id: coverage
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ci-coverage-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-${{ matrix.partition }}.json
-          path: ${{ runner.temp }}/coverage-reports/ci-coverage-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-${{ matrix.partition }}.json
-          archive: false
-          if-no-files-found: error
-          overwrite: false
-          include-hidden-files: false
-          retention-days: 1
-      - name: Verify raw coverage artifact identity
-        if: always()
-        env:
-          ARTIFACT_ID: ${{ steps.coverage.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ steps.coverage.outputs.artifact-digest }}
-        run: |
-          uv run python scripts/ci_validation.py artifact --python 3.13-native \
-            --report "$RUNNER_TEMP/coverage-reports/ci-coverage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native-${{ matrix.partition }}.json" \
-            --artifact-id "$ARTIFACT_ID" --artifact-digest "$ARTIFACT_DIGEST"
-      - name: Upload exact partition health
-        if: always()
-        id: health
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ci-health-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-${{ matrix.partition }}.json
-          path: ${{ runner.temp }}/health-reports/ci-health-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-${{ matrix.partition }}.json
-          archive: false
-          if-no-files-found: error
-          overwrite: false
-          include-hidden-files: false
-          retention-days: 30
-      - name: Verify raw partition health identity
-        if: always()
-        env:
-          ARTIFACT_ID: ${{ steps.health.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ steps.health.outputs.artifact-digest }}
-        run: |
-          uv run python scripts/ci_validation.py artifact --python 3.13-native \
-            --report "$RUNNER_TEMP/health-reports/ci-health-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native-${{ matrix.partition }}.json" --evidence-dir "$RUNNER_TEMP/coverage-reports" \
-            --artifact-id "$ARTIFACT_ID" --artifact-digest "$ARTIFACT_DIGEST"
-
-  native_package_thirteen:
-    name: Native 3.13 / package
-    needs: native_wheel_linux
-    runs-on: ubuntu-latest
+        shard:
+          - sql-a-f-and-areas
+          - sql-g-and-semantic
+          - sql-h-z
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -369,116 +117,52 @@ jobs:
         run: |
           echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"
           echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
-          echo "UV_PYTHON=$pythonLocation/bin/python" >> "$GITHUB_ENV"
-      - name: Install locked environment
-        run: uv sync --locked
+          echo "UV_PYTHON=$pythonLocation/python.exe" >> "$GITHUB_ENV"
       - name: Download the native wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}-linux-x86_64
+          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}-windows-x86_64
           path: ${{ runner.temp }}/wheel
           digest-mismatch: error
-      - name: Install the native wheel over the locked environment
+      - name: Install the locked environment and the native wheel
+        # Never the project itself: its build back end, maturin, would compile rust/ here.
         run: |
-          uv pip install --python "$RUNNER_TEMP/pietto-venv/bin/python" --no-deps --reinstall "$RUNNER_TEMP"/wheel/*.whl
+          uv sync --locked --no-install-project
+          uv pip install --python "$UV_PROJECT_ENVIRONMENT" --no-deps "$RUNNER_TEMP"/wheel/*.whl
           echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
-      - name: Collect independent full node inventory
-        run: |
-          uv run python scripts/ci_validation.py collect --python 3.13-native \
-            --report "$RUNNER_TEMP/coverage-reports/ci-coverage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native-collection.json"
-      - name: Upload exact coverage report
-        if: always()
-        id: coverage
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ci-coverage-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-collection.json
-          path: ${{ runner.temp }}/coverage-reports/ci-coverage-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-collection.json
-          archive: false
-          if-no-files-found: error
-          overwrite: false
-          include-hidden-files: false
-          retention-days: 1
-      - name: Verify raw coverage artifact identity
-        if: always()
+      - name: Run one shard of the platform-neutral test areas
         env:
-          ARTIFACT_ID: ${{ steps.coverage.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ steps.coverage.outputs.artifact-digest }}
+          SHARD: ${{ matrix.shard }}
         run: |
-          uv run python scripts/ci_validation.py artifact --python 3.13-native \
-            --report "$RUNNER_TEMP/coverage-reports/ci-coverage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native-collection.json" \
-            --artifact-id "$ARTIFACT_ID" --artifact-digest "$ARTIFACT_DIGEST"
+          case "$SHARD" in
+            sql-a-f-and-areas) set -- tests/test_sql_[a-f]*.py \
+              tests/test_{parser,ir,plan,project,cli,results}_*.py \
+              tests/test_execution_api_sqlite_file.py ;;
+            sql-g-and-semantic) set -- tests/test_sql_g*.py tests/test_semantic_*.py ;;
+            sql-h-z) set -- tests/test_sql_[!a-g]*.py ;;
+            *) exit 1 ;;
+          esac
+          # Tests, not files, are dealt: one SQL file holds a third of the time.
+          uv run pytest -n 4 --dist=worksteal -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" "$@"
       - name: Smoke test installed package
-        run: |
-          uv run python scripts/package_smoke.py --native-wheel "$RUNNER_TEMP"/wheel/*.whl \
-            --dist-dir "$RUNNER_TEMP/result-dist" \
-            --extra-env "$RUNNER_TEMP/arrow-ready" \
-            --extra-env "interop-pandas=$RUNNER_TEMP/interop-pandas" \
-            --extra-env "interop-polars=$RUNNER_TEMP/interop-polars" \
-            --extra-env "interop-numpy=$RUNNER_TEMP/interop-numpy" \
-            --extra-env "interop-scipy=$RUNNER_TEMP/interop-scipy" \
-            --extra-env "interop-matplotlib=$RUNNER_TEMP/interop-matplotlib"
-      - name: Run real isolated interop consumers
-        run: |
-          "$RUNNER_TEMP/arrow-ready/bin/python" -I tests/_pietto_results_interop.py --cell arrow --report "$RUNNER_TEMP/interop-reports/interop-arrow-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native.json"
-          for cell in pandas polars numpy scipy matplotlib; do
-            "$RUNNER_TEMP/interop-$cell/bin/python" -I tests/_pietto_results_interop.py --cell "$cell" --report "$RUNNER_TEMP/interop-reports/interop-$cell-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native.json"
-          done
-      - name: Run real isolated Arrow readiness consumer
-        run: |
-          "$RUNNER_TEMP/arrow-ready/bin/python" -I tests/_pietto_results_arrow_compatibility.py --report "$RUNNER_TEMP/arrow-reports/arrow-readiness-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native.json"
-          uv run python scripts/ci_validation.py check-arrow --python 3.13-native --report "$RUNNER_TEMP/arrow-reports/arrow-readiness-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native.json"
-      - name: Upload exact Arrow readiness
-        if: always()
-        id: readiness
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: arrow-readiness-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native.json
-          path: ${{ runner.temp }}/arrow-reports/arrow-readiness-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native.json
-          archive: false
-          if-no-files-found: error
-          overwrite: false
-          include-hidden-files: false
-          retention-days: 1
-      - name: Verify raw Arrow readiness identity
-        if: always()
-        env:
-          ARTIFACT_ID: ${{ steps.readiness.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ steps.readiness.outputs.artifact-digest }}
-        run: |
-          uv run python scripts/ci_validation.py artifact --python 3.13-native \
-            --report "$RUNNER_TEMP/arrow-reports/arrow-readiness-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native.json" \
-            --artifact-id "$ARTIFACT_ID" --artifact-digest "$ARTIFACT_DIGEST"
-      - name: Run installed result product consumer
-        run: |
-          "$RUNNER_TEMP/arrow-ready/bin/python" -I tests/_pietto_results_product.py --repository "$GITHUB_WORKSPACE" --report "$RUNNER_TEMP/product-reports/result-product-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native.json"
-          uv run python scripts/ci_validation.py check-product --python 3.13-native --report "$RUNNER_TEMP/product-reports/result-product-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native.json"
-      - name: Upload exact installed result product evidence
-        if: always()
-        id: product
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: result-product-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native.json
-          path: ${{ runner.temp }}/product-reports/result-product-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native.json
-          archive: false
-          if-no-files-found: error
-          overwrite: false
-          include-hidden-files: false
-          retention-days: 1
-      - name: Verify raw installed result product identity
-        if: always()
-        env:
-          ARTIFACT_ID: ${{ steps.product.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ steps.product.outputs.artifact-digest }}
-        run: |
-          uv run python scripts/ci_validation.py artifact --python 3.13-native \
-            --report "$RUNNER_TEMP/product-reports/result-product-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native.json" \
-            --artifact-id "$ARTIFACT_ID" --artifact-digest "$ARTIFACT_DIGEST"
+        if: matrix.shard == 'sql-g-and-semantic'
+        run: uv run python scripts/package_smoke.py --native-wheel "$RUNNER_TEMP"/wheel/*.whl
 
-  native_thirteen:
-    name: Native 3.13
-    needs: [native_package_thirteen, native_runtime_thirteen]
-    if: always()
-    runs-on: ubuntu-latest
+  windows_fourteen:
+    name: Windows 3.14 / ${{ matrix.shard }}
+    needs: windows_wheel
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - sql-a-f-and-areas
+          - sql-g-and-semantic
+          - sql-h-z
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -487,7 +171,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13.15"
+          python-version: "3.14.10"
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -498,157 +182,33 @@ jobs:
         run: |
           echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"
           echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
-          echo "UV_PYTHON=$pythonLocation/bin/python" >> "$GITHUB_ENV"
-      - name: Install locked environment
-        run: uv sync --locked
-      - name: Download collection coverage report
+          echo "UV_PYTHON=$pythonLocation/python.exe" >> "$GITHUB_ENV"
+      - name: Download the native wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ci-coverage-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-collection.json
-          path: ${{ runner.temp }}/coverage-reports
-          skip-decompress: true
+          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}-windows-x86_64
+          path: ${{ runner.temp }}/wheel
           digest-mismatch: error
-      - name: Download shared-acquisition coverage report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-coverage-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-shared-acquisition.json
-          path: ${{ runner.temp }}/coverage-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download process-portability coverage report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-coverage-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-process-portability.json
-          path: ${{ runner.temp }}/coverage-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download general-runtime-1 coverage report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-coverage-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-general-runtime-1.json
-          path: ${{ runner.temp }}/coverage-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download general-runtime-2 coverage report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-coverage-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-general-runtime-2.json
-          path: ${{ runner.temp }}/coverage-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download general-runtime-3 coverage report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-coverage-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-general-runtime-3.json
-          path: ${{ runner.temp }}/coverage-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download general-runtime-4 coverage report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-coverage-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-general-runtime-4.json
-          path: ${{ runner.temp }}/coverage-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download general-runtime-5 coverage report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-coverage-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-general-runtime-5.json
-          path: ${{ runner.temp }}/coverage-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download shared-acquisition health report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-health-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-shared-acquisition.json
-          path: ${{ runner.temp }}/health-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download process-portability health report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-health-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-process-portability.json
-          path: ${{ runner.temp }}/health-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download general-runtime-1 health report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-health-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-general-runtime-1.json
-          path: ${{ runner.temp }}/health-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download general-runtime-2 health report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-health-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-general-runtime-2.json
-          path: ${{ runner.temp }}/health-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download general-runtime-3 health report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-health-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-general-runtime-3.json
-          path: ${{ runner.temp }}/health-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download general-runtime-4 health report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-health-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-general-runtime-4.json
-          path: ${{ runner.temp }}/health-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download general-runtime-5 health report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ci-health-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-general-runtime-5.json
-          path: ${{ runner.temp }}/health-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download required Arrow readiness
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: arrow-readiness-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native.json
-          path: ${{ runner.temp }}/arrow-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Download required installed result product evidence
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: result-product-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native.json
-          path: ${{ runner.temp }}/product-reports
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Require successful jobs and reconcile complete coverage
-        env:
-          CHECKS_STATUS: ${{ needs.native_package_thirteen.result }}
-          RUNTIME_STATUS: ${{ needs.native_runtime_thirteen.result }}
+      - name: Install the locked environment and the native wheel
+        # Never the project itself: its build back end, maturin, would compile rust/ here.
         run: |
-          uv run python scripts/ci_validation.py verify --python 3.13-native \
-            --evidence-dir "$RUNNER_TEMP/coverage-reports" \
-            --health-dir "$RUNNER_TEMP/health-reports" --readiness "$RUNNER_TEMP/arrow-reports/arrow-readiness-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native.json" \
-            --product "$RUNNER_TEMP/product-reports/result-product-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native.json" \
-            --summary "$RUNNER_TEMP/completion/ci-health-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native-summary.json" \
-            --checks-status "$CHECKS_STATUS" --runtime-status "$RUNTIME_STATUS"
-      - name: Upload complete runtime health
-        if: always()
-        id: completion
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ci-health-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-summary.json
-          path: ${{ runner.temp }}/completion/ci-health-${{ github.run_id }}-${{ github.run_attempt }}-3.13-native-summary.json
-          archive: false
-          if-no-files-found: error
-          overwrite: false
-          include-hidden-files: false
-          retention-days: 30
-      - name: Verify raw runtime health identity
-        if: always()
+          uv sync --locked --no-install-project
+          uv pip install --python "$UV_PROJECT_ENVIRONMENT" --no-deps "$RUNNER_TEMP"/wheel/*.whl
+          echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
+      - name: Run one shard of the platform-neutral test areas
         env:
-          ARTIFACT_ID: ${{ steps.completion.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ steps.completion.outputs.artifact-digest }}
+          SHARD: ${{ matrix.shard }}
         run: |
-          uv run python scripts/ci_validation.py artifact --python 3.13-native \
-            --report "$RUNNER_TEMP/completion/ci-health-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-3.13-native-summary.json" \
-            --artifact-id "$ARTIFACT_ID" --artifact-digest "$ARTIFACT_DIGEST"
+          case "$SHARD" in
+            sql-a-f-and-areas) set -- tests/test_sql_[a-f]*.py \
+              tests/test_{parser,ir,plan,project,cli,results}_*.py \
+              tests/test_execution_api_sqlite_file.py ;;
+            sql-g-and-semantic) set -- tests/test_sql_g*.py tests/test_semantic_*.py ;;
+            sql-h-z) set -- tests/test_sql_[!a-g]*.py ;;
+            *) exit 1 ;;
+          esac
+          # Tests, not files, are dealt: one SQL file holds a third of the time.
+          uv run pytest -n 4 --dist=worksteal -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" "$@"
+      - name: Smoke test installed package
+        if: matrix.shard == 'sql-g-and-semantic'
+        run: uv run python scripts/package_smoke.py --native-wheel "$RUNNER_TEMP"/wheel/*.whl

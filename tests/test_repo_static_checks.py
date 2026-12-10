@@ -32,7 +32,7 @@ def test_pyright_gate_targets_handwritten_production_source() -> None:
         "extraPaths": ["src"],
         "venvPath": ".",
         "venv": ".venv",
-        "pythonVersion": "3.12",
+        "pythonVersion": "3.13",
         "typeCheckingMode": "standard",
     }
     assert "tests" not in config["include"]

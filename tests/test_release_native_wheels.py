@@ -40,6 +40,22 @@ def _load(name: str) -> Any:
 check_wheel = _load("check_wheel")
 install_matrix = _load("install_matrix")
 EXTENSION = b"\x7fELF built under /src and /cargo"
+# A native-wheel section as THIRD_PARTY_NOTICES.md carries it: one named text and
+# each platform's C++ runtime row.
+NOTICES = (
+    "# Third-party notices\n\n## Native wheels\n\n"
+    "| Component | Licence |\n|---|---|\n| Rust crates | `LICENSES/Rust-crates.txt` |\n"
+    "| libstdc++ | GPL-3.0-or-later WITH GCC-exception-3.1 |\n"
+    "| libc++ | Apache-2.0 WITH LLVM-exception |\n"
+    "| The static MSVC runtime | Visual Studio's distributable code |\n\n## Sources\n"
+).encode()
+LICENSES = (
+    "LICENSE",
+    "LICENSES/SOURCES.md",
+    "LICENSES/Rust-crates.txt",
+    *check_wheel.ALWAYS[3:],
+    *(text for _, texts in check_wheel.CXX_RUNTIME.values() for text in texts),
+)
 
 
 def _wheel(
@@ -48,18 +64,21 @@ def _wheel(
     *,
     tag: str | None = None,
     purelib: str = "false",
-    floor: str = ">=3.12",
+    floor: str = ">=3.13",
     extra: dict[str, bytes] | None = None,
     drop: tuple[str, ...] = (),
     record: dict[str, str] | None = None,
 ) -> Path:
     plat, suffix = check_wheel.TAGS[platform]
-    tag = tag or f"cp312-abi3-{plat}"
+    tag = tag or f"cp313-abi3-{plat}"
     info = "pietto-0.2.3.dist-info"
     files = {
         "pietto/__init__.py": b"",
         f"pietto/_native.{suffix}": EXTENSION,
         "pietto/_native.marker": b"0" * 64,
+        "pietto/_native.pyi": b"",
+        f"{info}/licenses/THIRD_PARTY_NOTICES.md": NOTICES,
+        **{f"{info}/licenses/{name}": b"text" for name in LICENSES},
         f"{info}/WHEEL": (
             f"Wheel-Version: 1.0\nRoot-Is-Purelib: {purelib}\nTag: {tag}\n"
         ).encode(),
@@ -101,12 +120,12 @@ def test_a_wheel_of_the_release_shape_passes(tmp_path: Path, platform: str) -> N
     ("options", "platform", "forbidden", "problems"),
     [
         pytest.param(
-            {"tag": "cp312-abi3-manylinux_2_39_x86_64"},
+            {"tag": "cp313-abi3-manylinux_2_39_x86_64"},
             "linux-x86_64",
             [],
             (
-                "file name pietto-0.2.3-cp312-abi3-manylinux_2_39_x86_64.whl does not end",
-                "WHEEL Tag ['cp312-abi3-manylinux_2_39_x86_64'] purelib false",
+                "file name pietto-0.2.3-cp313-abi3-manylinux_2_39_x86_64.whl does not end",
+                "WHEEL Tag ['cp313-abi3-manylinux_2_39_x86_64'] purelib false",
             ),
             id="a runner-native tag",
         ),
@@ -114,21 +133,31 @@ def test_a_wheel_of_the_release_shape_passes(tmp_path: Path, platform: str) -> N
             {"purelib": "true"},
             "linux-x86_64",
             [],
-            ("WHEEL Tag ['cp312-abi3-manylinux_2_28_x86_64'] purelib true",),
+            ("WHEEL Tag ['cp313-abi3-manylinux_2_28_x86_64'] purelib true",),
             id="purelib",
         ),
         pytest.param(
-            {"floor": ">=3.13"},
+            {"floor": ">=3.12"},
             "macos-arm64",
             [],
-            ("Requires-Python '>=3.13' is not the abi3 floor >=3.12",),
+            ("Requires-Python '>=3.12' is not the abi3 floor >=3.13",),
             id="another floor",
+        ),
+        pytest.param(
+            {"tag": "cp312-abi3-manylinux_2_28_x86_64"},
+            "linux-x86_64",
+            [],
+            (
+                "file name pietto-0.2.3-cp312-abi3-manylinux_2_28_x86_64.whl does not end",
+                "WHEEL Tag ['cp312-abi3-manylinux_2_28_x86_64'] purelib false",
+            ),
+            id="0.2.x's abi3 floor",
         ),
         pytest.param(
             {"drop": ("pietto/_native.marker",)},
             "windows-x86_64",
             [],
-            ("native files ['pietto/_native.pyd']",),
+            ("native files ['pietto/_native.pyd', 'pietto/_native.pyi']",),
             id="no implementation marker",
         ),
         pytest.param(
@@ -137,6 +166,20 @@ def test_a_wheel_of_the_release_shape_passes(tmp_path: Path, platform: str) -> N
             [],
             ("native files ['pietto/_native.abi3.so', 'pietto/_native.cpython-313",),
             id="a second extension",
+        ),
+        pytest.param(
+            {"drop": ("pietto-0.2.3.dist-info/licenses/LICENSES/Rust-crates.txt",)},
+            "linux-x86_64",
+            [],
+            ("licenses: missing LICENSES/Rust-crates.txt",),
+            id="a text the notices name",
+        ),
+        pytest.param(
+            {"drop": ("pietto-0.2.3.dist-info/licenses/LICENSES/LLVM-exception.txt",)},
+            "macos-arm64",
+            [],
+            ("licenses: missing LICENSES/LLVM-exception.txt",),
+            id="the platform's C++ runtime text",
         ),
         pytest.param(
             {"record": {"pietto/__init__.py": "sha256=AAAA"}},
@@ -175,10 +218,12 @@ def test_each_departure_from_the_release_shape_is_named(
     assert all(f.startswith(p) for f, p in zip(found, problems)), found
 
 
-def _facts(tags: list[str], implementation: str, *, free: bool = False) -> str:
+def _facts(
+    tags: list[str], implementation: str, *, free: bool = False, python: str = "3.14.10"
+) -> str:
     return json.dumps(
         {
-            "python": "3.14.10",
+            "python": python,
             "gil_disabled": free,
             "version": "0.2.3",
             "tags": tags,
@@ -211,7 +256,7 @@ def installed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     return state
 
 
-ABI3 = "cp312-abi3-manylinux_2_28_x86_64"
+ABI3 = "cp313-abi3-manylinux_2_28_x86_64"
 
 
 @pytest.mark.parametrize(
@@ -224,13 +269,23 @@ ABI3 = "cp312-abi3-manylinux_2_28_x86_64"
             id="free-threaded: the pure wheel",
         ),
         pytest.param(
+            _facts(["py3-none-any"], "python", python="3.12.10"),
+            None,
+            id="3.12, below the floor: the pure wheel",
+        ),
+        pytest.param(
+            _facts([ABI3], "native", python="3.12.10"),
+            "3.14 pip: installed ['cp313-abi3-manylinux_2_28_x86_64'], wanted ['py3-none-any']",
+            id="3.12: abi3",
+        ),
+        pytest.param(
             _facts(["py3-none-any"], "python"),
-            "3.14 pip: installed ['py3-none-any'], wanted ['cp312-abi3-manylinux_2_28_x86_64']",
+            "3.14 pip: installed ['py3-none-any'], wanted ['cp313-abi3-manylinux_2_28_x86_64']",
             id="GIL: the pure wheel (an empty release set)",
         ),
         pytest.param(
-            _facts(["cp312-abi3-manylinux_2_28_aarch64"], "native"),
-            "3.14 pip: installed ['cp312-abi3-manylinux_2_28_aarch64'], wanted",
+            _facts(["cp313-abi3-manylinux_2_28_aarch64"], "native"),
+            "3.14 pip: installed ['cp313-abi3-manylinux_2_28_aarch64'], wanted",
             id="GIL: another platform's wheel",
         ),
         pytest.param(
@@ -240,7 +295,7 @@ ABI3 = "cp312-abi3-manylinux_2_28_x86_64"
         ),
         pytest.param(
             _facts([ABI3], "native", free=True),
-            "3.14 pip: installed ['cp312-abi3-manylinux_2_28_x86_64'], wanted ['py3-none-any']",
+            "3.14 pip: installed ['cp313-abi3-manylinux_2_28_x86_64'], wanted ['py3-none-any']",
             id="free-threaded: abi3",
         ),
     ],

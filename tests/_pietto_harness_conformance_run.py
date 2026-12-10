@@ -365,12 +365,13 @@ class Incomparable(Exception):
 
 def probe(python: str) -> tuple[tuple[str, str], bool]:
     """``python``'s interpreter and platform, named as the pack's anchor names them, and whether
-    its install has the execute-duckdb extra's modules, which the exec cells need."""
+    its install has the execute-duckdb extra's PyArrow, which the exec cells need (the engine is
+    compiled in)."""
 
     code = (
         "import json, platform, sys, sysconfig; from importlib.util import find_spec;"
         " print(json.dumps([sys.implementation.name + '-' + platform.python_version(),"
-        " sysconfig.get_platform(), all(map(find_spec, ('pyarrow', 'duckdb')))]))"
+        " sysconfig.get_platform(), find_spec('pyarrow') is not None]))"
     )
     interpreter, where, extras = json.loads(
         subprocess.run(
@@ -402,7 +403,7 @@ def compare_cells(
     if not extras and any(corpus.argv(i)[0] == "exec" for i in ids):
         # Without them every exec cell fails: a difference that says nothing of the build.
         raise CorpusError(
-            f"exec cells need pyarrow and duckdb (the execute-duckdb extra) in {python}'s install"
+            f"exec cells need pyarrow (the execute-duckdb extra) in {python}'s install"
         )
     anchor = corpus.manifest["anchor"]
     if against is None and runtime != (anchor["interpreter"], anchor["platform"]):

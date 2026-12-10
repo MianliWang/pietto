@@ -640,13 +640,13 @@ The session opens when the handle is first entered. Each attempt has its own
 `:memory:` DuckDB database and connection; nothing is pooled, cached or
 reused. Every failure from here on is an `AttemptFailed` (AD79.01).
 
-1. **Driver identity.** The installed `duckdb` distribution is `2.0.1` and
-   owns the files of the imported `duckdb` and `_duckdb` modules, by the rule
-   of the other routes' drivers; otherwise `PIE-R2001`
-   `EXECUTION_DEPENDENCY_MISSING` or `PIE-R2002` `EXECUTION_DRIVER_VERSION`.
-   The engine's `pragma_version()` row reports version `v2.0.1` and source
-   id `8d78114e90`; otherwise `PIE-R2002` `DUCKDB_DRIVER_PROFILE`
-   (accepted by the owner).
+1. **Driver identity.** The engine is built into the wheel: no `duckdb`
+   distribution or module is checked or imported (`0.2.3` required the
+   installed `duckdb` `2.0.1` to own the files of the imported `duckdb` and
+   `_duckdb` modules, otherwise `PIE-R2001` `EXECUTION_DEPENDENCY_MISSING` or
+   `PIE-R2002` `EXECUTION_DRIVER_VERSION`). The engine's `pragma_version()`
+   row reports version `v2.0.1` and source id `8d78114e90`; otherwise
+   `PIE-R2002` `DUCKDB_DRIVER_PROFILE` (accepted by the owner).
 2. **Settings.** The route sets each value below with `SET`, in table order,
    on a fresh connection, then reads every row of both read-back lists from
    `duckdb_settings()` before the first statement. A `SET` that fails or a
@@ -819,7 +819,8 @@ The lead stated AD79.01 to the owner as inform on 2026-11-11.
 | A DuckDB error while the session is set up or the capture registered | `PIE-R2006` `DUCKDB_SESSION_CONTEXT` (accepted by the owner) |
 | Returned types, labels, nullability or values do not match the compiled result | `PIE-R3005` `DUCKDB_RESULT_CHECK` |
 
-`phase` is `driver` for the distribution check of step 1, `session` for the
+`phase` is `driver` for step 1 (a build without the engine is `PIE-R2001`
+`EXECUTION_DEPENDENCY_MISSING`), `session` for the
 engine profile, step 2 and the registration, `query` for step 3 and each
 batch read, `result` for the check of step 4, `delivery` for the charge of a
 batch to the limits, `finalization` for the end after the last batch, and

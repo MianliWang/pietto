@@ -873,8 +873,8 @@ def consumer_cases(python, work, *, path=()):
     """The installed-consumer laws that need no database: imports and an
     unopened execute load nothing and connect nowhere; request refusals;
     refused environment before the driver (and before PyArrow can open the
-    key log); a shadowing psycopg copy; a psycopg_c copy that calls itself
-    binary, never imported (no psycopg module is imported: RG-D-L3N2-2; the
+    key log); a shadowing psycopg copy and a psycopg_c copy that calls itself
+    binary, neither imported nor receiving the connection (RG-D-L3N2-2; the
     worker records whether PyArrow is findable); the pietto label, the export
     records and a load under a stray dist-info in the working directory; query
     bundles, their records and refusals and explicit values; a code change

@@ -327,8 +327,6 @@ def test_spec_and_installed_cli_smoke_own_the_exact_slice14_surface() -> None:
         assert required in spec
     smoke = (REPO_ROOT / "scripts/package_smoke.py").read_text(encoding="utf-8")
     for required in (
-        'f"{prefix}/_project_explain/text.py"',
-        "import pietto._project_explain.text",
         '"installed CLI project explain text"',
         '"installed CLI project explain JSON v1"',
         '"pietto.project-explain.v1"',

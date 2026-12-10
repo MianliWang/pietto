@@ -25,7 +25,7 @@ chmod +x /tmp/rustup-init
 /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.100.0
 export PATH="$HOME/.cargo/bin:$PATH"
 
-py=/opt/python/cp312-cp312/bin/python  # the abi3 floor; maturin only reads its tag
+py=/opt/python/cp313-cp313/bin/python  # the abi3 floor; maturin only reads its tag
 "$py" -m pip install --quiet --require-hashes --no-deps --only-binary :all: \
     -r /io/ci/maturin-requirements.txt
 

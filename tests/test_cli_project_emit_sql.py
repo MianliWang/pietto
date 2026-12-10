@@ -33,10 +33,8 @@ from pietto import cli
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ("postgres", "mysql")
 # Where batch directory output is published: Linux by descriptor, Windows by
-# path from CPython 3.12.4 (owner-only os.mkdir).
-BATCH_PUBLICATION = sys.platform == "linux" or (
-    sys.platform == "win32" and sys.version_info >= (3, 12, 4)
-)
+# path (owner-only os.mkdir, CPython 3.12.4 and later).
+BATCH_PUBLICATION = sys.platform in ("linux", "win32")
 SENTINEL = "SECRET_SENTINEL_9f3a"
 # WHERE conditions past PostgreSQL's realization depth (326 expression
 # levels) and within the analysis' (450).

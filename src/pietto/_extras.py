@@ -131,27 +131,23 @@ def pyarrow():
     )
 
 
-# The pinned driver closure of `pietto[execute-postgres-adbc]`. The manager's
-# own stream reader keeps a server error raised while a result is read as the
-# driver's error with its SQLSTATE; PyArrow's reader alone reports an Arrow error.
+# The pins the ADBC route checks: the driver distribution, whose library the
+# extension loads (its package is found and never imported: it would import
+# adbc-driver-manager, whose part pietto-adbc plays), and PyArrow.
 ADBC_DRIVERS = (
-    ("adbc-driver-postgresql", "1.13.0", "adbc_driver_postgresql"),
-    ("adbc-driver-manager", "1.13.0", "adbc_driver_manager"),
+    ("adbc-driver-postgresql", "1.13.0", None),
     ("pyarrow", "26.0.1", "pyarrow"),
-    ("adbc-driver-manager", "1.13.0", "adbc_driver_manager._reader"),
 )
+ADBC_ORIGINS = (("adbc-driver-postgresql", "1.13.0", "adbc_driver_postgresql"),)
 
 
 def adbc_drivers():
-    """The pinned driver, manager and Arrow modules, the manager's result stream
-    reader and the driver's own library."""
-    driver, manager, pa, streams = pinned_modules(
-        ADBC_DRIVERS, "POSTGRES_ADBC_DRIVER_PROFILE"
+    """The pinned Arrow module and the driver's own library."""
+    (pa,) = pinned_modules(
+        ADBC_DRIVERS, "POSTGRES_ADBC_DRIVER_PROFILE", required_origins=ADBC_ORIGINS
     )
-    filename = driver.__file__
-    if type(filename) is not str:
-        raise ExecutionError("POSTGRES_ADBC_DRIVER_LIBRARY")
+    filename = importlib.util.find_spec(ADBC_ORIGINS[0][2]).origin
     library = Path(filename).resolve().parent / "libadbc_driver_postgresql.so"
     if not library.is_file() or library.resolve().parent != library.parent:
         raise ExecutionError("POSTGRES_ADBC_DRIVER_LIBRARY")
-    return manager, pa, streams.AdbcRecordBatchReader, library
+    return pa, library

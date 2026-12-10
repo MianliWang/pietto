@@ -3,6 +3,6 @@
     "extraPaths": ["src"],
     "venvPath": ".",
     "venv": ".venv",
-    "pythonVersion": "3.12",
+    "pythonVersion": "3.13",
     "typeCheckingMode": "standard",
 }

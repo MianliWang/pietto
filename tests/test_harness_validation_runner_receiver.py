@@ -102,8 +102,8 @@ def _collection(repo: Path) -> dict[str, object]:
             "sha256": "a" * 64,
             "requirements_sha256": "b" * 64,
         },
-        "domain": [[3, 12], [3, 13]],
-        "requirements": {"indices": [0, 1, 2, 3, 0, 0, 0, 0]},
+        "domain": [[3, 13]],
+        "requirements": {"indices": [0, 2, 2, 1, 0, 0, 0, 0]},
     }
 
 
@@ -123,8 +123,7 @@ def _bind_collection(monkeypatch, collection: dict[str, Any]) -> None:
         assert indices == collection["requirements"]["indices"]
         return {
             "shared-acquisition": [NODES[0]],
-            "process-portability": [NODES[1], NODES[2]],
-            "general-runtime-1": [NODES[3]],
+            "general-runtime-1": [NODES[1], NODES[2], NODES[3]],
             "general-runtime-2": [NODES[4]],
             "general-runtime-3": [NODES[5]],
             "general-runtime-4": [NODES[6]],
@@ -185,7 +184,7 @@ def _report(
         "nodes": nodes,
         "policy": manifest["policy"],
         "inputs": manifest["inputs"],
-        "domain": [[3, 12], [3, 13]],
+        "domain": [[3, 13]],
         "requirements": {
             "table": ci_validation.workloads.table(ci_validation.POLICY),
             "indices": indices,
@@ -390,17 +389,10 @@ def test_full_collection_derives_remote_subset_and_rejects_false_closure(
         )
 
     omitted = json.loads(json.dumps(reports))
-    omitted["process-portability"]["nodes"] = []
+    omitted["shared-acquisition"]["nodes"] = []
     with pytest.raises(ValueError, match="incomplete"):
         runner.verify_received(
             manifest, proof, static, omitted, source, inventory, collection
-        )
-
-    duplicate = json.loads(json.dumps(reports))
-    duplicate["process-portability"]["nodes"] = duplicate["shared-acquisition"]["nodes"]
-    with pytest.raises(ValueError, match="incomplete"):
-        runner.verify_received(
-            manifest, proof, static, duplicate, source, inventory, collection
         )
 
     foreign_collection = json.loads(json.dumps(collection))
@@ -559,14 +551,15 @@ def _natural_ci_job_names() -> tuple[str, ...]:
                 *{
                     f"{job} {python}"
                     for job in ("Compiler", "Package", "Python")
-                    for python in ("3.12", "3.13", "3.14")
+                    for python in ("3.13", "3.14")
                 },
                 *{
                     f"Runtime {python} / {partition}"
-                    for python in ("3.12", "3.13", "3.14")
+                    for python in ("3.13", "3.14")
                     for partition in ci_validation.PARTITIONS
                 },
                 "Native / Rust checks",
+                "Native / A/B linux-x86_64",
                 *{
                     f"Native / {job} {platform}"
                     for job in ("wheel", "tests")
@@ -600,7 +593,7 @@ def test_acceptance_uses_only_explicit_core_and_requires_bootstrap(
     requirements = _acceptance_requirements(manifest, collection, (NODES[4],))
     plan = runner.acceptance_plan(manifest, collection, requirements)
     remote = [row["nodes"] for row in plan["remote"]]
-    assert remote == [[], [], [], [NODES[4]], [], [], []]
+    assert remote == [[], [], [NODES[4]], [], [], []]
     assert sum(len(row["nodes"]) for row in plan["local"]) == len(NODES) - 1
     assert (
         runner.verify_acceptance_plan(plan, manifest, collection, requirements) == plan
@@ -826,8 +819,8 @@ def test_bootstrap_refuses_a_candidate_that_changes_adopted_rule_bytes(
 # Each tiny test file stands for the node of the same index in NODES; the
 # markers resolve to the indices `_collection` declares.
 _CAPTURED_MARKERS = {
-    1: '@pytest.mark.ci_workload("process-portability", family="emission")\n',
-    2: '@pytest.mark.ci_workload("process-portability", family="plan")\n',
+    1: '@pytest.mark.ci_workload("shared-acquisition", family="conformance")\n',
+    2: '@pytest.mark.ci_workload("shared-acquisition", family="conformance")\n',
     3: (
         '@pytest.mark.ci_workload("shared-acquisition", '
         'family="compiler-differential")\n'
@@ -867,15 +860,6 @@ def test_captured_markers_send_only_explicit_core_nodes_to_teach(tmp_path, monke
             executable=runner.sys.executable,
         ),
     )
-    # The tiny tree has none of the repository's legacy selector files.
-    resolve = runner.workloads.resolve
-    monkeypatch.setattr(
-        runner.workloads,
-        "resolve",
-        lambda policy, nodes, marks: resolve(
-            {**policy, "legacy_files": [], "legacy_nodes": []}, nodes, marks
-        ),
-    )
     output = tmp_path / "requirements.json"
     requirements = runner.capture_acceptance_requirements(
         tree, manifest, collection_path, output
@@ -890,7 +874,7 @@ def test_captured_markers_send_only_explicit_core_nodes_to_teach(tmp_path, monke
     ]
     plan = runner.acceptance_plan(manifest, collection, requirements)
     remote = [row["nodes"] for row in plan["remote"]]
-    assert remote == [[], [], [], [NODES[4]], [], [], []]
+    assert remote == [[], [], [NODES[4]], [], [], []]
     with pytest.raises(ValueError, match="must be fresh"):
         runner.capture_acceptance_requirements(tree, manifest, collection_path, output)
 

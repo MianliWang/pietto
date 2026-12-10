@@ -21,14 +21,19 @@ CONTEXT = {
     "python_version": "3.13.13",
 }
 FUTURE = "tests/test_new_ordinary.py::test_future"
+# The shared-acquisition shard takes only declared nodes.
+SHARED = (
+    "tests/test_harness_conformance.py::test_existing",
+    "tests/test_harness_conformance.py::test_other",
+)
+MARKS = {n: [(("shared-acquisition",), {"family": "conformance"})] for n in SHARED}
 
 
 def _universe():
     # This is the full collected input, constructed before asking the classifier.
     return sorted(
         [
-            *(path + "::test_existing" for path in ci.MATRIX_FILES),
-            *ci.STANDALONE_NODES,
+            *SHARED,
             FUTURE,
             FUTURE + "_other",
             FUTURE + "_third",
@@ -40,7 +45,7 @@ def _universe():
 
 def _reports():
     universe = _universe()
-    descriptors = ci.workloads.resolve(ci.POLICY, universe, {})
+    descriptors = ci.workloads.resolve(ci.POLICY, universe, MARKS)
     base = {
         "format": ci.FORMAT,
         "context": dict(CONTEXT),
@@ -51,7 +56,7 @@ def _reports():
         "domain": [[3, 13]],
         "elapsed_seconds": 1.0,
     }
-    descriptors = ci.workloads.resolve(ci.POLICY, universe, {})
+    descriptors = ci.workloads.resolve(ci.POLICY, universe, MARKS)
     by_node = dict(zip(universe, descriptors, strict=True))
     collection = {
         **base,
@@ -63,7 +68,7 @@ def _reports():
         },
     }
     partitions = []
-    for part, nodes in ci.partition_nodes(universe).items():
+    for part, nodes in ci.partition_nodes(universe, descriptors).items():
         partitions.append(
             {
                 **deepcopy(base),

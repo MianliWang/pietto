@@ -222,8 +222,8 @@ def test_mysql_consumer_checker_accepts_its_literal_facts_and_refuses_damage():
             "returncode": 0,
             "result": {
                 "before": [],
-                "open": ["PIE-R2002", "EXECUTION_DRIVER_VERSION", False],
-                "after": ["mysql"],
+                "open": ["PIE-R2004", None, False],
+                "after": ["pyarrow"],
             },
         },
     }
@@ -277,7 +277,7 @@ def test_adbc_consumer_checker_accepts_its_literal_facts_and_refuses_damage():
             "result": {
                 "before": [],
                 "open": ["PIE-R2002", "POSTGRES_ADBC_DRIVER_PROFILE", False],
-                "after": ["adbc_driver_postgresql"],
+                "after": [],
             },
         },
     }
@@ -434,7 +434,6 @@ def test_installed_consumer_cases_satisfy_the_checker(installed_facts):
         record.get("connected") is False
         for record in (
             *installed_facts["ambient"].values(),
-            installed_facts["shadow"],
             installed_facts["bundles"],
             installed_facts["code_change"],
         )
@@ -448,23 +447,6 @@ def test_installed_consumer_cases_satisfy_the_checker(installed_facts):
         installed_facts["code_change"]["export"]["result"]["imported"]
         == pietto.__file__
     )
-
-
-def test_the_checker_accepts_the_native_driver_facts(checkout_facts):
-    """RG-D-L3N2-2 (PL.149): where api.execution runs native the shadowing
-    psycopg is found without being imported, and the psycopg_c copy is never
-    imported while the extension connects to the sentinel."""
-    facts = copy.deepcopy(checkout_facts)
-    facts["shadow"]["result"].update(native=True, psycopg_file=None)
-    facts["shadow"]["shadow_imported"] = False
-    copied = facts["psycopg_c"]
-    copied["result"].update(native=True, code="PIE-R2004", detail=None)
-    copied["result"]["after_open"] = ["pyarrow"]
-    copied["connected"] = True
-    check.check_consumer_cases(facts)
-    copied["result"]["after_open"] = ["psycopg", "psycopg_binary", "pyarrow"]
-    with pytest.raises(check.Rejected, match="^PSYCOPG_C_LOADED$"):
-        check.check_consumer_cases(facts)
 
 
 @pytest.mark.parametrize(
@@ -496,11 +478,18 @@ def test_the_checker_accepts_the_native_driver_facts(checkout_facts):
             lambda f: f["ambient"]["PGSERVICE"]["result"].update(shown=True),
             "CREDENTIAL",
         ),
-        (lambda f: f["shadow"].update(shadow_connected=True), "SHADOW_CONNECTED"),
+        (lambda f: f["shadow"].update(shadow_connected=True), "SHADOW_IMPORTED"),
         (
-            lambda f: f["shadow"]["result"].update(psycopg_file=None),
-            "SHADOW_NOT_IMPORTED",
+            lambda f: f["shadow"]["result"].update(psycopg_file="psycopg/__init__.py"),
+            "SHADOW_IMPORTED",
         ),
+        (
+            lambda f: f["shadow"]["result"].update(
+                code="PIE-R2002", detail="EXECUTION_DRIVER_VERSION"
+            ),
+            "SHADOW",
+        ),
+        (lambda f: f["shadow"]["result"].pop("pyarrow"), "SHADOW"),
         (
             lambda f: f["identity"]["stray"]["result"].update(metadata="4.13.2"),
             "IDENTITY_CONTROL",
@@ -509,7 +498,7 @@ def test_the_checker_accepts_the_native_driver_facts(checkout_facts):
             lambda f: f["identity"]["clean"]["result"].update(metadata="9.9.9"),
             "IDENTITY_CONTROL",
         ),
-        (lambda f: f["shadow"].update(shadow_imported=False), "SHADOW_NOT_IMPORTED"),
+        (lambda f: f["shadow"].update(shadow_imported=True), "SHADOW_IMPORTED"),
         (lambda f: f.pop("psycopg_c"), "PSYCOPG_C"),
         (
             lambda f: f["psycopg_c"]["result"].update(
@@ -528,12 +517,8 @@ def test_the_checker_accepts_the_native_driver_facts(checkout_facts):
             "PSYCOPG_C",
         ),
         (lambda f: f["psycopg_c"]["result"].pop("pyarrow"), "PSYCOPG_C"),
-        (lambda f: f["psycopg_c"].update(copy_imported=False), "PSYCOPG_C_IMPORTED"),
+        (lambda f: f["psycopg_c"].update(copy_imported=True), "PSYCOPG_C_IMPORTED"),
         (lambda f: f["psycopg_c"].update(copy_received=True), "PSYCOPG_C_IMPORTED"),
-        (lambda f: f["shadow"]["result"].update(native=True), "SHADOW_NOT_IMPORTED"),
-        (lambda f: f["shadow"]["result"].pop("native"), "SHADOW"),
-        (lambda f: f["psycopg_c"]["result"].update(native=True), "PSYCOPG_C"),
-        (lambda f: f["psycopg_c"]["result"].pop("native"), "PSYCOPG_C"),
         (
             lambda f: f["identity"]["stray"]["result"]["records"].__setitem__(
                 2, "0" * 64
@@ -2329,11 +2314,7 @@ def _postgres_adbc_native_facts():
                 "detail": None,
                 "shown": False,
                 "chained": False,
-                "after_open": [
-                    "adbc_driver_manager",
-                    "adbc_driver_postgresql",
-                    "pyarrow",
-                ],
+                "after_open": ["pyarrow"],
                 "outcome": refused_adbc_outcome(),
             }
         )
@@ -3354,8 +3335,9 @@ def test_the_joint_checker_refuses_a_damaged_native_envelope(
     ("wheel", "accepted"),
     (
         ("pietto-0.2.3-py3-none-any.whl", True),
-        ("pietto-0.2.3-cp312-abi3-manylinux_2_28_x86_64.whl", True),
-        ("pietto-0.2.3-cp312-abi3-win_amd64.whl", True),
+        ("pietto-0.2.3-cp313-abi3-manylinux_2_28_x86_64.whl", True),
+        ("pietto-0.2.3-cp312-abi3-manylinux_2_28_x86_64.whl", False),
+        ("pietto-0.2.3-cp313-abi3-win_amd64.whl", True),
         ("pietto-0.2.3-cp313-cp313-linux_x86_64.whl", False),
         ("pietto-0.2.3.tar.gz", False),
     ),

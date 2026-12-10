@@ -22,13 +22,12 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Topic :: Database",
     "Topic :: Software Development :: Compilers",
 ]
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 dependencies = []
 
 [project.optional-dependencies]
@@ -37,20 +36,16 @@ arrow = [
 ]
 execute-postgres = [
     "pyarrow==26.0.1",
-    "psycopg[binary]==3.3.9",
 ]
 execute-mysql = [
     "pyarrow==26.0.1",
-    "mysql-connector-python==26.10.0",
 ]
 execute-postgres-adbc = [
     "pyarrow==26.0.1",
     "adbc-driver-postgresql==1.13.0",
-    "adbc-driver-manager==1.13.0",
 ]
 execute-duckdb = [
     "pyarrow==26.0.1",
-    "duckdb==2.0.1",
 ]
 interop-pandas = [
     "pandas==3.1.1",
@@ -84,6 +79,12 @@ requires = ["maturin==1.16.0"]
 build-backend = "maturin"
 
 [dependency-groups]
+# The duckdb package that the engine oracle compares the duckdb_arrow route
+# with (tests/test_harness_generated_forms_engines.py); the route's engine is
+# built into the wheel and the execute-duckdb extra no longer installs it.
+engine-oracle = [
+    "duckdb==2.0.1",
+]
 target-conformance = [
     "psycopg[binary]==3.3.9",
     "mysql-connector-python==26.10.0",

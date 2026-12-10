@@ -35,19 +35,15 @@ sdist unless the row says otherwise.
 | --- | --- | --- | --- |
 | `antlr4-python3-runtime` | 4.13.2 | every installation (required) | `License: BSD`. Its source headers refer to the ANTLR BSD 3-clause license. |
 | `pyarrow` | 26.0.1 | `arrow` and every `execute-*` extra | `License-Expression: Apache-2.0` |
-| `psycopg` | 3.3.9 | `execute-postgres` | `License-Expression: LGPL-3.0-only` |
-| `psycopg-binary` | 3.3.9 | `execute-postgres`, except on PyPy | `License-Expression: LGPL-3.0-only`. It has wheels only, no sdist. |
-| `mysql-connector-python` | 26.10.0 | `execute-mysql` | `License: GNU GPLv2 (with FOSS License Exception)` and the classifier `License :: OSI Approved :: GNU General Public License (GPL)`. Its license file grants GPLv2 with additional permissions, including the Universal FOSS Exception 1.0. |
-| `adbc-driver-postgresql` and `adbc-driver-manager` | 1.13.0 | `execute-postgres-adbc` | `License-Expression: Apache-2.0` |
-| `duckdb` | 2.0.1 | `execute-duckdb` | No `License` or `License-Expression` field; the classifier `License :: OSI Approved :: MIT License`. |
+| `adbc-driver-postgresql` and `adbc-driver-manager` | 1.13.0 | `execute-postgres-adbc`, `adbc-driver-manager` through `adbc-driver-postgresql` | `License-Expression: Apache-2.0` |
 | `pandas` | 3.1.1 | `interop-pandas` | `License-Expression: BSD-3-Clause`. Its 18 further license files cover code it vendors. |
 | `polars` | 2.1.0 | `interop-polars` | `License:` the MIT license text, with copyright lines for Ritchie Vink and, for some portions, NVIDIA CORPORATION & AFFILIATES; and the classifier `License :: OSI Approved :: MIT License`. |
 | `polars-runtime-32` | 2.1.0 | `interop-polars`, through `polars` | No `License` or `License-Expression` field; the classifier `License :: OSI Approved :: MIT License`. Its license file has the same text as that of `polars`. |
 | `numpy` | 2.5.5 | `interop-numpy`; through other packages, `interop-pandas`, `interop-scipy` and `interop-matplotlib` | `License-Expression: BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0` |
 | `scipy` | 1.18.1 | `interop-scipy` | `License:` a full license text, and the classifier `License :: OSI Approved :: BSD License`. In the sdist the text is SciPy's own BSD 3-clause license. In the wheels the licenses of OpenBLAS, LAPACK and the GCC runtime library follow it, and in the wheels other than the Windows ones also that of libquadmath. |
 | `matplotlib` | 3.11.2 | `interop-matplotlib` | `License:` a full license text, and the classifier `License :: OSI Approved :: Python Software Foundation License`. In the sdist the text is Matplotlib's own PSF-based license agreements, for versions 1.3.0 and later and for earlier versions. In the wheels the licenses of the fonts, color schemes and code that they bundle follow them. |
-| `typing-extensions` | 4.16.0 | `execute-postgres-adbc`, through `adbc-driver-manager`; `execute-postgres` on Python 3.12, through `psycopg` | `License-Expression: PSF-2.0` |
-| `tzdata` | 2026.4 | `interop-pandas` and `interop-matplotlib` on every platform, through `python-dateutil`; `execute-postgres` on Windows, through `psycopg` | `License: Apache-2.0` |
+| `typing-extensions` | 4.16.0 | `execute-postgres-adbc`, through `adbc-driver-manager` | `License-Expression: PSF-2.0` |
+| `tzdata` | 2026.4 | `interop-pandas` and `interop-matplotlib` on every platform, through `python-dateutil` | `License: Apache-2.0` |
 | `python-dateutil` | 4.0.0 | `interop-pandas` and `interop-matplotlib` | `License-Expression: BSD-3-Clause` |
 | `contourpy` | 1.4.0 | `interop-matplotlib` | `License-Expression: BSD-3-Clause` |
 | `cycler` | 0.12.1 | `interop-matplotlib` | `License:` a BSD 3-clause license text ("Copyright (c) 2015, matplotlib project"), and the classifier `License :: OSI Approved :: BSD License`. |
@@ -60,9 +56,9 @@ sdist unless the row says otherwise.
 In the CPython 3.13 manylinux x86-64 wheels that were inspected, several of
 these dependencies bundle or statically link further native libraries:
 
-- The license files of `pyarrow`, `mysql-connector-python`,
-  `adbc-driver-postgresql`, `adbc-driver-manager`, `pillow`, `numpy` and
-  `scipy` describe the native libraries that they bundle or link
+- The license files of `pyarrow`, `adbc-driver-postgresql`,
+  `adbc-driver-manager`, `pillow`, `numpy` and `scipy` describe the native
+  libraries that they bundle or link
   statically; for `scipy` this holds only for its shared libraries (see
   below). `pillow` vendors 18 shared libraries, among them libjpeg, libpng,
   libtiff, libwebp, FreeType, HarfBuzz, Little CMS and OpenJPEG. `numpy`
@@ -84,21 +80,6 @@ these dependencies bundle or statically link further native libraries:
   inside the package: `scipy/spatial/qhull_src/COPYING_QHULL.txt`,
   `scipy/integrate/LICENSE_DOP`, `scipy/fft/_duccfft/LICENSE.md` and
   `scipy/_lib/_uarray/LICENSE`.
-- `psycopg-binary` vendors 15 shared libraries (including libpq, OpenSSL,
-  MIT Kerberos, OpenLDAP and Cyrus SASL) that its LGPL-3.0 license file does
-  not mention.
-- `duckdb` has one extension module and no separate shared library. The
-  module also holds code from libraries that DuckDB vendors. Its symbols
-  include the namespaces `duckdb_apache` (Thrift), `duckdb_fastpforlib`,
-  `duckdb_fmt`, `duckdb_hll`, `duckdb_httplib`, `duckdb_lz4`,
-  `duckdb_mbedtls`, `duckdb_miniz`, `duckdb_moodycamel`, `duckdb_nanoarrow`,
-  `duckdb_parquet`, `duckdb_re2`, `duckdb_ska_sort`, `duckdb_skiplistlib`,
-  `duckdb_snappy`, `duckdb_yyjson` and `duckdb_zstd`, and utf8proc and FSST
-  functions. Its strings show jemalloc (as `duckdb_je_malloc`), the Brotli
-  dictionary and the SQL parser that DuckDB derives from PostgreSQL's
-  through libpg_query. This list is read from symbols and strings and may
-  be incomplete. Its license files, DuckDB's MIT license and the Apache-2.0
-  license of its `duckdb/experimental/spark` package, mention none of them.
 - `polars-runtime-32` has one extension module and no separate shared
   library. Its wheel carries a CycloneDX 1.5 SBOM,
   `sboms/polars-runtime-32.cyclonedx.json` in its `.dist-info`, that lists
@@ -117,15 +98,13 @@ these dependencies bundle or statically link further native libraries:
   name only the system libraries that it copied in, without licenses:
   libXau for `pillow`, and libgfortran and libquadmath for `scipy`.
 - Extension modules of `contourpy`, `matplotlib` and `scipy` contain code
-  compiled from pybind11, that of `duckdb` from nanobind and that of
-  `kiwisolver` from cppy; the license files of these packages do not mention
-  these binding libraries.
-- Apart from `pyarrow`, `pillow`, `numpy` and `scipy`, no wheel that
-  `execute-duckdb` or an `interop-*` extra installs bundles a shared
-  library: the extension modules of `duckdb`, `polars-runtime-32`, `pandas`,
-  `matplotlib`, `fonttools`, `kiwisolver` and `contourpy` are built from
-  their own sources and from third-party sources that they vendor, and the
-  other wheels are pure Python.
+  compiled from pybind11 and that of `kiwisolver` from cppy; the license
+  files of these packages do not mention these binding libraries.
+- Apart from `pyarrow`, `pillow`, `numpy` and `scipy`, no wheel that an
+  `interop-*` extra installs bundles a shared library: the extension modules
+  of `polars-runtime-32`, `pandas`, `matplotlib`, `fonttools`, `kiwisolver`
+  and `contourpy` are built from their own sources and from third-party
+  sources that they vendor, and the other wheels are pure Python.
 
 Wheels for other platforms were not inspected for bundled native libraries.
 

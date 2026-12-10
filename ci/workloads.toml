@@ -1,5 +1,5 @@
 version = 1
-topology_version = 6
+topology_version = 7
 
 [thresholds]
 imbalance_watch = 1.25
@@ -33,18 +33,6 @@ family = "conformance"
 acquisition_group = "compiler-differential"
 dependency_profile = "core"
 
-[[requirements]]
-kind = "process-portability"
-family = "plan"
-acquisition_group = ""
-dependency_profile = "core"
-
-[[requirements]]
-kind = "process-portability"
-family = "emission"
-acquisition_group = ""
-dependency_profile = "core"
-
 # A placement listing several shards sends each of its whole files to one shard,
 # the files in turn, and then deals every other sorted node to the shard holding
 # the fewest nodes (with no whole files and no other placement on those shards,
@@ -65,7 +53,6 @@ whole_files = [
     "tests/test_harness_target_conformance.py",
     "tests/test_harness_execution_api.py",
     "tests/test_sql_fixed_values.py",
-    "tests/test_sql_artifact_requirements.py",
 ]
 
 [[placements]]
@@ -78,26 +65,9 @@ kind = "shared-acquisition"
 family = "conformance"
 shards = ["shared-acquisition"]
 
-[[placements]]
-kind = "process-portability"
-family = "plan"
-shards = ["process-portability"]
-
-[[placements]]
-kind = "process-portability"
-family = "emission"
-shards = ["process-portability"]
-
 [[shards]]
 id = "shared-acquisition"
 scheduler = "loadfile"
-dependency_profile = "core"
-
-# Both portability families share one load shard, one hosted job per Python,
-# so that a run's jobs fit the account's 40 concurrent hosted jobs.
-[[shards]]
-id = "process-portability"
-scheduler = "load"
 dependency_profile = "core"
 
 [[shards]]
@@ -131,28 +101,8 @@ dependency_profile = "core"
 # Maintain them by ordinary reviewed commits; health may recommend, never edit.
 
 [[file_costs]]
-path = "tests/test_harness_plan_portability.py"
-seconds = 730
-
-[[file_costs]]
 path = "tests/test_execution_compiled_families.py"
 seconds = 450
-
-[[file_costs]]
-path = "tests/test_harness_sql_emission_portability.py"
-seconds = 430
-
-[[file_costs]]
-path = "tests/test_execution_compiled_source_free.py"
-seconds = 430
-
-[[file_costs]]
-path = "tests/test_jobs_recovery.py"
-seconds = 390
-
-[[file_costs]]
-path = "tests/test_harness_plan_conformance.py"
-seconds = 360
 
 [[file_costs]]
 path = "tests/test_harness_conformance.py"
@@ -163,46 +113,6 @@ path = "tests/test_harness_target_conformance.py"
 seconds = 140
 
 [[file_costs]]
-path = "tests/test_execution_guard_programs.py"
-seconds = 140
-
-[[file_costs]]
-path = "tests/test_harness_ir_differential.py"
-seconds = 130
-
-[[file_costs]]
-path = "tests/test_jobs_delivery.py"
-seconds = 80
-
-[[file_costs]]
-path = "tests/test_jobs_publication.py"
-seconds = 80
-
-[[file_costs]]
-path = "tests/test_jobs_saved_replay.py"
-seconds = 50
-
-[[file_costs]]
-path = "tests/test_jobs_recovery_histories.py"
-seconds = 50
-
-[[file_costs]]
-path = "tests/test_jobs_collection.py"
-seconds = 50
-
-[[file_costs]]
-path = "tests/test_jobs_runtime.py"
-seconds = 40
-
-[[file_costs]]
-path = "tests/test_jobs_saved_replay_histories.py"
-seconds = 30
-
-[[file_costs]]
-path = "tests/test_jobs_delivery_histories.py"
-seconds = 30
-
-[[file_costs]]
 path = "tests/test_sql_emission_verification.py"
 seconds = 20
 
@@ -210,79 +120,7 @@ seconds = 20
 path = "tests/test_cli_project_emit_sql.py"
 seconds = 20
 
-[[file_costs]]
-path = "tests/test_jobs_store.py"
-seconds = 20
-
-[[file_costs]]
-path = "tests/test_jobs_publication_histories.py"
-seconds = 20
-
 [[groups]]
 name = "compiler-differential"
 observer = "differential"
 purpose = "complete-compiler-differential"
-
-[[legacy_files]]
-path = "tests/test_harness_project_explain_differential.py"
-kind = "shared-acquisition"
-family = "compiler-differential"
-
-[[legacy_files]]
-path = "tests/test_harness_compatibility_differential.py"
-kind = "shared-acquisition"
-family = "compiler-differential"
-
-[[legacy_files]]
-path = "tests/test_harness_window_differential.py"
-kind = "shared-acquisition"
-family = "compiler-differential"
-
-[[legacy_files]]
-path = "tests/test_harness_project_ir_differential.py"
-kind = "shared-acquisition"
-family = "compiler-differential"
-
-[[legacy_files]]
-path = "tests/test_harness_join_differential.py"
-kind = "shared-acquisition"
-family = "compiler-differential"
-
-[[legacy_files]]
-path = "tests/test_harness_query_block_ir_differential.py"
-kind = "shared-acquisition"
-family = "compiler-differential"
-
-[[legacy_files]]
-path = "tests/test_harness_ir_differential.py"
-kind = "shared-acquisition"
-family = "compiler-differential"
-
-[[legacy_files]]
-path = "tests/test_harness_plan_portability.py"
-kind = "shared-acquisition"
-family = "compiler-differential"
-
-[[legacy_files]]
-path = "tests/test_harness_plan_conformance.py"
-kind = "shared-acquisition"
-family = "compiler-differential"
-
-[[legacy_files]]
-path = "tests/test_harness_sql_emission_portability.py"
-kind = "shared-acquisition"
-family = "compiler-differential"
-
-[[legacy_nodes]]
-function = "tests/test_harness_plan_portability.py::test_standalone_forward_reverse_batch_and_atomic_failure"
-modes = ["checkout", "relocated", "installed"]
-kind = "process-portability"
-family = "plan"
-exception_to = "tests/test_harness_plan_portability.py"
-
-[[legacy_nodes]]
-function = "tests/test_harness_sql_emission_portability.py::test_standalone_forward_reverse_batches_beside_older_families"
-modes = ["checkout", "relocated", "installed"]
-kind = "process-portability"
-family = "emission"
-exception_to = "tests/test_harness_sql_emission_portability.py"
