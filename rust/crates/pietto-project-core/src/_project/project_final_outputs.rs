@@ -2337,6 +2337,8 @@ impl ProjectCompletedSetOutputField {
         source: Arc<crate::_project::project_set_operations::ProjectSetColumn>,
         output_position: i64,
     ) -> Arc<Self> {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectCompletedSetOutputField.__post_init__");
         assert!(
             usize::try_from(output_position).is_ok_and(|position| root
                 .columns
@@ -2460,6 +2462,8 @@ impl ProjectCompletedSetOutput {
         ast: &Ast,
         root: Arc<crate::_project::project_set_operations::ProjectSetOperation>,
     ) -> Arc<Self> {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectCompletedSetOutput.__post_init__");
         let fields: Vec<_> = root
             .columns
             .iter()
@@ -3382,6 +3386,8 @@ impl ProjectEffectiveJoinInputAuthority {
         completion: Arc<crate::_project::project_completion::ProjectCompletion>,
         entry: ProjectConcreteEffectiveOutputEntry,
     ) -> Arc<Self> {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectEffectiveJoinInputAuthority.__post_init__");
         use crate::_project::project_current_join_inputs::{
             ProjectCurrentInputField, ProjectCurrentSourceField as Field,
         };
@@ -3424,6 +3430,8 @@ impl ProjectEffectiveJoinInputAuthority {
     }
     /// py: line 2397
     pub fn validate(&self) {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectEffectiveJoinInputAuthority.validate");
         _validate_effective_input(&self.completion, &self.entry);
     }
     /// py: line 2426
@@ -3442,6 +3450,8 @@ impl ProjectEffectiveJoinInputAuthority {
         std::sync::Arc<crate::_project::model::ProjectRowField>,
         crate::py::Witness,
     )> {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectEffectiveJoinInputAuthority.field_parts");
         self.validate();
         _field_parts(&self.completion, &self.entry)
     }
@@ -3488,7 +3498,7 @@ fn _validate_effective_input(
 }
 
 /// `ProjectEffectiveJoinInputAuthority.field_parts` after its `validate`.
-fn _field_parts(
+pub fn _field_parts(
     completion: &Arc<crate::_project::project_completion::ProjectCompletion>,
     entry: &ProjectConcreteEffectiveOutputEntry,
 ) -> Vec<(
@@ -5480,6 +5490,8 @@ pub fn _analyze_no_join_scalar(
         crate::_project::project_relationship_predicates::ProjectRelationshipPredicateExpression,
     >],
 ) -> std::sync::Arc<crate::_project::project_final_outputs::ProjectNoJoinScalarExpression> {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_final_outputs._analyze_no_join_scalar");
     let record =
         crate::_project::project_relationship_predicates::select_project_predicate_expression(
             ast,
@@ -6644,6 +6656,8 @@ pub fn _prepare_relation_order_inputs(
     use crate::py::ProjectModuleOrderReferenceFactOrProjectScalarReferenceResolutionEtc47d45b as Resolution;
     use ProjectRelationOrderSource as Source;
     use ProjectRetainedTarget as Target;
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_final_outputs._prepare_relation_order_inputs");
     let leaf = |expression: &crate::py::NameExprOrDottedNameExpr| -> Expr {
         match *expression {
             crate::py::NameExprOrDottedNameExpr::NameExpr(id) => id.into(),
@@ -8004,6 +8018,8 @@ pub fn _hidden_no_join_window(
         Option<std::sync::Arc<pietto_diag::errors::SourceLocation>>,
     >,
 ) -> std::sync::Arc<crate::_project::project_final_outputs::ProjectNoJoinHiddenWindowComputation> {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_final_outputs._hidden_no_join_window");
     use crate::_project::window_semantics::WindowDependencyRole as Role;
     use crate::py::WindowComputationAnalysisOrAggregateWindowComputationEtc306895 as Analysis;
     use pietto_semantic::py::WindowComputationAnalysisOrAggregateWindowComputationEtc306895 as Outcome;
@@ -8043,6 +8059,11 @@ pub fn _hidden_no_join_window(
                 let binding = if role == Role::RelationInput {
                     None
                 } else {
+                    // The lookups Python's hidden-preparation window tests observe.
+                    #[cfg(feature = "forge-counters")]
+                    pietto_semantic::forge_counters::hit(
+                        "project_final_outputs.prepare_inputs.resolve",
+                    );
                     scope.resolve(ast, source, &qualifier)
                 };
                 let ordinal = ordinals.get(&role).copied().unwrap_or(0);
@@ -8716,6 +8737,8 @@ pub fn _no_join_relation_ordering(
     use crate::_project::project_joined_aggregation::ProjectJoinedAggregationMode as Mode;
     use ProjectRelationOrderingNonConcreteReason as Reason;
     use ProjectRelationOrderingResult as Result;
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_final_outputs._no_join_relation_ordering");
     let definition = _derived_definition(owner);
     let Some(clause) = *derived!(ast, &definition, order_by_clause) else {
         return Result::None;
@@ -9343,6 +9366,8 @@ pub fn _validate_distinct_order_proofs(
     ast: &Ast,
     distinct: &std::sync::Arc<crate::_project::project_final_outputs::ProjectDistinct>,
 ) {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_final_outputs._validate_distinct_order_proofs");
     let (expected, failure) = _distinct_ordering(
         ast,
         &distinct.root,
@@ -9637,6 +9662,8 @@ pub fn _distinct_ordering(
         ProjectIROutputDeterminationStatus, ProjectIROutputValueClass,
         ProjectIROutputValueClassSet, strictly_determines_output,
     };
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_final_outputs._distinct_ordering");
     let Some(ordering) = ordering else {
         return (Vec::new(), None);
     };
@@ -12448,6 +12475,10 @@ pub fn build_project_effective_output_completion(
         &std::sync::Arc<crate::_project::project_join_conditions::ProjectJoinConditionSet>,
     >,
 ) -> std::sync::Arc<crate::_project::project_final_outputs::ProjectEffectiveOutputCompletion> {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit(
+        "project_final_outputs.build_project_effective_output_completion",
+    );
     let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: itself
     use crate::_project::project_completion::ProjectEffectiveOutputTerminalReason as BaseReason;
     use crate::py::DefinitionOrValuesRelationDefEtcab6652 as Occ;

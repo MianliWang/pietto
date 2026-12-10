@@ -426,6 +426,8 @@ pub fn _objects(workspace: &Workspace, chunk: &str) -> JobResult<Vec<Object>> {
 /// py: `_project/project_job_collection.py:327`
 /// Unlink exactly the pinned aliases still present; true if this call unlinked something.
 pub fn _remove(workspace: &Workspace, objects: &[Object]) -> JobResult<bool> {
+    #[cfg(test)]
+    BEFORE_REMOVE.with_borrow(|hook| hook.as_ref().map(|hook| hook()));
     let mut present: Vec<(&str, &str, i64, i64)> = Vec::new();
     for (directory, name, device, inode, changed, size) in objects {
         let Some(state) = stat_in(workspace, directory, name)? else {
@@ -446,6 +448,10 @@ pub fn _remove(workspace: &Workspace, objects: &[Object]) -> JobResult<bool> {
     }
     for (directory, name, _now, _then) in &present {
         let fd = workspace.directory(directory)?;
+        #[cfg(test)]
+        if cut::at("K2_committed_before_unlink") {
+            cut::hold();
+        }
         chunks::_unlink(name, fd.as_fd())?;
     }
     Ok(!present.is_empty())
@@ -456,6 +462,10 @@ pub fn _remove(workspace: &Workspace, objects: &[Object]) -> JobResult<bool> {
 pub fn _synchronize(workspace: &Workspace) -> JobResult<()> {
     for directory in [CHUNKS, STAGING] {
         let fd = workspace.directory(directory)?;
+        #[cfg(test)]
+        if cut::at("K3_unlinked_before_sync") {
+            cut::hold();
+        }
         chunks::_sync(fd.as_fd())?;
     }
     Ok(())
@@ -467,7 +477,15 @@ pub fn _record_removals(
     owner: &RuntimeOwner,
     removed: &[(String, String)],
 ) -> JobResult<()> {
-    write(workspace, |c| {
+    #[cfg(test)]
+    if cut::at("K4_synced_before_observation") {
+        cut::hold();
+    }
+    #[cfg(test)]
+    if chunks::fault::at("record_removals") {
+        return Err(JobError::store("STORE_FULL"));
+    }
+    let recorded = write(workspace, |c| {
         fence(c, owner)?;
         for (chunk, basis) in removed {
             if !exists(c, "SELECT 1 FROM removal WHERE chunk = ?", chunk)? {
@@ -478,7 +496,25 @@ pub fn _record_removals(
             }
         }
         Ok(())
-    })
+    });
+    // Python's K5 child commits this write, then stops before the reply.
+    #[cfg(test)]
+    if recorded.is_ok() && cut::at("K5_observed_before_reply") {
+        cut::hold();
+    }
+    recorded
+}
+
+// Test-only SIGKILL cut points of a collection (L5 ruling Q2(b)).
+#[cfg(test)]
+use crate::_project::project_job_workspace::cut;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only seam (L5 ruling Q2(b): Python wraps `_remove`): run first in each `_remove`
+    /// of this thread.
+    pub(crate) static BEFORE_REMOVE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// py: `_project/project_job_collection.py:388`
@@ -523,9 +559,12 @@ pub fn _delete(
     Ok(performed)
 }
 
-/// A tombstone's pinned objects as `_stored` gives them back.
-// shortcut: a row the store did not write (not six JSON scalars per object) raises one
-// ValueError text, not Python's unpacking error; upgrade if damaged rows need exact texts.
+/// A tombstone's pinned objects as `_stored` gives them back. Python's `_remove` reads an
+/// alias's (device, inode, size) and ctime only when its name is present, comparing them with
+/// the stat's integers, so any other JSON value there reads as a value no stat gives.
+// shortcut: a row the store did not write (not six items, a non-text directory or name) raises
+// one ValueError text, not Python's unpacking error, and a JSON float equal to the stat value
+// (Python's `1.0 == 1`) never matches; upgrade if damaged rows need either.
 fn pinned_objects(stored: &str) -> JobResult<Vec<Object>> {
     let value = _stored(stored)?;
     let damaged = || {
@@ -551,10 +590,16 @@ fn pinned_objects(stored: &str) -> JobResult<Vec<Object>> {
             Json::Array(o) if o.len() == 6 => Some((
                 string(&o[0])?,
                 string(&o[1])?,
-                u64::try_from(int(&o[2])?).ok()?,
-                u64::try_from(int(&o[3])?).ok()?,
-                i64::try_from(int(&o[4])?).ok()?,
-                i64::try_from(int(&o[5])?).ok()?,
+                int(&o[2])
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(u64::MAX),
+                int(&o[3])
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(u64::MAX),
+                int(&o[4])
+                    .and_then(|v| i64::try_from(v).ok())
+                    .unwrap_or(i64::MIN),
+                int(&o[5]).and_then(|v| i64::try_from(v).ok()).unwrap_or(-1),
             )),
             _ => None,
         })

@@ -659,6 +659,10 @@ pub fn resolve_project_joined_namespace_reference(
     namespace: &Arc<ProjectJoinedScalarNamespace>,
     reference: &Arc<ProjectScalarReferenceOccurrence>,
 ) -> ProjectJoinedNamespaceReferenceResolution {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit(
+        "project_scalar_namespaces.resolve_project_joined_namespace_reference",
+    );
     if !Arc::ptr_eq(
         &reference.environment,
         &namespace.binding_environment.scalar_environment,
@@ -1084,6 +1088,10 @@ pub fn analyze_project_joined_namespace_expression(
     read_types: Option<&TypeMap>,
 ) -> ProjectJoinedNamespaceExpressionResult {
     let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: itself
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit(
+        "project_scalar_namespaces.analyze_project_joined_namespace_expression",
+    );
     let environment = &namespace.binding_environment;
     let record = select_project_predicate_expression(
         ast,
@@ -1654,6 +1662,10 @@ pub fn build_project_joined_let_namespaces(
     ast: &mut Ast,
     binding_environment: &Env,
 ) -> ProjectJoinedLetNamespaceResult {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit(
+        "project_scalar_namespaces.build_project_joined_let_namespaces",
+    );
     let bindings = _authored_bindings(ast, binding_environment);
     let occurrences: Vec<Arc<ProjectJoinedLetOccurrence>> = bindings
         .iter()

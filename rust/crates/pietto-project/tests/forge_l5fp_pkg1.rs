@@ -1,0 +1,17 @@
+//! Forged-input and internal-object tests of lane l5fp-pkg1 (`stage2/lanes/L5-FORGE-INDEX.md`)
+//! whose target is in this crate; each test's first doc line names its Python test.
+
+#[path = "../../pietto-package/tests/forge_l5fp_pkg1/common.rs"]
+mod common;
+// POSIX-only: the races chmod and symlink (Windows has neither as used here).
+#[cfg(unix)]
+#[path = "../../pietto-package/tests/forge_l5fp_pkg1/race.rs"]
+mod race;
+
+mod forge_l5fp_pkg1 {
+    mod test_project_editor_overlays;
+    mod test_project_module_identity_selected_input_index_trusted_local_loader;
+    mod test_project_query_parameters;
+    mod test_project_relation_columns;
+    mod test_project_source_selection;
+}

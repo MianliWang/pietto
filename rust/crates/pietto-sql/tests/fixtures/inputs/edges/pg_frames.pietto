@@ -1,0 +1,16 @@
+shape Item:
+    id: Int
+    qty: Int
+    item_key = unique(id)
+source items: Item = postgres.table("items")
+query named_groups:
+    from items
+    let g = window(order by id groups between 1 preceding and current row)
+    select:
+        id
+        total = sum(qty) window g
+query first_zero:
+    from items
+    select:
+        id
+        f = first_value(qty) window(order by id rows between 0 preceding and current row)

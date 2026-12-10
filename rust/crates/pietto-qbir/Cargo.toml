@@ -4,9 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/main.rs); any [[test]] below it stays its own binary.
+autotests = false
 
 [lints]
 workspace = true
+
+[features]
+# Test-only call counters (`pietto_semantic::forge_counters`), enabled only through pietto-plan's
+# dev-dependencies for its forbid ports (lead 2026-12-07T07:56Z).
+forge-counters = ["pietto-project-core/forge-counters"]
 
 [dependencies]
 indexmap = "=2.14.2"
@@ -17,3 +24,11 @@ pietto-project-core = { path = "../pietto-project-core" }
 pietto-diag = { path = "../pietto-diag" }
 pietto-observe = { path = "../pietto-observe" }
 pyvalue = { path = "../pyvalue" }
+
+[dev-dependencies]
+pietto-project = { path = "../pietto-project" }
+regex = "=1.13.1"
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

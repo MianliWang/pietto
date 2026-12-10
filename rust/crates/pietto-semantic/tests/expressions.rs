@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! PIETTO_EXPRESSION_CALLS=<tools/semantic/dump_expressions.py OUT.jsonl> \
-//!     cargo test -p pietto-semantic --test expressions -- --ignored --nocapture
+//!     cargo test -p pietto-semantic --test integration expressions:: -- --nocapture
 //! ```
 //!
 //! Each recorded call of `type_callable_bodies`, `type_shape_predicates`,
@@ -11,6 +11,8 @@
 //! with its recorded arguments and `_builtin_shadows` state; the value types of the
 //! document's nodes, in order, and the diagnostics' `repr`s are compared. A call that reaches
 //! another lane's `todo!()` waits.
+
+use crate::vectors;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -149,6 +151,10 @@ fn resolved(doc: &Doc, value: &Value) -> Arc<ResolvedType> {
 
 fn value_type(doc: &Doc, value: &Value) -> Arc<ValueType> {
     let parts = items(value);
+    // A fourth item `true`: `_UNKNOWN_NUMBER`, which typing tells by identity.
+    if matches!(parts.get(3), Some(Value::Bool(true))) {
+        return expressions::_UNKNOWN_NUMBER.clone();
+    }
     Arc::new(ValueType {
         resolved_type: resolved(doc, &parts[0]),
         nullability: by_value(
@@ -855,16 +861,17 @@ fn replay(name: &str, doc: &Doc, args: &Value, out: &Value) -> (String, String) 
 }
 
 #[test]
-#[ignore = "needs PIETTO_EXPRESSION_CALLS from tools/semantic/dump_expressions.py"]
 fn expression_typers_match_the_oracle() {
-    let path = std::env::var("PIETTO_EXPRESSION_CALLS").expect("PIETTO_EXPRESSION_CALLS");
+    replay_calls();
+}
+
+fn replay_calls() {
     let only = std::env::var("PIETTO_SEM_ONLY").ok();
-    let data = std::fs::read_to_string(&path).expect("the calls file");
+    let data = vectors::oracle_text("PIETTO_EXPRESSION_CALLS", "expressions.jsonl.zst");
     let mut totals: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
-    let default_hook = std::panic::take_hook();
     let mut blocked: BTreeMap<String, usize> = BTreeMap::new();
     let mut blockers: BTreeMap<String, usize> = BTreeMap::new();
-    std::panic::set_hook(Box::new(|_| {}));
+    let quiet = crate::thread_hook::thread_panic_hook(|_| {});
     let mut failures = Vec::new();
     let mut failed_count: BTreeMap<String, usize> = BTreeMap::new();
     for line in data.lines() {
@@ -920,7 +927,7 @@ fn expression_typers_match_the_oracle() {
             }
         }
     }
-    std::panic::set_hook(default_hook);
+    drop(quiet);
     for (name, (calls, equal, nonempty)) in &totals {
         let waiting = blocked.get(name).copied().unwrap_or_default();
         let failed = failed_count.get(name).copied().unwrap_or_default();

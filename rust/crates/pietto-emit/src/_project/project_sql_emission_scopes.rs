@@ -142,6 +142,8 @@ pub fn build_emission_layout(
     ast: &Ast,
     verification: &Arc<ProjectSQLPlanVerification>,
 ) -> Result<Arc<EmissionLayout>, Raised> {
+    #[cfg(feature = "forge-hooks")]
+    crate::_project::forge_hooks::called("scopes.build_emission_layout");
     let view = inspect_project_sql_plan(ast, verification)?;
     let definitions = view
         .definitions()

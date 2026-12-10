@@ -1,0 +1,2 @@
+from "producer.pietto" import (table shared as public)
+export table public

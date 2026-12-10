@@ -1,0 +1,18 @@
+shape Row:
+    id: Int
+
+source lhs: Row = postgres.table("t")
+
+query r2:
+    from result
+    select:
+        id
+query result:
+    from lhs
+    where id in c1
+    select:
+        id
+query c1:
+    from c1
+    select:
+        id

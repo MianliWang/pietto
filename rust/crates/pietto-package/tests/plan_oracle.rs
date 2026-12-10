@@ -202,7 +202,7 @@ fn plan_matches_the_oracle() {
             };
             let frames: u32 = frames.repr().unwrap().parse().unwrap();
             let result = Arc::new(_build_package_load_plan(&root, frames));
-            let product = _diagnose_package_load_result(&result);
+            let product = _diagnose_package_load_result(&result).unwrap();
             let inspection = match _build_package_inspection_fact_set(&result) {
                 Ok(facts) => arr([
                     text(Some(facts.inspection.outcome.value())),

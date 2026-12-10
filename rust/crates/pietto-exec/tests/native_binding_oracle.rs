@@ -16,7 +16,6 @@
 //! `tools/exec1/dump_payloads.py`'s cases (render, binding and pietto-results' output_binding
 //! projects; every route, limits that pass, cut rows or bytes, or refuse the batch builder, and a
 //! producer of another output).
-#![recursion_limit = "1024"]
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -294,7 +293,7 @@ fn native_bindings_match_the_oracle() {
     let _ = std::fs::remove_dir_all(&base);
     let (mut cases, mut failures) = (0, Vec::new());
     let mut pending: std::collections::BTreeMap<String, usize> = Default::default();
-    std::panic::set_hook(Box::new(|_| {}));
+    let quiet = crate::thread_hook::thread_panic_hook(|_| {});
     for (number, line) in data.lines().enumerate() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");
         let project = s(get(&record, "project"));
@@ -359,7 +358,7 @@ fn native_bindings_match_the_oracle() {
             }
         }
     }
-    let _ = std::panic::take_hook();
+    drop(quiet);
     eprintln!(
         "{cases} native binding cases, {} failures, {} pending",
         failures.len(),

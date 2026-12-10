@@ -1,0 +1,25 @@
+shape Row:
+    id: Int
+source early: Row = postgres.table("early")
+source lhs: Row = postgres.table("lhs")
+query result:
+    from lhs
+    select distinct:
+        id
+query ranked:
+    from lhs
+    select:
+        id
+    qualify:
+        row_number() window(order by id) <= 3
+query rebound:
+    from ranked
+    select:
+        id
+query joined:
+    from lhs
+    let e = early
+    inner join e on lhs.id == e.id
+    select:
+        id = lhs.id
+source late: Row = postgres.table("late")

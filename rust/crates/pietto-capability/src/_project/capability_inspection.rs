@@ -844,6 +844,22 @@ pub struct CapabilityInspectionFactSet {
     pub canonical_bytes: Arc<[u8]>,
     pub authority: Arc<_CapabilityInspectionAuthority>,
 }
+impl CapabilityInspectionFactSet {
+    /// py: line 752 (the exact-type check is the Rust type; L5, INDEX Q3)
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        if !Arc::ptr_eq(&self.inspection, &self.authority.inspection) {
+            return Err(value_error(
+                "Capability inspection facts reject a grafted inspection",
+            ));
+        }
+        if !Arc::ptr_eq(&self.canonical_bytes, &self.authority.canonical_bytes) {
+            return Err(value_error(
+                "Capability inspection facts reject grafted canonical bytes",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// py: `_project/capability_inspection.py:763`: derive one inspection and its bytes without
 /// recomputing matrix truth.

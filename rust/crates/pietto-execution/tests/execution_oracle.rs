@@ -8,6 +8,10 @@
 // the call helpers compare `Failure` by value.
 #![allow(clippy::arc_with_non_send_sync, clippy::result_large_err)]
 
+/// Python's `clean` fixture: a test reruns without the ambient `PG*` names.
+#[path = "../../pietto-exec/tests/forge/clean.rs"]
+mod clean;
+
 use pietto_emit::_project::project_duckdb_emission::DuckDBExecutionFacts;
 use pietto_execution::execution::_access::{
     DuckDBArrowInput, ExecutionLimits, MySQLAccess, MySQLDeploymentPremise, PostgresAccess,
@@ -2157,6 +2161,9 @@ fn postgres_premise_schemas_match_the_oracle() {
 /// 2 s) and the attempt fails at that timeout; no thread is left behind.
 #[test]
 fn postgres_deadline_timer_thread() {
+    if clean::rerun_clean() {
+        return;
+    }
     let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|_, _, _| Ok(()));
     use pietto_execution::execution::_handle;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");

@@ -498,7 +498,16 @@ impl MySQLExecution {
         let Some(started) = self._started else {
             return Ok(seconds);
         };
-        let remaining = seconds - started.elapsed().as_secs_f64();
+        let elapsed = started.elapsed();
+        // Test seam (feature `forge-hooks`): Python's `owner._started = time.monotonic() - 2`, the
+        // time a test moved this attempt's start back.
+        #[cfg(feature = "forge-hooks")]
+        let elapsed = elapsed
+            + pietto_emit::_project::forge_hooks::hook::<fn() -> Duration>(
+                "MySQLExecution._started",
+            )
+            .map_or(Duration::ZERO, |moved| moved());
+        let remaining = seconds - elapsed.as_secs_f64();
         if remaining <= 0.0 {
             // Preserve the observed deadline even if completion already won the terminal race
             // and is now finalizing. The terminal fact itself is still first-winner only.

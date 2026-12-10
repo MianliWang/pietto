@@ -19,6 +19,8 @@ use super::project_sql_plan_portable_schema::{self as schema, Data, Document, Fi
 use obj::{P, Rej, need};
 
 mod claims;
+#[cfg(test)]
+mod forge_tests_l5orphans;
 mod obj;
 mod ordering;
 mod relationships;

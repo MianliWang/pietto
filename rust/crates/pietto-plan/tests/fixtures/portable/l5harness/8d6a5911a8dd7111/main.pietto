@@ -1,0 +1,12 @@
+shape Row:
+    id: Int
+    value: Int | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    let computed = id + 1
+    group by:
+        computed
+    select:
+        computed
+        total = count()

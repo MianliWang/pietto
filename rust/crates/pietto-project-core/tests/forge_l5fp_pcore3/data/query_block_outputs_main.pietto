@@ -1,0 +1,969 @@
+shape AccountRow:
+    id: Int
+    dimension_id: Int
+    metric: Int
+    label: Text
+    account_key = unique(id)
+    account_dimension_key = unique(dimension_id)
+shape DimensionRow:
+    id: Int
+    dimension_key = unique(id)
+shape EventRow:
+    id: Int
+    account_id: Int
+    dimension_id: Int
+    parent_id: Int
+    metric: Int | None
+    label: Text
+    event_key = unique(id)
+shape SignalRow:
+    id: Int
+    dimension_id: Int
+    metric: Int | None
+    label: Text
+    signal_key = unique(id)
+source accounts: AccountRow = postgres.table("accounts")
+source dimensions: DimensionRow = postgres.table("dimensions")
+source events: EventRow = postgres.table("events")
+source signals: SignalRow = postgres.table("signals")
+relationship account_dimension(account: AccountRow, dimension: DimensionRow):
+    account.dimension_id == dimension.id
+relationship account_events(account: AccountRow, event: EventRow):
+    account.id == event.account_id
+relationship dimension_signals(dimension: DimensionRow, signal: SignalRow):
+    dimension.id == signal.dimension_id
+relationship event_parent(child: EventRow, parent: EventRow):
+    child.parent_id == parent.id
+query absent_stage:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        account_id = accounts.id
+query grouped_safe:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    where event.metric is not None
+    group by:
+        accounts.id
+    select:
+        account_id = accounts.id
+        total = sum(event.metric)
+        average = avg(event.metric)
+        counted = count()
+        distinct_labels = count_distinct(event.label)
+        minimum = min(event.metric)
+        maximum = max(event.metric)
+query global_safe:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        total = sum(event.metric)
+        average = avg(event.metric)
+        counted = count()
+query grouped_let:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let key = event.id
+    let amount = event.metric
+    group by:
+        key
+    select:
+        event_id = event.id
+        total = sum(amount)
+query multi_field_argument:
+    from accounts
+    let dimension = dimensions
+    inner join dimension on account_dimension(accounts, dimension)
+    let event = events
+    inner join event on account_events(accounts, event)
+    let signal = signals
+    inner join signal on dimension_signals(dimension, signal)
+    select:
+        total = sum(event.metric + signal.metric)
+query duplicate_group_key:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        account_id
+        event.account_id
+    select:
+        account_id = event.account_id
+        total = count()
+query distinct_same_spelling_keys:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        accounts.id
+        event.id
+    select:
+        account_id = accounts.id
+        event_id = event.id
+        total = count()
+query unknown_group_key:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        missing
+    select:
+        total = count()
+query ambiguous_group_key:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        id
+    select:
+        total = count()
+query computed_let_group_key:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let computed = event.metric + 1
+    group by:
+        computed
+    select:
+        total = count()
+query pure_grouping:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        event_id = event.id
+query non_grouped_projection:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        accounts.id
+    select:
+        account_id = accounts.id
+        event_metric = event.metric
+        total = count()
+query aggregate_errors:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let amount = event.metric
+    group by:
+        event.id
+    select:
+        event_id = event.id
+        nested = sum(count())
+        composed = sum(event.metric) + 1
+        wrong_type = sum(event.label)
+        wrong_arity = sum(event.metric, accounts.metric)
+        sum(event.metric)
+        unsupported = min(event.metric + accounts.metric)
+        unapproved_let = min(amount)
+query wrong_type_only:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        event_id = event.id
+        total = sum(event.label)
+query fanout_risk:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        total = sum(accounts.metric)
+query fanout_absorbed:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        event_id = event.id
+        total = sum(accounts.metric)
+query fanout_unrelated_group:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.account_id
+    select:
+        account_id = event.account_id
+        total = sum(accounts.metric)
+query repeated_self:
+    from events
+    let parent = events
+    inner join parent on event_parent(events, parent)
+    group by:
+        events.id
+    select:
+        event_id = events.id
+        child_total = sum(events.metric)
+        parent_total = sum(parent.metric)
+query ambiguous_chasm:
+    from accounts
+    let dimension = dimensions
+    inner join dimension on account_dimension(accounts, dimension)
+    let event = events
+    inner join event on account_events(accounts, event)
+    let signal = signals
+    inner join signal on dimension_signals(dimension, signal)
+    select:
+        event_total = sum(event.metric)
+        signal_total = sum(signal.metric)
+query satisfying_outputs:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        key = event.id
+        total = sum(accounts.metric)
+    having:
+        key > 0 and total > 0
+query satisfying_aggregate_let:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let amount = accounts.metric
+    group by:
+        event.id
+    select:
+        key = event.id
+        total = sum(amount)
+    having:
+        sum(amount) > 0
+query satisfying_input_field:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        key = event.id
+        total = sum(accounts.metric)
+    having:
+        account_id > 0
+query satisfying_unknown_output:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        key = event.id
+        total = sum(accounts.metric)
+    having:
+        missing > 0
+query satisfying_non_bool:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+        event.label
+    select:
+        key = event.id
+        label = event.label
+        total = sum(accounts.metric)
+    having:
+        label
+query satisfying_invalid_bool_operands:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        key = event.id
+        total = sum(accounts.metric)
+    having:
+        key and total
+query satisfying_cross_family_comparison:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        key = event.id
+        total = sum(accounts.metric)
+    having:
+        total > "0"
+query satisfying_unsupported_output:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        key = event.id
+        unsupported = event.metric
+        total = sum(accounts.metric)
+    having:
+        unsupported > 0
+query satisfying_unmatched_aggregate:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        key = event.id
+        total = sum(accounts.metric)
+    having:
+        sum(event.metric) > 0
+query global_satisfying:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        total = sum(event.metric)
+    having:
+        total > 0
+query upstream_filter_blocked:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    where missing > 0
+    group by:
+        event.id
+    select:
+        event_id = event.id
+        total = count()
+
+query window_joined_ok:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let direct = event.id
+    let chain = direct
+    let computed = event.metric + 1
+    select:
+        ordinary = accounts.label
+        ranked = row_number() window(partition by chain order by event.id)
+        navigated = lag(event.metric, 1, accounts.metric) ignore nulls window(order by direct desc)
+        framed = first_value(event.metric) ignore nulls window(order by event.id rows between unbounded preceding and current row exclude ties)
+query window_ambiguous:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        ranked = rank() window(order by id)
+query window_computed_let:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let computed = event.metric + 1
+    select:
+        ranked = rank() window(order by computed)
+query window_relation_fallback:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        ranked = rank() window(order by events.id)
+query window_sequential:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        ranked = row_number() window(order by event.id)
+        later = rank() window(order by ranked)
+query window_projection_alias:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        ordinary = event.id
+        ranked = rank() window(order by ordinary)
+query window_grouped_ok:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let key = event.id
+    let key_chain = key
+    group by:
+        key
+    select:
+        event_id = event.id
+        total = sum(accounts.metric)
+        ranked = rank() window(partition by key_chain order by total)
+        navigated = lead(total, 0, total) window(order by event_id)
+query window_grouped_raw_input:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        event_id = event.id
+        total = sum(accounts.metric)
+        ranked = rank() window(order by accounts.metric)
+query window_grouped_qualified_input:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        event_id = event.id
+        total = sum(accounts.metric)
+        ranked = rank() window(order by event.id)
+query window_global:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        total = sum(event.metric)
+        ranked = row_number() window(order by total)
+query window_named_ok:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let framed = window ordered(rows between unbounded preceding and current row exclude current row)
+    let alias = window ordered
+    let ordered = window(order by event.id desc)
+    let later = window ordered
+    select:
+        ranked = rank() window alias
+        extended = dense_rank() window ordered(partition by accounts.id)
+        framed = nth_value(event.metric, 2) from last ignore nulls window framed
+query window_named_conflict:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let base = window(order by event.id)
+    let repeated = window base(order by accounts.id)
+    select:
+        ranked = rank() window repeated
+query window_named_dangling:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let dangling = window missing
+    select:
+        ranked = rank() window dangling
+query window_named_cycle:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let first = window second
+    let second = window first
+    select:
+        ranked = rank() window first
+query window_hidden_multihop:
+    from accounts
+    let dimension = dimensions
+    inner join dimension on account_dimension(accounts, dimension)
+    let signal = signals
+    inner join signal on dimension_signals(dimension, signal)
+    select:
+        ranked = rank() window(order by dimensions.id)
+
+shape FlagRow:
+    id: Int
+    account_id: Int
+    active: Bool | None
+    flag_key = unique(id)
+source flags: FlagRow = postgres.table("flags")
+relationship account_flags(account: AccountRow, flag: FlagRow):
+    account.id == flag.account_id
+query qualify_selected:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        ranked = row_number() window(order by event.id)
+    qualify:
+        ranked <= 3 and event.account_id > 0
+query qualify_selected_input_only:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        ranked = rank() window(order by event.id)
+    qualify:
+        account_id > 0
+query qualify_hidden_only:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    qualify:
+        row_number() window(order by event.id) <= 3
+query qualify_no_window:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    qualify:
+        account_id > 0
+query qualify_unknown:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        ranked = row_number() window(order by event.id)
+    qualify:
+        missing > 0
+query qualify_joined_ambiguous:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        ranked = row_number() window(order by event.id)
+    qualify:
+        id > 0
+query qualify_cross_domain_collision:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        account_id = row_number() window(order by event.id)
+    qualify:
+        account_id > 0
+query qualify_cross_domain_qualified:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        account_id = row_number() window(order by event.id)
+    qualify:
+        event.account_id > 0
+query qualify_computed_alias:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        doubled = event.metric * 2
+        ranked = row_number() window(order by event.id)
+    qualify:
+        doubled > 0
+query qualify_direct_alias:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        renamed = event.account_id
+        ranked = row_number() window(order by event.id)
+    qualify:
+        renamed > 0
+query qualify_direct_alias_input:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        renamed = event.account_id
+        ranked = row_number() window(order by event.id)
+    qualify:
+        account_id > 0
+query qualify_let:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let key = event.account_id
+    select:
+        ranked = row_number() window(order by event.id)
+    qualify:
+        key > 0
+query qualify_grouped:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let key = event.id
+    let chain = key
+    group by:
+        key
+    select:
+        event_id = event.id
+        total = sum(accounts.metric)
+        ranked = rank() window(order by total)
+    qualify:
+        event_id > 0 and total > 0 and chain > 0
+query qualify_grouped_original:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        event_id = event.id
+        total = sum(accounts.metric)
+        ranked = rank() window(order by total)
+    qualify:
+        event.id > 0
+query qualify_selected_bool:
+    from accounts
+    let flag = flags
+    inner join flag on account_flags(accounts, flag)
+    select:
+        previous = lag(flag.active) window(order by flag.id)
+    qualify:
+        previous
+query qualify_nullable_input_bool:
+    from accounts
+    let flag = flags
+    inner join flag on account_flags(accounts, flag)
+    select:
+        ranked = rank() window(order by flag.id)
+    qualify:
+        flag.active
+query qualify_scalar_selected:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        previous = lag(event.label) window(order by event.id)
+    qualify:
+        len(previous) > 0
+query qualify_non_bool:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        ranked = rank() window(order by event.id)
+    qualify:
+        event.metric
+query qualify_aggregate_call:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        ranked = rank() window(order by event.id)
+    qualify:
+        sum(event.metric) > 0
+query qualify_hidden_rank:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    qualify:
+        rank() window(order by event.id) <= 3
+query qualify_hidden_lag:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    qualify:
+        lag(event.metric, 0, event.metric) ignore nulls window(order by event.id) > 0
+query qualify_hidden_first_rows:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    qualify:
+        first_value(event.metric) ignore nulls window(order by event.id rows between unbounded preceding and current row exclude ties) is not None
+query qualify_hidden_last_range:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    qualify:
+        last_value(event.metric) window(order by event.id range current row exclude current row) is None
+query qualify_hidden_nth_groups:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    qualify:
+        nth_value(event.metric, 2) from last ignore nulls window(order by event.id groups current row exclude group) is None
+query qualify_hidden_repeated:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    qualify:
+        row_number() window(order by event.id) <= 3 and row_number() window(order by event.id) <= 5
+query qualify_hidden_invalid:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    qualify:
+        lag(missing) window(order by event.id) > 0
+query qualify_hidden_selected_input:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        ranked = row_number() window(order by event.id)
+    qualify:
+        lag(ranked) window(order by event.id) > 0
+query qualify_upstream_window_bad:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        ranked = rank() window(order by id)
+    qualify:
+        True
+
+query final_projection:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let key = event.account_id
+    select:
+        account_id
+        bound = event.id
+        let_key = key
+        doubled = event.metric * 2
+        ranked = row_number() window(order by event.id)
+query final_alias_backward:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        first = event.account_id
+        second = first
+query final_unnamed:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event.metric + 1
+query final_duplicate:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        repeated = event.id
+        repeated = event.account_id
+query final_unknown:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        missing
+query final_order_absent:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let key = event.account_id
+    select:
+        event_id = event.id
+        ranked = row_number() window(order by event.id desc)
+    order by:
+        event.metric desc
+        key asc
+        ranked
+query final_order_input_precedence:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        account_id = row_number() window(order by event.id)
+    order by:
+        account_id
+query final_order_ambiguous_input:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        id = row_number() window(order by event.id)
+    order by:
+        id
+query final_order_projection_alias:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        renamed = event.account_id
+    order by:
+        renamed
+query final_grouped_order:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let key = event.id
+    let key_chain = key
+    group by:
+        key
+    select:
+        event_id = event.id
+        total = sum(accounts.metric)
+        ranked = rank() window(order by total)
+    order by:
+        event_id
+        total desc
+        key_chain asc
+        ranked
+query final_grouped_order_raw:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        event_id = event.id
+        total = sum(accounts.metric)
+    order by:
+        metric
+query final_grouped_order_scalar:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        event_id = event.id
+        total = sum(accounts.metric)
+    order by:
+        total + 1
+query final_global_order:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        total = sum(event.metric)
+    order by:
+        total
+query final_window_order_only:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        ranked = rank() window(order by event.id desc)
+query final_limit_zero:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    limit 0
+query final_limit_one:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    limit 1
+query final_limit_max:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    limit 9223372036854775807
+query final_limit_large:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    limit 9223372036854775808
+query final_limit_negative:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    limit -1
+query final_limit_float:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    limit 1.5
+query final_limit_string:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    limit "1"
+query final_limit_name:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    limit event_id
+query final_limit_call:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    limit len("x")
+query replay_passthrough:
+    from accounts
+    select:
+        id
+query replay_selected:
+    from accounts
+    select:
+        id
+        ranked = row_number() window(order by id)
+    qualify:
+        ranked <= 3 and id > 0
+query replay_hidden:
+    from accounts
+    select:
+        id
+    qualify:
+        row_number() window(order by id) <= 3
+query replay_no_window:
+    from accounts
+    select:
+        id
+    qualify:
+        id > 0
+query replay_global_hidden:
+    from accounts
+    select:
+        total = sum(metric)
+    qualify:
+        row_number() window(order by total) <= 1
+query replay_ambiguous:
+    from accounts
+    select:
+        id = row_number() window(order by accounts.id)
+    qualify:
+        id > 0
+query replay_order:
+    from accounts
+    let key = id
+    where id > 0
+    select:
+        id
+        ranked = row_number() window(order by id)
+    qualify:
+        ranked <= 3
+    order by:
+        metric desc
+        key asc
+        ranked
+    limit 1
+query replay_grouped:
+    from accounts
+    group by:
+        id
+    select:
+        id
+        total = sum(metric)
+        ranked = rank() window(order by total)
+    qualify:
+        ranked <= 3
+    order by:
+        id desc
+        ranked

@@ -5,4 +5,6 @@
 pub mod _editor_facts;
 pub mod _project;
 pub mod _project_explain;
+#[cfg(feature = "forge-counters")]
+pub mod forge_counters;
 pub mod py;

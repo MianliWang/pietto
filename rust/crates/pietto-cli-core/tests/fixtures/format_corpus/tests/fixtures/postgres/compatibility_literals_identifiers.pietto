@@ -1,0 +1,16 @@
+shape CompatibilityRow:
+    order: Text
+    email: Text
+
+source Rows: CompatibilityRow = postgres.table("Sales.CompatibilityRows")
+
+table LiteralCompatibility:
+    from Rows
+    where email == "\\'; --"
+    select:
+        QuotedText = "O'Reilly"
+        EscapedText = "\\'; --"
+        Truth = True
+        Count = 42
+        Ratio = 1.5
+        ReservedName = order

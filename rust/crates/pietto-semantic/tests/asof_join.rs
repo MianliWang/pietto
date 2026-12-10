@@ -2,11 +2,13 @@
 //!
 //! ```text
 //! PIETTO_ASOF_CALLS=<tools/semantic/dump_asof.py OUT.jsonl> \
-//!     cargo test -p pietto-semantic --test asof_join -- --ignored --nocapture
+//!     cargo test -p pietto-semantic --test integration asof_join:: -- --nocapture
 //! ```
 //!
 //! `lower_latest_rows` compares the rebuilt script's document bytes; `asof_form` its form
 //! (nodes as preorder ids of the clause's document) or refusal; the others their values.
+
+use crate::vectors;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -81,7 +83,14 @@ fn preorder(ast: &Ast, root: NodeId) -> Vec<NodeId> {
 fn span_text(span: &Span) -> String {
     format!(
         "{:?}:{}:{}:{}:{}:{}",
-        span.path, span.line, span.column, span.end_line, span.end_column, span.occurrence
+        span.path
+            .as_deref()
+            .map(|path| path.as_str().expect("UTF-8")),
+        span.line,
+        span.column,
+        span.end_line,
+        span.end_column,
+        span.occurrence
     )
 }
 
@@ -136,6 +145,7 @@ fn replay(record: &Value) -> (String, String) {
             let got: Vec<String> = asof::latest_row_ranges(&ast, script)
                 .into_iter()
                 .map(|(path, line, column, end_line, end_column)| {
+                    let path = path.as_deref().map(|path| path.as_str().expect("UTF-8"));
                     format!("{path:?}:{line}:{column}:{end_line}:{end_column}")
                 })
                 .collect();
@@ -268,10 +278,8 @@ fn replay(record: &Value) -> (String, String) {
 }
 
 #[test]
-#[ignore = "needs PIETTO_ASOF_CALLS from tools/semantic/dump_asof.py"]
 fn asof_join_calls_match_the_oracle() {
-    let path = std::env::var_os("PIETTO_ASOF_CALLS").expect("PIETTO_ASOF_CALLS");
-    let calls = std::fs::read_to_string(path).expect("calls");
+    let calls = vectors::oracle_text("PIETTO_ASOF_CALLS", "asof.jsonl.zst");
     let mut tally: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
     let mut failures = Vec::new();
     for line in calls.lines() {

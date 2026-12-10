@@ -206,8 +206,7 @@ fn rows_carrier_laws_match_the_oracle() {
     let real = |v: &Value| catalog[usize::try_from(int(v)).unwrap()].clone();
     let group = |v: &Value| items(v).iter().map(real).collect::<Vec<_>>();
     let (mut cases, mut failures) = (0, Vec::new());
-    let loud = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    let quiet = crate::thread_hook::thread_panic_hook(|_| {});
     for raw in lines {
         let line = read(raw);
         let (name, a, want) = (
@@ -553,7 +552,7 @@ fn rows_carrier_laws_match_the_oracle() {
             failures.push(String::new());
         }
     }
-    std::panic::set_hook(loud);
+    drop(quiet);
     eprintln!(
         "rows carriers: {}/{} calls equal",
         cases - failures.len(),

@@ -2,6 +2,8 @@
 //! against `tools/oracle-dumps/dump_module_facts.py` (one JSON line per oracle builder call).
 //! The committed fixture always runs; `PIETTO_MODULE_FACTS=<dump.jsonl>` runs a full dump.
 
+use crate::vectors;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -468,7 +470,13 @@ fn run_case(case: &Value) -> Result<Vec<String>, String> {
 }
 
 fn check_file(path: &std::path::Path) {
-    let data = std::fs::read_to_string(path).expect("a dump");
+    check_text(
+        &path.display().to_string(),
+        &std::fs::read_to_string(path).expect("a dump"),
+    );
+}
+
+fn check_text(name: &str, data: &str) {
     let (mut cases, mut equal) = (0, 0);
     let mut first = Vec::new();
     for line in data.lines() {
@@ -498,7 +506,7 @@ fn check_file(path: &std::path::Path) {
             first.push(format!("{}: {got:?}", text(field(&case, "id"))));
         }
     }
-    eprintln!("{}: {equal}/{cases} byte-equal", path.display());
+    eprintln!("{}: {equal}/{cases} byte-equal", name);
     assert!(first.is_empty(), "{equal}/{cases} equal; {first:#?}");
 }
 
@@ -510,8 +518,9 @@ fn committed_fixture() {
 }
 
 #[test]
-#[ignore = "needs PIETTO_MODULE_FACTS, the full dump"]
 fn full_dump() {
-    let path = std::env::var("PIETTO_MODULE_FACTS").expect("PIETTO_MODULE_FACTS: the full dump");
-    check_file(std::path::Path::new(&path));
+    check_text(
+        "module_facts.jsonl.zst",
+        &vectors::oracle_text("PIETTO_MODULE_FACTS", "module_facts.jsonl.zst"),
+    );
 }

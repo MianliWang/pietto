@@ -2,13 +2,15 @@
 #![allow(dead_code)] // each test binary uses part of it
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
 use pietto_ast::ast_nodes::{Ast, NodeId, Span};
 use pietto_ast::codec::decode_document;
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
+
+#[path = "../../../pietto-ast/tests/vectors/mod.rs"]
+pub mod vectors;
 
 pub fn span(span: &Span) -> String {
     format!(
@@ -54,13 +56,9 @@ fn field<'v>(value: &'v Value, name: &str) -> &'v Value {
         .1
 }
 
-fn env(name: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os(name).expect(name))
-}
-
-/// The oracle's facts by dump name, read from the file `$<facts_var>` names.
-pub fn expected(facts_var: &str) -> BTreeMap<String, Vec<String>> {
-    let oracle = std::fs::read_to_string(env(facts_var)).expect("facts");
+/// The oracle's facts by dump name: the file `$<facts_var>` names, else the in-tree `vector`.
+pub fn expected(facts_var: &str, vector: &str) -> BTreeMap<String, Vec<String>> {
+    let oracle = vectors::oracle_text(facts_var, vector);
     let mut expected = BTreeMap::new();
     for line in oracle.lines() {
         let entry = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
@@ -75,29 +73,29 @@ pub fn expected(facts_var: &str) -> BTreeMap<String, Vec<String>> {
     expected
 }
 
-fn listed(dir: &Path, prefix: &str) -> Vec<(String, PathBuf)> {
-    let index = std::fs::read_to_string(dir.join("index.jsonl")).expect("index.jsonl");
-    index
-        .lines()
-        .map(|line| {
+/// Every corpus dump (`$PIETTO_AST_DUMPS`, else the in-tree pack) and handmade dump
+/// (`$<handmade_var>`, else the in-tree pack `handmade_pack`) whose text holds one of `needles`,
+/// decoded, with its dump name.
+pub fn sources(
+    handmade_var: &str,
+    handmade_pack: &str,
+    needles: &[&str],
+) -> Vec<(String, Ast, Option<NodeId>)> {
+    let corpus = |name: &str| vectors::ast_dump(name);
+    let handmade = |name: &str| vectors::pack_file(handmade_var, handmade_pack, name);
+    let mut found = Vec::new();
+    for (prefix, read) in [
+        ("", &corpus as &dyn Fn(&str) -> String),
+        ("handmade:", &handmade),
+    ] {
+        for line in read("index.jsonl").lines() {
             let entry = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
             let dump = text(field(&entry, "dump"));
-            (format!("{prefix}{dump}"), dir.join(dump))
-        })
-        .collect()
-}
-
-/// Every corpus dump (`$PIETTO_AST_DUMPS`) and handmade dump (`$<handmade_var>`)
-/// whose text holds one of `needles`, decoded, with its dump name.
-pub fn sources(handmade_var: &str, needles: &[&str]) -> Vec<(String, Ast, Option<NodeId>)> {
-    let mut found = Vec::new();
-    let mut all = listed(&env("PIETTO_AST_DUMPS"), "");
-    all.extend(listed(&env(handmade_var), "handmade:"));
-    for (name, path) in all {
-        let text = std::fs::read_to_string(&path).expect("dump");
-        if needles.iter().any(|needle| text.contains(needle)) {
-            let (ast, root) = decode_document(&text).expect("decode");
-            found.push((name, ast, root));
+            let text = read(&dump);
+            if needles.iter().any(|needle| text.contains(needle)) {
+                let (ast, root) = decode_document(&text).expect("decode");
+                found.push((format!("{prefix}{dump}"), ast, root));
+            }
         }
     }
     found

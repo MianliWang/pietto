@@ -1,0 +1,2 @@
+constraint valid_email(x: Text | None) -> Bool:
+    return x is not None and x like "%@%"

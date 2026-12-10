@@ -1116,6 +1116,8 @@ pub fn classify(
     position: &ProjectSQLLiteralPosition,
     policy: ProjectSQLLiteralPolicy,
 ) -> Result<Option<ProjectSQLLiteralReason>, Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan_requirements::calls::hit("literals.classify");
     use ProjectSQLLiteralReason as Why;
     use ProjectSQLLiteralRole as R;
     if position
@@ -1323,6 +1325,8 @@ pub fn build(
     policy: ProjectSQLLiteralPolicy,
     r#ref: &mut dyn FnMut(ProjectSQLPlanRefKind) -> Arc<ProjectSQLPlanRef>,
 ) -> Result<ProjectSQLLiteralBuild, Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan_requirements::calls::hit("literals.build");
     use crate::_project::project_sql_plan_expressions::ProjectSQLBoundLiteral;
     use ProjectSQLPlanRefKind as K;
     let (mut sites, mut slots, mut values, mut uses) =

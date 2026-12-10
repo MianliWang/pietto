@@ -1,0 +1,6 @@
+shape User:
+    id: UUID
+    email: Text | None
+
+source users: User =  postgres.table("public.users")
+source raw_events =  postgres.table("public.events")

@@ -366,19 +366,26 @@ pub fn emit_compiled(
     named: Option<&[PyValue]>,
     exec: &impl ExecArtifactPort,
 ) -> R<Emitted> {
-    let records: Records = (root.description.records())
-        .map(|r| (r.address.clone(), r.clone()))
-        .collect();
-    let Some(form) = pairing::compiled_form(&records) else {
-        return _emit_compiled(root, values, named, exec);
-    };
-    if let Ok(emitted) = _emit_compiled(root, values, named, exec)
-        && std::str::from_utf8(&emitted.0.rendered.sql)
-            .is_ok_and(|sql| pairing::sql_form(sql, form))
-    {
-        return Ok(emitted);
-    }
-    pairing::closed(|| _emit_compiled(root, values, named, exec))
+    #[cfg(feature = "forge-hooks")]
+    let _caller = pietto_project_core::_project::forge_hooks::frame(
+        "project_compiled_lowering.emit_compiled",
+    );
+    // py: `@entry`: join the caller's verification scope, or open one for this call.
+    pietto_project_base::_project::project_verification_scope::entry(|| {
+        let records: Records = (root.description.records())
+            .map(|r| (r.address.clone(), r.clone()))
+            .collect();
+        let Some(form) = pairing::compiled_form(&records) else {
+            return _emit_compiled(root, values, named, exec);
+        };
+        if let Ok(emitted) = _emit_compiled(root, values, named, exec)
+            && std::str::from_utf8(&emitted.0.rendered.sql)
+                .is_ok_and(|sql| pairing::sql_form(sql, form))
+        {
+            return Ok(emitted);
+        }
+        pairing::closed(|| _emit_compiled(root, values, named, exec))
+    })
 }
 
 /// py: `_project/project_compiled_lowering.py:77`

@@ -93,6 +93,68 @@ fn uncaught(error: impl std::fmt::Debug) -> ! {
     panic!("uncaught exception: {error:?}")
 }
 
+/// Test-only stage seam (L5 forge ports, ruling Q2 (b); compiled only under `cargo test`): the
+/// stages a single-file command reached on this thread, and the result or fault a test stands
+/// in for one stage, where the Python tests monkeypatch `cli.parser_api`, `cli.semantic_api`,
+/// `cli.ir_api`, the SQL backends and `cli.os.replace`.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    type Parsed =
+        Result<pietto_syntax::parser_api::ParseResult, pietto_syntax::parser_api::ReadError>;
+
+    thread_local! {
+        pub(crate) static REACHED: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        pub(crate) static PARSE: RefCell<Option<Parsed>> = const { RefCell::new(None) };
+        pub(crate) static IR: RefCell<Option<Arc<pietto_ir::ir::model::IrResult>>> =
+            const { RefCell::new(None) };
+        pub(crate) static SQL: RefCell<Option<pietto_sql::sql::model::SqlResult>> =
+            const { RefCell::new(None) };
+        pub(crate) static REPLACE: RefCell<Option<std::io::Error>> = const { RefCell::new(None) };
+        pub(crate) static SEMANTIC: RefCell<Option<Arc<pietto_semantic::semantic::model::SemanticResult>>> =
+            const { RefCell::new(None) };
+        /// A test's action at each named point of formatting (`cli::at`), where the Python tests
+        /// wrap `_read_selected_source`, `format_source`, `open_replacement` and `os.replace`.
+        pub(crate) static AT: RefCell<Option<Box<At>>> = const { RefCell::new(None) };
+        /// `path_trust._supports_directory_relative_open` patched to `False`.
+        pub(crate) static NO_DIRECTORY_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(crate) type At = dyn FnMut(&'static str, &str) -> std::io::Result<()>;
+}
+
+/// Records that a command reached `_stage` (test builds only; see [`seam`]).
+fn reached(_stage: &'static str) {
+    #[cfg(test)]
+    seam::REACHED.with_borrow_mut(|stages| stages.push(_stage));
+}
+
+/// Runs a test's action at the named point `_point` of formatting, on module `_name` where it
+/// has one (test builds only; see [`seam`]); its error is the fault the wrapped call raised.
+fn at(_point: &'static str, _name: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(mut action) = seam::AT.take() {
+        let result = action(_point, _name);
+        seam::AT.set(Some(action));
+        return result;
+    }
+    Ok(())
+}
+
+/// `cli.parser_api.parse_file`: each single-file command reads its input through it.
+fn parse_file(
+    path: &PyStr,
+) -> Result<pietto_syntax::parser_api::ParseResult, pietto_syntax::parser_api::ReadError> {
+    reached("parse");
+    #[cfg(test)]
+    if let Some(stand_in) = seam::PARSE.take() {
+        return stand_in;
+    }
+    pietto_syntax::parser_api::parse_file(path)
+}
+
 /// `sys.argv[1:]`.
 #[must_use]
 pub fn sys_argv() -> Vec<PyStr> {
@@ -104,6 +166,9 @@ pub fn sys_argv() -> Vec<PyStr> {
 
 /// `shutil.get_terminal_size().columns`, read once per process.
 fn columns() -> i64 {
+    if let Some(columns) = SHELL.with_borrow(|shell| shell.as_ref().map(|shell| shell.columns)) {
+        return columns;
+    }
     static COLUMNS: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
         let env = std::env::var_os("COLUMNS").map(|value| pyvalue::os::fsdecode(&value));
         pietto_argparse::shutil::terminal_columns(env.as_ref(), terminal_width)
@@ -245,7 +310,7 @@ fn path_error(kind: &str, message: impl Into<PyStr>, path: &PyStr) -> Arc<CliErr
 /// py: `cli.py:173`
 pub fn _main(arguments: &[PyStr]) -> Out<i64> {
     let columns = columns();
-    let parser = _build_parser(columns, _package_version());
+    let parser = _build_parser(columns, &_package_version());
     if arguments.is_empty() {
         _print_message(&parser.format_help(columns))?;
         return Ok(0);
@@ -348,6 +413,10 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
 /// buffered stdout keeps a frame that failed but fit its buffer, so `main`'s last flush fails
 /// again: the session then ends as a `_StdoutWriteError`.
 fn _run_lsp() -> Out<i64> {
+    if SHELL.with_borrow(Option::is_some) {
+        LSP.set(true);
+        return Ok(0);
+    }
     let (code, unsent) = lsp_session();
     match unsent {
         Some(unsent) => Err(_StdoutWriteError {
@@ -376,12 +445,12 @@ fn lsp_session() -> (i64, Option<pietto_lsp::_lsp::Unsent>) {
                 .filter(|size| *size > 1)
                 .map_or(8192, |size| usize::try_from(size).unwrap_or(usize::MAX));
             let (code, unsent) =
-                pietto_lsp::_lsp::serve(std::io::stdin(), file, _package_version());
+                pietto_lsp::_lsp::serve(std::io::stdin(), file, &_package_version());
             (code, unsent.filter(|unsent| unsent.bytes <= buffer))
         }
         // shortcut: a closed descriptor 1 (Python: `sys.stdout` is None, a traceback) fails as
         // a closed output; upgrade if the harness tests it.
-        Err(_) => pietto_lsp::_lsp::serve(std::io::stdin(), std::io::stdout(), _package_version()),
+        Err(_) => pietto_lsp::_lsp::serve(std::io::stdin(), std::io::stdout(), &_package_version()),
     }
 }
 
@@ -395,11 +464,11 @@ fn lsp_session() -> (i64, Option<pietto_lsp::_lsp::Unsent>) {
             let (code, unsent) = pietto_lsp::_lsp::serve(
                 std::io::stdin(),
                 std::fs::File::from(handle),
-                _package_version(),
+                &_package_version(),
             );
             (code, unsent.filter(|unsent| unsent.bytes <= 8192))
         }
-        Err(_) => pietto_lsp::_lsp::serve(std::io::stdin(), std::io::stdout(), _package_version()),
+        Err(_) => pietto_lsp::_lsp::serve(std::io::stdin(), std::io::stdout(), &_package_version()),
     }
 }
 
@@ -489,6 +558,7 @@ fn check_mode_argument() -> Arg {
 pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
     let mut parser = ArgumentParser::new("pietto");
     parser.description = Some("Pietto semantic SQL authoring tools.".into());
+    parser.set_python(shell_python());
     parser.add_argument(Arg::option(&["--version"]).version(&format!("%(prog)s {version}")));
     parser.add_subparsers(Some("command"), columns);
     let check = parser
@@ -617,6 +687,7 @@ fn _configure_explain_parser(parser: &mut ArgumentParser) {
 /// py: `cli.py:431`
 pub fn _build_check_json_parser() -> ArgumentParser {
     let mut parser = ArgumentParser::new("pietto check");
+    parser.set_python(shell_python());
     parser.add_argument(
         Arg::positional("path")
             .type_(PATH)
@@ -631,6 +702,7 @@ pub fn _build_check_json_parser() -> ArgumentParser {
 /// py: `cli.py:450`
 pub fn _build_emit_sql_json_parser() -> ArgumentParser {
     let mut parser = ArgumentParser::new("pietto emit-sql");
+    parser.set_python(shell_python());
     parser.add_argument(
         Arg::positional("path")
             .type_(PATH)
@@ -868,6 +940,11 @@ fn _emitted(
     script: Id<Script>,
     source: Option<&str>,
 ) -> SqlResult {
+    reached("sql");
+    #[cfg(test)]
+    if let Some(stand_in) = seam::SQL.take() {
+        return stand_in;
+    }
     match dialect {
         "sqlite" => {
             let constant = ast
@@ -909,6 +986,15 @@ struct Analysed {
 }
 
 fn analyse(mut nodes: Ast, script: Id<Script>, check_mode: Option<CheckMode>) -> Analysed {
+    reached("semantic");
+    #[cfg(test)]
+    if let Some(semantic) = seam::SEMANTIC.take() {
+        return Analysed {
+            nodes,
+            script,
+            semantic,
+        };
+    }
     let semantic = pietto_semantic::semantic::analyzer::analyze(&mut nodes, script, check_mode);
     Analysed {
         nodes,
@@ -919,6 +1005,11 @@ fn analyse(mut nodes: Ast, script: Id<Script>, check_mode: Option<CheckMode>) ->
 
 impl Analysed {
     fn build_ir(&self) -> Arc<pietto_ir::ir::model::IrResult> {
+        reached("ir");
+        #[cfg(test)]
+        if let Some(stand_in) = seam::IR.take() {
+            return stand_in;
+        }
         pietto_ir::ir::builder::build_ir(
             &self.nodes,
             self.semantic.script.unwrap_or(self.script),
@@ -971,6 +1062,7 @@ pub fn _run_project_check(root: &PyStr, output_format: &str) -> Out<i64> {
     let parse_result = check_project_parse_only(&mut ast, &root, None, &Default::default());
     if output_format == _FORMAT_JSON {
         if parse_result.ok() {
+            reached("project-semantic");
             let (semantic_diagnostics, semantic_ok, related) =
                 check_project_semantics(&mut ast, &parse_result);
             _print_project_check_json(&parse_result, &semantic_diagnostics, &related)?;
@@ -1001,6 +1093,7 @@ pub fn _run_project_check(root: &PyStr, output_format: &str) -> Out<i64> {
     if _has_errors(&parse_result.diagnostics) {
         return Ok(_EXIT_DIAGNOSTIC_ERROR);
     }
+    reached("project-semantic");
     let (semantic_diagnostics, semantic_ok, _) = check_project_semantics(&mut ast, &parse_result);
     _render_diagnostics(&semantic_diagnostics, &PyStr::from("."));
     if !semantic_ok {
@@ -1057,7 +1150,7 @@ pub fn _run_check(
     check_mode: Option<CheckMode>,
     settings: &[(PyStr, PyStr)],
 ) -> Out<i64> {
-    let parse_result = match pietto_syntax::parser_api::parse_file(path) {
+    let parse_result = match parse_file(path) {
         Ok(result) => result,
         Err(error) => {
             let message = _cli_error_message(&read_failure(error), Some(path));
@@ -1160,7 +1253,7 @@ pub fn _run_explain(
 ) -> Out<i64> {
     use SemanticMetadataFailureStage::{Ir, Parse, Semantic};
     let json = output_format == _FORMAT_JSON;
-    let parse_result = match pietto_syntax::parser_api::parse_file(path) {
+    let parse_result = match parse_file(path) {
         Ok(result) => result,
         Err(error) => {
             if json {
@@ -1223,6 +1316,7 @@ pub fn _run_explain(
         return _render_explain_failure(path, json, Ir, &diagnostics, None);
     }
     let script = analysed.semantic.script.unwrap_or(analysed.script);
+    reached("metadata");
     let artifact = pietto_metadata::_metadata::builder::build_semantic_metadata_artifact(
         &analysed.nodes,
         Some(StrOrPath::Path(path)),
@@ -1313,7 +1407,7 @@ pub fn _run_project_explain(root: &PyStr, output_format: &str) -> Out<i64> {
                 &result.envelope,
             )
             .unwrap_or_else(|e| uncaught(e));
-        _write_stdout(&document)?;
+        _write_stdout_bytes(&document)?;
     } else {
         let text =
             pietto_explain::_project_explain::text::render_project_explain_text(&result.envelope)
@@ -1359,7 +1453,7 @@ pub fn _run_project_relation_columns(root: &PyStr, output_format: &str) -> Out<i
     }
     let result = build_project_relation_columns(&os_path(root)?);
     if output_format == _FORMAT_JSON {
-        _write_stdout(&serialize_project_relation_columns(&result))?;
+        _write_stdout_bytes(&serialize_project_relation_columns(&result))?;
         return Ok(result.exit_code);
     }
     for error in &result.cli_errors {
@@ -1415,7 +1509,7 @@ pub fn _run_migrate(path: &PyStr) -> Out<i64> {
     let Some(source) = result.source else {
         return Ok(_EXIT_DIAGNOSTIC_ERROR);
     };
-    _write_stdout(source.as_bytes())?;
+    _write_stdout_bytes(source.as_bytes())?;
     Ok(0)
 }
 
@@ -1448,7 +1542,7 @@ pub fn _run_fmt(path: &PyStr, check: bool, write: bool) -> Out<i64> {
         return Ok(_EXIT_DIAGNOSTIC_ERROR);
     }
     if !write {
-        _write_stdout(source.as_bytes())?;
+        _write_stdout_bytes(source.as_bytes())?;
         return Ok(0);
     }
     // Again, as it may have changed since.
@@ -1472,7 +1566,11 @@ pub fn _run_fmt(path: &PyStr, check: bool, write: bool) -> Out<i64> {
 }
 
 /// py: `cli.py:919` — every directory-relative operation project formatting uses.
-const fn _supports_project_fmt_directory_writes() -> bool {
+pub(crate) fn _supports_project_fmt_directory_writes() -> bool {
+    #[cfg(test)]
+    if seam::NO_DIRECTORY_WRITES.get() {
+        return false;
+    }
     pietto_project_base::_project::path_trust::_supports_directory_relative_open()
 }
 
@@ -1502,6 +1600,7 @@ pub fn _run_project_fmt(root: &PyStr, write: bool) -> Out<i64> {
         (write && _supports_project_fmt_directory_writes()).then_some(&mut directories),
         1000 - 5,
     );
+    at("read", "").unwrap_or_else(|e| uncaught(e));
     if !errors.is_empty() {
         for error in &errors {
             _print_project_error(error);
@@ -1542,10 +1641,12 @@ pub fn _run_project_fmt(root: &PyStr, write: bool) -> Out<i64> {
             Source::ProjectTrustedSourceSnapshot(source) => source,
         };
         let name = source.path();
-        match pietto_syntax::source_format::format_source(
+        let formatted = pietto_syntax::source_format::format_source(
             &source.source_text,
             Some(StrOrPath::Str(&name)),
-        ) {
+        );
+        at("format", name.as_str().unwrap_or_default()).unwrap_or_else(|e| uncaught(e));
+        match formatted {
             Err(error) => {
                 _print_cli_error(&name, &error.0);
                 refused = true;
@@ -1745,6 +1846,7 @@ fn replace_in_directory(
         let (mut temporary, temporary_name) =
             open_replacement(path, Some(std::os::fd::AsFd::as_fd(&directory)))?;
         temporary_path = Some(temporary_name.clone());
+        at("temporary", "")?;
         temporary.write_all(data)?;
         drop(temporary);
         let mut read = Vec::new();
@@ -1766,6 +1868,7 @@ fn replace_in_directory(
         if directory_state.physical_identity != verified_state.physical_identity {
             return Err(changed());
         }
+        at("replace-at", "")?;
         rustix::fs::renameat(&directory, &temporary_name, &directory, name)
             .map_err(|errno| std::io::Error::from_raw_os_error(errno.raw_os_error()))?;
         temporary_path = None;
@@ -1871,7 +1974,7 @@ pub fn _run_emit_sql_json(
         print(&[], &[error], &[], output.as_ref())?;
         return Ok(_EXIT_USAGE_ERROR);
     }
-    let parse_result = match pietto_syntax::parser_api::parse_file(path) {
+    let parse_result = match parse_file(path) {
         Ok(result) => result,
         Err(error) => {
             let error = path_error(
@@ -1976,9 +2079,17 @@ fn _print_emit_sql_json(
 
 /// py: `cli.py:1682` — the explicit project emit-sql mode and its exact stream bytes.
 fn _run_project_emit_sql(arguments: &[PyStr]) -> Out<i64> {
-    let Ok(result) =
-        pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql(arguments)
-    else {
+    let shell =
+        SHELL.with_borrow(|shell| shell.as_ref().map(|shell| (shell.columns, shell.python)));
+    let result = match shell {
+        Some((columns, python)) => {
+            pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql_at(
+                arguments, columns, python,
+            )
+        }
+        None => pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql(arguments),
+    };
+    let Ok(result) = result else {
         // `main`'s `except UnicodeEncodeError`: `_print_output_encoding_error`.
         return Err(_StdoutWriteError {
             note: Some(ENCODE_ERROR.to_owned()),
@@ -1989,6 +2100,13 @@ fn _run_project_emit_sql(arguments: &[PyStr]) -> Out<i64> {
         _write_stderr_py(&result.stderr);
     }
     if !result.stdout.is_empty() {
+        let mut note = "pietto emit-sql: error: standard output could not be written".to_owned();
+        if result.written {
+            note.push_str("; the replaced artifact file is kept");
+        }
+        if _chunk(|| Chunk::Bytes(result.stdout.clone(), Some(note))) {
+            return Ok(result.exit_code);
+        }
         let written = _write_stdout(&result.stdout).and_then(|()| _flush_stdout());
         if let Err(error) = written {
             let mut note =
@@ -2028,7 +2146,7 @@ pub fn _run_emit_sql(
         _print_cli_error(output_path, &_cli_error_message(&error, Some(output_path)));
         return Ok(_EXIT_USAGE_ERROR);
     }
-    let parse_result = match pietto_syntax::parser_api::parse_file(path) {
+    let parse_result = match parse_file(path) {
         Ok(result) => result,
         Err(error) => {
             _print_cli_error(path, &_cli_error_message(&read_failure(error), Some(path)));
@@ -2152,6 +2270,11 @@ pub fn _replace_file(
                 )));
             }
         }
+        #[cfg(test)]
+        if let Some(fault) = seam::REPLACE.take() {
+            return Err(fault.into());
+        }
+        at("replace-path", "")?;
         std::fs::rename(&temporary_path, path)?;
         Ok(())
     })();
@@ -2293,14 +2416,28 @@ pub fn _cli_error_message(error: &CliFailure, path: Option<&PyStr>) -> String {
         CliFailure::Os(error) => error,
     };
     let errno = pyvalue::oserror::errno(error);
-    let class_reason = errno.and_then(|code| match code {
-        _ if code == libc_errno::ENOENT => Some("No such file or directory"),
-        _ if code == libc_errno::EISDIR => Some("Is a directory"),
-        _ if code == libc_errno::ENOTDIR => Some("Not a directory"),
-        _ if code == libc_errno::EACCES || code == libc_errno::EPERM => Some("Permission denied"),
-        _ if code == libc_errno::EEXIST => Some("File exists"),
-        _ => None,
-    });
+    let class_reason = match errno {
+        Some(code) => match code {
+            _ if code == libc_errno::ENOENT => Some("No such file or directory"),
+            _ if code == libc_errno::EISDIR => Some("Is a directory"),
+            _ if code == libc_errno::ENOTDIR => Some("Not a directory"),
+            _ if code == libc_errno::EACCES || code == libc_errno::EPERM => {
+                Some("Permission denied")
+            }
+            _ if code == libc_errno::EEXIST => Some("File exists"),
+            _ => None,
+        },
+        // An error with no OS code (Python's `PermissionError("...")`) takes its class from
+        // its kind.
+        None => match error.kind() {
+            std::io::ErrorKind::NotFound => Some("No such file or directory"),
+            std::io::ErrorKind::IsADirectory => Some("Is a directory"),
+            std::io::ErrorKind::NotADirectory => Some("Not a directory"),
+            std::io::ErrorKind::PermissionDenied => Some("Permission denied"),
+            std::io::ErrorKind::AlreadyExists => Some("File exists"),
+            _ => None,
+        },
+    };
     let mut reason = class_reason.unwrap_or(match errno {
         Some(code) if code == libc_errno::ENOSPC => "No space left on device",
         Some(code) if code == libc_errno::EROFS => "Read-only file system",
@@ -2308,8 +2445,7 @@ pub fn _cli_error_message(error: &CliFailure, path: Option<&PyStr>) -> String {
         Some(code) if code == libc_errno::ELOOP => "Too many levels of symbolic links",
         _ => "Operating system error",
     });
-    let permission =
-        errno.is_some_and(|code| code == libc_errno::EACCES || code == libc_errno::EPERM);
+    let permission = class_reason == Some("Permission denied");
     // `Path.is_dir()` is False on the `ValueError` of a path the codec cannot encode.
     if permission
         && path.is_some_and(|path| pyvalue::os::fsencode(path).is_ok_and(|path| path.is_dir()))
@@ -2379,6 +2515,12 @@ pub fn on_command_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
 
 /// Writes `bytes` as given to the capture when one is installed, else to fd 1 (`stdout`) or fd 2.
 fn _emit(stdout: bool, bytes: &[u8]) -> std::io::Result<()> {
+    if _chunk(|| match stdout {
+        true => Chunk::Text(bytes.to_vec()),
+        false => Chunk::Stderr(bytes.to_vec()),
+    }) {
+        return Ok(());
+    }
     let captured = CAPTURED.with_borrow_mut(|slot| {
         slot.as_mut()
             .map(|(out, err)| if stdout { out } else { err }.extend_from_slice(bytes))
@@ -2392,7 +2534,7 @@ fn _emit(stdout: bool, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Flushes fd 1 (`stdout`) or fd 2; a capture has nothing to flush.
 fn _flush(stdout: bool) -> std::io::Result<()> {
-    match CAPTURED.with_borrow(Option::is_some) {
+    match CAPTURED.with_borrow(Option::is_some) || CHUNKS.with_borrow(Option::is_some) {
         true => Ok(()),
         false if stdout => std::io::stdout().flush(),
         false => std::io::stderr().flush(),
@@ -2417,6 +2559,15 @@ fn _write_stdout_py(text: &PyStr) -> Out<()> {
             cause: None,
         }),
     }
+}
+
+/// `_write_stdout` of bytes Python writes to `sys.stdout.buffer`: fmt's and migrate's source and
+/// the JSON of project explain and of the relation columns.
+fn _write_stdout_bytes(output: &[u8]) -> Out<()> {
+    if _chunk(|| Chunk::Bytes(output.to_vec(), None)) {
+        return Ok(());
+    }
+    _write_stdout(output)
 }
 
 /// py: `cli.py:1993`
@@ -2449,7 +2600,8 @@ fn _write_stderr_py(text: &PyStr) {
 // shortcut: stdout's `surrogateescape` is CPython's under E0 (LC_CTYPE C.UTF-8); a strict
 // locale's stdout fails on every surrogate; read the locale if the binary ever runs outside E0.
 fn _encoded(stdout: bool, text: &PyStr) -> Option<Vec<u8>> {
-    let errors = match (CAPTURED.with_borrow(Option::is_some), stdout) {
+    let captured = CAPTURED.with_borrow(Option::is_some) || CHUNKS.with_borrow(Option::is_some);
+    let errors = match (captured, stdout) {
         (true, _) => Errors::SurrogatePass,
         (false, true) => Errors::SurrogateEscape,
         (false, false) => Errors::BackslashReplace,
@@ -2509,10 +2661,92 @@ fn _has_errors(diagnostics: &[Arc<Diagnostic>]) -> bool {
         .any(|diagnostic| diagnostic.severity == Severity::Error)
 }
 
-/// py: `cli.py:2095` — the installed package's version.
-// shortcut: the source-tree fallback; the wheel build passes its version here once lane native lands.
-pub fn _package_version() -> &'static str {
-    _FALLBACK_VERSION
+/// py: `cli.py:2095` — the installed package's version: the native shell's, else the source
+/// tree's fallback.
+pub fn _package_version() -> String {
+    SHELL
+        .with_borrow(|shell| shell.as_ref().map(|shell| shell.version.clone()))
+        .unwrap_or_else(|| _FALLBACK_VERSION.to_owned())
+}
+
+/// The interpreter whose argparse text a parser prints: the native shell's, else the anchor.
+fn shell_python() -> pietto_argparse::Version {
+    SHELL
+        .with_borrow(|shell| shell.as_ref().map(|shell| shell.python))
+        .unwrap_or(pietto_argparse::Version::ANCHOR)
+}
+
+/// What the native shell (`pietto._native.cli_main`) gives [`_main`]: the terminal width
+/// (`shutil.get_terminal_size().columns`), the package version and the interpreter's version,
+/// whose argparse text the parsers print (R-W9-45).
+#[derive(Clone, Debug)]
+pub struct Shell {
+    pub columns: i64,
+    pub version: String,
+    pub python: pietto_argparse::Version,
+}
+
+/// One write of [`_main`] under [`run_in_shell`], in order: stdout text (Python writes it to
+/// `sys.stdout`), stdout bytes (to `sys.stdout.buffer`; with the note a failed write or flush
+/// reports) and stderr text. Text keeps lone surrogates (`surrogatepass`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Chunk {
+    Text(Vec<u8>),
+    Bytes(Vec<u8>, Option<String>),
+    Stderr(Vec<u8>),
+}
+
+/// How [`_main`] ended under [`run_in_shell`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellEnd {
+    /// The exit code.
+    Exit(i64),
+    /// `pietto lsp`: the shell serves the session on its own streams.
+    Lsp,
+    /// `main`'s `_StdoutWriteError` with a note (`terminal output could not be encoded`).
+    Note(String),
+}
+
+std::thread_local! {
+    /// The native shell's context while [`run_in_shell`] runs on this thread.
+    static SHELL: std::cell::RefCell<Option<Shell>> = const { std::cell::RefCell::new(None) };
+    /// The ordered writes [`run_in_shell`] collects on this thread.
+    static CHUNKS: std::cell::RefCell<Option<Vec<Chunk>>> = const { std::cell::RefCell::new(None) };
+    /// Whether [`_main`] reached `pietto lsp` under [`run_in_shell`].
+    static LSP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Records `chunk()` when [`run_in_shell`] collects this thread's writes; false otherwise.
+fn _chunk(chunk: impl FnOnce() -> Chunk) -> bool {
+    CHUNKS
+        .with_borrow_mut(|chunks| chunks.as_mut().map(|chunks| chunks.push(chunk())))
+        .is_some()
+}
+
+/// `cli.py`'s `_main(arguments)` for the native shell (L5: the Python implementation retired):
+/// every write is collected in order for the shell to replay through its own writers, so closed
+/// and failing streams behave as Python's do. Python's command reaches no file after a failed
+/// write, while here the command has run before the shell writes: the seams already accept that
+/// (blueprint 2.3). Call it on the command stack ([`on_command_stack`]).
+pub fn run_in_shell(arguments: &[PyStr], shell: Shell) -> (ShellEnd, Vec<Chunk>) {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHELL.set(None);
+            CHUNKS.set(None);
+            LSP.set(false);
+        }
+    }
+    let _restore = Restore;
+    SHELL.set(Some(shell));
+    CHUNKS.set(Some(Vec::new()));
+    LSP.set(false);
+    let end = match _main(arguments) {
+        Ok(_) if LSP.get() => ShellEnd::Lsp,
+        Ok(code) => ShellEnd::Exit(code),
+        Err(error) => ShellEnd::Note(error.note.unwrap_or_else(|| ENCODE_ERROR.to_owned())),
+    };
+    (end, CHUNKS.take().unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -2586,6 +2820,94 @@ mod tests {
         };
         assert_eq!(message(2), "No such file or directory (errno 2)");
         assert_eq!(message(28), "No space left on device (errno 28)");
+        assert_eq!(message(30), "Read-only file system (errno 30)");
         assert_eq!(message(5), "Operating system error (errno 5)");
+        // Windows reports opening a directory as EACCES: a directory path reads as one, any
+        // other path keeps the permission reason (ported from tests/test_cli_check*.py).
+        let denied = |path: &str| {
+            _cli_error_message(
+                &CliFailure::Os(std::io::Error::from_raw_os_error(libc_errno::EACCES)),
+                Some(&PyStr::from(path)),
+            )
+        };
+        let directory = std::env::temp_dir();
+        let code = libc_errno::EACCES;
+        assert_eq!(
+            denied(directory.to_str().unwrap()),
+            format!("Is a directory (errno {code})")
+        );
+        assert_eq!(
+            denied(directory.join("pietto-no-such-entry").to_str().unwrap()),
+            format!("Permission denied (errno {code})")
+        );
+    }
+
+    /// CLI text escapes a diagnostic's path and message controls but prints an artifact's SQL
+    /// verbatim between its name line and `;` (ported from `tests/test_cli_security.py`'s
+    /// PSEC-006).
+    #[test]
+    fn diagnostic_text_is_escaped_and_sql_is_verbatim() {
+        let diagnostic = Diagnostic::new(
+            "PIE-P1000",
+            Severity::Error,
+            "line\nescape\u{1b}nul\u{0}delete\u{7f}",
+            Arc::new(pietto_diag::errors::SourceLocation::new(
+                Some(PyStr::from("bad\npath.pietto")),
+                1,
+                2,
+                None,
+                None,
+            )),
+            None,
+        );
+        assert_eq!(
+            _format_diagnostic(&diagnostic, &PyStr::from("fallback.pietto")),
+            "bad\\npath.pietto:1:2 PIE-P1000 error: line\\nescape\\x1bnul\\x00delete\\x7f"
+        );
+        // A location without a path takes the checked file's (tests/test_cli_diagnostics.py).
+        let warning = Diagnostic::new(
+            "PIE-S2005",
+            Severity::Warning,
+            "Implicit nullability",
+            Arc::new(pietto_diag::errors::SourceLocation::new(
+                None, 2, 9, None, None,
+            )),
+            None,
+        );
+        assert_eq!(
+            _format_diagnostic(&warning, &PyStr::from("checked.pietto")),
+            "checked.pietto:2:9 PIE-S2005 warning: Implicit nullability"
+        );
+        let sql = "SELECT '\n\u{1b}\u{0}\u{7f}'";
+        let artifact = Arc::new(SqlArtifact {
+            name: "raw_controls".to_owned(),
+            kind: pietto_sql::sql::model::SqlArtifactKind::Relation,
+            sql: sql.to_owned(),
+        });
+        assert_eq!(
+            _format_sql_artifacts(&[artifact]),
+            format!("-- raw_controls\n{sql};")
+        );
+    }
+
+    /// A replacement that fails before its rename leaves the old file and no temporary file
+    /// (ported from `tests/test_cli_emit_sql_json_output.py`'s failed replacement).
+    #[test]
+    fn a_failed_replacement_keeps_the_file_and_removes_its_temporary() {
+        let base = std::env::temp_dir().join(format!("pietto-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).unwrap();
+        let output = base.join("out.sql");
+        std::fs::write(&output, "original SQL\n").unwrap();
+        let failure = _replace_file(&output, b"new SQL\n", "output file", Some(b"other"));
+        assert!(matches!(failure, Err(CliFailure::Other(ref message))
+            if message == "output file changed while it was formatted; the output file was not changed"));
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "original SQL\n");
+        let names: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["out.sql"]);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

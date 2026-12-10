@@ -1,0 +1,11 @@
+shape Row:
+    price:Int
+source items:Row=sqlite.table("items")
+query q:
+    from items
+    select:
+        a=-9223372036854775808
+        b=-(-9223372036854775808)
+        c=-9223372036854775808 + 1
+        d=abs(-9223372036854775808)
+        e=-9223372036854775807 - 1

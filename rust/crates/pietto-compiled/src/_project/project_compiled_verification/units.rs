@@ -593,6 +593,10 @@ pub fn verify_compiled_window_stage(
     cx: &EmissionContext<'_>,
     produced: &HashMap<Address, Unit>,
 ) -> R<()> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = pietto_project_core::_project::forge_hooks::frame(
+        "project_compiled_verification.check_spec",
+    );
     let family = cx.request.family.as_str();
     let records = cx.records;
     let Some(stage) = &body.window else {

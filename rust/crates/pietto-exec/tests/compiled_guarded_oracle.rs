@@ -6,7 +6,6 @@
 //! `prepare_guarded_template`. A cell compares the template artifact's class, repr, SQL bytes,
 //! requirement/fixed/use counts, the scope's obligation and enforcement counts and the slot count.
 //! `PIETTO_COMPILED_GUARDED=<file>` runs a fuller dump.
-#![recursion_limit = "1024"]
 
 use std::sync::Arc;
 

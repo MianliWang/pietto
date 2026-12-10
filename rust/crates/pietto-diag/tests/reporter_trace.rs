@@ -2,8 +2,11 @@
 //! on the Rust reporter: every call must append the same `(token index,
 //! repr(diagnostic))` pairs and leave the same recovery mode.
 //!
-//! `tests/fixtures/reporter.trace.jsonl` always runs; a full dump runs with
-//! `PIETTO_DIAG_TRACE=<file> cargo test -p pietto-diag -- --include-ignored`.
+//! `tests/fixtures/reporter.trace.jsonl` always runs; so does the full 0.2.3 dump
+//! (`tests/vectors/reporter.jsonl.zst`, or `PIETTO_DIAG_TRACE=<file>`).
+
+#[path = "../../pietto-ast/tests/vectors/mod.rs"]
+mod vectors;
 
 use pietto_diag::errors::{Recognizer, StrOrPath, SyntaxErrorReporter, Token, TokenSet};
 use pyvalue::PyStr;
@@ -149,7 +152,10 @@ fn replay(line: &str) -> (usize, Vec<String>) {
 }
 
 fn replay_file(path: &str) {
-    let text = std::fs::read_to_string(path).expect("trace file");
+    replay_text(path, &std::fs::read_to_string(path).expect("trace file"));
+}
+
+fn replay_text(path: &str, text: &str) {
     let (mut calls, mut traces, mut mismatches) = (0, 0, Vec::new());
     for line in text.lines() {
         let (count, found) = replay(line);
@@ -177,8 +183,9 @@ fn committed_trace_replays_byte_equal() {
 }
 
 #[test]
-#[ignore = "needs PIETTO_DIAG_TRACE (tools/diag/dump_reporter.py output)"]
 fn full_trace_replays_byte_equal() {
-    let path = std::env::var("PIETTO_DIAG_TRACE").expect("PIETTO_DIAG_TRACE");
-    replay_file(&path);
+    replay_text(
+        "reporter.jsonl.zst",
+        &vectors::oracle_text("PIETTO_DIAG_TRACE", "reporter.jsonl.zst"),
+    );
 }

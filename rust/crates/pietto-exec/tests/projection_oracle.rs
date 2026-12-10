@@ -2,8 +2,6 @@
 //! PostgreSQL/MySQL emission of the projects in pietto-emit's `verification_mutants.jsonl`; the
 //! oracle facts are `tools/exec2/dump_projection.py` (191f0eed).
 
-#![recursion_limit = "1024"]
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -120,11 +120,24 @@ fn is<T>(actual: &Option<Arc<T>>, expected: &Option<Arc<T>>) -> bool {
     }
 }
 
+/// Whether `request` was prepared over `ast` and still holds the verification its retained
+/// report, source map, assessment and layout were derived from (D-l5fp-emit1-1).
+pub fn bound(ast: &Ast, request: &PreparedEmission) -> bool {
+    let checked = &request.verification;
+    std::ptr::eq(ast, &*request.arena)
+        && Arc::ptr_eq(&request.report.source_verification, checked)
+        && Arc::ptr_eq(&request.source_map.source_verification, checked)
+        && Arc::ptr_eq(&request.assessment.source_verification, checked)
+        && Arc::ptr_eq(&request.layout.verification, checked)
+}
+
 /// py: `_project/project_sql_emission_verification.py:136`
 /// Whether a prepared request still corresponds to its retained plan verification, reports,
 /// layout and bound sources. `Err` is an exception a plan verifier raises (Python lets it
 /// propagate). Python first compares every field with the `_accepted` snapshot taken at
-/// construction; a Rust field cannot be rebound after construction, so that check holds.
+/// construction; here the request must be bound to `ast` and every retained derivation to the
+/// request's verification, so a grafted request never reads one project's nodes in another's
+/// arena.
 pub fn prepared_current(ast: &Ast, request: &PreparedEmission) -> Result<bool, Raised> {
     use pietto_plan::_project::project_sql_plan_requirements::verify_project_sql_requirement_report;
     use pietto_plan::_project::project_sql_plan_source_maps::verify_project_sql_source_map;
@@ -133,6 +146,9 @@ pub fn prepared_current(ast: &Ast, request: &PreparedEmission) -> Result<bool, R
     use pietto_plan::py::ProjectSQLPlanOrProjectSQLPlanUnavailable as Plan;
     use pietto_qbir::_project::project_query_block_ir::ProjectIRQueryBlockEntry as Entry;
     let checked = &request.verification;
+    if !bound(ast, request) {
+        return Ok(false);
+    }
     if !matches!(checked.plan, Plan::ProjectSQLPlan(_))
         || !verify_project_sql_plan(
             ast,
@@ -347,6 +363,18 @@ pub fn _structural_blockers(
     let _frame = crate::frames::enter("_structural_blockers");
     match guarded {
         None => {
+            #[cfg(feature = "forge-hooks")]
+            if let Some(replaced) = crate::_project::forge_hooks::hook::<
+                fn(
+                    &Ast,
+                    &Arc<PreparedEmission>,
+                    Option<&dyn Fn(&PreparedEmission)>,
+                )
+                    -> Vec<Arc<crate::_project::project_sql_emission_contract::Blocker>>,
+            >("verification.emission_blockers")
+            {
+                return Ok(replaced(ast, request, None));
+            }
             Ok(crate::_project::project_sql_emission_ast::emission_blockers(ast, request, None))
         }
         Some(scope) => scope
@@ -2318,6 +2346,10 @@ pub fn _row_realization(
     operands: &[Arc<Realization>],
     operand_values: &[RowValue],
 ) -> Check<Arc<Realization>> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = pietto_project_core::_project::forge_hooks::frame(
+        "project_sql_emission_verification._row_realization",
+    );
     let _frame = crate::frames::enter("_row_realization");
     use crate::_project::project_sql_emission_paired as pairing;
     let kind = match expression {
@@ -2490,6 +2522,12 @@ fn chain_of(value: &RowValue) -> Option<Chain> {
 /// `-`, `*` or `-` sign of this shape, and beside it a field read, one literal chain of at most
 /// one sign over a Float literal or, beside a field read only, a Float header parameter read.
 pub fn _mysql_float_shape(ast: &Ast, values: &[RowValue], inner: bool) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<fn(&Ast, &[RowValue], bool) -> bool>(
+        "verification._mysql_float_shape",
+    ) {
+        return replaced(ast, values, inner);
+    }
     let field = |value: &RowValue| {
         matches!(value, RowValue::SQLStageReference(read)
             if read.column.field.is_some() && read.column.source_port.is_some())
@@ -2563,6 +2601,13 @@ pub fn _mysql_float_join(
     plan: &ProjectSQLPlan,
     operation: &ProjectSQLExpression,
 ) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&Ast, &ProjectSQLPlan, &ProjectSQLExpression) -> bool,
+    >("verification._mysql_float_join")
+    {
+        return replaced(ast, plan, operation);
+    }
     use pietto_ast::ast_nodes::AuthoredJoinKind;
     use pietto_project_core::_project::module_catalog::authored_definitions;
     let Some(join) = plan.joins.first() else {
@@ -2640,6 +2685,12 @@ pub fn _mysql_float_join(
 /// Independent S15 operand carrier: two BIGINT (Int) or DOUBLE (Float) fields of the result's
 /// tag.
 pub fn _mysql_remainder_operands(tag: &str, operands: &[&Realization]) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<fn(&str, &[&Realization]) -> bool>(
+        "verification._mysql_remainder_operands",
+    ) {
+        return replaced(tag, operands);
+    }
     let storage = match tag {
         "Int" => "my_bigint",
         "Float" => "my_double",
@@ -2657,6 +2708,12 @@ pub fn _mysql_remainder_operands(tag: &str, operands: &[&Realization]) -> bool {
 /// literal is the single SIGNED value an Int literal token realizes, and no field proves
 /// anything.
 pub fn _mysql_division_operands(operands: &[&Realization]) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<fn(&[&Realization]) -> bool>(
+        "verification._mysql_division_operands",
+    ) {
+        return replaced(operands);
+    }
     let literal = |item: &Realization, low: i64| {
         dict_eq(&item.storage, &dict(&[("kind", "my_signed_int")]))
             && !item.binding
@@ -2703,6 +2760,13 @@ pub fn resolved_row_realization(
     mysql_float: bool,
     paired: bool,
 ) -> Result<Realization, &'static str> {
+    // Test seam: installed, Python's `_folding(law)` (every pair of Float literals as 1.0 * 1.0).
+    #[cfg(feature = "forge-hooks")]
+    let float_values =
+        match crate::_project::forge_hooks::hook::<fn()>("verification.resolved_row_realization") {
+            Some(_) => float_values.map(|_| (1.0, 1.0)),
+            None => float_values,
+        };
     let nullable_false = matches!(nullable, BoolOrStr::Bool(false));
     let binary = kind == "binary";
     // S15: a MySQL `%` over two fields of one BIGINT or DOUBLE carrier, NULL for a zero divisor.
@@ -4198,6 +4262,10 @@ pub fn _verify_aggregate_body(
     state: &mut State,
     reference_type: rows::ReferenceNode,
 ) -> Check<()> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = pietto_project_core::_project::forge_hooks::frame(
+        "project_sql_emission_verification._verify_aggregate_body",
+    );
     use crate::_project::project_sql_emission_aggregation::{AggregateOrigin, StageKey};
     use crate::_project::project_sql_emission_ast::RowColumn;
     use crate::_project::project_sql_emission_paired as pairing;
@@ -4816,6 +4884,10 @@ pub fn _verify_window_column(
     definitions: &[Arc<windowing::WindowDefinition>],
     state: &mut State,
 ) -> Check<bool> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = pietto_project_core::_project::forge_hooks::frame(
+        "project_sql_emission_verification._verify_window_column",
+    );
     use crate::_project::project_sql_emission_ast::{RowColumn, scalar_columns};
     use crate::_project::project_sql_emission_paired as pairing;
     use pietto_plan::_project::project_sql_plan_windows::{
@@ -4872,23 +4944,27 @@ pub fn _verify_window_column(
         let mut native_value = None;
         let mut minimum = 1;
         if function == "ntile" {
-            native_value = policy.bucket_count;
+            native_value = policy.bucket_count.clone();
         } else if function == "nth_value" {
             let fact = match policy.frame_value.as_ref().ok_or("AttributeError")? {
                 FrameValue::FrameValueWindowSemanticFact(f) => f.position_fact.as_ref(),
                 FrameValue::FrameValueWindowComputation(f) => f.position_fact.as_ref(),
             };
-            native_value = fact.ok_or("AttributeError")?.effective_value;
+            native_value = fact.ok_or("AttributeError")?.effective_value.clone();
         } else if ["lag", "lead"].contains(&function)
             && items.iter().any(|item| item.role == ArgumentRole::Offset)
         {
             native_value = match policy.navigation.as_ref().ok_or("AttributeError")? {
-                Navigation::NavigationWindowSemanticFact(n) => n.offset_fact.effective_value,
-                Navigation::NavigationWindowComputation(n) => n.offset_fact.effective_value,
+                Navigation::NavigationWindowSemanticFact(n) => {
+                    n.offset_fact.effective_value.clone()
+                }
+                Navigation::NavigationWindowComputation(n) => n.offset_fact.effective_value.clone(),
             };
             minimum = 0;
         }
-        if native_value.is_some_and(|value| !(minimum..=2_147_483_647).contains(&value)) {
+        if native_value.is_some_and(|value| {
+            !(PyInt::from(minimum)..=PyInt::from(2_147_483_647)).contains(&value)
+        }) {
             return Ok(false);
         }
     }
@@ -9963,6 +10039,10 @@ fn _verify_row_query(
     query: &crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
     guarded: Option<&dyn crate::ports::GuardPort>,
 ) -> Check<()> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = pietto_project_core::_project::forge_hooks::frame(
+        "project_sql_emission_verification.verify_row_query",
+    );
     use crate::_project::project_sql_emission_ast::{
         admitted_row_shape, definition_blocks, projection_chain_shape, resource_limits,
     };
@@ -14038,7 +14118,8 @@ impl<'a> Expectations<'a> {
                         "block read kind",
                     )?;
                     let kind = rows::requirement_kind(&node);
-                    let operands = rows::block_read_operands(ast, read, family);
+                    // Python's ValueError, caught as `artifact_structure`.
+                    let operands = rows::checked_block_read_operands(ast, read, family)?;
                     let premises = node_premises(request, &read.realization, &operands, kind);
                     self.push(kind, read.original.r#ref().into(), "R11", premises, &[]);
                     let target = &read.target;

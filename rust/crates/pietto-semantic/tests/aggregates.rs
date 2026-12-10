@@ -2,13 +2,14 @@
 //!
 //! ```text
 //! PIETTO_AST_DUMPS=<dumps dir> PIETTO_AGGREGATE_FACTS=<dump_aggregates.py OUT.txt> \
-//!     cargo test -p pietto-semantic --test aggregates -- --ignored
+//!     cargo test -p pietto-semantic --test integration aggregates::
 //! ```
 //!
 //! The fact lines are the ones `tools/semantic/dump_aggregates.py` writes.
 
+use crate::vectors;
+
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -414,14 +415,8 @@ fn facts(ast: &mut Ast, root: NodeId) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS and PIETTO_AGGREGATE_FACTS"]
 fn corpus_aggregate_facts() {
-    let dumps = std::env::var_os("PIETTO_AST_DUMPS").expect("PIETTO_AST_DUMPS");
-    let dumps = Path::new(&dumps);
-    let oracle = std::fs::read_to_string(
-        std::env::var_os("PIETTO_AGGREGATE_FACTS").expect("PIETTO_AGGREGATE_FACTS"),
-    )
-    .expect("facts");
+    let oracle = vectors::oracle_text("PIETTO_AGGREGATE_FACTS", "aggregates.txt.zst");
     let mut expected: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut current = "";
     for line in oracle.lines() {
@@ -434,9 +429,7 @@ fn corpus_aggregate_facts() {
     }
     let (mut lines, mut failures) = (0, Vec::new());
     for (dump, want) in &expected {
-        let (mut ast, root) =
-            decode_document(&std::fs::read_to_string(dumps.join(dump)).expect("dump"))
-                .expect("decode");
+        let (mut ast, root) = decode_document(&vectors::ast_dump(dump)).expect("decode");
         let got = facts(&mut ast, root.expect("an AST"));
         lines += want.len();
         if got != *want {

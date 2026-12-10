@@ -2,10 +2,10 @@
 //!
 //! ```text
 //! PIETTO_AST_DUMPS=<dumps dir> PIETTO_RELATION_FACTS=<dump_relations.py OUT.txt> \
-//!     cargo test -p pietto-semantic --test relations -- --ignored
+//!     cargo test -p pietto-semantic --test integration relations::
 //! ```
 
-mod common;
+use crate::common;
 
 use common::{check_corpus, sp, walk};
 use indexmap::IndexMap;
@@ -121,7 +121,6 @@ fn facts(ast: &mut Ast, root: NodeId) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS and PIETTO_RELATION_FACTS"]
 fn corpus_relation_facts() {
-    check_corpus("PIETTO_RELATION_FACTS", facts);
+    check_corpus("PIETTO_RELATION_FACTS", "relations.txt.zst", facts);
 }

@@ -90,6 +90,22 @@ pub fn format_source(
     source: &str,
     path: Option<StrOrPath<'_>>,
 ) -> Result<FormatResult, FormatRefusedError> {
+    format_source_with(source, path, _render, &|lines| lines, &|tokens| tokens)
+}
+
+/// `_effective_tokens`' result, which [`format_source_with`] lets a test replace.
+type Effective<'a> = Option<Vec<(u16, Option<&'a str>)>>;
+
+/// [`format_source`] with the renderer, and a pass over each `_lines` and `_effective_tokens`
+/// result, as parameters, so a test can hand the checks a result that drops the source (the
+/// Python tests monkeypatch `_render`, `_lines` and `_effective_tokens`).
+fn format_source_with(
+    source: &str,
+    path: Option<StrOrPath<'_>>,
+    render: impl Fn(&[_Line], &str) -> String,
+    lines_pass: &dyn Fn(Vec<_Line>) -> Vec<_Line>,
+    effective_pass: &dyn for<'a> Fn(Effective<'a>) -> Effective<'a>,
+) -> Result<FormatResult, FormatRefusedError> {
     let mut trees: Vec<ParseTree> = Vec::new();
     let parsed = parser_api::_parse_contained(source, path, Reading::MODERN, Some(&mut trees));
     if _has_errors(&parsed.diagnostics) {
@@ -108,15 +124,15 @@ pub fn format_source(
     let (raw, joined, errors) = _tokens(body);
     let tree = trees.pop().expect("a clean parse keeps its tree");
     let (edits, binary, named) = _respellings(&raw, body, &tree.cst());
-    let expected = _effective_tokens(&joined, errors, body, &edits);
+    let expected = effective_pass(_effective_tokens(&joined, errors, body, &edits));
     let kept: HashSet<u32> = joined
         .tokens
         .iter()
         .filter(|item| item.ty == NEWLINE)
         .map(|item| item.b0)
         .collect();
-    let lines = _lines(body, &raw, &kept, &edits, Some((&binary, &named)));
-    let formatted = format!("{prefix}{}", _render(&lines, _line_ending(body)));
+    let lines = lines_pass(_lines(body, &raw, &kept, &edits, Some((&binary, &named))));
+    let formatted = format!("{prefix}{}", render(&lines, _line_ending(body)));
     if formatted.len() > parser_api::_MAX_SOURCE_UTF8_BYTES {
         return Err(FormatRefusedError(format!(
             "the formatted source would exceed the maximum supported size of {} UTF-8 bytes; \
@@ -130,8 +146,19 @@ pub fn format_source(
     let kept_none = HashSet::new();
     if expected.is_none()
         || !find_leading_tab_diagnostics(output).is_empty()
-        || _effective_tokens(&output_joined, output_errors, output, &no_edits) != expected
-        || _written(&_lines(output, &output_raw, &kept_none, &no_edits, None)) != _written(&lines)
+        || effective_pass(_effective_tokens(
+            &output_joined,
+            output_errors,
+            output,
+            &no_edits,
+        )) != expected
+        || _written(&lines_pass(_lines(
+            output,
+            &output_raw,
+            &kept_none,
+            &no_edits,
+            None,
+        ))) != _written(&lines)
         || without_blanks(output) != without_blanks(&_respelled(body, &raw, &edits))
     {
         return Err(FormatRefusedError(
@@ -552,4 +579,184 @@ pub fn _indents(lines: &[_Line]) -> Vec<usize> {
         indents[comment] = 4 * written;
     }
     indents
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A result that would lose the source, or exceed the size bound, is refused, never
+    /// returned (ported from `tests/test_cli_format.py`'s patched `_render` and size budget).
+    #[test]
+    fn a_result_that_loses_the_source_or_the_bound_is_refused() {
+        let source = "shape A:\n  id: Int\n";
+        let lost =
+            format_source_with(source, None, |_, _| String::new(), &|l| l, &|e| e).unwrap_err();
+        assert_eq!(
+            lost.0,
+            "formatting would not keep the source's tokens, comments and blocks; \
+             nothing was printed or written"
+        );
+        let long = format_source_with(
+            source,
+            None,
+            |lines, newline| {
+                _render(lines, newline) + &" ".repeat(parser_api::_MAX_SOURCE_UTF8_BYTES)
+            },
+            &|l| l,
+            &|e| e,
+        )
+        .unwrap_err();
+        assert_eq!(
+            long.0,
+            "the formatted source would exceed the maximum supported size of 1048576 UTF-8 \
+             bytes; nothing was printed or written"
+        );
+        let kept = format_source_with(source, None, _render, &|l| l, &|e| e).unwrap();
+        assert_eq!(kept.source.as_deref(), Some("shape A:\n    id: Int\n"));
+    }
+
+    mod format_cases {
+        #![allow(dead_code)]
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/forge_l5fp_front1/format_cases.rs"
+        ));
+    }
+
+    const NOT_KEPT_MESSAGE: &str = "would not keep the source's";
+
+    /// `_checked(text)`: a leading tab, the effective tokens, and each line's code and comment.
+    #[allow(clippy::type_complexity)]
+    fn checked(
+        text: &str,
+    ) -> (
+        bool,
+        Option<Vec<(u16, Option<String>)>>,
+        Vec<(String, String)>,
+    ) {
+        let (raw, joined, errors) = _tokens(text);
+        let edits = Edits::new();
+        let effective = _effective_tokens(&joined, errors, text, &edits).map(|tokens| {
+            tokens
+                .into_iter()
+                .map(|(ty, item)| (ty, item.map(str::to_owned)))
+                .collect()
+        });
+        let written = _written(&_lines(text, &raw, &HashSet::new(), &edits, None))
+            .into_iter()
+            .map(|(code, comment)| (code.to_owned(), comment.to_owned()))
+            .collect();
+        (
+            !find_leading_tab_diagnostics(text).is_empty(),
+            effective,
+            written,
+        )
+    }
+
+    /// tests/test_parser_format.py::test_output_that_does_not_keep_the_source_is_refused
+    #[test]
+    fn test_output_that_does_not_keep_the_source_is_refused() {
+        for (id, source, output, differs) in format_cases::NOT_KEPT {
+            let (before, after) = (checked(source), checked(output));
+            let actual = (
+                before.0 != after.0,
+                before.1 != after.1,
+                before.2 != after.2,
+            );
+            assert_eq!(actual, *differs, "{id}");
+            let refused =
+                format_source_with(source, None, |_, _| (*output).to_owned(), &|l| l, &|e| e)
+                    .unwrap_err();
+            assert!(refused.0.contains(NOT_KEPT_MESSAGE), "{id}: {refused:?}");
+        }
+    }
+
+    /// tests/test_parser_format.py::test_effective_tokens_refuse_any_reported_or_unknown_token
+    ///
+    /// Python passes the reported diagnostics; Rust's `_effective_tokens` takes the lexer's
+    /// over-budget flag beside the joined result, whose own diagnostics it reads. The patched
+    /// `inject_indentation` that reports a diagnostic is the pass that turns every result into
+    /// `None`.
+    #[test]
+    fn test_effective_tokens_refuse_any_reported_or_unknown_token() {
+        let source = "shape A:\n  id: Int\n";
+        let (_, joined, errors) = _tokens(source);
+        let edits = Edits::new();
+        assert!(!errors && _effective_tokens(&joined, errors, source, &edits).is_some());
+        assert!(_effective_tokens(&joined, true, source, &edits).is_none());
+        let (_, unknown, unknown_errors) = _tokens("\x01\n");
+        assert!(_effective_tokens(&unknown, unknown_errors, "\x01\n", &edits).is_none());
+        let reported = find_leading_tab_diagnostics("shape A:\n\tid: Int\n");
+        assert!(!reported.is_empty());
+        let unjoined = IndentationResult {
+            tokens: joined.tokens.clone(),
+            diagnostics: reported,
+        };
+        assert!(_effective_tokens(&unjoined, false, source, &edits).is_none());
+        let refused = format_source_with(source, None, _render, &|l| l, &|_| None).unwrap_err();
+        assert!(refused.0.contains(NOT_KEPT_MESSAGE), "{refused:?}");
+    }
+
+    /// tests/test_parser_format.py::test_the_check_compares_the_text_apart_from_blanks
+    #[test]
+    fn test_the_check_compares_the_text_apart_from_blanks() {
+        let lose_comments = |lines: Vec<_Line>| -> Vec<_Line> {
+            lines
+                .into_iter()
+                .map(|line| _Line {
+                    comment: String::new(),
+                    ..line
+                })
+                .collect()
+        };
+        let kept = format_source_with(
+            "shape A:\n    id: Int\n",
+            None,
+            _render,
+            &lose_comments,
+            &|e| e,
+        )
+        .unwrap();
+        assert_eq!(kept.source.as_deref(), Some("shape A:\n    id: Int\n"));
+        let refused = format_source_with(
+            "shape A:  # a\n    id: Int\n",
+            None,
+            _render,
+            &lose_comments,
+            &|e| e,
+        )
+        .unwrap_err();
+        assert!(refused.0.contains(NOT_KEPT_MESSAGE), "{refused:?}");
+    }
+
+    /// tests/test_parser_format.py::test_the_check_refuses_when_neither_side_can_be_compared
+    #[test]
+    fn test_the_check_refuses_when_neither_side_can_be_compared() {
+        let refused = format_source_with("shape A:\n  id: Int\n", None, _render, &|l| l, &|_| None)
+            .unwrap_err();
+        assert!(refused.0.contains(NOT_KEPT_MESSAGE), "{refused:?}");
+    }
+
+    /// tests/test_cli_format.py::test_fmt_fails_closed_when_the_result_would_not_keep_the_source
+    ///
+    /// Python patches `source_format._render` to drop the source; the CLI prints the refusal
+    /// after the path in every mode (`pietto-cli-core` drives that branch with the size bound).
+    #[test]
+    fn test_fmt_fails_closed_when_the_result_would_not_keep_the_source() {
+        let messy = "shape A:\r\n  id: Int   \r\n";
+        let refused = format_source_with(
+            messy,
+            Some(StrOrPath::Str(&"a.pietto".into())),
+            |_, _| String::new(),
+            &|l| l,
+            &|e| e,
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.0,
+            "formatting would not keep the source's tokens, comments and blocks; \
+             nothing was printed or written"
+        );
+    }
 }

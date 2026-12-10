@@ -2,13 +2,14 @@
 //!
 //! ```text
 //! PIETTO_AST_DUMPS=<dump_ast.py OUT_DIR> PIETTO_ADMISSION_FACTS=<dump_admission.py OUT.jsonl> \
-//!     cargo test -p pietto-ast --test admission -- --ignored
+//!     cargo test -p pietto-ast --test integration admission::
 //! ```
 //!
 //! The fact lines are the ones `tools/oracle-dumps/dump_admission.py` writes.
 
+use crate::vectors;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use pietto_ast::ast_nodes::{Ast, Span};
 use pietto_ast::codec::decode_document;
@@ -88,14 +89,8 @@ fn field<'v>(value: &'v Value, name: &str) -> &'v Value {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS and PIETTO_ADMISSION_FACTS"]
 fn corpus_admission_facts() {
-    let dumps = std::env::var_os("PIETTO_AST_DUMPS").expect("PIETTO_AST_DUMPS");
-    let dumps = Path::new(&dumps);
-    let oracle = std::fs::read_to_string(
-        std::env::var_os("PIETTO_ADMISSION_FACTS").expect("PIETTO_ADMISSION_FACTS"),
-    )
-    .expect("facts");
+    let oracle = vectors::oracle_text("PIETTO_ADMISSION_FACTS", "admission.jsonl.zst");
     let mut expected: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for line in oracle.lines() {
         let entry = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
@@ -107,13 +102,12 @@ fn corpus_admission_facts() {
             items.iter().map(text).collect(),
         );
     }
-    let index = std::fs::read_to_string(dumps.join("index.jsonl")).expect("index.jsonl");
+    let index = vectors::ast_dump("index.jsonl");
     let (mut sources, mut with_facts, mut failures) = (0, 0, Vec::new());
     for line in index.lines() {
         let entry = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
         let dump = text(field(&entry, "dump"));
-        let (ast, _) = decode_document(&std::fs::read_to_string(dumps.join(&dump)).expect("dump"))
-            .expect("decode");
+        let (ast, _) = decode_document(&vectors::ast_dump(&dump)).expect("decode");
         let found = facts(&ast);
         sources += 1;
         with_facts += usize::from(!found.is_empty());

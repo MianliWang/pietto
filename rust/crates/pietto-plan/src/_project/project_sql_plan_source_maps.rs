@@ -947,6 +947,8 @@ pub fn membership(
     ast: &Ast,
     plan: &ProjectSQLPlan,
 ) -> Result<(Vec<Arc<ProjectLogicalModule>>, Members), Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan_requirements::calls::hit("maps.membership");
     let root = plan.scope.analysis_bundle.root();
     let authority = &root.base_plan.attribution._authority;
     // A block owner is met at its authored node; its definition view shares every clause
@@ -1140,6 +1142,8 @@ pub fn allocate_position(
     location: Option<SpanOrSourceLocation>,
     original_node: Option<NodeId>,
 ) -> Result<Arc<ProjectSQLSourcePosition>, Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan_requirements::calls::hit("maps.allocate_position");
     let (path, line, column, end_line, end_column) = _coordinates(location.as_ref())?;
     use ProjectSQLPositionAvailability as A;
     let availability = if location.is_none() {
@@ -1204,6 +1208,8 @@ pub fn _position_matches(
 pub fn classify_origin(
     origin: &ProjectSQLOrigin,
 ) -> Result<(ProjectSQLSourceNature, Option<ProjectSQLOriginRole>), Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan_requirements::calls::hit("maps.classify_origin");
     if SYNTAX_ROLES.contains(&origin.role) {
         return Ok((ProjectSQLSourceNature::SyntaxCorrespondence, None));
     }
@@ -2020,6 +2026,8 @@ pub fn _build_map(
     ast: &Ast,
     verification: &Arc<ProjectSQLPlanVerification>,
 ) -> Result<Arc<ProjectSQLSourceMap>, Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan_requirements::calls::hit("maps._build_map");
     let plan = _require_plan(ast, verification)?;
     let (modules, members) = membership(ast, &plan)?;
     let tables = source_tables(ast, &plan, &members)?;
@@ -2209,6 +2217,8 @@ pub fn build_project_sql_source_map(
     ast: &Ast,
     verification: &Arc<ProjectSQLPlanVerification>,
 ) -> Result<Arc<ProjectSQLSourceMap>, Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan_requirements::calls::hit("maps.build_project_sql_source_map");
     _build_map(ast, verification).map_err(|raised| {
         if caught(&raised) {
             Raised::value_error(
@@ -2583,6 +2593,10 @@ pub fn verify_project_sql_source_map(
     source_map: &Arc<ProjectSQLSourceMap>,
     source_verification: &Arc<ProjectSQLPlanVerification>,
 ) -> Result<Arc<ProjectSQLSourceMapVerification>, Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan_requirements::calls::hit(
+        "maps.verify_project_sql_source_map",
+    );
     ProjectSQLSourceMapVerification::new(ast, source_map, source_verification).map(Arc::new)
 }
 

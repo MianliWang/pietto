@@ -1,0 +1,2 @@
+from "c.pietto" import table projected as Public
+export table Public

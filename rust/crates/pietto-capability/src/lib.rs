@@ -3,3 +3,5 @@
 #![recursion_limit = "1024"] // auto-trait checks walk deep, recursive type graphs
 
 pub mod _project;
+#[cfg(doctest)]
+mod type_witnesses;

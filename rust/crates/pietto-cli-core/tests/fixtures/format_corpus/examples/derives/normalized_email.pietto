@@ -1,0 +1,2 @@
+derive normalized_email(x: Text) -> Text:
+    return lower(trim(x))

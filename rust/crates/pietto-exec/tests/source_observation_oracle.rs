@@ -7,7 +7,6 @@
 //! identity, registry, domain, tokens, terminals, schema, native metadata, collations). A case
 //! records its complete inputs; the outcome is the verification's, then admission and
 //! `verify(None, ...)` with the same and with other read columns.
-#![recursion_limit = "1024"]
 
 use std::path::PathBuf;
 use std::sync::Arc;

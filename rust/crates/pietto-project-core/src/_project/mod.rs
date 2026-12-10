@@ -5,6 +5,8 @@ pub mod aggregate_grouped_dependency_lineage;
 pub mod aggregate_grouped_persistence;
 pub mod aggregate_grouped_schema;
 pub mod existence_values;
+#[cfg(feature = "forge-hooks")]
+pub mod forge_hooks;
 pub mod let_scope_facts;
 pub mod model;
 pub mod module_attribution;

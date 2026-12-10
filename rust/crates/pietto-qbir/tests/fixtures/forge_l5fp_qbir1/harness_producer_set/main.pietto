@@ -1,0 +1,18 @@
+shape Left:
+    id: Int
+shape Right:
+    other: Int | None
+source lhs: Left = postgres.table("lhs")
+source rhs: Right = postgres.table("rhs")
+table combined:
+    union all lhs, rhs
+query result:
+    from combined
+    select:
+        id
+query joined:
+    from combined
+    let r = combined
+    inner join r on combined.id == r.id
+    select:
+        id = combined.id

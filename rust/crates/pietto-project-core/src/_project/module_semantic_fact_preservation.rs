@@ -462,8 +462,7 @@ pub fn _canonical_window_signature(
     matches.first().map(|fact| Arc::clone(fact))
 }
 
-/// py: `_project/module_semantic_fact_preservation.py:538` (`lookup` has no caller and is not
-/// ported).
+/// py: `_project/module_semantic_fact_preservation.py:538`
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProjectModuleCapabilityFactInventory {
     pub inventory_facts:
@@ -483,6 +482,94 @@ pub struct ProjectModuleCapabilityFactInventory {
     >,
     pub result_roles: Vec<crate::_project::model::ProjectRowResultRole>,
 }
+impl ProjectModuleCapabilityFactInventory {
+    /// py: line 549 (`__post_init__`). Python's `is` on the shared canonical tuples is element
+    /// identity here: each family holds the canonical `Arc`s in canonical order.
+    pub fn __post_init__(&self) {
+        use pietto_semantic::semantic;
+        fn same<T>(facts: &[Arc<T>], expected: &[Arc<T>]) -> bool {
+            facts.len() == expected.len()
+                && facts.iter().zip(expected).all(|(a, b)| Arc::ptr_eq(a, b))
+        }
+        for (label, facts, expected) in [
+            (
+                "Inventory capability facts",
+                &self.inventory_facts,
+                &*semantic::capability_inventory::_CAPABILITY_FACTS,
+            ),
+            (
+                "Signature capability facts",
+                &self.signature_facts,
+                &*semantic::capability_signatures::_CAPABILITY_SIGNATURE_FACTS,
+            ),
+            (
+                "Aggregate capability facts",
+                &self.aggregate_facts,
+                &*semantic::capability_aggregates::_AGGREGATE_CAPABILITY_FACTS,
+            ),
+            (
+                "Window capability facts",
+                &self.window_facts,
+                &*semantic::capability_windows::_WINDOW_CAPABILITY_FACTS,
+            ),
+            (
+                "Context capability facts",
+                &self.context_facts,
+                &*semantic::capability_contexts::_CAPABILITY_CONTEXT_FACTS,
+            ),
+        ] {
+            if !same(facts, expected) {
+                panic!("ValueError: {label} must retain its exact canonical tuple.");
+            }
+        }
+        if !same(&self.window_signatures, &_CANONICAL_WINDOW_SIGNATURE_FACTS) {
+            panic!("ValueError: Window signature inventory must retain its exact canonical tuple.");
+        }
+        let names: Vec<&str> = (self.window_signatures.iter())
+            .map(|fact| fact.identity.name.as_str())
+            .collect();
+        if names
+            != [
+                "row_number",
+                "rank",
+                "dense_rank",
+                "percent_rank",
+                "cume_dist",
+                "ntile",
+                "lag",
+                "lead",
+                "first_value",
+                "last_value",
+                "nth_value",
+            ]
+        {
+            panic!("ValueError: Window signature inventory must retain all eleven identities.");
+        }
+        if self.result_roles != crate::_project::model::ProjectRowResultRole::ALL {
+            panic!("ValueError: Result-role inventory must retain exact enum order.");
+        }
+    }
+    /// py: line 609: dispatch one exact key through its established provider contract.
+    ///
+    /// # Errors
+    /// The provider's `ValueError` (an inadmissible unknown reason).
+    pub fn lookup(
+        &self,
+        key: &Arc<pietto_semantic::semantic::capability_facts::CapabilityKey>,
+    ) -> Result<
+        pietto_semantic::semantic::capability_lookup::CapabilityLookupResult,
+        pyvalue::PyError,
+    > {
+        use pietto_semantic::semantic::{capability_lookup, capability_providers};
+        let inputs = capability_providers::canonical_capability_provider_inputs(key);
+        capability_lookup::lookup_capability(
+            &inputs.key,
+            &inputs.facts,
+            inputs.domain_complete,
+            inputs.unknown_reason,
+        )
+    }
+}
 
 /// py: `_project/module_semantic_fact_preservation.py:624`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -499,6 +586,81 @@ pub struct ProjectModuleExpressionReferenceFact {
         Vec<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::SelectItem>>,
     pub status:
         crate::_project::module_semantic_fact_preservation::ProjectModuleCandidateBucketStatus,
+}
+impl ProjectModuleExpressionReferenceFact {
+    /// py: line 652 (the `TypeError`s are the field types).
+    ///
+    /// # Errors
+    /// Python's `ValueError`.
+    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
+        if self.container_ordinal < 0 {
+            return Err(value_error(
+                "Expression reference container ordinal is invalid.",
+            ));
+        }
+        if self.dependency_ordinal < 0 {
+            return Err(value_error(
+                "Expression reference dependency ordinal is invalid.",
+            ));
+        }
+        if self.local_name.is_empty() {
+            return Err(value_error(
+                "Expression reference requires a local lookup name.",
+            ));
+        }
+        if let NameExprOrDottedNameExpr::DottedNameExpr(_) = self.expression {
+            if !self.let_candidates.is_empty() || !self.selected_output_candidates.is_empty() {
+                return Err(value_error(
+                    "Qualified expression references cannot carry local candidates.",
+                ));
+            }
+            if self.status == ProjectModuleCandidateBucketStatus::Concrete
+                && self.input_field.is_none()
+            {
+                return Err(value_error(
+                    "Concrete qualified expression references require an input field.",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `ValueError(message)`.
+fn value_error(message: &str) -> pyvalue::PyError {
+    pyvalue::PyError {
+        kind: pyvalue::PyErrorKind::ValueError,
+        message: message.to_owned(),
+    }
+}
+
+/// `TypeError(message)`.
+fn type_error(message: &str) -> pyvalue::PyError {
+    pyvalue::PyError {
+        kind: pyvalue::PyErrorKind::TypeError,
+        message: message.to_owned(),
+    }
+}
+
+/// The direct-name ledger shared by the let, select and WHERE carriers (py 750, 811): each
+/// reference keeps its owner, role, container ordinal, dependency ordinal and exact leaf.
+fn _references_follow_ledger(
+    references: &[Arc<ProjectModuleExpressionReferenceFact>],
+    owner: &Occ,
+    role: ProjectModuleFactOccurrenceRole,
+    container_ordinal: i64,
+    expected_leaves: &[NameExprOrDottedNameExpr],
+) -> bool {
+    references.len() == expected_leaves.len()
+        && references.iter().zip(expected_leaves).enumerate().all(
+            |(dependency_ordinal, (reference, leaf))| {
+                *reference.owner == *owner
+                    && reference.role == crate::py::Role::ProjectModuleFactOccurrenceRole(role)
+                    && reference.container_ordinal == container_ordinal
+                    && usize::try_from(reference.dependency_ordinal) == Ok(dependency_ordinal)
+                    && reference.expression == *leaf
+            },
+        )
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:686`
@@ -539,6 +701,37 @@ pub struct ProjectModuleLetBindingFact {
     pub value_type: Option<std::sync::Arc<pietto_semantic::semantic::model::ValueType>>,
     pub references: Vec<std::sync::Arc<crate::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>>,
 }
+impl ProjectModuleLetBindingFact {
+    /// py: line 727 (the `TypeError`s are the field types).
+    ///
+    /// # Errors
+    /// Python's `ValueError`.
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
+        if self.binding_ordinal < 0 {
+            return Err(value_error("Let binding ordinal is invalid."));
+        }
+        let binding = ast.get(self.binding);
+        let expression = if self.scope_facts.status
+            == crate::_project::let_scope_facts::ProjectLetScopeFactsStatus::Concrete
+        {
+            self.scope_facts.binding_expressions[binding.name.as_str()]
+        } else {
+            binding.expression
+        };
+        if !_references_follow_ledger(
+            &self.references,
+            &self.owner,
+            ProjectModuleFactOccurrenceRole::LetValue,
+            self.binding_ordinal,
+            &_direct_name_leaves(ast, expression),
+        ) {
+            return Err(value_error(
+                "Let references must retain the exact source ledger.",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// py: `_project/module_semantic_fact_preservation.py:765`
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -551,6 +744,38 @@ pub struct ProjectModuleSelectFact {
     pub field: Option<std::sync::Arc<crate::_project::model::ProjectRowField>>,
     pub aggregate_result_fact: Option<crate::_project::model::ProjectAnyAggregateResultFact>,
     pub references: Vec<std::sync::Arc<crate::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>>,
+}
+impl ProjectModuleSelectFact {
+    /// py: line 778 (the `TypeError`s are the field types).
+    ///
+    /// # Errors
+    /// Python's `ValueError`.
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
+        if self.selected_output_ordinal < 0 {
+            return Err(value_error("Selected-output ordinal is invalid."));
+        }
+        if self.output_name.as_deref() == Some("") {
+            return Err(value_error("Select output name must be non-empty."));
+        }
+        let expression = ast.get(self.item).expression;
+        let expected = if matches!(expression, Expr::WindowExpr(_)) {
+            Vec::new()
+        } else {
+            _direct_name_leaves(ast, expression)
+        };
+        if !_references_follow_ledger(
+            &self.references,
+            &self.owner,
+            ProjectModuleFactOccurrenceRole::SelectValue,
+            self.selected_output_ordinal,
+            &expected,
+        ) {
+            return Err(value_error(
+                "Select references must retain the exact source ledger.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:828`
@@ -609,12 +834,98 @@ pub struct ProjectModuleClauseDependencyFact {
     pub status:
         crate::_project::module_semantic_fact_preservation::ProjectModuleCandidateBucketStatus,
 }
+impl ProjectModuleClauseDependencyFact {
+    /// py: line 916 (the exact-type `TypeError`s are the field types; the per-role occurrence
+    /// kind is checked here).
+    ///
+    /// # Errors
+    /// Python's `ValueError` and `TypeError`.
+    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
+        use crate::py::GroupByItemOrOrderItemOrNameExprOrCallExpr as Source;
+        use ProjectModuleFactOccurrenceRole as R;
+        if !matches!(self.role, R::GroupKey | R::Satisfying | R::GroupedOrder) {
+            return Err(value_error("Clause dependency has an invalid role."));
+        }
+        if self.source_ordinal < 0 {
+            return Err(value_error("Clause dependency source ordinal is invalid."));
+        }
+        match self.role {
+            R::GroupKey => {
+                let Source::GroupByItem(item) = self.source_occurrence else {
+                    return Err(type_error(
+                        "Group-key dependency requires an exact group item.",
+                    ));
+                };
+                if !self.aggregate_result_facts.is_empty() {
+                    return Err(value_error(
+                        "Group-key dependency cannot carry aggregate facts.",
+                    ));
+                }
+                if !self.target_occurrences.is_empty()
+                    && self.target_occurrences
+                        != [crate::py::SelectItemOrGroupByItem::GroupByItem(item)]
+                {
+                    return Err(value_error(
+                        "Group-key target must retain its exact source occurrence.",
+                    ));
+                }
+                if self.target_fields.len() != self.target_occurrences.len() {
+                    return Err(value_error(
+                        "Group-key target fields must match occurrence cardinality.",
+                    ));
+                }
+            }
+            R::Satisfying => {
+                if !matches!(
+                    self.source_occurrence,
+                    Source::NameExpr(_) | Source::CallExpr(_)
+                ) {
+                    return Err(type_error(
+                        "Satisfying dependency requires an exact expression occurrence.",
+                    ));
+                }
+            }
+            _ => {
+                if !matches!(self.source_occurrence, Source::OrderItem(_)) {
+                    return Err(type_error(
+                        "Grouped-order dependency requires an exact order item.",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// py: `_project/module_semantic_fact_preservation.py:999`
 pub const _LET_READING_WINDOW_REASON: &str = "window reads a let binding of a non-concrete scope";
 
 /// py: `_project/module_semantic_fact_preservation.py:1003`
 pub const _UNMATCHED_WINDOW_RESULT_REASON: &str = "window result has no project row column";
+
+/// Test-only stand-ins (feature `forge-hooks`, enabled only from a dependent's
+/// `[dev-dependencies]`; no release build has it): the image of a Python test's monkeypatch.
+/// The `forge-hooks` stand-in for `_window_fact_matches_source`, if a test set one.
+#[cfg(feature = "forge-hooks")]
+fn _forced_window_fact_match() -> Option<bool> {
+    *forge_hooks::WINDOW_FACT_MATCHES_SOURCE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// No stand-in outside `forge-hooks` builds.
+#[cfg(not(feature = "forge-hooks"))]
+fn _forced_window_fact_match() -> Option<bool> {
+    None
+}
+
+/// Process-wide, as a monkeypatch is (the builder may run on a helper thread).
+#[cfg(feature = "forge-hooks")]
+pub mod forge_hooks {
+    /// `Some(value)`: `_window_fact_matches_source` answers `value`.
+    pub static WINDOW_FACT_MATCHES_SOURCE: std::sync::Mutex<Option<bool>> =
+        std::sync::Mutex::new(None);
+}
 
 /// py: `_project/module_semantic_fact_preservation.py:1006`
 pub const _NESTED_FIELD_WINDOW_REASON: &str = "window input reads a nested relation field";
@@ -660,6 +971,435 @@ pub struct ProjectModuleWindowOutputFact {
     pub status:
         crate::_project::module_semantic_fact_preservation::ProjectModuleCandidateBucketStatus,
     pub reason: Option<String>,
+}
+impl ProjectModuleWindowOutputFact {
+    /// py: line 1155 (the exact-type `TypeError`s are the field types). Python's `is` on an AST
+    /// node is `Id` equality, on a shared carrier `Arc::ptr_eq`; a `Span` compares by value.
+    ///
+    /// # Errors
+    /// Python's `ValueError` (and the window-item `TypeError`s).
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
+        use ProjectModuleCandidateBucketStatus as B;
+        if self.selected_output_ordinal < 0 {
+            return Err(value_error("Window output ordinal is invalid."));
+        }
+        let item = ast.get(self.item);
+        let Expr::WindowExpr(expression) = item.expression else {
+            return Err(type_error(
+                "Window output fact requires one exact window item.",
+            ));
+        };
+        let Some(derived) = table_or_query(&self.owner.definition) else {
+            return Err(type_error(
+                "Window output owner requires an exact derived relation.",
+            ));
+        };
+        let select_items = clauses(ast, &derived).select_items;
+        if usize::try_from(self.selected_output_ordinal)
+            .ok()
+            .and_then(|ordinal| select_items.get(ordinal))
+            != Some(&self.item)
+            || self.output_name != item.alias
+        {
+            return Err(value_error(
+                "Window output must retain the exact owner source occurrence.",
+            ));
+        }
+        let Some(analysis) = &self.analysis else {
+            return Err(type_error(
+                "Window output requires an exact analysis carrier.",
+            ));
+        };
+        if let Some(project_fact) = &self.project_fact
+            && !(self.retained_project_fact.as_ref())
+                .is_some_and(|retained| Arc::ptr_eq(retained, project_fact))
+        {
+            return Err(value_error(
+                "Window project evidence must share its exact retained fact.",
+            ));
+        }
+        if matches!(self.status, B::Absent | B::Ambiguous) {
+            return Err(value_error(
+                "A syntactic window output cannot be absent or ambiguous.",
+            ));
+        }
+        if self.reason.as_deref() == Some("") {
+            return Err(value_error("Window output reason must be non-empty."));
+        }
+        let (occurrence, analysis_expression) = match analysis {
+            _WindowAnalysis::WindowExpressionAnalysis(supported) => (
+                &supported.semantic_fact.occurrence,
+                supported.authored_expression(),
+            ),
+            _WindowAnalysis::AggregateWindowAnalysis(aggregate) => (
+                &aggregate.semantic_fact.occurrence,
+                aggregate.authored_expression(),
+            ),
+            _WindowAnalysis::WindowExpressionUnsupported(unsupported) => {
+                (&unsupported.occurrence, unsupported.expression)
+            }
+        };
+        if analysis_expression != expression
+            || occurrence.source_id != window_source_id(ast, expression, &self.owner)
+            || occurrence.relation_name
+                != crate::_project::window_semantics::relation_name(ast, &derived)
+            || occurrence.selected_output_ordinal != self.selected_output_ordinal
+            || occurrence.span != ast.get(expression).span
+        {
+            return Err(value_error(
+                "Window analysis must retain the exact owner source occurrence.",
+            ));
+        }
+        let identity = &ast.get(expression).identity;
+        let expected_signature = _canonical_window_signature(identity);
+        if (self.signature_fact.as_ref()).is_some_and(|fact| *fact.identity != *identity) {
+            return Err(value_error(
+                "Window signature must match the exact window identity.",
+            ));
+        }
+        match &expected_signature {
+            None => {
+                if self.signature_fact.is_some()
+                    || matches!(analysis, _WindowAnalysis::WindowExpressionAnalysis(_))
+                {
+                    return Err(value_error(
+                        "Unknown window identity requires exact unsupported evidence.",
+                    ));
+                }
+            }
+            Some(expected) => {
+                if !(self.signature_fact.as_ref()).is_some_and(|fact| Arc::ptr_eq(fact, expected)) {
+                    return Err(value_error(
+                        "Window output must retain its exact static signature from the canonical inventory.",
+                    ));
+                }
+            }
+        }
+        if let _WindowAnalysis::WindowExpressionAnalysis(supported) = analysis {
+            _validate_supported_window_analysis_family(ast, expression, supported)?;
+        }
+        let (semantic_fact, partition, order, navigation) = match analysis {
+            _WindowAnalysis::WindowExpressionAnalysis(supported) => (
+                Some(&supported.semantic_fact),
+                Some(&supported.partition_binding_fact),
+                Some(&supported.order_binding_fact),
+                supported.navigation_fact.as_ref(),
+            ),
+            _WindowAnalysis::AggregateWindowAnalysis(aggregate) => (
+                Some(&aggregate.semantic_fact),
+                Some(&aggregate.partition_binding_fact),
+                aggregate.order_binding_fact.as_ref(),
+                None,
+            ),
+            _WindowAnalysis::WindowExpressionUnsupported(_) => (None, None, None, None),
+        };
+        if let (Some(semantic_fact), Some(partition)) = (semantic_fact, partition) {
+            let spec = ast.get(ast.get(semantic_fact.expression).spec);
+            if partition.partition_key() != spec.partition_by {
+                return Err(value_error(
+                    "Window partition analysis must retain exact source children.",
+                ));
+            }
+            if order.map_or_else(Vec::new, |order| order.order_items()) != spec.order_by {
+                return Err(value_error(
+                    "Window order analysis must retain exact source children.",
+                ));
+            }
+        }
+        if let Some(navigation) = navigation {
+            use pietto_semantic::py::LiteralExprOrParameterRefExpr as Offset;
+            use pietto_semantic::py::NameExprOrDottedNameExprOrLiteralExprOrParameterRefExpr as Value;
+            let value = |expression: &Value| match *expression {
+                Value::NameExpr(id) => id.raw(),
+                Value::DottedNameExpr(id) => id.raw(),
+                Value::LiteralExpr(id) => id.raw(),
+                Value::ParameterRefExpr(id) => id.raw(),
+            };
+            let offset = |expression: &Offset| match *expression {
+                Offset::LiteralExpr(id) => id.raw(),
+                Offset::ParameterRefExpr(id) => id.raw(),
+            };
+            let arguments: Vec<NodeId> = (ast.get(ast.get(expression).call).arguments.iter())
+                .map(|argument| argument.raw())
+                .collect();
+            if arguments.first() != Some(&value(&navigation.value_expression)) {
+                return Err(value_error(
+                    "Window navigation analysis must retain argument zero.",
+                ));
+            }
+            if arguments.len() > 1
+                && navigation.offset_fact.expression.as_ref().map(offset) != Some(arguments[1])
+            {
+                return Err(value_error(
+                    "Window navigation analysis must retain argument one.",
+                ));
+            }
+            if arguments.len() > 2
+                && navigation.default_fact.expression.as_ref().map(value) != Some(arguments[2])
+            {
+                return Err(value_error(
+                    "Window navigation analysis must retain argument two.",
+                ));
+            }
+        }
+        if let _WindowAnalysis::WindowExpressionUnsupported(unsupported) = analysis {
+            let external = _unsupported_window_has_external_diagnostic_owner(&unsupported.reason);
+            if external && !self.diagnostics.is_empty() {
+                return Err(value_error(
+                    "Externally diagnosed window evidence cannot invent diagnostics.",
+                ));
+            }
+            if !external && self.diagnostics.is_empty() {
+                return Err(value_error(
+                    "Unsupported window evidence must retain analyzer diagnostics.",
+                ));
+            }
+            // An aggregate window's ordinary argument rules: PIE-S2311 and PIE-S2315.
+            const CODES: [&str; 5] = [
+                "PIE-S2102",
+                "PIE-S2103",
+                "PIE-S2104",
+                "PIE-S2311",
+                "PIE-S2315",
+            ];
+            if self.diagnostics.iter().any(|diagnostic| {
+                diagnostic.severity != Severity::Error
+                    || !(_NAMED_WINDOW_DIAGNOSTIC_CODES.iter().chain(&CODES))
+                        .any(|code| *code == diagnostic.code)
+                    || !_window_diagnostic_location_is_owned(ast, diagnostic, expression, &derived)
+            }) {
+                return Err(value_error(
+                    "Window diagnostics must retain exact analyzer source evidence.",
+                ));
+            }
+        } else if !self.diagnostics.is_empty() {
+            return Err(value_error(
+                "Supported window evidence cannot invent diagnostics.",
+            ));
+        }
+        if let Some(retained) = &self.retained_project_fact {
+            use crate::_project::window_semantics::WindowAnalysis as Retained;
+            let Some(semantic_fact) = semantic_fact else {
+                return Err(value_error(
+                    "Retained window project fact requires the exact supported analysis.",
+                ));
+            };
+            let result_identity = &retained.result_identity;
+            let same_analysis = match (&retained.analysis, analysis) {
+                (
+                    Retained::WindowExpressionAnalysis(retained),
+                    _WindowAnalysis::WindowExpressionAnalysis(analysis),
+                ) => Arc::ptr_eq(retained, analysis),
+                (
+                    Retained::AggregateWindowAnalysis(retained),
+                    _WindowAnalysis::AggregateWindowAnalysis(analysis),
+                ) => Arc::ptr_eq(retained, analysis),
+                _ => false,
+            };
+            if !Arc::ptr_eq(&retained.semantic_fact, semantic_fact)
+                || !same_analysis
+                || result_identity.definition != derived
+                || Some(&result_identity.output_name) != self.output_name.as_ref()
+                || !Arc::ptr_eq(&result_identity.occurrence, &semantic_fact.occurrence)
+            {
+                return Err(value_error(
+                    "Retained window project fact must preserve the exact analysis identity.",
+                ));
+            }
+        }
+        match semantic_fact {
+            None => {
+                if self.project_fact.is_some()
+                    || self.retained_project_fact.is_some()
+                    || self.status == B::Concrete
+                {
+                    return Err(value_error(
+                        "Unsupported window analysis cannot publish concrete project evidence.",
+                    ));
+                }
+            }
+            Some(_) if self.project_fact.is_none() => {
+                if self.status == B::Concrete {
+                    return Err(value_error(
+                        "Concrete window output requires its exact project fact.",
+                    ));
+                }
+            }
+            Some(semantic_fact) => {
+                use pietto_semantic::semantic::window_semantics::WindowResultAvailabilityKind as K;
+                let expected_status = match semantic_fact.result.kind {
+                    K::Concrete => B::Concrete,
+                    K::Unknown => B::Unknown,
+                    K::Deferred => B::Deferred,
+                    K::Blocked => B::Blocked,
+                };
+                if self.status != expected_status || self.reason != semantic_fact.result.reason {
+                    return Err(value_error(
+                        "Window project evidence must match exact analysis availability.",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// py: `_project/module_semantic_fact_preservation.py:960`
+pub fn _diagnostic_location_is_within_span(
+    location: &pietto_diag::errors::SourceLocation,
+    span: &pietto_ast::ast_nodes::Span,
+) -> bool {
+    if location.path.as_ref() != span.path.as_deref() {
+        return false;
+    }
+    let start = (location.line, location.column);
+    let end = (
+        location.end_line.unwrap_or(location.line),
+        location.end_column.unwrap_or(location.column),
+    );
+    (i64::from(span.line), i64::from(span.column)) <= start
+        && start <= end
+        && end <= (i64::from(span.end_line), i64::from(span.end_column))
+}
+
+/// py: `_project/module_semantic_fact_preservation.py:982` (`item.expression` is `expression`).
+pub fn _window_diagnostic_location_is_owned(
+    ast: &Ast,
+    diagnostic: &Diagnostic,
+    expression: Id<pietto_ast::ast_nodes::WindowExpr>,
+    definition: &TableDefOrQueryDef,
+) -> bool {
+    if _diagnostic_location_is_within_span(&diagnostic.location, &ast.get(expression).span) {
+        return true;
+    }
+    // A named window's keys and frame are analyzed for each window that uses it.
+    (clauses(ast, definition).named_windows.iter()).any(|declaration| {
+        _diagnostic_location_is_within_span(&diagnostic.location, &ast.get(*declaration).span)
+    })
+}
+
+/// py: `_project/module_semantic_fact_preservation.py:1009`
+pub fn _unsupported_window_has_external_diagnostic_owner(reason: &str) -> bool {
+    [
+        "no-group aggregate context does not admit ",
+        "grouped context does not admit ",
+        _LET_READING_WINDOW_REASON,
+        _UNMATCHED_WINDOW_RESULT_REASON,
+        _NESTED_FIELD_WINDOW_REASON,
+    ]
+    .iter()
+    .any(|prefix| reason.starts_with(prefix))
+}
+
+/// py: `_project/module_semantic_fact_preservation.py:1040`
+///
+/// # Errors
+/// Python's `ValueError`.
+pub fn _validate_supported_window_analysis_family(
+    ast: &Ast,
+    expression: Id<pietto_ast::ast_nodes::WindowExpr>,
+    analysis: &pietto_semantic::semantic::window_semantics::WindowExpressionAnalysis,
+) -> Result<(), pyvalue::PyError> {
+    use pietto_semantic::semantic::window_analysis::{_DISTRIBUTION_FUNCTIONS, _RANKING_POLICIES};
+    use pietto_semantic::semantic::window_navigation_analysis::{
+        _FRAME_VALUE_IDENTITIES, _NAVIGATION_IDENTITIES,
+    };
+    use pietto_semantic::semantic::window_semantics::DistributionWindowPolicy;
+    let window = ast.get(expression);
+    let identity = &window.identity;
+    let ranking: Vec<_> = (_RANKING_POLICIES.iter())
+        .filter(|(candidate, _)| candidate == identity)
+        .map(|(_, policy)| *policy)
+        .collect();
+    let distribution: Vec<_> = (_DISTRIBUTION_FUNCTIONS.iter())
+        .filter(|definition| definition.0 == *identity)
+        .collect();
+    let navigation: Vec<_> = (_NAVIGATION_IDENTITIES.iter())
+        .filter(|(candidate, _)| candidate == identity)
+        .map(|(_, direction)| *direction)
+        .collect();
+    let frame_value: Vec<_> = (_FRAME_VALUE_IDENTITIES.iter())
+        .filter(|(candidate, _)| candidate == identity)
+        .map(|(_, function)| *function)
+        .collect();
+    let families = [
+        !ranking.is_empty(),
+        !distribution.is_empty(),
+        !navigation.is_empty(),
+        !frame_value.is_empty(),
+    ];
+    if families.iter().filter(|present| **present).count() != 1 {
+        return Err(value_error(
+            "Supported window analysis requires one exact existing family.",
+        ));
+    }
+    if !ranking.is_empty() {
+        if ranking.len() != 1
+            || !(analysis.ranking_fact.as_ref())
+                .is_some_and(|fact| fact.advance_policy == ranking[0])
+            || analysis.distribution_fact.is_some()
+            || analysis.navigation_fact.is_some()
+            || analysis.frame_value_fact.is_some()
+        {
+            return Err(value_error(
+                "Ranking analysis must retain its exact existing family payload.",
+            ));
+        }
+        return Ok(());
+    }
+    if !distribution.is_empty() {
+        let message = "Distribution analysis must retain its exact existing family payload.";
+        let (Some(fact), [definition]) = (&analysis.distribution_fact, distribution.as_slice())
+        else {
+            return Err(value_error(message));
+        };
+        let expected_policy = definition.1;
+        let bucket = ast.get(window.call).arguments.first().copied();
+        let expected_bucket_count = match bucket {
+            Some(Expr::LiteralExpr(literal))
+                if expected_policy == DistributionWindowPolicy::BalancedBuckets =>
+            {
+                match &ast.get(literal).value {
+                    pietto_ast::ast_nodes::LiteralValue::Int(value) => Some(value.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if fact.distribution_policy != expected_policy
+            || fact.bucket_count != expected_bucket_count
+            || analysis.navigation_fact.is_some()
+            || analysis.frame_value_fact.is_some()
+        {
+            return Err(value_error(message));
+        }
+        return Ok(());
+    }
+    if !navigation.is_empty() {
+        if navigation.len() != 1
+            || !(analysis.navigation_fact.as_ref())
+                .is_some_and(|fact| fact.direction == navigation[0])
+            || analysis.ranking_fact.is_some()
+            || analysis.distribution_fact.is_some()
+            || analysis.frame_value_fact.is_some()
+        {
+            return Err(value_error(
+                "Navigation analysis must retain its exact existing family payload.",
+            ));
+        }
+        return Ok(());
+    }
+    if frame_value.len() != 1
+        || !(analysis.frame_value_fact.as_ref()).is_some_and(|fact| fact.function == frame_value[0])
+        || analysis.ranking_fact.is_some()
+        || analysis.distribution_fact.is_some()
+        || analysis.navigation_fact.is_some()
+    {
+        return Err(value_error(
+            "Frame-value analysis must retain its exact family payload.",
+        ));
+    }
+    Ok(())
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:1421`
@@ -755,6 +1495,25 @@ impl std::hash::Hash for ProjectModuleCollectReadFact {
     }
 }
 impl ProjectModuleCollectReadFact {
+    /// py: line 1519 (`__post_init__`), its diagnostic half (py 1547-1561).
+    ///
+    /// shortcut: the target, clause and nested-type exactness checks (py 1520-1546, 1562-1577)
+    /// are the builder's own derivation; port them when a caller other than the builder makes one.
+    pub fn __post_init__(&self) {
+        if let Some(diagnostic) = &self.diagnostic
+            && (!["PIE-S2803", "PIE-S2804"].contains(&diagnostic.code.as_str())
+                || self.nested_type.is_some())
+        {
+            panic!("ValueError: A typed Collect read has no diagnostic.");
+        }
+        if self.nested_type.is_none()
+            && self.diagnostic.is_none()
+            && (self.target.as_ref())
+                .is_some_and(|target| _is_local_let(&target.owner, &self.read.read.owner))
+        {
+            panic!("ValueError: An untyped Collect read names why.");
+        }
+    }
     /// py: line 1580
     pub fn expression(&self, _ast: &Ast) -> Id<CollectRelationExpr> {
         match self.read.read.expression {
@@ -1041,6 +1800,111 @@ pub struct ProjectModuleUnnestOccurrenceFact {
     pub awaits_producer_row: bool,
 }
 impl ProjectModuleUnnestOccurrenceFact {
+    /// py: line 1760 (`__post_init__`, its `ValueError` checks but the status/reason pair's;
+    /// the exact-type `TypeError`s are the Rust field types). Lane l5fp-pcore3, Q3; like the
+    /// relation facts' `__post_init__`, the builder does not re-run it.
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
+        let error = |message: &str| {
+            Err(pyvalue::PyError {
+                kind: pyvalue::PyErrorKind::ValueError,
+                message: message.to_owned(),
+            })
+        };
+        if self.awaits_producer_row
+            && (self.source_target.is_none()
+                || self.nested_type.is_some()
+                || self.diagnostic.is_some())
+        {
+            return error("Only an untyped Unnest awaits its producer's row.");
+        }
+        let (owner, occurrence) = (&self.owner, &self.occurrence);
+        if owner.block_local()
+            || occurrence.unnest_position.is_none()
+            || occurrence.module_position != owner.module_position
+            || occurrence.declaration_position != owner.declaration_position
+            || occurrence.identity.module_path != owner.identity.module_path
+        {
+            return error("Unnest fact requires the occurrence of its own body.");
+        }
+        let query_let = ast.get(self.query_let);
+        if self.binding_name_span != query_let.name_span
+            || occurrence.identity.declared_name != query_let.name
+        {
+            return error("Unnest fact must retain its binding-name span.");
+        }
+        let (binding, field_name) = unnest_argument(ast, self.query_let);
+        if self.source_binding_name != binding {
+            return error("Unnest fact must retain its authored binding name.");
+        }
+        let expected_target = match &self.binding_candidates[..] {
+            [only] => only.as_ref(),
+            _ => None,
+        };
+        let same_target = match (&self.source_target, expected_target) {
+            (Some(target), Some(expected)) => Arc::ptr_eq(target, expected),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_target || self.source_target.is_none() != self.source_binding_position.is_none() {
+            return error("Unnest source target must be its one visible binding.");
+        }
+        if self
+            .source_binding_position
+            .is_some_and(|position| position < 0)
+        {
+            return error("Unnest source binding position must be exact.");
+        }
+        let nested = &self.nested_type;
+        if self.source_field.is_none() != nested.is_none()
+            || self.collect_read.is_none() != nested.is_none()
+        {
+            return error("Unnest nested-field evidence must be complete.");
+        }
+        if let (Some(nested), Some(collect), Some(source_field)) =
+            (nested, &self.collect_read, &self.source_field)
+            && (!collect
+                .nested_type
+                .as_ref()
+                .is_some_and(|item| Arc::ptr_eq(item, nested))
+                || !self.source_target.as_ref().is_some_and(|target| {
+                    source_field.owner == _occurrence_identity(&target.target_occurrence)
+                })
+                || source_field.kind != ProjectModuleRowFieldKind::RelationOutput
+                || source_field.name != field_name)
+        {
+            return error("Unnest source field must be its binding's nested output.");
+        }
+        let expected: Vec<ProjectModuleRowFieldIdentity> = (nested.iter())
+            .flat_map(|nested| &nested.element_fields)
+            .map(|item| ProjectModuleRowFieldIdentity {
+                owner: Arc::clone(occurrence),
+                kind: ProjectModuleRowFieldKind::RelationOutput,
+                field_position: item.position,
+                name: item.field.name.clone(),
+            })
+            .collect();
+        if !self
+            .element_fields
+            .iter()
+            .map(|field| &**field)
+            .eq(&expected)
+        {
+            return error("Unnest element fields are its occurrence's own outputs.");
+        }
+        if let Some(diagnostic) = &self.diagnostic
+            && (!matches!(diagnostic.code.as_str(), "PIE-S2102" | "PIE-S2806") || nested.is_some())
+        {
+            return error("A typed Unnest has no diagnostic.");
+        }
+        if self.status == ProjectNestedRelationFactStatus::Available
+            && (nested.is_none()
+                || self.join_candidates.len() != 1
+                || !valid_unnest_join(ast, self.join_candidates[0]))
+        {
+            return error("Available Unnest facts require exact nested input evidence.");
+        }
+        Ok(())
+    }
     /// py: line 1863
     pub fn join(&self, _ast: &Ast) -> Option<Id<JoinClause>> {
         (self.status == ProjectNestedRelationFactStatus::Available).then(|| self.join_candidates[0])
@@ -1161,6 +2025,444 @@ impl ProjectModuleRelationSemanticFacts {
             nested_carries: Vec::new(),
         }
     }
+    /// py: line 2010. The exact-type `TypeError`s are the field types. Python's `is` between
+    /// shared values is `==` here, but for the source state (`Arc::ptr_eq`: the builder shares
+    /// the Slice 10 row state, and a value-equal copy is the forgery Python refuses).
+    ///
+    /// # Errors
+    /// Python's `ValueError` (and the named-window `TypeError`).
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
+        use ProjectRelationRowSchemaStatus as Status;
+        // Python checks each child carrier when it is built, before this relation.
+        for reference in (self
+            .let_bindings
+            .iter()
+            .flat_map(|fact| fact.references.iter()))
+        .chain(
+            self.select_facts
+                .iter()
+                .flat_map(|fact| fact.references.iter()),
+        ) {
+            reference.__post_init__()?;
+        }
+        for fact in &self.let_bindings {
+            fact.__post_init__(ast)?;
+        }
+        for fact in &self.select_facts {
+            fact.__post_init__(ast)?;
+        }
+        for fact in &self.clause_dependencies {
+            fact.__post_init__()?;
+        }
+        for output in &self.window_outputs {
+            output.__post_init__(ast)?;
+        }
+        if (self.scalar_reads.iter()).any(|item| *item.read.read.owner != *self.owner) {
+            return Err(value_error("Scalar read facts must belong to their owner."));
+        }
+        if (self.collect_reads.iter()).any(|item| *item.read.read.owner != *self.owner) {
+            return Err(value_error(
+                "Collect read facts must belong to their owner.",
+            ));
+        }
+        if self.nested_carries.iter().any(|item| {
+            *item.owner != *self.owner
+                || !(self.select_facts.iter()).any(|fact| Arc::ptr_eq(&item.select_fact, fact))
+        }) {
+            return Err(value_error(
+                "Nested carries must belong to their owner's SELECT.",
+            ));
+        }
+        if !self.captured_value_types.is_empty()
+            && !matches!(self.owner.authored_block, Some(Block::LetRelationDef(r#let))
+                if self.captured_value_types.keys().copied().eq(captured_field_reads(ast, r#let)))
+        {
+            return Err(value_error(
+                "Capture environment must cover its let's reads.",
+            ));
+        }
+        if *self.base_row_fact.owner != *self.owner {
+            return Err(value_error(
+                "Relation semantic facts must retain the exact owner.",
+            ));
+        }
+        if let Some(where_fact) = &self.where_fact
+            && (*where_fact.owner != *self.owner
+                || (self.input_state.as_ref())
+                    .is_none_or(|state| state.schema.as_ref() != Some(&where_fact.input_schema))
+                || self.let_scope_facts.as_ref() != Some(&where_fact.let_scope))
+        {
+            return Err(value_error(
+                "WHERE fact must retain the exact relation context.",
+            ));
+        }
+        if let Some(readiness) = &self.aggregate_grouped_clause_readiness
+            && readiness.status != ProjectAggregateGroupedClauseReadinessStatus::Concrete
+            && *self.state != *_relation_state_from_aggregate_grouped_clause_readiness(readiness)
+        {
+            return Err(value_error(
+                "Non-concrete clause readiness must control the relation state.",
+            ));
+        }
+        if clause_ambiguous(&self.clause_dependencies)
+            && (self.window_outputs.iter()).any(|output| output.project_fact.is_some())
+        {
+            return Err(value_error(
+                "Clause-ambiguous semantic facts cannot publish window project evidence.",
+            ));
+        }
+        if self.state.status != Status::Concrete
+            && (!self.aggregate_result_facts.is_empty()
+                || (self.select_facts.iter()).any(|fact| fact.aggregate_result_fact.is_some()))
+        {
+            return Err(value_error(
+                "Non-concrete semantic facts cannot publish aggregate results.",
+            ));
+        }
+        let is_unnest = matches!(self.owner.definition, OccDef::UnnestRelationDef(_));
+        if (self.unnest_occurrence.is_some() || is_unnest)
+            && !(is_unnest
+                && self.unnest_occurrence.as_ref().is_some_and(|unnest| {
+                    *unnest.occurrence == *_occurrence_identity(&self.owner)
+                        && Some(unnest.query_let) == self.owner.unnest
+                        && self.helper_diagnostics
+                            == unnest.diagnostic.iter().cloned().collect::<Vec<_>>()
+                }))
+        {
+            return Err(value_error(
+                "An Unnest occurrence keeps its one input fact.",
+            ));
+        }
+        let expected = match self.owner.definition {
+            OccDef::Definition(Definition::SetRelationDef(definition)) => Some(
+                pietto_semantic::_flat_relational_admission::syntax_diagnostics(
+                    ast,
+                    Definition::SetRelationDef(definition),
+                    true,
+                    false,
+                ),
+            ),
+            OccDef::ValuesRelationDef(definition) => Some(
+                crate::_project::project_values::values_diagnostics(ast, definition),
+            ),
+            OccDef::TableFunctionRelationDef(definition) => Some(
+                crate::_project::project_table_function::table_function_diagnostics(
+                    ast, definition,
+                ),
+            ),
+            OccDef::UnnestRelationDef(_) => None,
+            _ => return self._source_or_derived_post_init(ast),
+        };
+        if self.state != self.base_row_fact.state
+            || self.state.schema.is_some()
+            || self.state.status == crate::_project::model::ProjectRelationRowSchemaStatus::Concrete
+            || self.resolution.is_some()
+            || self.input_state.is_some()
+            || self.base_result_state.is_some()
+            || self.let_scope_facts.is_some()
+            || !self.let_bindings.is_empty()
+            || !self.select_facts.is_empty()
+            || !self.group_key_occurrences.is_empty()
+            || self.aggregate_grouped_clause_readiness.is_some()
+            || !self.clause_dependencies.is_empty()
+            || !self.aggregate_result_facts.is_empty()
+            || !self.window_outputs.is_empty()
+            || self.named_window_namespace.is_some()
+            || expected.is_some_and(|expected| self.helper_diagnostics != expected)
+        {
+            return Err(pyvalue::PyError {
+                kind: pyvalue::PyErrorKind::ValueError,
+                message: "Set syntax cannot publish SELECT or concrete semantic facts.".to_owned(),
+            });
+        }
+        Ok(())
+    }
+    /// py: lines 2185-2418, the source and derived-relation branches of `__post_init__`.
+    fn _source_or_derived_post_init(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
+        use crate::py::GroupByItemOrOrderItemOrNameExprOrCallExpr as Source;
+        use ProjectModuleFactOccurrenceRole as R;
+        use ProjectRelationRowSchemaStatus as Status;
+        if let OccDef::Definition(Definition::SourceDef(_)) = self.owner.definition {
+            if !Arc::ptr_eq(&self.state, &self.base_row_fact.state) {
+                return Err(value_error(
+                    "Source semantic state must retain its exact Slice 10 row state.",
+                ));
+            }
+            if self.resolution.is_some()
+                || self.input_state.is_some()
+                || self.base_result_state.is_some()
+                || self.let_scope_facts.is_some()
+                || !self.let_bindings.is_empty()
+                || !self.select_facts.is_empty()
+                || !self.group_key_occurrences.is_empty()
+                || self.aggregate_grouped_clause_readiness.is_some()
+                || !self.clause_dependencies.is_empty()
+                || !self.aggregate_result_facts.is_empty()
+                || !self.window_outputs.is_empty()
+                || self.named_window_namespace.is_some()
+                || !self.helper_diagnostics.is_empty()
+            {
+                return Err(value_error(
+                    "Source semantic facts cannot invent derived facts.",
+                ));
+            }
+            return Ok(());
+        }
+        let Some(derived) = table_or_query(&self.owner.definition) else {
+            return Err(value_error(
+                "Relation semantic facts require a relation definition.",
+            ));
+        };
+        let Some(base_result_state) = &self.base_result_state else {
+            return Err(value_error(
+                "Derived semantic facts require a base-result state.",
+            ));
+        };
+        let clauses = clauses(ast, &derived);
+        if !clauses.join_clauses.is_empty() {
+            if self.state.status == Status::Concrete {
+                return Err(value_error(
+                    "Authored JOIN semantic facts cannot publish a concrete state.",
+                ));
+            }
+            if self.state.reason == ProjectRelationRowSchemaReason::AuthoredJoinDeferred
+                && [
+                    self.input_state.as_ref(),
+                    Some(base_result_state),
+                    Some(&self.state),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|checkpoint| {
+                    checkpoint.status == Status::Concrete || checkpoint.schema.is_some()
+                })
+            {
+                return Err(value_error(
+                    "Authored JOIN deferral forbids concrete row checkpoints.",
+                ));
+            }
+        }
+        if self.state.status == Status::Concrete
+            && ((self.input_state.as_ref()).is_none_or(|state| state.status != Status::Concrete)
+                || base_result_state.status != Status::Concrete)
+        {
+            return Err(value_error(
+                "Concrete derived semantic facts require concrete row checkpoints.",
+            ));
+        }
+        let derived_raw = match derived {
+            TableDefOrQueryDef::TableDef(id) => id.raw(),
+            TableDefOrQueryDef::QueryDef(id) => id.raw(),
+        };
+        if !clauses.named_windows.is_empty() {
+            use crate::py::ResolvedNamedWindowNamespaceOrNamedWindowResolutionFailure as Namespace;
+            use pietto_semantic::py::TableDefOrQueryDef as SemanticDerived;
+            match &self.named_window_namespace {
+                Some(Namespace::ResolvedNamedWindowNamespace(namespace)) => {
+                    let raw = match namespace.definition {
+                        SemanticDerived::TableDef(id) => id.raw(),
+                        SemanticDerived::QueryDef(id) => id.raw(),
+                    };
+                    if raw != derived_raw {
+                        return Err(value_error(
+                            "Named window namespace must retain its exact relation.",
+                        ));
+                    }
+                }
+                Some(Namespace::NamedWindowResolutionFailure(failure)) => {
+                    let span = ast
+                        .node(derived_raw)
+                        .span()
+                        .expect("a definition has a span");
+                    let name = match derived {
+                        TableDefOrQueryDef::TableDef(id) => &ast.get(id).name,
+                        TableDefOrQueryDef::QueryDef(id) => &ast.get(id).name,
+                    };
+                    if failure.declarations != clauses.named_windows
+                        || failure.query_block.relation_name != *name
+                        || failure.query_block.span != *span
+                    {
+                        return Err(value_error(
+                            "Named window failure must retain its exact relation.",
+                        ));
+                    }
+                }
+                None => {
+                    return Err(type_error(
+                        "Named window declarations require exact namespace evidence.",
+                    ));
+                }
+            }
+        } else if self.named_window_namespace.is_some() {
+            return Err(value_error(
+                "Relations without named windows forbid namespace facts.",
+            ));
+        }
+        let Some(let_scope) = &self.let_scope_facts else {
+            return Err(value_error(
+                "Derived semantic facts require exact let-scope facts.",
+            ));
+        };
+        if (self.resolution.as_ref())
+            .is_some_and(|resolution| *resolution.reference.owner != *self.owner)
+        {
+            return Err(value_error(
+                "Relation resolution must retain the exact owner.",
+            ));
+        }
+        if (self.aggregate_grouped_clause_readiness.as_ref())
+            .is_some_and(|readiness| readiness.definition != derived)
+        {
+            return Err(value_error(
+                "Clause readiness must retain the exact definition.",
+            ));
+        }
+        if (self.let_bindings.iter().map(|child| &child.owner))
+            .chain(self.select_facts.iter().map(|child| &child.owner))
+            .chain(self.clause_dependencies.iter().map(|child| &child.owner))
+            .chain(self.window_outputs.iter().map(|child| &child.owner))
+            .any(|owner| **owner != *self.owner)
+        {
+            return Err(value_error(
+                "Relation children must retain the exact owner.",
+            ));
+        }
+        let expected_bindings: &[Id<pietto_ast::ast_nodes::LetBinding>] = match clauses.let_clause {
+            Some(clause) => &ast.get(clause).bindings,
+            None => &[],
+        };
+        if let_scope.clause != clauses.let_clause
+            || let_scope.bindings != expected_bindings
+            || self.let_bindings.len() != expected_bindings.len()
+            || (self.let_bindings.iter().zip(expected_bindings).enumerate()).any(
+                |(ordinal, (fact, expected))| {
+                    usize::try_from(fact.binding_ordinal) != Ok(ordinal)
+                        || fact.binding != *expected
+                        || fact.scope_facts != *let_scope
+                },
+            )
+        {
+            return Err(value_error(
+                "Let facts must retain the exact source ledger.",
+            ));
+        }
+        let expected_select_items = clauses.select_items;
+        if self.select_facts.len() != expected_select_items.len()
+            || (self
+                .select_facts
+                .iter()
+                .zip(expected_select_items)
+                .enumerate())
+            .any(|(ordinal, (fact, expected))| {
+                usize::try_from(fact.selected_output_ordinal) != Ok(ordinal)
+                    || fact.item != *expected
+                    || fact.output_name != _projection_output_name(ast, *expected)
+            })
+        {
+            return Err(value_error(
+                "Select facts must retain the exact source ledger.",
+            ));
+        }
+        let expected_group_items: &[Id<pietto_ast::ast_nodes::GroupByItem>] =
+            match clauses.group_by_clause {
+                Some(clause) => &ast.get(clause).items,
+                None => &[],
+            };
+        if self.group_key_occurrences != expected_group_items {
+            return Err(value_error(
+                "Group keys must retain the exact source ledger.",
+            ));
+        }
+        let satisfying = (clauses.satisfying_clause)
+            .map(|clause| _satisfying_occurrences(ast, ast.get(clause).expression))
+            .unwrap_or_default();
+        let grouped_order_items: &[Id<pietto_ast::ast_nodes::OrderItem>] =
+            match (clauses.group_by_clause, clauses.order_by_clause) {
+                (Some(_), Some(order)) => &ast.get(order).items,
+                _ => &[],
+            };
+        let expected_clause_sources: Vec<(R, usize, Option<Source>)> = (expected_group_items
+            .iter())
+        .enumerate()
+        .map(|(ordinal, item)| (R::GroupKey, ordinal, Some(Source::GroupByItem(*item))))
+        .chain(satisfying.iter().enumerate().map(|(ordinal, occurrence)| {
+            let source = match *occurrence {
+                Expr::NameExpr(id) => Some(Source::NameExpr(id)),
+                Expr::CallExpr(id) => Some(Source::CallExpr(id)),
+                _ => None,
+            };
+            (R::Satisfying, ordinal, source)
+        }))
+        .chain(
+            (grouped_order_items.iter().enumerate())
+                .map(|(ordinal, item)| (R::GroupedOrder, ordinal, Some(Source::OrderItem(*item)))),
+        )
+        .collect();
+        if self.clause_dependencies.len() != expected_clause_sources.len()
+            || (self
+                .clause_dependencies
+                .iter()
+                .zip(&expected_clause_sources))
+            .any(|(fact, (role, ordinal, occurrence))| {
+                fact.role != *role
+                    || usize::try_from(fact.source_ordinal) != Ok(*ordinal)
+                    || Some(&fact.source_occurrence) != occurrence.as_ref()
+            })
+        {
+            return Err(value_error(
+                "Clause dependencies must retain the exact source ledger.",
+            ));
+        }
+        for fact in &self.clause_dependencies {
+            if fact.role == R::GroupKey {
+                continue;
+            }
+            let mut last_ordinal: Option<usize> = None;
+            for target in &fact.target_occurrences {
+                let matches: Vec<usize> = (expected_select_items.iter().enumerate())
+                    .filter(|(_, item)| {
+                        *target == crate::py::SelectItemOrGroupByItem::SelectItem(**item)
+                    })
+                    .map(|(ordinal, _)| ordinal)
+                    .collect();
+                if matches.len() != 1 || last_ordinal.is_some_and(|last| matches[0] <= last) {
+                    return Err(value_error(
+                        "Clause targets must retain source-ordered select identities.",
+                    ));
+                }
+                last_ordinal = Some(matches[0]);
+            }
+        }
+        let expected_window_items: Vec<(usize, Id<pietto_ast::ast_nodes::SelectItem>)> =
+            (expected_select_items.iter().enumerate())
+                .filter(|(_, item)| matches!(ast.get(**item).expression, Expr::WindowExpr(_)))
+                .map(|(ordinal, item)| (ordinal, *item))
+                .collect();
+        if self.window_outputs.len() != expected_window_items.len()
+            || (self.window_outputs.iter().zip(&expected_window_items)).any(
+                |(fact, (ordinal, expected))| {
+                    usize::try_from(fact.selected_output_ordinal) != Ok(*ordinal)
+                        || fact.item != *expected
+                        || fact.output_name != ast.get(*expected).alias
+                },
+            )
+        {
+            return Err(value_error(
+                "Window outputs must retain the exact source ledger.",
+            ));
+        }
+        if self.state.status == Status::Concrete
+            && self.window_outputs.iter().any(|output| {
+                output.status != ProjectModuleCandidateBucketStatus::Concrete
+                    || output.project_fact.is_none()
+            })
+        {
+            return Err(value_error(
+                "Concrete relation window outputs require concrete project evidence.",
+            ));
+        }
+        Ok(())
+    }
     /// py: line 1988
     pub fn collect_read_types(&self, ast: &Ast) -> IndexMap<Expr, Arc<ProjectResolvedType>> {
         self.collect_reads
@@ -1195,25 +2497,92 @@ pub struct ProjectModuleSemanticFactEnvironment {
     pub _facts_by_definition: IndexMap<NodeId, Vec<Arc<ProjectModuleRelationSemanticFacts>>>,
 }
 impl ProjectModuleSemanticFactEnvironment {
-    /// py: line 2421 (with the lookup its `__post_init__` fills)
+    /// py: line 2421: the environment after its `__post_init__`.
+    ///
+    /// # Errors
+    /// Its `__post_init__`'s refusal.
     pub fn new(
+        ast: &Ast,
         module: Arc<ProjectLogicalModule>,
         resolution_environment: Arc<ResolutionEnvironment>,
         relation_facts: Vec<Arc<Facts>>,
-    ) -> Self {
-        let mut _facts_by_definition: IndexMap<NodeId, Vec<Arc<Facts>>> = IndexMap::new();
-        for fact in &relation_facts {
-            _facts_by_definition
+    ) -> Result<Self, pyvalue::PyError> {
+        let mut environment = Self {
+            module,
+            resolution_environment,
+            relation_facts,
+            _facts_by_definition: IndexMap::new(),
+        };
+        environment.__post_init__(ast)?;
+        Ok(environment)
+    }
+    /// py: line 2432: the checks, then the definition lookup. The Slice 10 row facts and
+    /// resolutions are compared by `Arc::ptr_eq` (the builder shares them; a value-equal copy is
+    /// the forgery Python's `is` refuses).
+    ///
+    /// # Errors
+    /// Python's `ValueError`.
+    pub fn __post_init__(&mut self, ast: &Ast) -> Result<(), pyvalue::PyError> {
+        if *self.resolution_environment.module != *self.module {
+            return Err(value_error(
+                "Semantic environment must retain the exact module.",
+            ));
+        }
+        let expected_row_facts = &self.resolution_environment.row_facts;
+        if self.relation_facts.len() != expected_row_facts.len()
+            || (self.relation_facts.iter().zip(expected_row_facts)).any(|(fact, expected)| {
+                !Arc::ptr_eq(&fact.base_row_fact, expected) || *fact.owner != *expected.owner
+            })
+        {
+            return Err(value_error(
+                "Semantic environment must retain exact ordered Slice 10 row facts.",
+            ));
+        }
+        for fact in &self.relation_facts {
+            let expected_resolution = match &fact.owner.definition {
+                OccDef::Definition(Definition::SourceDef(_) | Definition::SetRelationDef(_))
+                | OccDef::ValuesRelationDef(_)
+                | OccDef::TableFunctionRelationDef(_)
+                | OccDef::UnnestRelationDef(_) => None,
+                definition => {
+                    let Some(derived) = table_or_query(definition) else {
+                        return Err(value_error(
+                            "Semantic environment requires exact relation definitions.",
+                        ));
+                    };
+                    let bucket = (self.resolution_environment)
+                        .find_from_clause(ast, clauses(ast, &derived).from_clause);
+                    if bucket.len() > 1 {
+                        return Err(value_error(
+                            "Slice 10 resolution authority cannot have multiple winners.",
+                        ));
+                    }
+                    bucket.into_iter().next()
+                }
+            };
+            let same = match (&fact.resolution, &expected_resolution) {
+                (None, None) => true,
+                (Some(actual), Some(expected)) => Arc::ptr_eq(actual, expected),
+                _ => false,
+            };
+            if !same {
+                return Err(value_error(
+                    "Semantic relation must retain its exact Slice 10 resolution.",
+                ));
+            }
+        }
+        let mut buckets: IndexMap<NodeId, Vec<Arc<Facts>>> = IndexMap::new();
+        for fact in &self.relation_facts {
+            if fact.owner.identity.module_path != self.module.path {
+                return Err(value_error("Semantic relation fact must be module-local."));
+            }
+            buckets
                 .entry(occ_def_raw(&fact.owner.definition))
                 .or_default()
                 .push(Arc::clone(fact));
         }
-        Self {
-            module,
-            resolution_environment,
-            relation_facts,
-            _facts_by_definition,
-        }
+        self._facts_by_definition = buckets;
+        Ok(())
     }
     /// py: line 2506
     pub fn find_definition(&self, definition: &_OwnerDefinition) -> Vec<Arc<Facts>> {
@@ -1325,6 +2694,534 @@ fn clause_ambiguous(clause_dependencies: &[Arc<ProjectModuleClauseDependencyFact
         .any(|fact| fact.status == ProjectModuleCandidateBucketStatus::Ambiguous)
 }
 
+/// Python's `is` between two window analysis carriers: the same variant and the same `Arc`.
+fn _same_window_analysis(analysis: &_WindowAnalysis, expected: &_WindowAnalysis) -> bool {
+    use _WindowAnalysis as A;
+    match (analysis, expected) {
+        (A::WindowExpressionAnalysis(a), A::WindowExpressionAnalysis(b)) => Arc::ptr_eq(a, b),
+        (A::AggregateWindowAnalysis(a), A::AggregateWindowAnalysis(b)) => Arc::ptr_eq(a, b),
+        (A::WindowExpressionUnsupported(a), A::WindowExpressionUnsupported(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// py: `_project/module_semantic_fact_preservation.py:2613`
+pub fn _projectless_window_authority_state(
+    pre_window_state: &Arc<ProjectRelationRowSchemaState>,
+    output: &ProjectModuleWindowOutputFact,
+) -> Option<Arc<ProjectRelationRowSchemaState>> {
+    (output.project_fact.is_none()
+        && pre_window_state.status != ProjectRelationRowSchemaStatus::Concrete)
+        .then(|| Arc::clone(pre_window_state))
+}
+
+/// py: `_project/module_semantic_fact_preservation.py:2742`
+pub fn _project_symbol_matches_resolution(
+    ast: &Ast,
+    symbol: Option<&Arc<crate::_project::model::ProjectSymbol>>,
+    resolution: &Arc<ProjectResolvedModuleRelationReference>,
+) -> bool {
+    let Some(symbol) = symbol else {
+        return false;
+    };
+    let expected = _project_symbol_for_resolution(ast, resolution);
+    symbol.namespace == expected.namespace
+        && symbol.kind == expected.kind
+        && symbol.name == expected.name
+        && symbol.path == expected.path
+        && symbol.location == expected.location
+        && symbol.definition == expected.definition
+}
+
+/// py: `_project/module_semantic_fact_preservation.py:2765`
+pub fn _grouped_window_dependency_target(
+    ast: &Ast,
+    relation: &Facts,
+    source: NameExprOrDottedNameExpr,
+) -> Option<(
+    crate::_project::row_dependency_graph::ProjectRowDependencyNode,
+    crate::_project::model::ProjectRowResultRole,
+)> {
+    use crate::_project::let_scope_facts::ProjectLetScopeFactsStatus;
+    use crate::_project::model::{ProjectRowResultRole as Role, SCALAR_RESOLVED_TYPE_KINDS};
+    use crate::_project::row_dependency_graph::{
+        ProjectRowDependencyNode, ProjectRowDependencyNodeKind,
+    };
+    let definition = table_or_query(&relation.owner.definition)?;
+    let clauses = clauses(ast, &definition);
+    let readiness = relation.aggregate_grouped_clause_readiness.as_ref()?;
+    let base_schema =
+        (readiness.finalization.state.schema.as_ref()).filter(|schema| !schema.is_unknown)?;
+    let NameExprOrDottedNameExpr::NameExpr(name_expression) = source else {
+        return None;
+    };
+    let source_name = &ast.get(name_expression).name;
+    let output_names: Vec<Option<String>> = (clauses.select_items.iter())
+        .map(|item| _projection_output_name(ast, *item))
+        .collect();
+    let count = |name: &str| {
+        (output_names.iter())
+            .filter(|n| n.as_deref() == Some(name))
+            .count()
+    };
+    let not_window = |item: &Id<pietto_ast::ast_nodes::SelectItem>| {
+        !matches!(ast.get(*item).expression, Expr::WindowExpr(_))
+    };
+    let scalar =
+        |field: &ProjectRowField| SCALAR_RESOLVED_TYPE_KINDS.contains(&field.resolved_type.kind);
+    let direct: Vec<_> = (clauses.select_items.iter())
+        .filter(|item| {
+            not_window(item)
+                && _projection_output_name(ast, **item).as_ref() == Some(source_name)
+                && count(source_name) == 1
+                && base_schema.fields.get(source_name).is_some_and(|field| {
+                    scalar(field)
+                        && matches!(field.result_role, Role::GroupKey | Role::AggregateResult)
+                })
+        })
+        .collect();
+    if direct.len() > 1 {
+        return None;
+    }
+    let qualifier = {
+        let from = ast.get(clauses.from_clause);
+        from.binding_name
+            .clone()
+            .unwrap_or_else(|| from.source_name.clone())
+    };
+    let mut target_name: Option<String> = None;
+    if let [item] = direct.as_slice() {
+        target_name = _projection_output_name(ast, **item);
+    } else if let Some(scope) = &relation.let_scope_facts
+        && scope.status == ProjectLetScopeFactsStatus::Concrete
+    {
+        let effective = |name: Id<pietto_ast::ast_nodes::NameExpr>| {
+            crate::_project::aggregate_grouped_clause_facts::_effective_field_let_expression(
+                ast,
+                name,
+                &scope.binding_expressions,
+                &BTreeSet::new(),
+            )
+        };
+        let as_expr = |leaf: NameExprOrDottedNameExpr| match leaf {
+            NameExprOrDottedNameExpr::NameExpr(id) => Expr::NameExpr(id),
+            NameExprOrDottedNameExpr::DottedNameExpr(id) => Expr::DottedNameExpr(id),
+        };
+        let local_name = effective(name_expression)
+            .and_then(|leaf| _direct_field_identity(ast, as_expr(leaf), &qualifier));
+        let group_candidate = clauses.select_items.iter().find(|item| {
+            let effective_item = match ast.get(**item).expression {
+                Expr::DottedNameExpr(id) => Some(NameExprOrDottedNameExpr::DottedNameExpr(id)),
+                Expr::NameExpr(id) => effective(id),
+                _ => return false,
+            };
+            let Some(effective_item) = effective_item else {
+                return false;
+            };
+            let Some(output_name) = _projection_output_name(ast, **item) else {
+                return false;
+            };
+            _direct_field_identity(ast, as_expr(effective_item), &qualifier) == local_name
+                && count(&output_name) == 1
+                && base_schema
+                    .fields
+                    .get(&output_name)
+                    .is_some_and(|field| scalar(field) && field.result_role == Role::GroupKey)
+        });
+        if let Some(item) = group_candidate {
+            target_name = _projection_output_name(ast, *item);
+        }
+    }
+    let target_name = target_name?;
+    let field = base_schema.fields.get(&target_name)?;
+    if !matches!(field.result_role, Role::GroupKey | Role::AggregateResult) {
+        return None;
+    }
+    let relation_name = match definition {
+        TableDefOrQueryDef::TableDef(id) => ast.get(id).name.clone(),
+        TableDefOrQueryDef::QueryDef(id) => ast.get(id).name.clone(),
+    };
+    Some((
+        ProjectRowDependencyNode {
+            kind: ProjectRowDependencyNodeKind::OutputField,
+            name: target_name.clone(),
+            relation_name: Some(relation_name),
+            output_name: Some(target_name),
+            binding_name: None,
+            source_name: None,
+            field_name: None,
+        },
+        field.result_role,
+    ))
+}
+
+/// py: `_project/module_semantic_fact_preservation.py:2869`
+pub fn _expected_window_dependency_target(
+    ast: &Ast,
+    relation: &Facts,
+    upstream: &Facts,
+    upstream_symbol: &crate::_project::model::ProjectSymbol,
+    role: crate::_project::window_semantics::WindowDependencyRole,
+    source: Expr,
+) -> Option<(
+    crate::_project::row_dependency_graph::ProjectRowDependencyNode,
+    Option<crate::_project::model::ProjectRowResultRole>,
+)> {
+    use crate::_project::row_dependency_graph::{
+        ProjectRowDependencyNode as Node, ProjectRowDependencyNodeKind as Kind,
+    };
+    let node = |kind, name: String| Node {
+        kind,
+        name,
+        relation_name: None,
+        output_name: None,
+        binding_name: None,
+        source_name: None,
+        field_name: None,
+    };
+    let definition = table_or_query(&relation.owner.definition)?;
+    let clauses = clauses(ast, &definition);
+    if role == crate::_project::window_semantics::WindowDependencyRole::RelationInput {
+        return Some((
+            Node {
+                relation_name: Some(upstream_symbol.name.clone()),
+                source_name: Some(upstream_symbol.name.clone()),
+                ..node(Kind::RelationInput, upstream_symbol.name.clone())
+            },
+            None,
+        ));
+    }
+    let direct_source = match source {
+        Expr::NameExpr(id) => NameExprOrDottedNameExpr::NameExpr(id),
+        Expr::DottedNameExpr(id) => NameExprOrDottedNameExpr::DottedNameExpr(id),
+        _ => return None,
+    };
+    if clauses.group_by_clause.is_some() {
+        return _grouped_window_dependency_target(ast, relation, direct_source)
+            .map(|(target, role)| (target, Some(role)));
+    }
+    let input_schema = upstream
+        .state
+        .schema
+        .as_ref()
+        .filter(|schema| !schema.is_unknown)?;
+    let qualifier = {
+        let from = ast.get(clauses.from_clause);
+        from.binding_name
+            .clone()
+            .unwrap_or_else(|| from.source_name.clone())
+    };
+    let name = _direct_field_identity(ast, source, &qualifier)?;
+    if input_schema.fields.contains_key(&name) {
+        return Some((
+            Node {
+                relation_name: Some(upstream_symbol.name.clone()),
+                source_name: Some(upstream_symbol.name.clone()),
+                field_name: Some(name.clone()),
+                ..node(
+                    Kind::UpstreamField,
+                    format!("{}.{name}", upstream_symbol.name),
+                )
+            },
+            None,
+        ));
+    }
+    // A binding of known type, also beside one that is not (`_window_let_facts`).
+    if let (NameExprOrDottedNameExpr::NameExpr(id), Some(scope)) =
+        (direct_source, &relation.let_scope_facts)
+    {
+        let binding = &ast.get(id).name;
+        if scope.binding_expressions.contains_key(binding)
+            && (scope.binding_value_types.get(binding))
+                .is_some_and(|value_type| value_type.kind == ValueTypeKind::Known)
+        {
+            let relation_name = match definition {
+                TableDefOrQueryDef::TableDef(id) => ast.get(id).name.clone(),
+                TableDefOrQueryDef::QueryDef(id) => ast.get(id).name.clone(),
+            };
+            return Some((
+                Node {
+                    relation_name: Some(relation_name),
+                    binding_name: Some(binding.clone()),
+                    ..node(Kind::LetBinding, binding.clone())
+                },
+                None,
+            ));
+        }
+    }
+    None
+}
+
+/// py: `_project/module_semantic_fact_preservation.py:2939`
+///
+/// # Errors
+/// Python's `ValueError`.
+pub fn _validate_window_dependency_source_ledger(
+    ast: &Ast,
+    relation: &Facts,
+    upstream: &Facts,
+    resolution: &Arc<ProjectResolvedModuleRelationReference>,
+    project_fact: &Arc<crate::_project::window_semantics::WindowResultProjectFact>,
+    output: &ProjectModuleWindowOutputFact,
+) -> Result<(), pyvalue::PyError> {
+    let provenance_symbol = project_fact.provenance.symbol.as_ref();
+    if !_project_symbol_matches_resolution(ast, provenance_symbol, resolution) {
+        return Err(value_error(
+            "Window project provenance must retain exact resolution authority.",
+        ));
+    }
+    let provenance_symbol = provenance_symbol.expect("a matched symbol");
+    let ledger = crate::_project::window_semantics::window_dependency_sources(
+        ast,
+        project_fact.semantic_fact.expression,
+    );
+    let occurrences = &project_fact.dependency_occurrences;
+    if occurrences.len() != ledger.len() {
+        return Err(value_error(
+            "Window dependencies must retain the exact source ledger.",
+        ));
+    }
+    let mut role_ordinals: IndexMap<crate::_project::window_semantics::WindowDependencyRole, i64> =
+        IndexMap::new();
+    for (global_ordinal, (occurrence, (role, source))) in
+        occurrences.iter().zip(&ledger).enumerate()
+    {
+        let role_ordinal = role_ordinals.get(role).copied().unwrap_or(0);
+        role_ordinals.insert(*role, role_ordinal + 1);
+        let expected_target = _expected_window_dependency_target(
+            ast,
+            relation,
+            upstream,
+            provenance_symbol,
+            *role,
+            *source,
+        );
+        let expected_location = crate::_project::project_values::span_location(
+            crate::_project::project_values::expression_span(ast, *source),
+        );
+        if !expected_target.is_some_and(|(target, target_role)| {
+            usize::try_from(occurrence.global_ordinal) == Ok(global_ordinal)
+                && occurrence.role_ordinal == role_ordinal
+                && occurrence.role == *role
+                && occurrence.location == expected_location
+                && *occurrence.target == target
+                && occurrence.target_result_role == target_role
+        }) {
+            return Err(value_error(
+                "Window dependencies must retain exact source and target authority.",
+            ));
+        }
+    }
+    let context =
+        crate::_project::window_semantics::retained_window_computation_input(project_fact);
+    if (occurrences.iter()).any(|item| item.computation.is_some())
+        && !context.is_some_and(|context| {
+            table_or_query(&relation.owner.definition) == Some(context.definition.clone())
+                && context.item == output.item
+        })
+    {
+        return Err(value_error(
+            "Retained window input context requires its exact owner.",
+        ));
+    }
+    Ok(())
+}
+
+/// py: `_project/module_semantic_fact_preservation.py:3006`. Python's `is` between the shared
+/// row states is `==` here.
+///
+/// # Errors
+/// Python's `ValueError`.
+pub fn _validate_relation_window_fact_set_closure(
+    ast: &Ast,
+    relation: &Arc<Facts>,
+    upstream: Option<&Arc<Facts>>,
+    pre_window_state: &Arc<ProjectRelationRowSchemaState>,
+) -> Result<(), pyvalue::PyError> {
+    use ProjectRelationRowSchemaStatus as Status;
+    match &relation.owner.definition {
+        OccDef::Definition(Definition::SetRelationDef(_))
+        | OccDef::ValuesRelationDef(_)
+        | OccDef::TableFunctionRelationDef(_)
+        | OccDef::UnnestRelationDef(_) => {
+            relation.__post_init__(ast)?;
+            if upstream.is_some() || relation.state != *pre_window_state {
+                return Err(value_error(
+                    "Unavailable set body must retain its exact base state.",
+                ));
+            }
+            return Ok(());
+        }
+        OccDef::Definition(Definition::SourceDef(_)) => {
+            if !relation.window_outputs.is_empty() {
+                return Err(value_error("Source relation cannot retain window outputs."));
+            }
+            if relation.input_state.is_some() || relation.base_result_state.is_some() {
+                return Err(value_error(
+                    "Source relation cannot retain derived row checkpoints.",
+                ));
+            }
+            if relation.state != *pre_window_state {
+                return Err(value_error(
+                    "Source relation must retain its exact base state.",
+                ));
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let Some(derived) = table_or_query(&relation.owner.definition) else {
+        return Err(value_error(
+            "Window closure requires an exact relation definition.",
+        ));
+    };
+    let expected_input_state = upstream.map(|upstream| &upstream.state);
+    if relation.input_state.as_ref() != expected_input_state
+        && !(relation.input_state.is_none() && relation.state.status != Status::Concrete)
+    {
+        return Err(value_error(
+            "Derived relation must retain its exact input row checkpoint.",
+        ));
+    }
+    if relation.base_result_state.as_ref() != Some(pre_window_state) {
+        return Err(value_error(
+            "Derived relation must retain its exact base-result row checkpoint.",
+        ));
+    }
+    let window_state = if pre_window_state.status != Status::Concrete {
+        Arc::clone(pre_window_state)
+    } else {
+        _reduce_window_outputs_to_state(
+            ast,
+            &derived,
+            pre_window_state,
+            &relation.window_outputs,
+            relation
+                .input_state
+                .as_ref()
+                .and_then(|state| state.schema.as_ref()),
+        )
+    };
+    let expected_state =
+        _apply_clause_ambiguity_to_window_state(&window_state, &relation.clause_dependencies);
+    let ambiguous = clause_ambiguous(&relation.clause_dependencies);
+    if ambiguous
+        && (expected_state.status != Status::Blocked
+            || expected_state.schema.is_some()
+            || expected_state.reason
+                != ProjectRelationRowSchemaReason::ConflictingAggregateOrGroupedFacts)
+    {
+        return Err(value_error(
+            "Clause ambiguity requires the exact blocked relation state.",
+        ));
+    }
+    for output in &relation.window_outputs {
+        let Expr::WindowExpr(expression) = ast.get(output.item).expression else {
+            return Err(value_error(
+                "Window output must retain its exact canonical signature.",
+            ));
+        };
+        let expected_signature = _canonical_window_signature(&ast.get(expression).identity);
+        let same_signature = match (&output.signature_fact, &expected_signature) {
+            (None, None) => true,
+            (Some(actual), Some(expected)) => Arc::ptr_eq(actual, expected),
+            _ => false,
+        };
+        if !same_signature {
+            return Err(value_error(
+                "Window output must retain its exact canonical signature.",
+            ));
+        }
+        if let Some(project_fact) = &output.retained_project_fact {
+            let (Some(resolution), Some(upstream)) = (&relation.resolution, upstream) else {
+                return Err(value_error(
+                    "Window project evidence requires exact concrete upstream authority.",
+                ));
+            };
+            if *upstream.owner != *resolution.target_symbol.target_occurrence
+                || upstream.state.status != Status::Concrete
+            {
+                return Err(value_error(
+                    "Window project evidence requires exact concrete upstream authority.",
+                ));
+            }
+            _validate_window_dependency_source_ledger(
+                ast,
+                relation,
+                upstream,
+                resolution,
+                project_fact,
+                output,
+            )?;
+        }
+        if output.project_fact.is_some() {
+            if ambiguous {
+                return Err(value_error(
+                    "Clause-ambiguous semantic facts cannot publish window project evidence.",
+                ));
+            }
+            continue;
+        }
+        if ambiguous {
+            if matches!(
+                output.analysis,
+                Some(
+                    _WindowAnalysis::WindowExpressionAnalysis(_)
+                        | _WindowAnalysis::AggregateWindowAnalysis(_)
+                )
+            ) && pre_window_state.status == Status::Concrete
+                && output.retained_project_fact.is_none()
+            {
+                return Err(value_error(
+                    "Clause-ambiguous supported window output must retain its exact project evidence.",
+                ));
+            }
+            if output.status != _candidate_status_from_row_state(&expected_state)
+                || output.reason.as_deref() != Some(expected_state.reason.value())
+            {
+                return Err(value_error(
+                    "Clause-ambiguous window output must retain exact blocked availability.",
+                ));
+            }
+            continue;
+        }
+        if output.retained_project_fact.is_some() {
+            return Err(value_error(
+                "Retained-only window project evidence requires clause ambiguity.",
+            ));
+        }
+        if let Some(authority_state) = _projectless_window_authority_state(pre_window_state, output)
+        {
+            if output.status != _candidate_status_from_row_state(&authority_state)
+                || output.reason.as_deref() != Some(authority_state.reason.value())
+            {
+                return Err(value_error(
+                    "Projectless window output must retain exact upstream availability.",
+                ));
+            }
+            continue;
+        }
+        let Some(_WindowAnalysis::WindowExpressionUnsupported(analysis)) = &output.analysis else {
+            return Err(value_error(
+                "Projectless window output must retain exact analyzer availability.",
+            ));
+        };
+        if output.status != ProjectModuleCandidateBucketStatus::Unknown
+            || output.reason.as_deref() != Some(analysis.reason.as_str())
+        {
+            return Err(value_error(
+                "Projectless window output must retain exact analyzer availability.",
+            ));
+        }
+    }
+    if relation.state != expected_state {
+        return Err(value_error(
+            "Relation state must retain the deterministic existing window reduction.",
+        ));
+    }
+    Ok(())
+}
+
 /// py: `_project/module_semantic_fact_preservation.py:2697`
 pub fn _apply_clause_ambiguity_to_window_state(
     state: &Arc<ProjectRelationRowSchemaState>,
@@ -1380,12 +3277,12 @@ pub struct ProjectModuleSemanticFactSet {
     pub _facts_by_owner: IndexMap<Arc<Occ>, Vec<Arc<ProjectModuleRelationSemanticFacts>>>,
 }
 impl ProjectModuleSemanticFactSet {
-    /// py: line 3152, with the lookups its `__post_init__` fills.
+    /// py: line 3152: the set after its `__post_init__`.
     ///
-    /// shortcut: the `__post_init__` re-checks (the authority projections and
-    /// `_validate_relation_window_fact_set_closure`, py 2601-3150) are not ported; the one
-    /// builder passes its own values. Port them if a second constructor appears.
+    /// # Errors
+    /// Its `__post_init__`'s refusal (each relation's own included).
     pub fn new(
+        ast: &Ast,
         dependency_order: Vec<Arc<ProjectModuleIdentity>>,
         environments: Vec<Arc<ProjectModuleSemanticFactEnvironment>>,
         issues: Vec<
@@ -1393,27 +3290,159 @@ impl ProjectModuleSemanticFactSet {
         >,
         capabilities: Arc<ProjectModuleCapabilityFactInventory>,
         authority: Arc<_ProjectModuleSemanticFactAuthority>,
-    ) -> Self {
-        let mut _environments_by_path = IndexMap::new();
-        let mut _facts_by_owner: IndexMap<Arc<Occ>, Vec<Arc<Facts>>> = IndexMap::new();
-        for environment in &environments {
-            _environments_by_path.insert(environment.module.path.clone(), Arc::clone(environment));
-            for fact in &environment.relation_facts {
-                _facts_by_owner
-                    .entry(Arc::clone(&fact.owner))
-                    .or_default()
-                    .push(Arc::clone(fact));
-            }
-        }
-        Self {
+    ) -> Result<Self, pyvalue::PyError> {
+        let mut set = Self {
             dependency_order,
             environments,
             issues,
             capabilities,
             authority,
-            _environments_by_path,
-            _facts_by_owner,
+            _environments_by_path: IndexMap::new(),
+            _facts_by_owner: IndexMap::new(),
+        };
+        set.__post_init__(ast)?;
+        Ok(set)
+    }
+    /// py: line 3175: the checks, then the lookups. Python's `is` on the Slice 10 roots and the
+    /// private authority projections is `Arc::ptr_eq` (element-wise for a tuple): the builder
+    /// shares them, and a value-equal copy is the forgery Python refuses. Each relation's own
+    /// `__post_init__` runs here too (Python runs it when the relation is built).
+    ///
+    /// # Errors
+    /// Python's `ValueError`.
+    pub fn __post_init__(&mut self, ast: &Ast) -> Result<(), pyvalue::PyError> {
+        fn same<T>(items: &[Arc<T>], expected: &[Arc<T>]) -> bool {
+            items.len() == expected.len()
+                && items.iter().zip(expected).all(|(a, b)| Arc::ptr_eq(a, b))
         }
+        let resolutions = &self.authority.relation_resolutions;
+        if !same(&self.dependency_order, &resolutions.dependency_order) {
+            return Err(value_error(
+                "Semantic facts must reuse exact Slice 10 dependency order.",
+            ));
+        }
+        if !same(&self.issues, &resolutions.issues) {
+            return Err(value_error(
+                "Semantic facts must retain exact Slice 10 issue roots.",
+            ));
+        }
+        if self.environments.len() != self.dependency_order.len()
+            || (self.environments.iter().zip(&self.dependency_order))
+                .any(|(environment, identity)| environment.module.path != identity.path)
+        {
+            return Err(value_error(
+                "Semantic environments must follow dependency order.",
+            ));
+        }
+        let expected_environments = &resolutions.environments;
+        if self.environments.len() != expected_environments.len()
+            || (self.environments.iter().zip(expected_environments)).any(
+                |(environment, expected)| {
+                    !Arc::ptr_eq(&environment.resolution_environment, expected)
+                },
+            )
+        {
+            return Err(value_error(
+                "Semantic environments must retain exact Slice 10 environments.",
+            ));
+        }
+        let mut environments_by_path = IndexMap::new();
+        let mut facts_by_owner: IndexMap<Arc<Occ>, Vec<Arc<Facts>>> = IndexMap::new();
+        for environment in &self.environments {
+            if (environments_by_path
+                .insert(environment.module.path.clone(), Arc::clone(environment)))
+            .is_some()
+            {
+                return Err(value_error("Semantic environment paths must be unique."));
+            }
+            for fact in &environment.relation_facts {
+                (facts_by_owner.entry(Arc::clone(&fact.owner)).or_default()).push(Arc::clone(fact));
+            }
+        }
+        let relations: Vec<&Arc<Facts>> = (self.environments.iter())
+            .flat_map(|environment| environment.relation_facts.iter())
+            .collect();
+        let authority = &self.authority;
+        if !authority._existing_fact_projections_bound
+            || authority._relation_fact_projections.len() != relations.len()
+            || authority._relation_pre_window_state_projections.len() != relations.len()
+            || authority._relation_clause_dependency_projections.len() != relations.len()
+        {
+            return Err(value_error(
+                "Semantic facts require complete exact private authority projections.",
+            ));
+        }
+        let window_outputs: Vec<&Arc<ProjectModuleWindowOutputFact>> = (relations.iter())
+            .flat_map(|relation| relation.window_outputs.iter())
+            .collect();
+        if authority._window_analysis_projections.len() != window_outputs.len()
+            || authority._window_diagnostic_projections.len() != window_outputs.len()
+        {
+            return Err(value_error(
+                "Window facts require complete exact analyzer authority projections.",
+            ));
+        }
+        for ((output, expected_analysis), expected_diagnostics) in (window_outputs.iter())
+            .zip(&authority._window_analysis_projections)
+            .zip(&authority._window_diagnostic_projections)
+        {
+            if !(output.analysis.as_ref())
+                .is_some_and(|analysis| _same_window_analysis(analysis, expected_analysis))
+                || !same(&output.diagnostics, expected_diagnostics)
+            {
+                return Err(value_error(
+                    "Window evidence must retain exact analyzer payload and diagnostics.",
+                ));
+            }
+        }
+        for (((fact, expected_fact), pre_window_state), expected_clause_dependencies) in (relations
+            .iter())
+        .zip(&authority._relation_fact_projections)
+        .zip(&authority._relation_pre_window_state_projections)
+        .zip(&authority._relation_clause_dependency_projections)
+        {
+            fact.__post_init__(ast)?;
+            if !same(&fact.clause_dependencies, expected_clause_dependencies) {
+                return Err(value_error(
+                    "Clause dependencies must retain their exact existing-fact projection.",
+                ));
+            }
+            let upstream = match &fact.resolution {
+                None => None,
+                Some(resolution) => {
+                    let owner = &resolution.target_symbol.target_occurrence;
+                    let matches = facts_by_owner.get(owner).map_or(&[][..], Vec::as_slice);
+                    if matches.len() > 1 {
+                        return Err(value_error(
+                            "Exact upstream owner cannot have multiple semantic facts.",
+                        ));
+                    }
+                    matches.first()
+                }
+            };
+            _validate_relation_window_fact_set_closure(ast, fact, upstream, pre_window_state)?;
+            if !Arc::ptr_eq(fact, expected_fact) {
+                return Err(value_error(
+                    "Semantic relations must retain their exact existing relation projection.",
+                ));
+            }
+            if !fact.select_expressions.is_empty()
+                && (fact.select_expressions.len() != fact.select_facts.len()
+                    || (fact.select_expressions.iter().zip(&fact.select_facts)).any(
+                        |(context, selection)| {
+                            !Arc::ptr_eq(&context.selection, selection)
+                                || fact.let_scope_facts.as_ref() != Some(&context.let_scope)
+                        },
+                    ))
+            {
+                return Err(value_error(
+                    "Select expression contexts must retain the exact selection ledger.",
+                ));
+            }
+        }
+        self._environments_by_path = environments_by_path;
+        self._facts_by_owner = facts_by_owner;
+        Ok(())
     }
     /// py: line 3317
     pub fn find_module_path(
@@ -1438,7 +3467,7 @@ impl ProjectModuleSemanticFactSet {
 /// py: `_project/module_semantic_fact_preservation.py:3345`
 pub fn _capability_inventory() -> Arc<ProjectModuleCapabilityFactInventory> {
     use pietto_semantic::semantic;
-    Arc::new(ProjectModuleCapabilityFactInventory {
+    let inventory = ProjectModuleCapabilityFactInventory {
         inventory_facts: semantic::capability_inventory::_CAPABILITY_FACTS.clone(),
         signature_facts: semantic::capability_signatures::_CAPABILITY_SIGNATURE_FACTS.clone(),
         aggregate_facts: semantic::capability_aggregates::_AGGREGATE_CAPABILITY_FACTS.clone(),
@@ -1446,7 +3475,9 @@ pub fn _capability_inventory() -> Arc<ProjectModuleCapabilityFactInventory> {
         context_facts: semantic::capability_contexts::_CAPABILITY_CONTEXT_FACTS.clone(),
         window_signatures: _CANONICAL_WINDOW_SIGNATURE_FACTS.clone(),
         result_roles: crate::_project::model::ProjectRowResultRole::ALL.to_vec(),
-    })
+    };
+    inventory.__post_init__();
+    Arc::new(inventory)
 }
 
 /// Python's `fact.owner is owner`: one occurrence object per value.
@@ -1468,15 +3499,79 @@ fn is_relation_owner(definition: &OccDef) -> bool {
     )
 }
 
+/// py: `_project/module_semantic_fact_preservation.py:3810` (the exact-type `TypeError`s are the
+/// parameter types).
+///
+/// # Errors
+/// Python's `ValueError`, as the builder's other checks.
+pub fn _validate_builder_inputs(
+    modules: &[Arc<ProjectLogicalModule>],
+    catalogs: &ProjectModuleCatalogSet,
+    relation_resolutions: &ProjectModuleRelationResolutionSet,
+) -> Result<(), pyvalue::PyError> {
+    let modules_by_path: IndexMap<&pyvalue::PyStr, &Arc<ProjectLogicalModule>> = modules
+        .iter()
+        .map(|module| (&module.path, module))
+        .collect();
+    if modules_by_path.len() != modules.len() {
+        return Err(value_error("Semantic builder module paths must be unique."));
+    }
+    if catalogs.catalogs.len() != modules.len()
+        || !(catalogs.catalogs.iter().zip(modules))
+            .all(|(catalog, module)| Arc::ptr_eq(&catalog.module, module))
+    {
+        return Err(value_error(
+            "Semantic builder requires exact catalog module roots.",
+        ));
+    }
+    let Some(expected_modules) = (relation_resolutions.dependency_order.iter())
+        .map(|identity| modules_by_path.get(&identity.path).copied())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Err(value_error(
+            "Semantic builder dependency order requires exact module roots.",
+        ));
+    };
+    if relation_resolutions.environments.len() != expected_modules.len()
+        || !(relation_resolutions
+            .environments
+            .iter()
+            .zip(&expected_modules))
+        .all(|(environment, module)| Arc::ptr_eq(&environment.module, module))
+    {
+        return Err(value_error(
+            "Semantic builder requires exact Slice 10 module roots.",
+        ));
+    }
+    let covered: HashSet<&pyvalue::PyStr> = (relation_resolutions.environments.iter())
+        .map(|environment| &environment.module.path)
+        .chain(
+            (relation_resolutions.issues.iter())
+                .filter(|issue| issue.module_cycle.is_some())
+                .map(|issue| &issue.owning_module_path),
+        )
+        .collect();
+    if modules_by_path.keys().copied().collect::<HashSet<_>>() != covered {
+        return Err(value_error(
+            "Semantic builder requires complete Slice 10 module coverage.",
+        ));
+    }
+    Ok(())
+}
+
 /// py: `_project/module_semantic_fact_preservation.py:3357`
 ///
 /// `ast` is mutable: window analysis builds the effective named-window nodes.
+///
+/// # Errors
+/// Python's `ValueError` (or `TypeError`) of the builder and of the facts it builds.
 pub fn _build_project_module_semantic_fact_set(
     ast: &mut Ast,
     modules: &[Arc<ProjectLogicalModule>],
     catalogs: &Arc<ProjectModuleCatalogSet>,
     relation_resolutions: &Arc<ProjectModuleRelationResolutionSet>,
-) -> Arc<ProjectModuleSemanticFactSet> {
+) -> Result<Arc<ProjectModuleSemanticFactSet>, pyvalue::PyError> {
+    _validate_builder_inputs(modules, catalogs, relation_resolutions)?;
     let capabilities = _capability_inventory();
     let catalog_by_path: IndexMap<pyvalue::PyStr, Arc<ProjectModuleCatalog>> = catalogs
         .catalogs
@@ -1590,8 +3685,9 @@ pub fn _build_project_module_semantic_fact_set(
                         Facts::base(owner, &base_row_fact, Vec::new())
                     }
                     _ => {
-                        let derived = table_or_query(&owner.definition)
-                            .expect("ValueError: Slice 10 row fact has a non-relation owner.");
+                        let derived = table_or_query(&owner.definition).ok_or_else(|| {
+                            value_error("Slice 10 row fact has a non-relation owner.")
+                        })?;
                         let from_clause = clauses(ast, &derived).from_clause;
                         let resolutions = resolution_environment.find_from_clause(ast, from_clause);
                         let resolution =
@@ -1650,7 +3746,7 @@ pub fn _build_project_module_semantic_fact_set(
                             &scalar_reads,
                             &collect_reads,
                             &captures,
-                        );
+                        )?;
                         let snapshot = completed.clone();
                         let relations: ProjectRelationFactsLookup =
                             Arc::new(move |target: &Arc<Occ>| _find_exact_owner(&snapshot, target));
@@ -1688,7 +3784,24 @@ pub fn _build_project_module_semantic_fact_set(
             if progressed {
                 continue;
             }
-            for base_row_fact in pending.clone() {
+            // Only the stuck relations (cycle members, Unnests) are built without their input
+            // here. One whose own row is concrete is not stuck: it waits for a stuck one, through
+            // a read or its input, and the loop above builds it from its own input once they are
+            // built (fuzzdiff2 F3: 0.2.3 built it here too, with concrete facts and no input
+            // checkpoint, which its own check refuses).
+            let stuck: Vec<_> = (pending.iter())
+                .filter(|fact| {
+                    matches!(fact.owner.definition, OccDef::UnnestRelationDef(_))
+                        || fact.state.status != ProjectRelationRowSchemaStatus::Concrete
+                })
+                .cloned()
+                .collect();
+            let unblocked = if stuck.is_empty() {
+                pending.clone()
+            } else {
+                stuck
+            };
+            for base_row_fact in unblocked {
                 let owner = &base_row_fact.owner;
                 if matches!(owner.definition, OccDef::UnnestRelationDef(_)) {
                     // Its producer is never built first: it waits no longer.
@@ -1742,7 +3855,7 @@ pub fn _build_project_module_semantic_fact_set(
                     &scalar_reads,
                     &collect_reads,
                     &captures,
-                );
+                )?;
                 finish(
                     semantic_fact,
                     pre_window_state,
@@ -1763,19 +3876,20 @@ pub fn _build_project_module_semantic_fact_set(
                     .cloned()
             })
             .collect();
-        assert!(
-            ordered.len() == row_facts.len()
-                && ordered
-                    .iter()
-                    .zip(&row_facts)
-                    .all(|(fact, row)| same_owner(&fact.owner, &row.owner)),
-            "ValueError: Semantic facts must retain Slice 10 row-fact order."
-        );
+        if ordered.len() != row_facts.len()
+            || !(ordered.iter().zip(&row_facts))
+                .all(|(fact, row)| same_owner(&fact.owner, &row.owner))
+        {
+            return Err(value_error(
+                "Semantic facts must retain Slice 10 row-fact order.",
+            ));
+        }
         environments.push(Arc::new(ProjectModuleSemanticFactEnvironment::new(
+            ast,
             Arc::clone(&resolution_environment.module),
             Arc::clone(resolution_environment),
             ordered,
-        )));
+        )?));
     }
 
     let semantic_relations: Vec<Arc<Facts>> = environments
@@ -1790,13 +3904,14 @@ pub fn _build_project_module_semantic_fact_set(
                 .filter(|(candidate, _)| Arc::ptr_eq(candidate, relation))
                 .map(|(_, state)| state)
                 .collect();
-            assert!(
-                matches.len() == 1,
-                "ValueError: Semantic authority requires one exact pre-window state projection."
-            );
-            Arc::clone(matches[0])
+            match matches[..] {
+                [state] => Ok(Arc::clone(state)),
+                _ => Err(value_error(
+                    "Semantic authority requires one exact pre-window state projection.",
+                )),
+            }
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
     let window_outputs: Vec<&Arc<ProjectModuleWindowOutputFact>> = semantic_relations
         .iter()
         .flat_map(|relation| relation.window_outputs.iter())
@@ -1826,13 +3941,14 @@ pub fn _build_project_module_semantic_fact_set(
             .collect(),
         _relation_fact_projections: semantic_relations,
     });
-    Arc::new(ProjectModuleSemanticFactSet::new(
+    Ok(Arc::new(ProjectModuleSemanticFactSet::new(
+        ast,
         relation_resolutions.dependency_order.clone(),
         environments,
         relation_resolutions.issues.clone(),
         capabilities,
         authority,
-    ))
+    )?))
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:3716`
@@ -2757,7 +4873,7 @@ pub fn _collect_read_facts(
             }
         }
         let body_clauses = body.as_ref().map(|body| clauses(ast, body));
-        result.push(Arc::new(ProjectModuleCollectReadFact {
+        let fact = ProjectModuleCollectReadFact {
             read: item,
             target,
             closed: matches!(r#let, Some(Block::LetRelationDef(id)) if ast.get(id).captures.is_empty()),
@@ -2765,7 +4881,9 @@ pub fn _collect_read_facts(
             order_by_clause: body_clauses.as_ref().and_then(|body| body.order_by_clause),
             limit_clause: body_clauses.as_ref().and_then(|body| body.limit_clause),
             diagnostic,
-        }));
+        };
+        fact.__post_init__();
+        result.push(Arc::new(fact));
     }
     result
 }
@@ -3048,25 +5166,27 @@ fn relation_definition(definition: &OccDef) -> _RelationDefinition {
 fn named_window_namespace(
     ast: &Ast,
     definition: &_DerivedRelation,
-) -> Option<crate::py::ResolvedNamedWindowNamespaceOrNamedWindowResolutionFailure> {
+) -> Result<
+    Option<crate::py::ResolvedNamedWindowNamespaceOrNamedWindowResolutionFailure>,
+    pyvalue::PyError,
+> {
     use crate::py::ResolvedNamedWindowNamespaceOrNamedWindowResolutionFailure as Project;
     use pietto_semantic::py::ResolvedNamedWindowNamespaceOrNamedWindowResolutionFailure as Semantic;
     if clauses(ast, definition).named_windows.is_empty() {
-        return None;
+        return Ok(None);
     }
     let resolved = pietto_semantic::semantic::window_semantics::resolve_named_window_namespace(
         ast,
         &semantic_definition(definition),
-    )
-    .unwrap_or_else(|error| panic!("{error:?}"));
-    Some(match resolved {
+    )?;
+    Ok(Some(match resolved {
         Semantic::ResolvedNamedWindowNamespace(namespace) => {
             Project::ResolvedNamedWindowNamespace(namespace)
         }
         Semantic::NamedWindowResolutionFailure(failure) => {
             Project::NamedWindowResolutionFailure(failure)
         }
-    })
+    }))
 }
 
 fn resolved_namespace(
@@ -3097,6 +5217,9 @@ fn leaf_expression(leaf: &NameExprOrDottedNameExpr) -> Expr {
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:4760`
+///
+/// # Errors
+/// Python's `ValueError` of the facts it builds.
 pub fn _build_derived_relation_facts(
     ast: &mut Ast,
     owner: &Arc<Occ>,
@@ -3107,7 +5230,7 @@ pub fn _build_derived_relation_facts(
     scalar_reads: &[Arc<ProjectModuleScalarReadFact>],
     collect_reads: &[Arc<ProjectModuleCollectReadFact>],
     captures: &_CaptureEnvironment,
-) -> (Arc<Facts>, Arc<ProjectRelationRowSchemaState>) {
+) -> Result<(Arc<Facts>, Arc<ProjectRelationRowSchemaState>), pyvalue::PyError> {
     use crate::_project::let_scope_facts::build_project_relation_let_scope_facts as let_scope_facts;
     use ProjectModuleCandidateBucketStatus as Bucket;
     let definition = table_or_query(&owner.definition).expect("a derived relation owner");
@@ -3142,8 +5265,8 @@ pub fn _build_derived_relation_facts(
                 scalar_reads,
                 collect_reads,
                 captures,
-            );
-            (facts, state)
+            )?;
+            Ok((facts, state))
         };
     let (Some(resolution), Some(upstream)) = (resolution, upstream) else {
         let state = Arc::clone(&base_row_fact.state);
@@ -3185,19 +5308,22 @@ pub fn _build_derived_relation_facts(
         return nonconcrete(ast, Some(&upstream.state), state, let_scope);
     }
 
-    let input_schema = upstream
-        .state
-        .schema
-        .clone()
+    let input_schema = (upstream.state.schema.clone())
         .filter(|schema| !schema.is_unknown)
-        .expect("ValueError: Concrete upstream semantic facts require a concrete schema.");
+        .ok_or_else(|| {
+            value_error("Concrete upstream semantic facts require a concrete schema.")
+        })?;
     let upstream_definition = match upstream_definition {
         Some(
             _RelationDefinition::SetRelationDef(_)
             | _RelationDefinition::ValuesRelationDef(_)
             | _RelationDefinition::TableFunctionRelationDef(_),
         )
-        | None => panic!("ValueError: Set input cannot supply a concrete semantic row."),
+        | None => {
+            return Err(value_error(
+                "Set input cannot supply a concrete semantic row.",
+            ));
+        }
         Some(definition) => definition,
     };
     let upstream_symbol = _project_symbol_for_resolution(ast, resolution);
@@ -3322,8 +5448,7 @@ pub fn _build_derived_relation_facts(
             } else {
                 ProjectRelationRowSchemaReason::RelationUpstreamConcrete
             },
-        )
-        .unwrap_or_else(|error| panic!("{error:?}"));
+        )?;
     }
     let no_group = _no_group_satisfying_diagnostics(ast, &definition);
     if !no_group.is_empty() {
@@ -3343,7 +5468,7 @@ pub fn _build_derived_relation_facts(
         Bucket::Concrete,
         &let_scope,
     );
-    let named_window_namespace = named_window_namespace(ast, &definition);
+    let named_window_namespace = named_window_namespace(ast, &definition)?;
     let (window_state, window_outputs) = _window_output_facts(
         ast,
         owner,
@@ -3451,7 +5576,7 @@ pub fn _build_derived_relation_facts(
         captured_value_types: captures.clone(),
         ..Facts::base(owner, base_row_fact, helper_diagnostics)
     };
-    (Arc::new(facts), base_state)
+    Ok((Arc::new(facts), base_state))
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:5096`
@@ -3468,9 +5593,9 @@ pub fn _nonconcrete_relation_facts(
     scalar_reads: &[Arc<ProjectModuleScalarReadFact>],
     collect_reads: &[Arc<ProjectModuleCollectReadFact>],
     captures: &_CaptureEnvironment,
-) -> Arc<Facts> {
+) -> Result<Arc<Facts>, pyvalue::PyError> {
     let definition = table_or_query(&owner.definition).expect("a derived relation owner");
-    let named_window_namespace = named_window_namespace(ast, &definition);
+    let named_window_namespace = named_window_namespace(ast, &definition)?;
     let input_status = _candidate_status_from_row_state(state);
     let let_bindings = _let_binding_facts(ast, owner, &definition, None, input_status, let_scope);
     let (select_facts, select_expressions) = _select_facts(
@@ -3517,7 +5642,7 @@ pub fn _nonconcrete_relation_facts(
         false,
     );
     helper_diagnostics.extend(_no_group_satisfying_diagnostics(ast, &definition));
-    Arc::new(Facts {
+    Ok(Arc::new(Facts {
         resolution: resolution.cloned(),
         input_state: input_state.cloned(),
         base_result_state: Some(Arc::clone(state)),
@@ -3541,7 +5666,7 @@ pub fn _nonconcrete_relation_facts(
         ),
         captured_value_types: captures.clone(),
         ..Facts::base(owner, base_row_fact, helper_diagnostics)
-    })
+    }))
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:5182`
@@ -4434,6 +6559,10 @@ pub fn _expression_reference_facts(
     let_candidates: &[Id<pietto_ast::ast_nodes::LetBinding>],
     selected_items: &[Id<pietto_ast::ast_nodes::SelectItem>],
 ) -> Vec<Arc<ProjectModuleExpressionReferenceFact>> {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit(
+        "module_semantic_fact_preservation._expression_reference_facts",
+    );
     _expression_reference_candidates(
         ast,
         expression,
@@ -4473,6 +6602,10 @@ pub fn _order_expression_reference_facts(
     input_schema: &Arc<ProjectRowSchema>,
     let_scope: &Arc<crate::_project::let_scope_facts::ProjectRelationLetScopeFacts>,
 ) -> Vec<Arc<ProjectModuleOrderReferenceFact>> {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit(
+        "module_semantic_fact_preservation._order_expression_reference_facts",
+    );
     _expression_reference_candidates(
         ast,
         ast.get(item).expression,
@@ -4525,6 +6658,10 @@ pub fn _expression_reference_candidates(
     selected_items: &[Id<pietto_ast::ast_nodes::SelectItem>],
 ) -> Vec<_ReferenceCandidate> {
     use ProjectModuleCandidateBucketStatus as Bucket;
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit(
+        "module_semantic_fact_preservation._expression_reference_candidates",
+    );
     _direct_name_leaves(ast, expression)
         .into_iter()
         .map(|leaf| {
@@ -5230,6 +7367,10 @@ pub fn _window_project_targets(
     let_scope: &Arc<crate::_project::let_scope_facts::ProjectRelationLetScopeFacts>,
     base_schema: &Arc<ProjectRowSchema>,
 ) -> Vec<crate::py::ProjectRowFieldOrLetBindingOrSelectItem> {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit(
+        "module_semantic_fact_preservation._window_project_targets",
+    );
     use crate::py::ProjectRowFieldOrLetBindingOrSelectItem as Target;
     use pietto_semantic::semantic::window_input_analysis::WindowInputOriginKind as Origin;
     let mut lets: IndexMap<&str, Vec<Id<pietto_ast::ast_nodes::LetBinding>>> = IndexMap::new();
@@ -5697,19 +7838,21 @@ pub fn _window_output_facts(
                     Availability::Blocked => Bucket::Blocked,
                 };
                 if status == Bucket::Concrete
-                    && !crate::_project::window_persistence::_window_fact_matches_source(
-                        ast,
-                        &fact,
-                        definition,
-                        item,
-                        ordinal,
-                        &source_id,
-                        input_schema,
-                        &declared_types,
-                        &base_schema,
-                        upstream_symbol,
-                        let_scope,
-                    )
+                    && !_forced_window_fact_match().unwrap_or_else(|| {
+                        crate::_project::window_persistence::_window_fact_matches_source(
+                            ast,
+                            &fact,
+                            definition,
+                            item,
+                            ordinal,
+                            &source_id,
+                            input_schema,
+                            &declared_types,
+                            &base_schema,
+                            upstream_symbol,
+                            let_scope,
+                        )
+                    })
                 {
                     // No project row column carries the result: the relation fails closed with
                     // PIE-S2333 instead of publishing it.

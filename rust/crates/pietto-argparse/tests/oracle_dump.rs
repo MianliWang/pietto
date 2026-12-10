@@ -6,7 +6,7 @@
 //! full dump instead, and `PIETTO_ARGPARSE_PYTHON=3.14.5` replays one taken on
 //! that interpreter (R-W9-45).
 
-mod support;
+use crate::support;
 
 use pietto_argparse::Version;
 use pietto_argparse::argparse::{ArgumentParser, Exit, Namespace, Value};

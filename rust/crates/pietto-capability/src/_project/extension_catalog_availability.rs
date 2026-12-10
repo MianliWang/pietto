@@ -180,6 +180,7 @@ pub fn _candidate_identity(
 
 /// py: `_project/extension_catalog_availability.py:123`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub struct ExtensionCatalogSelectionCandidate {
     pub identity: Arc<ExtensionCatalogSelectionCandidateIdentity>,
     pub catalog: Arc<ConstructedExtensionCatalog>,
@@ -229,6 +230,7 @@ impl Ord for ExtensionCatalogSelectionOutcome {
 
 /// py: `_project/extension_catalog_availability.py:140`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub struct ExtensionCatalogSelectionResult {
     pub outcome: ExtensionCatalogSelectionOutcome,
     pub requested_target: Arc<ExtensionCatalogTarget>,

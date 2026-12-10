@@ -117,6 +117,78 @@ pub fn _freeze_contexts(contexts: &[Arc<CapabilityCheckingTargetContext>]) -> Re
 }
 
 /// py: `_project/capability_matrix.py:182`
+/// py: `_project/capability_matrix.py:138`
+pub fn _canonical_column(
+    package: &LoadedPackage,
+    binding: Option<&Arc<PackageCapabilityRequirementBinding>>,
+    context: &Arc<CapabilityCheckingTargetContext>,
+) -> Result<Arc<CapabilityCheckingTargetColumn>, PyError> {
+    let result = check_package_capability_requirements(
+        package,
+        binding,
+        &context.composition,
+        &context.availability,
+        context.extension_signature_provider_context.as_deref(),
+    )?;
+    _validated_column(package, binding, context, result)
+}
+
+/// py: `_project/capability_matrix.py:151`: `_canonical_column`'s checks of Slice 6's result,
+/// apart so a test can hand it a foreign result (L5, INDEX Q3).
+pub fn _validated_column(
+    package: &LoadedPackage,
+    binding: Option<&Arc<PackageCapabilityRequirementBinding>>,
+    context: &Arc<CapabilityCheckingTargetContext>,
+    result: PackageCapabilityRequirementsResult,
+) -> Result<Arc<CapabilityCheckingTargetColumn>, PyError> {
+    use PackageCapabilityRequirementsResult as R;
+    let (result_package, composition, availability, result_binding) = match &result {
+        R::PackageCapabilityRequirementsUndeclared(r) => {
+            (&r.package, &r.composition, &r.availability, None)
+        }
+        R::PackageCapabilityRequirementsBlocked(r) => (
+            &r.package,
+            &r.composition,
+            &r.availability,
+            Some(&r.binding),
+        ),
+        R::PackageCapabilityRequirementsChecked(r) => (
+            &r.package,
+            &r.composition,
+            &r.availability,
+            Some(&r.binding),
+        ),
+    };
+    if !same_package(
+        &DeclaringPackage::LoadedPackage(result_package.clone()),
+        &DeclaringPackage::LoadedPackage(package.clone()),
+    ) || !Arc::ptr_eq(composition, &context.composition)
+        || !Arc::ptr_eq(availability, &context.availability)
+    {
+        return Err(value_error(
+            "matrix column requires exact Slice 6 authority",
+        ));
+    }
+    match binding {
+        None if result_binding.is_some() => {
+            return Err(value_error(
+                "binding-free matrix column requires UNDECLARED result",
+            ));
+        }
+        Some(binding) if result_binding.is_none_or(|actual| !Arc::ptr_eq(actual, binding)) => {
+            return Err(value_error(
+                "bound matrix column requires exact binding authority",
+            ));
+        }
+        _ => {}
+    }
+    Ok(Arc::new(CapabilityCheckingTargetColumn {
+        position: context.position,
+        context: Arc::clone(context),
+        result,
+    }))
+}
+
 pub fn build_package_capability_checking_matrix(
     package: &LoadedPackage,
     binding: Option<&Arc<PackageCapabilityRequirementBinding>>,
@@ -135,20 +207,7 @@ pub fn build_package_capability_checking_matrix(
     _freeze_contexts(&contexts)?;
     let columns = contexts
         .iter()
-        .map(|context| {
-            let result = check_package_capability_requirements(
-                package,
-                binding,
-                &context.composition,
-                &context.availability,
-                context.extension_signature_provider_context.as_deref(),
-            )?;
-            Ok(Arc::new(CapabilityCheckingTargetColumn {
-                position: context.position,
-                context: Arc::clone(context),
-                result,
-            }))
-        })
+        .map(|context| _canonical_column(package, binding, context))
         .collect::<Result<Vec<_>, PyError>>()?;
 
     let rows = binding.map_or_else(Vec::new, |binding| {

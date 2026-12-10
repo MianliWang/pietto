@@ -231,6 +231,10 @@ pub fn realize_project_sql(
     ast: &Arc<Ast>,
     request: &Arc<PreparedEmission>,
 ) -> Arc<EmissionOutcome> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = pietto_project_core::_project::forge_hooks::frame(
+        "project_sql_emission.realize_project_sql",
+    );
     let _frame = crate::frames::enter("realize_project_sql");
     use crate::_project::project_sql_emission_paired as pairing;
     use crate::_project::project_sql_emission_verification::prepared_current;
@@ -324,6 +328,14 @@ fn verified_outcome(
     use crate::_project::project_sql_emission_ast::resource_limits;
     use crate::_project::project_sql_emission_verification::verify_project_sql_emission;
     let artifact: Arc<dyn EmissionArtifact> = Arc::new(artifact);
+    #[cfg(feature = "forge-hooks")]
+    let verify_project_sql_emission = crate::_project::forge_hooks::hook::<
+        fn(
+            &Arc<dyn EmissionArtifact>,
+            &Arc<PreparedEmission>,
+        ) -> crate::_project::project_sql_emission_verification::EmissionVerification,
+    >("emission.verify_project_sql_emission")
+    .unwrap_or(verify_project_sql_emission);
     let checked = verify_project_sql_emission(&artifact, request);
     if !checked.verified() {
         return blocked(
@@ -378,6 +390,12 @@ pub fn _realize_prepared_sql(
     use crate::py::{SQLColumnOrSQLLiteralColumn as C, SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q};
     use pietto_plan::_project::project_sql_emission_parameters::{ValueNode, value_nodes};
     let diagnostics = &request.verification.completed.diagnostics;
+    // Test seam: Python's tests patch the names this module imported.
+    #[cfg(feature = "forge-hooks")]
+    let emission_blockers = crate::_project::forge_hooks::hook::<
+        fn(&Ast, &Arc<PreparedEmission>, Option<&dyn Fn(&PreparedEmission)>) -> Vec<Arc<Blocker>>,
+    >("emission.emission_blockers")
+    .unwrap_or(emission_blockers);
     let blockers = emission_blockers(ast, request, None);
     if !blockers.is_empty() {
         return blocked(diagnostics, blockers);
@@ -453,6 +471,20 @@ pub fn _realize_row_query(
             },
         );
     };
+    #[cfg(test)]
+    if crate::_project::seam::ROW_QUERY_REFUSED.get() {
+        return blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"));
+    }
+    #[cfg(feature = "forge-hooks")]
+    let verify_row_query = crate::_project::forge_hooks::hook::<
+        fn(
+            &Ast,
+            &Arc<PreparedEmission>,
+            &crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
+            Option<&dyn crate::ports::GuardPort>,
+        ) -> bool,
+    >("emission.verify_row_query")
+    .unwrap_or(verify_row_query);
     if !verify_row_query(ast, request, &query, None) {
         return blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"));
     }

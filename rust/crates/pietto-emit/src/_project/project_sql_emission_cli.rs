@@ -48,7 +48,7 @@ use pietto_qbir::_project::project_query_block_ir_verification::{
 };
 use pietto_semantic::semantic::analyzer::recursion_limit_diagnostic;
 use pietto_semantic::semantic::type_aliases::caller_frames;
-use pyvalue::{PyError, PyErrorKind};
+use pyvalue::{PyError, PyErrorKind, catch_type_or_value_error};
 
 use crate::_project::project_duckdb_emission::{
     DuckDBEmission, emit_duckdb_sql, serialize_duckdb_emission,
@@ -923,16 +923,21 @@ pub fn _prepare_emission_context_at(
     // `build_project_completed_semantic_result`: a frame below this function, whose
     // `_check_project_parse_only` (2 below) is at `1000 - frames`.
     let depth = 999 - frames as usize;
-    let semantic = match build_empty_project_semantic_result_at(
-        &mut ast,
-        &parsed,
-        i64::try_from(depth).expect("a frame depth"),
-    ) {
+    // The `except (TypeError, ValueError)` also catches what a step raises as a panic.
+    let semantic = match catch_type_or_value_error(|| {
+        build_empty_project_semantic_result_at(
+            &mut ast,
+            &parsed,
+            i64::try_from(depth).expect("a frame depth"),
+        )
+    }) {
         Ok(semantic) => semantic,
         Err(raised) => return Err(planning_failure(&ast, raised, &diagnostics, &scripts)),
     };
-    let completed = match build_project_completed_semantic_result_at(&mut ast, &semantic, depth)
-        .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?
+    let completed = match catch_type_or_value_error(|| {
+        build_project_completed_semantic_result_at(&mut ast, &semantic, depth)
+    })
+    .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?
     {
         ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) => {
             diagnostics = completed.diagnostics.clone();
@@ -952,11 +957,13 @@ pub fn _prepare_emission_context_at(
         return Err(_normalized_failure("BLOCKED", &diagnostics, &[], &[], None));
     }
     let ast = Arc::new(ast);
-    let ir = build_project_query_block_ir(&completed, &ast)
+    let ir = catch_type_or_value_error(|| build_project_query_block_ir(&completed, &ast))
         .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?;
-    let bundle = verify_project_query_block_ir(&ir, &ast)
-        .and_then(|verified| build_project_query_block_ir_analysis_bundle(&verified))
-        .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?;
+    let bundle = catch_type_or_value_error(|| {
+        verify_project_query_block_ir(&ir, &ast)
+            .and_then(|verified| build_project_query_block_ir_analysis_bundle(&verified))
+    })
+    .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?;
     let owners = ir
         .owners
         .iter()
@@ -1105,18 +1112,24 @@ pub fn _emit_owner_at(
             None,
         )
     };
-    let checked = build_project_sql_plan(ast, &context.completed, &context.bundle, owner, policy)
-        .and_then(|plan| {
-            verify_project_sql_plan(
-                ast,
-                &plan,
-                &context.completed,
-                &context.bundle,
-                owner,
-                policy,
-                None,
-            )
-        });
+    // The `except (TypeError, ValueError)` also catches what a step raises as a panic.
+    let checked = catch_type_or_value_error(|| {
+        Ok(
+            build_project_sql_plan(ast, &context.completed, &context.bundle, owner, policy)
+                .and_then(|plan| {
+                    verify_project_sql_plan(
+                        ast,
+                        &plan,
+                        &context.completed,
+                        &context.bundle,
+                        owner,
+                        policy,
+                        None,
+                    )
+                }),
+        )
+    })
+    .unwrap_or_else(|raised| Err(raised.into()));
     let checked = match checked {
         Ok(checked) => checked,
         Err(raised) if matches!(raised.class, "TypeError" | "ValueError") => {
@@ -1224,6 +1237,16 @@ pub fn _emit_owner_at(
 /// py: `_project/project_sql_emission_cli.py:815`
 pub const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
+/// The batch limit in force: `MAX_BATCH_BYTES` (a test of this crate may lower it, as Python's
+/// tests monkeypatch the module constant).
+fn max_batch_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = forge_l5fp_emit1_cli::BATCH_LIMIT.with(std::cell::Cell::get) {
+        return limit;
+    }
+    MAX_BATCH_BYTES
+}
+
 /// py: `_project/project_sql_emission_cli.py:818`
 #[derive(Debug, Clone)]
 pub struct _BatchLimit;
@@ -1285,7 +1308,7 @@ pub fn _batch_document(
         parts.extend(item.parts());
     }
     parts.extend([&b"],\"status\":"[..], &status, b"}\n"]);
-    if parts.iter().map(|part| part.len()).sum::<usize>() > MAX_BATCH_BYTES {
+    if parts.iter().map(|part| part.len()).sum::<usize>() > max_batch_bytes() {
         return Err(_BatchLimit);
     }
     Ok(parts.concat())
@@ -1454,7 +1477,7 @@ pub fn _run_project_emit_sql_batch(
         item_bytes += item.parts().iter().map(|part| part.len()).sum::<usize>()
             + usize::from(!items.is_empty());
         let status = _batch_status(&statuses);
-        if _batch_document(&status, &[], None)?.len() + item_bytes > MAX_BATCH_BYTES {
+        if _batch_document(&status, &[], None)?.len() + item_bytes > max_batch_bytes() {
             return Err(_BatchStop::Limit);
         }
         items.push(item);
@@ -1564,6 +1587,10 @@ pub fn _validate_batch_output(output: &Path, python: Version) -> Option<Arc<Inpu
 
 /// py: `_project/project_sql_emission_cli.py:1029`
 pub fn _protected_current(protected: &[(PathBuf, (u64, u128))]) -> bool {
+    #[cfg(test)]
+    if let Some(answer) = forge_l5fp_emit1_cli::PROTECTED.with(|q| q.borrow_mut().pop_front()) {
+        return answer;
+    }
     protected
         .iter()
         .all(|(path, expected)| identity(path).is_ok_and(|found| found == *expected))
@@ -1918,10 +1945,16 @@ pub fn _publish(
                 "Output file belongs to another user.",
             )));
         }
+        #[cfg(feature = "forge-hooks")]
+        _publish_fault("open_replacement")?;
         let (mut handle, path) = open_replacement(output, None)?;
         temporary = Some(path.clone());
+        #[cfg(feature = "forge-hooks")]
+        _publish_fault("write")?;
         std::io::Write::write_all(&mut handle, data)?;
         drop(handle);
+        #[cfg(feature = "forge-hooks")]
+        _publish_fault("os.replace")?;
         std::fs::rename(&path, output)?;
         temporary = None;
         Ok(None)
@@ -1934,8 +1967,13 @@ pub fn _publish(
             "Output file could not be written.",
         )),
     }
+    let unlink = |path: PathBuf| {
+        #[cfg(feature = "forge-hooks")]
+        _publish_fault("Path.unlink")?;
+        std::fs::remove_file(path)
+    };
     if let Some(path) = temporary
-        && let Err(error) = std::fs::remove_file(path)
+        && let Err(error) = unlink(path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
         errors.push(input_error(
@@ -1944,6 +1982,14 @@ pub fn _publish(
         ));
     }
     errors
+}
+
+/// A forge port's stand-in (feature `forge-hooks`) for `_publish`'s I/O call `name`: the error of
+/// the `fn` installed under it fails that call, as Python's tests patch `open_replacement`, a
+/// handle's `write`, `os.replace` and `Path.unlink`.
+#[cfg(feature = "forge-hooks")]
+fn _publish_fault(name: &str) -> std::io::Result<()> {
+    crate::_project::forge_hooks::hook::<fn() -> std::io::Result<()>>(name).map_or(Ok(()), |f| f())
 }
 
 /// py: `_project/project_sql_emission_cli.py:1302`
@@ -2165,3 +2211,13 @@ pub fn _render_failure(document: &Value, family: Option<&str>) -> String {
     );
     lines.join("\n") + "\n"
 }
+
+/// L5 forge ports of lane l5fp-emit1 whose consumer is private to this module (Q2 (a)).
+#[cfg(test)]
+#[path = "forge_l5fp_emit1_cli.rs"]
+mod forge_l5fp_emit1_cli;
+
+/// L5 orphan ports of lane l5orphans whose stage Python reaches by patching a private name.
+#[cfg(test)]
+#[path = "forge_l5orphans_cli.rs"]
+mod forge_l5orphans_cli;

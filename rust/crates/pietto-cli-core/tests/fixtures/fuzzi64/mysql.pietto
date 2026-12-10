@@ -1,0 +1,16 @@
+shape Row:
+    price:Int
+source items:Row=mysql.table("items")
+query q:
+    from items
+    select:
+        a=-9223372036854775808
+        b=-(-9223372036854775808)
+        c=-9223372036854775808 + 1
+        d=abs(-9223372036854775808)
+        e=-9223372036854775807 - 1
+query r:
+    from items
+    where price > -9223372036854775808
+    select:
+        price

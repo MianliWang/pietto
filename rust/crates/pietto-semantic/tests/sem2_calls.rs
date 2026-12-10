@@ -2,12 +2,14 @@
 //!
 //! ```text
 //! PIETTO_SEM_CALLS=<dump_semcalls.py OUT.jsonl> \
-//!     cargo test -p pietto-semantic --test sem2_calls -- --ignored --nocapture
+//!     cargo test -p pietto-semantic --test integration sem2_calls:: -- --nocapture
 //! ```
 //!
 //! `tools/oracle-dumps/dump_semcalls.py` writes the calls: each names a
 //! script document, the arguments (nodes as preorder ids in it) and the
 //! oracle's result. Every recorded call is replayed and its result compared.
+
+use crate::vectors;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -865,7 +867,28 @@ fn replay_join_fanout(doc: &Doc, args: &Value, out: &Value) -> (String, String) 
         _ => TableDefOrQueryDef::QueryDef(doc.id(value)),
     };
     let expr = |value: &Value| Expr::of(ast, doc.raw(value)).expect("an Expression");
-    let info = join_facts(doc, args);
+    // `_field_types` reads the row field of each read and alias expansions.
+    let mut info = (*join_facts(doc, args)).clone();
+    info.row_schema = Arc::new(RowSchema {
+        fields: items(get(args, "row"))
+            .iter()
+            .map(|pair| {
+                let pair = items(pair);
+                let row_field = RowField {
+                    name: text(&pair[0]),
+                    resolved_type: resolved(doc, &pair[1]),
+                    nullability: EffectiveNullability::Unknown,
+                    definition: None,
+                    elements: None,
+                };
+                (text(&pair[0]), Arc::new(row_field))
+            })
+            .collect(),
+        is_unknown: false,
+        joined: false,
+    });
+    let info = Arc::new(info);
+    let expansions = types_of(doc, get(args, "expansions"));
     let type_symbols: IndexMap<String, Definition> = items(get(args, "types"))
         .iter()
         .map(|pair| {
@@ -956,7 +979,7 @@ fn replay_join_fanout(doc: &Doc, args: &Value, out: &Value) -> (String, String) 
         &type_symbols,
         &schemas,
         &lets,
-        &IndexMap::new(),
+        &expansions,
         &calls,
     );
     (
@@ -1932,15 +1955,16 @@ fn replay(name: &str, doc: &Doc, args: &Value, out: &Value) -> (String, String) 
 }
 
 #[test]
-#[ignore = "needs PIETTO_SEM_CALLS from tools/oracle-dumps/dump_semcalls.py"]
 fn sem2_calls_match_the_oracle() {
-    let path = std::env::var("PIETTO_SEM_CALLS").expect("PIETTO_SEM_CALLS");
+    replay_calls();
+}
+
+fn replay_calls() {
     let only = std::env::var("PIETTO_SEM_ONLY").ok();
-    let data = std::fs::read_to_string(&path).expect("the calls file");
+    let data = vectors::oracle_text("PIETTO_SEM_CALLS", "sem2_calls.jsonl.zst");
     let mut totals: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
-    let default_hook = std::panic::take_hook();
     let mut blocked: BTreeMap<String, usize> = BTreeMap::new();
-    std::panic::set_hook(Box::new(|_| {}));
+    let quiet = crate::thread_hook::thread_panic_hook(|_| {});
     let mut failures = Vec::new();
     for line in data.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");
@@ -1991,7 +2015,7 @@ fn sem2_calls_match_the_oracle() {
             }
         }
     }
-    std::panic::set_hook(default_hook);
+    drop(quiet);
     for (name, (calls, equal, nonempty)) in &totals {
         let waiting = blocked.get(name).copied().unwrap_or_default();
         println!("{name}: {equal}/{calls} equal ({nonempty} non-empty, {waiting} wait on todo!())");

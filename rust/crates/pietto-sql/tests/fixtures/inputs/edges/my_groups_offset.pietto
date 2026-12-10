@@ -1,0 +1,9 @@
+shape Item:
+    id: Int
+    value: Int
+source items: Item = mysql.table("items")
+query q:
+    from items
+    select:
+        id
+        b = sum(value) window(order by id groups between 1 preceding and current row)

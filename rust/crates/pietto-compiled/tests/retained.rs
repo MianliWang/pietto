@@ -9,7 +9,7 @@
 //! failure its class. A case whose Rust path reaches a `todo!()` is counted as pending.
 #![allow(clippy::arc_with_non_send_sync)] // the single-match request types are not `Send`/`Sync`
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

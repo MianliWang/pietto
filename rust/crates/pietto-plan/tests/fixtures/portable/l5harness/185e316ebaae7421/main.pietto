@@ -1,0 +1,15 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+table bounded:
+    from rows
+    where id > 0
+    select:
+        id
+    order by:
+        id
+    limit 1
+query result:
+    from bounded
+    select:
+        id

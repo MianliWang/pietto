@@ -45,7 +45,8 @@ fn quote_path(bytes: &[u8], out: &mut String) {
 /// assert!(p("a/b.py") < p("a-b.py") && p("a-b.py") < p("a.py"));
 /// assert!(PyStr::from("a.py") < PyStr::from("a/b.py"));
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "forge-seam"), derive(PartialEq, Eq, Hash))]
 pub struct PurePosixPath {
     root: &'static str,
     tail: Vec<PyStr>,
@@ -149,6 +150,45 @@ impl PurePosixPath {
         let mut uri = String::from("file://");
         quote_path(&bytes, &mut uri);
         Ok(PyStr::from(uri))
+    }
+}
+
+/// Test seam (feature `forge-seam`, dev-dependencies only): while [`forge_seam::fold_case`] is on
+/// in a thread, its POSIX paths compare and hash as `str(p).lower()`, as the Python tests'
+/// `FoldedPath` (a `Path` whose `__eq__`/`__hash__` ignore letter case, as on Windows). Order is
+/// unchanged, as `FoldedPath` keeps `__lt__`.
+#[cfg(feature = "forge-seam")]
+pub mod forge_seam {
+    use std::cell::Cell;
+    use std::hash::{Hash, Hasher};
+
+    use super::PurePosixPath;
+
+    thread_local! {
+        static FOLD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Turn folding on or off in this thread; returns the previous setting.
+    pub fn fold_case(on: bool) -> bool {
+        FOLD.with(|fold| fold.replace(on))
+    }
+
+    fn key(path: &PurePosixPath) -> Result<crate::PyStr, (&'static str, &[crate::PyStr])> {
+        if FOLD.with(Cell::get) { Ok(crate::unicode::lower(&path.to_pystr())) } else { Err((path.root, &path.tail)) }
+    }
+
+    impl PartialEq for PurePosixPath {
+        fn eq(&self, other: &Self) -> bool {
+            key(self) == key(other)
+        }
+    }
+
+    impl Eq for PurePosixPath {}
+
+    impl Hash for PurePosixPath {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            key(self).hash(state);
+        }
     }
 }
 

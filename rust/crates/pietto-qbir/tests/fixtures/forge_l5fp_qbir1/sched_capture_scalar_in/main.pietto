@@ -1,0 +1,24 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+query result:
+    let matched:
+        capture lhs
+        from rhs
+        where rhs.key == lhs.key
+        select:
+            id
+            key
+    let other:
+        capture lhs
+        from rhs
+        where rhs.id == lhs.id
+        select:
+            id
+    from lhs
+    where lhs.id not in other
+    select:
+        a = lhs.id
+        k = scalar matched.key

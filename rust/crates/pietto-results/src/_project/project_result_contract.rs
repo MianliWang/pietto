@@ -246,6 +246,16 @@ impl Roots {
 
 /// py: `_project/project_result_contract.py:34` (`owner`, `output`, `multiplicity`, `ordering`
 /// are `roots`)
+///
+/// Python's `eq=False` frozen dataclass compares by identity and refuses assignment; this type
+/// has no `PartialEq`, and a contract holds it behind an `Arc` (no field is assignable through it):
+///
+/// ```compile_fail
+/// use pietto_results::_project::project_result_contract::NestedShape;
+/// fn same(a: &NestedShape, b: &NestedShape) -> bool {
+///     a == b
+/// }
+/// ```
 pub struct NestedShape {
     pub collect: CollectRef,
     pub roots: Roots,

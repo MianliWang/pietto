@@ -53,6 +53,12 @@ pub fn as_main_if_refused<T>(
     refused: impl Fn(&T) -> bool,
 ) -> T {
     let _frame = crate::frames::enter("as_main_if_refused");
+    // Test seam: installed, the rule answers its own derivation (Python's
+    // `lambda request, derive, refused: derive()`).
+    #[cfg(feature = "forge-hooks")]
+    if crate::_project::forge_hooks::hook::<fn()>("rows.as_main_if_refused").is_some() {
+        return crate::frames::genexpr(&derive);
+    }
     let result = crate::frames::genexpr(&derive);
     if AS_MAIN.get()
         || !refused(&result)
@@ -87,6 +93,8 @@ pub const DISTRIBUTION_FLOAT: &[(&str, &str)] = &[("kind", "float64")];
 
 /// py: `_project/project_sql_emission_rows.py:82`
 pub fn float_carrier(realization: &Realization, family: Option<&str>, distribution: bool) -> bool {
+    #[cfg(test)]
+    let family = family.filter(|_| !crate::_project::seam::FLOAT_CARRIER_ANY_FAMILY.get());
     let storages = match family {
         None => vec![
             dict(&[("kind", "pg_float8")]),
@@ -632,6 +640,16 @@ pub fn _same(left: &ProjectSQLPlanRef, right: &ProjectSQLPlanRef) -> bool {
     _at(left) == _at(right)
 }
 
+/// The `forge-hooks` spy type of `mysql_sum_query` (its arguments).
+#[cfg(feature = "forge-hooks")]
+pub type MysqlSumQuery = fn(
+    &Ast,
+    &ProjectSQLPlan,
+    &ProjectSQLAggregation,
+    &[Option<std::sync::Arc<StageColumn>>],
+    &StageColumns,
+);
+
 /// One of `_mysql_levels`: (definition, its declaration, blocks).
 pub type Level<'a> = (
     &'a std::sync::Arc<ProjectSQLPlanRef>,
@@ -955,6 +973,13 @@ pub fn mysql_checked_cell(
     values: &[RowValue],
 ) -> bool {
     let _frame = crate::frames::enter("mysql_checked_cell");
+    #[cfg(feature = "forge-hooks")]
+    if let Some(spy) = crate::_project::forge_hooks::hook::<
+        fn(&Ast, &ProjectSQLPlan, &PlanExpr, &[RowValue]),
+    >("rows.mysql_checked_cell")
+    {
+        spy(ast, plan, expression, values);
+    }
     let ProjectSQLSite::ProjectSQLExpressionSite(site) = expression.site() else {
         return false;
     };
@@ -1017,6 +1042,10 @@ pub fn mysql_sum_query(
     use crate::_project::project_sql_emission_aggregation::function_name;
     use pietto_plan::py::ProjectRowFieldOrLetBindingEtc4210bf as Key;
     let name = |value: &ProjectSQLAggregate| function_name(ast, &value.source);
+    #[cfg(feature = "forge-hooks")]
+    if let Some(spy) = crate::_project::forge_hooks::hook::<MysqlSumQuery>("rows.mysql_sum_query") {
+        spy(ast, plan, stage, keys, columns);
+    }
     if !mysql_checked_query(ast, plan, true, true, true, true, true, true, true) {
         return false;
     }
@@ -1272,6 +1301,12 @@ pub fn mysql_sum_smallint(
 /// MC G5: the header parameters and bind-safe slots of an S02 query (see the Python
 /// docstring). Linear in the plan.
 pub fn mysql_sum_placeholders(plan: &ProjectSQLPlan, levels: &[Level<'_>]) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(spy) = crate::_project::forge_hooks::hook::<fn(&ProjectSQLPlan, &[Level<'_>])>(
+        "rows.mysql_sum_placeholders",
+    ) {
+        spy(plan, levels);
+    }
     if plan.parameters.is_empty() && plan.literal_slots.is_empty() {
         return true;
     }
@@ -1588,6 +1623,12 @@ pub fn mysql_sum_lets(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
 pub fn mysql_sum_cell(ast: &Ast, aggregate: &ProjectSQLAggregate, argument: &RowValue) -> bool {
     use pietto_plan::_project::project_sql_plan_aggregation::Aggregate;
     use pietto_project_core::py::ProjectAggregateResultFactOrProjectAggregateLeafFact as Fact;
+    #[cfg(feature = "forge-hooks")]
+    if let Some(spy) = crate::_project::forge_hooks::hook::<fn(&Ast, &ProjectSQLAggregate, &RowValue)>(
+        "rows.mysql_sum_cell",
+    ) {
+        spy(ast, aggregate, argument);
+    }
     match &aggregate.source {
         Aggregate::ProjectJoinedAggregateOccurrence(source) => {
             ast.get(source.item).expression.raw() == source.call.raw() && mysql_field(argument)
@@ -1767,6 +1808,13 @@ pub const MYSQL_REMAINDER_CARRIERS: &[(&str, &[(&str, &str)])] = &[
 
 /// py: `_project/project_sql_emission_rows.py:1310`
 pub fn mysql_remainder_operands(tag: &str, values: &[std::sync::Arc<Realization>]) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&str, &[std::sync::Arc<Realization>]) -> bool,
+    >("rows.mysql_remainder_operands")
+    {
+        return replaced(tag, values);
+    }
     let Some((_, carrier)) = MYSQL_REMAINDER_CARRIERS.iter().find(|(t, _)| *t == tag) else {
         return false;
     };
@@ -1847,6 +1895,18 @@ pub fn mysql_remainder_cells(
     items: &[Option<&std::sync::Arc<ProjectSQLPlanRef>>],
     columns: &StageColumns,
 ) -> PlanCells {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(
+            &Ast,
+            &ProjectSQLPlan,
+            &[Option<&std::sync::Arc<ProjectSQLPlanRef>>],
+            &StageColumns,
+        ) -> PlanCells,
+    >("rows.mysql_remainder_cells")
+    {
+        return replaced(ast, plan, items, columns);
+    }
     let mut cells = PlanCells::new();
     if !mysql_checked_query(ast, plan, false, false, false, false, false, false, false)
         || plan.blocks[0].kind != Stage::Projection
@@ -1884,6 +1944,13 @@ pub const MYSQL_DIVISION_CARRIERS: &[&[(&str, &str)]] = &[
 
 /// py: `_project/project_sql_emission_rows.py:1421`
 pub fn mysql_division_law(left: &Realization, right: &Realization) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&Realization, &Realization) -> bool,
+    >("rows.mysql_division_law")
+    {
+        return replaced(left, right);
+    }
     let literal = |value: &Realization, low: i64| {
         dict_eq(&value.storage, &dict(&[("kind", "my_signed_int")]))
             && !value.binding
@@ -1944,6 +2011,18 @@ pub fn mysql_division_cells(
     items: &[Option<&std::sync::Arc<ProjectSQLPlanRef>>],
     columns: &StageColumns,
 ) -> PlanCells {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(
+            &Ast,
+            &ProjectSQLPlan,
+            &[Option<&std::sync::Arc<ProjectSQLPlanRef>>],
+            &StageColumns,
+        ) -> PlanCells,
+    >("rows.mysql_division_cells")
+    {
+        return replaced(ast, plan, items, columns);
+    }
     if !mysql_checked_query(ast, plan, false, true, false, false, false, false, false)
         || plan.blocks[0].kind != Stage::Projection
     {
@@ -2028,6 +2107,13 @@ pub fn mysql_float_arithmetic_cell(
     expression: &PlanExpr,
     values: &[RowValue],
 ) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&Ast, &ProjectSQLPlan, &PlanExpr, &[RowValue]) -> bool,
+    >("rows.mysql_float_arithmetic_cell")
+    {
+        return replaced(ast, plan, expression, values);
+    }
     let _frame = crate::frames::enter("mysql_float_arithmetic_cell");
     let Some(kind) = e4_kind(Some(expression)) else {
         return false;
@@ -2155,6 +2241,12 @@ fn same_expression(left: Option<&PlanExpr>, right: Option<&PlanExpr>) -> bool {
 /// source field or a Float operation of the cell's form. (Python keeps the last plan's
 /// answer in an `lru_cache`; it is recomputed here.)
 pub fn mysql_float_select(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<fn(&Ast, &ProjectSQLPlan) -> bool>(
+        "rows.mysql_float_select",
+    ) {
+        return replaced(ast, plan);
+    }
     let field = |expression: Option<&PlanExpr>| read_field(plan, expression);
     let operation = |expression: &PlanExpr| -> bool {
         if value_tag(expression).as_deref() != Some("Float") {
@@ -5573,6 +5665,13 @@ pub fn mysql_scalar_cell(
         PlanExpr::ProjectSQLAggregateArgumentCall(call) => &call.callee_symbol,
         _ => panic!("AttributeError: a mysql_scalar_cell expression is a call"),
     };
+    #[cfg(feature = "forge-hooks")]
+    if let Some(spy) = crate::_project::forge_hooks::hook::<
+        fn(&Ast, &ProjectSQLPlan, &PlanExpr, &[RowValue]),
+    >("rows.mysql_scalar_cell")
+    {
+        spy(ast, plan, expression, values);
+    }
     if AS_MAIN.get()
         || symbol.namespace != SymbolNamespace::Callable
         || !matches!(symbol.name.as_str(), "lpad" | "now")
@@ -6323,6 +6422,12 @@ fn s03_def(ast: &Ast, definition: NodeId) -> Option<S03Def<'_>> {
 /// sum forms or (MC s03n) one of the neighbours that `sum_forms.paired` opens (see the Python
 /// docstring). No statement is one while emission derives as main (AS_MAIN).
 pub fn mysql_s03_statement(ast: &Ast, request: &PreparedEmission) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<fn(&Ast, &PreparedEmission) -> bool>(
+        "rows.mysql_s03_statement",
+    ) {
+        return replaced(ast, request);
+    }
     use crate::_project::project_sql_emission_aggregation::function_name;
     use crate::_project::project_sql_emission_sum_forms::{self as forms, Lv};
     use pietto_ast::ast_nodes::{AuthoredJoinKind, ModuleDeclarationKind, ModuleStatement};
@@ -8572,6 +8677,18 @@ impl std::hash::Hash for SQLParameterRead {
     }
 }
 
+/// `parameter_realization`'s type, the `forge-hooks` replacement's (`physical.parameter_realization`).
+#[cfg(feature = "forge-hooks")]
+pub type ParameterRealization =
+    fn(
+        &str,
+        &str,
+        bool,
+        bool,
+        &pietto_plan::_project::project_sql_emission_parameters::PyValue,
+        Option<(i64, i64)>,
+    ) -> Result<std::sync::Arc<Realization>, pietto_plan::_project::project_sql_plan::Raised>;
+
 /// py: `_project/project_sql_emission_rows.py:6130`
 /// `value` is `PyValue::None` for Python None; `ValueError`s are `Err`.
 pub fn parameter_realization(
@@ -8582,6 +8699,12 @@ pub fn parameter_realization(
     value: &pietto_plan::_project::project_sql_emission_parameters::PyValue,
     decimal: Option<(i64, i64)>,
 ) -> Result<std::sync::Arc<Realization>, pietto_plan::_project::project_sql_plan::Raised> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) =
+        crate::_project::forge_hooks::hook::<ParameterRealization>("physical.parameter_realization")
+    {
+        return replaced(family, tag, nullable, bound, value, decimal);
+    }
     use pietto_plan::_project::project_sql_emission_parameters::{self as parameters, PyValue};
     use pietto_plan::_project::project_sql_plan::Raised;
     let nullable_ = crate::py::BoolOrStr::Bool(nullable);
@@ -10408,6 +10531,10 @@ pub fn build_row_value(
     reference_type: ReferenceNode,
     mysql_cells: &PlanCells,
 ) -> Result<RowValue, Problem> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = pietto_project_core::_project::forge_hooks::frame(
+        "project_sql_emission_rows.build_row_value",
+    );
     let _frame = crate::frames::enter("build_row_value");
     crate::frames::peak(&["plan"]);
     use crate::py::BoolOrStr;
@@ -11293,7 +11420,8 @@ pub fn _operands(
     reference_type: ReferenceNode,
 ) -> Result<Vec<RowValue>, Problem> {
     let _frame = crate::frames::enter("_operands");
-    refs.iter()
+    let values = refs
+        .iter()
         .map(|reference| {
             build_row_value(
                 ast,
@@ -11305,7 +11433,14 @@ pub fn _operands(
                 &PlanCells::new(),
             )
         })
-        .collect()
+        .collect();
+    #[cfg(feature = "forge-hooks")]
+    if let Some(spy) =
+        crate::_project::forge_hooks::hook::<fn(&Result<Vec<RowValue>, Problem>)>("rows._operands")
+    {
+        spy(&values);
+    }
+    values
 }
 
 /// py: `_project/project_sql_emission_rows.py:7721`
@@ -11321,6 +11456,9 @@ pub fn _binary(
     reference_type: ReferenceNode,
     cell: bool,
 ) -> Result<RowValue, Problem> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller =
+        pietto_project_core::_project::forge_hooks::frame("project_sql_emission_rows._binary");
     let _frame = crate::frames::enter("_binary");
     let operator = ast.get(binary.expression).operator.as_str();
     if !ARITHMETIC.contains(&operator) && !LOGICAL.contains(&operator) {
@@ -11407,6 +11545,13 @@ pub fn resolved_binary_realization(
     paired: bool,
 ) -> Resolved {
     let _frame = crate::frames::enter("resolved_binary_realization");
+    // Test seam: installed, Python's `_folding(law)` (every pair of Float literals as 1.0 * 1.0).
+    #[cfg(feature = "forge-hooks")]
+    let float_values =
+        match crate::_project::forge_hooks::hook::<fn()>("rows.resolved_binary_realization") {
+            Some(_) => float_values.and(Some(&(1.0, 1.0))),
+            None => float_values,
+        };
     let pair = [left.clone(), right.clone()];
     let not_false = !matches!(nullable, crate::py::BoolOrStr::Bool(false));
     let remainder = mysql_remainder
@@ -11744,6 +11889,12 @@ pub fn _between(
 /// A field, captured outer field or block read; a literal or a header parameter reads no row.
 pub fn _reads_row(value: &RowValue) -> bool {
     let _frame = crate::frames::enter("_reads_row");
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) =
+        crate::_project::forge_hooks::hook::<fn(&RowValue) -> bool>("rows._reads_row")
+    {
+        return replaced(value);
+    }
     value_nodes(value).iter().any(|node| {
         matches!(
             node,
@@ -12246,6 +12397,13 @@ pub fn mysql_float_cell(
 ) -> Option<Cell> {
     use crate::py::StrOrInt;
     use std::sync::Arc;
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&Ast, &PreparedEmission, &PlanExpr) -> Option<Cell>,
+    >("rows.mysql_float_cell")
+    {
+        return replaced(ast, request, expression);
+    }
     if let Some((cell, calls)) = nullsafe_join_cell(ast, request, false)
         && calls.contains(expression.r#ref())
     {
@@ -12499,6 +12657,13 @@ pub fn mysql_float_key_carrier(tag: &str, representation: &str) -> Option<&'stat
 /// its keys read and the declarations as written (see the Python docstring); None outside
 /// every cell and while emission derives as main (AS_MAIN).
 pub fn mysql_float_key_cell(ast: &Ast, request: &PreparedEmission) -> Option<Cell> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&Ast, &PreparedEmission) -> Option<Cell>,
+    >("rows.mysql_float_key_cell")
+    {
+        return replaced(ast, request);
+    }
     use crate::_project::project_sql_emission_aggregation::function_name;
     use pietto_ast::ast_nodes::Definition as D;
     use pietto_plan::_project::project_sql_plan::ProjectSQLBoundaryReason;
@@ -13101,6 +13266,13 @@ pub fn nullsafe_join_cell(
 /// The JOIN `on` `same_value` calls emission admits (nullsafe_join_cell); empty outside every
 /// cell and while emission derives as main.
 pub fn nullsafe_join_calls(ast: &Ast, request: &PreparedEmission) -> PlanCells {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&Ast, &PreparedEmission) -> PlanCells,
+    >("rows.nullsafe_join_calls")
+    {
+        return replaced(ast, request);
+    }
     nullsafe_join_cell(ast, request, false)
         .map(|(_, calls)| calls)
         .unwrap_or_default()
@@ -13119,6 +13291,31 @@ pub fn resolved_comparison_realization(
     rows_both_sides: bool,
     float_cell: Option<&Cell>,
 ) -> Resolved {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(
+            &str,
+            &str,
+            &crate::py::BoolOrStr,
+            &Realization,
+            &Realization,
+            Option<&str>,
+            bool,
+            Option<&Cell>,
+        ) -> Resolved,
+    >("rows.resolved_comparison_realization")
+    {
+        return replaced(
+            family,
+            tag,
+            nullable,
+            left,
+            right,
+            operator,
+            rows_both_sides,
+            float_cell,
+        );
+    }
     const PAIR: Problem = ("PIE-B1003", "comparison_type_pair_not_admitted");
     if tag != "Bool" {
         return Err(("PIE-B1002", "comparison_result_not_bool"));
@@ -13439,6 +13636,10 @@ pub fn _relation_membership(
 /// R01 (D77.28, PL.13): the plan's Float `in` and `not in` reads of a let with capture lines
 /// outside a SELECT item, which MySQL emission refuses (see the Python docstring).
 pub fn mysql_float_memberships(plan: &ProjectSQLPlan) -> Vec<&PlanExpr> {
+    #[cfg(test)]
+    if crate::_project::seam::NO_FLOAT_MEMBERSHIPS.get() {
+        return Vec::new();
+    }
     let inline: std::collections::HashSet<*const ProjectSQLPlanRef> = plan
         .captures
         .iter()
@@ -13481,6 +13682,13 @@ pub fn resolved_membership_realization(
     values: &[std::sync::Arc<Realization>],
     row_option_pair: bool,
 ) -> Resolved {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&str, &str, &crate::py::BoolOrStr, &[std::sync::Arc<Realization>], bool) -> Resolved,
+    >("rows.resolved_membership_realization")
+    {
+        return replaced(family, tag, nullable, values, row_option_pair);
+    }
     const PAIR: Problem = ("PIE-B1003", "membership_type_pair_not_admitted");
     if values.is_empty() || tag != "Bool" {
         return Err(("PIE-B1003", "membership_realization_not_admitted"));
@@ -14087,12 +14295,21 @@ pub fn block_read_operands(
     node: &SQLBlockRead,
     family: &str,
 ) -> Vec<std::sync::Arc<Realization>> {
+    checked_block_read_operands(ast, node, family).unwrap_or_else(|why| panic!("ValueError: {why}"))
+}
+
+/// `block_read_operands` with its ValueError as an error, for the verifiers that catch it.
+pub fn checked_block_read_operands(
+    ast: &Ast,
+    node: &SQLBlockRead,
+    family: &str,
+) -> Result<Vec<std::sync::Arc<Realization>>, &'static str> {
     if !matches!(node.kind.as_str(), "in" | "not_in") {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     match (block_read_column(&node.target), &node.operands[..]) {
-        (Some((_, column)), [operand]) => vec![realization_of(ast, operand, family), column],
-        _ => panic!("ValueError: membership read operands"),
+        (Some((_, column)), [operand]) => Ok(vec![realization_of(ast, operand, family), column]),
+        _ => Err("membership read operands"),
     }
 }
 

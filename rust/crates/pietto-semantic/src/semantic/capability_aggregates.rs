@@ -2,7 +2,7 @@
 //!
 //! The fact tables come from `crate::generated::capability_tables` (see `capability_inventory`);
 //! the import-time builders (`_evidence`, `_none`, `_advanced_aggregate_deferred`,
-//! `_freeze_aggregates`, `_*_evidence`, `_signature_fact`, `_signature_operands`, `_algebra_fact`)
+//! `_*_evidence`, `_signature_fact`, `_signature_operands`, `_algebra_fact`)
 //! have no Rust twin.
 
 use std::sync::{Arc, LazyLock};
@@ -13,7 +13,14 @@ use crate::semantic::capability_facts::{
     facts_from_rows,
 };
 
-const FREEZE: &str = "Aggregate capabilities";
+const FREEZE: &str = "Aggregate capabilities forbid exact duplicate facts";
+
+/// py: `_freeze_aggregates`'s duplicate refusal (the generated tables run it through `facts_from_rows`).
+pub fn _freeze_aggregates(
+    facts: &[Arc<CapabilityFact>],
+) -> Result<Vec<Arc<CapabilityFact>>, pyvalue::PyError> {
+    crate::semantic::capability_facts::_freeze_facts(facts, FREEZE)
+}
 
 /// py: `_AGGREGATE_SIGNATURE_FACTS`
 pub static _AGGREGATE_SIGNATURE_FACTS: LazyLock<Vec<Arc<CapabilityFact>>> =

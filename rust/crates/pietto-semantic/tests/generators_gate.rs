@@ -4,10 +4,10 @@
 //!
 //! ```text
 //! PIETTO_AST_DUMPS=<dump_ast.py OUT_DIR> PIETTO_GATE_DUMP=<dump_gate.py OUT.jsonl> \
-//!     cargo test -p pietto-semantic --test generators_gate -- --ignored --nocapture
+//!     cargo test -p pietto-semantic --test integration generators_gate:: -- --nocapture
 //! ```
 
-use std::path::Path;
+use crate::vectors;
 
 use pietto_ast::ast_nodes::Script;
 use pietto_ast::codec::decode_document;
@@ -53,12 +53,8 @@ fn row(item: &Diagnostic) -> Value {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS and PIETTO_GATE_DUMP"]
 fn generator_diagnostics_match_the_gate_dump() {
-    let dumps = std::env::var_os("PIETTO_AST_DUMPS").expect("PIETTO_AST_DUMPS");
-    let oracle =
-        std::fs::read_to_string(std::env::var_os("PIETTO_GATE_DUMP").expect("PIETTO_GATE_DUMP"))
-            .expect("gate dump");
+    let oracle = vectors::oracle_text("PIETTO_GATE_DUMP", "generators_gate.jsonl.zst");
     let (mut cells, mut nonempty, mut failures) = (0, 0, Vec::new());
     for line in oracle.lines() {
         let entry = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
@@ -69,9 +65,8 @@ fn generator_diagnostics_match_the_gate_dump() {
             panic!("dump")
         };
         let dump = dump.as_str().expect("utf-8").to_owned();
-        let path = Path::new(&dumps).join(&dump);
-        let (ast, root) = decode_document(&std::fs::read_to_string(&path).expect("dump"))
-            .unwrap_or_else(|error| panic!("{path:?}: {error}"));
+        let (ast, root) = decode_document(&vectors::ast_dump(&dump))
+            .unwrap_or_else(|error| panic!("{dump}: {error}"));
         let script = ast.cast::<Script>(root.expect("root")).expect("a Script");
         for (mode, single_file, explicit_modules) in MODES {
             let found: Vec<Value> =

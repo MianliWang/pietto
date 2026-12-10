@@ -1,0 +1,15 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = postgres.table("lhs")
+query result:
+    let o:
+        from lhs
+        select:
+            id
+            key
+        order by:
+            id desc
+    from o
+    select:
+        id

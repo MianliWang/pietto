@@ -29,3 +29,23 @@ pub mod semantic {
 
 pub(crate) mod pyobj;
 pub(crate) mod text;
+
+/// Static witnesses of forged-input tests the Rust types exclude (L5, lane l5fp-front2):
+/// `tests/test_semantic_rust_ready_pure_boundaries_differential_vectors.py::test_portable_value_carriers_reject_non_primitive_payloads`.
+///
+/// ```
+/// use pietto_observe::_project::module_pure_boundary::{ProjectPureDocument, pure_integer};
+/// let _ = (pure_integer(1), ProjectPureDocument { records: vec![] });
+/// ```
+///
+/// ```compile_fail
+/// use pietto_observe::_project::module_pure_boundary::pure_integer;
+/// let _ = pure_integer(true);
+/// ```
+///
+/// ```compile_fail
+/// use pietto_observe::_project::module_pure_boundary::ProjectPureDocument;
+/// let _ = ProjectPureDocument { records: vec!["x"] };
+/// ```
+#[cfg(doctest)]
+pub struct ForgeWitnesses;

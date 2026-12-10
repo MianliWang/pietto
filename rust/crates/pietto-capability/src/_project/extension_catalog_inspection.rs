@@ -1629,13 +1629,34 @@ impl _ExtensionCatalogInspectionAuthority {
     }
 }
 
-/// py: `_project/extension_catalog_inspection.py:1468`. Its `__post_init__` identity checks hold
-/// by construction: the only constructor is [`build_extension_catalog_inspection`].
+/// py: `_project/extension_catalog_inspection.py:1468`. [`build_extension_catalog_inspection`]
+/// satisfies `__post_init__` by construction; a hand-built fact set runs it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExtensionCatalogInspectionFactSet {
     pub inspection: Arc<ExtensionCatalogInspection>,
     pub canonical_bytes: Arc<[u8]>,
     pub authority: Arc<_ExtensionCatalogInspectionAuthority>,
+}
+impl ExtensionCatalogInspectionFactSet {
+    /// py: line 1477 (the exact-type check is the Rust type; L5, INDEX Q3)
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        if !Arc::ptr_eq(&self.inspection, &self.authority.inspection) {
+            return Err(value_error(
+                "Extension-catalog inspection rejects a grafted projection",
+            ));
+        }
+        if !Arc::ptr_eq(&self.canonical_bytes, &self.authority.canonical_bytes) {
+            return Err(value_error(
+                "Extension-catalog inspection rejects grafted bytes",
+            ));
+        }
+        if !Arc::ptr_eq(&self.inspection.context, &self.authority.context) {
+            return Err(value_error(
+                "Extension-catalog inspection rejects a foreign context",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// py: `_project/extension_catalog_inspection.py:1492`: project one exact provider context

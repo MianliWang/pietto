@@ -439,6 +439,170 @@ pub struct NullabilityEvaluationUnsupported {
     pub parameter_position: Option<i64>,
 }
 
+impl NullabilityArgumentEvidence {
+    /// py: line 292 (the exact-type checks are the field types')
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        _require_nonnegative_int(self.parameter_position, "parameter_position")?;
+        if self.supplied {
+            let Some(value) = self.value else {
+                return Err(PyError {
+                    kind: pyvalue::PyErrorKind::TypeError,
+                    message: "supplied value must be an exact EffectiveNullability".to_owned(),
+                });
+            };
+            if value != self.contribution {
+                return Err(value_error("supplied contribution must equal the value"));
+            }
+        } else {
+            if self.value.is_some() {
+                return Err(value_error(
+                    "omitted argument evidence must have value=None",
+                ));
+            }
+            if self.contribution != EffectiveNullability::NonNull {
+                return Err(value_error(
+                    "omitted argument contribution must be NON_NULL",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl NullabilityDefaultEvidence {
+    /// py: line 316
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        _require_nonnegative_int(self.parameter_position, "parameter_position")?;
+        let expected = if self.omitted {
+            EffectiveNullability::Nullable
+        } else {
+            EffectiveNullability::NonNull
+        };
+        if self.contribution != expected {
+            return Err(value_error(
+                "default contribution must match omission state",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl NullabilityEvaluationEvidence {
+    /// py: line 340
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        use NullabilityFormulaKind as K;
+        let no_payload =
+            self.arguments.is_empty() && self.default.is_none() && self.children.is_empty();
+        match self.kind {
+            K::NonNull | K::Nullable | K::AlwaysNullable => {
+                if !no_payload {
+                    return Err(value_error("constant evidence cannot have nested payload"));
+                }
+                let expected = if self.kind == K::NonNull {
+                    EffectiveNullability::NonNull
+                } else {
+                    EffectiveNullability::Nullable
+                };
+                if self.value != expected {
+                    return Err(value_error("constant evidence value must match its kind"));
+                }
+            }
+            K::SameAsArg => {
+                if self.arguments.len() != 1 || self.default.is_some() || !self.children.is_empty()
+                {
+                    return Err(value_error("SAME_AS_ARG evidence requires one argument"));
+                }
+                if self.value != self.arguments[0].contribution {
+                    return Err(value_error(
+                        "SAME_AS_ARG evidence value must match its argument",
+                    ));
+                }
+            }
+            K::AnyNullable => {
+                if !matches!(self.arguments.len(), 1 | 2)
+                    || self.default.is_some()
+                    || !self.children.is_empty()
+                {
+                    return Err(value_error(
+                        "ANY_NULLABLE evidence requires one or two arguments",
+                    ));
+                }
+                let contributions: Vec<_> = self
+                    .arguments
+                    .iter()
+                    .map(|item| item.contribution)
+                    .collect();
+                if self.value != _join_nullabilities(&contributions) {
+                    return Err(value_error(
+                        "ANY_NULLABLE evidence value must match its arguments",
+                    ));
+                }
+            }
+            K::NullableIfDefaultOmitted => {
+                let Some(default) = self
+                    .default
+                    .as_ref()
+                    .filter(|_| self.arguments.is_empty() && self.children.is_empty())
+                else {
+                    return Err(value_error(
+                        "default formula evidence requires one default row",
+                    ));
+                };
+                if self.value != default.contribution {
+                    return Err(value_error(
+                        "default evidence value must match its contribution",
+                    ));
+                }
+            }
+            K::AnyOf => {
+                if !self.arguments.is_empty() || self.default.is_some() || self.children.len() != 2
+                {
+                    return Err(value_error("ANY_OF evidence requires exactly two children"));
+                }
+                let values: Vec<_> = self.children.iter().map(|child| child.value).collect();
+                if self.value != _join_nullabilities(&values) {
+                    return Err(value_error("ANY_OF evidence value must match its children"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl NullabilityEvaluationMatch {
+    /// py: line 413
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        if self.value != self.evidence.value {
+            return Err(value_error("match value must equal evidence value"));
+        }
+        Ok(())
+    }
+}
+
+impl NullabilityEvaluationUnsupported {
+    /// py: line 428
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        use NullabilityEvaluationFailureReason as R;
+        if let Some(position) = self.parameter_position {
+            _require_nonnegative_int(position, "parameter_position")?;
+        }
+        let position_required = matches!(
+            self.reason,
+            R::InvalidOmissionContext
+                | R::RequiredParameterOmitted
+                | R::MissingArgumentNullability
+                | R::OmittedArgumentReferenced
+        );
+        if position_required && self.parameter_position.is_none() {
+            return Err(value_error("failure reason requires a parameter position"));
+        }
+        if self.reason == R::ContextArityMismatch && self.parameter_position.is_some() {
+            return Err(value_error("context arity mismatch cannot have a position"));
+        }
+        Ok(())
+    }
+}
+
 /// py: `semantic/nullability_formulas.py:448`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NullabilityEvaluationResult {

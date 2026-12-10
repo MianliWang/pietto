@@ -1,0 +1,8 @@
+shape Row:
+    id: Int
+    value: Int | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    select:
+        total = coalesce(sum(value) + sum(value), 0)

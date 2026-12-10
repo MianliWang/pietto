@@ -1098,7 +1098,15 @@ pub fn _count_interval_discharged(
     let Some(leaf) = &argument.parameter else {
         return Ok(false);
     };
-    let interval = STRUCTURAL_COUNT_INTERVAL
+    // Test seam (feature `forge-hooks`): Python's `monkeypatch.setattr(windowing,
+    // "STRUCTURAL_COUNT_INTERVAL", narrowed)` before a binding is verified again.
+    let table = STRUCTURAL_COUNT_INTERVAL;
+    #[cfg(feature = "forge-hooks")]
+    let table = pietto_emit::_project::forge_hooks::hook::<
+        &'static [((&'static str, &'static str), (i64, i64))],
+    >("windowing.STRUCTURAL_COUNT_INTERVAL")
+    .unwrap_or(table);
+    let interval = table
         .iter()
         .find(|(key, _)| *key == (family, argument.role.as_str()))
         .map(|(_, interval)| *interval);
@@ -1212,8 +1220,16 @@ pub fn _discharged(
                 }),
             ),
         };
+        // Test seam (feature `forge-hooks`): Python's `monkeypatch.setattr(checking,
+        // "BINDING_CHECKS", checks)`.
+        let checks = BINDING_CHECKS;
+        #[cfg(feature = "forge-hooks")]
+        let checks = pietto_emit::_project::forge_hooks::hook::<
+            &'static [(&'static str, BindingCheck)],
+        >("checking.BINDING_CHECKS")
+        .unwrap_or(checks);
         let check = realization.obligation.as_deref().and_then(|kind| {
-            BINDING_CHECKS
+            checks
                 .iter()
                 .find(|(k, _)| *k == kind)
                 .map(|(_, check)| *check)

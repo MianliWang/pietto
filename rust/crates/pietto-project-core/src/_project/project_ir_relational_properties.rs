@@ -630,8 +630,41 @@ pub struct ProjectIRRelationalPropertyStage {
 }
 crate::_project::project_ir::py_eq!(ProjectIRRelationalPropertyStage; outputs);
 impl ProjectIRRelationalPropertyStage {
-    // py: line 314. `build_project_ir_relational_property_stage` is the only constructor; the
-    // re-derived topological output order is the order it builds in.
+    /// py: line 326: the exact VERIFIED roots, shared with the grain origins, and one output per
+    /// topological row output.
+    pub fn __post_init__(&self) {
+        let order = derive_project_ir_topological_order(&self.verification);
+        let stage = self.stage();
+        if !Arc::ptr_eq(&self.origins.evaluation, &stage) {
+            panic!("ValueError: Relational stage requires exact shared snapshot roots.");
+        }
+        let plan = &stage.project_plan;
+        let fragments = plan.concrete_fragments();
+        let rows = || {
+            (fragments.iter())
+                .flat_map(|fragment| fragment.property_stage.outputs.iter())
+                .filter_map(|output| match output {
+                    crate::_project::project_ir_properties::ProjectIRCurrentOutput::ProjectIRRelationRowOutput(row) => Some(row),
+                    _ => None,
+                })
+        };
+        let expected: Vec<_> = (order.iter())
+            .flat_map(|node| {
+                (plan.structural_stage.outputs.iter())
+                    .filter(move |output| Arc::ptr_eq(&output.producer, node))
+            })
+            .flat_map(|output| rows().filter(move |row| Arc::ptr_eq(&row.occurrence, output)))
+            .collect();
+        if self.outputs.len() != expected.len()
+            || self.outputs.iter().zip(&expected).any(|(item, output)| {
+                !matches!(&item.output,
+                    ProjectIRRelationalRowOutput::ProjectIRRelationRowOutput(row)
+                        if Arc::ptr_eq(row, output))
+            })
+        {
+            panic!("ValueError: Relational stage must cover topological row outputs once.");
+        }
+    }
 
     /// py: line 330
     pub fn stage(&self) -> Arc<ProjectIREvaluationContextStage> {
@@ -1605,6 +1638,10 @@ pub fn strict_output_fd_closure(
     index: &Arc<ProjectIROutputFDIndex>,
     seed: &Arc<ProjectIROutputValueClassSet>,
 ) -> Arc<ProjectIROutputStrictClosure> {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit(
+        "project_ir_relational_properties.strict_output_fd_closure",
+    );
     if !Arc::ptr_eq(&seed.index, index) {
         panic!("ValueError: STRICT closure requires one exact output-local universe.");
     }
@@ -1652,6 +1689,10 @@ pub fn strictly_determines_output(
     seed: &Arc<ProjectIROutputValueClassSet>,
     requested: &Arc<ProjectIROutputValueClassSet>,
 ) -> Arc<ProjectIROutputDeterminationResult> {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit(
+        "project_ir_relational_properties.strictly_determines_output",
+    );
     if !Arc::ptr_eq(&seed.index, index) || !Arc::ptr_eq(&requested.index, index) {
         panic!("ValueError: Determination requires one exact output-local universe.");
     }
@@ -1991,11 +2032,13 @@ pub fn build_project_ir_relational_property_stage(
         built.insert(row_output.occurrence.r#ref.clone(), item.clone());
         values.push(item);
     }
-    Arc::new(ProjectIRRelationalPropertyStage {
+    let stage = ProjectIRRelationalPropertyStage {
         origins: origins.clone(),
         verification: verification.clone(),
         outputs: values,
-    })
+    };
+    stage.__post_init__();
+    Arc::new(stage)
 }
 
 fn _dependency(
@@ -2151,6 +2194,52 @@ pub struct ProjectIRGrainDirectionalDetermination {
 crate::_project::project_ir::py_eq!(
     ProjectIRGrainDirectionalDetermination; seed, requested, closure, witness, status
 );
+impl ProjectIRGrainDirectionalDetermination {
+    /// py: line 1456
+    pub fn __post_init__(&self) {
+        if !Arc::ptr_eq(&self.seed.domain, &self.requested.domain)
+            || !Arc::ptr_eq(&self.seed.domain, &self.closure.domain)
+        {
+            panic!("ValueError: Directional result requires one exact comparison domain.");
+        }
+        let within = |active: &[ProjectGrainFactorIdentity]| -> Vec<_> {
+            (self.seed.domain.factors.iter())
+                .filter(|factor| active.contains(factor))
+                .cloned()
+                .collect()
+        };
+        if self.seed.factors != within(&self.source.active)
+            || self.requested.factors != within(&self.target.active)
+        {
+            panic!("ValueError: Directional seed/request must retain exact properties.");
+        }
+        let (expected_mask, expected_witness) = if self.requested.mask.is_zero() {
+            (self.seed.mask.clone(), Vec::new())
+        } else {
+            _indexed_grain_closure(&self.seed.domain, &self.seed.mask)
+        };
+        if self.closure.mask != expected_mask
+            || self.witness.len() != expected_witness.len()
+            || self
+                .witness
+                .iter()
+                .zip(&expected_witness)
+                .any(|(actual, expected)| {
+                    !Arc::ptr_eq(&actual.fact, &expected.fact) || actual.derived != expected.derived
+                })
+        {
+            panic!("ValueError: Directional witness must replay the indexed fixed point.");
+        }
+        let expected_status = if self.closure.mask.covers(&self.requested.mask) {
+            ProjectIRGrainDirectionStatus::Proven
+        } else {
+            ProjectIRGrainDirectionStatus::NotProven
+        };
+        if self.status != expected_status {
+            panic!("ValueError: Directional status must match the retained closure.");
+        }
+    }
+}
 
 /// py: `_project/project_ir_relational_properties.py:1164`
 pub fn _comparison_domain(
@@ -2238,7 +2327,7 @@ pub fn _direction(
     } else {
         ProjectIRGrainDirectionStatus::NotProven
     };
-    Arc::new(ProjectIRGrainDirectionalDetermination {
+    let value = ProjectIRGrainDirectionalDetermination {
         source: source.clone(),
         target: target.clone(),
         seed,
@@ -2246,7 +2335,9 @@ pub fn _direction(
         closure,
         witness,
         status,
-    })
+    };
+    value.__post_init__();
+    Arc::new(value)
 }
 
 /// py: `_project/project_ir_relational_properties.py:1243`

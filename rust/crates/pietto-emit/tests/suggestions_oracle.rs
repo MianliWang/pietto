@@ -27,7 +27,7 @@ fn text(value: Option<&Json>) -> Option<String> {
 #[test]
 fn blocker_suggestions_match_the_oracle() {
     let data = include_str!("fixtures/suggestions.vectors");
-    std::panic::set_hook(Box::new(|_| {}));
+    let _quiet = crate::thread_hook::thread_panic_hook(|_| {});
     let mut cases = 0;
     for raw in data.lines() {
         let line =

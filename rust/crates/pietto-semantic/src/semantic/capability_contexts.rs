@@ -1,7 +1,7 @@
 //! Mirror of `pietto.semantic.capability_contexts` (`src/pietto/semantic/capability_contexts.py`, 1539 lines; Pietto 191f0eed).
 //!
 //! The fact tables come from `crate::generated::capability_tables` (see `capability_inventory`);
-//! the import-time builders (`_evidence`, `_none`, `_deferred`, `_fact`, `_freeze_contexts`) have
+//! the import-time builders (`_evidence`, `_none`, `_deferred`, `_fact`) have
 //! no Rust twin.
 
 use std::sync::{Arc, LazyLock};
@@ -13,7 +13,14 @@ use crate::semantic::capability_facts::{
 };
 use crate::semantic::capability_inventory::is_in;
 
-const FREEZE: &str = "Capability contexts";
+const FREEZE: &str = "Capability contexts forbid exact duplicate facts";
+
+/// py: `_freeze_contexts`'s duplicate refusal (the generated tables run it through `facts_from_rows`).
+pub fn _freeze_contexts(
+    facts: &[Arc<CapabilityFact>],
+) -> Result<Vec<Arc<CapabilityFact>>, pyvalue::PyError> {
+    crate::semantic::capability_facts::_freeze_facts(facts, FREEZE)
+}
 
 /// py: `_EXPRESSION_STAGE_FACTS`
 pub static _EXPRESSION_STAGE_FACTS: LazyLock<Vec<Arc<CapabilityFact>>> =

@@ -1,0 +1,27 @@
+shape Row:
+    id: Int
+    key: Int | None
+    label: Text | None
+    row_key = unique(id)
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+query result:
+    from lhs
+    let r = rhs
+    left join r on lhs.id == r.id
+    let group_value = lhs.id
+    let amount = r.key + 1
+    where lhs.id > 0
+    group by:
+        group_value
+    select:
+        row_count = count()
+        field_count = count(r.id)
+        distinct_labels = count_distinct(r.label)
+        total = sum(amount)
+        average = avg(amount)
+        minimum = min(r.key)
+        maximum = max(r.key)
+        repeated_total = sum(amount)
+    having:
+        total > 0 and total > 1 and total < 10

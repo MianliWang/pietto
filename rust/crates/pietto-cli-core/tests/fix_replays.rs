@@ -11,6 +11,13 @@
 //!   fmt's gaps inside a line and the blank line under a head comment.
 //! - unnestspan (oracle 0.2.3): `check --project` of an Unnest beside QUALIFY or a window (one
 //!   PIE-S2807; the project scan once read a span of every node and panicked).
+//! - fuzzi64 (oracle 0.2.3): emit-sql and explain of an Int literal of magnitude 2**63 under a
+//!   minus sign (i64::MIN), which IR lowering once parsed into i64 and panicked on (fuzzdiff F1).
+//! - fuzzf3 (oracle 0.2.3 with the same fix; `oracle_equal` marks the runs 0.2.3 itself gives):
+//!   check, explain and emit-sql --project of a relation whose WHERE `in` or `scalar` read names
+//!   a relation cycle member report the cycle's PIE-S2302 (and the `scalar` read's PIE-S2348, as
+//!   for a read of any failing relation). The semantic fact builder once built that relation
+//!   without its input (0.2.3: a ValueError; native: a panic; fuzzdiff2 F3).
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -54,6 +61,16 @@ fn rrepair3_cells_match_the_oracle() {
 #[test]
 fn unnestspan_cells_match_the_oracle() {
     replay("unnestspan", 4);
+}
+
+#[test]
+fn fuzzi64_cells_match_the_oracle() {
+    replay("fuzzi64", 9);
+}
+
+#[test]
+fn fuzzf3_cells_match_the_fixed_oracle() {
+    replay("fuzzf3", 17);
 }
 
 fn replay(set: &str, expected_runs: usize) {

@@ -91,6 +91,32 @@ impl PyInt {
     }
 }
 
+/// Python's numeric `int` order: sign, then digit count, then digits (canonical, so no
+/// leading zero).
+///
+/// ```
+/// use pyvalue::PyInt;
+/// let big = PyInt::from_decimal(false, "9223372036854775808").unwrap();
+/// assert!(big > PyInt::from(i64::MAX) && PyInt::from(-10) < PyInt::from(-9));
+/// assert!(PyInt::from(-1) < PyInt::from(0) && PyInt::from(10) > PyInt::from(9));
+/// ```
+impl Ord for PyInt {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let magnitude = (self.digits.len(), &self.digits).cmp(&(other.digits.len(), &other.digits));
+        match (self.negative, other.negative) {
+            (false, false) => magnitude,
+            (true, true) => magnitude.reverse(),
+            (negative, _) => other.negative.cmp(&negative),
+        }
+    }
+}
+
+impl PartialOrd for PyInt {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 macro_rules! from_primitive {
     ($($t:ty),*) => {$(
         impl From<$t> for PyInt {

@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+    key: Int | None
+source rows: Row = postgres.table("rows")
+source tags: Row = postgres.table("tags")
+query result:
+    let matched:
+        capture rows
+        from tags
+        where tags.key == rows.key
+        select:
+            id
+    from rows
+    where exists matched
+    select:
+        id

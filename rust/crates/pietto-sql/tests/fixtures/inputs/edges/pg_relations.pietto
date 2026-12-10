@@ -1,0 +1,67 @@
+source people = postgres.table("people")
+shape Audit:
+    x: Int
+source raw: Audit = postgres.table("audit")
+shape Item:
+    id: Int
+    qty: Int
+    price: Float
+    label: Text
+    item_key = unique(id)
+source items: Item = postgres.table("items")
+table t:
+    from people
+    select:
+        name = lower(__PIETTO_COLUMN_1)
+        lower(email)
+query reads_t:
+    from t
+    select:
+        name
+query ordered_unnamed:
+    from people
+    select:
+        name = nick
+        lower(email)
+    order by:
+        people.nick
+        name
+query captured:
+    from items
+    select:
+        qty = price
+        id
+    order by:
+        -qty
+        id
+query captured_case:
+    from items
+    select:
+        QTY = price
+        id
+    order by:
+        qty
+table audit:
+    from raw
+    select:
+        x
+query hides_table:
+    from audit
+    select:
+        x
+        hit = any(r.x == audit.x for r in raw)
+query qualified:
+    from items
+    let w = window(order by id)
+    select:
+        id
+        qty
+    qualify:
+        row_number() window(order by id) <= 2 and items.price + 1.0 > 2.0
+query ordered_by_window:
+    from items
+    select:
+        id
+        rn = row_number() window(order by id)
+    order by:
+        rn

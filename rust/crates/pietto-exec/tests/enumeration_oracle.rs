@@ -5,7 +5,6 @@
 //! scenarios (operations with their outcome and the progress after each),
 //! `prepare_refined_execution` and `attempt_clock` over scripted replies. The oracle facts are
 //! `tools/exec2/dump_enumeration.py` (191f0eed); `PIETTO_ENUMERATION=<file>` reads another dump.
-#![recursion_limit = "1024"]
 #![allow(clippy::arc_with_non_send_sync)] // syntax holds non-Sync plan values; the test is single-threaded
 
 use std::path::PathBuf;

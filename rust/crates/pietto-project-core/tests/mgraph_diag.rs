@@ -6,6 +6,8 @@
 //! resolution reaches a `todo!()` of another lane compares its lines before it and counts as
 //! waiting.
 
+use crate::vectors;
+
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -278,7 +280,8 @@ fn run_case(case: &Value, msfp: bool) -> Result<Vec<String>, String> {
                 let facts = catch_unwind(AssertUnwindSafe(|| {
                     let facts = _build_project_module_semantic_fact_set(
                         &mut ast, &modules, &catalogs, &relations,
-                    );
+                    )
+                    .unwrap_or_else(|error| panic!("{error}"));
                     let mut lines = describe_facts(&ast, &facts);
                     lines.extend(describe_any(&ast, &modules, &relations, &facts));
                     lines
@@ -906,7 +909,13 @@ fn describe(
 }
 
 fn check_file(path: &std::path::Path) {
-    let data = std::fs::read_to_string(path).expect("a dump");
+    check_text(
+        &path.display().to_string(),
+        &std::fs::read_to_string(path).expect("a dump"),
+    );
+}
+
+fn check_text(name: &str, data: &str) {
     let (mut cases, mut equal, mut waiting) = (0, 0, 0);
     let (mut facts, mut facts_equal, mut facts_waiting) = (0, 0, 0);
     let mut first = Vec::new();
@@ -988,7 +997,7 @@ fn check_file(path: &std::path::Path) {
     eprintln!(
         "{}: {equal}/{cases} byte-equal, {waiting} waiting on another lane's todo!(); \
          module semantic facts {facts_equal}/{facts} byte-equal, {facts_waiting} waiting",
-        path.display()
+        name
     );
     assert!(first.is_empty(), "{equal}/{cases} equal; {first:#?}");
 }
@@ -999,17 +1008,19 @@ fn committed_fixture() {
 }
 
 #[test]
-#[ignore = "needs PIETTO_MGRAPH_DIAG, the full dump"]
 fn full_dump() {
-    let path = std::env::var("PIETTO_MGRAPH_DIAG").expect("PIETTO_MGRAPH_DIAG: the full dump");
-    check_file(std::path::Path::new(&path));
+    check_text(
+        "mgraph_diag.jsonl.zst",
+        &vectors::oracle_text("PIETTO_MGRAPH_DIAG", "mgraph_diag.jsonl.zst"),
+    );
 }
 
 #[test]
-#[ignore = "needs PIETTO_MSFP, the full dump"]
 fn module_semantic_facts_dump() {
-    let path = std::env::var("PIETTO_MSFP").expect("PIETTO_MSFP: the full dump");
-    check_file(std::path::Path::new(&path));
+    check_text(
+        "msfp.jsonl.zst",
+        &vectors::oracle_text("PIETTO_MSFP", "msfp.jsonl.zst"),
+    );
 }
 
 // The module semantic fact set, as `tools/pcore2/dump_msfp.py` writes it.

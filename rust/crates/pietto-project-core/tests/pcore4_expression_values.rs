@@ -2,7 +2,9 @@
 //! `operation_values`, bounds and `_held`) against the oracle on random node tables:
 //!
 //! PIETTO_PCORE4_EXPRESSION_VALUES=<dump_expression_values.py OUT.jsonl> \
-//!   cargo test -p pietto-project-core --test pcore4_expression_values -- --ignored
+//!   cargo test -p pietto-project-core --test pcore4_expression_values
+
+use crate::vectors;
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -110,10 +112,11 @@ fn shape(node: &Value) -> Shape<usize> {
 }
 
 #[test]
-#[ignore = "needs PIETTO_PCORE4_EXPRESSION_VALUES (an oracle dump)"]
 fn expression_values_match_the_oracle() {
-    let path = std::env::var("PIETTO_PCORE4_EXPRESSION_VALUES").expect("the dump path");
-    let dump = std::fs::read_to_string(path).expect("the dump");
+    let dump = vectors::oracle_text(
+        "PIETTO_PCORE4_EXPRESSION_VALUES",
+        "expression_values.jsonl.zst",
+    );
     let (mut equal, mut total) = (0, 0);
     for line in dump.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");

@@ -31,6 +31,23 @@ use crate::py::ProjectSQLPlanOrProjectSQLPlanUnavailable;
 
 type Ref = Arc<ProjectSQLPlanRef>;
 
+/// Test-only call counts of the report stages (L5-FORGE-INDEX §4, Q2 (b)): Python's forbid tests
+/// replaced them with functions that fail if called.
+#[cfg(test)]
+pub(crate) mod calls {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static CALLS: RefCell<HashMap<&'static str, usize>> = RefCell::new(HashMap::new());
+    }
+    pub(crate) fn hit(name: &'static str) {
+        CALLS.with(|calls| *calls.borrow_mut().entry(name).or_default() += 1);
+    }
+    pub(crate) fn count(name: &str) -> usize {
+        CALLS.with(|calls| calls.borrow().get(name).copied().unwrap_or(0))
+    }
+}
+
 /// py: `_project/project_sql_plan_requirements.py:40`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProjectSQLDemandFamily {
@@ -847,6 +864,8 @@ pub fn context_index(
     ),
     Raised,
 > {
+    #[cfg(test)]
+    calls::hit("context_index");
     use crate::_project::project_sql_plan_expressions::ProjectSQLSite as Site;
     use crate::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSite as LetSite;
     use crate::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSiteEtce96421 as ProjectionSite;
@@ -1212,6 +1231,8 @@ pub fn classify(
     demand: &ProjectSQLDemand,
     kinds: &SubjectKinds,
 ) -> Result<(ProjectSQLDemandFamily, ProjectSQLDemandSubkind), Raised> {
+    #[cfg(test)]
+    calls::hit("classify");
     use ProjectSQLDemand as D;
     use ProjectSQLDemandSubkind as X;
     let key_error = || Raised::new("KeyError", "");
@@ -1302,6 +1323,8 @@ pub fn index_members(
     contexts: &IndexMap<Ref, Arc<ProjectSQLDemandScope>>,
     stages: &[Ref],
 ) -> Result<ProjectSQLRequirementIndexes, Raised> {
+    #[cfg(test)]
+    calls::hit("index_members");
     use crate::_project::project_sql_plan_aggregation::Risk;
     type Bucket = (
         ProjectSQLRequirementOriginal,
@@ -1420,6 +1443,8 @@ pub fn build_summary(
     risks: &[Arc<ProjectSQLAggregateEvidenceReport>],
     indexes: &ProjectSQLRequirementIndexes,
 ) -> ProjectSQLRequirementSummary {
+    #[cfg(test)]
+    calls::hit("build_summary");
     ProjectSQLRequirementSummary {
         demand_count: entries.len() as i64,
         families: ProjectSQLDemandFamily::ALL
@@ -1666,6 +1691,8 @@ pub fn build_project_sql_requirement_report(
     ast: &Ast,
     verification: &Arc<ProjectSQLPlanVerification>,
 ) -> Result<Arc<ProjectSQLRequirementReport>, Raised> {
+    #[cfg(test)]
+    calls::hit("build_project_sql_requirement_report");
     match _build_report(ast, verification) {
         Ok(report) => Ok(Arc::new(report)),
         Err(raised) if caught(&raised) => Err(Raised::value_error(
@@ -1851,12 +1878,40 @@ pub fn _verify_report(
     for (i, (entry, demand)) in report.entries.iter().zip(&plan.demands).enumerate() {
         let subject = demand_subject(demand);
         let scope = contexts.get(subject).ok_or_else(key_error)?;
-        // The actual carrier, read as `classify` reads it; an unadmitted kind is ENTRIES.
-        let (family, kind) = match classify(demand, &kinds) {
-            Ok(value) => value,
-            Err(raised) if raised.class == "ValueError" => return Ok(vec![Issue::Entries]),
-            Err(raised) => return Err(raised),
+        // Independently read the actual carrier, never the builder classifier (py line 816);
+        // an unadmitted kind is ENTRIES.
+        let family = demand_family(demand);
+        let kind = {
+            use ProjectSQLDemand as D;
+            use ProjectSQLDemandSubkind as X;
+            match demand {
+                D::ProjectSQLExpressionDemand(d) => X::ProjectSQLExpressionRole(d.site.role()),
+                D::ProjectSQLFilterDemand(d) => {
+                    X::ProjectSQLExpressionRole(filter_site_role(&d.site))
+                }
+                D::ProjectSQLStageValueDemand(d) => kinds
+                    .stage_ports
+                    .get(&d.subject)
+                    .ok_or_else(key_error)?
+                    .clone(),
+                D::ProjectSQLScopeDemand(d) => {
+                    kinds.blocks.get(&d.subject).ok_or_else(key_error)?.clone()
+                }
+                D::ProjectSQLLiteralDemand(d) => X::ProjectSQLLiteralTag(d.r#use.slot.tag),
+                D::ProjectSQLSourceRealizationDemand(_)
+                | D::ProjectSQLExportRepresentationDemand(_) => X::None,
+                D::ProjectSQLJoinDemand(d) => X::ProjectSQLJoinDemandKind(d.kind),
+                D::ProjectSQLAggregateDemand(d) => X::ProjectSQLAggregateDemandKind(d.kind),
+                D::ProjectSQLWindowDemand(d) => X::ProjectSQLWindowDemandKind(d.kind),
+                D::ProjectSQLResultDemand(d) => X::ProjectSQLResultDemandKind(d.kind),
+                D::ProjectSQLSetDemand(d) => X::ProjectSQLSetDemandKind(d.kind),
+                D::ProjectSQLValuesDemand(d) => X::ProjectSQLValuesDemandKind(d.kind),
+                D::ProjectSQLCollectionDemand(d) => X::ProjectSQLCollectionDemandKind(d.kind),
+            }
         };
+        if !SUBKINDS[&family].contains(&kind) {
+            return Ok(vec![Issue::Entries]);
+        }
         if entry.position != i as i64
             || !Arc::ptr_eq(&entry.r#ref, demand_ref(demand))
             || entry.demand != *demand
@@ -2041,6 +2096,8 @@ pub fn verify_project_sql_requirement_report(
     report: &Arc<ProjectSQLRequirementReport>,
     source_verification: &Arc<ProjectSQLPlanVerification>,
 ) -> Result<Arc<ProjectSQLRequirementVerification>, Raised> {
+    #[cfg(test)]
+    calls::hit("verify_project_sql_requirement_report");
     let issues = match _verify_report(ast, report, source_verification) {
         Ok(issues) => issues,
         Err(raised) if caught(&raised) => vec![ProjectSQLRequirementIssue::Structure],
@@ -2888,26 +2945,54 @@ fn compiled_index_matches<K: std::hash::Hash + Eq + Clone>(
         .all(|key| _same(&index[key], buckets.get(key).map_or(&[][..], Vec::as_slice)))
 }
 
+/// A refusal of `_verify_compiled_requirement_report`: a record read's or the plan check's own
+/// error, or its `ValueError("COMPILED_REQUIREMENT_…")` (the message kept for direct callers;
+/// `verify_compiled_requirement_report` records the class only, as every compiled caller does).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequirementRefusal {
+    Schema(pietto_project_base::_project::project_compiled_schema::SchemaError),
+    Value(&'static str),
+}
+
+impl From<pietto_project_base::_project::project_compiled_schema::SchemaError>
+    for RequirementRefusal
+{
+    fn from(error: pietto_project_base::_project::project_compiled_schema::SchemaError) -> Self {
+        Self::Schema(error)
+    }
+}
+
+impl From<RequirementRefusal>
+    for pietto_project_base::_project::project_compiled_schema::SchemaError
+{
+    fn from(refusal: RequirementRefusal) -> Self {
+        match refusal {
+            RequirementRefusal::Schema(error) => error,
+            RequirementRefusal::Value(_) => Self::Python("ValueError"),
+        }
+    }
+}
+
 /// py: `_project/project_sql_plan_requirements.py:1428`
 ///
 /// # Errors
-/// `ValueError` (`COMPILED_REQUIREMENT_…` in Python) for a report that is not the plan's current
-/// one; the plan check's and the record reads' own.
+/// `RequirementRefusal::Value("COMPILED_REQUIREMENT_…")` for a report that is not the plan's
+/// current one; the plan check's and the record reads' own.
 pub fn _verify_compiled_requirement_report(
     port: &dyn pietto_project_core::ports::CompletionPort,
     report: &Arc<CompiledRequirementReport>,
     verification: &Arc<crate::_project::project_sql_plan_verification::CompiledSQLPlanVerification>,
-) -> CompiledResult<()> {
+) -> Result<(), RequirementRefusal> {
     use crate::_project::project_sql_plan::{ProjectSQLOriginProvenance, ProjectSQLOriginRole};
     use pietto_project_base::_project::project_compiled_schema::{Address, SchemaError, Value};
     use pietto_project_core::_project::project_single_match::ProjectSingleMatchState;
     let plan = _require_compiled_plan(port, verification)?;
     if !Arc::ptr_eq(&report.verification, verification) || !Arc::ptr_eq(&report.plan, plan) {
-        return compiled_value_error(); // COMPILED_REQUIREMENT_ROOT
+        return Err(RequirementRefusal::Value("COMPILED_REQUIREMENT_ROOT"));
     }
     let expected = compiled_requirement_facts(plan)?;
     if report.entries.len() != expected.len() {
-        return compiled_value_error(); // COMPILED_REQUIREMENT_INVENTORY
+        return Err(RequirementRefusal::Value("COMPILED_REQUIREMENT_INVENTORY"));
     }
     let records = &plan.ir.completed.root.records;
     let semantic = &plan.semantic_references;
@@ -2957,7 +3042,7 @@ pub fn _verify_compiled_requirement_report(
             && _same(&entry.origin.antecedents, &inputs.antecedents)
             && inputs.evidence.same(&entry.origin.evidence);
         if !ok {
-            return compiled_value_error(); // COMPILED_REQUIREMENT_ENTRY
+            return Err(RequirementRefusal::Value("COMPILED_REQUIREMENT_ENTRY"));
         }
     }
     let mut expected_links = Vec::new();
@@ -2967,7 +3052,7 @@ pub fn _verify_compiled_requirement_report(
         }
     }
     if report.links.len() != expected_links.len() {
-        return compiled_value_error(); // COMPILED_REQUIREMENT_LINKS
+        return Err(RequirementRefusal::Value("COMPILED_REQUIREMENT_LINKS"));
     }
     for (i, (link, (kind, source, target))) in report.links.iter().zip(&expected_links).enumerate()
     {
@@ -2976,7 +3061,7 @@ pub fn _verify_compiled_requirement_report(
             || !Arc::ptr_eq(&link.source, source)
             || !Arc::ptr_eq(&link.target, target)
         {
-            return compiled_value_error(); // COMPILED_REQUIREMENT_LINKS
+            return Err(RequirementRefusal::Value("COMPILED_REQUIREMENT_LINKS"));
         }
     }
     let entries = &report.entries;
@@ -3016,7 +3101,7 @@ pub fn _verify_compiled_requirement_report(
         |e| e.scope.input_uses.clone(),
     );
     if !indices_hold {
-        return compiled_value_error(); // COMPILED_REQUIREMENT_INDEX
+        return Err(RequirementRefusal::Value("COMPILED_REQUIREMENT_INDEX"));
     }
     let proved: Vec<_> = plan
         .single_matches
@@ -3031,7 +3116,7 @@ pub fn _verify_compiled_requirement_report(
         .cloned()
         .collect();
     if !_same(&report.proved, &proved) || !_same(&report.enforcement_required, &required) {
-        return compiled_value_error(); // COMPILED_REQUIREMENT_SUMMARY
+        return Err(RequirementRefusal::Value("COMPILED_REQUIREMENT_SUMMARY"));
     }
     Ok(())
 }
@@ -3047,12 +3132,16 @@ pub fn verify_compiled_requirement_report(
     report: &Arc<CompiledRequirementReport>,
     verification: &Arc<crate::_project::project_sql_plan_verification::CompiledSQLPlanVerification>,
 ) -> CompiledResult<Arc<CompiledRequirementReport>> {
+    use pietto_project_base::_project::project_compiled_schema::SchemaError;
     use pietto_project_base::_project::project_verification_scope::{Subject, once};
     let subjects: [Subject; 2] = [report.clone(), verification.clone()];
     once(
         "project_sql_plan_requirements._verify_compiled_requirement_report",
         &subjects,
-        || _verify_compiled_requirement_report(port, report, verification),
+        || {
+            _verify_compiled_requirement_report(port, report, verification)
+                .map_err(SchemaError::from)
+        },
     )?;
     Ok(report.clone())
 }

@@ -1,0 +1,13 @@
+shape Row:
+    id: Int
+
+source lhs: Row = postgres.table("t")
+
+query result:
+    let top:
+        from top
+        select:
+            id
+    from lhs
+    select:
+        a = id

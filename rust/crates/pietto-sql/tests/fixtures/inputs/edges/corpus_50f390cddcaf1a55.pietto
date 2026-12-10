@@ -1,0 +1,58 @@
+enum Status:
+    active
+    done
+shape S:
+    n: Int | None
+    b: Bool | None
+    t: Text | None
+    st: Status | None
+source src: S = postgres.table("app.src")
+query plus:
+    from src
+    select:
+        x = coalesce(None, None) + 1
+query sign:
+    from src
+    select:
+        x = -nullif(None, None)
+query both:
+    from src
+    select:
+        x = (None if b else None) and b
+query equal:
+    from src
+    select:
+        x = coalesce(None, None) == 1
+query listed:
+    from src
+    select:
+        x = n in (coalesce(None, None), 1)
+query nested:
+    from src
+    select:
+        x = coalesce(None if b else None, n)
+query branch:
+    from src
+    select:
+        x = coalesce(None, None) if b else 1
+query test:
+    from src
+    select:
+        x = 1 if coalesce(None, None) else 2
+query kept:
+    from src
+    where nullif(None, None)
+    select:
+        n
+query part:
+    from src
+    select:
+        x = year(None if b else None)
+query fine:
+    from src
+    select:
+        x = coalesce(None, None) == t
+        y = coalesce(None if b else None, t)
+        z = st == coalesce(None, None)
+        w = len(nullif(None, None))
+        v = coalesce(coalesce(None, None), None)

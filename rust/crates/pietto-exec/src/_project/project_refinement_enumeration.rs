@@ -4,9 +4,11 @@
 //! syntax-checked cursor is not checkpoint authority. Every enumerator starts at zero, owns its
 //! pending page, and advances only after a checked normal terminal.
 //!
-//! An enumeration's query, admissions, limits, clock and guard run are immutable `Arc`s, its
-//! pages are immutable and its progress is private, so Python's snapshot checks against
-//! attribute mutation (`REFINEMENT_PROGRESS_CHANGED`, `REFINEMENT_ATTEMPT_CHANGED`, the state
+//! An enumeration's query, admissions, limits, clock and guard run are public fields an owner can
+//! reassign, so `verify` checks them against the values `new` accepted (Python's `_roots` and
+//! `_owned_guards`: `REFINEMENT_ATTEMPT_CHANGED`, `GUARD_REFINEMENT_OWNER`); what they hold is
+//! immutable (`Arc`s), its pages are immutable and its progress is private, so Python's other
+//! snapshot checks against attribute mutation (`REFINEMENT_PROGRESS_CHANGED`, the state
 //! halves of `REFINEMENT_PAGE_IDENTITY` and `REFINEMENT_CHECKED_PAGE_IDENTITY`, the
 //! `_progress_snapshot`, `_page_state` and `_result_state` tuples) have nothing left to catch: a
 //! page is the pending `Arc` or it is refused. Python reads `guards.context.owner` and
@@ -515,6 +517,14 @@ pub struct Enumeration {
     pub guards: Option<Arc<GuardRun>>,
     pub clock: Option<String>,
     id: u64,
+    /// Python's `_roots` and `_owned_guards`: the public fields as `new` accepted them.
+    _roots: (
+        Arc<RefinedQuery>,
+        Arc<SourceAdmissions>,
+        Arc<ExecutionLimits>,
+        Option<String>,
+        Option<Arc<GuardRun>>,
+    ),
     _reads: Vec<Vec<String>>,
     state: Mutex<Progress>,
 }
@@ -613,6 +623,13 @@ impl Enumeration {
         // Python's `_captured`: only its refusal is left to observe.
         refinement_state(&query)?;
         Ok(Self {
+            _roots: (
+                query.clone(),
+                admissions.clone(),
+                limits.clone(),
+                clock.clone(),
+                _guards.clone(),
+            ),
             query,
             admissions,
             limits,
@@ -666,8 +683,22 @@ impl Enumeration {
         owner: Option<&dyn GuardOwner>,
         connection: Option<LiveConnection<'_>>,
     ) -> Result<(), Raised> {
+        let (query, admissions, limits, clock, guards) = &self._roots;
+        if !(match (&self.guards, guards) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        }) {
+            return Err(value_error("GUARD_REFINEMENT_OWNER"));
+        }
         if let Some(guards) = &self.guards {
             guards.require_fulfilled(guard_owner(owner)?, Some(&self.query))?;
+        }
+        if !(Arc::ptr_eq(query, &self.query)
+            && Arc::ptr_eq(admissions, &self.admissions)
+            && Arc::ptr_eq(limits, &self.limits)
+            && *clock == self.clock)
+        {
+            return Err(value_error("REFINEMENT_ATTEMPT_CHANGED"));
         }
         verify_refinement(&self.query)?;
         verify_execution_limits(&self.limits)?;

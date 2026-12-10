@@ -1,0 +1,510 @@
+//! `tests/test_sql_sqlite_project_emission.py` (base `c32efdd`). The projects are the ones each
+//! Python test wrote with `sqlite.write`, recorded in `tests/fixtures/forge_l5fp_emit1_sqlite.jsonl`
+//! by `stage2/prep/l5fp-emit1/dump_sqlite_projects.py`.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use pietto_ast::ast_nodes::LiteralValue;
+use pietto_emit::_project::project_sql_emission_cli::{POLICIES, emit_project, serialize_emission};
+use pietto_emit::_project::project_sqlite_emission::{
+    SQLiteArtifact, SQLiteEmission, verify_artifact,
+};
+use pietto_emit::_project::project_sqlite_sql::*;
+use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
+use pyvalue::json::{Key, Value};
+use pyvalue::json_read::{Hooks, loads};
+use pyvalue::{PyInt, PyStr};
+
+use crate::forge::{field, text};
+
+/// The recorded project of one test, written to a fresh directory, and its emission.
+fn emitted(function: &str) -> Arc<SQLiteEmission> {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/forge_l5fp_emit1_sqlite.jsonl"
+    );
+    let test = format!("tests/test_sql_sqlite_project_emission.py::{function}");
+    let data = std::fs::read_to_string(path).expect("fixture");
+    let record = (data.lines())
+        .map(|line| loads(&PyStr::from(line), &mut Hooks::default()).expect("record"))
+        .find(|record| text(field(record, "test")) == test)
+        .unwrap_or_else(|| panic!("no record {test}"));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "forge_l5fp_emit1_sqlite_{}_{}",
+        std::process::id(),
+        CALLS.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("dir");
+    let Value::Object(files) = field(&record, "files") else {
+        panic!("files")
+    };
+    for (name, body) in files {
+        let Key::Str(name) = name else { panic!("name") };
+        std::fs::write(root.join(name.as_str().expect("UTF-8")), text(body)).expect("file");
+    }
+    let policy = (POLICIES.iter())
+        .find(|(name, _)| *name == "preserve")
+        .expect("preserve")
+        .1;
+    let (outcome, _) = emit_project(
+        &PyStr::from(root.to_str().expect("UTF-8")),
+        &PyStr::from("main.pietto"),
+        "query",
+        &PyStr::from("result"),
+        "sqlite",
+        &PyStr::from("contract.json"),
+        policy,
+        false,
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let Outcome::SQLiteEmission(outcome) = outcome else {
+        panic!("a SQLite emission")
+    };
+    assert!(outcome.artifact.is_some(), "{:?}", outcome.blockers);
+    outcome
+}
+
+fn column(field: i64, input: i64) -> SQLiteExpression {
+    SQLiteExpression::SQLiteColumn(Arc::new(SQLiteColumn {
+        field,
+        subject: 0,
+        input,
+    }))
+}
+
+fn literal(value: LiteralValue) -> SQLiteExpression {
+    SQLiteExpression::SQLiteLiteral(Arc::new(SQLiteLiteral { value, subject: 0 }))
+}
+
+fn int(digits: &str) -> SQLiteExpression {
+    literal(LiteralValue::Int(
+        PyInt::from_decimal(false, digits).expect("int"),
+    ))
+}
+
+fn negative(operand: SQLiteExpression) -> SQLiteExpression {
+    SQLiteExpression::SQLiteNegative(Arc::new(SQLiteNegative {
+        operand,
+        subject: 0,
+    }))
+}
+
+fn aggregate(
+    function: &str,
+    argument: Option<SQLiteExpression>,
+    collate: bool,
+) -> SQLiteExpression {
+    SQLiteExpression::SQLiteAggregate(Arc::new(SQLiteAggregate {
+        function: function.into(),
+        argument,
+        collate,
+        subject: 0,
+    }))
+}
+
+fn comparison(
+    operator: &str,
+    left: SQLiteExpression,
+    right: SQLiteExpression,
+    collate: bool,
+) -> SQLiteExpression {
+    SQLiteExpression::SQLiteComparison(Arc::new(SQLiteComparison {
+        operator: operator.into(),
+        left,
+        right,
+        collate,
+        subject: 0,
+    }))
+}
+
+fn result(value: SQLiteExpression, label: &str) -> Arc<SQLiteResult> {
+    Arc::new(SQLiteResult {
+        value,
+        label: label.into(),
+        subject: 0,
+        export: 0,
+    })
+}
+
+fn labels(ast: &SQLiteSelect) -> Vec<String> {
+    ast.results.iter().map(|r| r.label.clone()).collect()
+}
+
+fn texts(pairs: &[(i64, i64)]) -> BTreeSet<(i64, i64)> {
+    pairs.iter().copied().collect()
+}
+
+/// `dataclasses.replace(artifact, ...)`.
+fn artifact_with(
+    artifact: &SQLiteArtifact,
+    change: impl FnOnce(&mut SQLiteArtifact),
+) -> SQLiteArtifact {
+    let mut copy = SQLiteArtifact {
+        checked: artifact.checked.clone(),
+        arena: artifact.arena.clone(),
+        contract: artifact.contract.clone(),
+        policy: artifact.policy,
+        source_map: artifact.source_map.clone(),
+        assessment: artifact.assessment.clone(),
+        ast: artifact.ast.clone(),
+        subjects: artifact.subjects.clone(),
+        sql: artifact.sql.clone(),
+        tokens: artifact.tokens.clone(),
+        document: artifact.document.clone(),
+    };
+    change(&mut copy);
+    copy
+}
+
+/// `bytes.replace(old, new)` (every occurrence).
+fn replaced(data: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        if data[at..].starts_with(old) {
+            out.extend_from_slice(new);
+            at += old.len();
+        } else {
+            out.push(data[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+/// `details(document)`: each blocker's code and subject detail.
+fn details(document: &[u8]) -> Vec<(String, String)> {
+    let document = loads(
+        &PyStr::from(std::str::from_utf8(document).expect("UTF-8")),
+        &mut Hooks::default(),
+    )
+    .expect("document");
+    let Value::Array(blockers) = field(&document, "blockers") else {
+        panic!("blockers")
+    };
+    (blockers.iter())
+        .map(|b| {
+            (
+                text(field(b, "code")),
+                text(field(field(b, "subject"), "detail")),
+            )
+        })
+        .collect()
+}
+
+/// tests/test_sql_sqlite_project_emission.py::test_the_sql_ast_writes_no_comment_and_the_minimum_once
+#[test]
+fn test_the_sql_ast_writes_no_comment_and_the_minimum_once() {
+    let (column, five) = (column(0, 0), int("5"));
+    let minimum = int("9223372036854775808");
+    let values = [
+        negative(minimum.clone()),
+        negative(negative(five.clone())),
+        SQLiteExpression::SQLiteArithmetic(Arc::new(SQLiteArithmetic {
+            operator: "-".into(),
+            left: column.clone(),
+            right: negative(five.clone()),
+            subject: 0,
+        })),
+        negative(SQLiteExpression::SQLiteAbs(Arc::new(SQLiteAbs {
+            operand: column.clone(),
+            subject: 0,
+        }))),
+    ];
+    let results: Vec<_> = (values.into_iter().zip(["a", "b", "c", "d"]))
+        .map(|(value, label)| result(value, label))
+        .collect();
+    let select = SQLiteSelect {
+        table: "t".into(),
+        columns: vec!["x".into()],
+        results: results.clone(),
+        r#where: None,
+        group_by: vec![],
+        having: None,
+        order_by: vec![],
+        limit: None,
+        subject: 0,
+        source: 0,
+        joins: vec![],
+    };
+    let (rendered, _tokens) = render(&select);
+    assert_eq!(
+        rendered,
+        b"SELECT -9223372036854775808 AS `a`, -(-5) AS `b`, `s0`.`x` - (-5) AS `c`, \
+          -ABS(`s0`.`x`) AS `d` FROM `main`.`t` AS `s0`"
+    );
+    let none = BTreeSet::new();
+    let abcd: Vec<String> = ["a", "b", "c", "d"].map(String::from).into();
+    assert!(ast_rules_hold(&select, &abcd, &none, &BTreeSet::new()));
+    let a = vec!["a".to_owned()];
+    let minus = negative(column.clone());
+    for function in ["avg", "sum"] {
+        let mut total = select.clone();
+        total.results = vec![result(aggregate(function, Some(minus.clone()), false), "a")];
+        assert!(
+            ast_rules_hold(&total, &a, &none, &BTreeSet::new()),
+            "{function}"
+        );
+    }
+    let refused = [
+        minimum,
+        SQLiteExpression::SQLiteArithmetic(Arc::new(SQLiteArithmetic {
+            operator: "/".into(),
+            left: column.clone(),
+            right: five,
+            subject: 0,
+        })),
+        negative(int("9223372036854775809")),
+        aggregate("min", Some(minus.clone()), false),
+        aggregate("count", Some(minus), false),
+    ];
+    for value in refused {
+        let mut changed = select.clone();
+        changed.results = vec![Arc::new(SQLiteResult {
+            value: value.clone(),
+            ..(*results[0]).clone()
+        })];
+        assert!(
+            !ast_rules_hold(&changed, &a, &none, &BTreeSet::new()),
+            "{value:?}"
+        );
+    }
+}
+
+/// tests/test_sql_sqlite_project_emission.py::test_the_ast_rules_keep_each_window_to_its_tier
+///
+/// `replace(total, argument=SQLiteNegative(total.argument, None))` is type-enforced:
+/// `SQLiteWindow.argument: Option<Arc<SQLiteColumn>>` (a window reads a column, never arithmetic).
+#[test]
+fn test_the_ast_rules_keep_each_window_to_its_tier() {
+    let outcome = emitted("test_the_ast_rules_keep_each_window_to_its_tier");
+    let ast = &outcome.artifact.as_ref().expect("artifact").ast;
+    let labels = labels(ast);
+    let window = |label: &str| -> SQLiteWindow {
+        let values: Vec<_> = (ast.results.iter())
+            .filter(|r| r.label == label)
+            .map(|r| &r.value)
+            .collect();
+        let [SQLiteExpression::SQLiteWindow(value)] = values[..] else {
+            panic!("{label}: one window")
+        };
+        (**value).clone()
+    };
+    let holds = |label: &str, value: SQLiteExpression, change: &dyn Fn(&mut SQLiteSelect)| {
+        let mut changed = (**ast).clone();
+        changed.results = (ast.results.iter())
+            .map(|r| {
+                if r.label == label {
+                    Arc::new(SQLiteResult {
+                        value: value.clone(),
+                        ..(**r).clone()
+                    })
+                } else {
+                    r.clone()
+                }
+            })
+            .collect();
+        change(&mut changed);
+        ast_rules_hold(&changed, &labels, &texts(&[(0, 2)]), &BTreeSet::new())
+    };
+    let win = |w: SQLiteWindow| SQLiteExpression::SQLiteWindow(Arc::new(w));
+    let same = &|_: &mut SQLiteSelect| {};
+    let (rank, count, total) = (window("r"), window("k"), window("s"));
+    assert!(count.frame.is_some() && total.frame.is_some());
+    let sliding = Arc::new(SQLiteFrame {
+        unit: "rows".into(),
+        start: ("offset_preceding".into(), Some(1)),
+        ..(**total.frame.as_ref().unwrap()).clone()
+    });
+    assert!(holds("s", win(total.clone()), same));
+    let mut changed = count.clone();
+    changed.frame = Some(sliding.clone());
+    assert!(holds("k", win(changed), same));
+    let mut changed = total.clone();
+    changed.frame = Some(sliding.clone());
+    assert!(!holds("s", win(changed), same));
+    // `count()` with no key keeps the default frame (D78.16).
+    let mut whole = window("c");
+    whole.partition_by = vec![];
+    assert!(holds("c", win(whole.clone()), same));
+    let mut changed = whole;
+    changed.frame = Some(sliding);
+    assert!(!holds("c", win(changed), same));
+    // A window reads a column, never arithmetic.
+    assert!(total.argument.is_some());
+    let mut changed = rank.clone();
+    changed.frame = count.frame.clone();
+    assert!(!holds("r", win(changed), same));
+    let [partition] = &rank.partition_by[..] else {
+        panic!("one partition key")
+    };
+    let mut changed = rank.clone();
+    changed.partition_by = vec![Arc::new(SQLiteKey {
+        collate: false,
+        ..(**partition).clone()
+    })];
+    assert!(!holds("r", win(changed), same));
+    let key = Arc::new(SQLiteKey {
+        value: column(0, 0),
+        collate: false,
+        descending: None,
+        subject: 0,
+    });
+    assert!(!holds("r", win(rank.clone()), &|s| s.group_by = vec![key.clone()]));
+    // A window reads one source, never JOINed rows.
+    let on = comparison("=", column(0, 1), column(0, 0), false);
+    let join = Arc::new(SQLiteJoin {
+        kind: "INNER".into(),
+        table: ast.table.clone(),
+        columns: ast.columns.clone(),
+        on,
+        subject: 0,
+        source: 0,
+    });
+    assert!(holds("r", win(rank.clone()), &|s| s.joins = vec![]));
+    assert!(!holds("r", win(rank), &|s| s.joins = vec![join.clone()]));
+    // An aggregate rendered after every window.
+    assert!(!holds("t", aggregate("count", None, false), same));
+}
+
+/// tests/test_sql_sqlite_project_emission.py::test_the_verifier_refuses_a_changed_artifact
+#[test]
+fn test_the_verifier_refuses_a_changed_artifact() {
+    let outcome = emitted("test_the_verifier_refuses_a_changed_artifact");
+    let artifact = outcome.artifact.as_ref().expect("artifact");
+    assert!(verify_artifact(artifact));
+    let ast = &artifact.ast;
+    let changed = [
+        artifact_with(artifact, |a| a.sql = replaced(&a.sql, b"DESC", b"ASC ")),
+        artifact_with(artifact, |a| {
+            let mut ast = (*a.ast).clone();
+            ast.order_by = vec![];
+            a.ast = Arc::new(ast);
+        }),
+        artifact_with(artifact, |a| {
+            let mut ast = (*a.ast).clone();
+            ast.group_by.clear();
+            a.ast = Arc::new(ast);
+        }),
+        artifact_with(artifact, |a| a.document = replaced(&a.document, b"2", b"3")),
+    ];
+    for item in changed {
+        let item = Arc::new(item);
+        assert!(!verify_artifact(&item));
+        let swapped = Outcome::SQLiteEmission(Arc::new(SQLiteEmission {
+            status: outcome.status.clone(),
+            diagnostics: outcome.diagnostics.clone(),
+            artifact: Some(item),
+            blockers: outcome.blockers.clone(),
+            cli_errors: outcome.cli_errors.clone(),
+            family: outcome.family.clone(),
+        }));
+        assert_eq!(
+            details(&serialize_emission(&swapped)),
+            [("PIE-B1008".to_owned(), "artifact_correspondence".to_owned())]
+        );
+    }
+    // The AST's own rules keep a HAVING to GROUP BY keys and aggregates, with COLLATE BINARY at a
+    // Text comparison and a count_distinct of a Text.
+    let labels = labels(ast);
+    let holds = |having: SQLiteExpression, keep_groups: bool| {
+        let mut changed = (**ast).clone();
+        changed.having = Some(having);
+        if !keep_groups {
+            changed.group_by = vec![];
+        }
+        ast_rules_hold(&changed, &labels, &texts(&[(0, 2)]), &BTreeSet::new())
+    };
+    let (key, one) = (ast.group_by[0].value.clone(), int("1"));
+    assert!(matches!(key, SQLiteExpression::SQLiteColumn(_)));
+    let count = aggregate("count", None, false);
+    let distinct = aggregate("count_distinct", Some(key.clone()), true);
+    assert!(holds(comparison(">", distinct, one.clone(), false), true));
+    let text_literal = literal(LiteralValue::Str("a".into()));
+    let text = comparison("=", key.clone(), text_literal.clone(), true);
+    assert!(holds(text.clone(), true));
+    assert!(!holds(
+        comparison("=", key.clone(), text_literal, false),
+        true
+    ));
+    assert!(!holds(
+        SQLiteExpression::SQLiteNot(Arc::new(SQLiteNot {
+            operand: text,
+            subject: 0,
+        })),
+        true
+    ));
+    assert!(!holds(
+        SQLiteExpression::SQLiteIsNull(Arc::new(SQLiteIsNull {
+            operand: key.clone(),
+            negated: false,
+            subject: 0,
+        })),
+        true
+    ));
+    let loose = aggregate("count_distinct", Some(key), false);
+    assert!(!holds(comparison(">", loose, one.clone(), false), true));
+    assert!(!holds(
+        comparison(">", column(0, 0), one.clone(), false),
+        true
+    ));
+    assert!(!holds(comparison(">", count, one, false), false));
+}
+
+/// tests/test_sql_sqlite_project_emission.py::test_the_verifier_refuses_a_changed_join
+#[test]
+fn test_the_verifier_refuses_a_changed_join() {
+    let outcome = emitted("test_the_verifier_refuses_a_changed_join");
+    let ast = &outcome.artifact.as_ref().expect("artifact").ast;
+    let labels = labels(ast);
+    let [join] = &ast.joins[..] else {
+        panic!("one JOIN")
+    };
+    let SQLiteExpression::SQLiteLogical(on) = &join.on else {
+        panic!("a logical ON")
+    };
+    let SQLiteExpression::SQLiteComparison(equality) = &on.left else {
+        panic!("an equality")
+    };
+    let fields = texts(&[(0, 2), (1, 1)]);
+    let holds = |change: &dyn Fn(&mut SQLiteJoin)| {
+        let mut changed_join = (**join).clone();
+        change(&mut changed_join);
+        let mut changed = (**ast).clone();
+        changed.joins = vec![Arc::new(changed_join)];
+        ast_rules_hold(&changed, &labels, &fields, &BTreeSet::new())
+    };
+    assert!(holds(&|_| {}));
+    assert!(!holds(&|j| j.kind = "RIGHT".into()));
+    let less = SQLiteComparison {
+        operator: "<".into(),
+        ..(**equality).clone()
+    };
+    assert!(!holds(
+        &|j| j.on = SQLiteExpression::SQLiteComparison(Arc::new(less.clone()))
+    ));
+    let reflexive = SQLiteComparison {
+        right: equality.left.clone(),
+        ..(**equality).clone()
+    };
+    assert!(!holds(
+        &|j| j.on = SQLiteExpression::SQLiteComparison(Arc::new(reflexive.clone()))
+    ));
+    for column in [column(0, 2), column(4, 1)] {
+        let mut changed = (**ast).clone();
+        changed.results[0] = Arc::new(SQLiteResult {
+            value: column,
+            ..(*ast.results[0]).clone()
+        });
+        assert!(!ast_rules_hold(
+            &changed,
+            &labels,
+            &fields,
+            &BTreeSet::new()
+        ));
+    }
+}

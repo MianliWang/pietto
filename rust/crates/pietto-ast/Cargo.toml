@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# The oracle vectors are test data only: the sdist (maturin lists crate files with `cargo package
+# --list`) leaves them out.
+exclude = ["tests/vectors"]
+# One integration-test binary (tests/main.rs); any [[test]] below it stays its own binary.
+autotests = false
 
 [lints]
 workspace = true
@@ -12,3 +17,10 @@ workspace = true
 [dependencies]
 pietto-diag = { path = "../pietto-diag" }
 pyvalue = { path = "../pyvalue" }
+
+[dev-dependencies]
+ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

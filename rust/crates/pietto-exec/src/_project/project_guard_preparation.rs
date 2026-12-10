@@ -443,6 +443,15 @@ pub fn prepare_guarded_request(
     } else {
         // Reuse the original typed realization and renderers. No request is removed, semantic
         // root cloned, or VERIFIED outcome manufactured.
+        // Test seam (feature `forge-hooks`): `monkeypatch.setattr(module, "realize_rows", ...)`.
+        #[cfg(feature = "forge-hooks")]
+        let realize_rows = pietto_emit::_project::forge_hooks::hook::<
+            fn(
+                &Ast,
+                &Arc<PreparedEmission>,
+            ) -> pietto_emit::_project::project_sql_emission_ast::Realized,
+        >("project_guard_preparation.realize_rows")
+        .unwrap_or(realize_rows);
         let realized = realize_rows(ast, request);
         let query = match realized.query() {
             Some(query) if realized.fieldless().is_empty() => query,

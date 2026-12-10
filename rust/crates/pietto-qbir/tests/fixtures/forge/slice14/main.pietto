@@ -1,0 +1,199 @@
+shape AccountRow:
+    id: Int
+    metric: Int | None
+    account_key = unique(id)
+shape EventRow:
+    id: Int
+    account_id: Int
+    metric: Int | None
+    event_key = unique(id)
+source accounts: AccountRow = postgres.table("accounts")
+source events: EventRow = postgres.table("events")
+relationship account_events(account: AccountRow, event: EventRow):
+    account.id == event.account_id
+query plain:
+    from accounts
+    select:
+        id
+query joined:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        account_id = accounts.id
+        event_id = event.id
+query downstream:
+    from joined
+    select:
+        event_id
+query grouped:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.account_id
+    select:
+        account_id = event.account_id
+        total = sum(event.metric)
+query global:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        total = sum(event.metric)
+query qualified:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+        ranked = row_number() window(order by event.id)
+    qualify:
+        ranked <= 3
+
+query filtered:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    where event.id > 0
+    select:
+        event_id = event.id
+query satisfying:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        event.id
+    select:
+        event_id = event.id
+        total = sum(event.metric)
+    having:
+        event_id > 0 and total > 0
+query hidden_qualify:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    qualify:
+        row_number() window(order by event.id) <= 3
+query ordered_limited:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+    order by:
+        event.id desc
+    limit 1
+query computed:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+        doubled = event.metric * 2
+query key_drop:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    select:
+        metric = event.metric
+query mixed:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    where event.id > 0
+    group by:
+        event.id
+    select:
+        event_id = event.id
+        total = sum(event.metric)
+        ranked = rank() window(order by total)
+    having:
+        event_id > 0 and total > 0
+    qualify:
+        ranked <= 3
+    order by:
+        event_id desc
+        ranked
+    limit 5
+query replay_selected:
+    from accounts
+    select:
+        id
+        ranked = row_number() window(order by id)
+    qualify:
+        ranked <= 3
+query replay_full:
+    from accounts
+    where id > 0
+    select:
+        id
+        ranked = row_number() window(order by id)
+    qualify:
+        ranked <= 3
+    order by:
+        id desc
+        ranked
+    limit 2
+query rebound_one:
+    from replay_selected
+    select:
+        id
+query rebound_two:
+    from rebound_one
+    select:
+        id
+query qualified_events:
+    from events
+    select:
+        id
+        account_id
+        metric
+    qualify:
+        row_number() window(order by id) <= 3
+query stale_join:
+    from accounts
+    let event = qualified_events
+    inner join event on accounts.id == event.account_id
+    select:
+        event_id = event.id
+query downstream_stale:
+    from stale_join
+    select:
+        event_id
+shape DetailRow:
+    id: Int
+    event_id: Int
+    detail_key = unique(id)
+source details: DetailRow = postgres.table("details")
+relationship event_details(event: EventRow, detail: DetailRow):
+    event.id == detail.event_id
+query multi_join:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    let detail = details
+    left join detail on event_details(event, detail)
+    select:
+        account_id = accounts.id
+        event_id = event.id
+        detail_id = detail.id
+query left_selected_hidden:
+    from accounts
+    let event = events
+    left join event on account_events(accounts, event)
+    select:
+        event_id = event.id
+        ranked = row_number() window(order by event.id)
+    qualify:
+        ranked <= 3 and row_number() window(order by event.id) <= 3
+query semantic_bad:
+    from missing
+    select:
+        id
+query semantic_bad_downstream:
+    from semantic_bad
+    select:
+        id

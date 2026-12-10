@@ -1,0 +1,53 @@
+shape Item:
+    id: Int
+    qty: Int
+    price: Float
+    amount: Decimal(10, 2)
+    label: Text
+    flag: Bool
+    born: Date
+    stamp: Timestamp
+    item_key = unique(id)
+source items: Item = mysql.table("items")
+query exprs:
+    from items
+    select:
+        a = (qty + 1) is None
+        b = Float(qty + 1)
+        c = Text(qty + 1)
+        d = same_value(qty + 1, qty * 2)
+        e = round(amount, -2)
+        f = round(amount + amount, 2)
+        g = round(amount)
+        h = lpad(label, 5, "x")
+        i = date_trunc("month", born)
+        j = date_trunc("month", add_months(born, 1))
+query windows:
+    from items
+    select:
+        id
+        a = nth_value(qty, 2) from first respect nulls window(order by id)
+        b = sum(qty) window(order by id rows between 0 preceding and current row)
+        d = sum(price + 1.5) window(order by id)
+        e = avg(price * 2.0) window(order by id)
+        f = count(lower(label)) window(order by id)
+        g = count(len(label)) window(order by id)
+        h = count(-qty) window(order by id)
+        i = count(qty + qty) window(order by id)
+query int_windows:
+    from items
+    select:
+        a = sum(qty * 2) window(order by id)
+        b = sum(-qty) window(order by id)
+        c = sum(qty + 1.5) window(order by id)
+query groups:
+    from items
+    group by flag
+    select:
+        flag
+        a = sum(1 for o in group if o.qty + 1 > 2)
+        b = count_distinct(lower(label))
+        c = count_distinct(trim(label))
+        d = count_distinct(label)
+        e = count_distinct(qty, label)
+        f = any(o.qty + 1 > 2 for o in group)

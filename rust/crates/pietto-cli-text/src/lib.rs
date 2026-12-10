@@ -8,3 +8,6 @@ pub mod _output_file;
 pub mod _plain_argparse;
 pub mod _terminal_text;
 pub mod cli_json;
+// Test seam: dev-dependencies only (L5 forge ports).
+#[cfg(feature = "forge-hooks")]
+pub mod forge_hooks;

@@ -1,0 +1,8 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+table shared:
+    from rows
+    select:
+        id
+export table shared

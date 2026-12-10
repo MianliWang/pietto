@@ -123,6 +123,28 @@ pub struct CapabilityPureOutcome {
     pub field_position: Option<usize>,
 }
 
+impl CapabilityPureOutcome {
+    /// py: `capability_pure_boundary.py`, `CapabilityPureOutcome.__post_init__` (the type checks are type-enforced).
+    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
+        let fail = |message: &str| {
+            Err(pyvalue::PyError { kind: pyvalue::PyErrorKind::ValueError, message: message.to_owned() })
+        };
+        if self.status == CapabilityPureStatus::Ok {
+            if self.canonical_bytes.is_none() {
+                return fail("Accepted capability outcomes require canonical bytes");
+            }
+            if self.record_position.is_some() || self.field_position.is_some() {
+                return fail("Accepted capability outcomes carry no coordinates");
+            }
+        } else if self.canonical_bytes.is_some() {
+            return fail("Rejected capability outcomes carry no canonical bytes");
+        } else if self.field_position.is_some() && self.record_position.is_none() {
+            return fail("A field coordinate requires a record coordinate");
+        }
+        Ok(())
+    }
+}
+
 pub const CAPABILITY_PURE_ABSENT: CapabilityPureValue =
     CapabilityPureValue { tag: CapabilityPureTag::Absent, text: None, integer: None, boolean: None };
 

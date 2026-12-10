@@ -1,0 +1,15 @@
+shape Row:
+    id: Decimal(10, 2) | None
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+table visible:
+    from lhs
+    select distinct:
+        id
+    order by:
+        id
+    limit 2
+table combined:
+    union all visible, rhs, visible
+query result:
+    except distinct combined, visible

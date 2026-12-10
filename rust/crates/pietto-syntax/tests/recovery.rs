@@ -2,7 +2,8 @@
 //! diagnostics the oracle printed (Pietto 191f0eed, CPython 3.13.13) for minimal
 //! sources taken from the line-mutant fuzz sets.
 
-use pietto_syntax::parser_api::parse_source;
+use pietto_syntax::parser::{P, ST_RESTARTS, ST_STEPS, parse_h1};
+use pietto_syntax::parser_api::{_parse_source, Reading, parse_source};
 
 fn check(source: &str, expected: &[&str]) {
     let actual: Vec<String> = parse_source(source, None)
@@ -611,4 +612,148 @@ fn return_names_a_call() {
             r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="This spelling is not accepted by the modern syntax. Add 'return' before the body expression.", location=SourceLocation(path=None, line=3, column=5, end_line=None, end_column=None), suggestion="Add 'return' before the body expression.")"#,
         ],
     );
+}
+
+// ---- work on long and nested inputs (fuzzdiff F2) -----------------------------------
+// The work is counted in tokens matched (speculation and every pass included), not timed.
+
+const EARLIER_ERROR: &str =
+    "query a:\n    from x\n    select:\n        y\n    having sum(f0) window base\n\n";
+
+fn tokens(source: &str) -> Vec<pietto_syntax::lexer::Tok> {
+    _parse_source(None, source.to_owned(), false, Reading::MODERN)
+        .ptoks
+        .expect("the source reaches the parser")
+}
+
+/// The fast pass's work and, when it fails, the recovering pass's and its restarts.
+fn work(source: &str) -> (u32, Option<(u32, u32)>) {
+    let t = tokens(source);
+    let mut p = P::new(&t);
+    let ok = p.script().is_ok();
+    let fast = p.stats[ST_STEPS];
+    let h1 = (!ok).then(|| {
+        let stats = parse_h1(&t).2;
+        (stats[ST_STEPS], stats[ST_RESTARTS])
+    });
+    (fast, h1)
+}
+
+fn nest(form: &str, depth: usize) -> String {
+    (0..depth).fold("f0".to_owned(), |e, _| form.replace('E', &e))
+}
+
+fn qualify(e: &str) -> String {
+    format!("query b:\n    from x\n    select:\n        y\n    qualify {e}\n")
+}
+
+fn select(e: &str) -> String {
+    format!("query b:\n    from x\n    select:\n        v = {e}\n")
+}
+
+/// Doubling the input multiplies the work by at most `ratio`, and no pass restarts.
+fn grows(source: impl Fn(usize) -> String, n: usize, ratio: f64) {
+    let (small, big) = (work(&source(n)), work(&source(2 * n)));
+    let total = |w: (u32, Option<(u32, u32)>)| {
+        assert_eq!(w.1.map_or(0, |h| h.1), 0, "a pass restarted");
+        f64::from(w.0 + w.1.map_or(0, |h| h.0))
+    };
+    let (small, big) = (total(small), total(big));
+    assert!(big <= ratio * small, "{small} -> {big} tokens matched");
+}
+
+#[test]
+fn errors_after_an_error_on_one_line_are_linear() {
+    grows(
+        |n| format!("{}\n", vec!["table"; n + 1].join(" ")),
+        1000,
+        2.2,
+    );
+    grows(
+        |n| {
+            format!(
+                "shape Row:\n    id: Int\n    f0: {}\n",
+                vec!["Int"; n].join(" + ")
+            )
+        },
+        1000,
+        2.2,
+    );
+    grows(
+        |n| {
+            format!(
+                "table q0:\n    from t0\n    select:\n        c0 = f1 > {}1\n",
+                "not ".repeat(n)
+            )
+        },
+        1000,
+        2.2,
+    );
+}
+
+#[test]
+fn nested_decisions_are_read_once() {
+    // A decision nested in another's alternatives: at most quadratic in the depth.
+    for form in [
+        "g(E)",
+        "any(E for c in rows)",
+        "cast(E as Int)",
+        "g(1, order(E))",
+    ] {
+        grows(
+            |d| format!("{EARLIER_ERROR}{}", qualify(&nest(form, d))),
+            5,
+            4.5,
+        );
+        grows(|d| qualify(&nest(form, d)), 5, 4.5);
+        grows(|d| select(&nest(form, d)), 5, 4.5);
+    }
+}
+
+fn first(source: &str) -> (usize, String) {
+    let d = parse_source(source, None).diagnostics;
+    (d.len(), d.first().map(|d| d.repr()).unwrap_or_default())
+}
+
+fn p1000(message: &str, line: u32, column: u32) -> String {
+    format!(
+        "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"{message}\", location=SourceLocation(path=None, line={line}, column={column}, end_line=None, end_column=None), suggestion=None)"
+    )
+}
+
+#[test]
+fn long_and_nested_recovery_diagnostics() {
+    // The oracle's diagnostics (0.2.3, CPython 3.13.13) for fuzzdiff's F2 cases at 30 KB
+    // and depth 30 (12 for the any and cast nests).
+    let window = p1000("Unexpected 'window'; expected end of line.", 5, 20);
+    assert_eq!(
+        first(&format!("{}\n", vec!["table"; 5001].join(" "))),
+        (1, p1000("Unexpected 'table'; expected a name.", 1, 7))
+    );
+    assert_eq!(
+        first(&format!(
+            "shape Row:\n    id: Int\n    f0: {}\n",
+            vec!["Int"; 5000].join(" + ")
+        )),
+        (
+            1,
+            p1000(
+                "Unexpected '+'; expected 'derive', 'ensure', '@' or end of line.",
+                3,
+                13
+            )
+        )
+    );
+    let calls = qualify(&nest("g(E)", 30));
+    assert_eq!(
+        first(&format!("{EARLIER_ERROR}{calls}")),
+        (1, window.clone())
+    );
+    assert_eq!(first(&calls), (0, String::new()));
+    let any = select(&nest("any(E for c in rows)", 12));
+    assert_eq!(first(&format!("{EARLIER_ERROR}{any}")), (1, window.clone()));
+    assert_eq!(first(&any), (0, String::new()));
+    let cast = select(&nest("cast(E as Int)", 12));
+    assert_eq!(first(&format!("{EARLIER_ERROR}{cast}")), (1, window));
+    assert_eq!(first(&cast).0, 12);
 }

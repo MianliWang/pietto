@@ -48,6 +48,9 @@ pub fn load_compiled(
     check: Arc<dyn DescriptionCheck>,
     exec: &impl ExecArtifactPort,
 ) -> Result<Arc<CompiledProjectInput>, SchemaError> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller =
+        pietto_project_core::_project::forge_hooks::frame("project_compiled_loading.load_compiled");
     // The exact-type checks of Python are the Rust types.
     if expected_pin.len() != 64
         || !expected_pin

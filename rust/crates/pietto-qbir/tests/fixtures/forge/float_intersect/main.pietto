@@ -1,0 +1,12 @@
+shape Left:
+    id: Float
+shape Right:
+    other: Float | None
+source lhs: Left = postgres.table("lhs")
+source rhs: Right = postgres.table("rhs")
+table combined:
+    intersect distinct lhs, rhs
+query result:
+    from combined
+    select:
+        id

@@ -706,22 +706,47 @@ pub fn sqlite_build() -> JobResult<(String, String, Vec<String>)> {
 /// Observe the actual runtime and filesystem; labels are never accepted.
 #[cfg(unix)]
 pub fn storage_profile(path: &str) -> JobResult<StorageProfile> {
-    if !cfg!(target_os = "linux") {
+    #[cfg(feature = "forge-seam")]
+    let patch = PROFILE_PATCH.get();
+    #[cfg(not(feature = "forge-seam"))]
+    let patch: Option<&str> = None;
+    if !cfg!(target_os = "linux") || patch == Some("platform") {
         return Err(JobError::store("WORKSPACE_PROFILE_PLATFORM"));
     }
     let (version, source, options) = sqlite_build()?;
-    if !QUALIFIED_SQLITE.iter().any(|(v, s, o)| {
+    // Test seam: a dev build's bundled SQLite differs from the qualified one only in the
+    // `COMPILER=` option (the release toolchain's); the forge fixtures waive that one entry.
+    #[cfg(feature = "forge-seam")]
+    let compiler = |option: &str| {
+        crate::_project::forge_seam::DEV_COMPILER.load(std::sync::atomic::Ordering::Relaxed)
+            && option.starts_with("COMPILER=")
+    };
+    #[cfg(not(feature = "forge-seam"))]
+    let compiler = |_: &str| false;
+    let allowlist: &[SqliteBuild] = if patch == Some("engine") {
+        &[]
+    } else {
+        QUALIFIED_SQLITE
+    };
+    // The `build` patch adds one option to each allowlisted build.
+    let extra = usize::from(patch == Some("build"));
+    if !allowlist.iter().any(|(v, s, o)| {
         *v == version
             && *s == source
-            && o.len() == options.len()
-            && o.iter().zip(&options).all(|(a, b)| a == b)
+            && o.len() + extra == options.len()
+            && (o.iter().zip(&options)).all(|(a, b)| a == b || (compiler(a) && compiler(b)))
     }) {
         return Err(JobError::store("WORKSPACE_PROFILE_SQLITE"));
     }
     let device = rustix::fs::stat(path)?.st_dev;
     let (point, filesystem, mounted, supers) = _mount(path, device)?;
     let flags: Vec<&str> = supers.split(',').collect();
-    if !QUALIFIED_FILESYSTEMS.contains(&filesystem.as_str())
+    let filesystems: &[&str] = if patch == Some("filesystem") {
+        &["xfs"]
+    } else {
+        QUALIFIED_FILESYSTEMS
+    };
+    if !filesystems.contains(&filesystem.as_str())
         || !mounted.split(',').any(|f| f == "rw")
         || !flags.contains(&"rw")
         || flags.contains(&"nobarrier")
@@ -732,6 +757,15 @@ pub fn storage_profile(path: &str) -> JobResult<StorageProfile> {
     Ok(StorageProfile::new(
         version, source, filesystem, point, supers,
     ))
+}
+
+#[cfg(feature = "forge-seam")]
+thread_local! {
+    /// Test seam (feature `forge-seam`, L5 ruling Q2(b)): the patch Python's tests apply to the
+    /// profile check, for this thread (`platform`: `sys.platform = "darwin"`; `engine`: an
+    /// empty `QUALIFIED_SQLITE`; `build`: each allowlisted build with one more option;
+    /// `filesystem`: `QUALIFIED_FILESYSTEMS = {"xfs"}`). No release build enables the feature.
+    pub static PROFILE_PATCH: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 /// py: `_project/project_job_workspace.py:614`
@@ -1107,12 +1141,163 @@ pub fn category(error: &rusqlite::Error) -> &'static str {
 
 /// py: `_project/project_job_workspace.py:733`
 pub fn commit(connection: &Connection) -> rusqlite::Result<()> {
+    #[cfg(test)]
+    if cut::at("K1_decision_uncommitted")
+        && connection.query_row("SELECT count(*) FROM tombstone", [], |r| r.get::<_, i64>(0))? > 0
+    {
+        cut::hold();
+    }
+    #[cfg(test)]
+    if cut::at("K5_inserted_before_commit") {
+        cut::hold();
+    }
+    #[cfg(test)]
+    if cut::at("K6_committed_before_reply") {
+        execute(connection, "COMMIT", [])?;
+        cut::hold();
+    }
+    #[cfg(test)]
+    if let Some(after) = COMMIT_FAULT.get() {
+        if after {
+            execute(connection, "COMMIT", [])?;
+        }
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("injected lost reply".to_owned()),
+        ));
+    }
+    #[cfg(test)]
+    match fault::at("commit", connection.path().unwrap_or(""), Some(connection)) {
+        Some(JobError::Sqlite(error)) => return Err(error),
+        Some(other) => panic!("a commit fault is an SQLite error: {other}"),
+        None => {}
+    }
     execute(connection, "COMMIT", [])
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only fault seam (L5 ruling Q2(b): Python monkeypatches `commit`): `Some(after)`
+    /// makes each commit of this thread fail as a lost reply, after (`true`) or before
+    /// (`false`) the real COMMIT.
+    pub(crate) static COMMIT_FAULT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test-only fault seam (L5 ruling Q2(b): Python patches `_configure` to raise
+    /// `sqlite3.OperationalError`): set, this thread's `_configure` fails so.
+    pub(crate) static CONFIGURE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only (L5 ruling Q2(b): Python forks a process that holds the handles): this handle as
+/// the forked child sees it, owned by another process.
+#[cfg(all(test, target_os = "linux"))]
+impl Workspace {
+    pub(crate) fn forge_pid(&mut self, pid: rustix::process::Pid) {
+        self._pid = pid;
+    }
+}
+
+/// Test-only SIGKILL cut points (L5 ruling Q2(b): Python children replace `commit`, `write` and
+/// the chunk file steps): a forge child process arms one named protocol step; reaching it
+/// announces `cut` on stdout and blocks until the parent kills the process.
+#[cfg(test)]
+pub(crate) mod cut {
+    pub(crate) static ARMED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    /// Whether `point` is the armed step.
+    pub(crate) fn at(point: &str) -> bool {
+        ARMED.lock().expect("cut").as_deref() == Some(point)
+    }
+
+    /// `barrier("cut"); hold()`.
+    pub(crate) fn hold() -> ! {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\ncut\n");
+        let _ = out.flush();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only seam (Q2(b): Python's tests patch `accounted_bytes`): this thread's accounted
+    /// bytes, when set.
+    pub(crate) static ACCOUNTED: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test-only fault seam (L5 ruling Q2(b): Python's runtime tests monkeypatch `commit`,
+/// `claim_publisher`, `cancel_job`, `_insert_admission`, `Runtime._admit` and a worker
+/// thread's start; its replay tests wrap the connection's ROLLBACK and close and replace
+/// `_reached`): a hook installed for one workspace root runs at the named step (a file below
+/// the root counts) and may fail it; it may also block, as Python's wrappers do.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::JobError;
+
+    type Hook = dyn Fn(Option<&rusqlite::Connection>) -> Option<JobError> + Send + Sync;
+    static HOOKS: Mutex<Vec<(&'static str, String, Arc<Hook>)>> = Mutex::new(Vec::new());
+
+    /// A job lock one test thread releases stays held a moment longer (`flock` belongs to the
+    /// open file description) while another thread spawns a child, which holds a copy of every
+    /// descriptor of this process until it is past `exec`, or scans `/proc/self/fd`
+    /// (`admit_database`), which takes a reference to each description it reads, so the last
+    /// close, the unlock, runs in the scanning thread. Spawns (until the child shows it runs) and scans hold this
+    /// exclusively; each lock acquisition (`locks_fd`) first waits for them.
+    #[cfg(unix)]
+    pub(crate) static HOLDERS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    /// Wait until no spawned child or scan can still hold a lock this process released.
+    #[cfg(unix)]
+    pub(crate) fn quiet() {
+        drop(HOLDERS.read().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    #[cfg(target_os = "linux")] // the forge ports' (`_project::forge_tests`)
+    pub(crate) fn install(
+        point: &'static str,
+        root: &str,
+        hook: impl Fn(Option<&rusqlite::Connection>) -> Option<JobError> + Send + Sync + 'static,
+    ) {
+        let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+        hooks.push((point, root.to_owned(), Arc::new(hook)));
+    }
+
+    /// Remove every hook of `root` (the monkeypatch undone).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear(root: &str) {
+        (HOOKS.lock().unwrap_or_else(PoisonError::into_inner)).retain(|(_, held, _)| held != root);
+    }
+
+    /// The failure the hooks of `point` give at `path`, if any (run outside the registry lock).
+    pub(crate) fn at(
+        point: &str,
+        path: &str,
+        connection: Option<&rusqlite::Connection>,
+    ) -> Option<JobError> {
+        let hooks: Vec<Arc<Hook>> = (HOOKS.lock().unwrap_or_else(PoisonError::into_inner))
+            .iter()
+            .filter(|(p, root, _)| {
+                *p == point && (path == root || path.starts_with(&format!("{root}/")))
+            })
+            .map(|(_, _, hook)| Arc::clone(hook))
+            .collect();
+        hooks.iter().find_map(|hook| hook(connection))
+    }
 }
 
 /// py: `_project/project_job_workspace.py:737`
 /// Set and read back every connection-specific setting; never trust defaults.
 pub fn _configure(connection: &Connection, budget: i64, busy: f64) -> JobResult<()> {
+    #[cfg(test)]
+    if CONFIGURE_FAULT.get() {
+        return Err(JobError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("injected".to_owned()),
+        )));
+    }
     use rusqlite::config::DbConfig;
     for (name, value) in _SAFE_CONFIG {
         let option = match *name {
@@ -1307,6 +1492,8 @@ impl Workspace {
 
     /// py: line 824
     pub fn locks_fd(&self) -> JobResult<Arc<OwnedFd>> {
+        #[cfg(test)]
+        fault::quiet();
         self.check()?;
         Ok(Arc::clone(
             held(&self._locks_fd, "workspace locks_fd")
@@ -1356,7 +1543,15 @@ impl Workspace {
         self._closed.store(true, Ordering::Relaxed);
         let taken = held(&self._connection, "workspace connection").take();
         let failure = match taken {
-            Some(connection) => connection.close_with(|c| c.close().is_err()),
+            Some(connection) => connection.close_with(|c| {
+                // Test seam (Q2(b)): Python's tests wrap the connection; its close raises after
+                // the real close.
+                #[cfg(test)]
+                let injected = fault::at("close", c.path().unwrap_or(""), Some(&c)).is_some();
+                #[cfg(not(test))]
+                let injected = false;
+                c.close().is_err() || injected
+            }),
             None => false,
         };
         drop(held(&self._locks_fd, "workspace locks_fd").take());
@@ -1382,7 +1577,7 @@ pub fn write<T>(
     let result = match body(&connection) {
         Ok(result) => result,
         Err(primary) => {
-            if execute(&connection, "ROLLBACK", []).is_err() {
+            if !rolled_back(&connection) {
                 drop(connection);
                 // shortcut: Python adds the note "rollback failed; workspace retired" to the
                 // primary exception; no Rust caller prints exception notes.
@@ -1402,6 +1597,23 @@ pub fn write<T>(
     Ok(result)
 }
 
+/// `connection.execute("ROLLBACK")` returned.
+#[cfg(unix)]
+fn rolled_back(connection: &Connection) -> bool {
+    // Test seam (Q2(b)): Python's tests wrap the connection so that ROLLBACK raises.
+    #[cfg(test)]
+    if fault::at(
+        "rollback",
+        connection.path().unwrap_or(""),
+        Some(connection),
+    )
+    .is_some()
+    {
+        return false;
+    }
+    execute(connection, "ROLLBACK", []).is_ok()
+}
+
 /// py: `_project/project_job_workspace.py:898`
 #[cfg(unix)]
 pub fn read<T>(
@@ -1417,7 +1629,7 @@ pub fn read<T>(
     let result = match body(&connection) {
         Ok(result) => result,
         Err(primary) => {
-            if execute(&connection, "ROLLBACK", []).is_err() {
+            if !rolled_back(&connection) {
                 drop(connection);
                 workspace.retire();
             }
@@ -1491,6 +1703,10 @@ pub fn list_names(fd: BorrowedFd<'_>) -> JobResult<Vec<String>> {
 /// Database, WAL, SHM, envelope and lock files; not every transient allocation.
 #[cfg(unix)]
 pub fn accounted_bytes(workspace: &Workspace) -> JobResult<i64> {
+    #[cfg(test)]
+    if let Some(accounted) = ACCOUNTED.get() {
+        return Ok(accounted);
+    }
     let mut total = metadata_bytes(workspace)?;
     {
         let locks = workspace.locks_fd()?;
@@ -1550,13 +1766,20 @@ pub fn join(a: &str, b: &str) -> String {
     }
 }
 
+/// `in_process::admit` of a job database; under test its `/proc/self/fd` scan holds
+/// `fault::HOLDERS`.
+pub(crate) fn admit_database(path: &str) -> Result<in_process::Held, in_process::Shared> {
+    #[cfg(all(test, unix))]
+    let _scanning = (fault::HOLDERS.write()).unwrap_or_else(std::sync::PoisonError::into_inner);
+    in_process::admit(std::path::Path::new(path))
+}
+
 /// py: `_project/project_job_workspace.py:977`
 /// Admitted first (lead ruling R-W9-39): not while another SQLite copy of this process may hold it.
 pub fn _connect(root: &str, budget: i64, busy: f64) -> JobResult<Admitted<Connection>> {
     let _ = budget;
     let path = join(root, DATABASE);
-    let held = in_process::admit(std::path::Path::new(&path))
-        .map_err(|_| JobError::store("WORKSPACE_IN_PROCESS"))?;
+    let held = admit_database(&path).map_err(|_| JobError::store("WORKSPACE_IN_PROCESS"))?;
     let uri = format!("file:{}?mode=rw", quote(&path));
     let connection = Connection::open_with_flags(
         uri,
@@ -2036,4 +2259,60 @@ pub fn _close_partial(
     }
     drop(locks_fd);
     drop(root_fd);
+}
+
+#[cfg(test)]
+mod qualified_platforms {
+    /// RG-SW-15 (PL.148, SW-15): the wheel's own SQLite build qualifies only on Linux x86-64, so on
+    /// linux-aarch64 (and every other target) the job store refuses with WORKSPACE_PROFILE_SQLITE,
+    /// where `0.2.3`, over the interpreter's sqlite3, accepted a qualified ext4.
+    #[test]
+    fn only_linux_x86_64_has_a_qualified_sqlite_build() {
+        let x86_64_linux = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        assert_eq!(super::QUALIFIED_SQLITE.is_empty(), !x86_64_linux);
+        assert!(
+            super::QUALIFIED_X86_64
+                .iter()
+                .all(|(v, _, o)| *v == "3.53.1" && !o.is_empty())
+        );
+    }
+
+    /// PL.138 (8): off Linux the job store refuses the platform before it makes anything, so the
+    /// forge ports, which need a store, are Linux's (`_project::forge_tests`, `tests/main.rs`).
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn other_platforms_refuse_the_store_before_any_file() {
+        use super::{JobError, JobResult, Number};
+        use crate::_project::project_job_sink::create_sink;
+        fn platform<T>(result: JobResult<T>) -> bool {
+            matches!(result, Err(JobError::Store(e)) if e.0 == "WORKSPACE_PROFILE_PLATFORM")
+        }
+        // Canonical: macOS's temp dir is under the `/var` symlink, and a root whose parent is not
+        // its realpath is refused (WORKSPACE_PATH) before the profile, as in 0.2.3.
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .expect("temp dir")
+            .join(format!("pietto-jobs-platform-{}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("scratch");
+        let at = |name: &str| base.join(name).to_str().expect("UTF-8").to_owned();
+        let busy = || Number::Float(5.0);
+        assert!(platform(super::storage_profile(
+            base.to_str().expect("UTF-8")
+        )));
+        assert!(platform(super::create_workspace(
+            &at("ws"),
+            super::DEFAULT_BUDGET,
+            busy(),
+            super::FORMAT
+        )));
+        assert!(platform(create_sink(
+            &at("sink"),
+            "orders.v1",
+            1,
+            60,
+            super::DEFAULT_BUDGET,
+            busy()
+        )));
+        assert_eq!(std::fs::read_dir(&base).expect("scratch").count(), 0);
+        std::fs::remove_dir_all(&base).expect("scratch");
+    }
 }

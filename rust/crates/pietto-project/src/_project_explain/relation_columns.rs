@@ -26,7 +26,7 @@ use pietto_project_core::_project::project_completed_semantics::{
 use pietto_project_core::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry as Entry;
 use pietto_project_core::_project::project_ir_properties::ProjectIRCurrentRowShape;
 use pyvalue::json::{DumpsOptions, Key, Value, dumps};
-use pyvalue::{PyErrorKind, PyStr};
+use pyvalue::{PyErrorKind, PyStr, catch_type_or_value_error};
 
 use crate::_project::check::{_parse_only, project_recursion_limit_diagnostic};
 use crate::_project::json_v2::{
@@ -152,8 +152,11 @@ pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumns
             .collect();
         _result(1, &Vec::from_iter(diagnostics), related, &[], None)
     };
+    // Python's `except (TypeError, ValueError)` also catches what a step raises as a panic.
     // Python's frame depth at `build_empty_project_semantic_result` here, as the completion's.
-    let semantic = match build_empty_project_semantic_result_at(&mut ast, &parsed, 8) {
+    let semantic = match catch_type_or_value_error(|| {
+        build_empty_project_semantic_result_at(&mut ast, &parsed, 8)
+    }) {
         Ok(semantic) => semantic,
         Err(error) if error.kind == PyErrorKind::RecursionError => {
             return recursion(&ast, &related);
@@ -167,9 +170,15 @@ pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumns
         Arc::clone(&semantic),
     )));
     // Python's frame depth at `build_project_completed_semantic_result` here: this is the 7th.
-    let completed = build_project_completed_semantic_result_at(&mut ast, &semantic, 8);
+    let completed = catch_type_or_value_error(|| {
+        build_project_completed_semantic_result_at(&mut ast, &semantic, 8)
+    });
     let (completed, ok, found) = match completed {
-        Err(_) => return recursion(&ast, &related),
+        Err(error) if error.kind == PyErrorKind::RecursionError => {
+            return recursion(&ast, &related);
+        }
+        // The completion returns only RecursionError: this is a TypeError or ValueError.
+        Err(_) => return _result(2, &parsed.diagnostics, &related, &[_unavailable()], None),
         Ok(ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed)) => {
             let (ok, found) = (completed.ok, completed.diagnostics.clone());
             (Some(completed), ok, found)

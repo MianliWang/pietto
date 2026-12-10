@@ -27,7 +27,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use crate::execution::_access::{CallerTable, DuckDBArrowInput, ExecutionLimits};
 use crate::execution::_errors::{Failure, Raised, failure, request_failure};
 use crate::execution::_query::{Template, json};
-use crate::execution::_sqlite::{CancelReply, execution_error, execution_failure};
+use crate::execution::_sqlite::{CancelReply, execution_error, execution_failure, patched};
 use crate::py::Value;
 use pietto_emit::_project::project_duckdb_contract::FAMILY;
 use pietto_emit::_project::project_duckdb_emission::{
@@ -36,9 +36,7 @@ use pietto_emit::_project::project_duckdb_emission::{
 use pietto_exec::_project::project_duckdb_result::{
     self as duckdb_result, DuckDBBatch, DuckDBBatches,
 };
-use pietto_exec::_project::project_execution::{
-    ExecutionFailure, ExecutionOutcome, pinned, pinned_modules,
-};
+use pietto_exec::_project::project_execution::{ExecutionFailure, ExecutionOutcome, pinned};
 #[cfg(feature = "duckdb")]
 use pietto_exec::_project::project_execution_reader::bind_duckdb_result;
 use pietto_plan::_project::project_sql_emission_parameters::{parameter_text, parameter_valid};
@@ -55,9 +53,6 @@ const EXECUTION_ERROR: (&str, &str) = ("pietto._project.project_execution", "Exe
 
 /// py: `execution/_duckdb.py:42`
 pub const PYARROW: (&str, &str, Option<&str>) = ("pyarrow", "26.0.1", Some("pyarrow"));
-
-/// py: `execution/_duckdb.py:43`
-pub const DRIVER: (&str, &str, Option<&str>) = ("duckdb", "2.0.1", Some("duckdb"));
 
 /// py: `execution/_duckdb.py:44`
 pub const ENGINE: &[&[&str]] = &[&["v2.0.1", "8d78114e90"]];
@@ -393,6 +388,12 @@ pub fn _copy(column: &[ArrayRef], data_type: &DataType) -> Result<ArrayRef, Box<
         }
         make_array(copy.freeze())
     };
+    // Test seam (feature `forge-hooks`): `pa.concat_arrays` as a test replaces it.
+    #[cfg(feature = "forge-hooks")]
+    let copy = pietto_emit::_project::forge_hooks::hook::<fn(&[ArrayRef]) -> ArrayRef>(
+        "_duckdb.pa.concat_arrays",
+    )
+    .map_or(copy, |concat| concat(column));
     let caller = _ranges(column);
     let overlaps = (_ranges(std::slice::from_ref(&copy)).iter())
         .any(|&(start, end)| caller.iter().any(|&(lo, hi)| lo < end && start < hi));
@@ -478,7 +479,8 @@ pub fn capture(
     sources: &[Arc<DuckDBSource>],
 ) -> Result<Result<Vec<RecordBatch>, &'static str>, Box<Raised>> {
     const SCHEMA: &str = "DUCKDB_ARROW_SCHEMA";
-    if tables.iter().any(|(_, table)| table.num_rows() > MAX_ROWS) {
+    let max_rows = patched("_duckdb.MAX_ROWS", MAX_ROWS);
+    if tables.iter().any(|(_, table)| table.num_rows() > max_rows) {
         return Ok(Err("DUCKDB_ARROW_CAPTURE_LIMIT"));
     }
     let table = |key: &str| {
@@ -520,7 +522,7 @@ pub fn capture(
     let bytes: i128 = (selected.iter())
         .map(|(_, input, index, ..)| i128::from(input.nbytes(*index)))
         .sum();
-    if bytes > i128::from(MAX_BYTES) {
+    if bytes > i128::from(patched("_duckdb.MAX_BYTES", MAX_BYTES)) {
         return Ok(Err("DUCKDB_ARROW_CAPTURE_LIMIT"));
     }
     let column = |key: &str, name: &str| {
@@ -645,23 +647,14 @@ pub fn prepare(
 #[cfg(feature = "duckdb")]
 const PACKAGE_SETTINGS: &[&str] = &["python_enable_replacements", "python_scan_all_frames"];
 
-/// py: `execution/_duckdb.py:339`: step 1's distribution check: the installed duckdb 2.0.1 owns
-/// the duckdb and `_duckdb` modules (`pinned_modules`, the shell's answer). The engine is the one
-/// this build bundles (feature `duckdb`), whose identity `_session` checks against `ENGINE`; a
-/// build without it is Python without the duckdb package.
+/// py: `execution/_duckdb.py:339`: step 1's driver check. The engine is the one this build
+/// bundles (feature `duckdb`), whose identity `_session` checks against `ENGINE`, so no duckdb
+/// distribution is checked, found or imported (ALPHA-COMPAT 5, lane l5depsdrop); a build without
+/// the feature is Python without the duckdb package.
 ///
 /// # Errors
-/// `pinned_modules`'s (EXECUTION_DRIVER_VERSION); `EXECUTION_DEPENDENCY_MISSING` without the
-/// feature.
+/// `EXECUTION_DEPENDENCY_MISSING` without the feature.
 pub fn _driver() -> Result<(), Box<Raised>> {
-    // shortcut: Python checks the owner of the loaded `_duckdb` once more after the import; the
-    // shell's required-origin check has already matched its file. Upgrade if a cell swaps it.
-    pinned_modules(
-        &[DRIVER],
-        "EXECUTION_DRIVER_VERSION",
-        &[("duckdb", DRIVER.1, "_duckdb")],
-    )
-    .map_err(|error| Box::new(Raised::from(&error)))?;
     if cfg!(feature = "duckdb") {
         Ok(())
     } else {
@@ -822,6 +815,43 @@ fn checkpoint_locked(s: &mut DuckState, state: &Shared, seconds: f64) -> Result<
     Ok(())
 }
 
+/// Test seam (feature `forge-hooks`, L5 Q2 (b)): what Python's tests do to an attempt's driver
+/// (`_recorded`: a connection that records its calls, and its hooks), reader and checkpoint.
+/// Only dev-dependencies enable the feature.
+#[cfg(feature = "forge-hooks")]
+#[derive(Default)]
+pub struct Forge {
+    /// Each connection call as Python's `calls` holds it: `["connect", ":memory:"]`,
+    /// `["register", name]`, `["interrupt"]`, `["unregister", name]`, `["close"]`.
+    pub calls: Arc<Mutex<Vec<Vec<String>>>>,
+    /// `hooks["register"]`: runs with the connection before each registration; `Err` fails it.
+    #[cfg(feature = "duckdb")]
+    pub register:
+        Mutex<Option<Box<dyn FnMut(&pietto_drivers::duckdb::Connection) -> DuckResult + Send>>>,
+    /// `hooks["statement"]`: runs before the statement, with the attempt's connection.
+    #[cfg(feature = "duckdb")]
+    pub statement:
+        Mutex<Option<Box<dyn FnMut(&DuckDBAttempt, &pietto_drivers::duckdb::Connection) + Send>>>,
+    /// `hooks["relation"]`'s reader: these batches come before the statement's own.
+    pub extra: Mutex<std::collections::VecDeque<RecordBatch>>,
+    /// A reader whose `read_next_batch` runs this first.
+    pub read: Mutex<Option<Box<dyn FnMut(&DuckDBAttempt) + Send>>>,
+    /// `owner._checkpoint` replaced by a function that runs this, then the checkpoint.
+    pub checkpoint: Mutex<Option<Box<dyn FnMut(&DuckDBAttempt) + Send>>>,
+    /// `_FailingClose` on the connection (`"close"`) or the reader (`"reader"`): it closes, then
+    /// raises `RuntimeError("close failed")`.
+    pub fail_close: Mutex<Option<&'static str>>,
+}
+#[cfg(all(feature = "forge-hooks", feature = "duckdb"))]
+type DuckResult = Result<(), pietto_drivers::duckdb::DuckError>;
+#[cfg(feature = "forge-hooks")]
+impl Forge {
+    #[cfg_attr(not(feature = "duckdb"), allow(dead_code))]
+    fn call(&self, call: &[&str]) {
+        lock(&self.calls).push(call.iter().map(|&part| part.to_owned()).collect());
+    }
+}
+
 /// py: `execution/_duckdb.py:352`: one attempt: its own `:memory:` session, opened when the
 /// handle is first entered, running the one compiled statement over the capture. Nothing is
 /// pooled, cached or reused.
@@ -837,8 +867,11 @@ pub struct DuckDBAttempt {
     pub state: Shared,
     /// The batches delivered so far, from `open`.
     pub _batches: Mutex<Option<DuckDBBatches>>,
+    /// `self._connection`: `None` before the session and once finished.
     #[cfg(feature = "duckdb")]
-    _connection: Mutex<Option<pietto_drivers::duckdb::Connection>>,
+    pub _connection: Mutex<Option<pietto_drivers::duckdb::Connection>>,
+    #[cfg(feature = "forge-hooks")]
+    pub forge: Forge,
 }
 impl std::fmt::Debug for DuckDBAttempt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -902,6 +935,8 @@ impl DuckDBAttempt {
             _batches: Mutex::new(None),
             #[cfg(feature = "duckdb")]
             _connection: Mutex::new(None),
+            #[cfg(feature = "forge-hooks")]
+            forge: Forge::default(),
         }
     }
     /// py: line 387: the schema of every batch, from the compiled result; no I/O.
@@ -926,6 +961,10 @@ impl DuckDBAttempt {
     /// # Errors
     /// `EXECUTION_CANCELED`, or `TimeoutError("EXECUTION_DEADLINE")`.
     pub fn _checkpoint(&self) -> Result<(), Box<Raised>> {
+        #[cfg(feature = "forge-hooks")]
+        if let Some(hook) = lock(&self.forge.checkpoint).as_mut() {
+            hook(self);
+        }
         checkpoint_locked(&mut lock(&self.state), &self.state, self.limits.seconds)
     }
     /// py: line 411: steps 1 (the engine's own profile) and 2, then the registration of each
@@ -936,20 +975,28 @@ impl DuckDBAttempt {
         use pietto_drivers::duckdb::Connection;
         let context = |_| execution_error("DUCKDB_SESSION_CONTEXT");
         let mut slot = lock(&self._connection);
+        #[cfg(feature = "forge-hooks")]
+        self.forge.call(&["connect", ":memory:"]);
         let connection = slot.insert(Connection::connect(":memory:").map_err(context)?);
         let interrupt = connection.interrupt_handle();
-        lock(&self.state).interrupt = Some(Arc::new(move || interrupt.interrupt()));
+        #[cfg(feature = "forge-hooks")]
+        let calls = Arc::clone(&self.forge.calls);
+        lock(&self.state).interrupt = Some(Arc::new(move || {
+            #[cfg(feature = "forge-hooks")]
+            lock(&calls).push(vec!["interrupt".to_owned()]);
+            interrupt.interrupt();
+        }));
         let profile = (connection
             .fetchall("SELECT library_version, source_id FROM pragma_version()"))
         .map_err(context)?;
         let text = |value: &str| Sql::Str(PyStr::from(value));
-        let engine: Vec<Vec<Sql>> = (ENGINE.iter())
+        let engine: Vec<Vec<Sql>> = (patched("_duckdb.ENGINE", ENGINE).iter())
             .map(|row| row.iter().map(|value| text(value)).collect())
             .collect();
         if profile != engine {
             return Err(execution_error("DUCKDB_DRIVER_PROFILE"));
         }
-        for setting in SETTINGS
+        for setting in patched("_duckdb.SETTINGS", SETTINGS)
             .iter()
             .filter(|s| !PACKAGE_SETTINGS.contains(&s[0]))
         {
@@ -968,18 +1015,23 @@ impl DuckDBAttempt {
             !PACKAGE_SETTINGS.contains(name)
                 && found(name).is_none_or(|row| row[1] != value.map_or(Sql::None, text))
         };
-        if READ_BACK.iter().any(differs) {
+        let read_back: &'static [(&str, Option<&str>)] = &READ_BACK;
+        if patched("_duckdb.READ_BACK", read_back).iter().any(differs) {
             return Err(execution_error("DUCKDB_SESSION_CONTEXT"));
         }
         let capture = lock(&self._capture).clone().unwrap_or_default();
         for (position, table) in (0_i64..).zip(capture) {
             #[cfg(test)]
             tests::seam("register", connection);
-            (connection.register(
-                &pietto_emit::_project::project_duckdb_sql::relation(position),
-                table,
-            ))
-            .map_err(context)?;
+            let name = pietto_emit::_project::project_duckdb_sql::relation(position);
+            #[cfg(feature = "forge-hooks")]
+            {
+                self.forge.call(&["register", &name]);
+                if let Some(hook) = lock(&self.forge.register).as_mut() {
+                    hook(connection).map_err(context)?;
+                }
+            }
+            (connection.register(&name, table)).map_err(context)?;
             lock(&self.state).registered += 1;
         }
         Ok(())
@@ -1045,6 +1097,10 @@ impl DuckDBAttempt {
                     let slot = lock(&self._connection);
                     let connection = slot.as_ref().ok_or_else(|| finished("sql"))?;
                     let rows = usize::try_from(self.limits.batch_rows).unwrap_or(usize::MAX);
+                    #[cfg(feature = "forge-hooks")]
+                    if let Some(hook) = lock(&self.forge.statement).as_mut() {
+                        hook(self, connection);
+                    }
                     (connection.open_reader(&self._sql, &params, rows))
                         .map_err(|e| duck_raised(&e))?;
                 }
@@ -1065,10 +1121,21 @@ impl DuckDBAttempt {
     #[cfg(feature = "duckdb")]
     pub fn _read(&self) -> Result<Option<RecordBatch>, Box<Raised>> {
         loop {
-            let batch = {
-                let slot = lock(&self._connection);
-                let connection = slot.as_ref().ok_or_else(|| finished("read_next_batch"))?;
-                connection.read_next_batch().map_err(|e| duck_raised(&e))?
+            #[cfg(feature = "forge-hooks")]
+            if let Some(hook) = lock(&self.forge.read).as_mut() {
+                hook(self);
+            }
+            #[cfg(feature = "forge-hooks")]
+            let extra = lock(&self.forge.extra).pop_front();
+            #[cfg(not(feature = "forge-hooks"))]
+            let extra = None;
+            let batch = match extra {
+                Some(batch) => Some(batch),
+                None => {
+                    let slot = lock(&self._connection);
+                    let connection = slot.as_ref().ok_or_else(|| finished("read_next_batch"))?;
+                    connection.read_next_batch().map_err(|e| duck_raised(&e))?
+                }
             };
             match batch {
                 None => {
@@ -1214,21 +1281,38 @@ impl DuckDBAttempt {
                 let failure = execution_failure(phase, &duck_raised(error).name);
                 lock(&self.state).cleanup_errors.push(failure);
             };
+            #[cfg(feature = "forge-hooks")]
+            let failing = *lock(&self.forge.fail_close);
+            #[cfg(not(feature = "forge-hooks"))]
+            let failing: Option<&str> = None;
+            let close_failed = || pietto_drivers::duckdb::DuckError {
+                class: "RuntimeError",
+                message: "close failed".to_owned(),
+            };
             if let Some(mut connection) = connection {
-                if reader && let Err(error) = connection.close_reader() {
-                    failed("reader", &error);
+                if reader {
+                    if let Err(error) = connection.close_reader() {
+                        failed("reader", &error);
+                    } else if failing == Some("reader") {
+                        failed("reader", &close_failed());
+                    }
                 }
                 for position in (0_i64..).take(registered) {
                     #[cfg(test)]
                     tests::seam("unregister", &connection);
-                    if let Err(error) = connection.unregister(
-                        &pietto_emit::_project::project_duckdb_sql::relation(position),
-                    ) {
+                    let name = pietto_emit::_project::project_duckdb_sql::relation(position);
+                    #[cfg(feature = "forge-hooks")]
+                    self.forge.call(&["unregister", &name]);
+                    if let Err(error) = connection.unregister(&name) {
                         failed("unregister", &error);
                     }
                 }
+                #[cfg(feature = "forge-hooks")]
+                self.forge.call(&["close"]);
                 if let Err(error) = connection.close() {
                     failed("close", &error);
+                } else if failing == Some("close") {
+                    failed("close", &close_failed());
                 }
             }
         }
@@ -1432,5 +1516,25 @@ mod tests {
         // `_same_k`: three non-empty catalogs, the same at every point.
         assert!(seen[0].2.iter().all(|rows| !rows.is_empty()), "K");
         assert!(seen.iter().all(|(_, _, k)| *k == seen[0].2), "K changed");
+        // Matrix v9's native engine facts (l3ddext2): the package's 1,166 function names less its
+        // three Python scans plus `pietto_capture`, and its 167 settings less its three.
+        let mut names: Vec<&Sql> = Vec::new();
+        for row in &seen[0].2[0] {
+            if !names.contains(&&row[2]) {
+                names.push(&row[2]);
+            }
+        }
+        assert_eq!(names.len(), 1164, "duckdb_functions() names");
+        assert!(names.contains(&&text("pietto_capture")), "pietto_capture");
+        assert!(
+            !names.contains(&&text("python_arrow_scan")),
+            "python_arrow_scan"
+        );
+        assert_eq!(settings.len(), 164, "duckdb_settings() rows");
+        assert_eq!(
+            found("pandas_analyze_sample"),
+            None,
+            "pandas_analyze_sample"
+        );
     }
 }

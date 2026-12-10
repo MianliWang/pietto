@@ -1,0 +1,14 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    let added = id + 1
+    where added > 0
+    select:
+        added
+        flag = True
+        floating = 1.25
+        negative_zero = -0.0
+        text = "https://example.invalid/0x/source/😀"
+        large = 123456789012345678901234567890123456789012345678901234567890

@@ -265,7 +265,7 @@ impl _PackageInspectionAuthority {
     /// result (`_diagnose_package_load_result` clones the `Arc`).
     pub fn new(plan_result: &Arc<PackageLoadPlanResult>) -> Result<Self, PyError> {
         _validate_plan_result(plan_result)?;
-        let rejection_product = Arc::new(_diagnose_package_load_result(plan_result));
+        let rejection_product = Arc::new(_diagnose_package_load_result(plan_result)?);
         let inspection = _derive_package_inspection(plan_result, &rejection_product);
         let canonical_bytes = _serialize_package_inspection(&inspection)?.into();
         Ok(Self {
@@ -278,13 +278,26 @@ impl _PackageInspectionAuthority {
 }
 
 /// py: `_project/package_inspection.py:254`: one exact private package inspection and its
-/// canonical bytes. Its `__post_init__` identity checks hold by construction: the only
-/// constructor is [`_build_package_inspection_fact_set`].
+/// canonical bytes. [`_build_package_inspection_fact_set`] satisfies `__post_init__` by
+/// construction; a hand-built fact set runs it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PackageInspectionFactSet {
     pub inspection: Arc<PackageInspection>,
     pub canonical_bytes: Arc<[u8]>,
     pub authority: Arc<_PackageInspectionAuthority>,
+}
+impl PackageInspectionFactSet {
+    /// py: line 265 (the exact-type check is the Rust type; L5, INDEX Q3)
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        require(
+            Arc::ptr_eq(&self.inspection, &self.authority.inspection),
+            "Package inspection facts require the exact derived inspection.",
+        )?;
+        require(
+            Arc::ptr_eq(&self.canonical_bytes, &self.authority.canonical_bytes),
+            "Package inspection facts require the exact derived canonical bytes.",
+        )
+    }
 }
 
 /// py: `_project/package_inspection.py:278`: derive one private inspection without reloading or

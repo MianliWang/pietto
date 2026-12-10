@@ -1,7 +1,7 @@
 //! Debugging aid: the H1 pass's failures for one source, to set beside
 //! `probes/h1/scripts/trace_antlr.py` on the oracle.
 //! `PIETTO_H1_TREE=1` also prints the recovered tree.
-//! `PIETTO_H1_SOURCE=<file> cargo test -p pietto-syntax --test h1_trace -- --ignored --nocapture`
+//! `PIETTO_H1_SOURCE=<file> cargo test -p pietto-syntax --test integration h1_trace:: -- --ignored --nocapture`
 
 use pietto_syntax::cst::Ch;
 use pietto_syntax::parser::parse_h1;

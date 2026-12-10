@@ -1,0 +1,13 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+query result:
+    from lhs
+    let r = rhs
+    left join r on lhs.id == r.id
+    group by:
+        lhs.id
+    select:
+        total = count()

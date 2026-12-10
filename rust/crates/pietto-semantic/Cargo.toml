@@ -4,9 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# The oracle vectors are test data only: the sdist (maturin lists crate files with `cargo package
+# --list`) leaves them out.
+exclude = ["tests/vectors"]
+# One integration-test binary (tests/main.rs); any [[test]] below it stays its own binary.
+autotests = false
 
 [lints]
 workspace = true
+
+[features]
+# Test-only call counters (`pietto_semantic::forge_counters`), enabled only through pietto-plan's
+# dev-dependencies for its forbid ports (lead 2026-12-07T07:56Z).
+forge-counters = []
 
 [dependencies]
 indexmap = "=2.14.2"
@@ -15,3 +25,15 @@ pietto-observe = { path = "../pietto-observe" }
 pietto-diag = { path = "../pietto-diag" }
 pyvalue = { path = "../pyvalue" }
 sha2 = { version = "=0.11.1", default-features = false }
+
+[dev-dependencies]
+flate2 = "=1.1.11"
+ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
+pietto-project = { path = "../pietto-project" }
+pietto-project-core = { path = "../pietto-project-core" }
+pietto-syntax = { path = "../pietto-syntax" }
+regex = "=1.13.1"
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

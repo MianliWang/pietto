@@ -1,0 +1,107 @@
+shape ARow:
+    id: Int
+    b_id: Int
+    a_key = unique(id)
+shape BRow:
+    id: Int
+    c_id: Int
+    b_key = unique(id)
+shape CRow:
+    id: Int
+    c_key = unique(id)
+shape DRow:
+    rid: Int
+    match_id: Int
+    d_key = unique(rid)
+source a_rows: ARow = postgres.table("a")
+source b_rows: BRow = postgres.table("b")
+source c_rows: CRow = postgres.table("c")
+source d_rows: DRow = postgres.table("d")
+relationship one_to_one(a: ARow, b: BRow):
+    a.id == b.id
+relationship b_to_c(b: BRow, c: CRow):
+    b.c_id == c.id
+relationship many(a: ARow, d: DRow):
+    a.b_id == d.match_id
+relationship self_b(child: BRow, parent: BRow):
+    child.id == parent.id
+query inner_one:
+    from a_rows
+    let b = b_rows
+    inner join b on one_to_one(a_rows, b)
+    select:
+        id
+query left_one:
+    from a_rows
+    let b = b_rows
+    left join b on one_to_one(a_rows, b)
+    select:
+        id
+query inner_many:
+    from a_rows
+    let d = d_rows
+    inner join d on many(a_rows, d)
+    select:
+        id
+query multi_left:
+    from a_rows
+    let b = b_rows
+    left join b on one_to_one(a_rows, b)
+    let c = c_rows
+    left join c on b_to_c(b, c)
+    select:
+        id
+query branching:
+    from a_rows
+    let b = b_rows
+    inner join b on one_to_one(a_rows, b)
+    let d = d_rows
+    inner join d on many(a_rows, d)
+    select:
+        id
+query self_join:
+    from b_rows
+    let parent = b_rows
+    left join parent on self_b(b_rows, parent)
+    select:
+        id
+query prior_null_inner:
+    from a_rows
+    let b = b_rows
+    left join b on one_to_one(a_rows, b)
+    let c = c_rows
+    inner join c on b_to_c(b, c)
+    select:
+        id
+query blocked_region:
+    from a_rows
+    let b = b_rows
+    inner join b on one_to_one(a_rows, b)
+    let c = c_rows
+    inner join c
+    select:
+        id
+query inner_one_explicit:
+    from a_rows
+    let b = b_rows
+    inner join b on one_to_one(a_rows, b)
+    select:
+        id = a_rows.id
+query inner_handwritten:
+    from a_rows
+    let b = b_rows
+    inner join b on a_rows.id == b.id
+    select:
+        id = a_rows.id
+query multi_full:
+    from a_rows
+    let b = b_rows
+    left join b on one_to_one(a_rows, b)
+    let c = c_rows
+    full join c on b_to_c(b, c)
+    select:
+        id = a_rows.id
+query unrelated:
+    from d_rows
+    select:
+        rid

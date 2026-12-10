@@ -9,7 +9,6 @@
 //! `verify_statement` of each kind and the refusals of program and statement mutants
 //! (`project_guard_verification.verify_program`, `verify_statement`); then the same over programs
 //! that carry a refinement of their preparation (`refined`: `refined_guard_syntax`, `_Read.refined`).
-#![recursion_limit = "1024"]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

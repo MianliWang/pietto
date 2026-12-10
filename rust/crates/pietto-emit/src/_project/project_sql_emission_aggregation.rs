@@ -613,6 +613,12 @@ pub static RANKED_DECIMAL: std::sync::LazyLock<rows::Dict> = std::sync::LazyLock
 
 /// py: `_project/project_sql_emission_aggregation.py:470`
 pub fn _binary_varchar(realization: &Realization) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) =
+        crate::_project::forge_hooks::hook::<fn(&Realization) -> bool>("grouping._binary_varchar")
+    {
+        return replaced(realization);
+    }
     let (storage, domain) = (&realization.storage, &realization.domain);
     storage
         .get("kind")
@@ -630,6 +636,12 @@ pub fn _binary_varchar(realization: &Realization) -> bool {
 
 /// py: `_project/project_sql_emission_aggregation.py:482`
 pub fn ranked_value(realization: Option<&Realization>) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<fn(Option<&Realization>) -> bool>(
+        "grouping.ranked_value",
+    ) {
+        return replaced(realization);
+    }
     let Some(realization) = realization else {
         return false;
     };
@@ -1168,6 +1180,13 @@ pub fn mysql_compiled_spread_cell(
     records: &_CompiledRecords,
     entry: &Record,
 ) -> _Compiled<Option<Address>> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&_CompiledRecords, &Record) -> _Compiled<Option<Address>>,
+    >("aggregation.mysql_compiled_spread_cell")
+    {
+        return replaced(records, entry);
+    }
     let empty = |value: &Value| matches!(value, Value::Tuple(items) if items.is_empty());
     let text =
         |value: &Value, expected: &str| matches!(value, Value::Str(item) if item == expected);
@@ -1355,6 +1374,16 @@ pub fn resolved_argument_problem(
     mysql_s03: bool,
     paired: bool,
 ) -> Problem {
+    // Test seam: Python's `lambda function, *args: None if ... else law(...)`; a replacement
+    // answers `Some(problem)` for the functions it takes and `None` for the law's own.
+    #[cfg(feature = "forge-hooks")]
+    if let Some(answer) = crate::_project::forge_hooks::hook::<fn(&str) -> Option<Problem>>(
+        "grouping.resolved_argument_problem",
+    )
+    .and_then(|replaced| replaced(function))
+    {
+        return answer;
+    }
     let mut function = function;
     if function == "count_distinct_tuple" {
         if family != "postgres" && !paired {
@@ -2453,6 +2482,24 @@ pub fn build_compiled_stage(
     Vec<crate::_project::project_sql_emission_ast::RowColumn>,
     Arc<AggregateStage>,
 )> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = pietto_project_core::_project::forge_hooks::frame(
+        "project_sql_emission_aggregation.build_compiled_stage",
+    );
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(
+            &pietto_plan::_project::project_sql_plan::CompiledSQLPlan,
+            &Record,
+            &[CompiledAggregateArgument],
+        ) -> _Compiled<(
+            Vec<crate::_project::project_sql_emission_ast::RowColumn>,
+            Arc<AggregateStage>,
+        )>,
+    >("aggregation.build_compiled_stage")
+    {
+        return replaced(plan, record, arguments);
+    }
     use crate::_project::project_sql_emission_ast::RowColumn;
     use crate::_project::project_sql_emission_results::PortObject;
     use pietto_project_base::_project::project_compiled_schema::CompiledError;
@@ -3099,6 +3146,10 @@ pub fn build_stage(
     ),
     Vec<Arc<crate::_project::project_sql_emission_contract::Blocker>>,
 > {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = pietto_project_core::_project::forge_hooks::frame(
+        "project_sql_emission_aggregation.value_column",
+    );
     let _frame = crate::frames::enter("build_stage");
     use crate::_project::project_sql_emission_ast::{RowColumn, problem};
     use crate::_project::project_sql_emission_contract::Blocker;
@@ -3539,6 +3590,25 @@ fn reference_port(expression: &plan_expressions::ProjectSQLExpression) -> Option
     }
 }
 
+/// `ranked_inputs`'s type, for its `forge-hooks` replacement.
+#[cfg(feature = "forge-hooks")]
+pub type RankedInputs = fn(
+    &Ast,
+    &ProjectSQLPlan,
+    &crate::_project::project_sql_emission_ast::Available,
+    &[Arc<ProjectSQLGroupKey>],
+    &[Arc<ProjectSQLAggregate>],
+    rows::ReferenceNode,
+) -> bool;
+
+/// `_ranked_filter`'s type, for its `forge-hooks` replacement.
+#[cfg(feature = "forge-hooks")]
+pub type RankedFilterLaw = fn(
+    &Ast,
+    &ProjectSQLPlan,
+    &dyn Fn(&Arc<Ref>) -> Option<Arc<Ref>>,
+) -> Option<(Vec<Option<Arc<Ref>>>, Vec<Option<Arc<Ref>>>)>;
+
 /// py: `_project/project_sql_emission_aggregation.py:527`
 /// Whether every input of one MySQL aggregation is of a class S13 qualified (see the Python
 /// docstring).
@@ -3551,6 +3621,12 @@ pub fn ranked_inputs(
     reference_type: rows::ReferenceNode,
 ) -> bool {
     use crate::py::StageColumnOrNestedRead as Read;
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) =
+        crate::_project::forge_hooks::hook::<RankedInputs>("grouping.ranked_inputs")
+    {
+        return replaced(ast, plan, available, keys, values, reference_type);
+    }
     if keys.len() > 1 || values.is_empty() {
         return false;
     }
@@ -3593,6 +3669,13 @@ pub fn ranked_inputs(
 /// py: `_project/project_sql_emission_aggregation.py:564`
 pub fn _non_null_int(value_type: &pietto_semantic::semantic::model::ValueType) -> bool {
     use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueTypeKind};
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&pietto_semantic::semantic::model::ValueType) -> bool,
+    >("grouping._non_null_int")
+    {
+        return replaced(value_type);
+    }
     value_type.kind == ValueTypeKind::Known
         && value_type.resolved_type.kind == TypeKind::Builtin
         && value_type.resolved_type.name == "Int"
@@ -3660,6 +3743,12 @@ pub fn _ranked_filter(
 ) -> Option<(Vec<Option<Arc<Ref>>>, Vec<Option<Arc<Ref>>>)> {
     use pietto_semantic::semantic::model::EffectiveNullability;
     use plan_expressions::ProjectSQLExpression as E;
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) =
+        crate::_project::forge_hooks::hook::<RankedFilterLaw>("grouping._ranked_filter")
+    {
+        return replaced(ast, plan, origin);
+    }
     let tests = match plan.filters.first() {
         Some(filter) => _ranked_tests(ast, plan, &filter.predicate)?,
         None => Vec::new(),
@@ -3705,6 +3794,12 @@ pub fn _ranked_filter(
 pub fn ranked_statement(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
     use pietto_plan::_project::project_sql_plan::ProjectSQLBoundaryReason;
     use pietto_plan::py::ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary;
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<fn(&Ast, &ProjectSQLPlan) -> bool>(
+        "grouping.ranked_statement",
+    ) {
+        return replaced(ast, plan);
+    }
     if rows::AS_MAIN.get()
         || plan.aggregations.len() != 1
         || plan.input_uses.len() != 1
@@ -3874,6 +3969,13 @@ pub fn mysql_spread_cell(
     };
     use pietto_plan::py::ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary;
     use pietto_project_core::_project::project_joined_aggregation::ProjectJoinedAggregationMode;
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&Ast, &ProjectSQLPlan, &Arc<ProjectSQLAggregate>, &rows::RowValue) -> bool,
+    >("grouping.mysql_spread_cell")
+    {
+        return replaced(ast, plan, aggregate, argument);
+    }
     if rows::AS_MAIN.get() {
         return false;
     }

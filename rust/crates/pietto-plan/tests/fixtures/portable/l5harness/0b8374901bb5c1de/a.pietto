@@ -1,0 +1,38 @@
+from "b.pietto" import table Public as Input
+query final:
+    from consumer
+    select:
+        id
+query consumer:
+    from Input
+    select:
+        id
+query second:
+    from Input
+    select:
+        id
+query aggregate_only:
+    from Input
+    select:
+        total = sum(amount)
+query full:
+    from Input
+    let floor = 0
+    let child = window base
+    let base = window(partition by category order by total desc)
+    where id > floor
+    group by:
+        category
+    select:
+        category
+        total = sum(amount)
+        ranking = row_number() window child
+    having:
+        total > 0
+    order by:
+        ranking
+    limit 5
+query broken:
+    from Input
+    select:
+        missing

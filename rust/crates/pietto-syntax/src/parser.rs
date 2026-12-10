@@ -13,6 +13,8 @@ use crate::follow::call_follow;
 use crate::lexer::Tok;
 use crate::sets::*;
 use crate::tokens::*;
+use std::any::Any;
+use std::collections::HashMap;
 
 pub type R = Result<(), ()>;
 
@@ -44,6 +46,11 @@ pub const ST_INLINE_FRAMES: usize = 0;
 pub const ST_NO_DELETION: usize = 1;
 pub const ST_DELETION_SKIPPED: usize = 2;
 pub const ST_RESTARTS: usize = 3;
+/// H1: how often a rule method parsed again from its start instead of the pass
+/// restarting ([`P::rule`]).
+pub const ST_RESUMES: usize = 4;
+/// Tokens matched, speculation included, over every pass: the parse's work.
+pub const ST_STEPS: usize = 5;
 
 #[derive(Clone, Debug)]
 pub struct Fail {
@@ -114,12 +121,22 @@ pub struct P<'a> {
     /// position in that rule again, as the sync before the decision does.
     pub del: Vec<(usize, u16, usize, TS)>,
     del_done: Vec<usize>,
-    pub stats: [u32; 4],
+    /// Indexes of `ins` and `del` by what they are looked up by.
+    ins_at: HashMap<(usize, u16), bool>,
+    del_at: HashMap<(usize, u16, usize), usize>,
+    /// H1: the pass where each open rule method started ([`P::rule`]).
+    resume_at: Vec<Resume>,
+    /// H1: rule methods parsed again and passes restarted left before the pass gives up.
+    budget: u32,
+    /// Each decision's speculative reads ([`P::decide`]).
+    decided: HashMap<DecisionKey, Decided>,
+    pub stats: [u32; 6],
     /// The token where the rule nesting passed [`MAX_RULE_DEPTH`]; from then on
     /// every lookahead is EOF, so the parse unwinds without going deeper.
     deep: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
 struct Mark {
     pos: usize,
     nodes: usize,
@@ -127,13 +144,89 @@ struct Mark {
     kids: usize,
 }
 
+/// H1: the pass's state where a rule method starts, but for what it has learnt.
+struct Resume {
+    mark: Mark,
+    top: u32,
+    ins: usize,
+    del: usize,
+    errors: usize,
+    del_done: usize,
+    err_mode: bool,
+    last_err_index: Option<usize>,
+    last_err_states: Vec<(u16, u16)>,
+    fail: Option<Fail>,
+    pending_ins: Option<(usize, u16)>,
+    cand: TS,
+    order_item_start: usize,
+    word_tail: bool,
+    spec_ended: Option<(usize, usize)>,
+    spec_fail: usize,
+    spec_far: usize,
+    stats: [u32; 4],
+}
+
+/// What a decision's speculative reads depend on: its call site, what its alternatives
+/// capture (`args`), the position and the parser state speculation reads.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DecisionKey {
+    line: u32,
+    column: u32,
+    args: u32,
+    pos: usize,
+    depth: usize,
+    order_item_start: usize,
+    err_mode: bool,
+    abort: bool,
+    predicting: bool,
+    word_tail: bool,
+}
+
+/// A decision's speculative reads: their result and what they leave behind.
+struct Decided {
+    value: Box<dyn Any>,
+    far: usize,
+    ended: Option<Option<(usize, usize)>>,
+    first: TS,
+    cand: TS,
+    order_item_start: usize,
+    word_tail: bool,
+}
+
+/// `spec_ended` while a decision is read: nothing set it.
+const UNSET: (usize, usize) = (usize::MAX, usize::MAX);
+
+/// The tokens an alternative consumed, each with its rule path ([`P::consumed_paths`]).
+type Paths = Vec<(u32, Vec<(u16, u32)>)>;
+
+/// `choose`'s prediction: how far each alternative reads, whether it died where its rule
+/// ended, the tokens it consumed with their rule paths (a `WORD? tail` decision), the
+/// first set, and whether the decision is `WORD? tail`.
+#[derive(Clone)]
+struct Predicted {
+    reach: Vec<usize>,
+    ended: Vec<bool>,
+    paths: Vec<Paths>,
+    first: TS,
+    word_tail: bool,
+}
+
 impl<'a> P<'a> {
     pub fn new(t: &'a [Tok]) -> P<'a> {
+        // A virtual root lets `script` attach to something.
+        let mut nodes = Vec::with_capacity(t.len());
+        nodes.push(Node {
+            rule: u16::MAX,
+            start: 0,
+            end: 0,
+            parent: NO_PARENT,
+            kids: Vec::new(),
+        });
         P {
             t,
             pos: 0,
-            nodes: Vec::with_capacity(t.len()),
-            stack: Vec::new(),
+            nodes,
+            stack: vec![0],
             spec: 0,
             spec_fail: 0,
             spec_far: 0,
@@ -155,7 +248,12 @@ impl<'a> P<'a> {
             abort: false,
             del: Vec::new(),
             del_done: Vec::new(),
-            stats: [0; 4],
+            ins_at: HashMap::new(),
+            del_at: HashMap::new(),
+            resume_at: Vec::new(),
+            budget: 0,
+            decided: HashMap::new(),
+            stats: [0; 6],
             deep: None,
         }
     }
@@ -199,7 +297,7 @@ impl<'a> P<'a> {
         if let Some((p, r)) = self.pending_ins
             && p == self.pos
         {
-            self.ins.push((p, r, false));
+            self.learn_insertion(p, r, false);
             self.pending_ins = None;
             self.abort = true;
             return true;
@@ -364,12 +462,187 @@ impl<'a> P<'a> {
     /// A rule entered by `body` (its first action), recovering in its own frame as a
     /// generated rule method does.
     fn framed(&mut self, body: fn(&mut P<'a>) -> R) -> R {
-        let d = self.stack.len();
-        let r = body(self);
-        if r.is_ok() || !self.rec {
+        self.rule(body)
+    }
+    /// A generated rule method: `body`, recovering in its own frame.
+    fn rule(&mut self, body: impl Fn(&mut P<'a>) -> R) -> R {
+        self.resuming(|p| {
+            let d = p.stack.len();
+            let r = body(p);
+            if r.is_ok() || !p.rec {
+                return r;
+            }
+            p.catch(d, r, &body)
+        })
+    }
+    /// `run`, a rule method or a loop iteration, as a place the H1 pass resumes at: a
+    /// decision learnt past its start parses it again from the pass's state there.  The
+    /// pass is deterministic up to the first position a learnt decision applies at, so this
+    /// is the state a restarted pass reaches (restarting instead made a long run of errors
+    /// quadratic).
+    fn resuming(&mut self, run: impl Fn(&mut P<'a>) -> R) -> R {
+        if !self.live() {
+            return run(self);
+        }
+        let at = self.resume_at.len();
+        let resume = self.resume_point();
+        self.resume_at.push(resume);
+        loop {
+            let r = run(self);
+            if self.abort && self.resumable(&self.resume_at[at]) {
+                self.resume(at);
+                continue;
+            }
+            self.resume_at.truncate(at);
             return r;
         }
-        self.catch(d, r, body)
+    }
+    fn resume_point(&self) -> Resume {
+        let mut stats = [0; 4];
+        stats.copy_from_slice(&self.stats[..4]);
+        Resume {
+            mark: self.mark(),
+            top: *self.stack.last().unwrap(),
+            ins: self.ins.len(),
+            del: self.del.len(),
+            errors: self.errors.len(),
+            del_done: self.del_done.len(),
+            err_mode: self.err_mode,
+            last_err_index: self.last_err_index,
+            last_err_states: self.last_err_states.clone(),
+            fail: self.fail.clone(),
+            pending_ins: self.pending_ins,
+            cand: self.cand,
+            order_item_start: self.order_item_start,
+            word_tail: self.word_tail,
+            spec_ended: self.spec_ended,
+            spec_fail: self.spec_fail,
+            spec_far: self.spec_far,
+            stats,
+        }
+    }
+    /// Every decision learnt since `r` applies past its position (no earlier one is ever
+    /// consulted again), and the frames below it stand.
+    fn resumable(&self, r: &Resume) -> bool {
+        self.deep.is_none()
+            && self.spec == 0
+            && self.budget > 0
+            && self.stack.len() >= r.mark.stack
+            && self.stack[r.mark.stack - 1] == r.top
+            && self.ins[r.ins..].iter().all(|e| e.0 > r.mark.pos)
+            && self.del[r.del..].iter().all(|e| e.0 > r.mark.pos)
+    }
+    fn resume(&mut self, at: usize) {
+        let r = &self.resume_at[at];
+        let mark = r.mark;
+        self.errors.truncate(r.errors);
+        self.del_done.truncate(r.del_done);
+        self.err_mode = r.err_mode;
+        self.last_err_index = r.last_err_index;
+        self.last_err_states.clone_from(&r.last_err_states);
+        self.fail.clone_from(&r.fail);
+        self.pending_ins = r.pending_ins;
+        self.order_item_start = r.order_item_start;
+        self.word_tail = r.word_tail;
+        self.spec_ended = r.spec_ended;
+        self.spec_fail = r.spec_fail;
+        self.spec_far = r.spec_far;
+        self.stats[..4].copy_from_slice(&r.stats);
+        let cand = r.cand;
+        self.reset(&mark);
+        self.cand = cand;
+        self.abort = false;
+        self.budget -= 1;
+        self.stats[ST_RESUMES] += 1;
+    }
+    /// A decision's speculative reads (`run`, which ends where it started), read once per
+    /// pass for its site, `args` (what its alternatives capture; `None`: not memoised),
+    /// the position and the state they depend on.  Each decision nested in the
+    /// alternatives of another was read again for each enclosing reading and the
+    /// enclosing winner's own parse: exponential in the nesting.
+    #[track_caller]
+    fn decide<T: Clone + 'static>(
+        &mut self,
+        args: Option<u32>,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let site = std::panic::Location::caller();
+        let (Some(args), None, None) = (args, self.deep, &self.fail) else {
+            return run(self);
+        };
+        let start = self.pos;
+        let key = DecisionKey {
+            line: site.line(),
+            column: site.column(),
+            args,
+            pos: start,
+            depth: self.stack.len(),
+            order_item_start: self.order_item_start,
+            err_mode: self.err_mode,
+            abort: self.abort,
+            predicting: self.predicting > 0,
+            word_tail: self.word_tail,
+        };
+        if let Some(d) = self.decided.get(&key) {
+            let value = d
+                .value
+                .downcast_ref::<T>()
+                .expect("one value type per site")
+                .clone();
+            self.spec_far = self.spec_far.max(d.far);
+            if let Some(ended) = d.ended {
+                self.spec_ended = ended;
+            }
+            let first = d.first;
+            self.cand = d.cand;
+            self.order_item_start = d.order_item_start;
+            self.word_tail = d.word_tail;
+            self.note_first(start, first);
+            return value;
+        }
+        // Read with the effects that outlive the reading isolated: what the reading raises
+        // `spec_far` to, sets `spec_ended` to and notes at its start.
+        let far = std::mem::take(&mut self.spec_far);
+        let ended = self.spec_ended.replace(UNSET);
+        self.first.push((start, TS::EMPTY));
+        let value = run(self);
+        let (_, first) = self.first.pop().unwrap();
+        debug_assert_eq!(
+            self.pos, start,
+            "a decision's reading ends where it started"
+        );
+        let raised = std::mem::replace(&mut self.spec_far, far);
+        self.spec_far = self.spec_far.max(raised);
+        let ended = if self.spec_ended == Some(UNSET) {
+            self.spec_ended = ended;
+            None
+        } else {
+            Some(self.spec_ended)
+        };
+        self.note_first(start, first);
+        if self.deep.is_none() {
+            self.decided.insert(
+                key,
+                Decided {
+                    value: Box::new(value.clone()),
+                    far: raised,
+                    ended,
+                    first,
+                    cand: self.cand,
+                    order_item_start: self.order_item_start,
+                    word_tail: self.word_tail,
+                },
+            );
+        }
+        value
+    }
+    /// Notes made at token `at` that land in the innermost prediction's first set.
+    fn note_first(&mut self, at: usize, s: TS) {
+        if let Some(f) = self.first.last_mut()
+            && f.0 == at
+        {
+            f.1.add_set(s);
+        }
     }
     /// The failure sits right after a NEWLINE that a `NEWLINE*` loop of `rule` matched:
     /// the sync there is at a loop back, which reports and resyncs without needing a
@@ -401,16 +674,28 @@ impl<'a> P<'a> {
     fn learn_deletion(&mut self, rule: u16, expected: TS) -> bool {
         let pos = self.pos;
         let kids = self.nodes[*self.stack.last().unwrap() as usize].kids.len();
-        if self
-            .del
-            .iter()
-            .any(|e| e.0 == pos && e.1 == rule && e.2 == kids)
-        {
+        if self.del_at.contains_key(&(pos, rule, kids)) {
             return false;
         }
+        self.del_at.insert((pos, rule, kids), self.del.len());
         self.del.push((pos, rule, kids, expected));
         self.abort = true;
         true
+    }
+    fn learn_insertion(&mut self, pos: usize, rule: u16, viable: bool) {
+        self.ins_at.entry((pos, rule)).or_insert(viable);
+        self.ins.push((pos, rule, viable));
+    }
+    /// `ins` and `del` as a pass starts with them.
+    fn learnt(&mut self, ins: Vec<(usize, u16, bool)>, del: Vec<(usize, u16, usize, TS)>) {
+        for &(pos, rule, viable) in &ins {
+            self.ins_at.entry((pos, rule)).or_insert(viable);
+        }
+        for (i, e) in del.iter().enumerate() {
+            self.del_at.entry((e.0, e.1, e.2)).or_insert(i);
+        }
+        self.ins = ins;
+        self.del = del;
     }
     /// The parse has reached a new position in a rule: apply a learnt deletion there.
     fn reach(&mut self) {
@@ -421,11 +706,7 @@ impl<'a> P<'a> {
             let node = &self.nodes[*self.stack.last().unwrap() as usize];
             let (top, kids) = (node.rule, node.kids.len());
             let pos = self.pos;
-            let i = match self
-                .del
-                .iter()
-                .position(|e| e.0 == pos && e.1 == top && e.2 == kids)
-            {
+            let i = match self.del_at.get(&(pos, top, kids)).copied() {
                 Some(i) if !self.del_done.contains(&i) => i,
                 _ => return,
             };
@@ -491,6 +772,7 @@ impl<'a> P<'a> {
     }
     #[inline]
     fn tok(&mut self) {
+        self.stats[ST_STEPS] = self.stats[ST_STEPS].saturating_add(1);
         let top = *self.stack.last().unwrap();
         self.nodes[top as usize].kids.push(Ch::T(self.pos as u32));
         if self.live() {
@@ -498,7 +780,7 @@ impl<'a> P<'a> {
             if let Some((p, r)) = self.pending_ins
                 && p == self.pos
             {
-                self.ins.push((p, r, true));
+                self.learn_insertion(p, r, true);
                 self.pending_ins = None;
             }
             self.end_error_condition();
@@ -544,11 +826,7 @@ impl<'a> P<'a> {
                     // singleTokenInsertion: taken on trust, proved by the next action here.
                     let rule = self.ctx_rules().0;
                     let pos = self.pos;
-                    let known = self
-                        .ins
-                        .iter()
-                        .find(|e| e.0 == pos && e.1 == rule)
-                        .map(|e| e.2);
+                    let known = self.ins_at.get(&(pos, rule)).copied();
                     if known != Some(false) {
                         if known.is_none() {
                             self.pending_ins = Some((pos, rule));
@@ -709,7 +987,7 @@ impl<'a> P<'a> {
                 && let Some((p, r)) = self.pending_ins
                 && p == start
             {
-                self.ins.push((p, r, true));
+                self.learn_insertion(p, r, true);
                 self.pending_ins = None;
             }
             if self.rec && self.pending_error() {
@@ -750,7 +1028,7 @@ impl<'a> P<'a> {
     /// `MAX - 1` at the token itself).  Rules that end with the token, having nothing
     /// that may follow it (a closing parenthesis, a unary operand), are left out: the
     /// configurations leave them at once.
-    fn consumed_paths(&self, m: &Mark, tail: usize) -> Vec<(u32, Vec<(u16, u32)>)> {
+    fn consumed_paths(&self, m: &Mark, tail: usize) -> Paths {
         let top = self.stack[m.stack - 1];
         let open = &self.stack[m.stack..];
         let mut out = Vec::new();
@@ -801,21 +1079,8 @@ impl<'a> P<'a> {
         self.no_viable(p, p, e)
     }
 
-    /// Decide among the alternatives of the current rule by parsing each speculatively.
-    fn choose(&mut self, n: usize, f: impl Fn(&mut P<'a>, usize) -> R) -> Result<usize, ()> {
-        if self.fast {
-            for k in 0..n {
-                let m = self.mark();
-                self.spec += 1;
-                let r = f(self, k);
-                self.spec -= 1;
-                if r.is_ok() {
-                    return Ok(k);
-                }
-                self.reset(&m);
-            }
-            return Err(());
-        }
+    /// `choose`'s prediction: every alternative read speculatively.
+    fn predict(&mut self, n: usize, f: &impl Fn(&mut P<'a>, usize) -> R) -> Predicted {
         let word_tail = std::mem::take(&mut self.word_tail);
         let m = self.mark();
         let start = self.pos;
@@ -851,6 +1116,40 @@ impl<'a> P<'a> {
             let failed = reach.iter().filter(|&&x| x != usize::MAX);
             self.spec_far = failed.fold(self.spec_far, |a, &x| a.max(x));
         }
+        Predicted {
+            reach,
+            ended,
+            paths,
+            first,
+            word_tail,
+        }
+    }
+    /// Decide among the alternatives of the current rule by parsing each speculatively.
+    #[track_caller]
+    fn choose(&mut self, n: usize, f: impl Fn(&mut P<'a>, usize) -> R) -> Result<usize, ()> {
+        if self.fast {
+            for k in 0..n {
+                let m = self.mark();
+                self.spec += 1;
+                let r = f(self, k);
+                self.spec -= 1;
+                if r.is_ok() {
+                    return Ok(k);
+                }
+                self.reset(&m);
+            }
+            return Err(());
+        }
+        // A closure that captures nothing decides alike wherever its site meets one state.
+        let args = (std::mem::size_of_val(&f) == 0).then_some(0);
+        let start = self.pos;
+        let Predicted {
+            reach,
+            ended,
+            paths,
+            first,
+            word_tail,
+        } = self.decide(args, |p| p.predict(n, &f));
         let best = *reach.iter().max().unwrap();
         let winners: Vec<usize> = (0..n).filter(|&k| reach[k] == best).collect();
         if best == usize::MAX || winners.len() == 1 {
@@ -873,12 +1172,7 @@ impl<'a> P<'a> {
 
     // ---- script ---------------------------------------------------------
     pub fn script(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.script_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.script_hb())
+        self.rule(move |p: &mut P<'a>| p.script_hb())
     }
     fn script_hb(&mut self) -> R {
         self.enter(RULE_script);
@@ -948,12 +1242,7 @@ impl<'a> P<'a> {
     }
 
     fn definition(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.definition_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.definition_hb())
+        self.rule(move |p: &mut P<'a>| p.definition_hb())
     }
     fn definition_hb(&mut self) -> R {
         self.enter(RULE_definition);
@@ -972,12 +1261,7 @@ impl<'a> P<'a> {
     }
 
     fn constant_definition(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.constant_definition_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.constant_definition_hb())
+        self.rule(move |p: &mut P<'a>| p.constant_definition_hb())
     }
     fn constant_definition_hb(&mut self) -> R {
         self.enter(RULE_constantDefinition);
@@ -992,12 +1276,7 @@ impl<'a> P<'a> {
     }
 
     fn block_open(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.block_open_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.block_open_hb())
+        self.rule(move |p: &mut P<'a>| p.block_open_hb())
     }
     fn block_open_hb(&mut self) -> R {
         // NEWLINE NEWLINE* INDENT
@@ -1032,11 +1311,7 @@ impl<'a> P<'a> {
         // match(INDENT) -> recoverInline: singleTokenInsertion (its report is suppressed in
         // error-recovery mode), taken on trust as `expect_in` takes one.
         let (pos, rule) = (self.pos, self.ctx_rules().0);
-        let known = self
-            .ins
-            .iter()
-            .find(|e| e.0 == pos && e.1 == rule)
-            .map(|e| e.2);
+        let known = self.ins_at.get(&(pos, rule)).copied();
         if known == Some(false) {
             return self.expect(INDENT);
         }
@@ -1048,12 +1323,7 @@ impl<'a> P<'a> {
 
     // relationshipDefinition
     fn relationship_definition(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.relationship_definition_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.relationship_definition_hb())
+        self.rule(move |p: &mut P<'a>| p.relationship_definition_hb())
     }
     fn relationship_definition_hb(&mut self) -> R {
         self.enter(RULE_relationshipDefinition);
@@ -1074,12 +1344,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn relationship_body(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.relationship_body_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.relationship_body_hb())
+        self.rule(move |p: &mut P<'a>| p.relationship_body_hb())
     }
     fn relationship_body_hb(&mut self) -> R {
         self.enter(RULE_relationshipBody);
@@ -1106,12 +1371,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn relationship_endpoint(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.relationship_endpoint_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.relationship_endpoint_hb())
+        self.rule(move |p: &mut P<'a>| p.relationship_endpoint_hb())
     }
     fn relationship_endpoint_hb(&mut self) -> R {
         self.enter(RULE_relationshipEndpoint);
@@ -1124,12 +1384,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn relationship_template(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.relationship_template_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.relationship_template_hb())
+        self.rule(move |p: &mut P<'a>| p.relationship_template_hb())
     }
     fn relationship_template_hb(&mut self) -> R {
         self.enter(RULE_relationshipTemplate);
@@ -1159,12 +1414,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn relationship_parameter(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.relationship_parameter_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.relationship_parameter_hb())
+        self.rule(move |p: &mut P<'a>| p.relationship_parameter_hb())
     }
     fn relationship_parameter_hb(&mut self) -> R {
         self.enter(RULE_relationshipParameter);
@@ -1177,12 +1427,7 @@ impl<'a> P<'a> {
 
     // ---- modules --------------------------------------------------------
     fn module_statement(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.module_statement_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.module_statement_hb())
+        self.rule(move |p: &mut P<'a>| p.module_statement_hb())
     }
     fn module_statement_hb(&mut self) -> R {
         self.enter(RULE_moduleStatement);
@@ -1195,12 +1440,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn import_statement(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.import_statement_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.import_statement_hb())
+        self.rule(move |p: &mut P<'a>| p.import_statement_hb())
     }
     fn import_statement_hb(&mut self) -> R {
         self.enter(RULE_importStatement);
@@ -1240,20 +1480,10 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn import_body(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.module_body(RULE_importBody);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.module_body(RULE_importBody))
+        self.rule(move |p: &mut P<'a>| p.module_body(RULE_importBody))
     }
     fn export_body(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.module_body(RULE_exportBody);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.module_body(RULE_exportBody))
+        self.rule(move |p: &mut P<'a>| p.module_body(RULE_exportBody))
     }
     /// importBody / exportBody: `NEWLINE* item (item | NEWLINE)*`.
     fn module_body(&mut self, rule: u16) -> R {
@@ -1280,12 +1510,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn import_target(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.import_target_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.import_target_hb())
+        self.rule(move |p: &mut P<'a>| p.import_target_hb())
     }
     fn import_target_hb(&mut self) -> R {
         self.enter(RULE_importTarget);
@@ -1294,12 +1519,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn import_item(&mut self, body: bool) -> R {
-        let d = self.stack.len();
-        let r = self.import_item_hb(body);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.import_item_hb(body))
+        self.rule(move |p: &mut P<'a>| p.import_item_hb(body))
     }
     fn import_item_hb(&mut self, body: bool) -> R {
         self.enter(RULE_importItem);
@@ -1352,12 +1572,7 @@ impl<'a> P<'a> {
         !(item.union(DECL_KINDS).union(declaration).has(self.la(4)))
     }
     fn module_declaration_kind(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.module_declaration_kind_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.module_declaration_kind_hb())
+        self.rule(move |p: &mut P<'a>| p.module_declaration_kind_hb())
     }
     fn module_declaration_kind_hb(&mut self) -> R {
         self.enter(RULE_moduleDeclarationKind);
@@ -1366,12 +1581,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn export_statement(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.export_statement_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.export_statement_hb())
+        self.rule(move |p: &mut P<'a>| p.export_statement_hb())
     }
     fn export_statement_hb(&mut self) -> R {
         self.enter(RULE_exportStatement);
@@ -1407,12 +1617,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn export_item(&mut self, body: bool) -> R {
-        let d = self.stack.len();
-        let r = self.export_item_hb(body);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.export_item_hb(body))
+        self.rule(move |p: &mut P<'a>| p.export_item_hb(body))
     }
     fn export_item_hb(&mut self, body: bool) -> R {
         self.enter(RULE_exportItem);
@@ -1427,12 +1632,7 @@ impl<'a> P<'a> {
 
     // ---- types ------------------------------------------------------------
     fn type_definition(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.type_definition_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.type_definition_hb())
+        self.rule(move |p: &mut P<'a>| p.type_definition_hb())
     }
     fn type_definition_hb(&mut self) -> R {
         self.enter(RULE_typeDefinition);
@@ -1485,12 +1685,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn type_expression(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.type_expression_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.type_expression_hb())
+        self.rule(move |p: &mut P<'a>| p.type_expression_hb())
     }
     fn type_expression_hb(&mut self) -> R {
         self.enter(RULE_typeExpression);
@@ -1519,12 +1714,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn type_arguments(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.type_arguments_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.type_arguments_hb())
+        self.rule(move |p: &mut P<'a>| p.type_arguments_hb())
     }
     fn type_arguments_hb(&mut self) -> R {
         self.enter(RULE_typeArguments);
@@ -1542,12 +1732,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn type_argument(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.type_argument_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.type_argument_hb())
+        self.rule(move |p: &mut P<'a>| p.type_argument_hb())
     }
     fn type_argument_hb(&mut self) -> R {
         self.enter(RULE_typeArgument);
@@ -1565,12 +1750,7 @@ impl<'a> P<'a> {
     }
 
     fn enum_definition(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.enum_definition_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.enum_definition_hb())
+        self.rule(move |p: &mut P<'a>| p.enum_definition_hb())
     }
     fn enum_definition_hb(&mut self) -> R {
         self.enter(RULE_enumDefinition);
@@ -1597,12 +1777,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn enum_body(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.enum_body_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.enum_body_hb())
+        self.rule(move |p: &mut P<'a>| p.enum_body_hb())
     }
     fn enum_body_hb(&mut self) -> R {
         self.enter(RULE_enumBody);
@@ -1623,12 +1798,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn enum_line(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.enum_line_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.enum_line_hb())
+        self.rule(move |p: &mut P<'a>| p.enum_line_hb())
     }
     fn enum_line_hb(&mut self) -> R {
         self.enter(RULE_enumLine);
@@ -1649,12 +1819,7 @@ impl<'a> P<'a> {
     }
 
     fn parameter_list(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.parameter_list_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.parameter_list_hb())
+        self.rule(move |p: &mut P<'a>| p.parameter_list_hb())
     }
     fn parameter_list_hb(&mut self) -> R {
         self.enter(RULE_parameterList);
@@ -1670,12 +1835,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn parameter(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.parameter_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.parameter_hb())
+        self.rule(move |p: &mut P<'a>| p.parameter_hb())
     }
     fn parameter_hb(&mut self) -> R {
         self.enter(RULE_parameter);
@@ -1686,12 +1846,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn signature(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.signature_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.signature_hb())
+        self.rule(move |p: &mut P<'a>| p.signature_hb())
     }
     fn signature_hb(&mut self) -> R {
         // identifier LPAREN parameterList? RPAREN ARROW typeExpression COLON
@@ -1707,12 +1862,7 @@ impl<'a> P<'a> {
     }
     /// constraintDefinition / deriveDefinition: one alternative with an inner block choice.
     fn body_definition(&mut self, rule: u16, body: u16) -> R {
-        let d = self.stack.len();
-        let r = self.body_definition_hb(rule, body);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.body_definition_hb(rule, body))
+        self.rule(move |p: &mut P<'a>| p.body_definition_hb(rule, body))
     }
     fn body_definition_hb(&mut self, rule: u16, body: u16) -> R {
         self.enter(rule);
@@ -1733,12 +1883,7 @@ impl<'a> P<'a> {
     /// constraintBody / deriveBody (`NEWLINE* RETURN? expression NEWLINE NEWLINE*`) and
     /// functionBody (`RETURN` required), each recovering in its own frame.
     fn body(&mut self, rule: u16) -> R {
-        let d = self.stack.len();
-        let r = self.body_hb(rule);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.body_hb(rule))
+        self.rule(move |p: &mut P<'a>| p.body_hb(rule))
     }
     fn body_hb(&mut self, rule: u16) -> R {
         self.enter(rule);
@@ -1770,12 +1915,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn function_definition(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.function_definition_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.function_definition_hb())
+        self.rule(move |p: &mut P<'a>| p.function_definition_hb())
     }
     fn function_definition_hb(&mut self) -> R {
         self.enter(RULE_functionDefinition);
@@ -1798,12 +1938,7 @@ impl<'a> P<'a> {
 
     // ---- shapes -----------------------------------------------------------
     fn shape_definition(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.shape_definition_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.shape_definition_hb())
+        self.rule(move |p: &mut P<'a>| p.shape_definition_hb())
     }
     fn shape_definition_hb(&mut self) -> R {
         self.enter(RULE_shapeDefinition);
@@ -1832,12 +1967,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn shape_item(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.shape_item_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.shape_item_hb())
+        self.rule(move |p: &mut P<'a>| p.shape_item_hb())
     }
     fn shape_item_hb(&mut self) -> R {
         self.enter(RULE_shapeItem);
@@ -1872,12 +2002,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn field_definition(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.field_definition_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.field_definition_hb())
+        self.rule(move |p: &mut P<'a>| p.field_definition_hb())
     }
     fn field_definition_hb(&mut self) -> R {
         self.enter(RULE_fieldDefinition);
@@ -1914,12 +2039,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn check_definition(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.check_definition_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.check_definition_hb())
+        self.rule(move |p: &mut P<'a>| p.check_definition_hb())
     }
     fn check_definition_hb(&mut self) -> R {
         self.enter(RULE_checkDefinition);
@@ -1941,12 +2061,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn field_names(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.field_names_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.field_names_hb())
+        self.rule(move |p: &mut P<'a>| p.field_names_hb())
     }
     fn field_names_hb(&mut self) -> R {
         self.field_name()?;
@@ -1957,14 +2072,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn unique_definition(&mut self, rule: u16, word: u16) -> R {
-        let d = self.stack.len();
-        let r = self.unique_definition_hb(rule, word);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| {
-            p.unique_definition_hb(rule, word)
-        })
+        self.rule(move |p: &mut P<'a>| p.unique_definition_hb(rule, word))
     }
     fn unique_definition_hb(&mut self, rule: u16, word: u16) -> R {
         self.enter(rule);
@@ -1990,12 +2098,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn source_definition(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.source_definition_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.source_definition_hb())
+        self.rule(move |p: &mut P<'a>| p.source_definition_hb())
     }
     fn source_definition_hb(&mut self) -> R {
         self.enter(RULE_sourceDefinition);
@@ -2014,12 +2117,7 @@ impl<'a> P<'a> {
 
     // ---- relations ----------------------------------------------------------
     fn relation_definition(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.relation_definition_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.relation_definition_hb())
+        self.rule(move |p: &mut P<'a>| p.relation_definition_hb())
     }
     fn relation_definition_hb(&mut self) -> R {
         let table = self.la(1) == TABLE;
@@ -2059,12 +2157,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn query_header(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.query_header_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.query_header_hb())
+        self.rule(move |p: &mut P<'a>| p.query_header_hb())
     }
     fn query_header_hb(&mut self) -> R {
         self.enter(RULE_queryHeader);
@@ -2078,12 +2171,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn relation_body(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.relation_body_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.relation_body_hb())
+        self.rule(move |p: &mut P<'a>| p.relation_body_hb())
     }
     fn relation_body_hb(&mut self) -> R {
         if !self.is_in(TS::of(&[LET, FROM, UNION, INTERSECT, EXCEPT, VALUES])) {
@@ -2098,12 +2186,7 @@ impl<'a> P<'a> {
         }
     }
     fn let_relation_definition(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.let_relation_definition_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.let_relation_definition_hb())
+        self.rule(move |p: &mut P<'a>| p.let_relation_definition_hb())
     }
     fn let_relation_definition_hb(&mut self) -> R {
         self.enter(RULE_letRelationDefinition);
@@ -2128,12 +2211,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn values_body(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.values_body_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.values_body_hb())
+        self.rule(move |p: &mut P<'a>| p.values_body_hb())
     }
     fn values_body_hb(&mut self) -> R {
         self.enter(RULE_valuesBody);
@@ -2163,12 +2241,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn values_row(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.values_row_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.values_row_hb())
+        self.rule(move |p: &mut P<'a>| p.values_row_hb())
     }
     fn values_row_hb(&mut self) -> R {
         self.enter(RULE_valuesRow);
@@ -2182,12 +2255,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn set_operation_body(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.set_operation_body_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.set_operation_body_hb())
+        self.rule(move |p: &mut P<'a>| p.set_operation_body_hb())
     }
     fn set_operation_body_hb(&mut self) -> R {
         self.enter(RULE_setOperationBody);
@@ -2240,12 +2308,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn set_operand(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.set_operand_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.set_operand_hb())
+        self.rule(move |p: &mut P<'a>| p.set_operand_hb())
     }
     fn set_operand_hb(&mut self) -> R {
         self.enter(RULE_setOperand);
@@ -2257,12 +2320,7 @@ impl<'a> P<'a> {
     }
 
     fn table_body(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.table_body_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.table_body_hb())
+        self.rule(move |p: &mut P<'a>| p.table_body_hb())
     }
     fn table_body_hb(&mut self) -> R {
         self.enter(RULE_tableBody);
@@ -2308,12 +2366,7 @@ impl<'a> P<'a> {
     }
     /// tableBody after its relation steps: `(letClause ...)? (groupByClause ...)? selectClause ...`.
     fn table_body_rest(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.table_body_rest_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.table_body_rest_hb())
+        self.rule(move |p: &mut P<'a>| p.table_body_rest_hb())
     }
     fn table_body_rest_hb(&mut self) -> R {
         if self.is(LET) {
@@ -2360,12 +2413,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn relation_step(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.relation_step_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.relation_step_hb())
+        self.rule(move |p: &mut P<'a>| p.relation_step_hb())
     }
     fn relation_step_hb(&mut self) -> R {
         self.enter(RULE_relationStep);
@@ -2379,12 +2427,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn query_let_declaration(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.query_let_declaration_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.query_let_declaration_hb())
+        self.rule(move |p: &mut P<'a>| p.query_let_declaration_hb())
     }
     fn query_let_declaration_hb(&mut self) -> R {
         self.enter(RULE_queryLetDeclaration);
@@ -2397,12 +2440,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn from_clause(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.from_clause_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.from_clause_hb())
+        self.rule(move |p: &mut P<'a>| p.from_clause_hb())
     }
     fn from_clause_hb(&mut self) -> R {
         self.enter(RULE_fromClause);
@@ -2422,12 +2460,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn join_kind(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.join_kind_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.join_kind_hb())
+        self.rule(move |p: &mut P<'a>| p.join_kind_hb())
     }
     fn join_kind_hb(&mut self) -> R {
         self.enter(RULE_joinKind);
@@ -2436,12 +2469,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn join_clause(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.join_clause_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.join_clause_hb())
+        self.rule(move |p: &mut P<'a>| p.join_clause_hb())
     }
     fn join_clause_hb(&mut self) -> R {
         self.enter(RULE_joinClause);
@@ -2481,12 +2509,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn join_inline_step(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.join_inline_step_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.join_inline_step_hb())
+        self.rule(move |p: &mut P<'a>| p.join_inline_step_hb())
     }
     fn join_inline_step_hb(&mut self) -> R {
         self.enter(RULE_joinInlineStep);
@@ -2505,12 +2528,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn join_body(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.join_body_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.join_body_hb())
+        self.rule(move |p: &mut P<'a>| p.join_body_hb())
     }
     fn join_body_hb(&mut self) -> R {
         self.enter(RULE_joinBody);
@@ -2533,12 +2551,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn join_traversal_step(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.join_traversal_step_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.join_traversal_step_hb())
+        self.rule(move |p: &mut P<'a>| p.join_traversal_step_hb())
     }
     fn join_traversal_step_hb(&mut self) -> R {
         self.enter(RULE_joinTraversalStep);
@@ -2555,12 +2568,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn join_on_clause(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.join_on_clause_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.join_on_clause_hb())
+        self.rule(move |p: &mut P<'a>| p.join_on_clause_hb())
     }
     fn join_on_clause_hb(&mut self) -> R {
         self.enter(RULE_joinOnClause);
@@ -2583,20 +2591,7 @@ impl<'a> P<'a> {
         line: fn(&mut P<'a>) -> R,
         line_first: TS,
     ) -> R {
-        let d = self.stack.len();
-        let r = self.list_alt_hb(
-            k,
-            words,
-            distinct,
-            colon_required,
-            body_rule,
-            line,
-            line_first,
-        );
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| {
+        self.rule(move |p: &mut P<'a>| {
             p.list_alt_hb(
                 k,
                 words,
@@ -2701,14 +2696,7 @@ impl<'a> P<'a> {
         block == usize::MAX || block > select
     }
     fn list_body(&mut self, body_rule: u16, line: fn(&mut P<'a>) -> R, line_first: TS) -> R {
-        let d = self.stack.len();
-        let r = self.list_body_hb(body_rule, line, line_first);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| {
-            p.list_body_hb(body_rule, line, line_first)
-        })
+        self.rule(move |p: &mut P<'a>| p.list_body_hb(body_rule, line, line_first))
     }
     fn list_body_hb(&mut self, body_rule: u16, line: fn(&mut P<'a>) -> R, line_first: TS) -> R {
         self.enter(body_rule);
@@ -2727,12 +2715,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn let_clause(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.let_clause_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.let_clause_hb())
+        self.rule(move |p: &mut P<'a>| p.let_clause_hb())
     }
     fn let_clause_hb(&mut self) -> R {
         self.enter(RULE_letClause);
@@ -2743,12 +2726,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn let_line(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.let_line_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.let_line_hb())
+        self.rule(move |p: &mut P<'a>| p.let_line_hb())
     }
     fn let_line_hb(&mut self) -> R {
         self.enter(RULE_letLine);
@@ -2763,12 +2741,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn let_binding(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.let_binding_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.let_binding_hb())
+        self.rule(move |p: &mut P<'a>| p.let_binding_hb())
     }
     fn let_binding_hb(&mut self) -> R {
         self.enter(RULE_letBinding);
@@ -2779,12 +2752,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn where_clause(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.where_clause_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.where_clause_hb())
+        self.rule(move |p: &mut P<'a>| p.where_clause_hb())
     }
     fn where_clause_hb(&mut self) -> R {
         self.enter(RULE_whereClause);
@@ -2808,12 +2776,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn predicate_suite(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.predicate_suite_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.predicate_suite_hb())
+        self.rule(move |p: &mut P<'a>| p.predicate_suite_hb())
     }
     fn predicate_suite_hb(&mut self) -> R {
         self.enter(RULE_predicateSuite);
@@ -2836,12 +2799,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn predicate_body(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.predicate_body_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.predicate_body_hb())
+        self.rule(move |p: &mut P<'a>| p.predicate_body_hb())
     }
     fn predicate_body_hb(&mut self) -> R {
         self.list_body(
@@ -2851,12 +2809,7 @@ impl<'a> P<'a> {
         )
     }
     fn predicate_line(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.predicate_line_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.predicate_line_hb())
+        self.rule(move |p: &mut P<'a>| p.predicate_line_hb())
     }
     fn predicate_line_hb(&mut self) -> R {
         self.enter(RULE_predicateLine);
@@ -2869,12 +2822,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn group_by_clause(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.group_by_clause_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.group_by_clause_hb())
+        self.rule(move |p: &mut P<'a>| p.group_by_clause_hb())
     }
     fn group_by_clause_hb(&mut self) -> R {
         self.enter(RULE_groupByClause);
@@ -2893,12 +2841,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn group_by_line(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.group_by_line_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.group_by_line_hb())
+        self.rule(move |p: &mut P<'a>| p.group_by_line_hb())
     }
     fn group_by_line_hb(&mut self) -> R {
         self.enter(RULE_groupByLine);
@@ -2913,12 +2856,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn group_by_item(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.group_by_item_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.group_by_item_hb())
+        self.rule(move |p: &mut P<'a>| p.group_by_item_hb())
     }
     fn group_by_item_hb(&mut self) -> R {
         self.enter(RULE_groupByItem);
@@ -2933,12 +2871,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn select_clause(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.select_clause_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.select_clause_hb())
+        self.rule(move |p: &mut P<'a>| p.select_clause_hb())
     }
     fn select_clause_hb(&mut self) -> R {
         self.enter(RULE_selectClause);
@@ -2984,12 +2917,7 @@ impl<'a> P<'a> {
         false
     }
     fn select_line(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.select_line_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.select_line_hb())
+        self.rule(move |p: &mut P<'a>| p.select_line_hb())
     }
     fn select_line_hb(&mut self) -> R {
         self.enter(RULE_selectLine);
@@ -3018,12 +2946,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn select_item(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.select_item_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.select_item_hb())
+        self.rule(move |p: &mut P<'a>| p.select_item_hb())
     }
     fn select_item_hb(&mut self) -> R {
         self.enter(RULE_selectItem);
@@ -3068,12 +2991,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn window_expression(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.window_expression_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.window_expression_hb())
+        self.rule(move |p: &mut P<'a>| p.window_expression_hb())
     }
     fn window_expression_hb(&mut self) -> R {
         self.enter(RULE_windowExpression);
@@ -3085,12 +3003,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn window_modifiers(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.window_modifiers_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.window_modifiers_hb())
+        self.rule(move |p: &mut P<'a>| p.window_modifiers_hb())
     }
     fn window_modifiers_hb(&mut self) -> R {
         // A window spec starts with WINDOW.
@@ -3111,12 +3024,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn window_spec(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.window_spec_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.window_spec_hb())
+        self.rule(move |p: &mut P<'a>| p.window_spec_hb())
     }
     fn window_spec_hb(&mut self) -> R {
         self.enter(RULE_windowSpec);
@@ -3160,12 +3068,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn compact_parens(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.compact_parens_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.compact_parens_hb())
+        self.rule(move |p: &mut P<'a>| p.compact_parens_hb())
     }
     fn compact_parens_hb(&mut self) -> R {
         self.expect(LPAREN)?;
@@ -3175,12 +3078,7 @@ impl<'a> P<'a> {
         self.expect(RPAREN)
     }
     fn qualify_inline_window_spec(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.qualify_inline_window_spec_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.qualify_inline_window_spec_hb())
+        self.rule(move |p: &mut P<'a>| p.qualify_inline_window_spec_hb())
     }
     fn qualify_inline_window_spec_hb(&mut self) -> R {
         self.enter(RULE_qualifyInlineWindowSpec);
@@ -3202,12 +3100,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn named_window_declaration(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.named_window_declaration_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.named_window_declaration_hb())
+        self.rule(move |p: &mut P<'a>| p.named_window_declaration_hb())
     }
     fn named_window_declaration_hb(&mut self) -> R {
         self.enter(RULE_namedWindowDeclaration);
@@ -3252,12 +3145,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn order_items(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.order_items_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.order_items_hb())
+        self.rule(move |p: &mut P<'a>| p.order_items_hb())
     }
     fn order_items_hb(&mut self) -> R {
         self.order_item()?;
@@ -3268,12 +3156,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn compact_window_spec(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.compact_window_spec_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.compact_window_spec_hb())
+        self.rule(move |p: &mut P<'a>| p.compact_window_spec_hb())
     }
     fn compact_window_spec_hb(&mut self) -> R {
         self.enter(RULE_compactWindowSpec);
@@ -3307,12 +3190,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn window_frame(&mut self, rule: u16, newline: bool) -> R {
-        let d = self.stack.len();
-        let r = self.window_frame_hb(rule, newline);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.window_frame_hb(rule, newline))
+        self.rule(move |p: &mut P<'a>| p.window_frame_hb(rule, newline))
     }
     fn window_frame_hb(&mut self, rule: u16, newline: bool) -> R {
         self.enter(rule);
@@ -3347,12 +3225,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn frame_bound(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.frame_bound_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.frame_bound_hb())
+        self.rule(move |p: &mut P<'a>| p.frame_bound_hb())
     }
     fn frame_bound_hb(&mut self) -> R {
         // What ANTLR's prediction takes after a one-name expression in frameBound
@@ -3379,12 +3252,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn window_inline_clause(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.window_inline_clause_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.window_inline_clause_hb())
+        self.rule(move |p: &mut P<'a>| p.window_inline_clause_hb())
     }
     fn window_inline_clause_hb(&mut self) -> R {
         self.enter(RULE_windowInlineClause);
@@ -3401,12 +3269,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn window_spec_body(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.window_spec_body_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.window_spec_body_hb())
+        self.rule(move |p: &mut P<'a>| p.window_spec_body_hb())
     }
     fn window_spec_body_hb(&mut self) -> R {
         self.enter(RULE_windowSpecBody);
@@ -3439,12 +3302,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn partition_by_clause(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.partition_by_clause_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.partition_by_clause_hb())
+        self.rule(move |p: &mut P<'a>| p.partition_by_clause_hb())
     }
     fn partition_by_clause_hb(&mut self) -> R {
         self.enter(RULE_partitionByClause);
@@ -3463,12 +3321,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn window_partition_line(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.window_partition_line_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.window_partition_line_hb())
+        self.rule(move |p: &mut P<'a>| p.window_partition_line_hb())
     }
     fn window_partition_line_hb(&mut self) -> R {
         self.enter(RULE_windowPartitionLine);
@@ -3483,12 +3336,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn window_partition_item(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.window_partition_item_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.window_partition_item_hb())
+        self.rule(move |p: &mut P<'a>| p.window_partition_item_hb())
     }
     fn window_partition_item_hb(&mut self) -> R {
         self.enter(RULE_windowPartitionItem);
@@ -3497,12 +3345,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn satisfying_clause(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.satisfying_clause_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.satisfying_clause_hb())
+        self.rule(move |p: &mut P<'a>| p.satisfying_clause_hb())
     }
     fn satisfying_clause_hb(&mut self) -> R {
         self.enter(RULE_satisfyingClause);
@@ -3521,12 +3364,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn qualify_clause(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.qualify_clause_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.qualify_clause_hb())
+        self.rule(move |p: &mut P<'a>| p.qualify_clause_hb())
     }
     fn qualify_clause_hb(&mut self) -> R {
         self.enter(RULE_qualifyClause);
@@ -3550,12 +3388,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn qualify_line(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.qualify_line_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.qualify_line_hb())
+        self.rule(move |p: &mut P<'a>| p.qualify_line_hb())
     }
     fn qualify_line_hb(&mut self) -> R {
         self.enter(RULE_qualifyLine);
@@ -3568,12 +3401,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn order_by_clause(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.order_by_clause_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.order_by_clause_hb())
+        self.rule(move |p: &mut P<'a>| p.order_by_clause_hb())
     }
     fn order_by_clause_hb(&mut self) -> R {
         self.enter(RULE_orderByClause);
@@ -3592,12 +3420,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn order_by_line(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.order_by_line_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.order_by_line_hb())
+        self.rule(move |p: &mut P<'a>| p.order_by_line_hb())
     }
     fn order_by_line_hb(&mut self) -> R {
         self.enter(RULE_orderByLine);
@@ -3612,12 +3435,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn order_item(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.order_item_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.order_item_hb())
+        self.rule(move |p: &mut P<'a>| p.order_item_hb())
     }
     fn order_item_hb(&mut self) -> R {
         self.enter(RULE_orderItem);
@@ -3632,12 +3450,7 @@ impl<'a> P<'a> {
 
     // ---- expressions (q = the qualify copy of the expression rules) ------
     pub fn expression(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.expression_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.expression_hb())
+        self.rule(move |p: &mut P<'a>| p.expression_hb())
     }
     fn expression_hb(&mut self) -> R {
         self.enter(RULE_expression);
@@ -3646,12 +3459,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn qexpression(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.qexpression_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.qexpression_hb())
+        self.rule(move |p: &mut P<'a>| p.qexpression_hb())
     }
     fn qexpression_hb(&mut self) -> R {
         self.enter(RULE_qualifyExpression);
@@ -3660,12 +3468,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn conditional(&mut self, q: bool) -> R {
-        let d = self.stack.len();
-        let r = self.conditional_hb(q);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.conditional_hb(q))
+        self.rule(move |p: &mut P<'a>| p.conditional_hb(q))
     }
     fn conditional_hb(&mut self, q: bool) -> R {
         self.enter(if q {
@@ -3684,12 +3487,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn or_expr(&mut self, q: bool) -> R {
-        let d = self.stack.len();
-        let r = self.or_expr_hb(q);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.or_expr_hb(q))
+        self.rule(move |p: &mut P<'a>| p.or_expr_hb(q))
     }
     fn or_expr_hb(&mut self, q: bool) -> R {
         self.enter(if q {
@@ -3699,19 +3497,16 @@ impl<'a> P<'a> {
         });
         self.and_expr(q)?;
         while self.is(OR) {
-            self.tok();
-            self.and_expr(q)?;
+            self.resuming(|p| {
+                p.tok();
+                p.and_expr(q)
+            })?;
         }
         self.exit();
         Ok(())
     }
     fn and_expr(&mut self, q: bool) -> R {
-        let d = self.stack.len();
-        let r = self.and_expr_hb(q);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.and_expr_hb(q))
+        self.rule(move |p: &mut P<'a>| p.and_expr_hb(q))
     }
     fn and_expr_hb(&mut self, q: bool) -> R {
         self.enter(if q {
@@ -3721,19 +3516,16 @@ impl<'a> P<'a> {
         });
         self.not_expr(q)?;
         while self.is(AND) {
-            self.tok();
-            self.not_expr(q)?;
+            self.resuming(|p| {
+                p.tok();
+                p.not_expr(q)
+            })?;
         }
         self.exit();
         Ok(())
     }
     fn not_expr(&mut self, q: bool) -> R {
-        let d = self.stack.len();
-        let r = self.not_expr_hb(q);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.not_expr_hb(q))
+        self.rule(move |p: &mut P<'a>| p.not_expr_hb(q))
     }
     fn not_expr_hb(&mut self, q: bool) -> R {
         self.enter(if q {
@@ -3753,12 +3545,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn comparison(&mut self, q: bool) -> R {
-        let d = self.stack.len();
-        let r = self.comparison_hb(q);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.comparison_hb(q))
+        self.rule(move |p: &mut P<'a>| p.comparison_hb(q))
     }
     fn comparison_hb(&mut self, q: bool) -> R {
         self.enter(if q {
@@ -3772,18 +3559,20 @@ impl<'a> P<'a> {
         if COMPARE_OPS.has(a) || (a == NOT && self.la(2) == LIKE) {
             // The loop back predicts on NOT alone: nothing after the loop starts with it.
             while COMPARE_OPS.has(self.la(1)) || self.la(1) == NOT {
-                self.framed(|p| {
-                    p.enter(RULE_comparisonOperator);
-                    if p.is(NOT) {
-                        p.tok();
-                        p.expect(LIKE)?;
-                    } else {
-                        p.tok();
-                    }
-                    p.exit();
-                    Ok(())
+                self.resuming(|p| {
+                    p.framed(|p| {
+                        p.enter(RULE_comparisonOperator);
+                        if p.is(NOT) {
+                            p.tok();
+                            p.expect(LIKE)?;
+                        } else {
+                            p.tok();
+                        }
+                        p.exit();
+                        Ok(())
+                    })?;
+                    p.additive(q)
                 })?;
-                self.additive(q)?;
             }
         } else if a == BETWEEN {
             self.tok();
@@ -3823,12 +3612,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn expr_q(&mut self, q: bool) -> R {
-        let d = self.stack.len();
-        let r = self.expr_q_hb(q);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.expr_q_hb(q))
+        self.rule(move |p: &mut P<'a>| p.expr_q_hb(q))
     }
     fn expr_q_hb(&mut self, q: bool) -> R {
         if q {
@@ -3838,12 +3622,7 @@ impl<'a> P<'a> {
         }
     }
     fn additive(&mut self, q: bool) -> R {
-        let d = self.stack.len();
-        let r = self.additive_hb(q);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.additive_hb(q))
+        self.rule(move |p: &mut P<'a>| p.additive_hb(q))
     }
     fn additive_hb(&mut self, q: bool) -> R {
         self.enter(if q {
@@ -3853,19 +3632,16 @@ impl<'a> P<'a> {
         });
         self.multiplicative(q)?;
         while self.is_in(TS::of(&[PLUS, MINUS])) {
-            self.tok();
-            self.multiplicative(q)?;
+            self.resuming(|p| {
+                p.tok();
+                p.multiplicative(q)
+            })?;
         }
         self.exit();
         Ok(())
     }
     fn multiplicative(&mut self, q: bool) -> R {
-        let d = self.stack.len();
-        let r = self.multiplicative_hb(q);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.multiplicative_hb(q))
+        self.rule(move |p: &mut P<'a>| p.multiplicative_hb(q))
     }
     fn multiplicative_hb(&mut self, q: bool) -> R {
         self.enter(if q {
@@ -3875,19 +3651,16 @@ impl<'a> P<'a> {
         });
         self.unary(q)?;
         while self.is_in(TS::of(&[STAR, SLASH, PERCENT])) {
-            self.tok();
-            self.unary(q)?;
+            self.resuming(|p| {
+                p.tok();
+                p.unary(q)
+            })?;
         }
         self.exit();
         Ok(())
     }
     fn unary(&mut self, q: bool) -> R {
-        let d = self.stack.len();
-        let r = self.unary_hb(q);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.unary_hb(q))
+        self.rule(move |p: &mut P<'a>| p.unary_hb(q))
     }
     fn unary_hb(&mut self, q: bool) -> R {
         self.enter(if q {
@@ -3907,12 +3680,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn primary(&mut self, q: bool) -> R {
-        let d = self.stack.len();
-        let r = self.primary_hb(q);
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.primary_hb(q))
+        self.rule(move |p: &mut P<'a>| p.primary_hb(q))
     }
     fn primary_hb(&mut self, q: bool) -> R {
         self.enter(if q {
@@ -4023,6 +3791,9 @@ impl<'a> P<'a> {
     }
     /// How far `any(...)` and the call `any(...)` read (`usize::MAX`: it parses).
     fn any_call_reach(&mut self) -> (usize, usize) {
+        self.decide(Some(0), P::any_call_reading)
+    }
+    fn any_call_reading(&mut self) -> (usize, usize) {
         let m = self.mark();
         self.spec += 1;
         let any = match self.any_expression() {
@@ -4046,6 +3817,9 @@ impl<'a> P<'a> {
     /// How far the cast and the call `cast(...)` read (`usize::MAX`: the cast parses,
     /// and the call is not tried).
     fn cast_call_reach(&mut self, q: bool) -> (usize, usize) {
+        self.decide(Some(u32::from(q)), |p| p.cast_call_reading(q))
+    }
+    fn cast_call_reading(&mut self, q: bool) -> (usize, usize) {
         let m = self.mark();
         self.spec += 1;
         let cast = match (|| -> R {
@@ -4078,12 +3852,7 @@ impl<'a> P<'a> {
         (cast, call)
     }
     fn any_expression(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.any_expression_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.any_expression_hb())
+        self.rule(move |p: &mut P<'a>| p.any_expression_hb())
     }
     fn any_expression_hb(&mut self) -> R {
         self.enter(RULE_anyExpression);
@@ -4099,12 +3868,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn call_arguments(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.call_arguments_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.call_arguments_hb())
+        self.rule(move |p: &mut P<'a>| p.call_arguments_hb())
     }
     fn call_arguments_hb(&mut self) -> R {
         self.enter(RULE_callArguments);
@@ -4139,12 +3903,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn call_argument_tail(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.call_argument_tail_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.call_argument_tail_hb())
+        self.rule(move |p: &mut P<'a>| p.call_argument_tail_hb())
     }
     fn call_argument_tail_hb(&mut self) -> R {
         if self.la(1) != ORDER || self.fast {
@@ -4179,12 +3938,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn call_suffix(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.call_suffix_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.call_suffix_hb())
+        self.rule(move |p: &mut P<'a>| p.call_suffix_hb())
     }
     fn call_suffix_hb(&mut self) -> R {
         self.enter(RULE_callSuffix);
@@ -4202,12 +3956,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn qualify_call_suffix(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.qualify_call_suffix_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.qualify_call_suffix_hb())
+        self.rule(move |p: &mut P<'a>| p.qualify_call_suffix_hb())
     }
     fn qualify_call_suffix_hb(&mut self) -> R {
         self.enter(RULE_qualifyCallSuffix);
@@ -4225,12 +3974,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn dotted_name(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.dotted_name_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.dotted_name_hb())
+        self.rule(move |p: &mut P<'a>| p.dotted_name_hb())
     }
     fn dotted_name_hb(&mut self) -> R {
         self.enter(RULE_dottedName);
@@ -4243,12 +3987,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn name_part(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.name_part_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.name_part_hb())
+        self.rule(move |p: &mut P<'a>| p.name_part_hb())
     }
     fn name_part_hb(&mut self) -> R {
         self.enter(RULE_namePart);
@@ -4265,12 +4004,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn field_name(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.field_name_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.field_name_hb())
+        self.rule(move |p: &mut P<'a>| p.field_name_hb())
     }
     fn field_name_hb(&mut self) -> R {
         self.enter(RULE_fieldName);
@@ -4279,12 +4013,7 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn identifier(&mut self) -> R {
-        let d = self.stack.len();
-        let r = self.identifier_hb();
-        if r.is_ok() || !self.rec {
-            return r;
-        }
-        self.catch(d, r, move |p: &mut P<'a>| p.identifier_hb())
+        self.rule(move |p: &mut P<'a>| p.identifier_hb())
     }
     fn identifier_hb(&mut self) -> R {
         self.enter(RULE_identifier);
@@ -4305,15 +4034,6 @@ pub fn parse(t: &[Tok], from: usize, fast: bool) -> (Vec<Node>, Option<Fail>, bo
     let mut p = P::new(t);
     p.fast = fast;
     p.pos = from;
-    // A virtual root lets `script` attach to something.
-    p.nodes.push(Node {
-        rule: u16::MAX,
-        start: 0,
-        end: 0,
-        parent: NO_PARENT,
-        kids: Vec::new(),
-    });
-    p.stack.push(0);
     let ok = p.script().is_ok() && p.deep.is_none();
     let fail = match p.deep {
         Some(at) => Some(p.too_deep(at)),
@@ -4327,25 +4047,25 @@ pub fn parse(t: &[Tok], from: usize, fast: bool) -> (Vec<Node>, Option<Fail>, bo
 /// reported error in report order, and the probe counters.  A pass that took a
 /// single-token insertion which the next action disproved starts again, keeping the
 /// insertion decisions it learnt (the parse is deterministic up to that point).
-pub fn parse_h1(t: &[Tok]) -> (Vec<Node>, Vec<Fail>, [u32; 4]) {
+pub fn parse_h1(t: &[Tok]) -> (Vec<Node>, Vec<Fail>, [u32; 6]) {
     let mut ins: Vec<(usize, u16, bool)> = Vec::new();
     let mut del: Vec<(usize, u16, usize, TS)> = Vec::new();
     let mut restarts = 0u32;
+    // Rule methods parsed again and passes restarted: each follows a decision learnt anew.
+    let mut budget =
+        u32::try_from(t.len()).map_or(u32::MAX, |n| n.saturating_mul(8).saturating_add(10_000));
+    let (mut resumes, mut steps) = (0u32, 0u32);
     loop {
         let mut p = P::new(t);
         p.fast = false;
         p.rec = true;
-        p.ins = std::mem::take(&mut ins);
-        p.del = std::mem::take(&mut del);
-        p.nodes.push(Node {
-            rule: u16::MAX,
-            start: 0,
-            end: 0,
-            parent: NO_PARENT,
-            kids: Vec::new(),
-        });
-        p.stack.push(0);
+        p.learnt(std::mem::take(&mut ins), std::mem::take(&mut del));
+        p.budget = budget;
         let _ = p.script();
+        resumes += p.stats[ST_RESUMES];
+        steps = steps.saturating_add(p.stats[ST_STEPS]);
+        (p.stats[ST_RESUMES], p.stats[ST_STEPS]) = (resumes, steps);
+        budget = p.budget;
         if let Some(at) = p.deep {
             let f = p.too_deep(at);
             return (p.nodes, vec![f], p.stats);
@@ -4355,10 +4075,11 @@ pub fn parse_h1(t: &[Tok]) -> (Vec<Node>, Vec<Fail>, [u32; 4]) {
             p.ins.push((pos, rule, false));
             p.abort = true;
         }
-        if p.abort && restarts < 10_000 {
+        if p.abort && budget > 0 {
             ins = std::mem::take(&mut p.ins);
             del = std::mem::take(&mut p.del);
             restarts += 1;
+            budget -= 1;
             continue;
         }
         p.stats[ST_RESTARTS] = restarts;

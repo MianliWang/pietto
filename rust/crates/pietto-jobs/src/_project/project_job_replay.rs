@@ -57,6 +57,10 @@ pub const MAX_PURPOSE_BYTES: i64 = 256;
 /// py: `_project/project_job_replay.py:60`: the trusted host wall clock (`time.time`). Python
 /// tests inject explicit boundaries; Rust has no injection point (as the sink's `_wall`).
 pub fn _wall() -> f64 {
+    #[cfg(test)]
+    if let Some(now) = WALL.get() {
+        return now;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
@@ -65,7 +69,38 @@ pub fn _wall() -> f64 {
 /// py: `_project/project_job_replay.py:61`: `time.monotonic`.
 pub fn _monotonic() -> f64 {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    (now.tv_sec * 1_000_000_000 + now.tv_nsec) as f64 / 1e9
+    let now = (now.tv_sec * 1_000_000_000 + now.tv_nsec) as f64 / 1e9;
+    #[cfg(test)]
+    let now = now + MONOTONIC_SHIFT.get();
+    now
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only clock seam (L5 ruling Q2(b): Python's tests patch `_monotonic` of replay,
+    /// publication and extraction): seconds added to this thread's monotonic clock.
+    pub(crate) static MONOTONIC_SHIFT: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// Test-only clock seam (Q2(b): Python's tests patch replay's `_wall`): this thread's wall
+    /// clock, when set.
+    pub(crate) static WALL: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    /// Test-only step seam (Q2(b): Python's tests wrap or replace `_rebatch` and `_covered`):
+    /// called with the step's name (`rebatch` after a decode, `covered` before the check); an
+    /// error is the step's.
+    #[allow(clippy::type_complexity)]
+    pub(crate) static HOOK: RefCell<Option<Box<dyn FnMut(&str) -> JobResult<()>>>> = const { RefCell::new(None) };
+}
+
+/// The test-only step seam (`HOOK`); taken out while it runs, so it may call back in.
+#[cfg(test)]
+pub(crate) fn hook(step: &str) -> JobResult<()> {
+    let Some(mut hook) = HOOK.with(|h| h.borrow_mut().take()) else {
+        return Ok(());
+    };
+    let result = hook(step);
+    HOOK.with(|h| {
+        h.borrow_mut().get_or_insert(hook);
+    });
+    result
 }
 
 /// py: `_project/project_job_replay.py:65`
@@ -159,6 +194,20 @@ pub fn _accepted(acceptance: &SavedReadAcceptance) -> JobResult<&SavedReadAccept
         return Err(JobError::store("ACCEPTANCE_EXPIRED"));
     }
     Ok(acceptance)
+}
+
+/// Test seam (feature `forge-seam`): Python's tests patch the clock (`_monotonic`) and
+/// `os.getpid` that `_accepted` compares these private fields with; here the fields move.
+#[cfg(feature = "forge-seam")]
+impl SavedReadAcceptance {
+    pub fn forge(&mut self, deadline: Option<f64>, pid: Option<Pid>) {
+        if let Some(deadline) = deadline {
+            self._deadline = deadline;
+        }
+        if let Some(pid) = pid {
+            self._pid = pid;
+        }
+    }
 }
 
 /// py: `_project/project_job_replay.py:119`
@@ -264,6 +313,8 @@ pub fn _subject(
 /// py: `_project/project_job_replay.py:202`
 /// The extent is recomputed by the checkpoint rules, never a cursor claim.
 pub fn _covered(snapshot: &CheckpointSnapshot, scope: &str, extent: i64) -> JobResult<()> {
+    #[cfg(test)]
+    hook("covered")?;
     if snapshot.frontier != extent {
         return Err(JobError::store("ACCEPTANCE_EXTENT"));
     }
@@ -418,6 +469,15 @@ pub fn _progress(ranges: &[(i64, i64)], extent: Option<i64>) -> JobResult<i64> {
 
 /// py: `_project/project_job_replay.py:308`
 pub fn _reached(c: &Connection, consumer: &str) -> JobResult<i64> {
+    // Test seam (Q2(b)): Python's tests replace `_reached` with a raise.
+    #[cfg(test)]
+    if let Some(error) = crate::_project::project_job_workspace::fault::at(
+        "reached",
+        c.path().unwrap_or(""),
+        Some(c),
+    ) {
+        return Err(error);
+    }
     // Acknowledgements form one chain from 0 (schema foreign key), so max(stop) is the frontier;
     // open_replay and the verifier recheck the whole chain.
     Ok(c.query_row(
@@ -727,6 +787,8 @@ pub fn _rebatch(
     .map_err(results_raised)?;
     let batch =
         manage_batch(&binding, &joined, None, &BatchLimits::default()).map_err(results_raised)?;
+    #[cfg(test)]
+    hook("rebatch")?;
     Ok((
         Some(batch),
         refined.then_some(coordinates),

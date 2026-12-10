@@ -1253,8 +1253,40 @@ pub struct ProjectGrainOriginSet {
 }
 py_eq!(ProjectGrainOriginSet; source_origins, aggregate_origins, non_concrete);
 impl ProjectGrainOriginSet {
-    // py: line 1031. `build_project_grain_origins` is the only constructor; Python's
-    // re-derivation of the same origins from the same inputs is not repeated.
+    /// py: line 1031, its snapshot and non-concrete checks (Python's re-derivation of the
+    /// concrete origins from the same inputs is not repeated: `build_project_grain_origins` is
+    /// their only constructor).
+    pub fn __post_init__(&self) {
+        let semantic_facts = self
+            .value_fds
+            .row_keys
+            .semantic_result
+            .module_semantic_facts
+            .as_ref();
+        if !semantic_facts
+            .is_some_and(|facts| Arc::ptr_eq(facts, &self.evaluation.project_plan.semantic_facts))
+        {
+            panic!("ValueError: Grain origins require one exact semantic snapshot.");
+        }
+        let expected = _expected_non_concrete(&self.evaluation);
+        if self.non_concrete.len() != expected.len()
+            || self
+                .non_concrete
+                .iter()
+                .zip(&expected)
+                .any(|(subject, expected)| {
+                    subject.kind != expected.kind
+                        || !Arc::ptr_eq(&subject.semantic, &expected.semantic)
+                        || match (&subject.readiness, &expected.readiness) {
+                            (Some(actual), Some(expected)) => !Arc::ptr_eq(actual, expected),
+                            (None, None) => false,
+                            _ => true,
+                        }
+                })
+        {
+            panic!("ValueError: Non-concrete grain subjects must be complete and exact.");
+        }
+    }
 
     /// py: line 1121
     pub fn origins(&self) -> Vec<Arc<ProjectConcreteGrainOrigin>> {
@@ -1399,6 +1431,26 @@ pub fn build_project_grain_origins(
         .iter()
         .filter_map(_aggregate_origin)
         .collect();
+    let non_concrete = _expected_non_concrete(evaluation)
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+    let origins = ProjectGrainOriginSet {
+        value_fds: value_fds.clone(),
+        evaluation: evaluation.clone(),
+        source_origins,
+        aggregate_origins,
+        non_concrete,
+    };
+    origins.__post_init__();
+    Arc::new(origins)
+}
+
+/// py: `_project/project_grain.py:1072`: the non-concrete subjects of the plan's fragments, in
+/// fragment order (a non-concrete source's row domain, then a non-concrete aggregate context).
+fn _expected_non_concrete(
+    evaluation: &ProjectIREvaluationContextStage,
+) -> Vec<ProjectNonConcreteGrainSubject> {
     let mut non_concrete = Vec::new();
     for fragment in &evaluation.project_plan.fragments {
         let semantic = fragment.semantic_facts();
@@ -1413,7 +1465,7 @@ pub fn build_project_grain_origins(
                 readiness: None,
             };
             subject.__post_init__();
-            non_concrete.push(Arc::new(subject));
+            non_concrete.push(subject);
         }
         if let Some(readiness) = &semantic.aggregate_grouped_clause_readiness
             && readiness.status != ProjectAggregateGroupedClauseReadinessStatus::Concrete
@@ -1424,14 +1476,8 @@ pub fn build_project_grain_origins(
                 readiness: Some(readiness.clone()),
             };
             subject.__post_init__();
-            non_concrete.push(Arc::new(subject));
+            non_concrete.push(subject);
         }
     }
-    Arc::new(ProjectGrainOriginSet {
-        value_fds: value_fds.clone(),
-        evaluation: evaluation.clone(),
-        source_origins,
-        aggregate_origins,
-        non_concrete,
-    })
+    non_concrete
 }

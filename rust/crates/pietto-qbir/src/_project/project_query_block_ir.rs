@@ -7586,6 +7586,8 @@ pub fn build_project_query_block_ir(
     std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRQueryBlockSnapshot>,
     PyError,
 > {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_query_block_ir.build_project_query_block_ir");
     let verification = &completed.verification;
     let overlay = &completed.effective_outputs;
     let plan = &verification.root.evaluation.project_plan;

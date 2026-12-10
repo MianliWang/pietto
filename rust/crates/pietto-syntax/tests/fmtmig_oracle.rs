@@ -2,6 +2,14 @@
 //! in `PIETTO_FMTMIG_ORACLE` (`tools/fmtmig/dump_fmtmig.py` output: the corpus file inputs, the
 //! fmt/migrate test strings, their variants and line deletions), the formatted or migrated
 //! source, the diagnostics' `repr`s and a refusal's message equal the oracle's.
+//!
+//! `tests/fixtures/fmtmig-tests-0.2.3.jsonl` freezes the same vectors for every source the 0.2.3
+//! `test_parser_source_migration.py` and `test_parser_format.py` handed to `migrate_source` or
+//! `format_source` (absolute paths cut to their file name); it runs without the oracle. The full
+//! dump is the in-tree 0.2.3 recording `tests/vectors/fmtmig.jsonl.zst` unless the variable is set.
+
+#[path = "../../pietto-ast/tests/vectors/mod.rs"]
+mod vectors;
 
 use pietto_diag::errors::{Diagnostic, StrOrPath};
 use pietto_syntax::source_format::format_source;
@@ -65,10 +73,7 @@ fn caught(run: impl FnOnce() -> Vec<Option<String>>) -> Vec<Option<String>> {
 fn run(oracle: &str) -> (usize, Vec<String>) {
     let mut failures = Vec::new();
     let mut count = 0;
-    for line in std::fs::read_to_string(oracle)
-        .expect("the oracle file")
-        .lines()
-    {
+    for line in oracle.lines() {
         let entry = loads(&PyStr::from(line), &mut Hooks::default()).expect("a JSON line");
         let source = text(field(&entry, "src")).expect("a source");
         let path = text(field(&entry, "path"));
@@ -96,9 +101,25 @@ fn run(oracle: &str) -> (usize, Vec<String>) {
 }
 
 #[test]
-#[ignore = "needs PIETTO_FMTMIG_ORACLE, the output of tools/fmtmig/dump_fmtmig.py"]
 fn sources_match_the_oracle() {
-    let oracle = std::env::var("PIETTO_FMTMIG_ORACLE").expect("PIETTO_FMTMIG_ORACLE");
+    check(vectors::oracle_text(
+        "PIETTO_FMTMIG_ORACLE",
+        "fmtmig.jsonl.zst",
+    ));
+}
+
+#[test]
+fn the_fmt_and_migrate_test_sources_match_the_frozen_oracle() {
+    check(
+        std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fmtmig-tests-0.2.3.jsonl"
+        ))
+        .expect("the oracle file"),
+    );
+}
+
+fn check(oracle: String) {
     let (count, failures) = std::thread::Builder::new()
         .stack_size(512 << 20)
         .spawn(move || run(&oracle))

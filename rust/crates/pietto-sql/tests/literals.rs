@@ -38,3 +38,44 @@ fn datetime_literals_render_as_python() {
     );
     assert_ne!(datetime(0), StaticValue::Date(2024, 1, 2));
 }
+
+/// An Int literal is i128 in the IR: PIE-S2364 admits the magnitude 2**63 under a minus sign
+/// (fuzzdiff F1, once a panic in lowering), which PostgreSQL and MySQL print and SQLite refuses.
+#[test]
+fn int_literal_two_to_the_63_renders_as_python() {
+    use pietto_sql::sql::{mysql_render, render, sqlite_render};
+    let value = StaticValue::Int(1 << 63);
+    assert_eq!(
+        render::render_literal(&value).unwrap(),
+        "9223372036854775808"
+    );
+    assert_eq!(
+        mysql_render::render_literal(&value).unwrap(),
+        "9223372036854775808"
+    );
+    assert_eq!(
+        sqlite_render::render_literal(&value).unwrap_err().message,
+        "SQLite Int literal is outside 0 to 2**63 - 1"
+    );
+}
+
+/// A PostgreSQL string literal keeps a backslash and quote payload inside one `E'...'`
+/// literal, and an identifier or string literal refuses NUL (ported from
+/// `tests/test_cli_security.py`'s PSEC-003 and PSEC-004).
+#[test]
+fn postgres_literals_contain_payloads_and_refuse_nul() {
+    use pietto_sql::sql::render::{quote_identifier, render_literal};
+    let text = |value: &str| render_literal(&StaticValue::Str(value.to_owned()));
+    assert_eq!(text("path\\to\\file").unwrap(), "E'path\\\\to\\\\file'");
+    let rendered = text("\\'; DROP TABLE users; --").unwrap();
+    assert_eq!(rendered, "E'\\\\''; DROP TABLE users; --'");
+    assert_eq!(rendered.matches("E'").count(), 1);
+    assert_eq!(
+        quote_identifier("bad\0name").unwrap_err().message,
+        "PostgreSQL identifiers must not contain NUL"
+    );
+    assert_eq!(
+        text("bad\0value").unwrap_err().message,
+        "PostgreSQL string literals must not contain NUL"
+    );
+}

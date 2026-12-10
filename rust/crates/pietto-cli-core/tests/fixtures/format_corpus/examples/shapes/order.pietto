@@ -1,0 +1,4 @@
+shape Order:
+    amount: Decimal
+
+    valid_amount = check(amount >= 0)

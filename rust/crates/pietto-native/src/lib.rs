@@ -19,6 +19,13 @@ mod saved;
 mod saved_read;
 mod workspace;
 
+pyo3::create_exception!(
+    pietto._project.project_compiled_schema,
+    CompiledError,
+    pyo3::exceptions::PyValueError,
+    "A value-free category; no bundle or parameter content enters diagnostics."
+);
+
 #[pyo3::pymodule]
 mod _native {
     use pietto_cli_core::cli::on_command_stack;
@@ -99,6 +106,12 @@ mod _native {
         // The ADBC route's driver library is found the same way (R-W9-40).
         let _ = pietto_exec::_project::project_execution_postgres_adbc_native::DRIVER_LIBRARY
             .set(super::execution::adbc_driver_library);
+        // Holder threads leave Python before finalization (R-L3-1); registered first, run last.
+        let gate = wrap_pyfunction!(super::execution::close_gate, module)?;
+        module
+            .py()
+            .import("atexit")?
+            .call_method1("register", (gate,))?;
         Ok(())
     }
 
@@ -438,25 +451,143 @@ mod _native {
         ))
     }
 
-    /// `api.lsp`: `_lsp.serve(sys.stdin.buffer, stdout, version=version)` when that stdin is
-    /// descriptor 0 (the shell checks). As in Python, a thread reads descriptor 0 itself; each
-    /// frame goes through `stdout`'s own `write` and `flush`, so a frame it still buffers is left
-    /// to `main`'s last flush; `_report` writes through `sys.stderr`. Returns the exit code, or
-    /// raises what a signal handler raised while the session waited for input.
+    /// `cli_main`'s writes in order: (0 text, 1 bytes with a failure note, 2 stderr; data; note).
+    type Writes<'py> = Vec<(u8, Bound<'py, PyBytes>, Option<String>)>;
+
+    /// `cli.py`'s `_main(arguments)` (L5: the Python implementation retired) with the shell's
+    /// `shutil.get_terminal_size().columns`, package version (None: the source tree's fallback)
+    /// and this interpreter's argparse
+    /// text (R-W9-45). Returns `(end, chunks)`: `end` is the exit code, `None` for `pietto lsp`
+    /// (the shell serves it on its own streams) or a `str`, the note of `main`'s
+    /// `_StdoutWriteError`; `chunks` are the writes in order, each `(kind, data, note)`: kind 0
+    /// stdout text, 1 stdout bytes (Python writes them to `sys.stdout.buffer`; `note`, if any,
+    /// is what a failed write or flush reports), 2 stderr text. Text is UTF-8 with lone
+    /// surrogates kept (`surrogatepass`).
+    #[pyfunction]
+    fn cli_main<'py>(
+        py: Python<'py>,
+        arguments: Vec<Bound<'py, PyString>>,
+        #[pyo3(from_py_with = terminal_width)] columns: i64,
+        version: Option<String>,
+    ) -> PyResult<(Bound<'py, PyAny>, Writes<'py>)> {
+        use pietto_cli_core::cli::{self, Chunk, ShellEnd};
+        let info = py.version_info();
+        let shell = cli::Shell {
+            columns,
+            version: version.unwrap_or_else(|| cli::_FALLBACK_VERSION.to_owned()),
+            python: pietto_argparse::Version(info.major, info.minor, info.patch),
+        };
+        let arguments = arguments.iter().map(py_str).collect::<PyResult<Vec<_>>>()?;
+        let (end, chunks) =
+            py.detach(move || on_command_stack(move || cli::run_in_shell(&arguments, shell)));
+        let end = match end {
+            ShellEnd::Exit(code) => code.into_bound_py_any(py)?,
+            ShellEnd::Lsp => py.None().into_bound(py),
+            ShellEnd::Note(note) => note.into_bound_py_any(py)?,
+        };
+        let chunks = chunks
+            .into_iter()
+            .map(|chunk| match chunk {
+                Chunk::Text(data) => (0, PyBytes::new(py, &data), None),
+                Chunk::Bytes(data, note) => (1, PyBytes::new(py, &data), note),
+                Chunk::Stderr(data) => (2, PyBytes::new(py, &data), None),
+            })
+            .collect();
+        Ok((end, chunks))
+    }
+
+    /// One diagnostic of `parse_source`: code, severity value, message, then the location's
+    /// path, line, column, end line and end column, then the suggestion.
+    type ParseDiagnostic<'py> = (
+        String,
+        &'static str,
+        Bound<'py, PyAny>,
+        Option<Bound<'py, PyAny>>,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<Bound<'py, PyAny>>,
+    );
+
+    /// `pietto.parser_api.parse_source(source, path=path)`'s diagnostics, in order, as tuples
+    /// the glue makes its 0.2.3 records from (R-L5-2); `path` is `source_path`'s `str(path)`.
+    /// Lone surrogates are kept, in the source and in the path.
+    #[pyfunction]
+    fn parse_source<'py>(
+        py: Python<'py>,
+        source: Bound<'py, PyString>,
+        path: Option<Bound<'py, PyString>>,
+    ) -> PyResult<Vec<ParseDiagnostic<'py>>> {
+        use pietto_syntax::parser_api::parse_source_diagnostics;
+        let source = py_str(&source)?;
+        let path = path.map(|text| py_str(&text)).transpose()?;
+        let diagnostics = detached(py, move || {
+            parse_source_diagnostics(
+                &source,
+                path.as_ref().map(pietto_diag::errors::StrOrPath::Str),
+            )
+        })
+        .ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(
+                "a source with lone surrogates that holds nearly every private-use character \
+                 is not supported",
+            )
+        })?;
+        diagnostics
+            .iter()
+            .map(|d| {
+                let text = |text: &pyvalue::PyStr| py_text(py, text);
+                let location = &d.location;
+                Ok((
+                    d.code.clone(),
+                    d.severity.value(),
+                    text(&d.message)?,
+                    location.path.as_ref().map(text).transpose()?,
+                    location.line,
+                    location.column,
+                    location.end_line,
+                    location.end_column,
+                    d.suggestion.as_ref().map(text).transpose()?,
+                ))
+            })
+            .collect()
+    }
+
+    /// `api.lsp`: `_lsp.serve(stdin, stdout, version=version)`. With `stdin` and the shell's
+    /// `reader` (R-L5-4), `stdin.fileno()` is read as Python reads it, whatever the descriptor
+    /// (`lsp::Feed`); without them (the L2-L4 shell, which calls only for a stdin that reads
+    /// descriptor 0) a thread reads descriptor 0 itself. Each frame goes through `stdout`'s own
+    /// `write` and `flush`, so a frame it still buffers is left to `main`'s last flush; `_report`
+    /// writes through `sys.stderr`. Returns the exit code, or raises what `stdin.fileno()` or the
+    /// reader's start raised, what a signal handler raised while the session waited for input, or
+    /// what `stdout` raised other than OSError and ValueError when no handler survived it.
     ///
     /// The server runs on the command stack (R-W9-44: a deep document must not exhaust a small
     /// caller stack); the caller's thread only answers its signal checks, as Python runs signal
     /// handlers on the main thread alone.
     #[pyfunction]
-    fn serve_lsp(py: Python<'_>, stdout: Py<PyAny>, version: String) -> PyResult<i64> {
+    #[pyo3(signature = (stdout, version, stdin=None, reader=None))]
+    fn serve_lsp(
+        py: Python<'_>,
+        stdout: Py<PyAny>,
+        version: Option<String>,
+        stdin: Option<Bound<'_, PyAny>>,
+        reader: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<i64> {
         use super::lsp;
+        // None (L5): the source tree's fallback, as `cli_main`.
+        let version = version.unwrap_or_else(|| pietto_cli_core::cli::_FALLBACK_VERSION.to_owned());
         let (sender, receiver) = std::sync::mpsc::channel();
-        // Left blocked at exit, as Python's daemon reader.
-        std::thread::spawn(move || {
-            pietto_lsp::_lsp::_read_frames(std::io::stdin(), |item| {
-                let _ = sender.send(item);
-            });
-        });
+        let put = move |item| {
+            let _ = sender.send(item);
+        };
+        if let (Some(stdin), Some(reader)) = (stdin, reader) {
+            lsp::Feed::start(&stdin.call_method0("fileno")?, &reader, put)?;
+        } else {
+            // Left blocked at exit, as Python's daemon reader.
+            std::thread::spawn(move || pietto_lsp::_lsp::_read_frames(std::io::stdin(), put));
+        }
         let (code, interrupt) = py.detach(move || {
             let (checks, check_requests) = std::sync::mpsc::channel();
             std::thread::scope(|scope| {
@@ -474,7 +605,9 @@ mod _native {
                             lsp::Stderr,
                             &version,
                         );
-                        (server.run(), interrupt.take())
+                        let code = server.run();
+                        let raised = server.raised.take().and_then(lsp::raised);
+                        (code, interrupt.take().or(raised))
                     })
                 });
                 // Ends once the server has dropped `checks` (it returned or panicked).
@@ -900,11 +1033,24 @@ mod _native {
     /// runtime's hold their recorded bytes (R-W9-52), checked on every call; otherwise the digest
     /// of the installed code, as the pure build computes a new identity after a change (R-W9-53).
     /// `release` is the ANTLR runtime's, which the shell takes, as the pure identity does, from
-    /// the one distribution on `sys.path` that owns the imported runtime.
+    /// the one distribution on `sys.path` that owns the imported runtime. Without `release` the
+    /// shell ships no ANTLR runtime (L5, lead ruling R-L5-8): the runtime is neither checked nor
+    /// hashed.
     #[pyfunction]
-    #[pyo3(pass_module)]
-    fn code_identity(module: &Bound<'_, PyModule>, release: String) -> PyResult<Option<String>> {
+    #[pyo3(pass_module, signature = (release=None))]
+    fn code_identity(
+        module: &Bound<'_, PyModule>,
+        release: Option<String>,
+    ) -> PyResult<Option<String>> {
         let file: std::path::PathBuf = module.getattr("__file__")?.extract()?;
+        let Some(release) = release else {
+            return Ok(module.py().detach(|| {
+                pietto_execution::execution::_identity::native_identity_alone(
+                    &file,
+                    super::CODE_IDENTITY,
+                )
+            }));
+        };
         // The pure identity's `import antlr4`; a runtime without a file has no owner.
         let antlr = module.py().import("antlr4")?.getattr("__file__").ok();
         let Some(antlr) = antlr.and_then(|antlr| antlr.extract::<std::path::PathBuf>().ok()) else {
@@ -920,6 +1066,26 @@ mod _native {
         }))
     }
 
+    /// The shell's `supported_compatibility()` after L5 (R-L5-8): the compiled schema's
+    /// `VERSIONS` and this install's code identity, or `CompiledError("COMPILED_CODE_ORIGIN")`
+    /// (module `pietto._project.project_compiled_schema`, as 0.2.3 raises it), as the pure
+    /// `semantic_build_identity()` refuses.
+    #[pyfunction]
+    #[pyo3(pass_module)]
+    fn supported_compatibility<'py>(
+        module: &Bound<'py, PyModule>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+        let py = module.py();
+        let identity = code_identity(module, None)?
+            .ok_or_else(|| super::CompiledError::new_err("COMPILED_CODE_ORIGIN"))?;
+        let mut values = pietto_project_base::_project::project_compiled_schema::VERSIONS
+            .iter()
+            .map(|version| version.into_bound_py_any(py))
+            .collect::<PyResult<Vec<_>>>()?;
+        values.push(identity.into_bound_py_any(py)?);
+        pyo3::types::PyTuple::new(py, values)
+    }
+
     /// Private test hook: panics, so a test can see fd 2 stay clean (blueprint 2.5 witness).
     #[pyfunction]
     fn _panic_witness() {
@@ -929,14 +1095,97 @@ mod _native {
 
 /// The Python ends of `serve_lsp`.
 mod lsp {
-    use pietto_lsp::_lsp::{_Inbox, Inbound};
+    use pietto_lsp::_lsp::{_Inbox, _Raised, Inbound};
+    use pyo3::exceptions::{PyException, PyOSError, PyValueError};
     use pyo3::prelude::*;
-    use pyo3::types::PyBytes;
+    use pyo3::types::{PyBytes, PyDict};
     use std::cell::Cell;
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
     use std::rc::Rc;
+    use std::sync::Mutex;
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use std::time::Duration;
+
+    /// py `serve`'s reader thread over any descriptor (R-L5-4): the shell's `reader(descriptor,
+    /// size, put)` runs on a Python daemon thread and calls `os.read(descriptor, size())` until
+    /// `size()` is 0, handing each result to `put`, or None for the exception that ends py's
+    /// `_read_frames`; `_read_frames` frames them on a Rust thread. Neither call releases the
+    /// GIL, so the reader waits on Python only inside `os.read`: CPython 3.12 and 3.13 end a
+    /// thread that wakes there while the interpreter exits by unwinding its stack, which a Rust
+    /// frame on it would turn into an abort.
+    #[pyclass(frozen, module = "pietto._native")]
+    pub(crate) struct Feed {
+        sizes: Mutex<Receiver<usize>>,
+        chunks: Sender<Option<Vec<u8>>>,
+    }
+
+    #[pymethods]
+    impl Feed {
+        /// How many bytes the framing reads next; 0 once it has stopped.
+        fn size(&self) -> usize {
+            self.sizes
+                .lock()
+                .map_or(0, |sizes| sizes.recv().unwrap_or(0))
+        }
+
+        fn put(&self, chunk: Option<&[u8]>) {
+            let _ = self.chunks.send(chunk.map(<[u8]>::to_vec));
+        }
+    }
+
+    impl Feed {
+        /// py `threading.Thread(target=_read_frames, args=(stdin.fileno(), inbox),
+        /// daemon=True).start()`, with the shell's `reader` as the target.
+        pub(crate) fn start(
+            descriptor: &Bound<'_, PyAny>,
+            reader: &Bound<'_, PyAny>,
+            put: impl FnMut(Inbound) + Send + 'static,
+        ) -> PyResult<()> {
+            let py = reader.py();
+            let (size, sizes) = mpsc::channel();
+            let (chunk, chunks) = mpsc::channel();
+            // First: the reader's first `size` waits for it while holding the GIL. Left waiting
+            // at exit, as the reader it serves; it ends once `feed` is dropped.
+            std::thread::spawn(move || pietto_lsp::_lsp::_read_frames(Fed { size, chunks }, put));
+            let feed = Feed {
+                sizes: Mutex::new(sizes),
+                chunks: chunk,
+            };
+            let feed = Bound::new(py, feed)?;
+            let options = PyDict::new(py);
+            options.set_item("target", reader)?;
+            options.set_item(
+                "args",
+                (descriptor, feed.getattr("size")?, feed.getattr("put")?),
+            )?;
+            options.set_item("daemon", true)?;
+            py.import("threading")?
+                .getattr("Thread")?
+                .call((), Some(&options))?
+                .call_method0("start")?;
+            Ok(())
+        }
+    }
+
+    /// py `os.read(stdin, n)` in `_read_messages`: what the shell's reader read for `n`.
+    struct Fed {
+        size: Sender<usize>,
+        chunks: Receiver<Option<Vec<u8>>>,
+    }
+
+    impl Read for Fed {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let chunk = self
+                .size
+                .send(buf.len())
+                .ok()
+                .and_then(|()| self.chunks.recv().ok().flatten())
+                .ok_or_else(|| io::Error::other("the reader's os.read raised"))?;
+            let read = chunk.len().min(buf.len());
+            buf[..read].copy_from_slice(&chunk[..read]);
+            Ok(read)
+        }
+    }
 
     /// The reader's queue. While it waits, Python's signal handlers run (py: a blocking
     /// `queue.get` is interrupted): each `checks` request is answered on the caller's thread
@@ -973,10 +1222,8 @@ mod lsp {
         }
     }
 
-    /// The `stdout` passed to `serve` (py: `_send`'s `write`, then `flush`).
-    ///
-    /// shortcut: any exception ends the session as closed output, where Python does so only for
-    /// OSError and ValueError; upgrade if a caller passes a stream that raises others.
+    /// The `stdout` passed to `serve` (py: `_send`'s `write`, then `flush`): an OSError or
+    /// ValueError is closed output; any other exception is a `_Raised`.
     pub(crate) struct Stream(pub(crate) Py<PyAny>);
 
     impl Write for Stream {
@@ -987,14 +1234,38 @@ mod lsp {
                     .bind(py)
                     .call_method1("write", (frame,))
                     .map(|_| buf.len())
+                    .map_err(|error| output_error(py, error))
             })
-            .map_err(io::Error::other)
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            Python::attach(|py| self.0.bind(py).call_method0("flush").map(drop))
-                .map_err(io::Error::other)
+            Python::attach(|py| {
+                self.0
+                    .bind(py)
+                    .call_method0("flush")
+                    .map(drop)
+                    .map_err(|error| output_error(py, error))
+            })
         }
+    }
+
+    /// py `_send`'s `except (OSError, ValueError)`: closed output; any other exception is a
+    /// `_Raised`.
+    fn output_error(py: Python<'_>, error: PyErr) -> io::Error {
+        if error.is_instance_of::<PyOSError>(py) || error.is_instance_of::<PyValueError>(py) {
+            return io::Error::other(error);
+        }
+        let exception = error.is_instance_of::<PyException>(py);
+        io::Error::other(_Raised {
+            error: Box::new(error),
+            exception,
+        })
+    }
+
+    /// The exception a `_Raised` holds.
+    pub(crate) fn raised(error: io::Error) -> Option<PyErr> {
+        let raised = error.into_inner()?.downcast::<_Raised>().ok()?;
+        raised.error.downcast::<PyErr>().ok().map(|error| *error)
     }
 
     /// `sys.stderr` as `_report` reaches it: looked up on each call and skipped when None; the

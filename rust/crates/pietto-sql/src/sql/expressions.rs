@@ -143,7 +143,7 @@ pub fn lookup<V: Copy>(table: &[(&str, V)], key: &str) -> Option<V> {
         .map(|(_, value)| *value)
 }
 
-fn int_value(expression: &ExpressionIR) -> Option<i64> {
+fn int_value(expression: &ExpressionIR) -> Option<i128> {
     match expression {
         ExpressionIR::LiteralIR(literal) => match literal.value {
             StaticValue::Int(value) => Some(value),
@@ -476,7 +476,7 @@ pub const _ARITHMETIC_OPERATORS: &[&str] = &["+", "-", "*", "/", "%"];
 pub const _WIDENED_OPERATORS: &[&str] = &["+", "-", "*", "%"];
 
 /// py: `sql/expressions.py:423`: `range(-(1 << 31), 1 << 31)`.
-pub const _INT4: std::ops::Range<i64> = -(1 << 31)..(1 << 31);
+pub const _INT4: std::ops::Range<i128> = -(1 << 31)..(1 << 31);
 
 /// py: `sql/expressions.py:426`
 pub fn _may_be_int4(expression: &ExpressionIR) -> bool {
@@ -1644,7 +1644,7 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
             if arguments_ir[1..]
                 .iter()
                 .filter_map(int_value)
-                .any(|index| !(-(1i64 << 31)..=(1i64 << 31) - 1).contains(&index))
+                .any(|index| !(-(1i128 << 31)..=(1i128 << 31) - 1).contains(&index))
             {
                 return Err(value_error(
                     "PostgreSQL substring index is outside signed int32 range",
@@ -1794,7 +1794,7 @@ pub fn _signed_int_literal(expression: &ExpressionIR) -> Option<i128> {
         }
         expression = &unary.operand;
     }
-    int_value(expression).map(|value| sign * i128::from(value))
+    int_value(expression).map(|value| sign * value)
 }
 
 /// py: `sql/expressions.py:1661`

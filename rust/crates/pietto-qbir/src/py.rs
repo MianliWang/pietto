@@ -296,6 +296,12 @@ pub fn same_objects<A: PyId, B: PyId>(actual: &[A], expected: &[B]) -> bool {
 }
 
 py_id_union! {
+    ProjectIRQueryBlockGrainOriginOrProjectIRQueryBlockRowDomainOriginEtc483671 {
+        ProjectIRQueryBlockGrainOrigin, ProjectIRQueryBlockRowDomainOrigin,
+    }
+    crate::_project::project_query_block_ir::ProjectIRQueryBlockOutputEffect {
+        ProjectIREffectEvidence, ProjectIRQueryBlockEffectEvidence,
+    }
     crate::_project::project_query_block_ir::ProjectIRQueryBlockWindowSelectedEvidence {
         ProjectConcreteWindowComputation, ProjectModuleWindowOutputFact,
     }

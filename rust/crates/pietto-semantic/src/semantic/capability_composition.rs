@@ -1,15 +1,19 @@
 //! Mirror of `pietto.semantic.capability_composition` (`src/pietto/semantic/capability_composition.py`, 438 lines; Pietto 191f0eed).
 //!
 //! The result carriers are built only by `compose_capability_profiles`, which satisfies their
-//! `__post_init__` invariants by construction, so they are plain structs here. `id(x)` and `is`
-//! on profiles are `Arc::ptr_eq`; dict and set keys on references and facts compare by value.
+//! `__post_init__` invariants by construction, so they are plain structs here; each keeps its
+//! `__post_init__` for a value built by hand (Python's exact-type checks are the Rust types).
+//! `id(x)` and `is` on profiles are `Arc::ptr_eq`; dict and set keys on references and facts
+//! compare by value.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-use crate::semantic::capability_facts::CapabilityFact;
+use pyvalue::PyError;
+
+use crate::semantic::capability_facts::{CapabilityFact, value_error};
 use crate::semantic::capability_profiles::{
     CapabilityProfileBaseOccurrence, CapabilityProfileFactOccurrence, CapabilityProfileKind,
     CapabilityProfileReference, StaticCapabilityProfile,
@@ -85,6 +89,26 @@ pub struct CapabilityProfileCompositionBlocker {
     pub reference_chain: Vec<Reference>,
 }
 
+impl CapabilityProfileCompositionBlocker {
+    /// py: line 43 (the exact-type checks are the Rust types)
+    ///
+    /// # Errors
+    /// Python's `ValueError` for an empty profile tuple or reference chain.
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        if self.profiles.is_empty() {
+            return Err(value_error(
+                "composition blocker requires an exact profile tuple",
+            ));
+        }
+        if self.reference_chain.is_empty() {
+            return Err(value_error(
+                "composition blocker requires an exact reference chain",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// py: `semantic/capability_composition.py:72`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EffectiveCapabilityProfileFactOccurrence {
@@ -92,6 +116,19 @@ pub struct EffectiveCapabilityProfileFactOccurrence {
     pub occurrence: Arc<CapabilityProfileFactOccurrence>,
 }
 impl EffectiveCapabilityProfileFactOccurrence {
+    /// py: line 76
+    ///
+    /// # Errors
+    /// Python's `ValueError` when the occurrence's owner is not the profile's reference.
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        if !Arc::ptr_eq(&self.occurrence.owner, &self.profile.profile) {
+            return Err(value_error(
+                "effective occurrence requires exact owner authority",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn fact(&self) -> Arc<CapabilityFact> {
         self.occurrence.fact.clone()
     }
@@ -106,6 +143,63 @@ pub struct CapabilityProfileCompositionSuccess {
     pub effective_occurrences: Vec<Arc<EffectiveCapabilityProfileFactOccurrence>>,
 }
 impl CapabilityProfileCompositionSuccess {
+    /// py: line 96 (the exact-type checks are the Rust types)
+    ///
+    /// # Errors
+    /// Python's `ValueError` for a non-BASE base, a non-OVERLAY overlay, a dependency order
+    /// that is not exactly the selected profiles (base first), or effective occurrences that
+    /// are not every ordered profile's occurrences in order.
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        if self.base.kind != CapabilityProfileKind::Base {
+            return Err(value_error(
+                "successful composition requires a BASE profile",
+            ));
+        }
+        if self
+            .overlays
+            .iter()
+            .any(|profile| profile.kind != CapabilityProfileKind::Overlay)
+        {
+            return Err(value_error(
+                "successful composition requires OVERLAY profiles",
+            ));
+        }
+        let selected: HashSet<*const StaticCapabilityProfile> = std::iter::once(&self.base)
+            .chain(&self.overlays)
+            .map(Arc::as_ptr)
+            .collect();
+        let ordered: HashSet<*const StaticCapabilityProfile> =
+            self.dependency_order.iter().map(Arc::as_ptr).collect();
+        if self
+            .dependency_order
+            .first()
+            .is_none_or(|first| !Arc::ptr_eq(first, &self.base))
+            || self.dependency_order.len() != self.overlays.len() + 1
+            || selected.len() != self.overlays.len() + 1
+            || ordered != selected
+        {
+            return Err(value_error(
+                "successful composition requires exact selected authority",
+            ));
+        }
+        let expected = self.dependency_order.iter().flat_map(|profile| {
+            profile
+                .capability_occurrences
+                .iter()
+                .map(move |occurrence| (Arc::as_ptr(profile), Arc::as_ptr(occurrence)))
+        });
+        let actual = self
+            .effective_occurrences
+            .iter()
+            .map(|item| (Arc::as_ptr(&item.profile), Arc::as_ptr(&item.occurrence)));
+        if !expected.eq(actual) {
+            return Err(value_error(
+                "successful composition requires canonical fact authority",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn facts(&self) -> Vec<Arc<CapabilityFact>> {
         self.effective_occurrences
             .iter()
@@ -120,6 +214,21 @@ pub struct CapabilityProfileCompositionBlocked {
     pub base: Profile,
     pub overlays: Vec<Profile>,
     pub blockers: Vec<Arc<CapabilityProfileCompositionBlocker>>,
+}
+
+impl CapabilityProfileCompositionBlocked {
+    /// py: line 155 (the exact-type checks are the Rust types)
+    ///
+    /// # Errors
+    /// Python's `ValueError` without blocker evidence.
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        if self.blockers.is_empty() {
+            return Err(value_error(
+                "blocked composition requires exact blocker evidence",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// py: `type CapabilityProfileCompositionResult = Success | Blocked`

@@ -4,9 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/main.rs); any [[test]] below it stays its own binary.
+autotests = false
 
 [lints]
 workspace = true
+
+[features]
+# Test seam (L5 rulings 2026-12-07 09:18Z, 10:37Z and 11:03Z): `forge_hooks`, what the forge
+# ports patch in the output writers. Dev-dependencies only; no release build sets it.
+forge-hooks = []
 
 [dependencies]
 pietto-argparse = { path = "../pietto-argparse" }
@@ -21,5 +28,24 @@ rustix = { version = "=1.1.6", default-features = false, features = ["fs", "proc
 pietto-winfs = { path = "../pietto-winfs" }
 
 [dev-dependencies]
+pietto-cli-text = { path = ".", features = ["forge-hooks"] }
 pietto-ir = { path = "../pietto-ir", features = ["oracle-codec"] }
 sha2 = { version = "=0.11.1", default-features = false }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# path_writer_windows is named by CI; the two oracle files set the process's working directory;
+# forge_l5fp_emit1 counts the process's open descriptors.
+[[test]]
+name = "path_writer_windows"
+
+[[test]]
+name = "batch_output_oracle"
+
+[[test]]
+name = "path_writer_oracle"
+
+[[test]]
+name = "forge_l5fp_emit1"

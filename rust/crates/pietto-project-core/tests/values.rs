@@ -4,12 +4,12 @@
 //! ```text
 //! PIETTO_AST_DUMPS=<dump_ast.py OUT_DIR> PIETTO_VALUES_HANDMADE=<HANDMADE_OUT> \
 //! PIETTO_VALUES_FACTS=<dump_values.py OUT.jsonl> \
-//!     cargo test -p pietto-project-core --test values -- --ignored
+//!     cargo test -p pietto-project-core --test values
 //! ```
 //!
 //! The fact lines are the ones `tools/pcore2/dump_values.py` writes.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
@@ -129,12 +129,15 @@ fn facts(ast: &mut Ast) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS, PIETTO_VALUES_HANDMADE and PIETTO_VALUES_FACTS"]
 fn corpus_values_facts() {
-    let expected = common::expected("PIETTO_VALUES_FACTS");
+    let expected = common::expected("PIETTO_VALUES_FACTS", "values.jsonl.zst");
     let needles = ["\"ValuesBody\"", "\"TableFunctionFromClause\""];
     let (mut total, mut with_facts, mut lines, mut failures) = (0, 0, 0, Vec::new());
-    for (name, mut ast, _) in common::sources("PIETTO_VALUES_HANDMADE", &needles) {
+    for (name, mut ast, _) in common::sources(
+        "PIETTO_VALUES_HANDMADE",
+        "values-handmade.pack.zst",
+        &needles,
+    ) {
         let found = facts(&mut ast);
         total += 1;
         with_facts += usize::from(!found.is_empty());

@@ -122,6 +122,10 @@ pub fn live_template(
     outcome: &Outcome,
     supported: &[CompiledValue],
 ) -> Result<Option<Arc<ExecutionTemplate>>, Raised> {
+    #[cfg(feature = "fault-seam")]
+    if let Some(class) = seam::LIVE_TEMPLATE_RAISES.get() {
+        return Err(Raised::new(class, ""));
+    }
     let artifact = match outcome {
         Outcome::EmissionOutcome(outcome) => {
             if outcome.status != "VERIFIED" {
@@ -550,4 +554,14 @@ pub fn result_schema(request: &ExecutionRequest) -> Result<SchemaRef, Raised> {
     let producer = bind_stored_output(output, &request.route).map_err(results_raised)?;
     let binding = bind_arrow(&producer, None, None, None, None, None).map_err(results_raised)?;
     Ok(binding.schema.clone())
+}
+
+/// Test seam (feature `fault-seam`, dev-dependencies only): the class `live_template` raises on
+/// this thread, as Python's tests replace it (`test_sql_compile_api.py`'s `overflow`).
+#[cfg(feature = "fault-seam")]
+pub mod seam {
+    thread_local! {
+        pub static LIVE_TEMPLATE_RAISES: std::cell::Cell<Option<&'static str>> =
+            const { std::cell::Cell::new(None) };
+    }
 }

@@ -1,0 +1,47 @@
+shape CustomerRow:
+    id: Int
+    customer_key = unique(id)
+shape OrderRow:
+    id: Int
+    customer_id: Int
+    amount: Int | None
+    order_key = unique(id)
+source customers: CustomerRow = postgres.table("customers")
+source orders: OrderRow = postgres.table("orders")
+source opaque = postgres.table("opaque")
+query plain:
+    from orders
+    select:
+        id
+relationship customer_orders(customer: CustomerRow, orders: OrderRow):
+    customer.id == orders.customer_id
+query joined_a:
+    from customers
+    let order_input = orders
+    inner join order_input on customer_orders(customers, order_input)
+    select:
+        order_id = order_input.id
+query repeated_join:
+    from customers
+    let first_orders = orders
+    inner join first_orders on customer_orders(customers, first_orders)
+    let second_orders = orders
+    inner join second_orders on customer_orders(customers, second_orders)
+    select:
+        id
+query computed_orders:
+    from orders
+    select:
+        customer_id
+        adjusted = amount + 1
+query lineage_blocked_join:
+    from customers
+    let computed = computed_orders
+    inner join computed on customers.id == computed.customer_id
+    select:
+        id
+query unknown_child:
+    from opaque
+    select:
+        id
+export query joined_a

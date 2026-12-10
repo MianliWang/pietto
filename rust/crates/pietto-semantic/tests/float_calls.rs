@@ -2,11 +2,13 @@
 //!
 //! ```text
 //! PIETTO_FLOAT_CALLS=<tools/semantic/dump_float_calls.py OUT.jsonl> \
-//!     cargo test -p pietto-semantic --test float_calls -- --ignored --nocapture
+//!     cargo test -p pietto-semantic --test integration float_calls:: -- --nocapture
 //! ```
 //!
 //! Each call is replayed on its script document; the normalized script's document bytes and
 //! the diagnostics' `repr`s are compared.
+
+use crate::vectors;
 
 use pietto_ast::codec::{decode_document, encode_document};
 use pietto_semantic::semantic::constructor_calls::normalize_float_calls;
@@ -40,10 +42,8 @@ fn items(value: &Value) -> &[Value] {
 }
 
 #[test]
-#[ignore = "needs PIETTO_FLOAT_CALLS from tools/semantic/dump_float_calls.py"]
 fn normalize_float_calls_match_the_oracle() {
-    let path = std::env::var_os("PIETTO_FLOAT_CALLS").expect("PIETTO_FLOAT_CALLS");
-    let lines = std::fs::read_to_string(path).expect("calls");
+    let lines = vectors::oracle_text("PIETTO_FLOAT_CALLS", "float_calls.jsonl.zst");
     let (mut equal, mut changed, mut with_diagnostics, mut failures) = (0, 0, 0, Vec::new());
     for line in lines.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");

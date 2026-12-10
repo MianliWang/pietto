@@ -1,0 +1,28 @@
+shape Row:
+    id: Int
+    cat: Text
+source items: Row = postgres.table("items")
+table base:
+    from items
+    select:
+        id
+        cat
+table q1:
+    from base
+    select:
+        id
+        cat
+        rn = row_number() window(partition by cat order by id)
+    qualify:
+        rn <= 2
+table q2:
+    from q1
+    select:
+        id
+        rk = row_number() window(order by id)
+    qualify:
+        rk <= 5
+query reader:
+    from q2
+    select:
+        id

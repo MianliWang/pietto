@@ -1,0 +1,8 @@
+shape User:
+    tenant_id: UUID
+    email: Text(max = 255)
+    deleted_at: Timestamp | None
+
+    user_email_idx = index(email)
+    tenant_email_idx = index(tenant_id, email)
+    active_user_email_idx = index(email) when deleted_at is None

@@ -14,7 +14,7 @@ use crate::semantic::capability_facts::{
 };
 use crate::semantic::capability_inventory::is_in;
 
-const FREEZE: &str = "Window capabilities";
+const FREEZE: &str = "Window capabilities forbid exact duplicate facts";
 
 pub const _WINDOW_IDENTITIES: &[&str] = &[
     "row_number",

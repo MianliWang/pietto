@@ -1,0 +1,19 @@
+shape Row:
+    id: Int
+    value: Int | None
+    flag: Bool | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    group by:
+        id
+    select:
+        total = count()
+        w = rank() window(order by total)
+    having:
+        total > 0
+    qualify:
+        w <= 3
+    order by:
+        total
+    limit 2

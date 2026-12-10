@@ -1,0 +1,7 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table(1)
+query result:
+    from rows
+    select:
+        id

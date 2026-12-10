@@ -13,7 +13,7 @@ use std::os::fd::{AsFd, OwnedFd};
 #[cfg(unix)]
 use indexmap::IndexMap;
 #[cfg(unix)]
-use pietto_drivers::in_process::{self, Admitted};
+use pietto_drivers::in_process::Admitted;
 use pyvalue::json::{Key, Value};
 #[cfg(unix)]
 use rusqlite::Connection;
@@ -80,6 +80,30 @@ pub const KINDS: &[(&str, &str)] = &[
     ("UUID", "uuid"),
 ];
 
+/// Test-only seams (L5 ruling Q2(b): Python's tests replace `Sink.submit`, the sink's
+/// `commit` and `Sink.query`), for this thread.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
+    thread_local! {
+        /// `submit` of these positions commits, then loses its reply (INJECTED_LOST_REPLY).
+        pub(crate) static LOST: RefCell<BTreeSet<i64>> = const { RefCell::new(BTreeSet::new()) };
+        /// `submit` of these positions fails before any effect (INJECTED_UNAVAILABLE).
+        pub(crate) static ABSENT: RefCell<BTreeSet<i64>> = const { RefCell::new(BTreeSet::new()) };
+        /// Each effect commit happens, then its reply is lost.
+        pub(crate) static COMMIT_LOST: Cell<bool> = const { Cell::new(false) };
+        /// The position of every `query` call.
+        pub(crate) static QUERIES: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
+        /// `_admit` refuses (SINK_BUDGET).
+        pub(crate) static OVER_BUDGET: Cell<bool> = const { Cell::new(false) };
+        /// The effect INSERT fails as SQLITE_FULL (rolled back).
+        pub(crate) static FULL: Cell<bool> = const { Cell::new(false) };
+        /// `close` closes the connection and reports its close as failed.
+        pub(crate) static CLOSE_FAILS: Cell<bool> = const { Cell::new(false) };
+    }
+}
+
 /// py: `_project/project_job_sink.py:78`
 pub const SCHEMA: &[&str] = &[
     "CREATE TABLE sink(singleton INTEGER PRIMARY KEY CHECK (singleton = 1), identity TEXT NOT NULL, format TEXT NOT NULL, namespace TEXT NOT NULL, epoch INTEGER NOT NULL CHECK (epoch >= 1), retention TEXT NOT NULL) STRICT",
@@ -88,6 +112,10 @@ pub const SCHEMA: &[&str] = &[
 
 /// py: `_project/project_job_sink.py:91` (`_wall = time.time`): the trusted host wall clock.
 pub fn _wall() -> f64 {
+    #[cfg(all(test, unix))]
+    if let Some(now) = crate::_project::project_job_replay::WALL.get() {
+        return now;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
@@ -327,7 +355,7 @@ pub fn expected_schema() -> JobResult<Vec<Vec<SqlValue>>> {
 /// Admitted first (lead ruling R-W9-39): not while another SQLite copy of this process may hold it.
 pub fn _connect(root: &str, busy: f64) -> JobResult<Admitted<Connection>> {
     let path = join(root, DATABASE);
-    let held = in_process::admit(std::path::Path::new(&path))
+    let held = crate::_project::project_job_workspace::admit_database(&path)
         .map_err(|_| sink_error("SINK_IN_PROCESS"))?;
     let uri = format!("file:{}?mode=rw", quote(&path));
     let connection = Connection::open_with_flags(
@@ -620,6 +648,14 @@ pub struct Sink {
     _retired: Cell<bool>,
 }
 
+/// Test-only (L5 ruling Q2(b): Python sets `_pid`): this handle as another process sees it.
+#[cfg(all(test, target_os = "linux"))]
+impl Sink {
+    pub(crate) fn forge_pid(&mut self, pid: rustix::process::Pid) {
+        self._pid = pid;
+    }
+}
+
 #[cfg(unix)]
 impl std::fmt::Debug for Sink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -731,6 +767,8 @@ impl Sink {
             .borrow_mut()
             .take()
             .is_some_and(|c| c.close_with(|c| c.close().is_err()));
+        #[cfg(test)]
+        let failure = failure || fault::CLOSE_FAILS.get();
         drop(self._root_fd.borrow_mut().take());
         if failure {
             return Err(sink_error("SINK_CLOSE"));
@@ -832,6 +870,10 @@ impl Sink {
 
     /// py: line 518
     pub fn _admit(&self, payload: i64) -> JobResult<()> {
+        #[cfg(test)]
+        if fault::OVER_BUDGET.get() {
+            return Err(sink_error("SINK_BUDGET"));
+        }
         let root = self._root_fd.borrow();
         let root = root.as_ref().expect("open until closed");
         let mut total = 0;
@@ -883,6 +925,20 @@ impl Sink {
     /// py: line 536
     /// Insert this exact typed row once, or report the existing decision.
     pub fn submit(&self, effect: &SinkEffect) -> JobResult<SinkReply> {
+        #[cfg(test)]
+        {
+            if fault::ABSENT.with_borrow(|absent| absent.contains(&effect.position)) {
+                return Err(sink_error("INJECTED_UNAVAILABLE"));
+            }
+            if fault::LOST.with_borrow(|lost| lost.contains(&effect.position)) {
+                self._submit(effect)?;
+                return Err(sink_error("INJECTED_LOST_REPLY"));
+            }
+        }
+        self._submit(effect)
+    }
+
+    fn _submit(&self, effect: &SinkEffect) -> JobResult<SinkReply> {
         let connection = self.r#use()?;
         _request(effect)?;
         if !self._context(effect) {
@@ -932,6 +988,16 @@ impl Sink {
                     now as i64,
                 ),
             );
+            #[cfg(test)]
+            let inserted = inserted.and_then(|()| {
+                if fault::FULL.get() {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                        Some("injected full".to_owned()),
+                    ));
+                }
+                Ok(())
+            });
             match inserted {
                 Ok(()) => Ok(Ok((identity, sequence, now as i64))),
                 Err(rusqlite::Error::SqliteFailure(failure, _))
@@ -967,7 +1033,18 @@ impl Sink {
                 });
             }
         };
-        if commit(&connection).is_err() {
+        let committed = commit(&connection);
+        #[cfg(test)]
+        let committed = committed.and_then(|()| {
+            if fault::COMMIT_LOST.get() {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                    Some("injected lost reply".to_owned()),
+                ));
+            }
+            Ok(())
+        });
+        if committed.is_err() {
             drop(connection);
             self.retire();
             return Err(sink_error("SINK_COMMIT_UNKNOWN"));
@@ -983,6 +1060,8 @@ impl Sink {
     /// py: line 613
     /// Compare the stored effect of this exact key with the expected row.
     pub fn query(&self, effect: &SinkEffect) -> JobResult<SinkReply> {
+        #[cfg(test)]
+        fault::QUERIES.with_borrow_mut(|calls| calls.push(effect.position));
         self.r#use()?;
         _request(effect)?;
         if !self._context(effect) {

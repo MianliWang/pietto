@@ -137,6 +137,8 @@ impl WindowInputScope {
         expression: Expr,
         field_qualifier: &str,
     ) -> Option<Arc<WindowInputBinding>> {
+        #[cfg(feature = "forge-counters")]
+        crate::forge_counters::hit("semantic.window_input_analysis.WindowInputScope.resolve");
         let name = match expression {
             Expr::NameExpr(id) => &ast.get(id).name,
             Expr::DottedNameExpr(id) => {
@@ -170,6 +172,8 @@ pub fn build_window_input_scope(
     type_expansions: Option<&TypeExpansions>,
     let_extrema: bool,
 ) -> Arc<WindowInputScope> {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit("semantic.window_input_analysis.build_window_input_scope");
     let group_by_clause = match *definition {
         DerivedRelation::TableDef(id) => ast.get(id).group_by_clause,
         DerivedRelation::QueryDef(id) => ast.get(id).group_by_clause,

@@ -1,0 +1,9 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = postgres.table("lhs")
+query result(low: Int):
+    from lhs
+    where id > low
+    select:
+        id

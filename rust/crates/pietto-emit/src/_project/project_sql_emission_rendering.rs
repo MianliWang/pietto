@@ -162,6 +162,8 @@ pub fn render_sql(
     ast: &Ast,
     select: &Arc<crate::_project::project_sql_emission_ast::SQLSelect>,
 ) -> Raises<Arc<RenderedSQL>> {
+    #[cfg(feature = "forge-hooks")]
+    crate::_project::forge_hooks::called("rendering.render_sql");
     use crate::_project::project_sql_emission_ast::{SQLSelect, terminal_ref};
     use crate::py::{SQLColumnOrSQLLiteralColumn as C, SQLScanOrSQLNamedUse as Scanned};
     fn body(w: &mut _Writer<'_>, body: &SQLSelect, subject: &Subject) -> Raises<()> {

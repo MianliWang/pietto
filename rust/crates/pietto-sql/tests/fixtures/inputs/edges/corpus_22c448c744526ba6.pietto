@@ -1,0 +1,26 @@
+shape Acct:
+    n: Int | None
+source accts: Acct = postgres.table("accts")
+table sums:
+    from accts
+    select:
+        a = None + None
+table signs:
+    from accts
+    select:
+        b = coalesce(-None, n)
+table nothing:
+    from accts
+    let k = None
+    select:
+        c = None
+        d = k
+query later:
+    from nothing
+    select:
+        c
+query typed:
+    from accts
+    select:
+        e = n + None
+        f = None

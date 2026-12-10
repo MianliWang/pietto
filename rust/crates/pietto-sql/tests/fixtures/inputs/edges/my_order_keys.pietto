@@ -1,0 +1,49 @@
+shape Item:
+    id: Int
+    qty: Int
+    price: Float
+    label: Text
+    item_key = unique(id)
+source items: Item = mysql.table("items")
+source people = mysql.table("people")
+source goods: Item = mysql.table("goods_table")
+query captured_case_unknown:
+    from people
+    select:
+        EMAIL = nick
+        id
+    order by:
+        email
+query alias_qualifier:
+    from goods
+    select:
+        qty = goods.price
+        id
+    order by:
+        -qty
+query case_positions:
+    from people
+    select:
+        name = nick
+        NAME = email
+    order by:
+        name
+query qualify_unnamed:
+    from items
+    select:
+        id
+        lower(label)
+    qualify:
+        row_number() window(order by id) <= 2
+query first_zero:
+    from items
+    select:
+        id
+        f = first_value(qty) window(order by id rows between 0 preceding and current row)
+query count_window_grouped:
+    from items
+    group by label
+    select:
+        label
+        s = sum(qty)
+        c = count(s) window(order by label)

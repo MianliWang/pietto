@@ -1,0 +1,27 @@
+shape Item:
+    id: Int
+    item_key = unique(id)
+source items: Item = postgres.table("items")
+source people = postgres.table("people")
+table ta:
+    from items
+    select:
+        id
+table tb:
+    from items
+    select:
+        id
+query two_any:
+    from items
+    select:
+        id
+        hit = any(a.id == items.id for a in tb) and any(b.id == items.id for b in ta)
+table t:
+    from people
+    select:
+        name = nick
+        lower(email)
+query reads_case:
+    from t
+    select:
+        Name

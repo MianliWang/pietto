@@ -3,10 +3,10 @@
 //! ```text
 //! PIETTO_AST_DUMPS=<dump_ast.py OUT_DIR> PIETTO_REXPR_HANDMADE=<HANDMADE_OUT> \
 //! PIETTO_REXPR_FACTS=<dump_rexpr.py OUT.jsonl> \
-//!     cargo test -p pietto-project-core --test rexpr -- --ignored
+//!     cargo test -p pietto-project-core --test rexpr
 //! ```
 
-mod common;
+use crate::common;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -22,6 +22,8 @@ fn attempt(call: impl FnOnce() -> String) -> String {
             .cloned()
             .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
             .unwrap_or_default();
+        // A panic may already carry its kind (`"ValueError: ..."`, the crate's convention).
+        let message = message.strip_prefix("ValueError: ").unwrap_or(&message);
         format!("E ValueError: {message}")
     })
 }
@@ -67,12 +69,15 @@ fn facts(ast: &Ast) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS, PIETTO_REXPR_HANDMADE and PIETTO_REXPR_FACTS"]
 fn corpus_expression_readers() {
-    let expected = common::expected("PIETTO_REXPR_FACTS");
-    std::panic::set_hook(Box::new(|_| {}));
+    let expected = common::expected("PIETTO_REXPR_FACTS", "rexpr.jsonl.zst");
+    let quiet = crate::thread_hook::thread_panic_hook(|_| {});
     let (mut total, mut lines, mut failures) = (0, 0, Vec::new());
-    for (name, ast, _) in common::sources("PIETTO_REXPR_HANDMADE", &["\"BlockRelationDef\""]) {
+    for (name, ast, _) in common::sources(
+        "PIETTO_REXPR_HANDMADE",
+        "rexpr-handmade.pack.zst",
+        &["\"BlockRelationDef\""],
+    ) {
         let found = facts(&ast);
         let want = expected.get(&name).cloned().unwrap_or_default();
         total += 1;
@@ -84,7 +89,7 @@ fn corpus_expression_readers() {
             ));
         }
     }
-    let _ = std::panic::take_hook();
+    drop(quiet);
     println!(
         "{} of {total} sources agree ({lines} lines)",
         total - failures.len()

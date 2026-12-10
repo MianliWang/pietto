@@ -3,10 +3,10 @@
 //! ```text
 //! PIETTO_AST_DUMPS=<dump_ast.py OUT_DIR> PIETTO_MGRAPH_HANDMADE=<HANDMADE_OUT> \
 //! PIETTO_MGRAPH_FACTS=<dump_mgraph.py OUT.jsonl> PIETTO_MGRAPH_UNITS=<UNITS.jsonl> \
-//!     cargo test -p pietto-project-core --test mgraph -- --ignored
+//!     cargo test -p pietto-project-core --test mgraph
 //! ```
 
-mod common;
+use crate::common;
 
 use pietto_ast::ast_nodes::Script;
 use pietto_project_core::_project::model::ProjectSymbolKind;
@@ -34,12 +34,15 @@ fn field<'v>(value: &'v Value, name: &str) -> &'v Value {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS, PIETTO_MGRAPH_HANDMADE and PIETTO_MGRAPH_FACTS"]
 fn corpus_module_item_refusals() {
-    let expected = common::expected("PIETTO_MGRAPH_FACTS");
+    let expected = common::expected("PIETTO_MGRAPH_FACTS", "mgraph.jsonl.zst");
     let needles = ["\"ImportStatement\"", "\"ExportStatement\""];
     let (mut total, mut with_facts, mut failures) = (0, 0, Vec::new());
-    for (name, ast, root) in common::sources("PIETTO_MGRAPH_HANDMADE", &needles) {
+    for (name, ast, root) in common::sources(
+        "PIETTO_MGRAPH_HANDMADE",
+        "mgraph-handmade.pack.zst",
+        &needles,
+    ) {
         let Some(script) = root.and_then(|root| ast.cast::<Script>(root)) else {
             continue;
         };
@@ -68,10 +71,8 @@ fn corpus_module_item_refusals() {
 }
 
 #[test]
-#[ignore = "needs PIETTO_MGRAPH_UNITS"]
 fn helper_vectors() {
-    let units = std::fs::read_to_string(std::env::var_os("PIETTO_MGRAPH_UNITS").expect("units"))
-        .expect("units");
+    let units = common::vectors::oracle_text("PIETTO_MGRAPH_UNITS", "mgraph-units.jsonl.zst");
     let mut count = 0;
     for line in units.lines() {
         let entry = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");

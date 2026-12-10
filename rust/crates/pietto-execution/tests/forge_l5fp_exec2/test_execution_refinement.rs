@@ -1,0 +1,348 @@
+//! `tests/test_execution_refinement.py` (base `c32efdd`), the `now()` page rows: every `now()`
+//! read of an R2 page binds the one statement time, a `now()` that R2 does not read is refused,
+//! and each read charges the contract's parameter limit. The fixture is `_pietto_execution_
+//! refinement.live_refinement` over `now_project` (`_pietto_execution_api.write_temporal_example`'s
+//! files, recorded by `stage2/prep/l5fp-exec2/dump_fixtures.py` as `temporal_example`). Python's
+//! `python_route(monkeypatch)` selects its own route; this crate has one.
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use indexmap::IndexMap;
+use pietto_exec::_project::project_execution_template::{bind_values, named_values};
+use pietto_exec::_project::project_public_r2_proposal::{R2SourceInput, retained_requirements};
+use pietto_exec::_project::project_refinement::{_prepare_refinement, RefinedQuery, TieRefinement};
+use pietto_exec::_project::project_refinement_rendering::{UseOwnerValue, render};
+use pietto_exec::_project::project_refinement_verification::{
+    _page_coordinates, _placeholders, page_syntax, verify_native,
+};
+use pietto_exec::py::ArtifactFields;
+use pietto_execution::execution::_query::{Template, compile_query};
+use pietto_execution::py::Value;
+use pietto_plan::_project::project_sql_emission_parameters::{PyValue, Slot};
+use pietto_plan::_project::project_sql_plan::Raised;
+use pietto_project_base::_project::project_compiled_schema::{VERSIONS, Value as CompiledValue};
+use pyvalue::json::Value as Json;
+use pyvalue::{PyInt, PyStr};
+
+/// `_pietto_execution_refinement.CLOCK`.
+const CLOCK: &str = "2026-11-13 10:00:00.123456";
+
+/// `write_temporal_example(directory)`'s `main.pietto`.
+const MAIN: &str = "shape Item:\n    id: Int\n    label: Text\n    stamp: Timestamp\n    \
+opt: Timestamp | None\n\nsource items: Item = postgres.table(\"fixture.items\")\n\n\
+table active_items:\n    from items\n    where id > 1\n    select:\n        id\n        label\n";
+/// Its `contract.json`.
+const CONTRACT: &str = r#"{"format": "pietto.emission-contract.v1", "target": {"family": "postgres", "release": "18.6"}, "sources": [{"selector": {"module": "main.pietto", "kind": "source", "name": "items"}, "relation": {"namespace": "fixture", "name": "items"}, "scan": "relation_rows", "fields": [{"ordinal": 0, "name": "id", "column": "item_id", "representation": {"storage": {"kind": "pg_int8"}, "nullable": false, "domain": {"kind": "int_range", "min": "0", "max": "100"}}}, {"ordinal": 1, "name": "label", "column": "item_label", "representation": {"storage": {"kind": "pg_text"}, "nullable": false, "domain": {"kind": "text", "max_characters": 64, "encoding": "UTF8", "collation": "C", "padding": "NO PAD"}}}, {"ordinal": 2, "name": "stamp", "column": "item_stamp", "representation": {"storage": {"kind": "pg_timestamp", "fractional_seconds": 6}, "nullable": false, "domain": {"kind": "timestamp"}}}, {"ordinal": 3, "name": "opt", "column": "item_opt", "representation": {"storage": {"kind": "pg_timestamp", "fractional_seconds": 6}, "nullable": true, "domain": {"kind": "timestamp"}}}], "premises": [{"key": "row_domain_matches", "scope": "source", "value": true}, {"key": "read_only_object", "scope": "source", "value": true}]}], "environment": [{"key": "client_encoding", "scope": "statement", "value": "UTF8"}, {"key": "operator_environment", "scope": "statement", "value": "builtin_only"}, {"key": "identifier_case", "scope": "statement", "value": "quoted_exact"}, {"key": "parameter_protocol", "scope": "statement", "value": "postgres_extended"}]}"#;
+/// Its `pietto.toml`.
+const CONFIG: &str = "schema_version = 2\n\n[sources]\ninclude = [\"*.pietto\"]\n";
+
+/// One `NOW_READS` entry: (shape, text, parameters).
+type NowRead = (&'static str, &'static str, &'static [(&'static str, i64)]);
+
+/// `NOW_READS`.
+const NOW_READS: [NowRead; 5] = [
+    (
+        "where",
+        "table snap:\n    from items\n    where stamp <= now()\n    select:\n        id\n",
+        &[],
+    ),
+    (
+        "two_reads",
+        "table snap:\n    from items\n    select:\n        id\n        seen = now()\n        again = now()\n",
+        &[],
+    ),
+    (
+        "comparison_item",
+        "table snap:\n    from items\n    select:\n        id\n        late = stamp <= now()\n",
+        &[],
+    ),
+    // Original parameters before and after the read keep their text order.
+    (
+        "parameters",
+        "query snap(low: Int, high: Int):\n    from items\n    where id > low and stamp <= now() and id < high\n    select:\n        id\n",
+        &[("low", 1), ("high", 9)],
+    ),
+    (
+        "upstream",
+        "query a:\n    from items\n    select:\n        id\n        seen = now()\ntable snap:\n    from a\n    select:\n        id\n        seen\n",
+        &[],
+    ),
+];
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// `now_project(directory, text)`: the temporal example plus `text`, with `contract` as its
+/// `contract.json`.
+fn now_project(text: &str, contract: &str) -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "forge-l5fp-exec2-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("project dir");
+    for (name, body) in [
+        ("pietto.toml", CONFIG.to_owned()),
+        ("contract.json", contract.to_owned()),
+        ("main.pietto", MAIN.to_owned() + text),
+    ] {
+        std::fs::write(root.join(name), body).expect("project file");
+    }
+    root
+}
+
+fn s(text: &str) -> Value {
+    Value::Str(PyStr::from(text))
+}
+
+fn clock() -> PyValue {
+    PyValue::Str(PyStr::from(CLOCK))
+}
+
+/// `supported_compatibility()`.
+fn supported() -> Vec<CompiledValue> {
+    (VERSIONS.iter())
+        .map(|v| CompiledValue::Int(*v))
+        .chain([CompiledValue::Str("0".repeat(64))])
+        .collect()
+}
+
+/// `live_refinement(project, name, kind=, parameters=)`: the R2 refinement of the compiled live
+/// PostgreSQL query bound to its literal values and `parameters`, without preparation's last
+/// first-page check.
+fn live_refinement(
+    project: &Path,
+    name: &str,
+    kind: &str,
+    parameters: &[(&str, i64)],
+) -> Result<Arc<RefinedQuery>, Raised> {
+    let query = compile_query(
+        &s(project.to_str().expect("UTF-8")),
+        &s("main.pietto"),
+        &s(kind),
+        &s(name),
+        &s("postgres"),
+        &s("contract.json"),
+        &s("preserve"),
+        &supported(),
+    )
+    .unwrap_or_else(|_| panic!("compile_query {name}"));
+    let Template::Live(template) = &query._template else {
+        panic!("a live template")
+    };
+    // `(s, s.original.site.position.literal.value)` per slot.
+    let literals: Vec<_> = (template.slots.iter())
+        .map(|slot| {
+            let value = match (&slot.original, template.artifact.fields()) {
+                (Slot::Compiled(s), _) => s.site.position.literal.value.clone(),
+                (Slot::Project(s), ArtifactFields::Project(a)) => {
+                    (&a.arena.get(s.site.position.literal).value).into()
+                }
+                (Slot::Project(_), ArtifactFields::Compiled(_)) => panic!("a project slot"),
+            };
+            (slot.clone(), value)
+        })
+        .collect();
+    let supplied: IndexMap<String, PyValue> = (parameters.iter())
+        .map(|(k, v)| ((*k).to_owned(), PyValue::Int(PyInt::from(*v))))
+        .collect();
+    let named = named_values(template, (!parameters.is_empty()).then_some(&supplied))?;
+    let binding = bind_values(template, &literals, Some(&named))?;
+    let inputs: Vec<_> = (binding.artifact.fields().sources().iter())
+        .map(|source| R2SourceInput {
+            namespace: source.namespace.clone(),
+            name: source.name.clone(),
+            provider: "provider".to_owned(),
+            version: "v1".to_owned(),
+            revision: "r1".to_owned(),
+            registry_namespace: source.namespace.clone(),
+            registry_name: "registry".to_owned(),
+            definition: "SELECT 1".to_owned(),
+            token_columns: vec!["id".to_owned()],
+            role: "pietto_query".to_owned(),
+            provider_guarantee: "retained".to_owned(),
+        })
+        .collect();
+    let requirements = retained_requirements(&binding.artifact, &inputs)?;
+    _prepare_refinement(
+        &binding.artifact,
+        &requirements,
+        &Arc::new(TieRefinement::default()),
+        None,
+        Some(binding.clone()),
+    )
+}
+
+/// `frontier(query)`: 7, or the nearest bound, per page coordinate.
+fn frontier(query: &RefinedQuery) -> Vec<PyValue> {
+    (_page_coordinates(query).iter())
+        .map(|c| {
+            let bound = |key: &str| -> i64 {
+                let (_, value) = (c.domain.iter())
+                    .find(|(k, _)| k == key)
+                    .unwrap_or_else(|| panic!("{key}"));
+                let Json::Str(text) = value else {
+                    panic!("{key}: {value:?}")
+                };
+                text.as_str().expect("UTF-8").parse().expect("int")
+            };
+            PyValue::Int(PyInt::from(bound("min").max(bound("max").min(7))))
+        })
+        .collect()
+}
+
+/// `pytest.raises(ValueError, match="^<message>$")`.
+fn check(result: Result<impl Sized, Raised>, message: &str) {
+    match result {
+        Ok(_) => panic!("no exception raised: {message}"),
+        Err(raised) => {
+            assert_eq!(raised.class, "ValueError", "{raised:?}");
+            assert_eq!(raised.message, message, "{raised:?}");
+        }
+    }
+}
+
+/// `repr(value)` for comparisons (`PyValue` has no `PartialEq`).
+fn debug(value: &PyValue) -> String {
+    format!("{value:?}")
+}
+
+/// tests/test_execution_refinement.py::test_r2_pages_bind_one_statement_clock_for_every_now_read
+///
+/// Python's last case passes `_guards=object()`: render's `_guards` is
+/// `Option<&GuardStatement>` (type-enforced: no stand-in object exists); a real guard statement
+/// with a clock is refused by the same first check (`clock.is_some() && _guards.is_some()`).
+#[test]
+fn test_r2_pages_bind_one_statement_clock_for_every_now_read() {
+    for (shape, text, parameters) in NOW_READS {
+        let kind = if parameters.is_empty() {
+            "table"
+        } else {
+            "query"
+        };
+        let project = now_project(text, CONTRACT);
+        let query = live_refinement(&project, "snap", kind, parameters).expect(shape);
+        let originals = query.original.fields().parameter_uses().len();
+        let start = frontier(&query);
+        for start in [None, Some(start.as_slice())] {
+            let (statement, controls) = page_syntax(&query, start, 2).expect("page");
+            let statement = Arc::new(statement);
+            let native = render(&statement, &query.original, &controls, None, Some(&clock()))
+                .expect("render");
+            let index = originals + controls.len() + 1;
+            let sql = String::from_utf8(native.sql.clone()).expect("UTF-8");
+            let clocks: Vec<_> = native.uses.iter().filter(|u| u.domain == "clock").collect();
+            assert!(!sql.contains("statement_timestamp"), "{shape}");
+            assert_eq!(
+                sql.matches(&format!("CAST(${index} AS pg_catalog.timestamp)"))
+                    .count(),
+                clocks.len(),
+                "{shape}"
+            );
+            assert!(!clocks.is_empty(), "{shape}");
+            for u in &clocks {
+                assert_eq!(u.index, index as i64, "{shape}");
+                assert!(matches!(u.owner, UseOwnerValue::Index(0)), "{shape}");
+                assert_eq!(debug(&u.value), debug(&clock()), "{shape}");
+            }
+            let arguments: Vec<_> = native.arguments.iter().map(debug).collect();
+            assert_eq!(arguments[index - 1..], [debug(&clock())], "{shape}");
+            assert_eq!(
+                arguments.iter().filter(|a| **a == debug(&clock())).count(),
+                1
+            );
+            assert_eq!(
+                _placeholders(&statement).expect("placeholders").len(),
+                native.uses.len()
+            );
+            verify_native(&native, &query, start, Some(2), Some(&clock())).expect(shape);
+            let later = PyValue::Str(PyStr::from("2026-11-13 10:00:01.0"));
+            check(
+                verify_native(&native, &query, start, Some(2), Some(&later)),
+                "REFINEMENT_PARAMETER_VALUE",
+            );
+            check(
+                verify_native(&native, &query, start, Some(2), None),
+                "REFINEMENT_STATEMENT_CLOCK",
+            );
+            check(
+                render(&statement, &query.original, &controls, None, None),
+                "REFINEMENT_STATEMENT_CLOCK",
+            );
+        }
+    }
+}
+
+/// tests/test_execution_refinement.py::test_a_statement_clock_needs_a_now_read_that_r2_reads
+#[test]
+fn test_a_statement_clock_needs_a_now_read_that_r2_reads() {
+    let project = now_project(
+        "table plain:\n    from items\n    select:\n        id\n\
+         table day:\n    from items\n    select:\n        id\n        day = date_of(now())\n",
+        CONTRACT,
+    );
+    let plain = live_refinement(&project, "plain", "table", &[]).expect("plain");
+    let (statement, controls) = page_syntax(&plain, None, 2).expect("page");
+    let statement = Arc::new(statement);
+    check(
+        render(&statement, &plain.original, &controls, None, Some(&clock())),
+        "REFINEMENT_STATEMENT_CLOCK",
+    );
+    let native = render(&statement, &plain.original, &controls, None, None).expect("render");
+    check(
+        verify_native(&native, &plain, None, Some(2), Some(&clock())),
+        "REFINEMENT_STATEMENT_CLOCK",
+    );
+    let day = live_refinement(&project, "day", "table", &[]).expect("day");
+    let (statement, controls) = page_syntax(&day, None, 2).expect("page");
+    let native = render(
+        &Arc::new(statement),
+        &day.original,
+        &controls,
+        None,
+        Some(&clock()),
+    )
+    .expect("render");
+    check(
+        verify_native(&native, &day, None, Some(2), Some(&clock())),
+        "REFINEMENT_NATIVE_SQL",
+    );
+}
+
+/// tests/test_execution_refinement.py::test_each_now_read_charges_the_parameter_limit
+#[test]
+fn test_each_now_read_charges_the_parameter_limit() {
+    let prepared = |parameters: Option<usize>| {
+        let contract = match parameters {
+            None => CONTRACT.to_owned(),
+            Some(n) => {
+                let open = CONTRACT.strip_suffix("]}").expect("environment last");
+                format!(
+                    r#"{open}, {{"key": "resource_limits", "scope": "statement", "value": {{"parameters": {n}}}}}]}}"#
+                )
+            }
+        };
+        live_refinement(
+            &now_project(NOW_READS[1].1, &contract),
+            "snap",
+            "table",
+            &[],
+        )
+    };
+    let query = prepared(None).expect("open");
+    let start = frontier(&query);
+    let (statement, controls) = page_syntax(&query, Some(&start), 2).expect("page");
+    let largest = render(
+        &Arc::new(statement),
+        &query.original,
+        &controls,
+        None,
+        Some(&clock()),
+    )
+    .expect("render")
+    .uses
+    .len();
+    prepared(Some(largest)).expect("fits");
+    check(prepared(Some(largest - 1)), "REFINEMENT_RESOURCE_LIMIT");
+}

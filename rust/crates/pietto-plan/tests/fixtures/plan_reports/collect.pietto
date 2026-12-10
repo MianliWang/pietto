@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+    name: Text | None
+source rows: Row = postgres.table("public.users")
+query result:
+    let named:
+        from rows
+        select:
+            id
+            name
+        order by id
+        limit 3
+    from rows
+    select:
+        id
+        named_rows = collect named

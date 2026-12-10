@@ -1,0 +1,18 @@
+shape Item:
+    id: Int
+    qty: Int
+    price: Float
+    label: Text
+    flag: Bool
+    item_key = unique(id)
+source items: Item = sqlite.table("items")
+query grouped:
+    from items
+    where (id > 1) == (qty < 5)
+    group by label
+    select:
+        label
+        n = count()
+        d = count_distinct(id)
+    having:
+        n > 1

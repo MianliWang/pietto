@@ -276,11 +276,11 @@ fn contract_export_matches_oracle() {
     // An upstream `todo!()` is an unreached case here, not a failure of this crate; the hook
     // keeps where it panicked.
     static WHERE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-    std::panic::set_hook(Box::new(|info| {
+    let hook = crate::thread_hook::thread_panic_hook(|info| {
         if let Some(at) = info.location() {
             *WHERE.lock().unwrap() = format!("{}:{}", at.file(), at.line());
         }
-    }));
+    });
     let (mut equal, mut unreached, mut total) = (0, 0, 0);
     let mut failures = Vec::new();
     let mut panics = std::collections::BTreeMap::<String, usize>::new();
@@ -322,7 +322,7 @@ fn contract_export_matches_oracle() {
             }
         }
     }
-    let _ = std::panic::take_hook();
+    drop(hook);
     let differ: usize = upstream.values().sum();
     eprintln!(
         "contract_export: {equal} equal, {} divergent, {differ} upstream stage divergent, \

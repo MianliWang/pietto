@@ -1,0 +1,17 @@
+shape Row:
+    id: Int
+    value: Int | None
+    flag: Bool | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    select:
+        id
+        numbered = row_number() window(order by id desc)
+        ranked = rank() window(order by id desc)
+        dense = dense_rank() window(order by id desc)
+        percent = percent_rank() window(order by id desc)
+        distribution = cume_dist() window(order by id desc)
+        bucket = ntile(3) window(order by id desc)
+        previous = lag(value, 2, 0) window(order by id desc)
+        following = lead(value, 0, value) window(order by id desc)

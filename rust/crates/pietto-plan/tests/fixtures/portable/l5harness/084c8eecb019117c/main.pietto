@@ -1,0 +1,18 @@
+from "facade.pietto" import (table public as a)
+from "other.pietto" import (table shared as b)
+shape Local:
+    id: Int
+source extra: Local = mysql.table("extra")
+query result:
+    from a
+    let again = a
+    cross join again
+    let second = b
+    cross join second
+    let third = extra
+    cross join third
+    select:
+        first = a.id
+        repeated = again.id
+        second = second.id
+        third = third.id

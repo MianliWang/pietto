@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+    key: Int | None
+    allow_any: Bool | None
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+relationship Link(l: Row, r: Row):
+    l.id == r.id
+query result:
+    from lhs
+    let r = rhs
+    where any(True for r in r)
+    let later = rhs
+    inner join later on True
+    select:
+        id = lhs.id

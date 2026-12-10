@@ -1,0 +1,14 @@
+shape Order:
+    region: Text
+    amount: Int
+source orders: Order = postgres.table("orders")
+query ranked:
+    from orders
+    group by:
+        region
+    select:
+        r = rank() window(order by total desc)
+        region
+        total = max(amount)
+        rn = row_number() window(order by region)
+        c = count()

@@ -4,3 +4,7 @@
 
 pub mod _project;
 pub mod py;
+#[cfg(feature = "forge-hooks")]
+pub mod seam;
+#[cfg(doctest)]
+mod type_witnesses;

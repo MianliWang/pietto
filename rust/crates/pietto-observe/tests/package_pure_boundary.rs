@@ -1,6 +1,6 @@
 //! Differential test of `package_pure_boundary` against the oracle's dump.
 
-mod support;
+use crate::support;
 
 use pietto_observe::_project::package_pure_boundary::{
     PackagePureDocument, PackagePureField, PackagePureRecord, PackagePureTag, PackagePureValue,

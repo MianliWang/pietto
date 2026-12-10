@@ -450,11 +450,11 @@ fn compiled_plan_matches_the_oracle() {
     // A cell that reaches a port body another lane has not ported yet (`todo!()`) waits: it is
     // counted by the panic's location, not failed.
     static PANICKED_AT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    std::panic::set_hook(Box::new(|info| {
+    let hook = crate::thread_hook::thread_panic_hook(|info| {
         *PANICKED_AT.lock().unwrap() = info
             .location()
             .map(|l| format!("{}:{}", l.file(), l.line()));
-    }));
+    });
     let (mut checked, mut equal, mut skipped, mut mismatched) = (0, 0, 0, Vec::new());
     let mut waiting: std::collections::BTreeMap<String, usize> = Default::default();
     for (index, line) in fixture.lines().enumerate() {
@@ -484,7 +484,7 @@ fn compiled_plan_matches_the_oracle() {
             }
         }
     }
-    let _ = std::panic::take_hook();
+    drop(hook);
     println!(
         "{equal} / {checked} cells equal ({skipped} skipped by the oracle); waiting: {waiting:?}"
     );

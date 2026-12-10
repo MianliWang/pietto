@@ -44,6 +44,17 @@ use pietto_semantic::semantic::model::EffectiveNullability;
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value as Json};
 
+/// Test seam (feature `forge-hooks`, L5 rulings 2026-12-07): the value a test installed under
+/// Python's name (`monkeypatch.setattr(route, NAME, value)`), else `value`.
+#[cfg_attr(not(feature = "forge-hooks"), allow(unused_variables))]
+pub(crate) fn patched<T: 'static>(name: &str, value: T) -> T {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replacement) = pietto_emit::_project::forge_hooks::hook::<fn() -> T>(name) {
+        return replacement();
+    }
+    value
+}
+
 /// py: `execution/_sqlite.py:46`
 pub const MAX_FILE_BYTES: i64 = 128 * 1024 * 1024;
 
@@ -486,10 +497,15 @@ pub fn _path(value: &Value) -> Option<PyStr> {
 /// before any file opens.
 pub fn qualified_build() -> bool {
     // `sys.platform`/`platform.machine()`: the build target here (a wheel runs on its own).
-    if !(cfg!(target_os = "linux") && cfg!(target_arch = "x86_64")) {
+    if !(cfg!(target_os = "linux") && cfg!(target_arch = "x86_64"))
+        || patched("_sqlite.platform.machine", "x86_64") != "x86_64"
+    {
         return false;
     }
-    let build = pietto_sql::sql::sqlite::QUALIFIED_SQLITE_BUILD;
+    let build = patched(
+        "sqlite.QUALIFIED_SQLITE_BUILD",
+        pietto_sql::sql::sqlite::QUALIFIED_SQLITE_BUILD,
+    );
     pietto_jobs::_project::project_job_workspace::sqlite_build().is_ok_and(
         |(release, source, options)| {
             release == build.release
@@ -591,7 +607,7 @@ pub fn _file(name: &PyStr) -> Result<std::path::PathBuf, ExecutionError> {
             size += companion.len();
         }
     }
-    if size > MAX_FILE_BYTES.unsigned_abs() {
+    if size > patched("_sqlite.MAX_FILE_BYTES", MAX_FILE_BYTES).unsigned_abs() {
         return Err(ExecutionError::new("SQLITE_FILE_LIMIT"));
     }
     Ok(path)
@@ -701,6 +717,18 @@ fn expired(state: &AttemptState, seconds: f64) -> bool {
     state
         .started
         .is_some_and(|started| started.elapsed().as_secs_f64() >= seconds)
+}
+
+/// `self._expired()` over the shared state (the progress handler holds no `self`); a test's
+/// `SQLiteAttempt._expired` replacement (feature `forge-hooks`) answers instead.
+fn late(state: &Shared, seconds: f64) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replacement) =
+        pietto_emit::_project::forge_hooks::hook::<fn(&Shared) -> bool>("SQLiteAttempt._expired")
+    {
+        return replacement(state);
+    }
+    expired(&lock(state), seconds)
 }
 
 /// `Path.as_uri()` of an absolute path: `file://` and its bytes percent-encoded but for
@@ -821,13 +849,20 @@ impl SQLiteAttempt {
     }
     /// py: line 415
     pub fn _expired(&self) -> bool {
-        expired(&lock(&self.state), self.limits.seconds)
+        late(&self.state, self.limits.seconds)
     }
     /// py: line 418
     ///
     /// # Errors
     /// `EXECUTION_CANCELED`, or `TimeoutError("EXECUTION_DEADLINE")`.
     pub fn _checkpoint(&self) -> Result<(), Box<Raised>> {
+        // Test seam: a spy that Python's tests wrap around the real check.
+        #[cfg(feature = "forge-hooks")]
+        if let Some(spy) =
+            pietto_emit::_project::forge_hooks::hook::<fn(&Self)>("SQLiteAttempt._checkpoint")
+        {
+            spy(self);
+        }
         let (requested, deadline) = {
             let s = lock(&self.state);
             (s.cancel_requested, s.deadline_expired)
@@ -847,17 +882,15 @@ impl SQLiteAttempt {
     }
     /// py: line 426: SQLite's progress handler, `true` interrupts the running statement.
     fn _progress(state: &Shared, seconds: f64) -> bool {
-        let (requested, late) = {
-            let s = lock(state);
-            (s.cancel_requested, expired(&s, seconds))
-        };
-        if !requested && late {
+        // The guard is released before `late` locks the state again.
+        let requested = lock(state).cancel_requested;
+        if !requested && late(state, seconds) {
             cancel_state(state, true);
         }
         lock(state).cancel_requested
     }
     /// py: line 433: Defence 3, allow or `SQLITE_DENY`, never `SQLITE_IGNORE`.
-    fn _authorize(
+    pub fn _authorize(
         state: &Shared,
         facts: &SQLiteExecutionFacts,
         call: &pietto_drivers::sqlite::AuthCall<'_>,
@@ -932,6 +965,14 @@ impl SQLiteAttempt {
                 .execute(&format!("PRAGMA {pragma} = {value}"), &[], |_| ())
                 .map_err(sqlite_raised)?;
         }
+        // Test seam: Python's tests connect through a `sqlite3.connect` factory whose connection
+        // ignores a setting or records the session; the spy sees the session before the read-back.
+        #[cfg(feature = "forge-hooks")]
+        if let Some(spy) =
+            pietto_emit::_project::forge_hooks::hook::<fn(&Connection)>("_sqlite.sqlite3.connect")
+        {
+            spy(connection);
+        }
         for (option, value) in options {
             if connection.getconfig(option).map_err(sqlite_raised)? != value {
                 return Err(execution_error("SQLITE_SESSION_CONTEXT"));
@@ -949,7 +990,8 @@ impl SQLiteAttempt {
         connection
             .set_progress_handler(
                 Some(Box::new(move || Self::_progress(&state, seconds))),
-                i32::try_from(PROGRESS_STEPS).unwrap_or(i32::MAX),
+                i32::try_from(patched("_sqlite.PROGRESS_STEPS", PROGRESS_STEPS))
+                    .unwrap_or(i32::MAX),
             )
             .map_err(sqlite_raised)?;
         self._checkpoint()?;
@@ -1131,7 +1173,7 @@ impl SQLiteAttempt {
             .and_then(|row| row.first())
             .and_then(int)
             .unwrap_or(0)
-            > MAX_SOURCE_ROWS
+            > patched("_sqlite.MAX_SOURCE_ROWS", MAX_SOURCE_ROWS)
         {
             return Err(execution_error("SQLITE_SOURCE_LIMIT"));
         }
@@ -1192,7 +1234,10 @@ impl SQLiteAttempt {
             .execute(&sql, &[], |cursor| -> Result<(), Box<Raised>> {
                 loop {
                     let rows = cursor
-                        .fetchmany(usize::try_from(FETCH_ROWS).unwrap_or(4096))
+                        .fetchmany(
+                            usize::try_from(patched("_sqlite.FETCH_ROWS", FETCH_ROWS))
+                                .unwrap_or(4096),
+                        )
                         .map_err(sqlite_raised)?;
                     if rows.is_empty() {
                         return Ok(());
@@ -1233,7 +1278,7 @@ impl SQLiteAttempt {
                     let mut rows = vec![];
                     loop {
                         let chunk = cursor
-                            .fetchmany(FETCH_ROWS as usize)
+                            .fetchmany(patched("_sqlite.FETCH_ROWS", FETCH_ROWS) as usize)
                             .map_err(sqlite_raised)?;
                         if chunk.is_empty() {
                             return Ok(Read::Rows(rows));
@@ -1564,6 +1609,12 @@ fn bind_result(
     rows: &[Vec<pietto_drivers::Value>],
     columns: &[(String, String, bool)],
 ) -> Result<RecordBatch, Box<Raised>> {
+    // Test seam: a spy that Python's tests wrap around `results.bind_result` (its row count).
+    #[cfg(feature = "forge-hooks")]
+    if let Some(spy) = pietto_emit::_project::forge_hooks::hook::<fn(usize)>("results.bind_result")
+    {
+        spy(rows.len());
+    }
     sqlite_result::bind_result(rows, columns).map_err(|error| Box::new(Raised::from(&error)))
 }
 

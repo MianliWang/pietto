@@ -29,7 +29,7 @@ pub fn render_literal(value: &StaticValue) -> SqlResultOf<String> {
         // SQLite reads TRUE and FALSE as a column or output alias so named.
         StaticValue::Bool(value) => Ok(if *value { "1" } else { "0" }.to_owned()),
         // unreachable from source (PIE-S2364; a sign is arithmetic); guards other IR
-        StaticValue::Int(value) if *value < 0 => {
+        StaticValue::Int(value) if !(0..=i128::from(i64::MAX)).contains(value) => {
             Err(sqlite_error("SQLite Int literal is outside 0 to 2**63 - 1"))
         }
         StaticValue::Int(value) => Ok(value.to_string()),

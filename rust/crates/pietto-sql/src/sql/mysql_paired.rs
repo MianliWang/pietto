@@ -222,11 +222,22 @@ pub fn emit_paired(
     script_ir: &pietto_ir::ir::model::ScriptIR,
     source: Option<&str>,
 ) -> SqlResultOf<Option<SqlResult>> {
+    emit_paired_over(script_ir, source, FORMS, emit_mysql_sql)
+}
+
+/// `emit_paired` over `forms` and `emit` (`FORMS`, `emit_mysql_sql`), which a test replaces as
+/// the Python tests replace the module's names.
+pub fn emit_paired_over(
+    script_ir: &pietto_ir::ir::model::ScriptIR,
+    source: Option<&str>,
+    forms: &[&[&str]],
+    emit: fn(&pietto_ir::ir::model::ScriptIR, bool) -> SqlResultOf<SqlResult>,
+) -> SqlResultOf<Option<SqlResult>> {
     let digest = source.and_then(file_text).map(|text| _sha256(&text));
-    let Some(form) = FORMS.iter().find(|form| digest.as_deref() == Some(form[0])) else {
+    let Some(form) = forms.iter().find(|form| digest.as_deref() == Some(form[0])) else {
         return Ok(None);
     };
-    let result = emit_mysql_sql(script_ir, true)?;
+    let result = emit(script_ir, true)?;
     if !result.diagnostics.is_empty() || _sha256(&sql_text(&result)) != form[1] {
         return Ok(None);
     }

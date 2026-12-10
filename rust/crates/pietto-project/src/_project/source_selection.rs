@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pietto_package::_project::discovery::PROJECT_CONFIG_FILENAME;
+use pietto_project_base::_project::path_trust::_lstat_state;
 use pietto_project_base::_project::path_trust::{
-    _lstat_state, _stat_state, _verify_pinned_root, PathTrustError, ProjectFilesystemState,
+    _stat_state, _verify_pinned_root, PathTrustError, ProjectFilesystemState,
     ProjectPhysicalIdentity, ProjectPinnedRoot, realpath_strict,
 };
 use pietto_project_core::_project::model::{

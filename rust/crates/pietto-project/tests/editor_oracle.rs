@@ -2,16 +2,18 @@
 //!
 //! ```text
 //! PIETTO_AST_DUMPS=<F-astcodec dumps> PIETTO_EDITOR_FACTS=<tools/pbase/dump_editor.py OUT.txt> \
-//!     cargo test -p pietto-project --test editor_oracle -- --ignored --nocapture
+//!     cargo test -p pietto-project --test editor_oracle -- --nocapture
 //! ```
 //!
 //! A source the oracle checks cleanly is one cell: `analyze` it as the LSP does and compare the
 //! declaration and use lines. A cell whose analysis reaches another lane's `todo!()` waits.
 
+#[path = "../../pietto-ast/tests/vectors/mod.rs"]
+mod vectors;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
 
 use pietto_ast::ast_nodes::{Id, Script};
 use pietto_ast::codec::decode_document;
@@ -49,20 +51,15 @@ fn declaration(value: &EditorDeclaration) -> String {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS and PIETTO_EDITOR_FACTS from tools/pbase/dump_editor.py"]
 fn editor_facts_match_the_oracle() {
-    std::panic::set_hook(Box::new(|info| {
+    let _hook = crate::thread_hook::thread_panic_hook(|info| {
         let at = info
             .location()
             .map(|at| format!("{}:{}", at.file(), at.line()))
             .unwrap_or_default();
         PANIC_AT.with(|cell| *cell.borrow_mut() = at);
-    }));
-    let dumps = std::env::var_os("PIETTO_AST_DUMPS").expect("PIETTO_AST_DUMPS");
-    let oracle = std::fs::read_to_string(
-        std::env::var_os("PIETTO_EDITOR_FACTS").expect("PIETTO_EDITOR_FACTS"),
-    )
-    .expect("facts");
+    });
+    let oracle = vectors::oracle_text("PIETTO_EDITOR_FACTS", "editor.txt.zst");
     let mut expected: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut current = "";
     for line in oracle.lines() {
@@ -83,7 +80,7 @@ fn editor_facts_match_the_oracle() {
             continue;
         }
         cells += 1;
-        let text = std::fs::read_to_string(Path::new(&dumps).join(dump)).expect("dump");
+        let text = vectors::ast_dump(dump);
         let (mut ast, root) = decode_document(&text).expect("decode");
         let script: Id<Script> = ast.cast(root.expect("an AST")).expect("a Script");
         let got = catch_unwind(AssertUnwindSafe(|| {

@@ -2918,6 +2918,8 @@ pub fn infer_row_expression(
     >,
     failed_relationship_calls: &[Arc<RelationshipCallFailure>],
 ) -> Arc<ValueType> {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit("semantic.expressions.infer_row_expression");
     infer_row_expression_lets(
         &mut ast.clone(),
         expression,

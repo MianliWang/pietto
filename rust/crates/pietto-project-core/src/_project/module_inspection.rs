@@ -395,6 +395,20 @@ pub struct ProjectInspectionTypeResolution {
 py_eq!(ProjectInspectionTypeResolution; hash; owner_declaration_position, role,
     member_position, direct_kind, canonical_kind, canonical_name, canonical_target,
     alias_chain);
+impl ProjectInspectionTypeResolution {
+    /// py: line 711 (`__post_init__`), its kind half (py 720-724; the `type(...)` checks are
+    /// Rust types).
+    ///
+    /// shortcut: the mirror of the exact Slice 9 fact (py 738-748) is the builder's own
+    /// derivation; port it when a caller other than the builder makes one.
+    pub fn __post_init__(&self) {
+        if self.direct_kind == ProjectResolvedTypeKind::NestedRelation
+            || self.canonical_kind == ProjectResolvedTypeKind::NestedRelation
+        {
+            panic!("ValueError: Inspection type resolution never names a nested type.");
+        }
+    }
+}
 
 /// py: `_project/module_inspection.py:752`
 #[derive(Debug, Clone)]
@@ -536,6 +550,17 @@ pub struct ProjectModuleInspection {
     pub owner: Arc<ProjectLayeredOwnerIdentity>,
     pub modules: Vec<Arc<ProjectModuleInspectionRecord>>,
 }
+impl ProjectModuleInspection {
+    /// py: line 1065 (`__post_init__`; the format marker and owner checks are Rust types: one
+    /// format variant, an owner `Arc`).
+    pub fn __post_init__(&self) {
+        if (self.modules.iter().enumerate())
+            .any(|(position, record)| record.position != position as i64)
+        {
+            panic!("ValueError: Inspection modules must follow selected-input order.");
+        }
+    }
+}
 
 /// py: `_project/module_inspection.py:1084`. Every field is `compare=False`, so every two
 /// authorities compare equal, as in Python.
@@ -574,6 +599,26 @@ pub struct ProjectModuleInspectionFactSet {
 }
 py_eq!(ProjectModuleInspectionFactSet; inspection, canonical_bytes);
 impl ProjectModuleInspectionFactSet {
+    /// py: line 1200 `__post_init__` — the exact derived projection and payload of its
+    /// authority, by identity (a value-equal payload can be produced from any projection).
+    ///
+    /// # Errors
+    /// `ValueError` with Python's message for a grafted projection or a forged payload.
+    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
+        let fail = |message: &str| {
+            Err(pyvalue::PyError {
+                kind: pyvalue::PyErrorKind::ValueError,
+                message: message.to_owned(),
+            })
+        };
+        if !Arc::ptr_eq(&self.inspection, &self.authority.inspection) {
+            return fail("Inspection fact set must retain the exact derived projection.");
+        }
+        if !Arc::ptr_eq(&self.canonical_bytes, &self.authority.canonical_bytes) {
+            return fail("Inspection fact set must retain the exact derived canonical bytes.");
+        }
+        Ok(())
+    }
     /// py: line 1200 (the fact set takes its authority's own products, so the identity
     /// re-checks hold by construction; the lookup indexes are built here)
     pub fn new(authority: Arc<_ProjectModuleInspectionAuthority>) -> Arc<Self> {
@@ -635,6 +680,18 @@ pub fn _build_project_module_inspection_fact_set(
     semantic: &Arc<ProjectModuleSemanticFactSet>,
     package_identity: &Arc<ProjectModulePackageNeutralIdentityFactSet>,
 ) -> Arc<ProjectModuleInspectionFactSet> {
+    _validate_inspection_authority_roots(
+        modules,
+        catalogs,
+        exports,
+        bindings,
+        graph,
+        type_source_resolutions,
+        relation_resolutions,
+        attribution,
+        semantic,
+        package_identity,
+    );
     let inspection = _derive_inspection(
         modules,
         exports,
@@ -661,6 +718,86 @@ pub fn _build_project_module_inspection_fact_set(
         inspection,
         canonical_bytes,
     }))
+}
+
+/// py: `_project/module_inspection.py:1292`: the ten settled roots are one aligned exact
+/// authority root set (the `type(...)` checks are Rust types).
+///
+/// shortcut: the Slice 10 `dependency_order` / `issues` identity check (py 1366) is left out:
+/// both are plain `Vec`s here with no object identity to compare; the builders share them by value.
+#[allow(clippy::too_many_arguments)] // Python's ten roots
+fn _validate_inspection_authority_roots(
+    modules: &[Arc<ProjectLogicalModule>],
+    catalogs: &Arc<ProjectModuleCatalogSet>,
+    exports: &Arc<ProjectModuleExportSurfaceSet>,
+    bindings: &Arc<ProjectModuleBindingEnvironmentSet>,
+    graph: &Arc<ProjectModuleGraph>,
+    type_source_resolutions: &Arc<ProjectTypeSourceResolutionSet>,
+    relation_resolutions: &Arc<ProjectModuleRelationResolutionSet>,
+    attribution: &Arc<ProjectModuleAttributionFactSet>,
+    semantic: &Arc<ProjectModuleSemanticFactSet>,
+    package_identity: &Arc<ProjectModulePackageNeutralIdentityFactSet>,
+) {
+    let same = |a: &[Arc<ProjectLogicalModule>]| {
+        a.len() == modules.len() && a.iter().zip(modules).all(|(x, y)| Arc::ptr_eq(x, y))
+    };
+    let layered = &package_identity.authority;
+    if !same(&layered.modules)
+        || !Arc::ptr_eq(&layered.catalogs, catalogs)
+        || !Arc::ptr_eq(&layered.attribution, attribution)
+        || !Arc::ptr_eq(&layered.semantic, semantic)
+    {
+        panic!(
+            "ValueError: Inspection authority requires the exact Slice 13 module, catalog, and sidecar roots."
+        );
+    }
+    let attributed = &attribution._authority;
+    if !same(&attributed.modules)
+        || !Arc::ptr_eq(&attributed.catalogs, catalogs)
+        || !Arc::ptr_eq(&attributed.exports, exports)
+        || !Arc::ptr_eq(&attributed.graph, graph)
+        || !Arc::ptr_eq(&attributed.type_source_resolutions, type_source_resolutions)
+        || !Arc::ptr_eq(&attributed.relation_resolutions, relation_resolutions)
+        || !Arc::ptr_eq(&attributed.binding_authority, bindings)
+        || !Arc::ptr_eq(&attribution.binding_authority, bindings)
+    {
+        panic!("ValueError: Inspection authority requires the exact Slice 11 roots.");
+    }
+    let semantic_authority = &semantic.authority;
+    if !same(&semantic_authority.modules)
+        || !Arc::ptr_eq(&semantic_authority.catalogs, catalogs)
+        || !Arc::ptr_eq(
+            &semantic_authority.relation_resolutions,
+            relation_resolutions,
+        )
+    {
+        panic!("ValueError: Inspection authority requires the exact Slice 12 roots.");
+    }
+    if !Arc::ptr_eq(&attributed.semantic_facts, semantic) {
+        panic!(
+            "ValueError: Inspection authority requires exact coupled attribution/semantic roots."
+        );
+    }
+    if !Arc::ptr_eq(&graph.binding_authority, bindings) {
+        panic!("ValueError: Inspection authority requires the exact Slice 8 root.");
+    }
+    let relation_environments = &relation_resolutions.environments;
+    if semantic.environments.len() != relation_environments.len()
+        || (semantic.environments.iter())
+            .zip(relation_environments)
+            .any(|(item, relation)| !Arc::ptr_eq(&item.resolution_environment, relation))
+    {
+        panic!("ValueError: Inspection authority requires the exact Slice 10 environments.");
+    }
+    let count = modules.len();
+    if catalogs.catalogs.len() != count
+        || exports.surfaces.len() != count
+        || bindings.environments.len() != count
+        || graph.vertices.len() != count
+        || package_identity.module_assets.len() != count
+    {
+        panic!("ValueError: Inspection authority requires one exact root per module.");
+    }
 }
 
 /// Append `item` to the bucket of `key`, keeping first-seen key order (`dict.setdefault`).
@@ -850,11 +987,13 @@ pub fn _derive_inspection(
             Arc::new(record)
         })
         .collect();
-    Arc::new(ProjectModuleInspection {
+    let inspection = ProjectModuleInspection {
         format: ProjectInspectionFormat::ModuleInspectionV1,
         owner: package_identity.owner.clone(),
         modules: records,
-    })
+    };
+    inspection.__post_init__();
+    Arc::new(inspection)
 }
 
 /// py: `_project/module_inspection.py:1623`. Every blocking issue keeps one cycle entry; the

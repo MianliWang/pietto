@@ -58,7 +58,7 @@ pub mod unicode;
 mod unicode_tables;
 pub mod uuid;
 
-pub use error::{PyError, PyErrorKind};
+pub use error::{PyError, PyErrorKind, catch_type_or_value_error};
 pub use int::PyInt;
 pub use pystr::{CodePoints, PyPiece, PyStr};
 pub use unicode_tables::{CPYTHON_VERSION, UNIDATA_VERSION};

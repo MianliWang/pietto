@@ -558,9 +558,24 @@ pub(crate) fn has_duplicates<T: std::hash::Hash + Eq>(values: &[T]) -> bool {
     !values.iter().all(|value| seen.insert(value))
 }
 
+/// The duplicate check of each fact table module's `_freeze_*` (`len(set(frozen)) != len(frozen)`),
+/// with that module's `ValueError` text; same-key distinct facts stay, in order.
+pub fn _freeze_facts(
+    facts: &[Arc<CapabilityFact>],
+    duplicate_message: &str,
+) -> Result<Vec<Arc<CapabilityFact>>, PyError> {
+    if has_duplicates(facts) {
+        return Err(value_error(duplicate_message));
+    }
+    Ok(facts.to_vec())
+}
+
 /// The facts of one generated table (`crate::generated::capability_tables`), validated as the
 /// Python constructors validate them, then frozen as the table module's `_freeze_*` does.
-pub(crate) fn facts_from_rows(rows: &[FactRow], freeze_label: &str) -> Vec<Arc<CapabilityFact>> {
+pub(crate) fn facts_from_rows(
+    rows: &[FactRow],
+    duplicate_message: &str,
+) -> Vec<Arc<CapabilityFact>> {
     let build = |row: &FactRow| -> Result<Arc<CapabilityFact>, PyError> {
         let key = CapabilityKey::new(
             row.domain,
@@ -601,11 +616,8 @@ pub(crate) fn facts_from_rows(rows: &[FactRow], freeze_label: &str) -> Vec<Arc<C
         .iter()
         .map(|row| build(row).unwrap_or_else(|error| panic!("generated capability table: {error}")))
         .collect();
-    assert!(
-        !has_duplicates(&facts),
-        "{freeze_label} forbid exact duplicate facts"
-    );
-    facts
+    _freeze_facts(&facts, duplicate_message)
+        .unwrap_or_else(|error| panic!("generated capability table: {error}"))
 }
 
 /// A table built by concatenating other tables (Python `(*a, *b)` / `a + b`).

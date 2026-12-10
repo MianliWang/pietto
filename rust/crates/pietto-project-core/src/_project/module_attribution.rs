@@ -20,11 +20,13 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    Ast, Definition, Expr, FromClause, Id, LetClause, SelectItem, SourceDef, TypeExpr,
+    Ast, Definition, Expr, FieldDef, FromClause, Id, LetClause, SelectItem, SourceDef, TypeExpr,
 };
+use pietto_diag::errors::Diagnostic;
 use pietto_project_base::_project::project_compiled_schema::{
     Address, CompiledError, SchemaError, Value,
 };
+use pyvalue::PyStr;
 
 use crate::_project::model::{
     _PROJECT_BUILTIN_TYPE_NAMES, CompiledProjectInput, ProjectDeclarationOccurrenceIdentity,
@@ -43,13 +45,17 @@ use crate::_project::module_exports::{
     ProjectImportedExportCandidate, ProjectModuleExportEntry, ProjectModuleExportEntryOrigin,
     ProjectModuleExportSurfaceSet,
 };
-use crate::_project::module_graph::{ProjectModuleDiagnosticSet, ProjectModuleGraph};
+use crate::_project::module_graph::{
+    _build_project_module_diagnostic_set, ProjectModuleDiagnosticSet, ProjectModuleGraph,
+};
 use crate::_project::module_relation_resolution::{
-    ProjectModuleRelationReference, ProjectModuleRelationResolutionSet,
-    ProjectModuleRelationRowFact, ProjectResolvedModuleRelationReference,
-    ProjectResolvedModuleRelationSymbol,
+    _build_project_module_relation_resolution_set, _exact_imported_target_blocker_roots,
+    ProjectModuleRelationReference, ProjectModuleRelationResolutionIssueStatus,
+    ProjectModuleRelationResolutionSet, ProjectModuleRelationRowFact,
+    ProjectResolvedModuleRelationReference, ProjectResolvedModuleRelationSymbol,
 };
 use crate::_project::module_resolution::{
+    _build_project_type_source_resolution_set, _dependency_first_vertices,
     ProjectModuleSourceShapeReference, ProjectModuleTypeReference, ProjectModuleTypeReferenceRole,
     ProjectResolvedModuleTypeReference, ProjectResolvedNominalSymbol,
     ProjectTypeSourceResolutionSet,
@@ -58,7 +64,8 @@ use crate::_project::module_semantic_fact_preservation::{
     ProjectModuleRelationSemanticFacts, ProjectModuleSemanticFactSet,
 };
 use crate::_project::project_ir::py_eq;
-use crate::_project::selected_input_index::ProjectSelectedInputIndex;
+use crate::_project::project_multifact::_same_arcs;
+use crate::_project::selected_input_index::{ProjectSelectedInputEntry, ProjectSelectedInputIndex};
 use crate::_project::trusted_source::ProjectSource;
 use crate::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
 use crate::py::ProjectDeclarationOccurrenceOrProjectImportedExportCandidate as ResolvedFrom;
@@ -1023,6 +1030,309 @@ impl ProjectModuleAttributionFactSet {
             row_lineages,
         })
     }
+    /// py: line 1003, the checks `new` skips (its collections are the authority's canonical ones
+    /// by construction): a copy with replaced fields (Python's `dataclasses.replace`) runs them.
+    /// The exact-type checks (`_require_tuple`, the authority types) are the field types here.
+    pub fn __post_init__(&self) {
+        if !Arc::ptr_eq(&self._authority.binding_authority, &self.binding_authority) {
+            panic!("ValueError: Attribution fact set must retain exact binding authority.");
+        }
+        fn repeats<T: std::hash::Hash + Eq>(values: &[T]) -> bool {
+            values.iter().collect::<HashSet<_>>().len() != values.len()
+        }
+        for (repeated, label) in [
+            (repeats(&self.declarations), "declarations"),
+            (repeats(&self.imports), "imports"),
+            (repeats(&self.facades), "facades"),
+            (repeats(&self.references), "references"),
+            (repeats(&self.origins), "origins"),
+            (repeats(&self.reference_provenance), "reference provenance"),
+            (repeats(&self.module_dependencies), "module dependencies"),
+            (repeats(&self.dependencies), "dependencies"),
+            (repeats(&self.source_field_origins), "source field origins"),
+            (
+                repeats(&self.relation_output_fields),
+                "relation output fields",
+            ),
+            (repeats(&self.row_lineages), "row lineages"),
+        ] {
+            if repeated {
+                panic!("ValueError: Fact-set {label} must not repeat exact facts.");
+            }
+        }
+        fn keys<T, K>(values: &[Arc<T>], key: impl Fn(&T) -> &K) -> Vec<&K> {
+            values.iter().map(|item| key(item)).collect()
+        }
+        for (repeated, label) in [
+            (
+                repeats(&keys(&self.declarations, |i| &i.identity)),
+                "declarations",
+            ),
+            (repeats(&keys(&self.imports, |i| &i.identity)), "imports"),
+            (repeats(&keys(&self.facades, |i| &i.identity)), "facades"),
+            (
+                repeats(&keys(&self.references, |i| &i.identity)),
+                "references",
+            ),
+            (
+                repeats(&keys(&self.reference_provenance, |i| &i.reference)),
+                "reference provenance",
+            ),
+            (
+                repeats(&keys(&self.source_field_origins, |i| &i.source_field)),
+                "source field origins",
+            ),
+            (
+                repeats(&keys(&self.relation_output_fields, |i| &i.identity)),
+                "relation output fields",
+            ),
+            (
+                repeats(&keys(&self.row_lineages, |i| &i.owner)),
+                "row lineages",
+            ),
+        ] {
+            if repeated {
+                panic!("ValueError: Fact-set {label} identities must be unique.");
+            }
+        }
+        // Relation lets own references and outputs but are not declarations.
+        let mut declaration_ids: HashSet<Arc<ProjectDeclarationOccurrenceIdentity>> = self
+            .declarations
+            .iter()
+            .map(|item| item.identity.clone())
+            .collect();
+        for catalog in &self._authority.catalogs.catalogs {
+            for occurrence in (catalog.lets.iter())
+                .chain(&catalog.table_functions)
+                .chain(&catalog.unnests)
+            {
+                declaration_ids.insert(_declaration_identity(occurrence));
+            }
+        }
+        let import_ids: HashSet<_> = self.imports.iter().map(|item| &item.identity).collect();
+        let facades_by_id: HashMap<_, _> = (self.facades.iter())
+            .map(|item| (&item.identity, item))
+            .collect();
+        let reference_ids: HashSet<_> = self.references.iter().map(|item| &item.identity).collect();
+        let origin_paths: HashSet<_> = self.origins.iter().collect();
+        let lineage_by_field: HashMap<_, _> = (self.row_lineages.iter())
+            .flat_map(|lineage| lineage.fields.iter())
+            .map(|field_lineage| (&field_lineage.field, field_lineage))
+            .collect();
+        let source_origins_by_field: HashSet<_> = (self.source_field_origins.iter())
+            .map(|item| &item.source_field)
+            .collect();
+        if (self.relation_output_fields.iter())
+            .any(|item| !declaration_ids.contains(&item.identity.owner))
+        {
+            panic!("ValueError: Relation output field owner must be a declaration attribution.");
+        }
+        if (self.facades.iter()).any(|item| !declaration_ids.contains(&item.target_occurrence)) {
+            panic!("ValueError: Facade attribution target must be a declaration.");
+        }
+        for origin in &self.origins {
+            if !declaration_ids.contains(&origin.target_occurrence) {
+                panic!("ValueError: Origin target must be a declaration attribution.");
+            }
+            match &origin.local_occurrence {
+                Some(local) => {
+                    if !declaration_ids.contains(local) {
+                        panic!("ValueError: Local origin must use a declaration attribution.");
+                    }
+                }
+                None => {
+                    if !(origin.import_occurrence.as_ref()).is_some_and(|i| import_ids.contains(i))
+                    {
+                        panic!("ValueError: Imported origin must use an import attribution.");
+                    }
+                }
+            }
+            for hop in &origin.hops {
+                let facade = facades_by_id.get(&hop.facade_occurrence);
+                let Some(facade) = facade.filter(|_| import_ids.contains(&hop.import_occurrence))
+                else {
+                    panic!("ValueError: Origin hops require retained import and facade facts.");
+                };
+                if facade.origin != hop.facade_origin
+                    || facade.target_identity != hop.target_identity
+                    || facade.target_occurrence != origin.target_occurrence
+                {
+                    panic!("ValueError: Origin hop must match its retained facade attribution.");
+                }
+            }
+        }
+        if (self.references.iter()).any(|item| !declaration_ids.contains(&item.identity.owner)) {
+            panic!("ValueError: Reference owner must be a declaration attribution.");
+        }
+        let mut provenance_paths = HashSet::new();
+        let mut relation_origins_by_owner: HashMap<_, HashSet<_>> = HashMap::new();
+        for provenance in &self.reference_provenance {
+            if !reference_ids.contains(&provenance.reference) {
+                panic!("ValueError: Provenance requires a raw reference attribution.");
+            }
+            for path in &provenance.paths {
+                provenance_paths.insert(path);
+                if (path.terminal_target.as_ref()).is_some_and(|t| !declaration_ids.contains(t)) {
+                    panic!("ValueError: Provenance terminal must be a declaration.");
+                }
+                if (path.terminal_reference.as_ref()).is_some_and(|r| !reference_ids.contains(r)) {
+                    panic!("ValueError: Builtin terminal requires a raw reference.");
+                }
+                if path.hops.iter().any(|hop| {
+                    !reference_ids.contains(&hop.reference)
+                        || !declaration_ids.contains(&hop.target)
+                        || !origin_paths.contains(&hop.origin)
+                }) {
+                    panic!("ValueError: Provenance hops must close over retained facts.");
+                }
+                if provenance.reference.role == ProjectModuleReferenceRole::RelationFrom
+                    && let Some(first) = path.hops.first()
+                {
+                    (relation_origins_by_owner.entry(&provenance.reference.owner))
+                        .or_default()
+                        .insert(&first.origin);
+                }
+            }
+        }
+        if (self.module_dependencies.iter())
+            .any(|item| !import_ids.contains(&item.import_occurrence))
+        {
+            panic!("ValueError: Module dependency requires an import attribution.");
+        }
+        for dependency in &self.dependencies {
+            if !reference_ids.contains(&dependency.reference) {
+                panic!("ValueError: Dependency requires a raw reference attribution.");
+            }
+            if !(dependency.origin_path.as_ref()).is_some_and(|path| origin_paths.contains(path)) {
+                panic!("ValueError: Dependency requires a retained origin path.");
+            }
+            if (dependency.target_declaration.as_ref())
+                .is_some_and(|target| !declaration_ids.contains(target))
+            {
+                panic!("ValueError: Dependency target must be a declaration attribution.");
+            }
+            if let Some(field) = &dependency.target_row_field {
+                if !declaration_ids.contains(&field.owner) {
+                    panic!("ValueError: Row dependency owner must be a declaration.");
+                }
+                if !lineage_by_field.contains_key(field) {
+                    panic!("ValueError: Row dependency target must be a retained row field.");
+                }
+            }
+        }
+        for source_origin in &self.source_field_origins {
+            if !declaration_ids.contains(&source_origin.source_field.owner)
+                || !declaration_ids.contains(&source_origin.shape_field.owner)
+            {
+                panic!("ValueError: Source-field origin owners must be declarations.");
+            }
+            if !provenance_paths.contains(&source_origin.source_shape_provenance) {
+                panic!("ValueError: Source-field origin provenance must be retained.");
+            }
+            let Some(source_lineage) = lineage_by_field.get(&source_origin.source_field) else {
+                panic!("ValueError: Source-field origin requires its retained row field.");
+            };
+            if source_lineage.paths.len() != 1
+                || source_lineage.paths[0].root_field != source_origin.source_field
+                || !source_lineage.paths[0].hops.is_empty()
+            {
+                panic!("ValueError: Source-field origin requires one zero-hop retained lineage.");
+            }
+        }
+        for lineage in &self.row_lineages {
+            if !declaration_ids.contains(&lineage.owner) {
+                panic!("ValueError: Row lineage owner must be a declaration.");
+            }
+            for path in lineage.fields.iter().flat_map(|field| field.paths.iter()) {
+                if !source_origins_by_field.contains(&path.root_field) {
+                    panic!("ValueError: Row lineage root requires a source-field origin.");
+                }
+                if !lineage_by_field.contains_key(&path.output_field)
+                    || path.hops.iter().any(|hop| {
+                        !lineage_by_field.contains_key(&hop.output_field)
+                            || !lineage_by_field.contains_key(&hop.upstream_field)
+                    })
+                {
+                    panic!("ValueError: Row lineage path fields must be retained.");
+                }
+                if path.hops.iter().any(|hop| {
+                    !reference_ids.contains(&hop.reference)
+                        || !origin_paths.contains(&hop.relation_origin)
+                }) {
+                    panic!("ValueError: Row lineage paths must close over retained facts.");
+                }
+                if path.hops.iter().any(|hop| {
+                    !(relation_origins_by_owner.get(&hop.reference.owner))
+                        .is_some_and(|origins| origins.contains(&hop.relation_origin))
+                }) {
+                    panic!(
+                        "ValueError: Row lineage route must match retained relation provenance."
+                    );
+                }
+            }
+        }
+        let mut expected_dependencies = HashSet::new();
+        for hop in (self.reference_provenance.iter())
+            .flat_map(|provenance| provenance.paths.iter())
+            .flat_map(|path| path.hops.iter())
+        {
+            expected_dependencies.insert(ProjectModuleDependencyFact::new(
+                _dependency_kind(hop.reference.role),
+                hop.reference.clone(),
+                Some(hop.target.clone()),
+                None,
+                hop.origin.clone(),
+            ));
+        }
+        for hop in (self.row_lineages.iter())
+            .flat_map(|lineage| lineage.fields.iter())
+            .flat_map(|field| field.paths.iter())
+            .flat_map(|path| path.hops.iter())
+        {
+            expected_dependencies.insert(ProjectModuleDependencyFact::new(
+                ProjectModuleDependencyKind::RowFieldReference,
+                hop.reference.clone(),
+                None,
+                Some(hop.upstream_field.clone()),
+                hop.relation_origin.clone(),
+            ));
+        }
+        if self.dependencies.iter().collect::<HashSet<_>>()
+            != expected_dependencies.iter().collect()
+        {
+            panic!("ValueError: Dependencies must exactly match retained paths.");
+        }
+        let (expected_imports, expected_module_dependencies) =
+            _binding_authority_attribution_projection(&self.binding_authority);
+        if self.imports != expected_imports {
+            panic!("ValueError: Imports must exactly match ordered binding authority requests.");
+        }
+        if self.module_dependencies != expected_module_dependencies {
+            panic!("ValueError: Module dependencies must exactly match ordered binding authority.");
+        }
+        fn same<T>(supplied: &[Arc<T>], canonical: &[Arc<T>]) -> bool {
+            supplied.len() == canonical.len()
+                && supplied
+                    .iter()
+                    .zip(canonical)
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+        }
+        let canonical = &self._authority.collections;
+        if !(same(&self.declarations, &canonical.0)
+            && same(&self.imports, &canonical.1)
+            && same(&self.facades, &canonical.2)
+            && same(&self.references, &canonical.3)
+            && same(&self.origins, &canonical.4)
+            && same(&self.reference_provenance, &canonical.5)
+            && same(&self.module_dependencies, &canonical.6)
+            && same(&self.dependencies, &canonical.7)
+            && same(&self.source_field_origins, &canonical.8)
+            && same(&self.relation_output_fields, &canonical.9)
+            && same(&self.row_lineages, &canonical.10))
+        {
+            panic!("ValueError: Fact set must retain exact complete canonical authority facts.");
+        }
+    }
     /// py: line 1332
     pub fn find_origin_target(
         &self,
@@ -1426,6 +1736,21 @@ pub fn _build_project_module_attribution_fact_set(
     relation_resolutions: &Arc<ProjectModuleRelationResolutionSet>,
     semantic_facts: &Arc<ProjectModuleSemanticFactSet>,
 ) -> Arc<ProjectModuleAttributionFactSet> {
+    _validate_builder_inputs(
+        ast,
+        parse_result,
+        modules,
+        selected_input_index,
+        trusted_source_snapshots,
+        catalogs,
+        exports,
+        bindings,
+        graph,
+        module_diagnostic_facts,
+        type_source_resolutions,
+        relation_resolutions,
+        semantic_facts,
+    );
     let collections = _derive_project_module_attribution_fact_collections(
         ast,
         catalogs,
@@ -1452,6 +1777,703 @@ pub fn _build_project_module_attribution_fact_set(
         collections,
     });
     ProjectModuleAttributionFactSet::new(bindings.clone(), authority)
+}
+
+/// The allocations of `values` (Python's `_is_exact_member` authority tuples).
+fn _exact_set<T>(values: &[Arc<T>]) -> HashSet<*const T> {
+    values.iter().map(Arc::as_ptr).collect()
+}
+
+/// py: `_is_exact_member(value, values)`: `value` is one of the retained allocations.
+fn _has<T>(values: &HashSet<*const T>, value: &Arc<T>) -> bool {
+    values.contains(&Arc::as_ptr(value))
+}
+
+/// The snapshot's selected-input entry (both source kinds carry one).
+fn _source_selected_input(source: &ProjectSource) -> &Arc<ProjectSelectedInputEntry> {
+    match source {
+        ProjectSource::ProjectTrustedSourceSnapshot(snapshot) => &snapshot.selected_input,
+        ProjectSource::ProjectOverlaySource(overlay) => &overlay.selected_input,
+    }
+}
+
+/// Python's `snapshots is trusted_source_snapshots`: every source the same allocation.
+fn _same_sources(left: &[ProjectSource], right: &[ProjectSource]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|pair| match pair {
+            (
+                ProjectSource::ProjectTrustedSourceSnapshot(a),
+                ProjectSource::ProjectTrustedSourceSnapshot(b),
+            ) => Arc::ptr_eq(a, b),
+            (ProjectSource::ProjectOverlaySource(a), ProjectSource::ProjectOverlaySource(b)) => {
+                Arc::ptr_eq(a, b)
+            }
+            _ => false,
+        })
+}
+
+macro_rules! current_roots {
+    () => {
+        panic!("ValueError: Attribution resolver facts must retain exact current roots.")
+    };
+}
+
+/// A resolved symbol (type/source or relation) retains its exact catalog occurrence, identity
+/// and imported binding.
+macro_rules! symbol_retains_roots {
+    ($symbol:expr, $occurrences:expr, $bindings:expr) => {{
+        let symbol = $symbol;
+        _has($occurrences, &symbol.target_occurrence)
+            && Arc::ptr_eq(&symbol.target_identity, &symbol.target_occurrence.identity)
+            && (symbol.local_occurrence.as_ref()).is_none_or(|local| {
+                Arc::ptr_eq(local, &symbol.target_occurrence) && _has($occurrences, local)
+            })
+            && (symbol.imported_binding.as_ref()).is_none_or(|binding| {
+                ($bindings.get(&symbol.owning_module_path)).is_some_and(|set| _has(set, binding))
+            })
+    }};
+}
+
+/// py: `_project/module_attribution.py:2424`. The exact-type checks are the parameter types.
+pub fn _validate_builder_inputs(
+    ast: &Ast,
+    parse_result: &Arc<ProjectParseCheckResult>,
+    modules: &[Arc<ProjectLogicalModule>],
+    selected_input_index: &Arc<ProjectSelectedInputIndex>,
+    trusted_source_snapshots: &[ProjectSource],
+    catalogs: &Arc<ProjectModuleCatalogSet>,
+    exports: &Arc<ProjectModuleExportSurfaceSet>,
+    bindings: &Arc<ProjectModuleBindingEnvironmentSet>,
+    graph: &Arc<ProjectModuleGraph>,
+    module_diagnostic_facts: &Arc<ProjectModuleDiagnosticSet>,
+    type_source_resolutions: &Arc<ProjectTypeSourceResolutionSet>,
+    relation_resolutions: &Arc<ProjectModuleRelationResolutionSet>,
+    semantic_facts: &Arc<ProjectModuleSemanticFactSet>,
+) {
+    use crate::_project::module_carrier::ProjectCompilationMode as Mode;
+    use ProjectModuleReferenceRole as Role;
+    if !parse_result.ok()
+        || parse_result.root.is_none()
+        || parse_result.config_path.is_none()
+        || parse_result.compilation_mode != Mode::ExplicitModules
+        || !_same_arcs(&parse_result.modules, modules)
+        || !(parse_result.selected_input_index.as_ref())
+            .is_some_and(|index| Arc::ptr_eq(index, selected_input_index))
+        || !_same_sources(
+            &parse_result.trusted_source_snapshots,
+            trusted_source_snapshots,
+        )
+        || !(parse_result.pinned_root.as_ref())
+            .is_some_and(|root| Arc::ptr_eq(root, &selected_input_index.pinned_root))
+    {
+        panic!("ValueError: Attribution builder inputs must retain exact parse result roots.");
+    }
+    let lengths: HashSet<usize> = [
+        modules.len(),
+        parse_result.inputs.len(),
+        parse_result.parsed_inputs.len(),
+        selected_input_index.entries.len(),
+        trusted_source_snapshots.len(),
+        catalogs.catalogs.len(),
+        exports.surfaces.len(),
+        bindings.environments.len(),
+        graph.vertices.len(),
+    ]
+    .into_iter()
+    .collect();
+    if lengths.len() != 1 {
+        panic!("ValueError: Attribution inputs must cover every selected module.");
+    }
+    for (position, module) in modules.iter().enumerate() {
+        let selected_input = &selected_input_index.entries[position];
+        if module.compilation_mode != Mode::ExplicitModules
+            || module.position != position as i64
+            || !(module.parsed_input.as_ref())
+                .is_some_and(|parsed| Arc::ptr_eq(parsed, &parse_result.parsed_inputs[position]))
+            || !Arc::ptr_eq(&module.project_input, &parse_result.inputs[position])
+            || selected_input.position != position as i64
+            || !(selected_input_index.find(&selected_input.identity))
+                .is_some_and(|found| Arc::ptr_eq(&found, selected_input))
+            || module.identity().ok().as_ref() != Some(&*selected_input.identity)
+            || !Arc::ptr_eq(
+                _source_selected_input(&trusted_source_snapshots[position]),
+                selected_input,
+            )
+            || !Arc::ptr_eq(&catalogs.catalogs[position].module, module)
+            || !Arc::ptr_eq(&exports.surfaces[position].module, module)
+            || !Arc::ptr_eq(&bindings.environments[position].module, module)
+            || !Arc::ptr_eq(&graph.vertices[position].module, module)
+        {
+            panic!(
+                "ValueError: Attribution inputs must retain exact ordered selected input authority."
+            );
+        }
+    }
+    if !Arc::ptr_eq(&graph.binding_authority, bindings) {
+        panic!("ValueError: Attribution graph must retain the exact binding authority object.");
+    }
+    let expected_dependency_order = _dependency_first_identities(graph);
+    if type_source_resolutions.dependency_order != expected_dependency_order
+        || relation_resolutions.dependency_order != expected_dependency_order
+    {
+        panic!("ValueError: Attribution resolvers require the exact graph dependency order.");
+    }
+    let dependency_paths: Vec<&PyStr> = (type_source_resolutions.dependency_order.iter())
+        .map(|identity| &identity.path)
+        .collect();
+    let paths = |environments: Vec<&PyStr>| dependency_paths == environments;
+    if !paths(
+        type_source_resolutions
+            .environments
+            .iter()
+            .map(|e| &e.module.path)
+            .collect(),
+    ) || !paths(
+        relation_resolutions
+            .environments
+            .iter()
+            .map(|e| &e.module.path)
+            .collect(),
+    ) {
+        panic!("ValueError: Attribution resolver environments must be dependency ordered.");
+    }
+    let cyclic_paths: HashSet<&PyStr> = (graph.cycles.iter())
+        .flat_map(|cycle| cycle.component.members.iter())
+        .map(|member| &member.identity.path)
+        .collect();
+    let expected_acyclic: HashSet<&PyStr> = (modules.iter())
+        .map(|module| &module.path)
+        .filter(|path| !cyclic_paths.contains(path))
+        .collect();
+    if dependency_paths.iter().copied().collect::<HashSet<_>>() != expected_acyclic {
+        panic!("ValueError: Attribution resolvers must cover every acyclic module.");
+    }
+    let catalog_by_path: HashMap<&PyStr, _> = (catalogs.catalogs.iter())
+        .map(|catalog| (&catalog.module.path, catalog))
+        .collect();
+    let type_environment_by_path: HashMap<&PyStr, _> = (type_source_resolutions.environments)
+        .iter()
+        .map(|environment| (&environment.module.path, environment))
+        .collect();
+    for environment in &relation_resolutions.environments {
+        let catalog = catalog_by_path[&environment.module.path];
+        let type_environment = type_environment_by_path[&environment.module.path];
+        let mut expected_type_references = Vec::new();
+        let mut expected_source_references = Vec::new();
+        let mut expected_relation_references = Vec::new();
+        for occurrence in catalog.relation_owners() {
+            let owner = _declaration_identity(&occurrence);
+            let reference = |role, position: usize| {
+                ProjectModuleReferenceOccurrenceIdentity::new(owner.clone(), role, position as i64)
+            };
+            match &occurrence.definition {
+                OccDef::Definition(Definition::TypeDef(_)) => {
+                    expected_type_references.push(reference(Role::TypeAliasBase, 0));
+                }
+                OccDef::Definition(Definition::ShapeDef(id)) => expected_type_references.extend(
+                    (0..ast.get(*id).fields().len())
+                        .map(|position| reference(Role::ShapeFieldType, position)),
+                ),
+                OccDef::Definition(Definition::SourceDef(id))
+                    if ast.get(*id).shape_name.is_some() =>
+                {
+                    expected_source_references.push(reference(Role::SourceShape, 0));
+                }
+                _ => {}
+            }
+            if _is_table_or_query(&occurrence.definition) {
+                expected_relation_references.push(reference(Role::RelationFrom, 0));
+            }
+        }
+        let actual_type_references: Vec<_> = (type_environment.type_resolutions.iter())
+            .map(|resolution| _type_reference_identity(&resolution.reference))
+            .collect();
+        if actual_type_references != expected_type_references {
+            panic!("ValueError: Type resolutions must cover exact catalog references.");
+        }
+        let actual_source_references: Vec<_> = (type_environment.source_shape_references.iter())
+            .map(_source_reference_identity)
+            .collect();
+        if actual_source_references != expected_source_references {
+            panic!("ValueError: Source references must cover exact catalog references.");
+        }
+        let actual_relation_references: Vec<_> = (environment.references.iter())
+            .map(_relation_reference_identity)
+            .collect();
+        if actual_relation_references != expected_relation_references {
+            panic!("ValueError: Relation references must cover exact catalog references.");
+        }
+        let expected: Vec<_> = (catalog.relation_owners().into_iter())
+            .filter(|occurrence| _RELATION_KINDS.contains(&occurrence.identity.declaration_kind))
+            .collect();
+        if environment.row_facts.len() != expected.len()
+            || (environment.row_facts.iter().zip(&expected)).any(|(fact, item)| fact.owner != *item)
+        {
+            panic!("ValueError: Relation row facts must cover exact catalog occurrences.");
+        }
+    }
+    let expected_pairs: HashSet<_> = (graph.evidence_edges.iter())
+        .map(|evidence| (&evidence.origin, &evidence.target))
+        .collect();
+    let actual_pairs: HashSet<_> = (graph.edges.iter())
+        .map(|edge| (&edge.origin, &edge.target))
+        .collect();
+    if actual_pairs != expected_pairs {
+        panic!("ValueError: Module canonical edges must cover every evidence pair.");
+    }
+    for edge in &graph.edges {
+        let expected_evidence: Vec<_> = (graph.evidence_edges.iter())
+            .filter(|evidence| evidence.origin == edge.origin && evidence.target == edge.target)
+            .cloned()
+            .collect();
+        if edge.evidence_edges != expected_evidence {
+            panic!("ValueError: Module canonical edge evidence must be complete.");
+        }
+    }
+    for component in &graph.components {
+        let member_set: HashSet<_> = component.members.iter().collect();
+        let expected_internal: Vec<_> = (graph.edges.iter())
+            .filter(|edge| member_set.contains(&edge.origin) && member_set.contains(&edge.target))
+            .cloned()
+            .collect();
+        if component.internal_edges != expected_internal {
+            panic!("ValueError: Module component internal edges must be complete.");
+        }
+    }
+    _validate_resolution_identity_closure(
+        ast,
+        modules,
+        catalogs,
+        exports,
+        bindings,
+        graph,
+        module_diagnostic_facts,
+        type_source_resolutions,
+        relation_resolutions,
+    );
+    let semantic_authority = &semantic_facts.authority;
+    if !_same_arcs(&semantic_authority.modules, modules)
+        || !Arc::ptr_eq(&semantic_authority.catalogs, catalogs)
+        || !Arc::ptr_eq(
+            &semantic_authority.relation_resolutions,
+            relation_resolutions,
+        )
+    {
+        panic!("ValueError: Attribution builder requires exact semantic-fact authority roots.");
+    }
+}
+
+/// py: `_project/module_attribution.py:3222`: the graph's dependency-first module identities.
+pub fn _dependency_first_identities(
+    graph: &Arc<ProjectModuleGraph>,
+) -> Vec<Arc<ProjectModuleIdentity>> {
+    (_dependency_first_vertices(graph)
+        .unwrap_or_else(|error| panic!("{error}"))
+        .iter())
+    .map(|vertex| vertex.identity.clone())
+    .collect()
+}
+
+/// py: `_project/module_attribution.py:2671`: every resolver evidence leaf is bound to the exact
+/// retained input roots. Rust's AST equality is arena identity, so the canonical-outcome
+/// comparisons here also refuse a value-equal AST leaf of another parse in the same arena.
+pub fn _validate_resolution_identity_closure(
+    ast: &Ast,
+    modules: &[Arc<ProjectLogicalModule>],
+    catalogs: &Arc<ProjectModuleCatalogSet>,
+    exports: &Arc<ProjectModuleExportSurfaceSet>,
+    bindings: &Arc<ProjectModuleBindingEnvironmentSet>,
+    graph: &Arc<ProjectModuleGraph>,
+    module_diagnostic_facts: &Arc<ProjectModuleDiagnosticSet>,
+    type_source_resolutions: &Arc<ProjectTypeSourceResolutionSet>,
+    relation_resolutions: &Arc<ProjectModuleRelationResolutionSet>,
+) {
+    let diagnostic_authority = &module_diagnostic_facts._canonical_authority;
+    if !Arc::ptr_eq(&diagnostic_authority.graph, graph)
+        || !Arc::ptr_eq(&diagnostic_authority.exports, exports)
+        || !Arc::ptr_eq(&diagnostic_authority.binding_authority, bindings)
+    {
+        panic!("ValueError: Attribution diagnostics must retain exact canonical authority roots.");
+    }
+    let expected_module_diagnostic_facts =
+        _build_project_module_diagnostic_set(ast, graph, exports, bindings)
+            .unwrap_or_else(|error| panic!("{error}"));
+    if **module_diagnostic_facts != *expected_module_diagnostic_facts {
+        panic!("ValueError: Attribution diagnostics must match the canonical current outcome.");
+    }
+    let expected_type_source_resolutions = _build_project_type_source_resolution_set(
+        ast,
+        modules,
+        catalogs,
+        exports,
+        bindings,
+        graph,
+        &expected_module_diagnostic_facts,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    if **type_source_resolutions != *expected_type_source_resolutions {
+        panic!(
+            "ValueError: Attribution resolvers must match canonical current resolution outcomes."
+        );
+    }
+    let expected_relation_resolutions = _build_project_module_relation_resolution_set(
+        ast,
+        modules,
+        catalogs,
+        exports,
+        bindings,
+        graph,
+        &expected_module_diagnostic_facts,
+        &expected_type_source_resolutions,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    if **relation_resolutions != *expected_relation_resolutions {
+        panic!(
+            "ValueError: Attribution resolvers must match canonical current resolution outcomes."
+        );
+    }
+
+    let module_by_path: HashMap<&PyStr, &Arc<ProjectLogicalModule>> = modules
+        .iter()
+        .map(|module| (&module.path, module))
+        .collect();
+    let relation_owners: Vec<Arc<ProjectDeclarationOccurrence>> = (catalogs.catalogs.iter())
+        .flat_map(|catalog| catalog.relation_owners())
+        .collect();
+    let occurrences = _exact_set(&relation_owners);
+    let occurrence_identities: HashSet<*const ProjectNominalDeclarationIdentity> =
+        (relation_owners.iter())
+            .map(|occurrence| Arc::as_ptr(&occurrence.identity))
+            .collect();
+    let select_items: HashSet<Id<SelectItem>> = (relation_owners.iter())
+        .filter_map(|occurrence| _select_relation(ast, &occurrence.definition))
+        .flat_map(|(_, items, _)| items.iter().copied())
+        .collect();
+    let shape_field_defs: HashSet<Id<FieldDef>> = (catalogs.catalogs.iter())
+        .flat_map(|catalog| catalog.occurrences.iter())
+        .filter_map(|occurrence| match &occurrence.definition {
+            OccDef::Definition(Definition::ShapeDef(id)) => Some(ast.get(*id).fields()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let imported_bindings_by_path: HashMap<&PyStr, HashSet<*const ProjectResolvedImportedBinding>> =
+        (bindings.environments.iter())
+            .map(|environment| (&environment.module.path, _exact_set(&environment.bindings)))
+            .collect();
+    let binding_issues: HashSet<_> = (bindings.environments.iter())
+        .flat_map(|environment| environment.issues.iter())
+        .map(Arc::as_ptr)
+        .collect();
+    let graph_cycles = _exact_set(&graph.cycles);
+    let module_diagnostic_list: Vec<Arc<Diagnostic>> = (module_diagnostic_facts.facts.iter())
+        .map(|fact| fact.diagnostic.clone())
+        .collect();
+    if !_same_arcs(
+        &module_diagnostic_facts.diagnostics,
+        &module_diagnostic_list,
+    ) {
+        panic!("ValueError: Attribution diagnostic facts must retain exact current roots.");
+    }
+    let module_diagnostics = _exact_set(&module_diagnostic_list);
+    let graph_issues = _exact_set(&graph.issues);
+    let export_issues: HashSet<_> = (exports.surfaces.iter())
+        .flat_map(|surface| surface.issues.iter())
+        .map(Arc::as_ptr)
+        .collect();
+    for fact in &module_diagnostic_facts.facts {
+        if !(fact
+            .graph_issues
+            .iter()
+            .all(|issue| _has(&graph_issues, issue))
+            && fact
+                .export_issues
+                .iter()
+                .all(|issue| _has(&export_issues, issue))
+            && fact
+                .binding_issues
+                .iter()
+                .all(|issue| _has(&binding_issues, issue)))
+        {
+            panic!("ValueError: Attribution diagnostic facts must retain exact current roots.");
+        }
+    }
+    let expected_dependency_order = _dependency_first_identities(graph);
+    if !_same_arcs(
+        &type_source_resolutions.dependency_order,
+        &expected_dependency_order,
+    ) || !_same_arcs(
+        &relation_resolutions.dependency_order,
+        &expected_dependency_order,
+    ) {
+        current_roots!();
+    }
+
+    // py: `_validate_type_source_identity_closure` (line 2820).
+    let mut type_references = HashSet::new();
+    let mut source_references = HashSet::new();
+    let mut environment_issues = Vec::new();
+    for environment in &type_source_resolutions.environments {
+        if !(module_by_path.get(&environment.module.path))
+            .is_some_and(|module| Arc::ptr_eq(module, &environment.module))
+        {
+            current_roots!();
+        }
+        let symbols = _exact_set(&environment.symbols);
+        for symbol in &environment.symbols {
+            if !symbol_retains_roots!(symbol, &occurrences, imported_bindings_by_path) {
+                current_roots!();
+            }
+        }
+        for resolution in &environment.type_resolutions {
+            type_references.insert(Arc::as_ptr(&resolution.reference));
+            if !_has(&occurrences, &resolution.reference.owner)
+                || !_type_reference_retains_exact_ast(ast, &resolution.reference)
+                || (resolution.direct_symbol.as_ref()).is_some_and(|s| !_has(&symbols, s))
+                || (resolution.canonical_target_identity.as_ref())
+                    .is_some_and(|identity| !_has(&occurrence_identities, identity))
+                || !(resolution.alias_chain.iter())
+                    .all(|identity| _has(&occurrence_identities, identity))
+            {
+                current_roots!();
+            }
+        }
+        let current_source_references = _exact_set(&environment.source_shape_references);
+        source_references.extend(current_source_references.iter().copied());
+        if (environment.source_shape_references.iter()).any(|reference| {
+            !_has(&occurrences, &reference.owner)
+                || !matches!(
+                    reference.owner.definition,
+                    OccDef::Definition(Definition::SourceDef(id)) if id == reference.source
+                )
+        }) || (environment.source_shape_resolutions.iter()).any(|resolution| {
+            !_has(&current_source_references, &resolution.reference)
+                || !_has(&symbols, &resolution.target_symbol)
+        }) {
+            current_roots!();
+        }
+        environment_issues.extend(environment.issues.iter().cloned());
+    }
+    for issue in &type_source_resolutions.issues {
+        if !(issue
+            .occurrences
+            .iter()
+            .all(|item| _has(&occurrences, item))
+            && (issue.type_reference.as_ref()).is_none_or(|item| _has(&type_references, item))
+            && (issue.source_reference.as_ref()).is_none_or(|item| _has(&source_references, item))
+            && issue
+                .binding_issues
+                .iter()
+                .all(|item| _has(&binding_issues, item))
+            && (issue.cycle.as_ref()).is_none_or(|item| _has(&graph_cycles, item))
+            && (issue.alias_cycle.iter()).all(|item| _has(&occurrence_identities, item))
+            && (issue.suppressing_diagnostics.iter()).all(|item| _has(&module_diagnostics, item)))
+        {
+            current_roots!();
+        }
+    }
+    let issues = &type_source_resolutions.issues;
+    if issues.len() < environment_issues.len()
+        || !_same_arcs(&issues[..environment_issues.len()], &environment_issues)
+    {
+        current_roots!();
+    }
+    let emitted: Vec<_> = issues
+        .iter()
+        .filter_map(|issue| issue.diagnostic.clone())
+        .collect();
+    if !_same_arcs(&type_source_resolutions.diagnostics, &emitted) {
+        current_roots!();
+    }
+
+    // py: `_validate_relation_identity_closure` (line 2942).
+    let mut references = HashSet::new();
+    let mut environment_issues = Vec::new();
+    for (environment, expected_environment) in
+        (relation_resolutions.environments.iter()).zip(&expected_relation_resolutions.environments)
+    {
+        if !(module_by_path.get(&environment.module.path))
+            .is_some_and(|module| Arc::ptr_eq(module, &environment.module))
+        {
+            current_roots!();
+        }
+        let all_symbols: Vec<_> = (environment.symbols.iter())
+            .chain(&environment.let_symbols)
+            .chain(&environment.table_function_symbols)
+            .collect();
+        let symbols: HashSet<_> = all_symbols
+            .iter()
+            .map(|symbol| Arc::as_ptr(symbol))
+            .collect();
+        for symbol in &all_symbols {
+            if !symbol_retains_roots!(symbol, &occurrences, imported_bindings_by_path) {
+                current_roots!();
+            }
+        }
+        let current_references = _exact_set(&environment.references);
+        references.extend(current_references.iter().copied());
+        let row_fields_retain_exact_ast = environment.row_facts.len()
+            == expected_environment.row_facts.len()
+            && (environment
+                .row_facts
+                .iter()
+                .zip(&expected_environment.row_facts))
+            .all(|(fact, expected_fact)| {
+                Arc::ptr_eq(&fact.owner, &expected_fact.owner)
+                    && _row_state_retains_exact_ast(fact, expected_fact)
+            });
+        if (environment.references.iter()).any(|reference| {
+            !_has(&occurrences, &reference.owner)
+                || !_relation_reference_retains_exact_ast(ast, reference)
+        }) || (environment.resolutions.iter()).any(|resolution| {
+            !_has(&current_references, &resolution.reference)
+                || !_has(&symbols, &resolution.target_symbol)
+        }) || (environment.row_facts.iter()).any(|fact| {
+            !_has(&occurrences, &fact.owner)
+                || (fact.state.schema.as_ref()).is_some_and(|schema| {
+                    (schema.fields.values()).any(|field| {
+                        field
+                            .field_def
+                            .is_some_and(|item| !shape_field_defs.contains(&item))
+                    })
+                })
+        }) || !row_fields_retain_exact_ast
+        {
+            current_roots!();
+        }
+        environment_issues.extend(environment.issues.iter().cloned());
+    }
+    let type_issues = _exact_set(&type_source_resolutions.issues);
+    let relation_diagnostics = _exact_set(&relation_resolutions.diagnostics);
+    let mut suppressing_diagnostics = module_diagnostics.clone();
+    suppressing_diagnostics.extend(_exact_set(&type_source_resolutions.diagnostics));
+    suppressing_diagnostics.extend(relation_diagnostics.iter().copied());
+    let issues = &relation_resolutions.issues;
+    for (position, (issue, expected_issue)) in issues
+        .iter()
+        .zip(&expected_relation_resolutions.issues)
+        .enumerate()
+    {
+        let has_relation_roots =
+            (issue.suppressing_diagnostics.iter()).any(|root| _has(&relation_diagnostics, root));
+        let mut retains_exact_relation_roots = !has_relation_roots;
+        if has_relation_roots
+            && issue.status == ProjectModuleRelationResolutionIssueStatus::ModuleDiagnosticBlocked
+            && issue.occurrences.len() == 1
+        {
+            let target_occurrence = &issue.occurrences[0];
+            let roots = _exact_imported_target_blocker_roots(
+                &issues[..position],
+                &target_occurrence.identity,
+                target_occurrence,
+            )
+            .unwrap_or_else(|error| panic!("{error}"));
+            retains_exact_relation_roots = _same_arcs(&issue.suppressing_diagnostics, &roots);
+        }
+        let select_item_retained = issue.select_item.is_none_or(|item| {
+            select_items.contains(&item)
+                && Some(item) == expected_issue.select_item
+                && (issue.reference.as_ref()).is_some_and(|reference| {
+                    _select_relation(ast, &reference.owner.definition)
+                        .is_some_and(|(_, items, _)| items.contains(&item))
+                })
+        });
+        if !(retains_exact_relation_roots
+            && issue
+                .occurrences
+                .iter()
+                .all(|item| _has(&occurrences, item))
+            && (issue.reference.as_ref()).is_none_or(|item| _has(&references, item))
+            && select_item_retained
+            && issue
+                .binding_issues
+                .iter()
+                .all(|item| _has(&binding_issues, item))
+            && (issue.module_cycle.as_ref()).is_none_or(|item| _has(&graph_cycles, item))
+            && issue
+                .relation_cycle
+                .iter()
+                .all(|item| _has(&occurrences, item))
+            && issue
+                .type_source_issues
+                .iter()
+                .all(|item| _has(&type_issues, item))
+            && (issue.suppressing_diagnostics.iter())
+                .all(|item| _has(&suppressing_diagnostics, item)))
+        {
+            current_roots!();
+        }
+    }
+    if issues.len() < environment_issues.len()
+        || !_same_arcs(&issues[..environment_issues.len()], &environment_issues)
+    {
+        current_roots!();
+    }
+    let emitted: Vec<_> = issues
+        .iter()
+        .filter_map(|issue| issue.diagnostic.clone())
+        .collect();
+    if !_same_arcs(&relation_resolutions.diagnostics, &emitted) {
+        current_roots!();
+    }
+}
+
+/// py: `_project/module_attribution.py:3131`
+fn _type_reference_retains_exact_ast(ast: &Ast, reference: &ProjectModuleTypeReference) -> bool {
+    match (&reference.owner.definition, reference.role) {
+        (
+            OccDef::Definition(Definition::TypeDef(id)),
+            ProjectModuleTypeReferenceRole::TypeAliasBase,
+        ) => reference.type_expr == ast.get(*id).base,
+        (
+            OccDef::Definition(Definition::ShapeDef(id)),
+            ProjectModuleTypeReferenceRole::ShapeFieldType,
+        ) => (usize::try_from(reference.member_position).ok())
+            .and_then(|position| ast.get(*id).fields().get(position).copied())
+            .is_some_and(|field| ast.get(field).type_expr == reference.type_expr),
+        _ => false,
+    }
+}
+
+/// py: `_project/module_attribution.py:3146`
+fn _relation_reference_retains_exact_ast(
+    ast: &Ast,
+    reference: &ProjectModuleRelationReference,
+) -> bool {
+    _select_relation(ast, &reference.owner.definition)
+        .is_some_and(|(from_clause, _, _)| from_clause == reference.from_clause)
+}
+
+/// py: `_project/module_attribution.py:3155`: only stable AST leaves, against a fresh rederive.
+fn _row_state_retains_exact_ast(
+    fact: &ProjectModuleRelationRowFact,
+    expected_fact: &ProjectModuleRelationRowFact,
+) -> bool {
+    match (&fact.state.schema, &expected_fact.state.schema) {
+        (None, None) => true,
+        (Some(schema), Some(expected_schema)) => {
+            schema.fields.keys().eq(expected_schema.fields.keys())
+                && (schema.fields.iter()).all(|(name, field)| {
+                    _row_field_retains_exact_ast(field, &expected_schema.fields[name])
+                })
+        }
+        _ => false,
+    }
+}
+
+/// py: `_project/module_attribution.py:3175`
+fn _row_field_retains_exact_ast(field: &ProjectRowField, expected_field: &ProjectRowField) -> bool {
+    let definition = |field: &ProjectRowField| {
+        (field.resolved_type.symbol.as_ref()).map(|symbol| symbol.definition.clone())
+    };
+    let provenance_definition = |field: &ProjectRowField| {
+        (field.provenance.as_ref())
+            .and_then(|provenance| provenance.symbol.as_ref())
+            .map(|symbol| symbol.definition.clone())
+    };
+    field.field_def == expected_field.field_def
+        && definition(field) == definition(expected_field)
+        && provenance_definition(field) == provenance_definition(expected_field)
 }
 
 /// `TableDef | QueryDef` parts: `(from_clause, select_items, let_clause)`.
@@ -2183,6 +3205,39 @@ pub fn _declaration_identity(
     occurrence: &Arc<ProjectDeclarationOccurrence>,
 ) -> Arc<ProjectDeclarationOccurrenceIdentity> {
     project_declaration_occurrence_identity(occurrence)
+}
+
+/// py: `_project/module_attribution.py:3278`: the complete ordered import and direct module
+/// dependency facts of the binding authority.
+pub fn _binding_authority_attribution_projection(
+    binding_authority: &ProjectModuleBindingEnvironmentSet,
+) -> (
+    Vec<Arc<ProjectModuleImportAttribution>>,
+    Vec<Arc<ProjectModuleImportDependencyFact>>,
+) {
+    let requests = || {
+        (binding_authority.environments.iter())
+            .flat_map(|environment| environment.requests.iter().map(move |r| (environment, r)))
+    };
+    let imports = requests()
+        .map(|(_, request)| ProjectModuleImportAttribution::new(request))
+        .collect();
+    let module_dependencies = requests()
+        .filter_map(|(environment, request)| {
+            let path = pyvalue::PyStr::from(request.target_module_path.as_str());
+            let targets = binding_authority.find_module_path(&path);
+            targets.first().map(|target| {
+                let fact = ProjectModuleImportDependencyFact {
+                    import_occurrence: _import_identity(request),
+                    origin: Arc::new(environment.module.identity().expect("a module identity")),
+                    target: Arc::new(target.module.identity().expect("a module identity")),
+                };
+                fact.__post_init__();
+                Arc::new(fact)
+            })
+        })
+        .collect();
+    (imports, module_dependencies)
 }
 
 /// py: `_project/module_attribution.py:3264`

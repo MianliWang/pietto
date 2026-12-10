@@ -5,6 +5,9 @@
 
 #[cfg(unix)]
 pub mod project_job_capture;
+// Test seam (feature `forge-seam`, L5 Q2(b)): a controlled source for the runtime's owner.
+#[cfg(all(unix, feature = "forge-seam"))]
+pub mod forge_seam;
 #[cfg(unix)]
 pub mod project_job_chunks;
 #[cfg(unix)]
@@ -26,3 +29,11 @@ pub mod project_job_workspace;
 #[cfg(unix)]
 pub mod project_public_jobs;
 pub mod project_public_verified_export;
+
+// L5 forge ports that reach private runtime fields (L5-FORGE-INDEX §3). They need a store,
+// which off Linux refuses the platform (PL.138 (8); `qualified_platforms` witnesses it).
+#[cfg(all(test, target_os = "linux"))]
+mod forge_tests;
+// Lane l5fp-jobs1's forge ports (its own in-crate home; the kit stays l5fx-jobs's).
+#[cfg(all(test, target_os = "linux"))]
+mod forge_l5fp_jobs1;

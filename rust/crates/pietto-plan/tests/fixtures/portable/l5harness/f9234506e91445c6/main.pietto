@@ -1,0 +1,8 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    where -None == id
+    select:
+        id

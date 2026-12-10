@@ -74,7 +74,7 @@ fn explain_metadata_matches_the_oracle() {
             irs.insert(s(get(&record, "id")), ir.clone());
         }
     }
-    std::panic::set_hook(Box::new(|_| {}));
+    let quiet = crate::thread_hook::thread_panic_hook(|_| {});
     let (mut envelopes, mut artifacts, mut blocked) = (0, 0, Vec::new());
     let mut mismatches = Vec::new();
     for line in std::fs::read_to_string(dump).unwrap().lines() {
@@ -151,7 +151,7 @@ fn explain_metadata_matches_the_oracle() {
             mismatches.push(format!("{id} text\n{expected_text}\n{actual_text:?}"));
         }
     }
-    let _ = std::panic::take_hook();
+    drop(quiet);
     eprintln!(
         "explain: {envelopes} failure envelopes, {artifacts} artifacts ({} blocked), {} mismatches",
         blocked.len(),

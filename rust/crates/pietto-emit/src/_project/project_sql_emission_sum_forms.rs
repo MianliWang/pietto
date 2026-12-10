@@ -363,6 +363,12 @@ pub fn _single(level: &Lv, preserve: bool) -> bool {
 /// `organized` is None, `"alias"` or `"import"` as Python passes it.
 #[must_use]
 pub fn paired(levels: &Lv, preserve: bool, clauses: &Lv, organized: &Lv) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) =
+        crate::_project::forge_hooks::hook::<fn(&Lv, bool, &Lv, &Lv) -> bool>("sum_forms.paired")
+    {
+        return replaced(levels, preserve, clauses, organized);
+    }
     let Some(all) = levels.tuple() else {
         return false;
     };

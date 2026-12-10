@@ -254,15 +254,11 @@ fn instance(py: Python<'_>, obj: &Bound<'_, PyAny>, depth: u8) -> PyResult<Optio
             },
         ))));
     }
-    if exact(
-        obj,
-        loaded(py, "pietto._project.project_public_r2_proposal")?.as_ref(),
-        "R2SourceInput",
-    )? {
-        return r2_source_input(py, obj);
-    }
     let access = loaded(py, "pietto.execution._access")?;
     let access = access.as_ref();
+    if exact(obj, access, "R2SourceInput")? {
+        return r2_source_input(py, obj);
+    }
     Ok(Some(if exact(obj, access, "PostgresAccess")? {
         Instance::PostgresAccess(Arc::new(PostgresAccess {
             host: field("host")?,
@@ -453,13 +449,13 @@ impl CallerTable for PyTable {
         })
     }
 
-    /// Check 12 runs the Python package's own `_duckdb._pyarrow()` in this interpreter (its
+    /// Check 12 runs the Python package's own `_extras.pyarrow()` in this interpreter (its
     /// distribution and module-owner checks); its refusal maps back to the refusing word.
     fn pyarrow(&self) -> Option<String> {
         Python::attach(|py| {
             let checked = py
-                .import("pietto.execution._duckdb")
-                .and_then(|route| route.call_method0("_pyarrow"))
+                .import("pietto._extras")
+                .and_then(|extras| extras.call_method0("pyarrow"))
                 .and_then(|pair| pair.get_item(1));
             match checked {
                 Ok(refused) if refused.is_none() => None,
@@ -491,7 +487,7 @@ pub(crate) fn pinned_modules(
         let called = (|| -> PyResult<()> {
             let kwargs = PyDict::new(py);
             kwargs.set_item("required_origins", PyTuple::new(py, required_origins)?)?;
-            py.import("pietto._project.project_execution")?
+            py.import("pietto._extras")?
                 .getattr("pinned_modules")?
                 .call((PyTuple::new(py, pins)?, version_error), Some(&kwargs))?;
             Ok(())
@@ -508,20 +504,22 @@ pub(crate) fn pinned_modules(
 }
 
 /// The shell's answer to the ADBC route's `drivers()` (lead ruling R-W9-40), installed at module
-/// init: the Python package's own `drivers()` in this interpreter (the pin check, then the
-/// driver's library next to `adbc_driver_postgresql.__file__`, with Python's checks and
-/// refusals), as the library's path. Any exception comes back as for [`pinned_modules`]. Then
-/// the library's bytes must be the ones the pinned distribution's RECORD lists (lead ruling
-/// R-W9-42), or the route refuses as the pin check refuses another installed version.
+/// init: the Python package's own `adbc_drivers()` in this interpreter (the pin check, then the
+/// driver's library next to the found `adbc_driver_postgresql` package, with Python's checks and
+/// refusals), whose last item is the library's path. Any exception comes back as for
+/// [`pinned_modules`]. Then the library's bytes must be the ones the pinned distribution's RECORD
+/// lists (lead ruling R-W9-42), or the route refuses as the pin check refuses another installed
+/// version.
 pub(crate) fn adbc_driver_library() -> Result<std::path::PathBuf, PlanRaised> {
     let library = Python::attach(|py| {
         let called = (|| -> PyResult<std::path::PathBuf> {
             let found = py
-                .import("pietto._project.project_execution_postgres_adbc_native")?
-                .getattr("drivers")?
+                .import("pietto._extras")?
+                .getattr("adbc_drivers")?
                 .call0()?;
+            // The last item: the tuple lost the manager's two modules (lane l5depsdrop).
             found
-                .get_item(3)?
+                .get_item(-1)?
                 .str()?
                 .extract::<String>()
                 .map(Into::into)
@@ -697,6 +695,34 @@ impl Dropped {
     }
 }
 
+/// The Holders' way back into Python at interpreter exit (R-L3-1): `closed` once [`close_gate`]
+/// ran, `passing` the Holders between the gate and the GIL.
+struct Gate {
+    closed: bool,
+    passing: usize,
+}
+
+static GATE: Mutex<Gate> = Mutex::new(Gate {
+    closed: false,
+    passing: 0,
+});
+static PASSED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Closes the gate and waits for the Holders already through it to hold the GIL. An atexit
+/// callback registered at module init, so it runs after the handlers registered later and
+/// before CPython ends the threads that take the GIL during finalization: 3.12 ends them with
+/// `pthread_exit`, whose forced unwind through a Holder's Rust frames aborts the process or
+/// blocks, where 3.13.13 and 3.14 hang them. A Holder that wakes later never takes the GIL
+/// again, as 0.2.3's daemon timer never ran again once finalization began.
+#[pyfunction]
+pub(crate) fn close_gate(py: Python<'_>) {
+    py.detach(|| {
+        let mut gate = lock(&GATE);
+        gate.closed = true;
+        drop(PASSED.wait_while(gate, |gate| gate.passing > 0));
+    });
+}
+
 /// The target of the Python thread that stands for the attempt's own thread ([`core::OwnerThread`]):
 /// it holds the attempt until that thread ends, as Python's timer held the owner, so a dropped
 /// handle keeps its session until then and interpreter exit waits for it (a non-daemon thread).
@@ -712,7 +738,18 @@ impl Holder {
             if let Some((_attempt, ended)) = held {
                 let _ = ended.recv();
             }
+            let mut gate = lock(&GATE);
+            if gate.closed {
+                drop(gate);
+                // Parked until the process exits.
+                loop {
+                    std::thread::park();
+                }
+            }
+            gate.passing += 1;
         });
+        lock(&GATE).passing -= 1;
+        PASSED.notify_all();
     }
 }
 
@@ -780,7 +817,8 @@ impl ResultHandle {
             // Taken out first: the join waits for a thread that takes the GIL to end. The owner
             // already waited up to 3 s for its own thread (py `self._timer.join(timeout=3)`).
             let thread = lock(&this.thread).take();
-            if let Some(thread) = thread {
+            // Past the gate a woken Holder parks: nothing to wait for.
+            if let Some(thread) = thread.filter(|_| !lock(&GATE).closed) {
                 thread.bind(py).call_method1("join", (3,))?;
             }
         }

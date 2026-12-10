@@ -478,7 +478,7 @@ fn fixpoint_facts(
 }
 
 fn check_file(path: &Path) {
-    std::panic::set_hook(Box::new(|_| {}));
+    let quiet = crate::thread_hook::thread_panic_hook(|_| {});
     let data = std::fs::read_to_string(path).expect("a dump");
     let (mut cases, mut equal, mut waiting, mut bad) = (0, 0, 0, Vec::new());
     for line in data.lines() {
@@ -524,7 +524,7 @@ fn check_file(path: &Path) {
             ));
         }
     }
-    let _ = std::panic::take_hook();
+    drop(quiet);
     eprintln!(
         "{}: {equal}/{} byte-equal ({waiting} wait on availability_diagnostic or a todo!())",
         path.display(),

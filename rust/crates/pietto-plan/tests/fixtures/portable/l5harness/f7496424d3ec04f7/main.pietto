@@ -1,0 +1,20 @@
+shape Row:
+    id: Int
+    key: Int | None
+    allow_any: Bool | None
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+relationship Link(l: Row, r: Row):
+    l.id == r.id
+table upstream:
+    from lhs
+    let r = rhs
+    inner join r on lhs.id == r.id
+    select:
+        total = count()
+query result:
+    from lhs
+    let r = upstream
+    inner join r on True
+    select:
+        id = lhs.id

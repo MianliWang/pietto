@@ -236,6 +236,18 @@ pub struct ProducerNestedBinding {
     pub nullable: bool,
 }
 
+/// A shared nested binding is frozen (`tests/test_results_contract.py::
+/// test_nested_producer_binding_is_private_frozen_and_identity_compared`, a type-enforced row):
+///
+/// ```compile_fail
+/// use pietto_results::_project::project_result_binding::ProducerNestedBinding;
+/// fn thaw(bound: std::sync::Arc<ProducerNestedBinding>) {
+///     bound.nullable = true;
+/// }
+/// ```
+#[cfg(doctest)]
+pub struct FrozenNestedBinding;
+
 /// `ProducerFieldBinding | ProducerNestedBinding`.
 #[derive(Clone)]
 pub enum Bound {

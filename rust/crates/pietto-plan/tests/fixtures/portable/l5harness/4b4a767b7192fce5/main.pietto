@@ -1,0 +1,12 @@
+shape Row:
+    id: Int
+    value: Int | None
+    category: Text | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    let restricted = window(
+        order by id
+    )
+    select:
+        result = first_value(value) ignore nulls window restricted

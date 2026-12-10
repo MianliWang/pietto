@@ -851,6 +851,8 @@ fn value_of(tag: Tag, data: Data) -> Value {
 
 /// py: `_project/project_sql_plan_portable.py:426`
 pub fn _encode_context(ast: &Ast, context: &Arc<_Context>) -> R<(Document, Vec<(Ref, Key)>)> {
+    #[cfg(test)]
+    pietto_semantic::forge_counters::hit("project_sql_plan_portable._encode_context");
     let mut e = Encoder::new(ast);
     if let PlanOrUnavailable::ProjectSQLPlan(plan) = &context.verification.plan {
         for policy in &plan.window_policies {
@@ -901,6 +903,8 @@ pub fn _encode_context(ast: &Ast, context: &Arc<_Context>) -> R<(Document, Vec<(
 /// fields and matches them against its record; the Rust objects are immutable, so encoding the
 /// same context again and comparing documents and bound identities is the same check.
 pub fn _corresponds(ast: &Ast, product: &ProjectSQLPlanPortable) -> Result<bool, PortableRaise> {
+    #[cfg(test)]
+    pietto_semantic::forge_counters::hit("project_sql_plan_portable._corresponds");
     let records = &product.document.records;
     if records.len() != product.bindings.len() || records.is_empty() {
         return Ok(false);
@@ -947,6 +951,16 @@ macro_rules! integers {
     )*};
 }
 integers!(i32, i64, u32, u64, usize);
+
+impl Enc for pyvalue::PyInt {
+    fn enc(&self, e: &mut Encoder<'_>, _: usize) -> R<Value> {
+        // `abs(value) >= 10**MAX_DIGITS`: RESOURCE_LIMIT.
+        if self.digit_count() > schema::MAX_DIGITS {
+            return Err(limit());
+        }
+        e.integer(self.decimal_unlimited())
+    }
+}
 
 impl Enc for f64 {
     fn enc(&self, _: &mut Encoder<'_>, _: usize) -> R<Value> {

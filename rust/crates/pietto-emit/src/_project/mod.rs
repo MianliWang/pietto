@@ -1,5 +1,8 @@
 //! Package `_project` in `pietto-emit`.
 
+// Test seam: dev-dependencies only (L5 forge ports).
+#[cfg(feature = "forge-hooks")]
+pub mod forge_hooks;
 pub mod project_duckdb_contract;
 pub mod project_duckdb_emission;
 pub mod project_duckdb_sql;
@@ -29,3 +32,21 @@ pub mod project_sqlite_contract;
 pub mod project_sqlite_emission;
 pub mod project_sqlite_range;
 pub mod project_sqlite_sql;
+
+/// Test-only stand-ins for the functions and constants the Python forged-input tests monkeypatch
+/// (L5 forge ports, ruling Q2; compiled only under `cargo test`, as pietto-cli-core's `seam`).
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// `emission.verify_row_query` patched to `lambda request, query: False`.
+        pub(crate) static ROW_QUERY_REFUSED: Cell<bool> = const { Cell::new(false) };
+        /// `rows.mysql_float_memberships` patched to `lambda plan: ()`.
+        pub(crate) static NO_FLOAT_MEMBERSHIPS: Cell<bool> = const { Cell::new(false) };
+        /// `sql_ast.ORDERED_INLINE_READ_TARGETS` patched to `{"postgres", "mysql"}`.
+        pub(crate) static ORDERED_INLINE_READ_EVERYWHERE: Cell<bool> = const { Cell::new(false) };
+        /// `rows.float_carrier` patched to ignore its `family`.
+        pub(crate) static FLOAT_CARRIER_ANY_FAMILY: Cell<bool> = const { Cell::new(false) };
+    }
+}

@@ -1294,6 +1294,12 @@ impl ProjectIREstimateBoundary {
             statistics: Vec::new(),
         })
     }
+    /// py: line 829
+    pub fn __post_init__(&self) {
+        if !self.statistics.is_empty() {
+            panic!("ValueError: Current Project IR has no legitimate estimate producer.");
+        }
+    }
 }
 
 /// py: `_project/project_ir_properties.py:859`; `estimates` is `compare=False`.

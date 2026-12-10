@@ -622,7 +622,7 @@ fn require_known(expression: Expr) {
     // error; a panic carries the same text until a caller needs a Result.
     assert!(
         _KNOWN_EXPRESSIONS.contains(&expression.kind()),
-        "Unsupported expression: {:?}",
+        "ValueError: Unsupported expression: {:?}",
         expression.kind()
     );
 }

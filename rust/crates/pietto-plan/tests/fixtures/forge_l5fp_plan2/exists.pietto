@@ -1,0 +1,19 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+source tags: Row = postgres.table("tags")
+query flagged:
+    from tags
+    select:
+        id
+query result:
+    let picked:
+        from tags
+        where id > 0
+        select:
+            id
+    from rows
+    where exists picked
+    select:
+        id
+        f = not exists flagged

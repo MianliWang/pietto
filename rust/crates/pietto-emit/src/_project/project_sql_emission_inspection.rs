@@ -425,6 +425,15 @@ fn inspect_base(
             .map(str::to_owned)
             .collect(),
     };
+    // Test seam: Python's tests patch the `verify_project_sql_emission` this module imported.
+    #[cfg(feature = "forge-hooks")]
+    let checked = match crate::_project::forge_hooks::hook::<
+        fn(&EmissionArtifactBase, &Arc<PreparedEmission>) -> EmissionVerification,
+    >("inspection.verify_project_sql_emission")
+    {
+        Some(replaced) => replaced(base, request_arc),
+        None => checked,
+    };
     verified(&checked)?;
     let associations = &request_arc.source_map.source_map.indexes.associations;
     let (ranges, parameter_uses) = ranges_of(&base.rendered, &base.parameter_uses, |entry| {

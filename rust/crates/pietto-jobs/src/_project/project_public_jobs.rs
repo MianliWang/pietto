@@ -65,8 +65,12 @@ pub fn _runtime_capacity(root: &str, identity: &str, opener: Opener) -> JobResul
     });
     // `finally: verified.close()`: its failure replaces the count's outcome.
     let operations = verified.close().and(counted)?;
-    let available = (_DATA_OPERATIONS - operations)
-        .min(limit_of("operation") - CONTROL_OPERATIONS - operations);
+    let (data, limit) = (_DATA_OPERATIONS, limit_of("operation"));
+    // Test seam: Python's tests patch `_DATA_OPERATIONS` and `store.LIMITS["operation"]`.
+    #[cfg(feature = "forge-seam")]
+    let (data, limit) = (crate::_project::forge_seam::OPERATIONS.with(std::cell::Cell::get))
+        .unwrap_or((data, limit));
+    let available = (data - operations).min(limit - CONTROL_OPERATIONS - operations);
     if available <= 0 {
         return Err(JobError::store("RUNTIME_UNIT_BOUND"));
     }
@@ -152,6 +156,8 @@ impl PendingClose {
     }
     /// py: line 92
     pub fn close(&self) -> JobResult<Option<UnitState>> {
+        #[cfg(all(unix, feature = "forge-seam"))]
+        crate::_project::forge_seam::pending_close()?;
         let slot = || self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(opened) = slot().clone() else {
             return Ok(None);

@@ -3,19 +3,20 @@
 //! ```text
 //! PIETTO_AST_DUMPS=<F-astcodec dumps> \
 //! PIETTO_SEM3_ANALYZER=<tools/sem3/dump_analyzer.py OUT.txt> \
-//!     cargo test -p pietto-semantic --test analyzer -- --ignored --nocapture
+//!     cargo test -p pietto-semantic --test integration analyzer:: -- --nocapture
 //! ```
 //!
 //! Each source has four cells, compared as sorted lines: the helper facts (`L Q M S T TD P X R W
 //! U`), `check_module_declarations` (`C`), `_analyze` alone on the parsed script (`A z`), `analyze`
 //! (`A a`) and `analyze_project_namespace` (`A p`). A cell that reaches a `todo!()` of another lane waits and is counted.
 
-mod common;
+use crate::common;
+
+use common::vectors;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -299,21 +300,16 @@ fn guarded(run: impl FnOnce() -> Vec<String>) -> Result<Vec<String>, Option<Stri
 type Run<'a> = (&'a str, Result<Vec<String>, Option<String>>);
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS and PIETTO_SEM3_ANALYZER from tools/sem3/dump_analyzer.py"]
 fn analyzer_matches_the_oracle() {
-    std::panic::set_hook(Box::new(|info| {
+    let _at = crate::thread_hook::thread_panic_hook(|info| {
         let at = info
             .location()
             .map(|at| format!("{}:{}", at.file(), at.line()))
             .unwrap_or_default();
         PANIC_AT.with(|cell| *cell.borrow_mut() = at);
-    }));
+    });
     let mut waits: BTreeMap<String, usize> = BTreeMap::new();
-    let dumps = std::env::var_os("PIETTO_AST_DUMPS").expect("PIETTO_AST_DUMPS");
-    let oracle = std::fs::read_to_string(
-        std::env::var_os("PIETTO_SEM3_ANALYZER").expect("PIETTO_SEM3_ANALYZER"),
-    )
-    .expect("facts");
+    let oracle = vectors::oracle_text("PIETTO_SEM3_ANALYZER", "analyzer.txt.zst");
     let mut expected: BTreeMap<&str, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
     let mut current = "";
     for line in oracle.lines() {
@@ -339,7 +335,7 @@ fn analyzer_matches_the_oracle() {
     let mut counts: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
     let mut failures = Vec::new();
     for (dump, cells) in &expected {
-        let text = std::fs::read_to_string(Path::new(&dumps).join(dump)).expect("dump");
+        let text = vectors::ast_dump(dump);
         let (mut ast, root) = decode_document(&text).expect("decode");
         let script: Id<Script> = ast.cast(root.expect("an AST")).expect("a Script");
         let (base_lines, type_symbols) = base(&ast, script);
@@ -461,4 +457,100 @@ fn analyzer_matches_the_oracle() {
         failures.len(),
         failures[..failures.len().min(12)].join("\n")
     );
+}
+
+/// Hand-written witnesses of paths no corpus script reaches (lane mutgap-core: a window named
+/// after an aliased JOIN's relation, a select item's `not in`, warnings beside or through an
+/// error; lane mutgap-core3: a relation that a JOIN or an `any` read puts in a cycle's component
+/// though no reported cycle names it; lane mutgap-core4: an always-NULL `in`, a grouped ORDER BY
+/// item after a select output's, a generator test of unknown type, a `def` argument null only
+/// through an earlier `let`, one over 39 `let`s that each read the one before twice): `analyze`
+/// and `analyze_project_namespace` against the 0.2.3 oracle's diagnostics, recorded by
+/// `stage2/prep/mutgap-core/dump_analyzer_witnesses.py`.
+#[test]
+fn analyzer_witnesses_match_the_oracle() {
+    use pyvalue::PyStr;
+    use pyvalue::json::{Key, Value};
+    use pyvalue::json_read::{Hooks, loads};
+    let get = |record: &Value, name: &str| -> Value {
+        let Value::Object(pairs) = record else {
+            panic!("not an object")
+        };
+        let (_, value) = pairs
+            .iter()
+            .find(|(key, _)| *key == Key::Str(PyStr::from(name)))
+            .expect(name);
+        value.clone()
+    };
+    let text = |value: &Value| -> String {
+        let Value::Str(text) = value else {
+            panic!("not a string: {value:?}")
+        };
+        text.as_str().expect("UTF-8").to_owned()
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/analyzer_witnesses.jsonl");
+    let data = std::fs::read_to_string(path).expect("fixture");
+    let mut cases = 0;
+    for line in data.lines() {
+        let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");
+        let (name, source) = (text(&get(&record, "name")), text(&get(&record, "source")));
+        for (key, project) in [("analyze", false), ("project", true)] {
+            let Value::Array(want) = get(&record, key) else {
+                panic!("{key}")
+            };
+            let want: Vec<String> = want.iter().map(text).collect();
+            let file = PyStr::from("witness.pietto");
+            let parsed = pietto_syntax::parser_api::parse_source(
+                &source,
+                Some(pietto_diag::errors::StrOrPath::Str(&file)),
+            );
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "{name}: {:?}",
+                parsed.diagnostics
+            );
+            let mut ast = parsed.nodes;
+            let script: Id<Script> = parsed.ast.expect("a script");
+            let result = if project {
+                z::analyze_project_namespace(&mut ast, script)
+            } else {
+                z::analyze(&mut ast, script, None)
+            };
+            let got: Vec<String> = result.diagnostics.iter().map(|d| dg(d)).collect();
+            assert_eq!(got, want, "{name} [{key}]");
+        }
+        cases += 1;
+    }
+    assert!(cases > 0);
+}
+
+/// A `where` IN list of 40000 `1 + 1` items (120003 nodes, past `_MAX_INLINE_NODES`) beside a
+/// `let:` binding it never reads inlines no binding, so PIE-S2328 does not refuse it: the 0.2.3
+/// oracle reports no diagnostic from `analyze` or `analyze_project_namespace` (lane mutgap-core3,
+/// `stage2/prep/mutgap-core3/probe_analyzer.py` over this source).
+#[test]
+fn an_over_limit_expression_that_reads_no_let_is_not_refused() {
+    let source = format!(
+        "shape Row:\n    id: Int\n    value: Int\nsource rows: Row = postgres.table(\"rows\")\n\
+         query q:\n    from rows\n    let k = value + 1\n    where id in ({})\n    select id\n",
+        "1 + 1, ".repeat(40_000)
+    );
+    for project in [false, true] {
+        let file = pyvalue::PyStr::from("witness.pietto");
+        let parsed = pietto_syntax::parser_api::parse_source(
+            &source,
+            Some(pietto_diag::errors::StrOrPath::Str(&file)),
+        );
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut ast = parsed.nodes;
+        let script: Id<Script> = parsed.ast.expect("a script");
+        let result = if project {
+            z::analyze_project_namespace(&mut ast, script)
+        } else {
+            z::analyze(&mut ast, script, None)
+        };
+        let got: Vec<String> = result.diagnostics.iter().map(|d| dg(d)).collect();
+        assert!(got.is_empty(), "project={project}: {got:?}");
+    }
 }

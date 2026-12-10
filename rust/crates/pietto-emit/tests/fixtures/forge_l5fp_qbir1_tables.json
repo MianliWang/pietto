@@ -1,0 +1,532 @@
+{
+ "collect": {
+  "ARTIFACT_CORRUPTIONS": {
+   "arrays_swapped": [
+    "closed",
+    "plan_ast_correspondence"
+   ],
+   "collection_rule": [
+    "top_k",
+    "requirement_denominators"
+   ],
+   "group_flattened": [
+    "ordered_parent",
+    "plan_ast_correspondence"
+   ],
+   "lateral_dropped": [
+    "closed",
+    "plan_ast_correspondence"
+   ],
+   "ordinal_dropped": [
+    "closed",
+    "plan_ast_correspondence"
+   ],
+   "producer_definition": [
+    "closed",
+    "plan_ast_correspondence"
+   ],
+   "requirement_dropped": [
+    "top_k",
+    "requirement_denominators"
+   ]
+  },
+  "BYTE_CORRUPTIONS": {
+   "array_by_key": [
+    "siblings",
+    "ORDER BY \"e1\".\"c2\") AS \"a1\"",
+    "ORDER BY \"e1\".\"c0\") AS \"a1\"",
+    ""
+   ],
+   "cross": [
+    "closed_desc",
+    " LEFT JOIN LATERAL (",
+    " CROSS JOIN LATERAL (",
+    ""
+   ],
+   "group_header": [
+    "ordered_parent",
+    "\"c1\", \"c1_0\", \"c2\"",
+    "\"c1\", \"c2\", \"c1_0\"",
+    ""
+   ],
+   "limit_outside": [
+    "closed_desc",
+    " ASC LIMIT 2), \"p2\"",
+    " ASC), \"p2\"",
+    " LIMIT 2"
+   ],
+   "no_count": [
+    "closed_desc",
+    "COUNT(*) AS \"n\", ",
+    "",
+    ""
+   ],
+   "ordinal_direction": [
+    "captured",
+    "ORDER BY \"t0\".\"c1\" DESC) AS \"c1\"",
+    "ORDER BY \"t0\".\"c1\" ASC) AS \"c1\"",
+    ""
+   ],
+   "wrapper_reads_stage": [
+    "distinct",
+    "AS \"c1\" FROM \"p1\" AS \"d0\"",
+    "AS \"c1\" FROM \"p0\" AS \"d0\"",
+    ""
+   ]
+  },
+  "CORRUPTIONS": {
+   "array_by_order_key": [
+    "siblings",
+    1,
+    [
+     "collect_array_order"
+    ]
+   ],
+   "captures_dropped": [
+    "siblings",
+    1,
+    [
+     "collect_capture"
+    ]
+   ],
+   "captures_of_another_read": [
+    "captures",
+    0,
+    [
+     "collect_capture"
+    ]
+   ],
+   "captures_on_closed": [
+    "siblings",
+    0,
+    [
+     "collect_capture"
+    ]
+   ],
+   "captures_reordered": [
+    "captures",
+    0,
+    [
+     "collect_capture"
+    ]
+   ],
+   "captures_truncated": [
+    "captures",
+    0,
+    [
+     "collect_capture"
+    ]
+   ],
+   "children_reordered": [
+    "siblings",
+    1,
+    [
+     "collect_children"
+    ]
+   ],
+   "children_truncated": [
+    "siblings",
+    1,
+    [
+     "collect_children"
+    ]
+   ],
+   "drop_count": [
+    "siblings",
+    0,
+    [
+     "collect_carriers"
+    ]
+   ],
+   "drop_ordinal_key": [
+    "closed_desc",
+    0,
+    [
+     "collect_ordinal"
+    ]
+   ],
+   "flip_ordinal": [
+    "siblings",
+    0,
+    [
+     "collect_ordinal"
+    ]
+   ],
+   "graft": [
+    "siblings",
+    0,
+    [
+     "collect_foreign"
+    ]
+   ],
+   "lateral_reads_sibling": [
+    "siblings",
+    1,
+    [
+     "collect_terminal"
+    ]
+   ],
+   "limit_outside": [
+    "siblings",
+    0,
+    [
+     "collect_limit"
+    ]
+   ],
+   "ordinal_inside_distinct": [
+    "distinct",
+    0,
+    [
+     "collect_ordinal_placement"
+    ]
+   ],
+   "ordinal_missing": [
+    "siblings",
+    0,
+    [
+     "collect_ordinal_missing"
+    ]
+   ],
+   "projection_stage": [
+    "siblings",
+    0,
+    [
+     "collect_terminal"
+    ]
+   ],
+   "reorder_carriers": [
+    "siblings",
+    1,
+    [
+     "collect_carriers"
+    ]
+   ],
+   "siblings_joined": [
+    "siblings",
+    1,
+    [
+     "collect_laterals"
+    ]
+   ],
+   "swap_arrays": [
+    "siblings",
+    1,
+    [
+     "collect_arrays"
+    ]
+   ],
+   "wrong_label": [
+    "siblings",
+    0,
+    [
+     "collect_carriers"
+    ]
+   ]
+  },
+  "EXPECTED": {
+   "captured": "SELECT \"s1\".\"order.id\" AS \"a\", \"g0\".\"n\" AS \"k\", \"g0\".\"a0\" AS \"id\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM (SELECT \"t1\".\"c0\" AS \"c0\", \"t1\".\"c1\" AS \"c1\" FROM (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\" WHERE (\"s0\".\"key value\" = \"s1\".\"key value\")) AS \"t1\") AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2) AS \"e0\") AS \"g0\" ON TRUE",
+   "captures": "WITH \"p0\" (\"c0\", \"c1\", \"c2\", \"c3\") AS (SELECT \"m0\".\"order.id\" AS \"c0\", \"m0\".\"key value\" AS \"c1\", \"m1\".\"order.id\" AS \"c2\", \"m1\".\"key value\" AS \"c3\" FROM \"public\".\"phase66 lhs é\" AS \"m0\" INNER JOIN \"public\".\"phase66 rhs é\" AS \"m1\" ON (\"m0\".\"order.id\" = \"m1\".\"order.id\")) SELECT \"t0\".\"c0\" AS \"a\", \"g0\".\"n\" AS \"k\", \"g0\".\"a0\" AS \"id\" FROM \"p0\" AS \"t0\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM (SELECT \"t1\".\"c0\" AS \"c0\", \"t1\".\"c0\" AS \"c1\" FROM (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\" WHERE ((\"s0\".\"key value\" = \"t0\".\"c1\") AND (\"s0\".\"order.id\" = \"t0\".\"c2\"))) AS \"t1\") AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2) AS \"e0\") AS \"g0\" ON TRUE",
+   "closed_asc": "WITH \"p0\" (\"c0\", \"c1\", \"c2\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"key value\" AS \"c1\", \"s0\".\"order.id\" AS \"c2\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" ASC, \"t0\".\"c2\" ASC) AS \"c1\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c1\" ASC, \"t0\".\"c2\" ASC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" WHERE (\"s1\".\"order.id\" IN (SELECT \"e0\".\"c0\" FROM \"p1\" AS \"e0\"))) SELECT \"t2\".\"c0\" AS \"a\", \"g0\".\"n\" AS \"b\", \"g0\".\"a0\" AS \"id\" FROM \"p2\" AS \"t2\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE",
+   "closed_desc": "WITH \"p0\" (\"c0\", \"c1\", \"c2\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"key value\" AS \"c1\", \"s0\".\"order.id\" AS \"c2\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC, \"t0\".\"c2\" ASC) AS \"c1\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c1\" DESC, \"t0\".\"c2\" ASC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" WHERE (\"s1\".\"order.id\" IN (SELECT \"e0\".\"c0\" FROM \"p1\" AS \"e0\"))) SELECT \"t2\".\"c0\" AS \"a\", \"g0\".\"n\" AS \"b\", \"g0\".\"a0\" AS \"id\" FROM \"p2\" AS \"t2\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE",
+   "distinct": "WITH \"p0\" (\"c0\") AS (SELECT \"s0\".\"key value\" AS \"c0\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\") AS (SELECT DISTINCT \"t0\".\"c0\" AS \"c0\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c0\" DESC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" WHERE (\"s1\".\"key value\" IN (SELECT \"e0\".\"c0\" FROM \"p1\" AS \"e0\"))) SELECT \"t2\".\"c0\" AS \"a\", \"g0\".\"n\" AS \"b\", \"g0\".\"a0\" AS \"key\" FROM \"p2\" AS \"t2\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM (SELECT \"d0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"d0\".\"c0\" DESC) AS \"c1\" FROM \"p1\" AS \"d0\") AS \"e0\") AS \"g0\" ON TRUE",
+   "grouped": "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s0\".\"key value\" AS \"c0\", COUNT(*) AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\" GROUP BY \"s0\".\"key value\"), \"p1\" (\"c0\", \"c1\") AS (SELECT \"t1\".\"c1\" AS \"c0\", \"t1\".\"c1\" AS \"c1\" FROM \"p0\" AS \"t1\"), \"p2\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM \"p1\" AS \"t0\" ORDER BY \"t0\".\"c1\" DESC), \"p3\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" WHERE (\"s1\".\"order.id\" IN (SELECT \"e0\".\"c0\" FROM \"p2\" AS \"e0\"))) SELECT \"t3\".\"c0\" AS \"a\", \"g0\".\"n\" AS \"b\", \"g0\".\"a0\" AS \"n\" FROM \"p3\" AS \"t3\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM \"p2\" AS \"e0\") AS \"g0\" ON TRUE",
+   "joined": "WITH \"p0\" (\"c0\", \"c1\", \"c2\", \"c3\") AS (SELECT \"m0\".\"order.id\" AS \"c0\", \"m0\".\"key value\" AS \"c1\", \"m1\".\"order.id\" AS \"c2\", \"m1\".\"key value\" AS \"c3\" FROM \"public\".\"phase66 lhs é\" AS \"m0\" INNER JOIN \"public\".\"phase66 rhs é\" AS \"m1\" ON (\"m0\".\"order.id\" = \"m1\".\"order.id\")) SELECT \"t0\".\"c0\" AS \"a\", \"g0\".\"n\" AS \"k\", \"g0\".\"a0\" AS \"id\" FROM \"p0\" AS \"t0\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM (SELECT \"t1\".\"c0\" AS \"c0\", \"t1\".\"c0\" AS \"c1\" FROM (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\" WHERE (\"s0\".\"key value\" = \"t0\".\"c3\")) AS \"t1\") AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2) AS \"e0\") AS \"g0\" ON TRUE",
+   "ordered_pair": "WITH \"p0\" (\"c0\", \"c1\", \"c1_0\", \"c1_1\", \"c2\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"g0\".\"n\" AS \"c1\", \"g0\".\"a0\" AS \"c1_0\", \"g0\".\"a1\" AS \"c1_1\", \"s1\".\"order.id\" AS \"c2\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c2\") AS \"a0\", ARRAY_AGG(\"e0\".\"c1\" ORDER BY \"e0\".\"c2\") AS \"a1\" FROM (SELECT \"t0\".\"c0\" AS \"c0\", \"t0\".\"c1\" AS \"c1\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c2\" ASC) AS \"c2\" FROM (SELECT \"t1\".\"c0\" AS \"c0\", \"t1\".\"c1\" AS \"c1\", \"t1\".\"c0\" AS \"c2\" FROM (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\" WHERE (\"s0\".\"key value\" = \"s1\".\"key value\")) AS \"t1\") AS \"t0\" ORDER BY \"t0\".\"c2\" ASC) AS \"e0\") AS \"g0\" ON TRUE) SELECT \"t1\".\"c0\" AS \"a\", \"t1\".\"c1\" AS \"y\", \"t1\".\"c1_0\" AS \"id\", \"t1\".\"c1_1\" AS \"key\" FROM \"p0\" AS \"t1\" ORDER BY \"t1\".\"c2\" ASC LIMIT 3",
+   "ordered_parent": "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"order.id\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" WHERE (\"s1\".\"order.id\" IN (SELECT \"e0\".\"c0\" FROM \"p1\" AS \"e0\"))), \"p3\" (\"c0\", \"c1\", \"c1_0\", \"c2\") AS (SELECT \"t2\".\"c0\" AS \"c0\", \"g0\".\"n\" AS \"c1\", \"g0\".\"a0\" AS \"c1_0\", \"t2\".\"c0\" AS \"c2\" FROM \"p2\" AS \"t2\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE) SELECT \"t2\".\"c0\" AS \"a\", \"t2\".\"c1\" AS \"b\", \"t2\".\"c1_0\" AS \"id\" FROM \"p3\" AS \"t2\" ORDER BY \"t2\".\"c2\" ASC LIMIT 3",
+   "ordered_siblings": "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"order.id\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"order.id\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s1\"), \"p3\" (\"c0\", \"c1\") AS (SELECT \"t2\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t2\".\"c1\" ASC) AS \"c1\" FROM \"p2\" AS \"t2\" ORDER BY \"t2\".\"c1\" ASC LIMIT 2), \"p4\" (\"c0\", \"c1\", \"c1_0\", \"c2\", \"c2_0\", \"c3\") AS (SELECT \"s2\".\"order.id\" AS \"c0\", \"g0\".\"n\" AS \"c1\", \"g0\".\"a0\" AS \"c1_0\", \"g1\".\"n\" AS \"c2\", \"g1\".\"a0\" AS \"c2_0\", \"s2\".\"order.id\" AS \"c3\" FROM \"public\".\"phase66 lhs é\" AS \"s2\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e1\".\"c0\" ORDER BY \"e1\".\"c1\") AS \"a0\" FROM \"p3\" AS \"e1\") AS \"g1\" ON TRUE) SELECT \"t4\".\"c0\" AS \"a\", \"t4\".\"c1\" AS \"x\", \"t4\".\"c1_0\" AS \"id\", \"t4\".\"c2\" AS \"y\", \"t4\".\"c2_0\" AS \"id\" FROM \"p4\" AS \"t4\" ORDER BY \"t4\".\"c3\" ASC LIMIT 3",
+   "siblings": "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"order.id\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2) SELECT \"s2\".\"order.id\" AS \"a\", \"g0\".\"n\" AS \"x\", \"g0\".\"a0\" AS \"id\", \"g1\".\"n\" AS \"y\", \"g1\".\"a0\" AS \"id\", \"g1\".\"a1\" AS \"key\" FROM \"public\".\"phase66 lhs é\" AS \"s2\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e1\".\"c0\" ORDER BY \"e1\".\"c2\") AS \"a0\", ARRAY_AGG(\"e1\".\"c1\" ORDER BY \"e1\".\"c2\") AS \"a1\" FROM (SELECT \"t2\".\"c0\" AS \"c0\", \"t2\".\"c1\" AS \"c1\", ROW_NUMBER() OVER (ORDER BY \"t2\".\"c2\" ASC) AS \"c2\" FROM (SELECT \"t2\".\"c0\" AS \"c0\", \"t2\".\"c1\" AS \"c1\", \"t2\".\"c0\" AS \"c2\" FROM (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s1\" WHERE (\"s1\".\"key value\" = \"s2\".\"key value\")) AS \"t2\") AS \"t2\" ORDER BY \"t2\".\"c2\" ASC) AS \"e1\") AS \"g1\" ON TRUE"
+  },
+  "READS": {
+   "captured": {
+    "1": 0
+   },
+   "captures": {
+    "1": 0
+   },
+   "closed_asc": {
+    "1": 0
+   },
+   "closed_desc": {
+    "1": 0
+   },
+   "distinct": {
+    "1": 0
+   },
+   "grouped": {
+    "1": 0
+   },
+   "joined": {
+    "1": 0
+   },
+   "ordered_pair": {
+    "1": 0
+   },
+   "ordered_parent": {
+    "1": 0
+   },
+   "ordered_siblings": {
+    "1": 0,
+    "2": 1
+   },
+   "siblings": {
+    "1": 0,
+    "2": 1
+   }
+  }
+ },
+ "unnest": {
+  "BYTE_CORRUPTIONS": {
+   "array_renamed": [
+    "cross",
+    "\"m0\".\"c1_0\"))",
+    "\"m0\".\"c1\"))"
+   ],
+   "cross_as_left": [
+    "cross",
+    " CROSS JOIN LATERAL ROWS",
+    " LEFT JOIN LATERAL ROWS"
+   ],
+   "left_as_cross": [
+    "left_on",
+    " LEFT JOIN LATERAL ROWS",
+    " CROSS JOIN LATERAL ROWS"
+   ],
+   "left_as_inner": [
+    "left_on",
+    " LEFT JOIN LATERAL ROWS",
+    " INNER JOIN LATERAL ROWS"
+   ],
+   "no_column_list": [
+    "cross",
+    " AS \"m1\" (\"c0\")",
+    " AS \"m1\""
+   ],
+   "no_lateral": [
+    "cross",
+    " JOIN LATERAL ROWS FROM (",
+    " JOIN ROWS FROM ("
+   ],
+   "on_as_where": [
+    "left_on",
+    "(\"c0\") ON (",
+    "(\"c0\") WHERE ("
+   ],
+   "ordinality": [
+    "cross",
+    " AS \"m1\" (\"c0\")",
+    " WITH ORDINALITY AS \"m1\" (\"c0\")"
+   ],
+   "renamed_column": [
+    "cross",
+    " AS \"m1\" (\"c0\")",
+    " AS \"m1\" (\"v\")"
+   ],
+   "two_arguments": [
+    "pair",
+    "pg_catalog.unnest(\"m0\".\"c1_0\"), pg_catalog.unnest(\"m0\".\"c1_1\")",
+    "pg_catalog.unnest(\"m0\".\"c1_0\", \"m0\".\"c1_1\")"
+   ],
+   "unqualified": [
+    "cross",
+    "pg_catalog.unnest(",
+    "unnest("
+   ],
+   "withheld_header": [
+    "cross",
+    "\"p4\" (\"c0\", \"c2\")",
+    "\"p4\" (\"c0\", \"c1\", \"c2\")"
+   ],
+   "withheld_selected": [
+    "cross",
+    "\"m0\".\"c0\" AS \"c0\", \"m1\".\"c0\" AS \"c2\"",
+    "\"m0\".\"c0\" AS \"c0\", \"m0\".\"c1\" AS \"c1\", \"m1\".\"c0\" AS \"c2\""
+   ]
+  },
+  "CASES": {
+   "cross": [
+    1,
+    {
+     "1": 0
+    }
+   ],
+   "inner_on": [
+    1,
+    {
+     "1": 0
+    }
+   ],
+   "later_join": [
+    1,
+    {
+     "1": 0
+    }
+   ],
+   "left_on": [
+    1,
+    {
+     "1": 0
+    }
+   ],
+   "left_true_first": [
+    0,
+    {
+     "0": 0
+    }
+   ],
+   "ordered_parent": [
+    1,
+    {
+     "1": 0
+    }
+   ],
+   "pair": [
+    1,
+    {
+     "1": 0
+    }
+   ],
+   "parameter": [
+    1,
+    {
+     "1": 0
+    }
+   ],
+   "siblings": [
+    1,
+    {
+     "1": 0,
+     "2": 1
+    }
+   ]
+  },
+  "CORRUPTIONS": {
+   "array_dropped": [
+    "pair",
+    "unnest_arrays"
+   ],
+   "array_duplicated": [
+    "pair",
+    "unnest_arrays"
+   ],
+   "arrays_swapped": [
+    "pair",
+    "unnest_arrays"
+   ],
+   "count_as_array": [
+    "cross",
+    "unnest_arrays"
+   ],
+   "element_domain": [
+    "cross",
+    "unnest_realization"
+   ],
+   "element_dropped": [
+    "pair",
+    "unnest_columns"
+   ],
+   "element_int4": [
+    "cross",
+    "unnest_realization"
+   ],
+   "element_nullable": [
+    "cross",
+    "unnest_realization"
+   ],
+   "element_renamed": [
+    "cross",
+    "unnest_columns"
+   ],
+   "flat_right_input": [
+    "cross",
+    "unnest_input"
+   ],
+   "full_join_record": [
+    "cross",
+    "unnest_join"
+   ],
+   "input_is_left": [
+    "cross",
+    "unnest_input"
+   ],
+   "later_join_record": [
+    "later_join",
+    "unnest_join"
+   ],
+   "mysql_family": [
+    "cross",
+    "unnest_target"
+   ],
+   "nested_published": [
+    "cross",
+    "unnest_withheld"
+   ],
+   "other_collect": [
+    "cross",
+    "unnest_source"
+   ],
+   "other_record_in_rows": [
+    "cross",
+    "unnest_input"
+   ],
+   "outputs_reordered": [
+    "pair",
+    "unnest_outputs"
+   ],
+   "outputs_truncated": [
+    "pair",
+    "unnest_outputs"
+   ],
+   "read_int4": [
+    "cross",
+    "unnest_realization"
+   ],
+   "read_keeps_binding": [
+    "parameter",
+    "unnest_realization"
+   ],
+   "right_join_record": [
+    "cross",
+    "unnest_join"
+   ],
+   "scalar_withheld": [
+    "cross",
+    "unnest_withheld"
+   ],
+   "scope_is_right_alias": [
+    "cross",
+    "unnest_scope"
+   ],
+   "scope_is_third_alias": [
+    "cross",
+    "unnest_scope"
+   ],
+   "semi_membership": [
+    "cross",
+    "unnest_join"
+   ],
+   "sibling_group": [
+    "siblings",
+    "unnest_source"
+   ],
+   "source_is_scalar": [
+    "cross",
+    "unnest_source"
+   ],
+   "withheld_other_port": [
+    "cross",
+    "unnest_withheld"
+   ]
+  },
+  "EXPECTED": {
+   "cross": "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"order.id\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" WHERE (\"s1\".\"order.id\" IN (SELECT \"e0\".\"c0\" FROM \"p1\" AS \"e0\"))), \"p3\" (\"c0\", \"c1\", \"c1_0\") AS (SELECT \"t4\".\"c0\" AS \"c0\", \"g0\".\"n\" AS \"c1\", \"g0\".\"a0\" AS \"c1_0\" FROM \"p2\" AS \"t4\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE), \"p4\" (\"c0\", \"c2\") AS (SELECT \"m0\".\"c0\" AS \"c0\", \"m1\".\"c0\" AS \"c2\" FROM \"p3\" AS \"m0\" CROSS JOIN LATERAL ROWS FROM (pg_catalog.unnest(\"m0\".\"c1_0\")) AS \"m1\" (\"c0\")) SELECT \"t0\".\"c0\" AS \"a\", \"t0\".\"c2\" AS \"v\" FROM \"p4\" AS \"t0\"",
+   "inner_on": "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"order.id\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" WHERE (\"s1\".\"order.id\" IN (SELECT \"e0\".\"c0\" FROM \"p1\" AS \"e0\"))), \"p3\" (\"c0\", \"c1\", \"c1_0\") AS (SELECT \"t4\".\"c0\" AS \"c0\", \"g0\".\"n\" AS \"c1\", \"g0\".\"a0\" AS \"c1_0\" FROM \"p2\" AS \"t4\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE), \"p4\" (\"c0\", \"c2\") AS (SELECT \"m0\".\"c0\" AS \"c0\", \"m1\".\"c0\" AS \"c2\" FROM \"p3\" AS \"m0\" INNER JOIN LATERAL ROWS FROM (pg_catalog.unnest(\"m0\".\"c1_0\")) AS \"m1\" (\"c0\") ON (\"m1\".\"c0\" > CAST(1 AS pg_catalog.int8))) SELECT \"t0\".\"c0\" AS \"a\", \"t0\".\"c2\" AS \"v\" FROM \"p4\" AS \"t0\"",
+   "later_join": "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"order.id\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" WHERE (\"s1\".\"order.id\" IN (SELECT \"e0\".\"c0\" FROM \"p1\" AS \"e0\"))), \"p3\" (\"c0\", \"c1\", \"c1_0\") AS (SELECT \"t4\".\"c0\" AS \"c0\", \"g0\".\"n\" AS \"c1\", \"g0\".\"a0\" AS \"c1_0\" FROM \"p2\" AS \"t4\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE), \"p4\" (\"c0\", \"c2\") AS (SELECT \"m0\".\"c0\" AS \"c0\", \"m1\".\"c0\" AS \"c2\" FROM \"p3\" AS \"m0\" CROSS JOIN LATERAL ROWS FROM (pg_catalog.unnest(\"m0\".\"c1_0\")) AS \"m1\" (\"c0\")), \"p5\" (\"c0\", \"c2\", \"c3\", \"c4\") AS (SELECT \"m2\".\"c0\" AS \"c0\", \"m2\".\"c2\" AS \"c2\", \"m3\".\"order.id\" AS \"c3\", \"m3\".\"key value\" AS \"c4\" FROM \"p4\" AS \"m2\" LEFT JOIN \"public\".\"phase66 rhs é\" AS \"m3\" ON (\"m2\".\"c0\" = \"m3\".\"order.id\")) SELECT \"t0\".\"c0\" AS \"a\", \"t0\".\"c2\" AS \"v\", \"t0\".\"c4\" AS \"w\" FROM \"p5\" AS \"t0\"",
+   "left_on": "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"order.id\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" WHERE (\"s1\".\"order.id\" IN (SELECT \"e0\".\"c0\" FROM \"p1\" AS \"e0\"))), \"p3\" (\"c0\", \"c1\", \"c1_0\") AS (SELECT \"t4\".\"c0\" AS \"c0\", \"g0\".\"n\" AS \"c1\", \"g0\".\"a0\" AS \"c1_0\" FROM \"p2\" AS \"t4\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE), \"p4\" (\"c0\", \"c2\") AS (SELECT \"m0\".\"c0\" AS \"c0\", \"m1\".\"c0\" AS \"c2\" FROM \"p3\" AS \"m0\" LEFT JOIN LATERAL ROWS FROM (pg_catalog.unnest(\"m0\".\"c1_0\")) AS \"m1\" (\"c0\") ON (\"m1\".\"c0\" > CAST(1 AS pg_catalog.int8))) SELECT \"t0\".\"c0\" AS \"a\", \"t0\".\"c2\" AS \"v\" FROM \"p4\" AS \"t0\"",
+   "left_true_first": "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"order.id\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" WHERE (\"s1\".\"order.id\" IN (SELECT \"e0\".\"c0\" FROM \"p1\" AS \"e0\"))), \"p3\" (\"c0\", \"c0_0\", \"c1\") AS (SELECT \"g0\".\"n\" AS \"c0\", \"g0\".\"a0\" AS \"c0_0\", \"t4\".\"c0\" AS \"c1\" FROM \"p2\" AS \"t4\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE), \"p4\" (\"c1\", \"c2\") AS (SELECT \"m0\".\"c1\" AS \"c1\", \"m1\".\"c0\" AS \"c2\" FROM \"p3\" AS \"m0\" LEFT JOIN LATERAL ROWS FROM (pg_catalog.unnest(\"m0\".\"c0_0\")) AS \"m1\" (\"c0\") ON CAST(TRUE AS pg_catalog.bool)) SELECT \"t0\".\"c1\" AS \"a\", \"t0\".\"c2\" AS \"v\" FROM \"p4\" AS \"t0\"",
+   "ordered_parent": "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"order.id\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" WHERE (\"s1\".\"order.id\" IN (SELECT \"e0\".\"c0\" FROM \"p1\" AS \"e0\"))), \"p3\" (\"c0\", \"c1\", \"c1_0\", \"c2\") AS (SELECT \"t4\".\"c0\" AS \"c0\", \"g0\".\"n\" AS \"c1\", \"g0\".\"a0\" AS \"c1_0\", \"t4\".\"c0\" AS \"c2\" FROM \"p2\" AS \"t4\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE), \"p4\" (\"c0\", \"c1\", \"c1_0\") AS (SELECT \"t2\".\"c0\" AS \"c0\", \"t2\".\"c1\" AS \"c1\", \"t2\".\"c1_0\" AS \"c1_0\" FROM \"p3\" AS \"t2\" ORDER BY \"t2\".\"c2\" ASC LIMIT 3), \"p5\" (\"c0\", \"c2\") AS (SELECT \"m0\".\"c0\" AS \"c0\", \"m1\".\"c0\" AS \"c2\" FROM \"p4\" AS \"m0\" CROSS JOIN LATERAL ROWS FROM (pg_catalog.unnest(\"m0\".\"c1_0\")) AS \"m1\" (\"c0\")) SELECT \"t0\".\"c0\" AS \"a\", \"t0\".\"c2\" AS \"v\" FROM \"p5\" AS \"t0\"",
+   "pair": "WITH \"p0\" (\"c0\", \"c1\", \"c2\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"key value\" AS \"c1\", \"s0\".\"order.id\" AS \"c2\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\", \"c2\") AS (SELECT \"t0\".\"c0\" AS \"c0\", \"t0\".\"c1\" AS \"c1\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c2\" DESC) AS \"c2\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c2\" DESC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" WHERE EXISTS (SELECT 1 FROM \"p1\" AS \"e0\")), \"p3\" (\"c0\", \"c1\", \"c1_0\", \"c1_1\") AS (SELECT \"t4\".\"c0\" AS \"c0\", \"g0\".\"n\" AS \"c1\", \"g0\".\"a0\" AS \"c1_0\", \"g0\".\"a1\" AS \"c1_1\" FROM \"p2\" AS \"t4\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c2\") AS \"a0\", ARRAY_AGG(\"e0\".\"c1\" ORDER BY \"e0\".\"c2\") AS \"a1\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE), \"p4\" (\"c0\", \"c2\", \"c3\") AS (SELECT \"m0\".\"c0\" AS \"c0\", \"m1\".\"c0\" AS \"c2\", \"m1\".\"c1\" AS \"c3\" FROM \"p3\" AS \"m0\" CROSS JOIN LATERAL ROWS FROM (pg_catalog.unnest(\"m0\".\"c1_0\"), pg_catalog.unnest(\"m0\".\"c1_1\")) AS \"m1\" (\"c0\", \"c1\")) SELECT \"t0\".\"c0\" AS \"a\", \"t0\".\"c2\" AS \"v\" FROM \"p4\" AS \"t0\"",
+   "parameter": "WITH \"p0\" (\"c0\", \"c1\", \"c2\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", (\"s0\".\"order.id\" + CAST($1 AS pg_catalog.int8)) AS \"c1\", \"s0\".\"order.id\" AS \"c2\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\", \"c2\") AS (SELECT \"t0\".\"c0\" AS \"c0\", \"t0\".\"c1\" AS \"c1\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c2\" DESC) AS \"c2\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c2\" DESC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"key value\" AS \"c1\" FROM \"public\".\"phase66 lhs é\" AS \"s1\" WHERE EXISTS (SELECT 1 FROM \"p1\" AS \"e0\")), \"p3\" (\"c0\", \"c1\", \"c1_0\", \"c1_1\") AS (SELECT \"t4\".\"c0\" AS \"c0\", \"g0\".\"n\" AS \"c1\", \"g0\".\"a0\" AS \"c1_0\", \"g0\".\"a1\" AS \"c1_1\" FROM \"p2\" AS \"t4\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c2\") AS \"a0\", ARRAY_AGG(\"e0\".\"c1\" ORDER BY \"e0\".\"c2\") AS \"a1\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE), \"p4\" (\"c0\", \"c2\", \"c3\") AS (SELECT \"m0\".\"c0\" AS \"c0\", \"m1\".\"c0\" AS \"c2\", \"m1\".\"c1\" AS \"c3\" FROM \"p3\" AS \"m0\" CROSS JOIN LATERAL ROWS FROM (pg_catalog.unnest(\"m0\".\"c1_0\"), pg_catalog.unnest(\"m0\".\"c1_1\")) AS \"m1\" (\"c0\", \"c1\")) SELECT \"t0\".\"c0\" AS \"a\", \"t0\".\"c2\" AS \"v\" FROM \"p4\" AS \"t0\"",
+   "siblings": "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s0\".\"order.id\" AS \"c0\", \"s0\".\"order.id\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s0\"), \"p1\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t0\".\"c1\" DESC) AS \"c1\" FROM \"p0\" AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2), \"p2\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"order.id\" AS \"c0\", \"s1\".\"order.id\" AS \"c1\" FROM \"public\".\"phase66 rhs é\" AS \"s1\"), \"p3\" (\"c0\", \"c1\") AS (SELECT \"t2\".\"c0\" AS \"c0\", ROW_NUMBER() OVER (ORDER BY \"t2\".\"c1\" ASC) AS \"c1\" FROM \"p2\" AS \"t2\" ORDER BY \"t2\".\"c1\" ASC), \"p4\" (\"c0\", \"c1\", \"c1_0\", \"c2\", \"c2_0\") AS (SELECT \"s2\".\"order.id\" AS \"c0\", \"g0\".\"n\" AS \"c1\", \"g0\".\"a0\" AS \"c1_0\", \"g1\".\"n\" AS \"c2\", \"g1\".\"a0\" AS \"c2_0\" FROM \"public\".\"phase66 lhs é\" AS \"s2\" LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e0\".\"c0\" ORDER BY \"e0\".\"c1\") AS \"a0\" FROM \"p1\" AS \"e0\") AS \"g0\" ON TRUE LEFT JOIN LATERAL (SELECT COUNT(*) AS \"n\", ARRAY_AGG(\"e1\".\"c0\" ORDER BY \"e1\".\"c1\") AS \"a0\" FROM \"p3\" AS \"e1\") AS \"g1\" ON TRUE), \"p5\" (\"c0\", \"c3\") AS (SELECT \"m0\".\"c0\" AS \"c0\", \"m1\".\"c0\" AS \"c3\" FROM \"p4\" AS \"m0\" CROSS JOIN LATERAL ROWS FROM (pg_catalog.unnest(\"m0\".\"c1_0\")) AS \"m1\" (\"c0\")) SELECT \"t0\".\"c0\" AS \"a\", \"t0\".\"c3\" AS \"v\" FROM \"p5\" AS \"t0\""
+  }
+ }
+}

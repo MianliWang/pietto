@@ -343,6 +343,13 @@ pub fn realize_collect(
     {
         return Err(refused("collect_children_drift"));
     }
+    // Python reads `project_sql_emission_ast.identifier_valid` at call time (test seam).
+    #[cfg(feature = "forge-hooks")]
+    let identifier_valid =
+        crate::_project::forge_hooks::hook::<fn(&str, &str, bool, bool) -> bool>(
+            "project_sql_emission_ast.identifier_valid",
+        )
+        .unwrap_or(identifier_valid);
     for column in &unit.columns {
         let export = result_column_parts(column).0;
         if !identifier_valid(export.name(), "postgres", true, false) {

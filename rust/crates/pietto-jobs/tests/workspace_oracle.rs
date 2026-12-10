@@ -6,6 +6,8 @@
 //! (`PIETTO_ORACLE_PYTHON`, `PIETTO_JOBS_DUMP` the script) in tests of their own, ignored, under
 //! `CARGO_TARGET_TMPDIR`. The dumps whose records name the oracle's workspaces come whole, with
 //! those workspaces, from `jobs-work.tar.xz` (`jobs_work`).
+//! The collection, capture and runtime cross cases and the store scenario, with no live oracle
+//! named, compare with that oracle's outputs recorded in `tests/fixtures/live` (`live_or_recorded`).
 #![cfg(target_os = "linux")]
 #![recursion_limit = "1024"] // drop-check walks the deep compiled-output type graph
 #![allow(clippy::arc_with_non_send_sync)] // sinks and attempts stay on the test thread
@@ -434,6 +436,26 @@ fn jobs_work() -> String {
         text
     })
     .clone()
+}
+
+/// The live oracle (`PIETTO_ORACLE_PYTHON`) and `<name>_dump.py` beside `PIETTO_JOBS_DUMP`; without
+/// it, `base` gets the files that oracle wrote, recorded from Pietto 0.2.3 in
+/// `tests/fixtures/live/<name>` (`tools/jobs/record_live.py`), and its steps run nothing.
+fn live_or_recorded(name: &str, base: &Path) -> Option<(String, String)> {
+    let Ok(python) = std::env::var("PIETTO_ORACLE_PYTHON") else {
+        let recorded = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/live")
+            .join(name);
+        for entry in std::fs::read_dir(&recorded).expect("recorded oracle outputs") {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), base.join(entry.file_name())).unwrap();
+        }
+        return None;
+    };
+    let script = std::env::var("PIETTO_JOBS_DUMP")
+        .expect("PIETTO_JOBS_DUMP, tools/jobs/workspace_dump.py")
+        .replace("workspace_dump.py", &format!("{name}_dump.py"));
+    Some((python, script))
 }
 
 /// A cross case's directory under `CARGO_TARGET_TMPDIR`; the live oracle must be named.
@@ -1928,14 +1950,15 @@ fn check_store(cross_base: Option<PathBuf>) {
             )
         });
     }
-    if let Some(base) = cross_base {
-        let python = std::env::var("PIETTO_ORACLE_PYTHON").unwrap();
-        let script = std::env::var("PIETTO_JOBS_DUMP")
-            .unwrap()
-            .replace("workspace_dump.py", "store_dump.py");
+    // The scenario: with the live oracle (and then the cross reads), or against its recorded
+    // transcripts (`live_or_recorded`).
+    let base =
+        cross_base.unwrap_or_else(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join("recorded-store"));
+    {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir(&base).unwrap();
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let live = live_or_recorded("store", &base);
         let formats = [
             w::FORMAT,
             w::FORMAT_V2,
@@ -1960,9 +1983,10 @@ fn check_store(cross_base: Option<PathBuf>) {
             Arc::new(w::_open_checked(root, identity, 5.0, |_| Ok(profile())).unwrap())
         };
         let oracle_run = |args: &[&str]| {
-            let output = Command::new(&python)
+            let (python, script) = live.as_ref().expect("the live oracle");
+            let output = Command::new(python)
                 .arg("-I")
-                .arg(&script)
+                .arg(script)
                 .args(args)
                 .env_clear()
                 .env("LANG", "C.UTF-8")
@@ -1983,7 +2007,9 @@ fn check_store(cross_base: Option<PathBuf>) {
                 .join(format!("o{n}.json"))
                 .to_string_lossy()
                 .into_owned();
-            oracle_run(&["scenario", &oracle_root, &oracle_identity, &out]);
+            if live.is_some() {
+                oracle_run(&["scenario", &oracle_root, &oracle_identity, &out]);
+            }
             let Value::Array(oracle_log) = parse(&std::fs::read_to_string(&out).unwrap()) else {
                 panic!("transcript")
             };
@@ -2011,6 +2037,9 @@ fn check_store(cross_base: Option<PathBuf>) {
                         )
                     },
                 );
+            }
+            if live.is_none() {
+                continue;
             }
             // Cross: Rust reads the oracle's store; the oracle reads (and claims in) Rust's.
             let raw = |log: &[Value], step: &str| {
@@ -2590,21 +2619,19 @@ fn collection_scenario(ws: &Arc<w::Workspace>, fixture: &Value) -> Vec<(String, 
 }
 
 #[test]
-#[ignore = "needs PIETTO_ORACLE_PYTHON and PIETTO_JOBS_DUMP, the live oracle"]
 fn collection_matches_the_oracle() {
-    let python =
-        std::env::var("PIETTO_ORACLE_PYTHON").expect("PIETTO_ORACLE_PYTHON, the live oracle");
-    let script = std::env::var("PIETTO_JOBS_DUMP")
-        .unwrap()
-        .replace("workspace_dump.py", "collection_dump.py");
-    let base = live_scratch("cross-collection");
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cross-collection");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir(&base).unwrap();
     std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let live = live_or_recorded("collection", &base);
     let run = |args: &[&str]| {
-        let output = Command::new(&python)
+        let Some((python, script)) = &live else {
+            return;
+        };
+        let output = Command::new(python)
             .arg("-I")
-            .arg(&script)
+            .arg(script)
             .args(args)
             .env_clear()
             .env("LANG", "C.UTF-8")
@@ -2671,6 +2698,10 @@ fn collection_matches_the_oracle() {
         }
     }
     eprintln!("collection scenario: {equal}/{}", rust_log.len());
+    if live.is_none() {
+        assert_eq!(equal, rust_log.len(), "divergences");
+        return;
+    }
     // Cross: Rust reads the oracle's final store exactly as the oracle last read it.
     let ws = open(&oracle_root, &oracle_identity);
     let job = format!("job-{:032x}", 1);
@@ -3653,21 +3684,19 @@ fn facts_from(value: &Value) -> pubn::Facts {
 }
 
 #[test]
-#[ignore = "needs PIETTO_ORACLE_PYTHON and PIETTO_JOBS_DUMP, the live oracle"]
 fn capture_matches_the_oracle() {
-    let python =
-        std::env::var("PIETTO_ORACLE_PYTHON").expect("PIETTO_ORACLE_PYTHON, the live oracle");
-    let script = std::env::var("PIETTO_JOBS_DUMP")
-        .unwrap()
-        .replace("workspace_dump.py", "capture_dump.py");
-    let base = live_scratch("cross-capture");
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cross-capture");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir(&base).unwrap();
     std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let live = live_or_recorded("capture", &base);
     let run = |args: &[&str]| {
-        let output = Command::new(&python)
+        let Some((python, script)) = &live else {
+            return;
+        };
+        let output = Command::new(python)
             .arg("-I")
-            .arg(&script)
+            .arg(script)
             .args(args)
             .env_clear()
             .env("LANG", "C.UTF-8")
@@ -4699,21 +4728,19 @@ fn control_gated_opener(root: &str, identity: &str, busy: w::Number) -> w::JobRe
 }
 
 #[test]
-#[ignore = "needs PIETTO_ORACLE_PYTHON and PIETTO_JOBS_DUMP, the live oracle"]
 fn runtime_matches_the_oracle() {
-    let python =
-        std::env::var("PIETTO_ORACLE_PYTHON").expect("PIETTO_ORACLE_PYTHON, the live oracle");
-    let script = std::env::var("PIETTO_JOBS_DUMP")
-        .unwrap()
-        .replace("workspace_dump.py", "runtime_dump.py");
-    let base = live_scratch("cross-runtime");
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cross-runtime");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir(&base).unwrap();
     std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let live = live_or_recorded("runtime", &base);
     let run = |args: &[&str]| {
-        let output = Command::new(&python)
+        let Some((python, script)) = &live else {
+            return;
+        };
+        let output = Command::new(python)
             .arg("-I")
-            .arg(&script)
+            .arg(script)
             .args(args)
             .env_clear()
             .env("LANG", "C.UTF-8")
@@ -4760,10 +4787,26 @@ fn runtime_matches_the_oracle() {
     let rust_log = runtime_scenario(&rust_root, &rust_identity, &fixture);
     let (mut equal, mut seen_o, mut seen_r) = (0, Vec::new(), Vec::new());
     assert_eq!(oracle_log.len(), rust_log.len(), "step counts");
+    // `reconcile` lists admissions in identity order, and identities are random: a set.
+    let unordered = |name: &str, value: Value| match value {
+        Value::Object(pairs) if name == "store reconcile" => Value::Object(
+            pairs
+                .into_iter()
+                .map(|(k, v)| match v {
+                    Value::Array(mut items) => {
+                        items.sort_by_key(dumped);
+                        (k, Value::Array(items))
+                    }
+                    other => (k, other),
+                })
+                .collect(),
+        ),
+        other => other,
+    };
     for (entry, (name, value)) in oracle_log.iter().zip(&rust_log) {
         let Value::Array(entry) = entry else { panic!() };
-        let expected = normalize(&entry[1], &mut seen_o);
-        let actual = normalize(value, &mut seen_r);
+        let expected = unordered(name, normalize(&entry[1], &mut seen_o));
+        let actual = unordered(name, normalize(value, &mut seen_r));
         if s(&entry[0]) == *name && dumped(&expected) == dumped(&actual) {
             equal += 1;
         } else {

@@ -1,0 +1,15 @@
+shape Item:
+    id: Int
+    qty: Int
+    item_key = unique(id)
+source long_name: Item = postgres.table("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+source wide_name: Item = postgres.table("表表表表表表表表表表表表表表表表表表表表表表表表")
+query reads_long_name:
+    from long_name
+    select:
+        id
+        a = sum(qty) window(order by id rows between 0 preceding and current row)
+query reads_wide_name:
+    from wide_name
+    select:
+        id

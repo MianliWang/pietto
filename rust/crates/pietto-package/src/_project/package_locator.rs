@@ -6,8 +6,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use pietto_project_base::_project::path_trust::_capture_pinned_directory_state;
 use pietto_project_base::_project::path_trust::{
-    _capture_pinned_directory_state, PathTrustError, ProjectFilesystemState, ProjectPinnedRoot,
+    PathTrustError, ProjectFilesystemState, ProjectPinnedRoot,
 };
 use pietto_project_core::_project::model::{
     ProjectDiscoveryError, ProjectDiscoveryErrorKind, ProjectRootPackageActivation,

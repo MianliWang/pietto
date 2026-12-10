@@ -1,0 +1,8 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    select:
+        first = (id + 1) * (2 + 3)
+        second = (id + 1) * (2 + 3)

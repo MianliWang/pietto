@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/main.rs); any [[test]] below it stays its own binary.
+autotests = false
 
 [lints]
 workspace = true
@@ -12,6 +14,9 @@ workspace = true
 # Test seam (lead ruling R-W9-59 (2)): S09's fault injections into the postgres_adbc owner; only
 # tests enable it (pietto-execution's dev-dependency).
 fault-seam = []
+# Test seam (L5 rulings 2026-12-07, `forge-hooks` form): the binding verifier's registries read
+# through pietto-emit's hook table; only this crate's dev-dependency enables it.
+forge-hooks = ["pietto-emit/forge-hooks"]
 
 [dependencies]
 indexmap = "=2.14.2"
@@ -33,3 +38,45 @@ pietto-ir = { path = "../pietto-ir" }
 arrow-array = { version = "=60.1.0", default-features = false }
 arrow-data = { version = "=60.1.0", default-features = false }
 arrow-schema = { version = "=60.1.0", default-features = false }
+
+[dev-dependencies]
+# The scripted MySQL and PostgreSQL test servers' TLS (tests/scripted): the version pietto-drivers pins.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# The scripted PostgreSQL server's SCRAM-SHA-256: the versions already in the lock.
+ring = "=0.17.14"
+base64 = "=0.22.1"
+# Forge ports (L5-FORGE-INDEX §3): `match=` patterns as regexes; regex 1.13.1 is in Cargo.lock.
+regex = "=1.13.1"
+# Forge ports (L5 rulings 09:18Z/10:37Z): pietto-emit's builder seam, test builds only.
+pietto-emit = { path = "../pietto-emit", features = ["forge-hooks"] }
+# Forge ports: completed results built from source text (`check_project_parse_only`); already a
+# dependency of pietto-emit, so no new crate and no cycle.
+pietto-project = { path = "../pietto-project" }
+pietto-exec = { path = ".", features = ["forge-hooks"] }
+# The call-scope audit of the l5fp-plan2 forge ports (`project_verification_scope::audit`).
+pietto-project-base = { path = "../pietto-project-base", features = ["forge-counters"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# Outside callers name these binaries and their tests: Gate 2's server build and tools/exec1,
+# tools/exec2, tools/mysqlowner (`--exact <test>`).
+[[test]]
+name = "pg_owner_oracle"
+
+[[test]]
+name = "pg_admissions_oracle"
+
+[[test]]
+name = "my_owner_oracle"
+
+# These set the process's working directory, so each keeps a process of its own.
+[[test]]
+name = "live_r2_oracle"
+
+[[test]]
+name = "bundle_facts_oracle"
+
+[[test]]
+name = "compiled_template_oracle"

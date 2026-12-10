@@ -1,0 +1,28 @@
+shape Item:
+    id: Int
+    qty: Int
+    price: Float
+    label: Text
+    item_key = unique(id)
+source items: Item = postgres.table("items")
+query field_before_window:
+    from items
+    select:
+        id
+        qty
+    qualify:
+        items.price + 1.0 > 2.0 and row_number() window(order by id) <= 2
+query unnamed_output:
+    from items
+    select:
+        id
+        lower(label)
+    qualify:
+        row_number() window(order by id) <= 2
+query null_output:
+    from items
+    select:
+        id
+        n = None
+    qualify:
+        n is None and row_number() window(order by id) <= 2

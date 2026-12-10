@@ -1,6 +1,6 @@
 //! Differential test of `module_pure_boundary` against the oracle's dump.
 
-mod support;
+use crate::support;
 
 use pietto_observe::_project::module_pure_boundary::{
     ProjectPureDocument, ProjectPureField, ProjectPureRecord, ProjectPureTag, ProjectPureValue, evaluate_pure_document,

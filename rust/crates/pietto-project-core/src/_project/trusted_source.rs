@@ -266,9 +266,8 @@ pub fn _load_trusted_source(
     byte_limit: i64,
 ) -> Result<crate::py::ProjectTrustedSourceSnapshotOrDiagnostic, TrustedSourceLoadError> {
     use ProjectTrustedSourceFailure as F;
-    use pietto_project_base::_project::path_trust::{
-        _fstat_state, _open_pinned_file, PathTrustError, S_IFREG,
-    };
+    use pietto_project_base::_project::path_trust::{_fstat_state, _open_pinned_file};
+    use pietto_project_base::_project::path_trust::{PathTrustError, S_IFREG};
     use std::io::Read;
 
     if byte_limit != _PROJECT_SOURCE_UTF8_BYTES {
@@ -374,8 +373,9 @@ pub fn _verify_selected_input(
     after_read: bool,
 ) -> Result<(), TrustedSourceLoadError> {
     use ProjectTrustedSourceFailure as F;
+    use pietto_project_base::_project::path_trust::_lstat_state;
     use pietto_project_base::_project::path_trust::{
-        _lstat_state, _stat_state, PathTrustError, S_IFLNK, S_IFREG,
+        _stat_state, PathTrustError, S_IFLNK, S_IFREG,
     };
 
     _verify_trusted_root(pinned_root)?;

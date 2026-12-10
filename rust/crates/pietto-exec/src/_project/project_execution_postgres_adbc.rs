@@ -1649,3 +1649,6 @@ impl CompiledOwner for PostgresADBCExecution {
         Some(self)
     }
 }
+
+#[cfg(test)]
+mod forge_l5fp_exec1;

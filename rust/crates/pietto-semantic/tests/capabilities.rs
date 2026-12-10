@@ -1,9 +1,8 @@
-//! The `semantic.capability_*` ports against the oracle:
+//! The `semantic.capability_*` ports against the oracle.
 //!
-//! ```text
-//! PIETTO_SEM3_CAPABILITIES=<tools/sem3/dump_capabilities.py OUT.jsonl> \
-//!     cargo test -p pietto-semantic --test capabilities -- --include-ignored
-//! ```
+//! `tests/fixtures/capabilities.jsonl.gz` is the 0.2.3 oracle's
+//! `tools/sem3/dump_capabilities.py` output, frozen (it stands in for the retired Python
+//! capability tests); `PIETTO_SEM3_CAPABILITIES=<OUT.jsonl>` reads a fresh dump instead.
 //!
 //! Each line is `{"t", "in", "out"}`; this rebuilds `out` from `in` with the Rust port and
 //! compares the two documents (`json.dumps` bytes).
@@ -614,16 +613,31 @@ fn json(v: &Value) -> String {
     text.as_str().expect("ascii").to_owned()
 }
 
+fn oracle_cases() -> String {
+    if let Ok(path) = std::env::var("PIETTO_SEM3_CAPABILITIES") {
+        return std::fs::read_to_string(path).expect("read");
+    }
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/capabilities.jsonl.gz"
+    );
+    let mut text = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(std::fs::File::open(path).expect("fixture")),
+        &mut text,
+    )
+    .expect("gunzip");
+    text
+}
+
 #[test]
-#[ignore = "needs PIETTO_SEM3_CAPABILITIES from tools/sem3/dump_capabilities.py"]
 fn capabilities_match_the_oracle() {
-    let path = std::env::var("PIETTO_SEM3_CAPABILITIES").expect("PIETTO_SEM3_CAPABILITIES");
     let ix = Index::new();
     let tables: HashMap<&str, &[Arc<CapabilityFact>]> =
         leaves().into_iter().chain(composites()).collect();
     let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
     let mut shown = 0;
-    for line in std::fs::read_to_string(path).expect("read").lines() {
+    for line in oracle_cases().lines() {
         let case = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
         let t = text(field(&case, "t")).unwrap();
         let input = field(&case, "in");
@@ -650,6 +664,7 @@ fn capabilities_match_the_oracle() {
     let mut summary: Vec<_> = counts.into_iter().collect();
     summary.sort();
     eprintln!("{summary:?}");
+    assert_eq!(summary.len(), 4, "{summary:?}");
     assert!(summary.iter().all(|(_, (n, m))| n == m), "{summary:?}");
 }
 

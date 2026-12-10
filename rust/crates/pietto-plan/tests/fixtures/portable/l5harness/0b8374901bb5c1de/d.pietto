@@ -1,0 +1,7 @@
+shape Other:
+    key: Int
+source other: Other = postgres.table("other")
+query other_result:
+    from other
+    select:
+        key

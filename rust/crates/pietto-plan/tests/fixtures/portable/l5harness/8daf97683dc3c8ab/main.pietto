@@ -1,0 +1,29 @@
+shape Row:
+    id: Int
+    other: Int | None
+source rows: Row = postgres.table("rows")
+table first:
+    from rows
+    select:
+        id
+        other
+    order by:
+        id desc
+        other
+    limit 1
+table second:
+    from rows
+    select:
+        id
+        other
+    order by:
+        other asc
+        id desc
+    limit 1
+query result:
+    from first
+    let r = second
+    cross join r
+    select:
+        first_id = first.id
+        second_id = r.id

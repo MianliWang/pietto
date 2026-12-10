@@ -1,0 +1,10 @@
+source people = postgres.table("people")
+table t:
+    from people
+    select:
+        name = __PIETTO_COLUMN_1
+        lower(email)
+query q:
+    from t
+    select:
+        name

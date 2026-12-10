@@ -290,7 +290,7 @@ impl ProjectLayeredOwnerIdentity {
             return;
         }
         if let Err(error) = ProjectModuleIdentity::new(&self.name) {
-            panic!("{error:?}");
+            panic!("ValueError: {}", error.message);
         }
     }
 }
@@ -609,6 +609,48 @@ impl ProjectModulePackageNeutralIdentityFactSet {
             _module_assets_by_digest: by_digest,
             authority,
         })
+        .checked()
+    }
+    fn checked(self: Arc<Self>) -> Arc<Self> {
+        if let Err(error) = self.__post_init__() {
+            panic!("ValueError: {}", error.message);
+        }
+        self
+    }
+    /// py: line 577: the exact derived products of the exact retained authority (Python's
+    /// tuple identity is element identity here).
+    ///
+    /// # Errors
+    /// Python's `ValueError` on a product that is not the authority's own.
+    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
+        let authority = &self.authority;
+        let fail = |message: &str| {
+            Err(pyvalue::PyError {
+                kind: pyvalue::PyErrorKind::ValueError,
+                message: message.to_owned(),
+            })
+        };
+        if !Arc::ptr_eq(&self.owner, &authority.owner) {
+            return fail("Layered fact set must retain the exact derived owner.");
+        }
+        if !same(&self.module_assets, &authority.module_assets) {
+            return fail("Layered fact set must retain the exact derived module assets.");
+        }
+        if !same(&self.declaration_assets, &authority.declaration_assets) {
+            return fail("Layered fact set must retain the exact derived declaration assets.");
+        }
+        let readiness = &authority.readiness_projection;
+        let buckets = &authority.identity_bucket_projection;
+        if (self.module_assets.iter())
+            .any(|asset| !Arc::ptr_eq(&asset.readiness_authority, readiness))
+            || self.declaration_assets.iter().any(|asset| {
+                !Arc::ptr_eq(&asset.readiness_authority, readiness)
+                    || !Arc::ptr_eq(&asset.identity_bucket_authority, buckets)
+            })
+        {
+            return fail("Layered assets must retain the exact derived validation projections.");
+        }
+        Ok(())
     }
     /// py: line 628
     pub fn find_module(
@@ -653,6 +695,14 @@ pub fn _build_project_module_package_neutral_identity_fact_set(
     attribution: &Arc<ProjectModuleAttributionFactSet>,
     semantic: &Arc<ProjectModuleSemanticFactSet>,
 ) -> Arc<ProjectModulePackageNeutralIdentityFactSet> {
+    _validate_layered_authority_roots(
+        modules,
+        catalogs,
+        attribution,
+        semantic,
+        selected_input_index,
+        trusted_source_snapshots,
+    );
     let (
         owner,
         module_assets,
@@ -680,6 +730,51 @@ pub fn _build_project_module_package_neutral_identity_fact_set(
         readiness_projection,
         identity_bucket_projection,
     }))
+}
+
+/// `a` and `b` hold the same objects in the same order (Python's tuple identity).
+fn same<T>(a: &[Arc<T>], b: &[Arc<T>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b))
+}
+
+/// py: `_project/module_package_neutral_identity.py:699`: the shared roots of the Slice 11 and
+/// Slice 12 carriers (the type checks are Rust types).
+///
+/// shortcut: the snapshot tuple compares by value (Python: identity) and the later alignment
+/// checks (py 745-800) are left out: every builder-made pair that passes these three shares one
+/// root set; upgrade if a caller ever pairs carriers by hand.
+fn _validate_layered_authority_roots(
+    modules: &[Arc<ProjectLogicalModule>],
+    catalogs: &Arc<ProjectModuleCatalogSet>,
+    attribution: &Arc<ProjectModuleAttributionFactSet>,
+    semantic: &Arc<ProjectModuleSemanticFactSet>,
+    selected_input_index: &Arc<ProjectSelectedInputIndex>,
+    trusted_source_snapshots: &[ProjectSource],
+) {
+    let attribution_authority = &attribution._authority;
+    let semantic_authority = &semantic.authority;
+    if !Arc::ptr_eq(
+        &attribution_authority.selected_input_index,
+        selected_input_index,
+    ) || attribution_authority.trusted_source_snapshots != trusted_source_snapshots
+        || !same(&attribution_authority.modules, modules)
+        || !Arc::ptr_eq(&attribution_authority.catalogs, catalogs)
+    {
+        panic!("ValueError: Layered authority requires the exact Slice 11 input and module roots.");
+    }
+    if !same(&semantic_authority.modules, modules)
+        || !Arc::ptr_eq(&semantic_authority.catalogs, catalogs)
+    {
+        panic!(
+            "ValueError: Layered authority requires the exact Slice 12 module and catalog roots."
+        );
+    }
+    if !Arc::ptr_eq(
+        &semantic_authority.relation_resolutions,
+        &attribution_authority.relation_resolutions,
+    ) {
+        panic!("ValueError: Layered authority requires one shared exact Slice 10 relation root.");
+    }
 }
 
 /// py: `_project/module_package_neutral_identity.py:760`

@@ -1,0 +1,15 @@
+shape Row:
+    id: Int
+    value: Int | None
+    flag: Bool | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    let composed = window base
+    let base = window(order by id desc rows between unbounded preceding and current row)
+    select:
+        id
+        first = first_value(value) window composed
+        again = last_value(value) window composed
+        last = last_value(value) window(order by id desc range between unbounded preceding and current row)
+        nth = nth_value(value, 2) from last ignore nulls window(order by id desc groups between 1 preceding and current row exclude current row)

@@ -1,0 +1,18 @@
+from "b.pietto" import query Public as JoinedInput
+shape LocalRow:
+    id: Int
+source local_rows: LocalRow = postgres.table("local_rows")
+query downstream_b:
+    from JoinedInput
+    select:
+        order_id
+query downstream_c:
+    from downstream_b
+    select:
+        order_id
+query unsupported_join:
+    from JoinedInput
+    let local = local_rows
+    inner join local
+    select:
+        id

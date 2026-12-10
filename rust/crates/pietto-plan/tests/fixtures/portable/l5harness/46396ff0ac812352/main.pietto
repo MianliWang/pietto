@@ -1,0 +1,11 @@
+shape Row:
+    id: Int
+    other: Int
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    select distinct:
+        constant = 1
+    qualify:
+        lag(rows.id, 1, rows.other) window(partition by rows.other order by rows.id) > 0
+    limit 0

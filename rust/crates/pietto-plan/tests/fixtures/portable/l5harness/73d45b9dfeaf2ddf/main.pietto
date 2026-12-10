@@ -1,0 +1,11 @@
+shape Row:
+    value: Int
+    hidden: Float | None
+    by_value = unique(value)
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    select distinct:
+        value
+    order by:
+        hidden

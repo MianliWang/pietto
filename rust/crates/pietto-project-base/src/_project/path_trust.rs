@@ -26,6 +26,205 @@ pub const S_IFREG: i64 = 0o100_000;
 /// `stat.S_IFLNK`
 pub const S_IFLNK: i64 = 0o120_000;
 
+/// Test-only stand-ins (feature `forge-hooks`, L5 rulings 2026-12-07 09:18Z and 10:37Z) for what
+/// Python's tests monkeypatch in this module, in `os` and in its consumers' imports of it
+/// (`_supports_directory_relative_open`, `_CTIME_IS_COMPARABLE`, `os.open`, `os.fstat`,
+/// `_fstat_state`, `_lstat_state`), with the races of `_pietto_project_path_trust`: thread-local,
+/// set only by dependents' forge ports, which drive each race through the consumer's own
+/// re-checks to its public error. The feature is enabled only from `[dev-dependencies]`.
+#[cfg(feature = "forge-hooks")]
+pub mod seam {
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+
+    use super::{ProjectFilesystemState as State, Result};
+
+    type Hook<F> = RefCell<Option<Box<F>>>;
+    type Open = dyn FnMut(&Path, bool);
+    type Fstat = dyn FnMut(State) -> Result<State>;
+    type Lstat = dyn FnMut(&Path, State) -> Result<State>;
+
+    thread_local! {
+        /// `_supports_directory_relative_open` patched to `lambda: False`.
+        pub static FALLBACK: Cell<bool> = const { Cell::new(false) };
+        /// `_CTIME_IS_COMPARABLE` patched.
+        pub static CTIME_COMPARABLE: Cell<Option<bool>> = const { Cell::new(None) };
+        /// A wrapped `os.open`: called with the opened name (the full path, or one component
+        /// of a directory-relative walk) before (`false`) and after (`true`) each open.
+        pub static OPEN: Hook<Open> = const { RefCell::new(None) };
+        /// Every successful `_fstat_state` passed through (a race may act on the filesystem
+        /// here, a fault may replace the state).
+        pub static FSTAT: Hook<Fstat> = const { RefCell::new(None) };
+        /// Every successful `_lstat_state(path)` passed through.
+        pub static LSTAT: Hook<Lstat> = const { RefCell::new(None) };
+    }
+
+    /// Runs `key`'s hook, taken out while it runs (so it may call this module).
+    fn with<F: ?Sized + 'static, T>(
+        key: &'static std::thread::LocalKey<Hook<F>>,
+        call: impl FnOnce(Option<&mut F>) -> T,
+    ) -> T {
+        let mut installed = key.take();
+        let out = call(installed.as_deref_mut());
+        if installed.is_some() {
+            key.set(installed);
+        }
+        out
+    }
+
+    pub(super) fn opening(path: &Path, opened: bool) {
+        with(&OPEN, |hook| hook.map(|hook| hook(path, opened)));
+    }
+
+    pub(super) fn fstat(state: State) -> Result<State> {
+        with(&FSTAT, |hook| hook.map_or(Ok(state), |hook| hook(state)))
+    }
+
+    pub(super) fn lstat(path: &Path, state: State) -> Result<State> {
+        with(&LSTAT, |hook| {
+            hook.map_or(Ok(state), |hook| hook(path, state))
+        })
+    }
+
+    /// Every hook back to the real module.
+    pub fn reset() {
+        FALLBACK.set(false);
+        CTIME_COMPARABLE.set(None);
+        OPEN.set(None);
+        FSTAT.set(None);
+        LSTAT.set(None);
+    }
+
+    /// `later_descriptor_ctime(monkeypatch)`: `os.fstat` reports `st_ctime` 1 ms later than the
+    /// path-based stat, as on Windows (a state keeps ctime only where it is comparable).
+    pub fn later_descriptor_ctime() {
+        FSTAT.set(Some(Box::new(|mut state| {
+            if super::ctime_is_comparable() {
+                state.ctime_ns += 1_000_000;
+            }
+            Ok(state)
+        })));
+    }
+
+    /// `mutate_before_fallback_open(monkeypatch, target, mutation)`: the fallback pinned and
+    /// `target` mutated just before its path-based open; the returned flags are `fired`.
+    #[cfg(unix)]
+    pub fn mutate_before_fallback_open(
+        target: &Path,
+        mutation: &'static str,
+    ) -> std::rc::Rc<RefCell<Vec<bool>>> {
+        let fired = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let (seen, target) = (std::rc::Rc::clone(&fired), target.to_owned());
+        let canonical = target.canonicalize().unwrap();
+        FALLBACK.set(true);
+        OPEN.set(Some(Box::new(move |path: &Path, opened| {
+            if !opened && seen.borrow().is_empty() && path == canonical {
+                seen.borrow_mut().push(true);
+                mutate(&target, mutation);
+            }
+        })));
+        fired
+    }
+
+    /// `_mutate(target, mutation)` of `_pietto_project_path_trust`.
+    #[cfg(unix)]
+    pub fn mutate(target: &Path, mutation: &str) {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        match mutation {
+            "replace" => {
+                let mut staged = target.as_os_str().to_owned();
+                staged.push(".new");
+                std::fs::write(&staged, std::fs::read(target).unwrap()).unwrap();
+                std::fs::rename(&staged, target).unwrap();
+            }
+            "size" => {
+                use std::io::Write as _;
+                let mut handle = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(target)
+                    .unwrap();
+                handle.write_all(b"\n").unwrap();
+            }
+            "mtime" => {
+                let before = std::fs::metadata(target).unwrap().modified().unwrap();
+                let handle = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(target)
+                    .unwrap();
+                handle
+                    .set_modified(before + std::time::Duration::from_secs(1))
+                    .unwrap();
+            }
+            "chmod" => {
+                // Only st_ctime changes; retry until the coarse kernel clock has ticked.
+                let ctime = |path: &Path| {
+                    let metadata = std::fs::metadata(path).unwrap();
+                    (metadata.ctime(), metadata.ctime_nsec())
+                };
+                let before = ctime(target);
+                let mut mode = std::fs::metadata(target).unwrap().permissions().mode() & 0o7777;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while ctime(target) == before {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "st_ctime did not change"
+                    );
+                    mode ^= 0o100;
+                    std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode))
+                        .unwrap();
+                }
+            }
+            "parent-link" | "parent-dir" => {
+                let parent = target.parent().unwrap();
+                let mut moved = parent.parent().unwrap().parent().unwrap().to_owned();
+                moved.push(format!(
+                    "{}-moved",
+                    parent.file_name().unwrap().to_str().unwrap()
+                ));
+                std::fs::rename(parent, &moved).unwrap();
+                if mutation == "parent-link" {
+                    std::os::unix::fs::symlink(&moved, parent).unwrap();
+                } else {
+                    std::fs::create_dir(parent).unwrap();
+                    std::fs::hard_link(moved.join(target.file_name().unwrap()), target).unwrap();
+                }
+            }
+            "none" => {}
+            other => panic!("unknown mutation {other:?}"),
+        }
+    }
+}
+
+/// `_CTIME_IS_COMPARABLE` as read at run time ([`seam::CTIME_COMPARABLE`] under `forge-hooks`).
+#[cfg(any(unix, feature = "forge-hooks"))]
+fn ctime_is_comparable() -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(comparable) = seam::CTIME_COMPARABLE.get() {
+        return comparable;
+    }
+    _CTIME_IS_COMPARABLE
+}
+
+/// `_supports_directory_relative_open()` as this module calls it ([`seam::FALLBACK`] under
+/// `forge-hooks`).
+fn relative_open() -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if seam::FALLBACK.get() {
+        return false;
+    }
+    _supports_directory_relative_open()
+}
+
+/// `os.open` around `open` ([`seam::OPEN`] before and after it under `forge-hooks`).
+fn os_open<T>(_path: &Path, open: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "forge-hooks")]
+    seam::opening(_path, false);
+    let opened = open();
+    #[cfg(feature = "forge-hooks")]
+    seam::opening(_path, true);
+    opened
+}
+
 /// The exceptions `path_trust` raises, with their Python classes.
 #[derive(Debug)]
 pub enum PathTrustError {
@@ -220,7 +419,7 @@ fn state_of(stat: &rustix::fs::Stat) -> Result<ProjectFilesystemState> {
         file_type: i64::from(stat.st_mode) & S_IFMT,
         size: stat.st_size as i64,
         mtime_ns: ns(stat.st_mtime as i64, stat.st_mtime_nsec as i64),
-        ctime_ns: if _CTIME_IS_COMPARABLE {
+        ctime_ns: if ctime_is_comparable() {
             ns(stat.st_ctime as i64, stat.st_ctime_nsec as i64)
         } else {
             0
@@ -235,6 +434,13 @@ fn os(error: rustix::io::Errno) -> PathTrustError {
 
 /// py: `_project/path_trust.py:133`: no-follow metadata consistency facts for one path.
 pub fn _lstat_state(path: &Path) -> Result<ProjectFilesystemState> {
+    let state = lstat_state(path)?;
+    #[cfg(feature = "forge-hooks")]
+    let state = seam::lstat(path, state)?;
+    Ok(state)
+}
+
+fn lstat_state(path: &Path) -> Result<ProjectFilesystemState> {
     #[cfg(unix)]
     return state_of(&rustix::fs::lstat(path).map_err(os)?);
     #[cfg(windows)]
@@ -262,11 +468,14 @@ pub fn _stat_state(path: &Path) -> Result<ProjectFilesystemState> {
 /// py: `_project/path_trust.py:149`: metadata consistency facts for one opened descriptor.
 pub fn _fstat_state(file_descriptor: impl AsDescriptor) -> Result<ProjectFilesystemState> {
     #[cfg(unix)]
-    return state_of(&rustix::fs::fstat(file_descriptor).map_err(os)?);
+    let state = state_of(&rustix::fs::fstat(file_descriptor).map_err(os)?)?;
     #[cfg(windows)]
-    return windows_state(&pietto_winfs::fstat(&std::fs::File::from(
+    let state = windows_state(&pietto_winfs::fstat(&std::fs::File::from(
         file_descriptor.as_handle().try_clone_to_owned()?,
-    ))?);
+    ))?)?;
+    #[cfg(feature = "forge-hooks")]
+    let state = seam::fstat(state)?;
+    Ok(state)
 }
 
 /// py: `_project/path_trust.py:155`: `_filesystem_state` of a Windows `os.stat_result`
@@ -396,7 +605,7 @@ pub fn _capture_pinned_directory_state(
     }
 
     let opened = (|| {
-        let opened_state = if _supports_directory_relative_open() {
+        let opened_state = if relative_open() {
             _fstat_state(_open_pinned_directory(pinned_root, path)?)?
         } else {
             _stat_state(path)?
@@ -438,7 +647,9 @@ fn open_at(
     name: &std::ffi::OsStr,
     flags: rustix::fs::OFlags,
 ) -> Result<OwnedDescriptor> {
-    rustix::fs::openat(directory, name, flags, rustix::fs::Mode::empty()).map_err(os)
+    os_open(Path::new(name), || {
+        rustix::fs::openat(directory, name, flags, rustix::fs::Mode::empty()).map_err(os)
+    })
 }
 
 /// Open the pinned root (`os.open(canonical_path, directory_flags)`, whose failure verifies the
@@ -451,11 +662,13 @@ fn open_beneath(
     parent_message: &'static str,
     leaf: Option<(&std::ffi::OsStr, rustix::fs::OFlags)>,
 ) -> Result<OwnedDescriptor> {
-    let root = match rustix::fs::open(
-        &pinned_root.canonical_path,
-        directory_flags(),
-        rustix::fs::Mode::empty(),
-    ) {
+    let root = match os_open(&pinned_root.canonical_path, || {
+        rustix::fs::open(
+            &pinned_root.canonical_path,
+            directory_flags(),
+            rustix::fs::Mode::empty(),
+        )
+    }) {
         Ok(root) => root,
         Err(error) => {
             _verify_pinned_root(pinned_root)?;
@@ -495,7 +708,7 @@ pub fn _open_pinned_directory(
     path: &Path,
 ) -> Result<OwnedDescriptor> {
     const ESCAPES: &str = "Project directory path escapes the pinned root.";
-    if !_supports_directory_relative_open() {
+    if !relative_open() {
         return Err(PathTrustError::Message(
             "Directory-relative opening is unavailable.",
         ));
@@ -528,7 +741,7 @@ pub fn _open_pinned_file(pinned_root: &ProjectPinnedRoot, path: &Path) -> Result
         return Err(PathTrustError::Message(ESCAPES));
     };
     #[cfg(unix)]
-    if _supports_directory_relative_open() {
+    if relative_open() {
         use rustix::fs::OFlags;
         let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
         let message = "Project stored canonical parent must remain a directory.";
@@ -551,7 +764,7 @@ fn open_file_by_path(pinned_root: &ProjectPinnedRoot, path: &Path) -> Result<std
             "Project stored canonical path must remain a regular file.",
         ));
     }
-    let file = match std::fs::File::open(path) {
+    let file = match os_open(path, || std::fs::File::open(path)) {
         Ok(file) => file,
         Err(error) => {
             _verify_pinned_root(pinned_root)?;

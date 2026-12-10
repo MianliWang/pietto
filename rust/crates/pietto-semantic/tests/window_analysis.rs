@@ -4,17 +4,18 @@
 //! ```text
 //! PIETTO_AST_DUMPS=<F-astcodec dumps> \
 //! PIETTO_SEM3_WINDOW=<tools/sem3/dump_window_analysis.py OUT.txt> \
-//!     cargo test -p pietto-semantic --test window_analysis -- --ignored --nocapture
+//!     cargo test -p pietto-semantic --test integration window_analysis:: -- --nocapture
 //! ```
 //!
 //! Each fact line is the tool's. A case that reaches a `todo!()` of another lane (the field
 //! typing of `semantic.expressions`) is skipped with its oracle line and counted.
 
-mod common;
+use crate::common;
+
+use common::vectors;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -41,6 +42,7 @@ use pietto_semantic::semantic::window_analysis as wa;
 use pietto_semantic::semantic::window_input_analysis::computed_let_names;
 use pietto_semantic::semantic::window_navigation_analysis as wn;
 use pietto_semantic::semantic::window_semantics as ws;
+use pyvalue::PyInt;
 
 fn sp(span: &Span) -> String {
     common::span(span)
@@ -136,7 +138,11 @@ fn computation(ast: &Ast, result: &Computation) -> String {
                     format!(
                         "nav={},{},{},{},{}",
                         n.direction.value(),
-                        opt(n.offset_fact.effective_value),
+                        opt(n
+                            .offset_fact
+                            .effective_value
+                            .as_ref()
+                            .map(PyInt::decimal_unlimited)),
                         u8::from(n.default_fact.omitted()),
                         u8::from(n.value_always_null),
                         vt(Some(&n.value_type))
@@ -152,7 +158,8 @@ fn computation(ast: &Ast, result: &Computation) -> String {
                         opt(f
                             .position_fact
                             .as_ref()
-                            .and_then(|fact| fact.effective_value)),
+                            .and_then(|fact| fact.effective_value.as_ref())
+                            .map(PyInt::decimal_unlimited)),
                         vt(Some(&f.value_type))
                     )
                 },
@@ -162,7 +169,7 @@ fn computation(ast: &Ast, result: &Computation) -> String {
                 vt(result.result.value_type.as_ref()),
                 opt(result.ranking_advance_policy.map(|p| p.value())),
                 opt(result.distribution_policy.map(|p| p.value())),
-                opt(result.bucket_count),
+                opt(result.bucket_count.as_ref().map(PyInt::decimal_unlimited)),
                 result.partition_bindings.len(),
                 result.order_bindings.len(),
                 u8::from(result.resolved_named_use.is_some())
@@ -510,14 +517,9 @@ fn case_key(line: &str) -> String {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS and PIETTO_SEM3_WINDOW from tools/sem3/dump_window_analysis.py"]
 fn window_analysis_matches_the_oracle() {
-    std::panic::set_hook(Box::new(|_| {}));
-    let dumps = std::env::var_os("PIETTO_AST_DUMPS").expect("PIETTO_AST_DUMPS");
-    let oracle = std::fs::read_to_string(
-        std::env::var_os("PIETTO_SEM3_WINDOW").expect("PIETTO_SEM3_WINDOW"),
-    )
-    .expect("facts");
+    let _quiet = crate::thread_hook::thread_panic_hook(|_| {});
+    let oracle = vectors::oracle_text("PIETTO_SEM3_WINDOW", "window_analysis.txt.zst");
     let mut expected: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut current = "";
     for line in oracle.lines() {
@@ -535,7 +537,7 @@ fn window_analysis_matches_the_oracle() {
     let mut by_tag: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
     let mut failures = Vec::new();
     for (dump, want) in &expected {
-        let text = std::fs::read_to_string(Path::new(&dumps).join(dump)).expect("dump");
+        let text = vectors::ast_dump(dump);
         let (mut ast, root) = decode_document(&text).expect("decode");
         let root = ast.cast(root.expect("an AST")).expect("a Script");
         let got: BTreeMap<String, String> = facts(&mut ast, root)

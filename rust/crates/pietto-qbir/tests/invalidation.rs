@@ -47,6 +47,24 @@ fn invalidation_matches_oracle() {
         assess(&[D::Properties, D::Estimates], false),
         format!("|{ALL}|rebuild_required|rerun_required")
     );
+    // A semantic-evidence change always rebuilds and reverifies; only topology, or a changed
+    // completed-semantic root, also invalidates the analyses (0.2.3's
+    // `test_semantic_evidence_changes_require_rebuild_and_fresh_verification`).
+    for domain in [D::Topology, D::Provenance, D::Properties] {
+        let invalidated = if domain == D::Topology {
+            format!("{ALL}|")
+        } else {
+            format!("|{ALL}")
+        };
+        assert_eq!(
+            assess(&[domain], false),
+            format!("{invalidated}|rebuild_required|rerun_required")
+        );
+        assert_eq!(
+            assess(&[domain], true),
+            format!("{ALL}||rebuild_required|rerun_required")
+        );
+    }
     assert_eq!(assess(&[D::Estimates, D::Topology], false), roots);
     assert_eq!(assess(&[], false), roots);
     assert_eq!(assess(&[D::Effects, D::Effects], true), roots);

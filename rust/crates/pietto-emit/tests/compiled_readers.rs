@@ -6,7 +6,7 @@
 //! `PIETTO_COMPILED_READERS=<dump.jsonl>` runs a whole
 //! dump instead:
 //!
-//!     PIETTO_COMPILED_READERS=<dump.jsonl> cargo test -p pietto-emit --test compiled_readers
+//!     PIETTO_COMPILED_READERS=<dump.jsonl> cargo test -p pietto-emit --test integration compiled_readers::
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 

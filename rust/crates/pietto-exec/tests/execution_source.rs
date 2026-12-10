@@ -1,6 +1,5 @@
 //! `_project.project_execution_source.identifier` against the oracle: the cases of
 //! `tools/exec1/dump_identifier.py` (oracle 191f0eed), also through `ExecArtifactPort`.
-#![recursion_limit = "1024"] // auto-trait checks walk the deep upstream type graphs
 
 use pietto_compiled::ports::ExecArtifactPort;
 use pietto_exec::_project::project_execution_source::identifier;

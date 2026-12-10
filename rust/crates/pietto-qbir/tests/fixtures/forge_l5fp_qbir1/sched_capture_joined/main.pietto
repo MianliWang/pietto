@@ -1,0 +1,19 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+query result:
+    let matched:
+        capture r
+        capture lhs
+        from rhs
+        where rhs.key == r.key and rhs.id == lhs.id
+        select:
+            id
+    from lhs
+    let r = rhs
+    left join r on lhs.id == r.id
+    where exists matched
+    select:
+        a = lhs.id

@@ -514,3 +514,17 @@ pub fn render_project_explain_text(envelope: &ProjectExplainEnvelope) -> Result<
     _render_explanations(&mut lines, payload);
     Ok(lines.join("\n") + "\n")
 }
+
+#[cfg(test)]
+mod tests {
+    /// Controls are escaped and a backslash doubled, so every value reads back one way (ported
+    /// from `tests/test_cli_project_explain.py`).
+    #[test]
+    fn text_values_escape_controls_and_keep_backslashes_unambiguous() {
+        assert_eq!(
+            super::_text(Some("a\\b\t\u{7f}\u{9b}\u{202e}\u{2028}")),
+            "a\\\\b\\t\\x7f\\u009b\\u202e\\u2028"
+        );
+        assert_eq!(super::_text(None), "-");
+    }
+}

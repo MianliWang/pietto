@@ -19,8 +19,9 @@ use std::sync::Arc;
 /// A check's identity (`check` in the mark): its Python qualified name.
 pub type Check = &'static str;
 
-/// One argument object: its identity is the `Arc` allocation, kept alive by the mark.
-pub type Subject = Arc<dyn Any + Send + Sync>;
+/// One argument object: its identity is the `Arc` allocation, kept alive by the mark. Marks live
+/// in a thread-local scope, so a subject need not be `Send` or `Sync`.
+pub type Subject = Arc<dyn Any>;
 
 type Marks = HashMap<(Check, Vec<usize>), Vec<Subject>>;
 
@@ -50,6 +51,8 @@ fn in_scope() -> bool {
 /// py: `_project/project_verification_scope.py:38`: join the caller's scope, or open one for
 /// this call's duration.
 pub fn entry<R>(function: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "forge-counters")]
+    audit::record(|a| a.entries.push(std::any::type_name_of_val(&function)));
     if in_scope() {
         return function();
     }
@@ -77,6 +80,8 @@ pub fn once<E>(
     run: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), E> {
     if !in_scope() {
+        #[cfg(feature = "forge-counters")]
+        audit::record(|a| a.calls.push((check, false)));
         let _restore = replace_scope(Some(Marks::new()));
         return run();
     }
@@ -87,8 +92,12 @@ pub fn once<E>(
             .as_ref()
             .is_some_and(|marks| marks.contains_key(&key))
     }) {
+        #[cfg(feature = "forge-counters")]
+        audit::shadow(check, run);
         return Ok(());
     }
+    #[cfg(feature = "forge-counters")]
+    audit::record(|a| a.calls.push((check, false)));
     run()?;
     SCOPE.with(|scope| {
         if let Some(marks) = scope.borrow_mut().as_mut() {
@@ -96,6 +105,64 @@ pub fn once<E>(
         }
     });
     Ok(())
+}
+
+/// Test seam (feature `forge-counters`; dependents' dev-dependencies only): what one audited call
+/// did on this thread. While an audit is on, every mark hit also re-runs the complete check it
+/// skips (py: `test_project_verification_scope.py`'s `_ShadowScope`), so a hit that hides a
+/// failure shows as a divergence.
+#[cfg(feature = "forge-counters")]
+pub mod audit {
+    use super::Check;
+    use std::cell::RefCell;
+
+    /// One audited call's observations, in call order.
+    #[derive(Debug, Default)]
+    pub struct Audit {
+        /// The check of every `once` call, inside a scope or not, and whether it hit a mark.
+        pub calls: Vec<(Check, bool)>,
+        /// The hits whose re-run check failed.
+        pub divergences: Vec<Check>,
+        /// The closure type of every `entry` call: `<module path>::<function>::{{closure}}`.
+        pub entries: Vec<&'static str>,
+    }
+
+    impl Audit {
+        /// The checks of the mark hits.
+        pub fn hits(&self) -> Vec<Check> {
+            (self.calls.iter())
+                .filter(|(_, hit)| *hit)
+                .map(|(check, _)| *check)
+                .collect()
+        }
+    }
+
+    thread_local! {
+        static AUDIT: RefCell<Option<Audit>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn record(f: impl FnOnce(&mut Audit)) {
+        AUDIT.with(|audit| audit.borrow_mut().as_mut().map(f));
+    }
+
+    /// A hit: re-run the skipped check (no borrow is held while it runs).
+    pub(super) fn shadow<E>(check: Check, run: impl FnOnce() -> Result<(), E>) {
+        if AUDIT.with(|audit| audit.borrow().is_none()) {
+            return;
+        }
+        record(|a| a.calls.push((check, true)));
+        if run().is_err() {
+            record(|a| a.divergences.push(check));
+        }
+    }
+
+    /// Run `call` with this thread's audit on; the outer audit (if any) is restored after.
+    pub fn audited<R>(call: impl FnOnce() -> R) -> (R, Audit) {
+        let outer = AUDIT.with(|audit| audit.replace(Some(Audit::default())));
+        let result = call();
+        let audit = AUDIT.with(|audit| audit.replace(outer)).unwrap_or_default();
+        (result, audit)
+    }
 }
 
 #[cfg(test)]

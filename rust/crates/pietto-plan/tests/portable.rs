@@ -5,9 +5,13 @@
 //! (`<corpus>/inputs/<name>`, or the dump's `.synth` roots) is parsed with the Rust
 //! `check_project_parse_only`, each literal policy's plan is built and verified, and a verified
 //! plan's portable canonical bytes are compared (FNV-1a 64 and length) with the oracle's; every
-//! policy cell must be equal. Without them the test fails, so it is ignored;
-//! `portable_fixture_matches_oracle` runs the in-tree subset of the 0.2.3 dump.
+//! policy cell must be equal. Without them `portable_matches_oracle` runs the in-tree stratified
+//! sample of the 0.2.3 dump and `portable_fixture_matches_oracle` its in-tree feature subset.
+//! A case marked `inspection` (`tools/plan/dump_traced.py`) also carries, as its last entry, the
+//! FNV-1a 64 and length of the project's canonical query-block IR inspection bytes.
 //! `PIETTO_PORTABLE_OUT=<dir>` also writes there the bytes of each Rust document that differs.
+
+use crate::vectors;
 
 use std::path::PathBuf;
 
@@ -25,6 +29,9 @@ use pietto_project_core::_project::project_completed_semantics::{
     ProjectCompletedSemanticResult, build_project_completed_semantic_result,
 };
 use pietto_qbir::_project::project_query_block_ir::build_project_query_block_ir;
+use pietto_qbir::_project::project_query_block_ir_inspection::{
+    build_project_query_block_ir_inspection, serialize_project_query_block_ir_inspection,
+};
 use pietto_qbir::_project::project_query_block_ir_verification::{
     build_project_query_block_ir_analysis_bundle, verify_project_query_block_ir,
 };
@@ -142,6 +149,17 @@ fn run(case: &Value, root: PathBuf) -> Vec<String> {
             },
         );
     }
+    // `tools/plan/dump_traced.py`'s cases also pin the project's query-block IR inspection bytes.
+    if let Value::Object(pairs) = case
+        && pairs
+            .iter()
+            .any(|(key, _)| matches!(key, Key::Str(s) if s.as_str() == Some("inspection")))
+    {
+        let product = build_project_query_block_ir_inspection(&bundle, &ast).expect("inspection");
+        let bytes = serialize_project_query_block_ir_inspection(&product.inspection, &ast)
+            .expect("inspection bytes");
+        out.push(format!("inspection {}", fnv64(&bytes)));
+    }
     out
 }
 
@@ -149,11 +167,11 @@ fn run(case: &Value, root: PathBuf) -> Vec<String> {
 /// oracle's. `root` gives a case's project root.
 fn compare(dump: &str, root: &dyn Fn(&Value) -> PathBuf) {
     static WHERE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-    std::panic::set_hook(Box::new(|info| {
+    let hook = crate::thread_hook::thread_panic_hook(|info| {
         if let Some(at) = info.location() {
             *WHERE.lock().unwrap() = format!("{}:{}", at.file(), at.line());
         }
-    }));
+    });
     let verbose = std::env::var_os("PIETTO_PORTABLE_IDS").is_some();
     let (mut equal, mut total, mut cells, mut cells_equal) = (0, 0, 0, 0);
     let mut classes = std::collections::BTreeMap::<String, usize>::new();
@@ -187,7 +205,7 @@ fn compare(dump: &str, root: &dyn Fn(&Value) -> PathBuf) {
             equal += 1;
         }
     }
-    let _ = std::panic::take_hook();
+    drop(hook);
     eprintln!("portable: {equal}/{total} cases, {cells_equal}/{cells} policy cells equal");
     for (class, n) in &classes {
         eprintln!("  x{n}: {class}");
@@ -196,16 +214,49 @@ fn compare(dump: &str, root: &dyn Fn(&Value) -> PathBuf) {
     assert_eq!(cells_equal, cells, "portable policy cells differ");
 }
 
+/// The full dump with `PIETTO_PORTABLE`, else the in-tree sample `tests/vectors/portable.pack.zst`
+/// (`stage2/prep/l5vecport/`: its `portable.jsonl` and the projects of its cases, unpacked under
+/// `CARGO_TARGET_TMPDIR`).
 #[test]
-#[ignore = "needs PIETTO_PORTABLE and PIETTO_PORTABLE_CORPUS, the full dump and its corpus"]
 fn portable_matches_oracle() {
-    let path = std::env::var("PIETTO_PORTABLE").expect("PIETTO_PORTABLE: the full dump");
-    let dump = std::fs::read_to_string(&path).expect("the dump");
-    let corpus = std::env::var("PIETTO_PORTABLE_CORPUS").expect("PIETTO_PORTABLE_CORPUS");
-    compare(&dump, &|case| case_root(case, &corpus, &path));
+    if let Ok(path) = std::env::var("PIETTO_PORTABLE") {
+        let dump = std::fs::read_to_string(&path).expect("the dump");
+        let corpus = std::env::var("PIETTO_PORTABLE_CORPUS").expect("PIETTO_PORTABLE_CORPUS");
+        return compare(&dump, &|case| case_root(case, &corpus, &path));
+    }
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("portable-sample");
+    let _ = std::fs::remove_dir_all(&dir);
+    let files = vectors::pack_files("portable.pack.zst");
+    // Paths another file of the pack already took in another letter case.
+    let mut folded = Vec::new();
+    for (name, body) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("the project dir");
+        if path.exists() {
+            folded.push(path.clone());
+        }
+        std::fs::write(&path, body).expect("the project file");
+    }
+    // macOS's and Windows's default file systems fold letter case: a project holding two names
+    // that differ only in it cannot be laid out there, so its cases run where names keep case.
+    assert!(
+        folded.is_empty() || cfg!(any(target_os = "macos", windows)),
+        "{folded:?}"
+    );
+    let (corpus, dump) = (dir.to_str().expect("utf-8"), dir.join("portable.jsonl"));
+    let root = |case: &Value| case_root(case, corpus, dump.to_str().expect("utf-8"));
+    let laid: String = (files["portable.jsonl"].lines())
+        .filter(|line| {
+            let case = loads(&PyStr::from(*line), &mut Hooks::default()).expect("JSON");
+            !folded.iter().any(|path| path.starts_with(root(&case)))
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    compare(&laid, &root);
 }
 
-/// The in-tree subset of the 0.2.3 dump (`tools/l2tests/pick_subsets.py`), each case parsed
+/// The in-tree subset of the 0.2.3 dump (`tools/l2tests/pick_subsets.py`) and the projects of
+/// 0.2.3's harness plan and IR tests (`l5harness/`, `tools/plan/dump_traced.py`), each case parsed
 /// from its project tree under `fixtures/portable/`.
 #[test]
 fn portable_fixture_matches_oracle() {

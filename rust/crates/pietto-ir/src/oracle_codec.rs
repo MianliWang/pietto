@@ -98,7 +98,7 @@ pub fn static_value(v: &V) -> StaticValue {
     match v {
         V::Null => StaticValue::None,
         V::Bool(value) => StaticValue::Bool(*value),
-        V::Int(_) => StaticValue::Int(int(v)),
+        V::Int(_) => StaticValue::Int(int(v).into()),
         V::Float(value) => StaticValue::Float(*value),
         V::Str(_) => StaticValue::Str(s(v)),
         V::Object(_) if lookup(v, "$dt").is_some() => StaticValue::DateTime(

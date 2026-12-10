@@ -1,0 +1,19 @@
+shape Order:
+    id: Int
+    product_id: Int
+    ordered_at: Timestamp
+    order_key = unique(id)
+shape Price:
+    id: Int
+    product_id: Int
+    valid_from: Timestamp
+    amount_cents: Int
+    price_key = unique(id)
+    price_key_2 = unique(product_id, valid_from)
+source orders: Order = mysql.table("orders")
+source prices: Price = mysql.table("prices")
+query order_prices:
+    from orders
+    let price = prices
+    asof left join price on orders.product_id == price.product_id and orders.ordered_at >= price.valid_from
+    select order_id = orders.id, price_cents = price.amount_cents

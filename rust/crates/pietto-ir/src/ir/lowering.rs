@@ -118,7 +118,6 @@ pub(crate) fn relation_name<'a>(ast: &'a Ast, relation: &SourceDefOrTableDefOrQu
 }
 
 /// A literal's value in the IR.
-// shortcut: `StaticValue::Int` is i64 (see `ir/model.rs`); a wider literal panics here.
 pub(crate) fn static_value(value: &LiteralValue) -> StaticValue {
     match value {
         LiteralValue::None => StaticValue::None,
@@ -127,7 +126,7 @@ pub(crate) fn static_value(value: &LiteralValue) -> StaticValue {
             value
                 .decimal_unlimited()
                 .parse()
-                .expect("an IR int literal fits i64"),
+                .expect("an IR int literal fits i128 (PIE-S2364)"),
         ),
         LiteralValue::Float(value) => StaticValue::Float(*value),
         LiteralValue::Str(value) => StaticValue::Str(value.clone()),

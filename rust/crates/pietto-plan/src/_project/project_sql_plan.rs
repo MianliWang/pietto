@@ -43,6 +43,22 @@ impl From<pyvalue::PyError> for Raised {
     }
 }
 
+/// Test-only call counts of the plan constructors: the in-crate ports of Python's
+/// "verification never constructs" monkeypatches (`forge_tests.rs`, L5-FORGE-INDEX Q2 (b)).
+#[cfg(test)]
+pub(crate) mod constructions {
+    use std::cell::Cell;
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(crate) fn hit() {
+        CALLS.with(|calls| calls.set(calls.get() + 1));
+    }
+    pub(crate) fn count() -> usize {
+        CALLS.with(Cell::get)
+    }
+}
+
 /// `owner.definition`'s node identity (Python compares it with `is`).
 pub fn owner_definition(
     owner: &pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence,
@@ -562,6 +578,8 @@ pub fn _blockers(
         pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence,
     >,
 ) -> Result<Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanBlocker>>, Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan::constructions::hit();
     use crate::_project::project_sql_plan_aggregation as aggregation;
     use crate::_project::project_sql_plan_expressions as row;
     use crate::_project::project_sql_plan_joins as joining;
@@ -4732,6 +4750,8 @@ pub fn build_project_sql_bindings(
         pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence,
     >,
 ) -> Result<crate::py::ProjectSQLBindingsOrProjectSQLPlanUnavailable, Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan::constructions::hit();
     use crate::py::ProjectSQLBindingsOrProjectSQLPlanUnavailable as Out;
     use crate::py::ProjectSQLPlanScopeOrProjectSQLPlanRef as Subject;
     use ProjectSQLOriginEvidence as Ev;
@@ -7430,6 +7450,10 @@ mod builder {
                                 value_type,
                                 &mut local_symbols,
                             )?;
+                            #[cfg(test)]
+                            crate::_project::project_sql_plan_requirements::calls::hit(
+                                "plan.aggregate_records",
+                            );
                             self.group_keys
                                 .push(Arc::new(aggregation::ProjectSQLGroupKey {
                                     r#ref: key_ref.clone(),
@@ -7557,6 +7581,10 @@ mod builder {
                                 Evidence::ValueType(value_type.clone()),
                                 &mut local_symbols,
                             )?;
+                            #[cfg(test)]
+                            crate::_project::project_sql_plan_requirements::calls::hit(
+                                "plan.aggregate_records",
+                            );
                             self.aggregate_values.push(Arc::new(
                                 aggregation::ProjectSQLAggregate {
                                     r#ref: value_ref.clone(),
@@ -7572,6 +7600,10 @@ mod builder {
                             local_aggregates.push(value_ref);
                             aggregate_outgoing.push(output_port);
                         }
+                        #[cfg(test)]
+                        crate::_project::project_sql_plan_requirements::calls::hit(
+                            "plan.aggregate_records",
+                        );
                         self.aggregate_stages.push(Arc::new(aggregation::ProjectSQLAggregation {
                             r#ref: this_ref.clone(),
                             block: block_ref.clone(),
@@ -7591,6 +7623,10 @@ mod builder {
                             },
                         }));
                         for source in &aggregate.risks {
+                            #[cfg(test)]
+                            crate::_project::project_sql_plan_requirements::calls::hit(
+                                "plan.aggregate_records",
+                            );
                             self.aggregate_risks.push(Arc::new(
                                 aggregation::ProjectSQLAggregateRisk {
                                     r#ref: self.refs.next(K::AggregateRisk),
@@ -7839,6 +7875,10 @@ mod builder {
                                         ));
                                     }
                                 };
+                                #[cfg(test)]
+                                crate::_project::project_sql_plan_requirements::calls::hit(
+                                    "plan.aggregate_records",
+                                );
                                 self.aggregate_projections.push(Arc::new(
                                     aggregation::ProjectSQLAggregateProjection {
                                         r#ref: self.refs.next(K::AggregateProjection),
@@ -8307,7 +8347,7 @@ mod builder {
                 namespace: view.named.clone(),
                 ranking: components.ranking,
                 distribution: components.distribution,
-                bucket_count: components.bucket_count,
+                bucket_count: components.bucket_count.clone(),
                 navigation: components.navigation.clone(),
                 frame_value: components.frame_value.clone(),
                 ir_operator,
@@ -10180,6 +10220,8 @@ pub fn build_project_sql_plan(
     >,
     literal_policy: crate::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy,
 ) -> Result<crate::py::ProjectSQLPlanOrProjectSQLPlanUnavailable, Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan::constructions::hit();
     use crate::py::ProjectSQLBindingsOrProjectSQLPlanUnavailable as B;
     use crate::py::ProjectSQLPlanOrProjectSQLPlanUnavailable as Out;
     use std::sync::Arc;

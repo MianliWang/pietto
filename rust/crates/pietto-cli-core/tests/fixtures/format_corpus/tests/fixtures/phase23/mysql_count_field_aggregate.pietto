@@ -1,0 +1,14 @@
+shape Order:
+    status: Text
+    amount: Int | None
+    score: Float | None
+
+source orders: Order = mysql.table("orders")
+
+table order_completeness:
+    from orders
+    where status == "paid"
+    select:
+        total = count()
+        known_amounts = count(amount)
+        known_scores = count(orders.score)

@@ -1,0 +1,5 @@
+//! Internal-object ports of lane l5fp-front1 (L5) for `pietto-package`, one submodule per
+//! Python test file; each test's first doc line names its Python function.
+
+#[path = "forge_l5fp_front1/test_project_package_pure_boundary_differential_and_e2e.rs"]
+mod test_project_package_pure_boundary_differential_and_e2e;

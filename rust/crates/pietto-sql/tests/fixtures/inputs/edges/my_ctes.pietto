@@ -1,0 +1,86 @@
+enum Status: active, closed
+shape Item:
+    id: Int
+    qty: Int
+    item_key = unique(id)
+shape Order:
+    id: Int
+    item_id: Int
+    amount: Int | None
+    status: Status
+    order_key = unique(id)
+shape Pt:
+    id: Int
+    x: Float
+source items: Item = mysql.table("items")
+source orders: Order = mysql.table("orders")
+source people = mysql.table("people")
+source pts: Pt = mysql.table("pts")
+table base_t:
+    from people
+    select:
+        nick
+table mid_t:
+    from base_t
+    select:
+        name = nick
+        lower(nick)
+query top_t:
+    from mid_t
+    select:
+        name
+table a_t:
+    from pts
+    select:
+        id
+        x
+table b_t:
+    from a_t
+    select:
+        id
+        x
+table c_t:
+    from a_t
+    let bb = b_t
+    inner join bb on bb.id == a_t.id
+    select:
+        id = a_t.id
+        p = coalesce(a_t.x, bb.x)
+query rounded_shared:
+    from c_t
+    select:
+        id
+        v = round(p)
+query rounded_chain:
+    from b_t
+    select:
+        id
+        r = round(x)
+table it_t:
+    from items
+    select:
+        id
+        qty
+query full_later:
+    from items
+    let o = orders
+    let t2 = it_t
+    full join o on o.item_id == items.id
+    inner join t2 on t2.id == items.id
+    select:
+        a = items.id
+        b = t2.qty
+query full_any:
+    from items
+    let o = orders
+    full join o on o.item_id == items.id
+    select:
+        a = items.id
+        hit = any(t.id == o.id for t in it_t)
+query full_enum:
+    from items
+    let o = orders
+    full join o on o.item_id == items.id
+    select:
+        a = items.id
+        s = o.status

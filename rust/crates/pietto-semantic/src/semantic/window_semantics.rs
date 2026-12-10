@@ -58,23 +58,12 @@ fn is_null_literal(ast: &Ast, expression: Expr) -> bool {
 }
 
 /// `type(literal.value) is int and literal.value == value`.
-fn literal_int_is(ast: &Ast, literal: Id<pietto_ast::ast_nodes::LiteralExpr>, value: i64) -> bool {
-    matches!(&ast.get(literal).value,
-        pietto_ast::ast_nodes::LiteralValue::Int(int) if saturated_i64(int) == value)
-}
-
-/// An int literal's value clamped to i64.
-// shortcut: a literal outside i64 saturates where Python keeps a bigint; such a literal always
-// carries PIE-S2104 (`int_literal_diagnostics`), so its window fact never reaches emission;
-// upgrade the facts to PyInt if an erroring program's facts are ever rendered.
-pub(crate) fn saturated_i64(int: &pyvalue::PyInt) -> i64 {
-    let decimal = int.decimal_unlimited();
-    let bound = if decimal.starts_with('-') {
-        i64::MIN
-    } else {
-        i64::MAX
-    };
-    decimal.parse().unwrap_or(bound)
+fn literal_int_is(
+    ast: &Ast,
+    literal: Id<pietto_ast::ast_nodes::LiteralExpr>,
+    value: &PyInt,
+) -> bool {
+    matches!(&ast.get(literal).value, pietto_ast::ast_nodes::LiteralValue::Int(int) if int == value)
 }
 
 /// `value_type.kind is KNOWN and value_type.resolved_type.kind is not UNKNOWN`.
@@ -150,7 +139,7 @@ use pietto_ast::ast_nodes::{
     WindowNthDirectionKind, WindowNullTreatmentKind, WindowSpec, WindowUseKind,
 };
 use pietto_ast::window_identity::{WindowFunctionIdentity, WindowFunctionRole};
-use pyvalue::{PyError, PyErrorKind};
+use pyvalue::{PyError, PyErrorKind, PyInt};
 
 use crate::py::{
     ComposedNamedWindowUseOrNamedWindowUseResolutionFailure as ComposedOrFailure,
@@ -1581,6 +1570,8 @@ pub fn resolve_named_window_namespace(
     ast: &Ast,
     definition: &TableDefOrQueryDef,
 ) -> Result<NamespaceOrFailure, PyError> {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit("semantic.window_semantics.resolve_named_window_namespace");
     let relation = match definition {
         TableDefOrQueryDef::TableDef(id) => TableDefOrQueryDefOrSetRelationDef::TableDef(*id),
         TableDefOrQueryDef::QueryDef(id) => TableDefOrQueryDefOrSetRelationDef::QueryDef(*id),
@@ -1595,6 +1586,8 @@ pub fn resolve_named_window_namespace_for_query_block(
     definition: &TableDefOrQueryDef,
     query_block: &Arc<QueryBlockOccurrence>,
 ) -> Result<NamespaceOrFailure, PyError> {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit("semantic.window_semantics.resolve_named_window_namespace");
     let block = relation_block(ast, definition);
     if query_block.source_id != path_or(block.span, block.name)
         || query_block.relation_name != block.name
@@ -1781,6 +1774,8 @@ pub fn compose_named_window_use(
     expression: Id<WindowExpr>,
     selected_output_ordinal: i64,
 ) -> Result<ComposedOrFailure, PyError> {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit("semantic.window_semantics.compose_named_window_use");
     let window = ast.get(expression);
     let reference = match window.base {
         Some(base) if window.use_kind != WindowUseKind::Inline => base,
@@ -1920,6 +1915,8 @@ pub fn resolve_composed_named_window_use(
     function_identity: &Arc<WindowFunctionIdentity>,
     function_policy: &Arc<WindowFunctionFramePolicy>,
 ) -> Result<Arc<ResolvedNamedWindowUse>, PyError> {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit("semantic.window_semantics.resolve_composed_named_window_use");
     let window = ast.get(composed.expression).clone();
     if **function_identity != window.identity || function_policy.identity != *function_identity {
         return Err(value_error(
@@ -4939,7 +4936,7 @@ pub struct DistributionWindowSemanticFact {
     pub distribution_policy: crate::semantic::window_semantics::DistributionWindowPolicy,
     pub ranking_fact:
         Option<std::sync::Arc<crate::semantic::window_semantics::RankingWindowSemanticFact>>,
-    pub bucket_count: Option<i64>,
+    pub bucket_count: Option<PyInt>,
 }
 impl DistributionWindowSemanticFact {
     /// py: line 3866
@@ -4988,13 +4985,13 @@ impl DistributionWindowSemanticFact {
                 if self.ranking_fact.is_some() {
                     return Err(value_error("BALANCED_BUCKETS forbids ranking_fact"));
                 }
-                let positive = match self.bucket_count {
+                let positive = match &self.bucket_count {
                     // A query parameter count is fixed only by its binding.
                     None => matches!(
                         call_arguments(ast, self.semantic_fact.expression)[0],
                         Expr::ParameterRefExpr(_)
                     ),
-                    Some(count) => count > 0,
+                    Some(count) => *count > PyInt::from(0),
                 };
                 if !positive {
                     return Err(value_error(
@@ -5062,7 +5059,7 @@ impl Ord for FrameValueFunctionKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NthValuePositionFact {
     pub expression: crate::py::LiteralExprOrParameterRefExpr,
-    pub effective_value: Option<i64>,
+    pub effective_value: Option<PyInt>,
 }
 impl NthValuePositionFact {
     /// py: line 3979
@@ -5078,7 +5075,8 @@ impl NthValuePositionFact {
         };
         if !self
             .effective_value
-            .is_some_and(|value| value >= 1 && literal_int_is(ast, literal, value))
+            .as_ref()
+            .is_some_and(|value| *value >= PyInt::from(1) && literal_int_is(ast, literal, value))
         {
             return Err(value_error(
                 "nth_value position must be its positive integer literal",
@@ -5416,7 +5414,7 @@ pub fn navigation_candidate_position(
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NavigationOffsetFact {
     pub expression: Option<crate::py::LiteralExprOrParameterRefExpr>,
-    pub effective_value: Option<i64>,
+    pub effective_value: Option<PyInt>,
     pub span: pietto_ast::ast_nodes::Span,
 }
 impl NavigationOffsetFact {
@@ -5437,14 +5435,14 @@ impl NavigationOffsetFact {
             Some(PositionExpr::LiteralExpr(literal)) => Some(*literal),
             None => None,
         };
-        let Some(effective_value) = self.effective_value else {
+        let Some(effective_value) = &self.effective_value else {
             return Err(type_error("effective_value must be an exact integer"));
         };
-        if effective_value < 0 {
+        if *effective_value < PyInt::from(0) {
             return Err(value_error("effective_value must be nonnegative"));
         }
         let Some(literal) = literal else {
-            if effective_value != 1 {
+            if *effective_value != PyInt::from(1) {
                 return Err(value_error(
                     "omitted navigation offset must have effective value 1",
                 ));
@@ -5765,7 +5763,7 @@ pub struct WindowComputationAnalysis {
         std::sync::Arc<crate::semantic::window_semantics::ResolvedWindowFunctionModifiers>,
     pub ranking_advance_policy: Option<crate::semantic::window_semantics::RankingAdvancePolicy>,
     pub distribution_policy: Option<crate::semantic::window_semantics::DistributionWindowPolicy>,
-    pub bucket_count: Option<i64>,
+    pub bucket_count: Option<PyInt>,
     pub partition_bindings:
         Vec<std::sync::Arc<crate::semantic::window_semantics::WindowPartitionFieldBinding>>,
     pub order_bindings:

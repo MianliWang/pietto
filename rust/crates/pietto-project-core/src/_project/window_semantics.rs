@@ -1,15 +1,16 @@
 //! Mirror of `pietto._project.window_semantics` (`src/pietto/_project/window_semantics.py`, 929 lines; Pietto 191f0eed).
 //!
 //! Each carrier here has one constructor, `_build_window_result_project_fact`, which derives
-//! every field from the one validated analysis and its input scope, so the `__post_init__`
-//! re-checks of `WindowResultIdentity`, `WindowComputationInput`, `WindowDependencyOccurrence`,
-//! `WindowDependencyEdge`, `WindowSemanticProvenance` and `WindowResultProjectFact` (and their
-//! helper `_validate_target_result_role`) hold by construction and are not ported (blueprint
-//! 2.5: a failure is a defect). The checks that read data the builder does not derive (the
-//! project target correspondence, the zip of sources and targets, the occurrence location,
-//! conflicting result roles) panic with the Python message prefixed by the exception name.
-//! `_source_location` is `project_values::span_location`; `WINDOW_ANALYSIS_TYPES` is the
-//! `WindowAnalysis` enum.
+//! every field from the one validated analysis and its input scope. It runs the value checks of
+//! the `__post_init__`s of `WindowResultIdentity`, `WindowDependencyOccurrence` and
+//! `WindowResultProjectFact` (with `_validate_target_result_role`), as Python's constructors do;
+//! a failure there is a defect and panics with the exception name and Python's message. Python's
+//! exact-type `TypeError`s have no Rust image (the fields are typed). The retained
+//! computation's checks (`WindowComputationInput::__post_init__`,
+//! `WindowDependencyOccurrence::_retention`) need the AST and run in the builder too;
+//! `WindowSemanticProvenance`'s restate the builder's own derivation and are not ported
+//! (blueprint 2.5). `_source_location` is `project_values::span_location`;
+//! `WINDOW_ANALYSIS_TYPES` is the `WindowAnalysis` enum.
 #![allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -48,8 +49,23 @@ use crate::py::{
     TableDefOrQueryDef, WindowAnalysisOrWindowExpressionUnsupported,
     WindowResultProjectFactOrWindowExpressionUnsupported,
 };
+use pyvalue::{PyError, PyErrorKind};
 
 type Node = Arc<ProjectRowDependencyNode>;
+
+fn value_error(message: &str) -> PyError {
+    PyError {
+        kind: PyErrorKind::ValueError,
+        message: message.to_owned(),
+    }
+}
+
+/// A builder-side check failed: a defect, raised as Python's exception text.
+fn must(result: Result<(), PyError>) {
+    if let Err(error) = result {
+        panic!("{error}");
+    }
+}
 
 /// py: `_project/window_semantics.py:63`
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -127,6 +143,29 @@ pub struct WindowResultIdentity {
         std::sync::Arc<pietto_semantic::semantic::window_semantics::WindowOccurrenceIdentity>,
     pub role: crate::_project::model::ProjectRowResultRole,
 }
+impl WindowResultIdentity {
+    /// py: line 81 (its value checks).
+    ///
+    /// # Errors
+    /// Python's `ValueError`.
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), PyError> {
+        // `not output_name.strip()`: empty or only `str.isspace` characters
+        if (self.output_name.chars()).all(|c| pyvalue::unicode::is_space(c as u32)) {
+            return Err(value_error("output_name must be nonblank"));
+        }
+        if self.role != ProjectRowResultRole::WindowResult {
+            return Err(value_error(
+                "window result identity role must be WINDOW_RESULT",
+            ));
+        }
+        if relation_name(ast, &self.definition) != self.occurrence.relation_name {
+            return Err(value_error(
+                "definition name must equal occurrence relation_name",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// py: `_project/window_semantics.py:98`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -195,6 +234,39 @@ impl std::hash::Hash for WindowComputationInput {
         std::ptr::hash(self, state)
     }
 }
+impl WindowComputationInput {
+    /// py: line 120 (its value checks; the exact-type `TypeError`s are the Rust types).
+    ///
+    /// # Errors
+    /// Python's `ValueError`.
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), PyError> {
+        let ordinal = self
+            .analysis
+            .semantic_fact()
+            .occurrence
+            .selected_output_ordinal;
+        let items = match self.definition {
+            TableDefOrQueryDef::TableDef(id) => &ast.get(id).select_items,
+            TableDefOrQueryDef::QueryDef(id) => &ast.get(id).select_items,
+        };
+        let selected = usize::try_from(ordinal).ok().and_then(|i| items.get(i));
+        let authored = Expr::WindowExpr(self.analysis.authored_expression());
+        if selected != Some(&self.item) || ast.get(self.item).expression != authored {
+            return Err(value_error(
+                "Window computation input lost its authored occurrence",
+            ));
+        }
+        match &self.project_schema {
+            None if !self.project_targets.is_empty() => Err(value_error(
+                "Window project targets require their input schema",
+            )),
+            Some(_) if self.project_targets.len() != self.scope.bindings.len() => Err(value_error(
+                "Window project input correspondence must be complete",
+            )),
+            _ => Ok(()),
+        }
+    }
+}
 
 /// py: `_project/window_semantics.py:154`
 ///
@@ -247,6 +319,118 @@ impl std::hash::Hash for WindowDependencyOccurrence {
         self.key().hash(state);
     }
 }
+impl WindowDependencyOccurrence {
+    /// py: line 177 (its value checks). With a retained computation, Python also re-derives
+    /// the source occurrence and binding the builder took them from: by construction here.
+    ///
+    /// # Errors
+    /// Python's `ValueError`.
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        if self.global_ordinal < 0 {
+            return Err(value_error("global_ordinal must be nonnegative"));
+        }
+        if self.role_ordinal < 0 {
+            return Err(value_error("role_ordinal must be nonnegative"));
+        }
+        _validate_role_target(self.role, &self.target, self.target_result_role)?;
+        if self.computation.is_none() && (self.expression.is_some() || self.binding.is_some()) {
+            return Err(value_error(
+                "Partial window dependency retention is invalid",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl WindowDependencyOccurrence {
+    /// py: lines 222-268: `__post_init__`'s checks of a retained construction (the exact
+    /// source occurrence, the scope's own binding, its admitted direct expression, original
+    /// source and target, and result role); they need the AST, so they are a second call.
+    ///
+    /// # Errors
+    /// Python's `ValueError`.
+    pub fn _retention(&self, ast: &Ast) -> Result<(), PyError> {
+        use WindowInputOriginKind as Origin;
+        let Some(computation) = &self.computation else {
+            return Ok(());
+        };
+        let sources =
+            window_dependency_sources(ast, computation.analysis.semantic_fact().expression);
+        let ordinal = usize::try_from(self.global_ordinal).ok();
+        let exact = match (ordinal.and_then(|i| sources.get(i)), self.expression) {
+            (Some(&(role, source)), Some(expression)) => {
+                let earlier = sources[..ordinal.unwrap_or(0)].iter();
+                role == self.role
+                    && source == expression
+                    && self.role_ordinal == earlier.filter(|(r, _)| *r == self.role).count() as i64
+                    && *self.location == *span_location(expression_span(ast, expression))
+            }
+            _ => false,
+        };
+        let (true, Some(expression)) = (exact, self.expression) else {
+            return Err(value_error(
+                "Window dependency lost its exact source occurrence",
+            ));
+        };
+        if self.role == WindowDependencyRole::RelationInput {
+            return match self.binding {
+                Some(_) => Err(value_error("Relation input cannot invent a field binding")),
+                None => Ok(()),
+            };
+        }
+        let scope = &computation.scope;
+        let Some(binding) = (self.binding.as_ref())
+            .filter(|binding| scope.bindings.iter().any(|b| Arc::ptr_eq(b, binding)))
+        else {
+            return Err(value_error(
+                "Window dependency binding must belong to its exact scope",
+            ));
+        };
+        let from = match computation.definition {
+            TableDefOrQueryDef::TableDef(id) => ast.get(ast.get(id).from_clause),
+            TableDefOrQueryDef::QueryDef(id) => ast.get(ast.get(id).from_clause),
+        };
+        let qualifier = (from.binding_name.as_deref())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&from.source_name);
+        let source_name = match expression {
+            Expr::NameExpr(id) => ast.get(id).name.as_str(),
+            Expr::DottedNameExpr(id)
+                if scope.allows_qualified_fields
+                    && ast.get(id).parts.len() == 2
+                    && ast.get(id).parts[0] == qualifier =>
+            {
+                ast.get(id).parts[1].as_str()
+            }
+            _ => {
+                return Err(value_error(
+                    "Window binding requires its admitted direct expression",
+                ));
+            }
+        };
+        let target_name = match binding.origin {
+            Origin::UpstreamField => &self.target.field_name,
+            Origin::LetBinding => &self.target.binding_name,
+            Origin::GroupKey | Origin::AggregateResult => &self.target.output_name,
+        };
+        if source_name != binding.name || target_name.as_deref() != Some(&*binding.target_name) {
+            return Err(value_error(
+                "Window binding lost its original source and target",
+            ));
+        }
+        let expected = match binding.origin {
+            Origin::GroupKey => Some(ProjectRowResultRole::GroupKey),
+            Origin::AggregateResult => Some(ProjectRowResultRole::AggregateResult),
+            Origin::UpstreamField | Origin::LetBinding => None,
+        };
+        if self.target_result_role != expected {
+            return Err(value_error(
+                "Window dependency lost its original result role",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// py: `_project/window_semantics.py:272`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -254,6 +438,66 @@ pub struct WindowDependencyEdge {
     pub role: crate::_project::window_semantics::WindowDependencyRole,
     pub target: std::sync::Arc<crate::_project::row_dependency_graph::ProjectRowDependencyNode>,
     pub target_result_role: Option<crate::_project::model::ProjectRowResultRole>,
+}
+impl WindowDependencyEdge {
+    /// py: line 279 (its value checks).
+    ///
+    /// # Errors
+    /// Python's `ValueError`.
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        _validate_role_target(self.role, &self.target, self.target_result_role)
+    }
+}
+
+/// The role and target checks the occurrence and the edge share (py: lines 201-212, 284-295).
+fn _validate_role_target(
+    role: WindowDependencyRole,
+    target: &ProjectRowDependencyNode,
+    target_result_role: Option<ProjectRowResultRole>,
+) -> Result<(), PyError> {
+    use ProjectRowDependencyNodeKind as Kind;
+    if role == WindowDependencyRole::RelationInput {
+        if target.kind != Kind::RelationInput {
+            return Err(value_error(
+                "RELATION_INPUT requires a relation-input target",
+            ));
+        }
+    } else if !matches!(
+        target.kind,
+        Kind::UpstreamField | Kind::LetBinding | Kind::OutputField
+    ) {
+        return Err(value_error(
+            "window expression dependencies require bounded field targets",
+        ));
+    }
+    _validate_target_result_role(target, target_result_role)
+}
+
+/// py: `_project/window_semantics.py:330`
+///
+/// # Errors
+/// Python's `ValueError`.
+pub fn _validate_target_result_role(
+    target: &ProjectRowDependencyNode,
+    target_result_role: Option<ProjectRowResultRole>,
+) -> Result<(), PyError> {
+    if target.kind == ProjectRowDependencyNodeKind::OutputField {
+        if !matches!(
+            target_result_role,
+            Some(ProjectRowResultRole::GroupKey | ProjectRowResultRole::AggregateResult)
+        ) {
+            return Err(value_error(
+                "OUTPUT_FIELD window dependency requires GROUP_KEY or AGGREGATE_RESULT",
+            ));
+        }
+        return Ok(());
+    }
+    if target_result_role.is_some() {
+        return Err(value_error(
+            "non-output window dependency forbids target_result_role",
+        ));
+    }
+    Ok(())
 }
 
 /// py: `_project/window_semantics.py:298`
@@ -371,6 +615,90 @@ pub struct WindowResultProjectFact {
         Vec<std::sync::Arc<crate::_project::window_semantics::WindowDependencyEdge>>,
     pub provenance: std::sync::Arc<crate::_project::model::ProjectRowFieldProvenance>,
 }
+impl WindowResultProjectFact {
+    /// py: line 471 (its value checks).
+    ///
+    /// # Errors
+    /// Python's `ValueError` (a conflicting role-target pair panics with it, as
+    /// `deduplicate_window_dependency_edges` raises it).
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), PyError> {
+        use WindowDependencyRole as Role;
+        if !Arc::ptr_eq(self.analysis.semantic_fact(), &self.semantic_fact) {
+            return Err(value_error(
+                "project window analysis must retain its semantic core",
+            ));
+        }
+        if !self.semantic_provenance.analysis.is(&self.analysis) {
+            return Err(value_error(
+                "window semantic provenance must retain exact analysis",
+            ));
+        }
+        if self.semantic_fact.occurrence != self.result_identity.occurrence {
+            return Err(value_error("semantic and result occurrences must match"));
+        }
+        if relation_name(ast, &self.result_identity.definition)
+            != self.semantic_fact.occurrence.relation_name
+        {
+            return Err(value_error("output relation identity must be consistent"));
+        }
+        let occurrences = &self.dependency_occurrences;
+        if !(occurrences.iter().zip(0..)).all(|(item, ordinal)| item.global_ordinal == ordinal) {
+            return Err(value_error("dependency global ordinals must be contiguous"));
+        }
+        // `tuple(WindowDependencyRole).index(role)`: declaration order, not the str order of `Ord`
+        let position = |role: Role| Role::ALL.iter().position(|item| *item == role);
+        if !(occurrences.windows(2)).all(|pair| position(pair[0].role) <= position(pair[1].role)) {
+            return Err(value_error(
+                "dependency occurrences must preserve role block order",
+            ));
+        }
+        for role in Role::ALL {
+            let in_role = occurrences.iter().filter(|item| item.role == *role);
+            if !in_role
+                .zip(0..)
+                .all(|(item, ordinal)| item.role_ordinal == ordinal)
+            {
+                return Err(value_error("dependency role ordinals must be contiguous"));
+            }
+        }
+        if self.dependency_edges != deduplicate_window_dependency_edges(occurrences) {
+            return Err(value_error(
+                "dependency edges must equal first-occurrence derivation",
+            ));
+        }
+        let relation_occurrences = (occurrences.iter())
+            .filter(|item| item.role == Role::RelationInput)
+            .count();
+        let relation_edges = (self.dependency_edges.iter())
+            .filter(|item| item.role == Role::RelationInput)
+            .count();
+        let has_argument_or_default = (occurrences.iter())
+            .any(|item| matches!(item.role, Role::WindowArgument | Role::WindowDefault));
+        if !has_argument_or_default {
+            if relation_occurrences != 1 || relation_edges != 1 {
+                return Err(value_error(
+                    "dependency-free window readiness requires one relation input",
+                ));
+            }
+        } else if relation_occurrences > 0 || relation_edges > 0 {
+            return Err(value_error(
+                "argument-dependent window readiness forbids relation input",
+            ));
+        }
+        if self.provenance.kind != ProjectRowFieldProvenanceKind::DerivedExpression {
+            return Err(value_error(
+                "window result provenance must be DERIVED_EXPRESSION",
+            ));
+        }
+        let expected = span_location(&self.semantic_fact.occurrence.span);
+        if self.provenance.location.as_deref() != Some(&*expected) {
+            return Err(value_error(
+                "provenance location must match occurrence location",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// py: `_project/window_semantics.py:594`
 ///
@@ -409,7 +737,7 @@ fn semantic_definition(definition: &TableDefOrQueryDef) -> pietto_semantic::py::
 }
 
 /// `definition.name`.
-fn relation_name<'a>(ast: &'a Ast, definition: &TableDefOrQueryDef) -> &'a str {
+pub(crate) fn relation_name<'a>(ast: &'a Ast, definition: &TableDefOrQueryDef) -> &'a str {
     match *definition {
         TableDefOrQueryDef::TableDef(id) => &ast.get(id).name,
         TableDefOrQueryDef::QueryDef(id) => &ast.get(id).name,
@@ -631,17 +959,6 @@ pub fn _build_window_result_project_fact(
     let argument_fields: Vec<_> = navigation_arguments.into_iter().map(dependency).collect();
     let default_fields: Vec<_> = navigation_defaults.into_iter().map(dependency).collect();
 
-    if project_schema.is_none() {
-        assert!(
-            project_targets.is_empty(),
-            "ValueError: Window project targets require their input schema"
-        );
-    } else {
-        assert!(
-            project_targets.len() == input_scope.bindings.len(),
-            "ValueError: Window project input correspondence must be complete"
-        );
-    }
     let computation = Arc::new(WindowComputationInput {
         definition: definition.clone(),
         item,
@@ -651,6 +968,7 @@ pub fn _build_window_result_project_fact(
         project_schema: project_schema.cloned(),
         project_targets: project_targets.to_vec(),
     });
+    must(computation.__post_init__(ast));
     let mut translated = Vec::new();
     if argument_fields.is_empty() && default_fields.is_empty() {
         translated.push((relation_input, None, None));
@@ -672,7 +990,7 @@ pub fn _build_window_result_project_fact(
         let ordinal = role_ordinals.entry(role).or_insert(0);
         let role_ordinal = *ordinal;
         *ordinal += 1;
-        occurrences.push(Arc::new(WindowDependencyOccurrence {
+        let occurrence = WindowDependencyOccurrence {
             global_ordinal: i64::try_from(occurrences.len()).expect("fits"),
             role_ordinal,
             role,
@@ -682,32 +1000,34 @@ pub fn _build_window_result_project_fact(
             computation: Some(computation.clone()),
             expression: Some(source_expression),
             binding,
-        }));
+        };
+        must(occurrence.__post_init__());
+        must(occurrence._retention(ast));
+        occurrences.push(Arc::new(occurrence));
     }
-    let location = span_location(&window.span);
-    assert!(
-        *location == *span_location(&semantic_fact.occurrence.span),
-        "ValueError: provenance location must match occurrence location"
-    );
-    Arc::new(WindowResultProjectFact {
+    let result_identity = WindowResultIdentity {
+        definition: definition.clone(),
+        output_name: alias,
+        occurrence: semantic_fact.occurrence.clone(),
+        role: ProjectRowResultRole::WindowResult,
+    };
+    must(result_identity.__post_init__(ast));
+    let fact = WindowResultProjectFact {
         semantic_fact: semantic_fact.clone(),
         analysis: analysis.clone(),
         semantic_provenance: _window_semantic_provenance(ast, analysis),
-        result_identity: Arc::new(WindowResultIdentity {
-            definition: definition.clone(),
-            output_name: alias,
-            occurrence: semantic_fact.occurrence.clone(),
-            role: ProjectRowResultRole::WindowResult,
-        }),
+        result_identity: Arc::new(result_identity),
         dependency_edges: deduplicate_window_dependency_edges(&occurrences),
         dependency_occurrences: occurrences,
         provenance: Arc::new(ProjectRowFieldProvenance {
             kind: ProjectRowFieldProvenanceKind::DerivedExpression,
             symbol: Some(upstream_symbol.clone()),
-            location: Some(location),
+            location: Some(span_location(&window.span)),
             untyped_null: false,
         }),
-    })
+    };
+    must(fact.__post_init__(ast));
+    Arc::new(fact)
 }
 
 /// py: `_project/window_semantics.py:851`
@@ -760,6 +1080,9 @@ pub fn _window_input_dependency(
     Option<crate::_project::model::ProjectRowResultRole>,
     std::sync::Arc<pietto_semantic::semantic::window_input_analysis::WindowInputBinding>,
 ) {
+    // The resolutions Python's `test_normal_translation_retains_every_original_resolution` observes.
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("window_semantics._window_input_dependency.resolve");
     let Some(binding) = input_scope.resolve(ast, expression, &field_qualifier(ast, definition))
     else {
         panic!("AssertionError: validated window input must have one transient origin");

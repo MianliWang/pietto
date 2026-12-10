@@ -5,7 +5,7 @@
 //! keeps). Compared with their golden bytes in `tests/fixtures/cli_cells.jsonl`,
 //! which `tools/argparse/pick_cli_cells.py` copies from `baseline/golden-191f0eed`.
 
-mod support;
+use crate::support;
 
 use pietto_argparse::argparse::Exit;
 use pyvalue::PyStr;

@@ -1,0 +1,20 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+source tags: Row = postgres.table("tags")
+query result:
+    let picked:
+        from tags
+        select:
+            id
+    from rows
+    where id in picked and id not in tags and id in pairs
+    select:
+        id
+query pairs:
+    from tags
+    let r = rows
+    inner join r on tags.id == r.id
+    select:
+        id = tags.id
+        twice = r.id

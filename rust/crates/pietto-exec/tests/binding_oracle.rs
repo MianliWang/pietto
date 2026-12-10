@@ -6,7 +6,6 @@
 //! and the refusals of `tools/exec1/dump_binding.py` (191f0eed). A binding is its specialized
 //! SQL, native arguments, fixed values and parameter uses, or the error. Also: exec's
 //! `ExecArtifactPort::inspect` gives each template artifact's inspected column labels.
-#![recursion_limit = "1024"]
 
 use std::path::PathBuf;
 use std::sync::Arc;

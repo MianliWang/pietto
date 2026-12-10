@@ -328,9 +328,11 @@ impl std::hash::Hash for Premise {
     }
 }
 
-/// py: `_project/project_sql_emission_contract.py:133` (Python's `_accepted` tuple, which
-/// guards the frozen fields against `object.__setattr__`, has no Rust counterpart).
+/// py: `_project/project_sql_emission_contract.py:133`. `arena` is the project arena the
+/// verification's plan nodes live in; with the retained derivations' `source_verification`, it
+/// stands for Python's `_accepted` snapshot (see `prepared_current`).
 pub struct PreparedEmission {
+    pub arena: Arc<Ast>,
     pub verification: Arc<ProjectSQLPlanVerification>,
     pub accepted_bytes: Vec<u8>,
     pub normalized_bytes: Vec<u8>,
@@ -848,6 +850,8 @@ pub fn _evidence_logical(
             if current.canonical_name != "Decimal" {
                 return (resolution, None, None);
             }
+            #[cfg(feature = "forge-hooks")]
+            crate::_project::forge_hooks::called("contract._decimal_precision_scale_fact");
             let (fact, diagnostic) = _decimal_precision_scale_fact(ast, expression);
             return (
                 resolution,
@@ -1093,13 +1097,15 @@ fn input_error(kind: &str, message: &str) -> Arc<InputError> {
 /// bytes that keep, in contract order, only the sources the plan reads and, wherever declared,
 /// the premises scoped to them, their expressions or the statement.
 pub fn prepare_project_sql_emission(
-    ast: &Ast,
+    ast: &Arc<Ast>,
     verification: &Arc<ProjectSQLPlanVerification>,
     data: &[u8],
     target_request: Option<Arc<ProjectSQLTargetRequest>>,
     scalar_meaning: Option<Arc<ScalarMeaningBundle>>,
     read_sources_only: bool,
 ) -> Preparation {
+    #[cfg(feature = "forge-hooks")]
+    crate::_project::forge_hooks::called("contract.prepare_project_sql_emission");
     let roots = "Invalid current planning roots.";
     let diagnostics = verification.completed.diagnostics.clone();
     let semantic = &verification.completed.semantic_result;
@@ -1370,6 +1376,7 @@ pub fn prepare_project_sql_emission(
         return foreign();
     };
     Preparation::Prepared(Arc::new(PreparedEmission {
+        arena: ast.clone(),
         verification: verification.clone(),
         accepted_bytes: data.to_vec(),
         normalized_bytes: normalized,

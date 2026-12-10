@@ -4,9 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/main.rs); any [[test]] below it stays its own binary.
+autotests = false
 
 [lints]
 workspace = true
+
+[features]
+# Test seam (L5 rulings 09:18Z/10:37Z): `_project::forge_hooks`, the builder functions the forge
+# ports replace as Python's tests do. Dev-dependencies only; no release build sets it.
+# Also the pairing readers' caller frames (`pietto_project_core::_project::forge_hooks::frame`).
+forge-hooks = ["pietto-project-core/forge-hooks"]
 
 [dependencies]
 indexmap = "=2.14.2"
@@ -26,4 +34,25 @@ pyvalue = { path = "../pyvalue" }
 sha2 = { version = "=0.11.1", default-features = false }
 
 [dev-dependencies]
+pietto-plan = { path = "../pietto-plan", features = ["forge-counters"] }
+pietto-emit = { path = ".", features = ["forge-hooks"] }
+pietto-cli-text = { path = "../pietto-cli-text", features = ["forge-hooks"] }
+pietto-project-base = { path = "../pietto-project-base", features = ["forge-hooks"] }
 pietto-syntax = { path = "../pietto-syntax" }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# output_checks_windows is named by CI; the others set the process's working directory.
+[[test]]
+name = "output_checks_windows"
+
+[[test]]
+name = "emit_cli"
+
+[[test]]
+name = "scalar_call_evidence"
+
+[[test]]
+name = "window_structural_literals"

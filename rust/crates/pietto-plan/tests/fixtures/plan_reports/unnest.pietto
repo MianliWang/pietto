@@ -1,0 +1,22 @@
+shape Row:
+    id: Int
+    name: Text | None
+source rows: Row = postgres.table("public.users")
+query parent:
+    let named:
+        from rows
+        select:
+            id
+            name
+        order by id
+    from rows
+    select:
+        id
+        named_rows = collect named
+query result:
+    from parent
+    let o = unnest(parent.named_rows)
+    left join o on True
+    select:
+        id = parent.id
+        name = o.name

@@ -43,7 +43,20 @@ pub fn native_identity(native: &Path, antlr: &Path, release: &str, built: &str) 
     if recorded(package, &native, built).is_some() && runtime_current(antlr) {
         return Some(built.to_owned());
     }
-    installed(package, &native, antlr, release)
+    installed(package, &native, Some((antlr, release)))
+}
+
+/// The code identity of a native install whose shell ships no ANTLR runtime (L5 and after: the
+/// Python implementation retired, lead ruling R-L5-8, PL.139 (1)'s ANTLR clause lapsed): `built`
+/// while the install is the one built ([`recorded`]), otherwise the digest of the installed code
+/// ([`installed`] without the runtime's section), or `None` where that refuses.
+pub fn native_identity_alone(native: &Path, built: &str) -> Option<String> {
+    let native = native.canonicalize().ok()?;
+    let package = native.parent()?;
+    if recorded(package, &native, built).is_some() {
+        return Some(built.to_owned());
+    }
+    installed(package, &native, None)
 }
 
 /// Whether the package holds the build (R-W9-52): exactly one `pietto` distribution beside it
@@ -73,17 +86,30 @@ const INSTALLED: &[u8] = b"pietto.compiled-native-code.v1\0";
 /// ([`code`]), then `pietto-native` (`build`) of the extension and the marker. Each file enters
 /// as its `/`-joined path relative to its package and its RECORD hash field instead of its bytes,
 /// so the R-W9-50 cache serves it too. `None` where the pure build raises `COMPILED_CODE_ORIGIN`
-/// (a symlinked `.py` file), or a file cannot be read.
-fn installed(package: &Path, native: &Path, antlr: &Path, release: &str) -> Option<String> {
-    let antlr = antlr.canonicalize().ok()?;
-    let runtime = antlr.parent()?;
+/// (a symlinked `.py` file), or a file cannot be read. Without `antlr` (R-L5-8) the runtime's
+/// section is left out.
+fn installed(package: &Path, native: &Path, antlr: Option<(&Path, &str)>) -> Option<String> {
+    let runtime = match antlr {
+        Some((init, release)) => {
+            let init = init.canonicalize().ok()?;
+            let root = init.parent()?.to_owned();
+            Some((code(&root)?, root, release))
+        }
+        None => None,
+    };
     let build = BTreeSet::from([native.to_owned(), package.join(MARKER)]);
+    let mut sections = vec![("pietto", package, "resolved-code", code(package)?)];
+    if let Some((files, root, release)) = &runtime {
+        sections.push((
+            "antlr4-python3-runtime",
+            root.as_path(),
+            *release,
+            files.clone(),
+        ));
+    }
+    sections.push(("pietto-native", package, "build", build));
     let mut stream = INSTALLED.to_vec();
-    for (name, root, label, files) in [
-        ("pietto", package, "resolved-code", code(package)?),
-        ("antlr4-python3-runtime", runtime, release, code(runtime)?),
-        ("pietto-native", package, "build", build),
-    ] {
+    for (name, root, label, files) in sections {
         framed(&mut stream, format!("{name}\0{label}").as_bytes());
         for file in files {
             let parts = file.strip_prefix(root).ok()?.components();

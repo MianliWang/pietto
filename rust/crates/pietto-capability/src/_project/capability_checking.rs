@@ -29,7 +29,7 @@ use crate::_project::capability_availability::{
 };
 use crate::_project::extension_signature_provider::{
     ExtensionSignatureProviderAuthority, ExtensionSignatureProviderContext,
-    extension_signature_provider_authority,
+    extension_signature_provider_authority, extension_signature_provider_inputs,
 };
 
 /// py: `_project/capability_checking.py:46`
@@ -151,6 +151,30 @@ pub struct CapabilityRequirementCheck {
     pub status: CapabilityRequirementStatus,
     pub extension_signature_provider_authority: Option<Arc<ExtensionSignatureProviderAuthority>>,
 }
+impl CapabilityRequirementCheck {
+    /// py: line 170, the extension provider authority checks (L5, INDEX Q3). The type checks are
+    /// the Rust types; the lookups and status hold by construction in
+    /// [`_build_requirement_check`], the only builder.
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        let Some(authority) = &self.extension_signature_provider_authority else {
+            return Ok(());
+        };
+        if !Arc::ptr_eq(&authority.requirement, &self.occurrence) {
+            return Err(value_error(
+                "requirement check requires matching extension provider authority",
+            ));
+        }
+        if !Arc::ptr_eq(
+            &self.provider_inputs,
+            &extension_signature_provider_inputs(authority)?,
+        ) {
+            return Err(value_error(
+                "requirement check requires canonical extension provider inputs",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// py: `_project/capability_checking.py:249`
 #[must_use]
@@ -247,6 +271,46 @@ pub struct PackageCapabilityRequirementsBlocked {
     pub availability: Arc<DeclaredCapabilityProfileAvailabilityReady>,
     pub blockers: Vec<Arc<SelectedProfileAvailabilityBlocker>>,
 }
+impl PackageCapabilityRequirementsBlocked {
+    /// py: line 332 (the exact-type checks are the Rust types; L5, INDEX Q3)
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        if !same_package(
+            &DeclaringPackage::LoadedPackage(self.binding.package.clone()),
+            &DeclaringPackage::LoadedPackage(self.package.clone()),
+        ) {
+            return Err(value_error(
+                "blocked capability checking requires exact package authority",
+            ));
+        }
+        if self.blockers.is_empty() {
+            return Err(value_error(
+                "blocked capability checking requires exact blockers",
+            ));
+        }
+        let expected =
+            _selected_profile_availability_blockers(&self.composition, &self.availability);
+        if self.blockers.len() != expected.len()
+            || self
+                .blockers
+                .iter()
+                .zip(&expected)
+                .any(|(actual, authority)| {
+                    actual.kind != authority.kind
+                        || !Arc::ptr_eq(&actual.profile, &authority.profile)
+                        || match (&actual.bucket, &authority.bucket) {
+                            (None, None) => false,
+                            (Some(left), Some(right)) => !Arc::ptr_eq(left, right),
+                            _ => true,
+                        }
+                })
+        {
+            return Err(value_error(
+                "blocked capability checking requires canonical blockers",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// py: `_project/capability_checking.py:386`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -258,6 +322,65 @@ pub struct PackageCapabilityRequirementsChecked {
     pub checks: Vec<Arc<CapabilityRequirementCheck>>,
 }
 impl PackageCapabilityRequirementsChecked {
+    /// py: line 394 (the exact-type checks are the Rust types; L5, INDEX Q3).
+    ///
+    /// shortcut: a check is compared with its rebuilt canonical check by occurrence, target
+    /// occurrence and authority identity and by value elsewhere, where Python's `_check_matches`
+    /// also compares the lookup results' facts by identity; upgrade if a forge grafts an equal
+    /// fact.
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        if !same_package(
+            &DeclaringPackage::LoadedPackage(self.binding.package.clone()),
+            &DeclaringPackage::LoadedPackage(self.package.clone()),
+        ) {
+            return Err(value_error(
+                "checked capability requirements require exact package authority",
+            ));
+        }
+        if !_selected_profile_availability_blockers(&self.composition, &self.availability)
+            .is_empty()
+        {
+            return Err(value_error(
+                "checked capability requirements require available profiles",
+            ));
+        }
+        let occurrences = &self.binding.requirements.occurrences;
+        if self.checks.len() != occurrences.len() {
+            return Err(value_error(
+                "checked capability requirements require one check per occurrence",
+            ));
+        }
+        for (check, occurrence) in self.checks.iter().zip(occurrences) {
+            if !Arc::ptr_eq(&check.occurrence, occurrence) {
+                return Err(value_error(
+                    "checked capability requirements require declaration order",
+                ));
+            }
+            let expected = _build_requirement_check(
+                occurrence,
+                &self.composition,
+                check.extension_signature_provider_authority.clone(),
+            )?;
+            let same_targets = check.target_occurrences.len() == expected.target_occurrences.len()
+                && check
+                    .target_occurrences
+                    .iter()
+                    .zip(&expected.target_occurrences)
+                    .all(|(left, right)| Arc::ptr_eq(left, right));
+            if !same_targets
+                || check.target_result != expected.target_result
+                || check.provider_inputs != expected.provider_inputs
+                || check.provider_result != expected.provider_result
+                || check.status != expected.status
+            {
+                return Err(value_error(
+                    "checked capability requirements require canonical checks",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// py: line 430
     #[must_use]
     pub fn all_satisfied(&self) -> bool {

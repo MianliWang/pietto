@@ -1,0 +1,2 @@
+from "c.pietto" import query joined_a as Public
+export query Public

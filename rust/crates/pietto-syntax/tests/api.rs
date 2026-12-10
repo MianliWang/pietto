@@ -1,7 +1,10 @@
 //! The parser API's edges, against values the oracle printed (Pietto 191f0eed,
 //! CPython 3.13.13): file reading, budgets, the BOM, `source_declares_concat`.
 
-use pietto_syntax::parser_api::{ReadError, parse_file, parse_source, source_declares_concat};
+use pietto_syntax::parser_api::{
+    _parse_legacy_source, ReadError, parse_file, parse_source, parse_source_diagnostics,
+    source_declares_concat,
+};
 
 /// `repr(path)`: Python doubles a Windows path's backslashes.
 fn repr(path: &str) -> String {
@@ -91,4 +94,61 @@ fn file_reading() {
             repr(&bom)
         )]
     );
+}
+
+/// A Python `str` with lone surrogates (and a private-use character, which no stand-in may
+/// take): the oracle's `parse_source(source, path=...)` reprs.
+#[test]
+fn lone_surrogates() {
+    let unexpected = |character: &str, line: u32| {
+        format!(
+            "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected '{character}'; expected '(' or end of line. Names use ASCII letters, digits and `_`.\", location=SourceLocation(path=None, line={line}, column=11, end_line=None, end_column=None), suggestion=None)"
+        )
+    };
+    let mut source = pyvalue::PyStr::from("query a:\n    from t\u{e000}\nquery b:\n    from t");
+    source.push(0xD800);
+    source.push_str("\nquery c:\n    from t");
+    source.push(0xDFFF);
+    source.push_str("\n");
+    assert_eq!(
+        reprs(&parse_source_diagnostics(&source, None).expect("stand-ins")),
+        [
+            unexpected("\\ue000", 2),
+            unexpected("\\ud800", 4),
+            unexpected("\\udfff", 6)
+        ]
+    );
+    let mut path = pyvalue::PyStr::from("m");
+    path.push(0xDCFF);
+    path.push_str(".pietto");
+    let mut source = pyvalue::PyStr::from("\u{feff}");
+    source.push(0xDC80);
+    assert_eq!(
+        reprs(
+            &parse_source_diagnostics(&source, Some(pietto_diag::errors::StrOrPath::Str(&path)))
+                .expect("stand-ins")
+        ),
+        [
+            "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"Unexpected '\\udc80'; expected a declaration, end of file or end of line. Names use ASCII letters, digits and `_`.\", location=SourceLocation(path='m\\udcff.pietto', line=1, column=1, end_line=None, end_column=None), suggestion=None)"
+        ]
+    );
+    let everything: pyvalue::PyStr = (0xE000..=0xF8FF).chain([0xD800]).collect();
+    assert!(parse_source_diagnostics(&everything, None).is_none());
+}
+
+/// The 0.1.4 legacy reader (migrate's) still asks a `def` type to state its nullability, in
+/// words without backticks (0.2.3 `test_parser_diagnostics.py`'s two `_LEGACY_READER_CASES`).
+#[test]
+fn legacy_reader_asks_a_def_parameter_for_its_nullability() {
+    for source in [
+        "def f(x: Int) -> Text(max = \"\\q\"): return 1\n",
+        "def f(x: Int, y: Text(max = \"\\q\")) -> Int: return x\n",
+    ] {
+        assert_eq!(
+            reprs(&_parse_legacy_source(source, None).diagnostics),
+            [
+                "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='A `def` parameter must state its nullability: write nullable or not null after the type.', location=SourceLocation(path=None, line=1, column=10, end_line=None, end_column=None), suggestion=None)"
+            ]
+        );
+    }
 }

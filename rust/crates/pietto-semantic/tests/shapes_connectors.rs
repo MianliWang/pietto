@@ -3,11 +3,12 @@
 //!
 //! ```text
 //! PIETTO_AST_DUMPS=<dump_ast.py OUT_DIR> PIETTO_SEM3_SHAPES=<tools/sem3/dump_shapes_connectors.py OUT.jsonl> \
-//!     cargo test -p pietto-semantic --test shapes_connectors -- --include-ignored
+//!     cargo test -p pietto-semantic --test integration shapes_connectors::
 //! ```
 
+use crate::vectors;
+
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{Ast, Script};
@@ -61,7 +62,7 @@ fn line_of(d: &Diagnostic) -> String {
         d.code,
         d.severity.value(),
         d.message.as_str().unwrap(),
-        l.path,
+        l.path.as_ref().map(|path| path.as_str().expect("utf-8")),
         l.line,
         l.column,
         l.end_line,
@@ -96,14 +97,8 @@ fn lines(found: &[Arc<Diagnostic>]) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS and PIETTO_SEM3_SHAPES"]
 fn corpus_shapes_and_table_names() {
-    let dumps = std::env::var_os("PIETTO_AST_DUMPS").expect("PIETTO_AST_DUMPS");
-    let dumps = Path::new(&dumps);
-    let oracle = std::fs::read_to_string(
-        std::env::var_os("PIETTO_SEM3_SHAPES").expect("PIETTO_SEM3_SHAPES"),
-    )
-    .expect("oracle");
+    let oracle = vectors::oracle_text("PIETTO_SEM3_SHAPES", "shapes_connectors.jsonl.zst");
     let mut expected: BTreeMap<String, Value> = BTreeMap::new();
     let mut identifier_cases = Vec::new();
     for line in oracle.lines() {
@@ -115,14 +110,12 @@ fn corpus_shapes_and_table_names() {
         }
     }
     let empty = Value::Object(Vec::new());
-    let index = std::fs::read_to_string(dumps.join("index.jsonl")).expect("index.jsonl");
+    let index = vectors::ast_dump("index.jsonl");
     let (mut scripts, mut cells, mut failures) = (0, 0, Vec::new());
     for line in index.lines() {
         let entry = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
         let dump = text(field(&entry, "dump").unwrap()).unwrap();
-        let (ast, root): (Ast, _) =
-            decode_document(&std::fs::read_to_string(dumps.join(&dump)).expect("dump"))
-                .expect("decode");
+        let (ast, root): (Ast, _) = decode_document(&vectors::ast_dump(&dump)).expect("decode");
         let Some(script) = root.and_then(|raw| ast.cast::<Script>(raw)) else {
             continue;
         };

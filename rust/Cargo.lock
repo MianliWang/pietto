@@ -987,6 +987,7 @@ version = "0.0.0"
 dependencies = [
  "pietto-diag",
  "pyvalue",
+ "ruzstd",
 ]
 
 [[package]]
@@ -996,9 +997,11 @@ dependencies = [
  "indexmap",
  "pietto-observe",
  "pietto-package",
+ "pietto-project-base",
  "pietto-project-core",
  "pietto-semantic",
  "pyvalue",
+ "regex",
  "sha2",
 ]
 
@@ -1024,7 +1027,9 @@ dependencies = [
  "pietto-syntax",
  "pietto-toml",
  "pyvalue",
+ "regex",
  "rustix",
+ "serde_json",
 ]
 
 [[package]]
@@ -1032,6 +1037,7 @@ name = "pietto-cli-text"
 version = "0.0.0"
 dependencies = [
  "pietto-argparse",
+ "pietto-cli-text",
  "pietto-diag",
  "pietto-ir",
  "pietto-sql",
@@ -1045,10 +1051,12 @@ dependencies = [
 name = "pietto-compiled"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "indexmap",
  "pietto-ast",
  "pietto-emit",
  "pietto-plan",
+ "pietto-project",
  "pietto-project-base",
  "pietto-project-core",
  "pietto-qbir",
@@ -1062,6 +1070,7 @@ name = "pietto-diag"
 version = "0.0.0"
 dependencies = [
  "pyvalue",
+ "ruzstd",
 ]
 
 [[package]]
@@ -1090,6 +1099,7 @@ dependencies = [
  "pietto-ast",
  "pietto-cli-text",
  "pietto-diag",
+ "pietto-emit",
  "pietto-ir",
  "pietto-observe",
  "pietto-plan",
@@ -1110,20 +1120,26 @@ dependencies = [
  "arrow-array",
  "arrow-data",
  "arrow-schema",
+ "base64 0.22.1",
  "indexmap",
  "pietto-ast",
  "pietto-compiled",
  "pietto-diag",
  "pietto-drivers",
  "pietto-emit",
+ "pietto-exec",
  "pietto-ir",
  "pietto-plan",
+ "pietto-project",
  "pietto-project-base",
  "pietto-project-core",
  "pietto-qbir",
  "pietto-results",
  "pietto-semantic",
  "pyvalue",
+ "regex",
+ "ring",
+ "rustls",
 ]
 
 [[package]]
@@ -1134,21 +1150,26 @@ dependencies = [
  "arrow-data",
  "arrow-ipc",
  "arrow-schema",
+ "flate2",
  "indexmap",
  "pietto-ast",
+ "pietto-compiled",
  "pietto-drivers",
  "pietto-emit",
  "pietto-exec",
+ "pietto-execution",
  "pietto-jobs",
  "pietto-plan",
  "pietto-project-base",
  "pietto-project-core",
+ "pietto-qbir",
  "pietto-results",
  "pietto-semantic",
  "pietto-sql",
  "pyvalue",
  "rusqlite",
  "rustix",
+ "rustls",
  "sha2",
 ]
 
@@ -1160,9 +1181,11 @@ dependencies = [
  "pietto-cli-text",
  "pietto-diag",
  "pietto-package",
+ "pietto-project-base",
  "pietto-project-core",
  "pietto-semantic",
  "pyvalue",
+ "regex",
 ]
 
 [[package]]
@@ -1180,7 +1203,9 @@ dependencies = [
  "pietto-ast",
  "pietto-diag",
  "pietto-semantic",
+ "pietto-syntax",
  "pyvalue",
+ "regex",
 ]
 
 [[package]]
@@ -1200,11 +1225,14 @@ dependencies = [
  "pietto-drivers",
  "pietto-emit",
  "pietto-exec",
+ "pietto-jobs",
  "pietto-plan",
  "pietto-project-base",
  "pietto-project-core",
+ "pietto-qbir",
  "pietto-results",
  "pyvalue",
+ "regex",
  "rusqlite",
  "rustix",
 ]
@@ -1221,6 +1249,7 @@ dependencies = [
  "pietto-semantic",
  "pietto-syntax",
  "pyvalue",
+ "serde_json",
  "unicode-normalization",
 ]
 
@@ -1245,6 +1274,7 @@ dependencies = [
  "arrow-schema",
  "pietto-argparse",
  "pietto-cli-core",
+ "pietto-diag",
  "pietto-emit",
  "pietto-exec",
  "pietto-execution",
@@ -1253,6 +1283,7 @@ dependencies = [
  "pietto-plan",
  "pietto-project-base",
  "pietto-project-core",
+ "pietto-syntax",
  "pietto-toml",
  "pyo3",
  "pyvalue",
@@ -1264,6 +1295,7 @@ version = "0.0.0"
 dependencies = [
  "indexmap",
  "pyvalue",
+ "sha2",
 ]
 
 [[package]]
@@ -1274,12 +1306,14 @@ dependencies = [
  "pietto-ast",
  "pietto-diag",
  "pietto-observe",
+ "pietto-package",
  "pietto-project-base",
  "pietto-project-core",
  "pietto-semantic",
  "pietto-syntax",
  "pietto-toml",
  "pyvalue",
+ "regex",
  "sha2",
 ]
 
@@ -1299,6 +1333,8 @@ dependencies = [
  "pietto-qbir",
  "pietto-semantic",
  "pyvalue",
+ "regex",
+ "ruzstd",
 ]
 
 [[package]]
@@ -1315,6 +1351,8 @@ dependencies = [
  "pietto-semantic",
  "pietto-syntax",
  "pyvalue",
+ "regex",
+ "ruzstd",
 ]
 
 [[package]]
@@ -1337,10 +1375,14 @@ dependencies = [
  "pietto-ast",
  "pietto-diag",
  "pietto-observe",
+ "pietto-package",
+ "pietto-project",
  "pietto-project-base",
  "pietto-semantic",
  "pietto-syntax",
  "pyvalue",
+ "regex",
+ "ruzstd",
  "sha2",
 ]
 
@@ -1352,10 +1394,12 @@ dependencies = [
  "pietto-ast",
  "pietto-diag",
  "pietto-observe",
+ "pietto-project",
  "pietto-project-base",
  "pietto-project-core",
  "pietto-semantic",
  "pyvalue",
+ "regex",
 ]
 
 [[package]]
@@ -1376,22 +1420,30 @@ dependencies = [
  "pietto-emit",
  "pietto-observe",
  "pietto-plan",
+ "pietto-project",
  "pietto-project-base",
  "pietto-project-core",
  "pietto-qbir",
  "pietto-semantic",
  "pyvalue",
+ "regex",
 ]
 
 [[package]]
 name = "pietto-semantic"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "indexmap",
  "pietto-ast",
  "pietto-diag",
  "pietto-observe",
+ "pietto-project",
+ "pietto-project-core",
+ "pietto-syntax",
  "pyvalue",
+ "regex",
+ "ruzstd",
  "sha2",
 ]
 
@@ -1404,7 +1456,9 @@ dependencies = [
  "pietto-diag",
  "pietto-ir",
  "pietto-semantic",
+ "pietto-syntax",
  "pyvalue",
+ "regex",
  "sha2",
 ]
 
@@ -1415,6 +1469,8 @@ dependencies = [
  "pietto-ast",
  "pietto-diag",
  "pyvalue",
+ "regex",
+ "ruzstd",
 ]
 
 [[package]]
@@ -1697,6 +1753,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 
 [[package]]
 name = "ryu"

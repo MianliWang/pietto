@@ -1,0 +1,29 @@
+shape Row:
+    id: Int
+source s: Row = postgres.table("s")
+table a:
+    from s
+    group by:
+        id
+    select:
+        id
+        n = count()
+table b:
+    from s
+    group by:
+        id
+    select:
+        id
+        n = count()
+query ma:
+    from a
+    let m = s
+    cross join m
+    select:
+        id = a.id
+query mb:
+    from b
+    let m = s
+    cross join m
+    select:
+        id = b.id

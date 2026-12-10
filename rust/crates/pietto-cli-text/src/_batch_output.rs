@@ -50,6 +50,10 @@ pub fn is_unsupported_platform(error: &io::Error) -> bool {
 /// is the running interpreter's `sys.version_info`, so Windows refuses below 3.12.4 as Python
 /// does (w84 paths-4).
 pub fn supported(python: Version) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if crate::forge_hooks::UNSUPPORTED.get() {
+        return false;
+    }
     (cfg!(windows) && python >= Version(3, 12, 4)) || _descriptors_supported()
 }
 
@@ -249,6 +253,8 @@ fn os_error(message: &str) -> io::Error {
 /// # Errors
 /// `OSError` when `path` is not a regular file with one link, or cannot be read.
 pub fn _installed_file(path: &Path) -> io::Result<PathFileIdentity> {
+    #[cfg(feature = "forge-hooks")]
+    crate::forge_hooks::point("installed_file", path)?;
     let state = os_stat::lstat(path)?;
     if !state.regular || state.st_nlink != 1 {
         return Err(os_error("batch file identity changed"));
@@ -706,6 +712,8 @@ mod linux {
     pub fn _new_directory(parent: BorrowedFd<'_>, name: &Path) -> io::Result<OwnedFd> {
         let watch = _creation_watch(parent)?;
         rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o700))?;
+        #[cfg(feature = "forge-hooks")]
+        crate::forge_hooks::point("mkdir", name)?;
         let before = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let descriptor = rustix::fs::openat(
             parent,
@@ -732,6 +740,17 @@ mod linux {
     /// py: `_batch_output.py:161`
     pub fn _file_identity(state: &Stat) -> FileIdentity {
         let ns = |sec: i64, nsec: i64| i128::from(sec) * 1_000_000_000 + i128::from(nsec);
+        #[cfg(feature = "forge-hooks")]
+        if crate::forge_hooks::COARSE_IDENTITY.get() {
+            let mtime = ns(state.st_mtime as i64, state.st_mtime_nsec as i64);
+            return (
+                state.st_dev as u64,
+                state.st_ino as u64,
+                0,
+                mtime,
+                state.st_size as i64,
+            );
+        }
         (
             state.st_dev as u64,
             state.st_ino as u64,
@@ -753,6 +772,8 @@ mod linux {
         before_install: &dyn Fn() -> io::Result<()>,
         manifest: bool,
     ) -> io::Result<FileIdentity> {
+        #[cfg(feature = "forge-hooks")]
+        crate::forge_hooks::point("write_new", name)?;
         let descriptor = _anonymous(directory)?;
         let mut remaining = data;
         while !remaining.is_empty() {
@@ -772,6 +793,8 @@ mod linux {
         }
         let mut identity = _file_identity(&state);
         before_install()?;
+        #[cfg(feature = "forge-hooks")]
+        crate::forge_hooks::point("link", name)?;
         // The source is the opened inode, not a replaceable staging pathname.
         rustix::fs::linkat(
             rustix::fs::CWD,
@@ -794,6 +817,8 @@ mod linux {
             }
             identity = _file_identity(&installed);
         }
+        #[cfg(feature = "forge-hooks")]
+        crate::forge_hooks::point("wrote_new", name)?;
         Ok(identity)
     }
 

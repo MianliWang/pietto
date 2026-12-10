@@ -10,7 +10,7 @@
 //! of ad6b2331, 29ed2062, cb3eab0d and aec4ed83) runs the same way on each line's dialect, with
 //! the line's own `supported_compatibility()`.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

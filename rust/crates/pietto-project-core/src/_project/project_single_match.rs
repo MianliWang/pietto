@@ -325,6 +325,8 @@ pub fn _right_proofs(
     join: &crate::_project::project_single_match::_Join,
 ) -> Vec<std::sync::Arc<crate::_project::project_single_match::ProjectSingleMatchProof>> {
     use ProjectConcreteEffectiveOutputEntry as C;
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_single_match._right_proofs");
     let mut entry =
         if let Some(output) = materialized_input(&join.right_input.output) {
             if !Arc::ptr_eq(output.properties(), &join.right_input) {
@@ -509,6 +511,8 @@ pub fn _single_boundary_proofs(
     condition: &std::sync::Arc<crate::_project::project_join_conditions::ProjectJoinCondition>,
     join: &crate::_project::project_single_match::_Join,
 ) -> Vec<std::sync::Arc<crate::_project::project_single_match::ProjectSingleMatchProof>> {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_single_match._single_boundary_proofs");
     let mut proofs: Vec<_> = condition
         .key_matches
         .iter()

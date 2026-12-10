@@ -1,7 +1,6 @@
 //! `_project.project_refinement_order` and the pure helpers of `project_refinement_rendering`
 //! against the oracle: the cases of `tools/exec1/dump_refinement_order.py` (oracle 191f0eed).
 //! `PIETTO_REFINEMENT_ORDER=<file>` runs another dump.
-#![recursion_limit = "1024"] // auto-trait checks walk the deep upstream type graphs
 
 use std::path::PathBuf;
 use std::sync::Arc;

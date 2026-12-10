@@ -1697,6 +1697,10 @@ pub fn _emission_blockers(
     request: &Arc<PreparedEmission>,
     guarded: Option<&dyn Fn(&PreparedEmission)>,
 ) -> Vec<Arc<Blocker>> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = pietto_project_core::_project::forge_hooks::frame(
+        "project_sql_emission_ast._emission_blockers",
+    );
     let _frame = crate::frames::enter("_emission_blockers");
     use pietto_plan::_project::project_sql_plan_aggregation::Evidence as A;
     use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLScalarEvidence as S;
@@ -2284,6 +2288,8 @@ fn projection_occurrence_span(ast: &Ast, projection: &ProjectSQLProjection) -> O
 /// py: `_project/project_sql_emission_ast.py:873`
 /// The single-SELECT route: one SELECT per named definition, every intermediate one a CTE.
 pub fn build_sql_ast(ast: &Ast, request: &Arc<PreparedEmission>) -> Arc<SQLSelect> {
+    #[cfg(feature = "forge-hooks")]
+    crate::_project::forge_hooks::called("ast.build_sql_ast");
     use crate::py::{SQLColumnOrSQLLiteralColumn as C, SQLScanOrSQLNamedUse as Scanned};
     use pietto_plan::_project::project_sql_emission_parameters::{LiteralOrigin, OriginPort};
     let plan = request_plan(request);
@@ -2614,6 +2620,8 @@ pub fn build_requirements(
     request: &PreparedEmission,
     select: &Arc<SQLSelect>,
 ) -> (Vec<OriginalRequirement>, Vec<GeneratedRequirement>) {
+    #[cfg(feature = "forge-hooks")]
+    crate::_project::forge_hooks::called("ast.build_requirements");
     use crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q;
     use crate::py::{SQLColumnOrSQLLiteralColumn as C, SQLScanOrSQLNamedUse as Scanned};
     let plan = request_plan(request);
@@ -4138,7 +4146,18 @@ pub fn ordered_inline_read_blockers(
     plan: &ProjectSQLPlan,
     family: &str,
 ) -> Vec<Arc<Blocker>> {
-    if ORDERED_INLINE_READ_TARGETS.contains(&family) {
+    #[cfg(test)]
+    if crate::_project::seam::ORDERED_INLINE_READ_EVERYWHERE.get() {
+        return Vec::new();
+    }
+    #[cfg(feature = "forge-hooks")]
+    let targets = crate::_project::forge_hooks::hook::<fn() -> &'static [&'static str]>(
+        "sql_ast.ORDERED_INLINE_READ_TARGETS",
+    )
+    .map_or(ORDERED_INLINE_READ_TARGETS, |targets| targets());
+    #[cfg(not(feature = "forge-hooks"))]
+    let targets = ORDERED_INLINE_READ_TARGETS;
+    if targets.contains(&family) {
         return Vec::new();
     }
     let inline: HashSet<&Arc<Ref>> = plan.captures.iter().map(|c| &c.inner).collect();
@@ -5350,6 +5369,20 @@ impl Realizer<'_> {
                 } else {
                     export.clone()
                 };
+                // Test seam: Python's tests patch the module attribute this call reads.
+                #[cfg(feature = "forge-hooks")]
+                let _value_column_image = crate::_project::forge_hooks::hook::<
+                    fn(
+                        &Ast,
+                        &RowValue,
+                        i64,
+                        &str,
+                        &PortObject,
+                        &PortObject,
+                        &str,
+                    ) -> Arc<StageColumn>,
+                >("sql_ast._value_column_image")
+                .unwrap_or(_value_column_image);
                 let column = _value_column_image(
                     ast,
                     &value,

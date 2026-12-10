@@ -17,6 +17,7 @@ use pietto_ast::ast_nodes::{
 };
 use pietto_ast::window_identity::WindowFunctionIdentity;
 use pietto_diag::errors::{Diagnostic, Severity};
+use pyvalue::PyInt;
 
 use crate::_builtin_shadows::ShadowScope;
 use crate::py::{
@@ -325,6 +326,8 @@ pub fn analyze_window_expression(
     allow_aggregate_windows: bool,
     direct_aggregate_arguments: bool,
 ) -> ExpressionOutcome {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit("semantic.window_analysis.analyze_window_expression");
     _analyze_recognized_window_expression(
         ast,
         definition,
@@ -1246,6 +1249,8 @@ pub fn analyze_window_computation(
     let_expressions: Option<Lets<'_>>,
     erroneous_lets: &BTreeSet<String>,
 ) -> ComputationOutcome {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit("semantic.window_analysis.analyze_window_computation");
     let refuse = |refused: Arc<WindowComputationUnsupported>| {
         ComputationOutcome::WindowComputationUnsupported(refused)
     };
@@ -1698,13 +1703,13 @@ pub fn analyze_window_computation(
 
     let signature = signature.expect("a ranking or distribution signature");
     let result_formula = result_formula.expect("a ranking or distribution result formula");
-    let mut bucket_count: Option<i64> = None;
+    let mut bucket_count: Option<PyInt> = None;
     let mut signature_arguments = Vec::new();
     if distribution_policy == Some(DistributionWindowPolicy::BalancedBuckets) {
         let argument = call_arguments(ast, expression)[0];
         // A query parameter count (Int not null) is fixed only by its binding.
         let counted = _is_count_parameter(ast, argument);
-        let literal = int_literal(ast, argument).filter(|value| *value > 0);
+        let literal = int_literal(ast, argument).filter(|value| *value > PyInt::from(0));
         if !counted && literal.is_none() {
             return refuse(_unsupported_computation(
                 ast,
@@ -1796,7 +1801,7 @@ pub fn _window_expression_analysis_from_computation(
                 semantic_fact: Arc::clone(&semantic_fact),
                 distribution_policy,
                 ranking_fact: ranking_fact.clone(),
-                bucket_count: computation.bucket_count,
+                bucket_count: computation.bucket_count.clone(),
             },
             |fact| fact.__post_init__(ast),
         )

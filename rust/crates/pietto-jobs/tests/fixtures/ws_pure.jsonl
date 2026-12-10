@@ -226,6 +226,12 @@
 {"asked": "bind", "kind": "valid_identity", "result": false, "value": "-0000000000000000000000000000000"}
 {"asked": "x", "kind": "valid_identity", "result": false, "value": "-0000000000000000000000000000000"}
 {"asked": "", "kind": "valid_identity", "result": false, "value": "-0000000000000000000000000000000\n"}
+{"asked": "bind", "kind": "valid_identity", "result": false, "value": "ws-0123456789abcdef0123456789abcdef"}
+{"asked": "ws", "kind": "valid_identity", "result": false, "value": "job-0123456789abcdef0123456789abcdef"}
+{"asked": "job", "kind": "valid_identity", "result": true, "value": "job-0123456789abcdef0123456789abcdef"}
+{"asked": "job", "kind": "valid_identity", "result": false, "value": "bind-0123456789abcdef0123456789abcdef"}
+{"asked": "x", "kind": "valid_identity", "result": false, "value": "gen-0123456789abcdef0123456789abcdef"}
+{"asked": "ws", "kind": "valid_identity", "result": false, "value": "WS-0123456789abcdef0123456789abcdef"}
 {"kind": "paths", "normpath": ".", "quote": "", "split": ["", ""], "text": ""}
 {"kind": "paths", "normpath": "-x y-/%", "quote": ".//-x%20y-/%25", "split": [".//-x y-", "%"], "text": ".//-x y-/%"}
 {"kind": "paths", "normpath": " ", "quote": "%20", "split": ["", " "], "text": " "}

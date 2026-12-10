@@ -315,4 +315,156 @@ mod tests {
              \"caf\\u00e9 \\ud83d\\ude00\", \"path\": null}]}\n"
         );
     }
+
+    /// A diagnostic's raw fields (quotes, controls, non-ASCII) reach the document as
+    /// `json.dumps` escapes them, a location without a path takes the checked path, the
+    /// diagnostics keep their order and a missing location is null (the CLI JSON v1 shape;
+    /// ported from `tests/test_cli_check_json.py`'s injected-diagnostic cases).
+    #[test]
+    fn check_document_keeps_raw_diagnostic_fields() {
+        use std::sync::Arc;
+        let checked = PyStr::from("p\u{1b}\u{96ea}.pietto");
+        let raw = Arc::new(Diagnostic::new(
+            "PIE-S2002",
+            Severity::Error,
+            "quote\" slash\\ line\nesc\u{1b}nul\u{0}del\u{7f}snow\u{96ea}",
+            Arc::new(SourceLocation::new(None, 1, 2, None, None)),
+            None,
+        ));
+        let second = Arc::new(Diagnostic::new(
+            "PIE-S2005",
+            Severity::Warning,
+            "second",
+            Arc::new(SourceLocation::new(
+                Some(PyStr::from("b.pietto")),
+                2,
+                1,
+                Some(3),
+                Some(4),
+            )),
+            Some(PyStr::from("hint")),
+        ));
+        let doc = check_result_to_json_dict(Some(StrOrPath::Str(&checked)), &[raw, second], &[]);
+        assert_eq!(
+            render_json_document(&doc).unwrap(),
+            concat!(
+                r#"{"schema_version": 1, "command": "check", "ok": false, "path": "p\u001b\u96ea.pietto", "diagnostics": [{"code": "PIE-S2002", "severity": "error", "message": "quote\" slash\\ line\nesc\u001bnul\u0000del\u007fsnow\u96ea", "location": {"path": "p\u001b\u96ea.pietto", "line": 1, "column": 2, "end_line": null, "end_column": null}, "suggestion": null}, {"code": "PIE-S2005", "severity": "warning", "message": "second", "location": {"path": "b.pietto", "line": 2, "column": 1, "end_line": 3, "end_column": 4}, "suggestion": "hint"}], "cli_errors": []}"#,
+                "\n"
+            )
+        );
+        assert_eq!(
+            _location_to_json_dict(None, Some(StrOrPath::Str(&checked))),
+            Value::Null
+        );
+    }
+
+    /// An artifact's name and SQL reach the emit-sql document unchanged but for
+    /// `json.dumps`'s escapes (ported from `tests/test_cli_emit_sql_json.py`).
+    #[test]
+    fn emit_sql_document_keeps_raw_artifact_fields() {
+        let raw = "line\nquote\"slash\\esc\u{1b}nul\u{0}del\u{7f}unicode\u{96ea}";
+        let artifact = std::sync::Arc::new(SqlArtifact {
+            name: raw.to_owned(),
+            kind: pietto_sql::sql::model::SqlArtifactKind::Relation,
+            sql: format!("SELECT '{raw}'"),
+        });
+        let doc = emit_sql_result_to_json_dict(
+            Some(StrOrPath::Str(&PyStr::from("p.pietto"))),
+            Some(&PyStr::from("postgres")),
+            &[],
+            &[],
+            &[artifact],
+            None,
+        );
+        assert_eq!(
+            render_json_document(&doc).unwrap(),
+            concat!(
+                r#"{"schema_version": 1, "command": "emit-sql", "ok": true, "path": "p.pietto", "dialect": "postgres", "diagnostics": [], "cli_errors": [], "artifacts": [{"kind": "relation", "name": "line\nquote\"slash\\esc\u001bnul\u0000del\u007funicode\u96ea", "sql": "SELECT 'line\nquote\"slash\\esc\u001bnul\u0000del\u007funicode\u96ea'"}], "output": null}"#,
+                "\n"
+            )
+        );
+    }
+
+    /// `ok` from the diagnostics' severities, every documented CLI error kind, the emit-sql
+    /// document's order, output status and nullable fields (bytes from the 0.2.3 oracle;
+    /// ported from `tests/test_cli_json.py`).
+    #[test]
+    fn documents_compute_ok_and_keep_order_status_and_nulls() {
+        use std::sync::Arc;
+        let diagnostic = |severity, code: &str, path: Option<&str>| {
+            Arc::new(Diagnostic::new(
+                code,
+                severity,
+                "m",
+                Arc::new(SourceLocation::new(
+                    path.map(PyStr::from),
+                    2,
+                    12,
+                    None,
+                    None,
+                )),
+                None,
+            ))
+        };
+        let warning = diagnostic(Severity::Warning, "PIE-S2005", None);
+        let error = diagnostic(Severity::Error, "PIE-B1000", Some("backend.pietto"));
+        let ok = |diagnostics: &[Arc<Diagnostic>]| {
+            render_json_document(&check_result_to_json_dict(None, diagnostics, &[]))
+                .unwrap()
+                .contains("\"ok\": true,")
+        };
+        assert!(ok(&[]) && ok(std::slice::from_ref(&warning)) && !ok(std::slice::from_ref(&error)));
+        for kind in _CLI_ERROR_KINDS {
+            let error = CliError::new(kind, "m", Some(StrOrPath::Str(&PyStr::from("o.sql"))));
+            assert_eq!(
+                render_json_document(&cli_error_to_json_dict(&error.unwrap())).unwrap(),
+                format!("{{\"kind\": \"{kind}\", \"message\": \"m\", \"path\": \"o.sql\"}}\n")
+            );
+        }
+        let artifact = |name: &str| {
+            Arc::new(SqlArtifact {
+                name: name.to_owned(),
+                kind: pietto_sql::sql::model::SqlArtifactKind::Relation,
+                sql: format!("SELECT {name}"),
+            })
+        };
+        let document = |written| {
+            render_json_document(&emit_sql_result_to_json_dict(
+                Some(StrOrPath::Str(&PyStr::from("input.pietto"))),
+                Some(&PyStr::from("postgres")),
+                &[warning.clone(), error.clone()],
+                &[],
+                &[artifact("first"), artifact("second")],
+                Some(&OutputStatus::new(
+                    StrOrPath::Str(&PyStr::from("out.sql")),
+                    written,
+                )),
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            document(false),
+            concat!(
+                r#"{"schema_version": 1, "command": "emit-sql", "ok": false, "path": "input.pietto", "dialect": "postgres", "diagnostics": [{"code": "PIE-S2005", "severity": "warning", "message": "m", "location": {"path": "input.pietto", "line": 2, "column": 12, "end_line": null, "end_column": null}, "suggestion": null}, {"code": "PIE-B1000", "severity": "error", "message": "m", "location": {"path": "backend.pietto", "line": 2, "column": 12, "end_line": null, "end_column": null}, "suggestion": null}], "cli_errors": [], "artifacts": [{"kind": "relation", "name": "first", "sql": "SELECT first"}, {"kind": "relation", "name": "second", "sql": "SELECT second"}], "output": {"path": "out.sql", "written": false}}"#,
+                "\n"
+            )
+        );
+        assert!(
+            document(true).ends_with("\"output\": {\"path\": \"out.sql\", \"written\": true}}\n")
+        );
+        assert_eq!(
+            render_json_document(&emit_sql_result_to_json_dict(
+                None,
+                None,
+                &[],
+                &[],
+                &[],
+                None
+            ))
+            .unwrap(),
+            "{\"schema_version\": 1, \"command\": \"emit-sql\", \"ok\": true, \"path\": null, \
+             \"dialect\": null, \"diagnostics\": [], \"cli_errors\": [], \"artifacts\": [], \
+             \"output\": null}\n"
+        );
+    }
 }

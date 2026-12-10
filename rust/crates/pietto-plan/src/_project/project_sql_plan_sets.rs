@@ -261,6 +261,8 @@ pub fn build_body(
     terminals: &HashMap<Ref, ProjectSQLPortOrProjectSQLResultPort>,
     alloc: &mut dyn ResultAllocator,
 ) -> Result<SetBodyParts, Raised> {
+    #[cfg(test)]
+    pietto_semantic::forge_counters::hit("project_sql_plan_sets.build_body");
     let ProjectIRConcreteQueryBlockEntry::ProjectIRCompletedSetOperationOutput(entry) =
         &definition.entry
     else {

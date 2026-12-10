@@ -2,7 +2,7 @@
 //!
 //! The fact tables come from `crate::generated::capability_tables` (written from the Python
 //! modules by `scripts/gen_capability_tables.py`), so the Python helpers that only build them at
-//! import time (`_evidence`, `_none`, `_deferred`, `_fact`, `_freeze_inventory`, `_*_evidence`)
+//! import time (`_evidence`, `_none`, `_deferred`, `_fact`, `_*_evidence`)
 //! have no Rust twin; the completeness schema and the lookup inputs are ported.
 
 use std::sync::{Arc, LazyLock};
@@ -12,7 +12,14 @@ use crate::semantic::capability_facts::{
     CapabilityDomain, CapabilityFact, CapabilityKey, concat_facts, facts_from_rows,
 };
 
-const FREEZE: &str = "Capability inventory";
+const FREEZE: &str = "Capability inventory forbids exact duplicate facts";
+
+/// py: `_freeze_inventory`'s duplicate refusal (the generated tables run it through `facts_from_rows`).
+pub fn _freeze_inventory(
+    facts: &[Arc<CapabilityFact>],
+) -> Result<Vec<Arc<CapabilityFact>>, pyvalue::PyError> {
+    crate::semantic::capability_facts::_freeze_facts(facts, FREEZE)
+}
 
 pub const _BUILTIN_SUBJECTS: &[&str] = &[
     "Any",

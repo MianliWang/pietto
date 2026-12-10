@@ -1,10 +1,12 @@
 //! `semantic.generic_compatibility` and `semantic.nullability_formulas` against the oracle:
 //!
 //! ```text
-//! PIETTO_SIGNATURE_CASES=<dump_signatures.py OUT.txt> cargo test -p pietto-semantic --test signatures -- --ignored
+//! PIETTO_SIGNATURE_CASES=<dump_signatures.py OUT.txt> cargo test -p pietto-semantic --test integration signatures::
 //! ```
 //!
 //! The case format is in `tools/semantic/dump_signatures.py`.
+
+use crate::vectors;
 
 use std::sync::Arc;
 
@@ -310,10 +312,8 @@ fn actual(kind: &str, input: &str) -> String {
 }
 
 #[test]
-#[ignore = "needs PIETTO_SIGNATURE_CASES from tools/semantic/dump_signatures.py"]
 fn oracle_signature_cases() {
-    let path = std::env::var("PIETTO_SIGNATURE_CASES").expect("PIETTO_SIGNATURE_CASES");
-    let text = std::fs::read_to_string(path).unwrap();
+    let text = vectors::oracle_text("PIETTO_SIGNATURE_CASES", "signatures.txt.zst");
     let (mut total, mut failures) = (0, vec![]);
     for line in text.lines() {
         let (kind, rest) = line.split_once(' ').unwrap();
@@ -331,4 +331,24 @@ fn oracle_signature_cases() {
         failures[..failures.len().min(10)].join("\n")
     );
     eprintln!("{total} / {total} signature cases equal");
+}
+
+/// `_require_identifier` takes `[A-Za-z_][A-Za-z0-9_]*` (lane mutgap-core3, mutsweep
+/// semantic-280): the 0.2.3 oracle's `LogicalTypeIdentity(name=..., kind=TypeKind.ENUM)` accepts
+/// `_x`, `_` and `x_1`, and refuses `1x` and `$x` with this ValueError.
+#[test]
+fn an_identifier_may_start_with_an_underscore_but_not_with_a_digit_or_a_symbol() {
+    for name in ["_x", "_", "x_1"] {
+        assert!(
+            LogicalTypeIdentity::new(name, TypeKind::Enum).is_ok(),
+            "{name}"
+        );
+    }
+    for name in ["1x", "$x"] {
+        let refused = LogicalTypeIdentity::new(name, TypeKind::Enum).expect_err(name);
+        assert_eq!(
+            refused.message,
+            "logical type name must match [A-Za-z_][A-Za-z0-9_]*"
+        );
+    }
 }

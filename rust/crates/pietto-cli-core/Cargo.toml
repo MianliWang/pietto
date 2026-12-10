@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/main.rs); any [[test]] below it stays its own binary.
+autotests = false
 
 [lints]
 workspace = true
@@ -32,5 +34,26 @@ pietto-toml = { path = "../pietto-toml" }
 pietto-diag = { path = "../pietto-diag" }
 pyvalue = { path = "../pyvalue" }
 
+[dev-dependencies]
+pietto-project = { path = "../pietto-project", features = ["forge-counters"] }
+# The completed builder's call counter (lane l5fp-pcore1's CLI forge rows).
+pietto-project-core = { path = "../pietto-project-core", features = ["forge-counters"] }
+regex = "=1.13.1"
+serde_json = "=1.0.154"
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "termios", "std"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# portable_paths and windows_paths are named by CI; depth sets the process's working directory.
+[[test]]
+name = "portable_paths"
+
+[[test]]
+name = "windows_paths"
+
+[[test]]
+name = "depth"

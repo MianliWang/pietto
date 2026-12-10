@@ -31,6 +31,9 @@ pietto-argparse = { path = "../pietto-argparse" }
 # and cli.py's project entries (project.check.check, .fmt, .relation-columns, project.emit.explain).
 pietto-cli-core = { path = "../pietto-cli-core" }
 pyvalue = { path = "../pyvalue" }
+# pietto.parser_api.parse_source and its diagnostics (R-L5-2).
+pietto-syntax = { path = "../pietto-syntax" }
+pietto-diag = { path = "../pietto-diag" }
 # Route key api.lsp (`pietto lsp`): the editor session.
 pietto-lsp = { path = "../pietto-lsp" }
 # Route key project.emit.bundle: pietto.execution compile_query, export_bundle, load_bundle.

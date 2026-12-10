@@ -666,6 +666,8 @@ pub fn allocate_uses(
     occurrences: &[(Original, Option<&str>)],
     limit: i64,
 ) -> Result<Vec<Arc<NativeUse>>, Raised> {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit("project_sql_emission_parameters.allocate_uses");
     use ProjectSQLExpression as E;
     let carriers = PHYSICAL.iter().find(|(name, _)| *name == family);
     if carriers.is_none() || limit < 0 || occurrences.len() as i64 > limit {
@@ -831,6 +833,8 @@ pub fn build_value(
     family: &str,
     uses: &mut Uses,
 ) -> Result<SQLNullOrSQLAnchorOrSQLUnary, Raised> {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit("project_sql_emission_parameters.build_value");
     let (signs, original) =
         original_chain(ast, plan, reference).ok_or_else(|| Raised::new("AssertionError", ""))?;
     let Original::Expression(expression) = &original else {
@@ -978,6 +982,8 @@ pub fn result_value(ast: &Ast, value: &SQLNullOrSQLAnchorOrSQLUnary) -> Result<P
 /// py: `_project/project_sql_emission_parameters.py:390`
 /// The token of a typed NULL or a literal leaf.
 pub fn literal_token(ast: &Ast, leaf: &ValueNode, family: &str) -> String {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit("project_sql_emission_parameters.literal_token");
     match leaf {
         ValueNode::SQLNull(_) => "NULL".to_owned(),
         ValueNode::SQLLiteral(leaf) => {
@@ -1028,6 +1034,8 @@ pub fn scalar_token(tag: &str, value: &PyValue, family: &str) -> String {
 /// # Errors
 /// `KeyError` for an unknown carrier, `ValueError` for a Decimal carrier without storage.
 pub fn anchor_suffix(physical: &str, storage: Option<(i64, i64)>) -> Result<String, Raised> {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit("project_sql_emission_parameters.anchor_suffix");
     let find = |table: &[(&str, &'static str)]| {
         table
             .iter()

@@ -3,10 +3,12 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use pietto_ast::ast_nodes::{Ast, FieldValue, NodeId, Span};
 use pietto_ast::codec::decode_document;
+
+#[path = "../../../pietto-ast/tests/vectors/mod.rs"]
+pub mod vectors;
 
 pub fn span(span: &Span) -> String {
     format!(
@@ -38,12 +40,14 @@ pub fn walk(ast: &Ast, root: NodeId) -> Vec<NodeId> {
     found
 }
 
-/// Compare `facts(ast, root)` with the oracle's lines for every source the fact file lists.
-pub fn check_corpus(facts_var: &str, facts: impl Fn(&mut Ast, NodeId) -> Vec<String>) {
-    let dumps = std::env::var_os("PIETTO_AST_DUMPS").expect("PIETTO_AST_DUMPS");
-    let dumps = Path::new(&dumps);
-    let oracle =
-        std::fs::read_to_string(std::env::var_os(facts_var).expect(facts_var)).expect("facts");
+/// Compare `facts(ast, root)` with the oracle's lines for every source the fact file lists
+/// (`facts_var`, else the in-tree recording `vector`).
+pub fn check_corpus(
+    facts_var: &str,
+    vector: &str,
+    facts: impl Fn(&mut Ast, NodeId) -> Vec<String>,
+) {
+    let oracle = vectors::oracle_text(facts_var, vector);
     let mut expected: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut current = "";
     for line in oracle.lines() {
@@ -59,9 +63,7 @@ pub fn check_corpus(facts_var: &str, facts: impl Fn(&mut Ast, NodeId) -> Vec<Str
     }
     let (mut lines, mut failures) = (0, Vec::new());
     for (dump, want) in &expected {
-        let (mut ast, root) =
-            decode_document(&std::fs::read_to_string(dumps.join(dump)).expect("dump"))
-                .expect("decode");
+        let (mut ast, root) = decode_document(&vectors::ast_dump(dump)).expect("decode");
         let mut got = facts(&mut ast, root.expect("an AST"));
         got.sort();
         lines += want.len();

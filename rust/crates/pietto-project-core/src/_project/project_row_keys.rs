@@ -951,9 +951,204 @@ pub struct ProjectRowKeySet {
 }
 py_eq!(ProjectRowKeySet; shape_diagnostics, declarations, subjects, candidate_keys);
 impl ProjectRowKeySet {
-    // py: line 699. `build_project_row_keys` is the only constructor; Python's re-derivation of
-    // the complete declaration, application and frontier collections from the same semantic
-    // result (a defect when it differs, blueprint 2.5) is not repeated.
+    /// py: line 699 (the `ValueError` checks; the exact-type `TypeError`s are the Rust field
+    /// types). `build_project_row_keys` runs it, as Python's dataclass does.
+    pub fn __post_init__(&self, ast: &Ast) {
+        use ProjectRowUniquenessSubject as Subject;
+        if self.semantic_result.compilation_mode != ProjectCompilationMode::ExplicitModules {
+            panic!("TypeError: Project row keys require explicit-module semantics.");
+        }
+        if self.declarations.iter().any(|declaration| {
+            (declaration.diagnostics.iter()).any(|diagnostic| {
+                !(self.shape_diagnostics.iter()).any(|root| Arc::ptr_eq(diagnostic, root))
+            })
+        }) {
+            panic!("ValueError: UNIQUE declarations require exact checker diagnostics.");
+        }
+        let semantic = &self.semantic_result;
+        let (Some(semantic_facts), Some(attribution), Some(resolutions), Some(catalogs)) = (
+            &semantic.module_semantic_facts,
+            &semantic.module_attribution_facts,
+            &semantic.module_type_source_resolutions,
+            &semantic.module_catalogs,
+        ) else {
+            panic!("ValueError: Project row keys require exact existing sidecars.");
+        };
+        let declaration_by_identity: HashMap<_, _> = (self.declarations.iter())
+            .map(|declaration| (&declaration.identity, declaration))
+            .collect();
+        if declaration_by_identity.len() != self.declarations.len() {
+            panic!("ValueError: UNIQUE declaration identities must remain distinct.");
+        }
+        let mut expected_declarations = Vec::new();
+        for occurrence in catalogs.catalogs.iter().flat_map(|c| &c.occurrences) {
+            if let OccDef::Definition(Definition::ShapeDef(shape)) = occurrence.definition {
+                for (position, item) in ast.get(shape).items.iter().enumerate() {
+                    if let ShapeItem::UniqueDef(unique) = *item {
+                        expected_declarations.push((occurrence, position as i64, unique));
+                    }
+                }
+            }
+        }
+        if self.declarations.len() != expected_declarations.len()
+            || self.declarations.iter().zip(&expected_declarations).any(
+                |(declaration, (occurrence, position, unique))| {
+                    !Arc::ptr_eq(&declaration.shape_occurrence, occurrence)
+                        || declaration.identity.shape_item_position != *position
+                        || declaration.unique != *unique
+                },
+            )
+        {
+            panic!("ValueError: UNIQUE declarations must retain complete catalog order.");
+        }
+        let source_occurrences: Vec<_> = (catalogs.catalogs.iter())
+            .flat_map(|catalog| &catalog.occurrences)
+            .filter(|occurrence| match occurrence.definition {
+                OccDef::Definition(Definition::SourceDef(definition)) => {
+                    ast.get(definition).shape_name.is_some()
+                }
+                _ => false,
+            })
+            .collect();
+        let resolution_bucket = |source: &Arc<ProjectDeclarationOccurrence>| {
+            let OccDef::Definition(Definition::SourceDef(definition)) = source.definition else {
+                panic!("AssertionError");
+            };
+            let environment_bucket = resolutions.find_module_path(&source.identity.module_path);
+            if environment_bucket.len() != 1 {
+                return Vec::new();
+            }
+            environment_bucket[0].find_source(ast, definition)
+        };
+        let mut expected_subject_keys = Vec::new();
+        for source in &source_occurrences {
+            let bucket = resolution_bucket(source);
+            if bucket.len() != 1 {
+                expected_subject_keys.push((*source, None));
+                continue;
+            }
+            let target = &bucket[0].target_symbol.target_occurrence;
+            expected_subject_keys.extend(
+                (self.declarations.iter())
+                    .filter(|declaration| Arc::ptr_eq(&declaration.shape_occurrence, target))
+                    .map(|declaration| (*source, Some(&declaration.identity))),
+            );
+        }
+        if self.subjects.len() != expected_subject_keys.len()
+            || self.subjects.iter().zip(&expected_subject_keys).any(
+                |(subject, (expected_source, expected_declaration))| {
+                    !Arc::ptr_eq(&_subject_source(subject), expected_source)
+                        || subject.identity().map(|identity| &identity.declaration)
+                            != *expected_declaration
+                },
+            )
+        {
+            panic!("ValueError: Row uniqueness subjects must retain every application.");
+        }
+        let mut concrete_identities = HashSet::new();
+        for subject in &self.subjects {
+            let source = _subject_source(subject);
+            if !(source_occurrences.iter()).any(|occurrence| Arc::ptr_eq(&source, occurrence)) {
+                panic!("ValueError: Row uniqueness subject requires exact source roots.");
+            }
+            let subject = match subject {
+                Subject::ProjectNonConcreteRowUniquenessSubject(subject) => {
+                    if let Some(declaration) = &subject.declaration
+                        && !(declaration_by_identity.get(&declaration.identity))
+                            .is_some_and(|retained| Arc::ptr_eq(retained, declaration))
+                    {
+                        panic!(
+                            "ValueError: Failed application requires retained UNIQUE authority."
+                        );
+                    }
+                    if subject.resolution_issues.iter().any(|issue| {
+                        !(resolutions.issues.iter()).any(|root| Arc::ptr_eq(issue, root))
+                    }) {
+                        panic!(
+                            "ValueError: Failed application requires exact resolution issue roots."
+                        );
+                    }
+                    if subject.declaration.is_none() {
+                        let expected = _source_resolution_issues(ast, &source, resolutions);
+                        if subject.resolution_issues.len() != expected.len()
+                            || (subject.resolution_issues.iter().zip(&expected))
+                                .any(|(actual, expected)| !Arc::ptr_eq(actual, expected))
+                        {
+                            panic!(
+                                "ValueError: Unresolved source requires complete exact issue roots."
+                            );
+                        }
+                    }
+                    if let Some(resolution) = &subject.source_shape_resolution {
+                        let bucket = resolution_bucket(&source);
+                        if bucket.len() != 1 || !Arc::ptr_eq(resolution, &bucket[0]) {
+                            panic!(
+                                "ValueError: Failed application requires exact Shape resolution roots."
+                            );
+                        }
+                    }
+                    if let Some(facts) = &subject.source_semantic {
+                        let bucket = semantic_facts.find_owner(&source);
+                        if bucket.len() != 1 || !Arc::ptr_eq(facts, &bucket[0]) {
+                            panic!("ValueError: Failed application requires exact semantic roots.");
+                        }
+                    }
+                    continue;
+                }
+                Subject::ProjectRowUniquenessEvidence(evidence) => evidence,
+            };
+            if !(declaration_by_identity.get(&subject.declaration.identity))
+                .is_some_and(|retained| Arc::ptr_eq(retained, &subject.declaration))
+            {
+                panic!("ValueError: Evidence requires a retained UNIQUE declaration.");
+            }
+            if !concrete_identities.insert(&subject.identity) {
+                panic!("ValueError: Evidence applications must remain distinct.");
+            }
+            let target = &subject
+                .source_shape_resolution
+                .target_symbol
+                .target_occurrence;
+            if !matches!(
+                source.definition,
+                OccDef::Definition(Definition::SourceDef(_))
+            ) {
+                panic!("ValueError: Evidence source root must retain a SourceDef.");
+            }
+            let bucket = resolution_bucket(&source);
+            let semantic_bucket = semantic_facts.find_owner(&source);
+            if bucket.len() != 1
+                || !Arc::ptr_eq(&subject.source_shape_resolution, &bucket[0])
+                || !Arc::ptr_eq(target, &subject.declaration.shape_occurrence)
+                || semantic_bucket.len() != 1
+                || !Arc::ptr_eq(&subject.source_semantic, &semantic_bucket[0])
+            {
+                panic!("ValueError: Evidence must retain exact Project root authority.");
+            }
+            for determinant in &subject.determinants {
+                let origins =
+                    attribution.find_source_field_origin(&determinant.source_field_identity());
+                if origins.len() != 1 || !Arc::ptr_eq(&determinant.source_origin, &origins[0]) {
+                    panic!("ValueError: Determinants require exact attribution roots.");
+                }
+            }
+        }
+        let expected = _candidate_frontier(&self.evidence());
+        if self.candidate_keys.len() != expected.len()
+            || self
+                .candidate_keys
+                .iter()
+                .zip(&expected)
+                .any(|(supplied, expected)| {
+                    supplied.identity != expected.identity
+                        || supplied.supports.len() != expected.supports.len()
+                        || (supplied.supports.iter().zip(&expected.supports))
+                            .any(|(actual, expected)| !Arc::ptr_eq(actual, expected))
+                })
+        {
+            panic!("ValueError: Candidate keys must be the complete direct frontier.");
+        }
+    }
 
     /// py: line 940
     pub fn evidence(&self) -> Vec<Arc<ProjectRowUniquenessEvidence>> {
@@ -1549,5 +1744,6 @@ pub fn build_project_row_keys(
         candidate_keys: Vec::new(),
     };
     result.candidate_keys = _candidate_frontier(&result.evidence());
+    result.__post_init__(ast);
     Arc::new(result)
 }

@@ -1,0 +1,1413 @@
+//! `tests/test_execution_api_sqlite_file.py`: the `sqlite_file` route's forged templates, its
+//! request checks before any file opens, the authorizer, and the attempt's limits, checkpoints,
+//! deadline and cancel through Python's replacements (the `forge-hooks` seams of
+//! `execution/_sqlite.rs`: `patched` names, the `SQLiteAttempt._checkpoint` spy, the
+//! `SQLiteAttempt._expired` replacement and the `results.bind_result` spy).
+//!
+//! Python's native cells run on the measured SQLite build only (its `native` fixture). Each
+//! runtime test here installs that build with this host's `COMPILER=` entry ([`measured_build`]),
+//! as pietto-jobs' `forge-seam` waives that one option for its fixtures, so the cells run on any
+//! Linux x86-64 build of the bundled SQLite; elsewhere the route refuses first, as in Python.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use arrow_array::Array;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float64Type, Int64Type};
+use arrow_schema::DataType;
+use pietto_drivers::Value as Sql;
+use pietto_drivers::sqlite::{AuthCall, Config, Connection};
+use pietto_emit::_project::forge_hooks::{Patch, patch};
+use pietto_exec::_project::project_duckdb_result::nbytes;
+use pietto_execution::execution::_access::{ExecutionLimits, PostgresAccess, SQLiteFileInput};
+use pietto_execution::execution::_errors::{AttemptFailed, ExecutionError, RequestRejected};
+use pietto_execution::execution::_handle::{ResultHandle, execute};
+use pietto_execution::execution::_query::{CompiledQuery, Template, compile_query};
+use pietto_execution::execution::_sqlite::{
+    AttemptState, SQLiteAttempt, SQLiteTemplate, execution_facts,
+};
+use pietto_execution::py::{Instance, Value};
+use pietto_project_base::_project::project_compiled_schema::{VERSIONS, Value as CompiledValue};
+use pietto_sql::sql::sqlite::{QUALIFIED_SQLITE_BUILD, SQLiteBuild};
+use pyvalue::PyStr;
+
+const SCHEMA: &str = "CREATE TABLE orders (id INTEGER NOT NULL, amount INTEGER NOT NULL, \
+                      note TEXT, ok INTEGER NOT NULL, price REAL NOT NULL) STRICT";
+const TYPED: &str = "CREATE TABLE orders (id INTEGER NOT NULL, amount INTEGER NOT NULL, \
+                     note TEXT, ok INTEGER NOT NULL, price REAL NOT NULL)";
+const ROWS: &[&str] = &[
+    "(1, 5, 'a', 1, 1.5)",
+    "(2, 7, NULL, 0, 2.5)",
+    "(3, 9, 'b', 1, -1.0)",
+];
+const FILTERED: &str = "query q(low: Int, word: Text | None):
+    from orders
+    where amount > low and note == word
+    select:
+        id
+        note
+        ok
+        price
+";
+const GROUPED: &str = "query result(v: Int, t: Text):
+    from orders
+    where amount > v
+    group by:
+        ok
+    select:
+        ok
+        n = count()
+        d = count_distinct(note)
+        a = avg(amount)
+        s = sum(id)
+        low = min(price)
+    having n > 0 or t == \"x\"
+    order by:
+        ok
+";
+const JOINED: &str = "query joined:
+    from orders
+    let c = customers
+    left join c on orders.id == c.id
+    select:
+        orders.id
+        c.name
+";
+const CUSTOMERS: &str = "CREATE TABLE customers (id INTEGER NOT NULL, name TEXT NOT NULL, \
+                         vip INTEGER, rate REAL NOT NULL) STRICT";
+const COLUMNS: &[(&str, &str, bool)] = &[
+    ("id", "int64", false),
+    ("note", "string", true),
+    ("ok", "bool", false),
+    ("price", "double", false),
+];
+const GROUPED_COLUMNS: &[(&str, &str, bool)] = &[
+    ("ok", "bool", false),
+    ("n", "int64", false),
+    ("d", "int64", false),
+    ("a", "double", true),
+    ("s", "int64", true),
+    ("low", "double", true),
+];
+const JOINED_COLUMNS: &[(&str, &str, bool)] = &[("id", "int64", false), ("name", "string", true)];
+const FIRST: &str = "1|'a'|True|1.5";
+const GROUPS: &[&str] = &["False|1|0|7.0|2|2.5", "True|2|2|7.0|4|-1.0"];
+
+// `_pietto_sql_sqlite`: the project header, the contract's fields and the project's files.
+const HEADER: &str = "shape Order:
+    id: Int
+    amount: Int
+    note: Text | None
+    ok: Bool
+    price: Float
+
+source orders: Order = sqlite.table(\"orders\")
+";
+const CUSTOMER_HEADER: &str = "
+shape Customer:
+    id: Int
+    name: Text
+    vip: Bool | None
+    rate: Float
+    customer_key = unique(id)
+
+source customers: Customer = sqlite.table(\"customers\")
+";
+const FIELDS: &[(&str, &str, bool)] = &[
+    ("id", "Int", false),
+    ("amount", "Int", false),
+    ("note", "Text", true),
+    ("ok", "Bool", false),
+    ("price", "Float", false),
+];
+const CUSTOMER_FIELDS: &[(&str, &str, bool)] = &[
+    ("id", "Int", false),
+    ("name", "Text", false),
+    ("vip", "Bool", true),
+    ("rate", "Float", false),
+];
+
+fn s(text: &str) -> Value {
+    Value::Str(PyStr::from(text))
+}
+
+fn int(n: i64) -> Value {
+    Value::Int(pyvalue::PyInt::from(n))
+}
+
+fn dict(pairs: &[(&str, Value)]) -> Value {
+    Value::Dict(pairs.iter().map(|(k, v)| (s(k), v.clone())).collect())
+}
+
+/// `ARGUMENTS`.
+fn arguments() -> Value {
+    dict(&[("low", int(4)), ("word", s("a"))])
+}
+
+/// The composition root's `supported_compatibility()` (versions and a code identity).
+fn supported() -> &'static [CompiledValue] {
+    static SUPPORTED: OnceLock<Vec<CompiledValue>> = OnceLock::new();
+    SUPPORTED.get_or_init(|| {
+        let mut values: Vec<CompiledValue> =
+            (VERSIONS.iter()).map(|v| CompiledValue::Int(*v)).collect();
+        values.push(CompiledValue::Str("0".repeat(64)));
+        values
+    })
+}
+
+/// A new directory per call (`tmp_path`).
+fn scratch(tag: &str) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "forge-l5fp-exec2-sqlite-{}-{tag}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("scratch");
+    root
+}
+
+/// The measured build with this host's `COMPILER=` entry: a dev build of the bundled SQLite
+/// differs from the release recipe's only there.
+fn measured() -> SQLiteBuild {
+    static OPTIONS: OnceLock<&'static [&'static str]> = OnceLock::new();
+    let options = OPTIONS.get_or_init(|| {
+        let (_, _, host) =
+            pietto_jobs::_project::project_job_workspace::sqlite_build().expect("the SQLite build");
+        let compiler: &'static str = Box::leak(
+            (host.iter())
+                .find(|option| option.starts_with("COMPILER="))
+                .cloned()
+                .unwrap_or_default()
+                .into_boxed_str(),
+        );
+        let options: Vec<&'static str> = (QUALIFIED_SQLITE_BUILD.compile_options.iter())
+            .map(|option| {
+                if option.starts_with("COMPILER=") {
+                    compiler
+                } else {
+                    option
+                }
+            })
+            .collect();
+        Box::leak(options.into_boxed_slice())
+    });
+    SQLiteBuild {
+        compile_options: options,
+        ..QUALIFIED_SQLITE_BUILD
+    }
+}
+
+/// The route's build check reads [`measured`] while the guard lives; the pinned extras are met
+/// (PyArrow installed: the shell's answer, as `sqlite_oracle`).
+fn measured_build() -> Patch {
+    let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|_, _, _| Ok(()));
+    patch(
+        "sqlite.QUALIFIED_SQLITE_BUILD",
+        measured as fn() -> SQLiteBuild,
+    )
+}
+
+/// `source_entry(name, fields)`, with an `int_range` for each named Int field.
+fn entry(name: &str, fields: &[(&str, &str, bool)], ranges: &[(&str, i64, i64)]) -> String {
+    let fields: Vec<String> = (fields.iter().enumerate())
+        .map(|(i, (field, kind, nullable))| {
+            let representation = match *kind {
+                "Int" => {
+                    let (low, high) = (ranges.iter())
+                        .find(|(named, _, _)| named == field)
+                        .map_or((i64::MIN, i64::MAX), |(_, low, high)| (*low, *high));
+                    format!(
+                        r#""storage": {{"kind": "sqlite_integer"}}, "domain": {{"kind": "int_range", "min": "{low}", "max": "{high}"}}"#
+                    )
+                }
+                "Text" => r#""storage": {"kind": "sqlite_text"}, "domain": {"kind": "text", "max_characters": 100, "encoding": "UTF-8", "collation": "BINARY", "padding": "NO PAD"}"#.to_owned(),
+                "Bool" => r#""storage": {"kind": "sqlite_bool01"}, "domain": {"kind": "bool01"}"#.to_owned(),
+                _ => r#""storage": {"kind": "sqlite_real"}, "domain": {"kind": "finite_float", "format": "binary64"}"#.to_owned(),
+            };
+            format!(
+                r#"{{"ordinal": {i}, "name": "{field}", "column": "{field}", "representation": {{{representation}, "nullable": {nullable}}}}}"#
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"selector": {{"module": "main.pietto", "kind": "source", "name": "{name}"}}, "relation": {{"namespace": "main", "name": "{name}"}}, "scan": "relation_rows", "fields": [{}], "premises": [{{"key": "row_domain_matches", "scope": "source", "value": true}}, {{"key": "read_only_object", "scope": "source", "value": true}}]}}"#,
+        fields.join(", ")
+    )
+}
+
+/// `contract(*sources)`.
+fn contract(sources: &[String]) -> String {
+    format!(
+        r#"{{"format": "pietto.emission-contract.v1", "target": {{"family": "sqlite", "release": "3.53.1"}}, "sources": [{}], "environment": [{{"key": "client_encoding", "scope": "statement", "value": "UTF-8"}}, {{"key": "operator_environment", "scope": "statement", "value": "builtin_only"}}, {{"key": "parameter_protocol", "scope": "statement", "value": "sqlite_prepared"}}]}}"#,
+        sources.join(", ")
+    )
+}
+
+fn orders(ranges: &[(&str, i64, i64)]) -> String {
+    entry("orders", FIELDS, ranges)
+}
+
+/// `joined_contract()`.
+fn joined_contract() -> Vec<String> {
+    vec![orders(&[]), entry("customers", CUSTOMER_FIELDS, &[])]
+}
+
+/// `files.write(root, body, document, header)` + `execution.compile_query(...)`.
+fn compiled(root: &Path, body: &str, document: &str, header: &str) -> Arc<CompiledQuery> {
+    std::fs::create_dir_all(root).expect("root");
+    std::fs::write(
+        root.join("pietto.toml"),
+        "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n",
+    )
+    .expect("pietto.toml");
+    std::fs::write(root.join("main.pietto"), format!("{header}\n{body}")).expect("main.pietto");
+    std::fs::write(root.join("contract.json"), document).expect("contract.json");
+    let kind = if body.starts_with("query") {
+        "query"
+    } else {
+        "table"
+    };
+    let head = body.split('(').next().unwrap_or_default();
+    let name = (head.split(':').next().unwrap_or_default())
+        .split_whitespace()
+        .last()
+        .unwrap_or_default();
+    compile_query(
+        &s(root.to_str().expect("UTF-8")),
+        &s("main.pietto"),
+        &s(kind),
+        &s(name),
+        &s("sqlite"),
+        &s("contract.json"),
+        &s("preserve"),
+        supported(),
+    )
+    .unwrap_or_else(|_| panic!("{name} compiles"))
+}
+
+/// `_compiled(root)`: FILTERED over `orders`.
+fn filtered(root: &Path) -> Arc<CompiledQuery> {
+    compiled(root, FILTERED, &contract(&[orders(&[])]), HEADER)
+}
+
+/// `_database(path, rows, schema, *setup)`.
+fn database(path: &Path, rows: &[&str], schema: &str, setup: &[&str]) -> PathBuf {
+    let connection = rusqlite::Connection::open(path).expect("connect");
+    for statement in setup {
+        connection.execute_batch(statement).expect("setup");
+    }
+    connection.execute_batch(schema).expect("schema");
+    if !rows.is_empty() {
+        let sql = format!("INSERT INTO orders VALUES {}", rows.join(", "));
+        connection.execute_batch(&sql).expect("rows");
+    }
+    path.to_path_buf()
+}
+
+/// `_joined_database(path, orders, customers)`.
+fn joined_database(path: &Path, customers: &[&str]) -> PathBuf {
+    database(path, ROWS, SCHEMA, &[]);
+    let connection = rusqlite::Connection::open(path).expect("connect");
+    connection.execute_batch(CUSTOMERS).expect("schema");
+    let sql = format!("INSERT INTO customers VALUES {}", customers.join(", "));
+    connection.execute_batch(&sql).expect("rows");
+    path.to_path_buf()
+}
+
+fn input(path: &Path) -> Value {
+    Value::Object(Instance::SQLiteFileInput(Arc::new(SQLiteFileInput {
+        path: s(path.to_str().expect("UTF-8")),
+    })))
+}
+
+/// `execution.ExecutionLimits(...)` with `edit` applied to the defaults.
+fn limits(edit: impl FnOnce(&mut ExecutionLimits)) -> Value {
+    let mut limits = ExecutionLimits::default();
+    edit(&mut limits);
+    Value::Object(Instance::ExecutionLimits(Arc::new(limits)))
+}
+
+/// One `execution.execute(query, route="sqlite_file", ...)` call.
+struct Call {
+    query: Value,
+    route: Value,
+    access: Value,
+    premise: Value,
+    limits: Value,
+    isolation: Value,
+    values: Value,
+    parameters: Value,
+}
+
+impl Call {
+    /// `good`: the query over `path` with `ARGUMENTS` and the defaults.
+    fn good(query: &Arc<CompiledQuery>, path: &Path) -> Self {
+        Self {
+            query: Value::Object(Instance::CompiledQuery(query.clone())),
+            route: s("sqlite_file"),
+            access: input(path),
+            premise: Value::None,
+            limits: limits(|_| ()),
+            isolation: s("stable"),
+            values: Value::None,
+            parameters: arguments(),
+        }
+    }
+    fn run(&self) -> Result<Arc<ResultHandle>, RequestRejected> {
+        execute(
+            &self.query,
+            &self.route,
+            &self.access,
+            &self.premise,
+            &self.limits,
+            &self.isolation,
+            &self.values,
+            &self.parameters,
+            supported(),
+        )
+    }
+}
+
+/// `_handle(query, path, parameters=..., limits=...)`.
+fn handle(
+    query: &Arc<CompiledQuery>,
+    path: &Path,
+    parameters: Value,
+    limits: Value,
+) -> Arc<ResultHandle> {
+    let call = Call {
+        parameters,
+        limits,
+        ..Call::good(query, path)
+    };
+    call.run().unwrap_or_else(|refused| {
+        panic!(
+            "refused: {} {:?}",
+            refused.failure.code, refused.failure.detail
+        )
+    })
+}
+
+/// `(refused.value.code, refused.value.detail)`.
+#[track_caller]
+fn refusal(result: Result<Arc<ResultHandle>, RequestRejected>) -> (String, String) {
+    let failure = result.expect_err("a RequestRejected").failure;
+    (failure.code, failure.detail.unwrap_or_default())
+}
+
+fn described(error: &ExecutionError) -> String {
+    match error {
+        ExecutionError::AttemptFailed(failed) => {
+            format!("{} {:?}", failed.failure.code, failed.failure.detail)
+        }
+        ExecutionError::HandleMisuse(_) => "HandleMisuse".to_owned(),
+        _ => "another error".to_owned(),
+    }
+}
+
+/// `_failed(handle)`: the AttemptFailed that reading the whole result raises.
+#[track_caller]
+fn failed(handle: &ResultHandle) -> Arc<AttemptFailed> {
+    let run = || -> Result<(), ExecutionError> {
+        handle.__enter__()?;
+        while handle.__next__()?.is_some() {}
+        Ok(())
+    };
+    match run() {
+        Err(ExecutionError::AttemptFailed(failed)) => {
+            handle.__exit__(Some(("AttemptFailed", true)));
+            failed
+        }
+        Err(other) => panic!("not AttemptFailed: {}", described(&other)),
+        Ok(()) => panic!("the attempt completed"),
+    }
+}
+
+/// `(failure.code, failure.detail)`.
+fn coded(failed: &AttemptFailed) -> (String, String) {
+    let failure = &failed.failure;
+    (
+        failure.code.clone(),
+        failure.detail.clone().unwrap_or_default(),
+    )
+}
+
+fn pair(code: &str, detail: &str) -> (String, String) {
+    (code.to_owned(), detail.to_owned())
+}
+
+fn type_text(kind: &DataType) -> &'static str {
+    match kind {
+        DataType::Int64 => "int64",
+        DataType::Utf8 => "string",
+        DataType::Boolean => "bool",
+        DataType::Float64 => "double",
+        other => panic!("type {other:?}"),
+    }
+}
+
+/// A value as Python's `repr` (the judge compares type and repr).
+fn cell(array: &dyn Array, i: usize) -> String {
+    if array.is_null(i) {
+        return "None".to_owned();
+    }
+    match array.data_type() {
+        DataType::Int64 => array.as_primitive::<Int64Type>().value(i).to_string(),
+        DataType::Float64 => format!("{:?}", array.as_primitive::<Float64Type>().value(i)),
+        DataType::Boolean => if array.as_boolean().value(i) {
+            "True"
+        } else {
+            "False"
+        }
+        .to_owned(),
+        DataType::Utf8 => format!("'{}'", array.as_string::<i32>().value(i)),
+        other => panic!("type {other:?}"),
+    }
+}
+
+/// The batches' rows, each `|`-joined.
+fn rows_of(batch: &arrow_array::RecordBatch) -> Vec<String> {
+    (0..batch.num_rows())
+        .map(|i| {
+            (batch.columns().iter())
+                .map(|column| cell(column.as_ref(), i))
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+/// `_judged(handle, rows, columns, ordered=...)`: the whole result's columns (name, Arrow type,
+/// nullable) and rows.
+#[track_caller]
+fn judged(handle: &ResultHandle, rows: &[&str], columns: &[(&str, &str, bool)], ordered: bool) {
+    let schema = handle.__arrow_c_schema__().expect("the schema");
+    handle
+        .__enter__()
+        .unwrap_or_else(|error| panic!("open: {}", described(&error)));
+    let mut got = Vec::new();
+    while let Some(batch) =
+        (handle.__next__()).unwrap_or_else(|error| panic!("a batch: {}", described(&error)))
+    {
+        got.extend(rows_of(&batch.__arrow_c_array__().expect("a batch")));
+    }
+    assert!(!handle.__exit__(None));
+    let got_columns: Vec<(String, String, bool)> = (schema.fields().iter())
+        .map(|f| {
+            (
+                f.name().clone(),
+                type_text(f.data_type()).to_owned(),
+                f.is_nullable(),
+            )
+        })
+        .collect();
+    let want_columns: Vec<(String, String, bool)> = (columns.iter())
+        .map(|(name, kind, nullable)| ((*name).to_owned(), (*kind).to_owned(), *nullable))
+        .collect();
+    assert_eq!(got_columns, want_columns);
+    let mut want: Vec<String> = rows.iter().map(|row| (*row).to_owned()).collect();
+    if !ordered {
+        got.sort();
+        want.sort();
+    }
+    assert_eq!(got, want);
+}
+
+/// `sorted(p.name for p in directory.iterdir())`.
+fn listed(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .expect("listing")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .into_string()
+                .expect("UTF-8")
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+fn size(path: &Path) -> i64 {
+    i64::try_from(std::fs::metadata(path).expect("stat").len()).expect("size")
+}
+
+/// A source's unique keys: field positions and whether NULLs are distinct.
+type Keys = Vec<(Vec<i64>, bool)>;
+
+/// An edit of the default limits.
+type LimitsEdit = Box<dyn Fn(&mut ExecutionLimits)>;
+
+fn locked(state: &Mutex<AttemptState>) -> std::sync::MutexGuard<'_, AttemptState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+thread_local! {
+    /// The value the `patched` limit hooks below answer.
+    static LIMIT: Cell<i64> = const { Cell::new(0) };
+    /// The handle a replacement cancels (`handle.cancel()` from inside the attempt).
+    static HANDLE: RefCell<Option<Arc<ResultHandle>>> = const { RefCell::new(None) };
+    /// test_a_stop_between_fetches_still_rolls_back: (source stage, CANCELLED, seen).
+    static STOP: RefCell<(bool, bool, Vec<bool>)> = const { RefCell::new((false, false, Vec::new())) };
+    /// test_a_writer_during_the_attempt_changes_nothing_it_reads: (path, writes).
+    static WRITER: RefCell<(PathBuf, Vec<String>)> = const { RefCell::new((PathBuf::new(), Vec::new())) };
+    /// test_a_joined_read_stops_after_the_batch_that_crosses_the_limits: `read`.
+    static READ: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+fn limit() -> i64 {
+    LIMIT.with(Cell::get)
+}
+
+fn one() -> i64 {
+    1
+}
+
+fn aarch64() -> &'static str {
+    "aarch64"
+}
+
+fn cancel_handle() {
+    HANDLE.with(|handle| {
+        if let Some(handle) = &*handle.borrow() {
+            handle.cancel();
+        }
+    });
+}
+
+/// tests/test_execution_api_sqlite_file.py::test_a_forged_template_or_another_code_identity_is_refused
+///
+/// `SQLiteTemplate(None, ())` (BINDING_ARTIFACT in Python) is type-enforced:
+/// `SQLiteTemplate::emission` is an `Arc<SQLiteArtifact>`.
+#[test]
+fn test_a_forged_template_or_another_code_identity_is_refused() {
+    let _build = measured_build();
+    let query = filtered(&scratch("forged").join("p"));
+    let Template::SQLite(template) = &query._template else {
+        panic!("a SQLite template")
+    };
+    let forged = CompiledQuery {
+        _template: Template::SQLite(Arc::new(SQLiteTemplate {
+            emission: template.emission.clone(),
+            compatibility: vec![CompiledValue::Str("other".to_owned())],
+        })),
+        _origin: query._origin.clone(),
+        _emission: query._emission.clone(),
+        _main_emits: query._main_emits,
+        _module: query._module.clone(),
+        _kind: query._kind.clone(),
+        _name: query._name.clone(),
+        _dialect: query._dialect.clone(),
+        _release: query._release.clone(),
+        _literal_policy: query._literal_policy.clone(),
+        _slots: query._slots.clone(),
+        _parameters: query._parameters.clone(),
+    };
+    let x = Path::new("x.db");
+    assert!(Call::good(&query, x).run().is_ok(), "the genuine template");
+    assert_eq!(
+        refusal(Call::good(&Arc::new(forged), x).run()),
+        pair("PIE-R1005", "COMPILED_COMPATIBILITY")
+    );
+}
+
+/// tests/test_execution_api_sqlite_file.py::test_compile_query_compiles_a_join
+#[test]
+fn test_compile_query_compiles_a_join() {
+    let tmp = scratch("join");
+    // A third source that the query does not read leaves its contract entry.
+    let header =
+        format!("{HEADER}{CUSTOMER_HEADER}\nsource spare: Order = sqlite.table(\"spare\")\n");
+    let mut sources = joined_contract();
+    sources.push(entry("spare", FIELDS, &[]));
+    let query = compiled(&tmp.join("p"), JOINED, &contract(&sources), &header);
+    assert_eq!(query._dialect, "sqlite");
+    assert!(query._parameters.is_empty() && query._slots.is_empty());
+    let emission = query._emission.as_deref().expect("an emission");
+    let sql: &[u8] = b"\"sql\":\"SELECT `s0`.`id` AS `id`, `s1`.`name` AS `name` FROM";
+    assert!(emission.windows(sql.len()).any(|window| window == sql));
+    let facts = execution_facts(&query._template).unwrap_or_else(|_| panic!("facts"));
+    let sources: Vec<(&str, Keys)> = (facts.sources.iter())
+        .map(|source| (source.name.as_str(), source.keys.clone()))
+        .collect();
+    assert_eq!(
+        sources,
+        [("orders", vec![]), ("customers", vec![(vec![0], true)])]
+    );
+    assert_eq!((facts.joined, facts.aggregated), (true, false));
+    // Defence 9 refuses a JOIN as any query, before any file (Windows CI).
+    let missing = tmp.join("absent.db");
+    let _build = measured_build();
+    let empty = || Call {
+        parameters: dict(&[]),
+        ..Call::good(&query, &missing)
+    };
+    assert!(
+        empty().run().is_ok(),
+        "the measured build admits the request"
+    );
+    {
+        let _machine = patch("_sqlite.platform.machine", aarch64 as fn() -> &'static str);
+        assert_eq!(refusal(empty().run()), pair("PIE-R2002", "SQLITE_BUILD"));
+    }
+    assert!(!missing.exists());
+    // The authorizer allows each source's contract columns, and nothing else.
+    let limits = ExecutionLimits::default()
+        .verified()
+        .unwrap_or_else(|_| panic!("limits"));
+    let attempt = SQLiteAttempt::new(facts.clone(), PyStr::from("x.db"), vec![], limits);
+    let (read, pragma) = (rusqlite::ffi::SQLITE_READ, rusqlite::ffi::SQLITE_PRAGMA);
+    let call = |action, arg1, arg2, database| AuthCall {
+        action,
+        arg1: Some(arg1),
+        arg2,
+        database,
+        inner: None,
+    };
+    let allowed = [
+        call(read, "orders", Some("note"), Some("main")),
+        call(read, "customers", Some("rate"), Some("main")),
+        call(read, "customers", Some(""), Some("main")),
+        call(pragma, "table_list", Some("customers"), None),
+        call(pragma, "integrity_check", Some("orders"), None),
+    ];
+    let denied = [
+        call(read, "customers", Some("note"), Some("main")),
+        call(read, "orders", Some("rate"), Some("main")),
+        call(read, "spare", Some("id"), Some("main")),
+        call(pragma, "table_list", Some("spare"), None),
+    ];
+    for c in &allowed {
+        assert!(
+            SQLiteAttempt::_authorize(&attempt.state, &facts, c),
+            "{c:?}"
+        );
+    }
+    for c in &denied {
+        assert!(
+            !SQLiteAttempt::_authorize(&attempt.state, &facts, c),
+            "{c:?}"
+        );
+    }
+}
+
+/// tests/test_execution_api_sqlite_file.py::test_request_checks_refuse_in_order_before_any_file_opens
+#[test]
+fn test_request_checks_refuse_in_order_before_any_file_opens() {
+    let tmp = scratch("checks");
+    let query = filtered(&tmp.join("q"));
+    let missing = tmp.join("absent.db");
+    let pg = Value::Object(Instance::PostgresAccess(Arc::new(PostgresAccess {
+        host: s("127.0.0.1"),
+        port: int(5432),
+        database: s("d"),
+        user: s("u"),
+        password: s("p"),
+        sslmode: s("require"),
+        ca_file: Value::None,
+    })));
+    let file = |path: Value| {
+        Value::Object(Instance::SQLiteFileInput(Arc::new(SQLiteFileInput {
+            path,
+        })))
+    };
+    let other = |type_name: &str, repr: &str| Value::Other {
+        type_name: type_name.to_owned(),
+        repr: repr.to_owned(),
+    };
+    type Change = Box<dyn Fn(&mut Call)>;
+    let cases: Vec<(Change, (&str, &str))> = vec![
+        (
+            Box::new(|c| c.route = Value::None),
+            ("PIE-R1001", "PUBLIC_ROUTE_REQUIRED"),
+        ),
+        (
+            Box::new({
+                let pg = pg.clone();
+                move |c| {
+                    c.route = s("postgres_rows");
+                    c.access = pg.clone();
+                }
+            }),
+            ("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"),
+        ),
+        (
+            Box::new(|c| c.route = s("duckdb_arrow")),
+            ("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"),
+        ),
+        (
+            Box::new(|c| c.access = Value::None),
+            ("PIE-R1001", "PUBLIC_ACCESS_REQUIRED"),
+        ),
+        (
+            Box::new({
+                let pg = pg.clone();
+                move |c| c.access = pg.clone()
+            }),
+            ("PIE-R1002", "PUBLIC_ACCESS_TYPE"),
+        ),
+        (
+            Box::new({
+                let text = s(missing.to_str().expect("UTF-8"));
+                move |c| c.access = text.clone()
+            }),
+            ("PIE-R1002", "PUBLIC_ACCESS_TYPE"),
+        ),
+        (
+            Box::new(|c| c.premise = Value::Tuple(vec![])),
+            ("PIE-R1002", "PUBLIC_PREMISE_TYPE"),
+        ),
+        (
+            Box::new(|c| c.limits = Value::None),
+            ("PIE-R1001", "PUBLIC_LIMITS_REQUIRED"),
+        ),
+        (
+            Box::new(|c| c.isolation = Value::None),
+            ("PIE-R1001", "PUBLIC_ISOLATION_REQUIRED"),
+        ),
+        (
+            Box::new(move |c| c.values = other("list", "[1]")),
+            ("PIE-R1002", "PUBLIC_VALUES_TYPE"),
+        ),
+        (
+            Box::new(|c| c.parameters = Value::Dict(vec![(int(1), int(2))])),
+            ("PIE-R1002", "PUBLIC_PARAMETERS_TYPE"),
+        ),
+        (
+            Box::new(|c| c.values = Value::Tuple(vec![int(1)])),
+            ("PIE-R1006", "BINDING_SLOTS"),
+        ),
+        (
+            Box::new(|c| c.parameters = dict(&[("low", int(4))])),
+            ("PIE-R1006", "BINDING_PARAMETERS"),
+        ),
+        (
+            Box::new(|c| c.parameters = dict(&[("low", Value::Bool(true)), ("word", s("a"))])),
+            ("PIE-R1006", "BINDING_PARAMETER:0:Int"),
+        ),
+        (
+            Box::new(|c| c.parameters = dict(&[("low", int(4)), ("word", s("a\0"))])),
+            ("PIE-R1006", "BINDING_PARAMETER:1:Text"),
+        ),
+        (
+            Box::new(move |c| c.access = file(Value::Bytes(b"x.db".to_vec()))),
+            ("PIE-R1002", "EXECUTION_ACCESS"),
+        ),
+        (
+            Box::new(move |c| c.access = file(s(""))),
+            ("PIE-R1002", "EXECUTION_ACCESS"),
+        ),
+        (
+            Box::new(move |c| c.access = file(s("a\0.db"))),
+            ("PIE-R1002", "EXECUTION_ACCESS"),
+        ),
+        (
+            Box::new(move |c| c.access = file(int(7))),
+            ("PIE-R1002", "EXECUTION_ACCESS"),
+        ),
+        (
+            Box::new(|c| c.isolation = s("serializable")),
+            ("PIE-R1002", "EXECUTION_ISOLATION"),
+        ),
+        (
+            Box::new(|c| c.limits = limits(|l| l.seconds = int(0))),
+            ("PIE-R1002", "EXECUTION_LIMITS"),
+        ),
+    ];
+    let _build = measured_build();
+    assert!(
+        Call::good(&query, &missing).run().is_ok(),
+        "the good request"
+    );
+    for (change, (code, detail)) in &cases {
+        let mut call = Call::good(&query, &missing);
+        change(&mut call);
+        assert_eq!(refusal(call.run()), pair(code, detail));
+    }
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/postgres-project"
+    );
+    let example = tmp.join("example");
+    std::fs::create_dir_all(&example).expect("example");
+    for name in ["pietto.toml", "main.pietto", "contract.json"] {
+        std::fs::copy(format!("{fixture}/{name}"), example.join(name)).expect("copy");
+    }
+    let postgres = compile_query(
+        &s(example.to_str().expect("UTF-8")),
+        &s("main.pietto"),
+        &s("table"),
+        &s("active_items"),
+        &s("postgres"),
+        &s("contract.json"),
+        &s("preserve"),
+        supported(),
+    )
+    .unwrap_or_else(|_| panic!("the example compiles"));
+    assert_eq!(
+        refusal(Call::good(&postgres, &missing).run()),
+        pair("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE")
+    );
+    // Defence 9: another platform or build is refused last, before any file.
+    {
+        let _machine = patch("_sqlite.platform.machine", aarch64 as fn() -> &'static str);
+        assert_eq!(
+            refusal(Call::good(&query, &missing).run()),
+            pair("PIE-R2002", "SQLITE_BUILD")
+        );
+    }
+    fn forged() -> SQLiteBuild {
+        SQLiteBuild {
+            release: "3.53.2",
+            ..measured()
+        }
+    }
+    let _forged = patch(
+        "sqlite.QUALIFIED_SQLITE_BUILD",
+        forged as fn() -> SQLiteBuild,
+    );
+    assert_eq!(
+        refusal(Call::good(&query, &missing).run()),
+        pair("PIE-R2002", "SQLITE_BUILD")
+    );
+    assert!(!listed(&tmp).iter().any(|name| name.starts_with("absent")));
+}
+
+/// tests/test_execution_api_sqlite_file.py::test_the_aggregates_run_in_one_snapshot_of_a_wal_file
+///
+/// Natively the writer's own descriptor makes the route refuse the file (`_held_elsewhere`,
+/// RD-R-W9-35), where Python's test returns; the size check runs before that admission, so the
+/// patched `MAX_FILE_BYTES` shows that the size counts the -wal file, and the rest runs once the
+/// writer closed.
+#[test]
+fn test_the_aggregates_run_in_one_snapshot_of_a_wal_file() {
+    let _build = measured_build();
+    let tmp = scratch("wal");
+    let document = contract(&[orders(&[("id", 0, i64::MAX)])]);
+    let query = compiled(&tmp.join("p"), GROUPED, &document, HEADER);
+    let path = tmp.join("orders.db");
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    let arguments = || dict(&[("v", int(4)), ("t", s("x"))]);
+    let run = || handle(&query, &path, arguments(), limits(|_| ()));
+    {
+        let writer = rusqlite::Connection::open(&path).expect("connect");
+        writer
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0")
+            .expect("WAL");
+        writer.execute_batch(SCHEMA).expect("schema");
+        let sql = format!("INSERT INTO orders VALUES {}", ROWS.join(", "));
+        writer
+            .execute_batch(&format!("BEGIN; {sql}; COMMIT"))
+            .expect("rows");
+        let (main, logged) = (size(&path), size(&wal));
+        assert!(logged > main);
+        assert_eq!(
+            coded(&failed(&run())),
+            pair("PIE-R2004", "SQLITE_FILE_IN_PROCESS")
+        );
+        LIMIT.set(main + logged - 1);
+        let _limit = patch("_sqlite.MAX_FILE_BYTES", limit as fn() -> i64);
+        assert_eq!(
+            coded(&failed(&run())),
+            pair("PIE-R3004", "SQLITE_FILE_LIMIT")
+        );
+        LIMIT.set(main + logged);
+        assert_eq!(
+            coded(&failed(&run())),
+            pair("PIE-R2004", "SQLITE_FILE_IN_PROCESS")
+        );
+    }
+    // The last writer checkpointed and removed its -wal and -shm files; a read-only reader of a
+    // WAL file creates them again and leaves them.
+    assert_eq!(listed(&tmp), ["orders.db", "p"]);
+    judged(&run(), GROUPS, GROUPED_COLUMNS, true);
+    assert_eq!(
+        listed(&tmp),
+        ["orders.db", "orders.db-shm", "orders.db-wal", "p"]
+    );
+}
+
+fn stop_checkpoint(attempt: &SQLiteAttempt) {
+    let (open, checking) = {
+        let s = locked(&attempt.state);
+        (s.session_id.is_some(), s.checking)
+    };
+    if !open {
+        return;
+    }
+    let (fire, cancelled) = STOP.with(|stop| {
+        let mut stop = stop.borrow_mut();
+        stop.2.push(checking);
+        // The first check of the source runs before its text scan.
+        let fire = if stop.0 {
+            stop.2.iter().filter(|seen| **seen).count() == 2
+        } else {
+            !checking
+        };
+        (fire, stop.1)
+    });
+    if fire {
+        if cancelled {
+            // As if from another thread during the last fetch.
+            cancel_handle();
+        } else {
+            locked(&attempt.state).deadline_expired = true;
+        }
+    }
+}
+
+/// tests/test_execution_api_sqlite_file.py::test_a_stop_between_fetches_still_rolls_back
+#[test]
+fn test_a_stop_between_fetches_still_rolls_back() {
+    let _build = measured_build();
+    for stage in ["source", "query"] {
+        for end in ["DEADLINE", "CANCELLED"] {
+            let tmp = scratch("stop");
+            let mut rows = ROWS.to_vec();
+            rows.extend(["(4, 9, 'a', 0, 0.0)", "(5, 9, 'a', 1, 0.25)"]);
+            let path = database(&tmp.join("orders.db"), &rows, SCHEMA, &[]);
+            let query = filtered(&tmp.join("p"));
+            let parameters = dict(&[("low", int(0)), ("word", s("a"))]);
+            let handle = handle(&query, &path, parameters, limits(|_| ()));
+            HANDLE.with(|h| *h.borrow_mut() = Some(handle.clone()));
+            STOP.with(|stop| *stop.borrow_mut() = (stage == "source", end == "CANCELLED", vec![]));
+            let _fetch = patch("_sqlite.FETCH_ROWS", one as fn() -> i64);
+            let _spy = patch(
+                "SQLiteAttempt._checkpoint",
+                stop_checkpoint as fn(&SQLiteAttempt),
+            );
+            let failure = failed(&handle);
+            let want = if end == "DEADLINE" {
+                "PIE-R3001"
+            } else {
+                "PIE-R3009"
+            };
+            assert_eq!(failure.failure.code, want, "{stage} {end}");
+            let outcome = handle.outcome();
+            assert_eq!(
+                (
+                    outcome.end.as_str(),
+                    outcome.transaction.as_str(),
+                    outcome.cleanup.as_str()
+                ),
+                (end, "ROLLBACK_ACK", "CLOSED"),
+                "{stage} {end}"
+            );
+            assert!(outcome.cleanup_failures.is_empty() && outcome.cancel_sent);
+            let last = STOP.with(|stop| stop.borrow().2.last().copied());
+            assert_eq!(last, Some(stage == "source"), "{stage} {end}");
+            HANDLE.with(|h| *h.borrow_mut() = None);
+        }
+    }
+}
+
+fn writer_checkpoint(attempt: &SQLiteAttempt) {
+    if locked(&attempt.state).session_id.is_none() {
+        return;
+    }
+    WRITER.with(|writer| {
+        let mut writer = writer.borrow_mut();
+        if !writer.1.is_empty() {
+            return;
+        }
+        let written = (|| -> rusqlite::Result<()> {
+            let connection = rusqlite::Connection::open(&writer.0)?;
+            connection.busy_timeout(std::time::Duration::ZERO)?;
+            connection.execute_batch("DROP TABLE orders")?;
+            connection.execute_batch(TYPED)?;
+            connection
+                .execute_batch("BEGIN; INSERT INTO orders VALUES (1, 'x', 'a', 2, 'y'); COMMIT")
+        })();
+        let write = match written {
+            Ok(()) => "COMMIT".to_owned(),
+            Err(rusqlite::Error::SqliteFailure(error, _)) => error.extended_code.to_string(),
+            Err(other) => panic!("{other}"),
+        };
+        writer.1.push(write);
+    });
+}
+
+/// tests/test_execution_api_sqlite_file.py::test_a_writer_during_the_attempt_changes_nothing_it_reads
+#[test]
+fn test_a_writer_during_the_attempt_changes_nothing_it_reads() {
+    let _build = measured_build();
+    for mode in ["delete", "wal"] {
+        let tmp = scratch("writer");
+        let path = database(
+            &tmp.join("orders.db"),
+            ROWS,
+            SCHEMA,
+            &[&format!("PRAGMA journal_mode = {mode}")],
+        );
+        let query = filtered(&tmp.join("p"));
+        WRITER.with(|writer| *writer.borrow_mut() = (path.clone(), vec![]));
+        {
+            let _spy = patch(
+                "SQLiteAttempt._checkpoint",
+                writer_checkpoint as fn(&SQLiteAttempt),
+            );
+            judged(
+                &handle(&query, &path, arguments(), limits(|_| ())),
+                &[FIRST],
+                COLUMNS,
+                true,
+            );
+        }
+        let writes = WRITER.with(|writer| writer.borrow().1.clone());
+        let next = handle(&query, &path, arguments(), limits(|_| ()));
+        if mode == "delete" {
+            assert_eq!(writes, ["5"], "SQLITE_BUSY");
+            judged(&next, &[FIRST], COLUMNS, true);
+        } else {
+            assert_eq!(writes, ["COMMIT"]);
+            assert_eq!(
+                coded(&failed(&next)),
+                pair("PIE-R2007", "SQLITE_SOURCE_OBJECT")
+            );
+        }
+    }
+}
+
+/// tests/test_execution_api_sqlite_file.py::test_the_file_and_row_limits_refuse_before_the_statement
+#[test]
+fn test_the_file_and_row_limits_refuse_before_the_statement() {
+    let _build = measured_build();
+    for (name, detail) in [
+        ("_sqlite.MAX_SOURCE_ROWS", "SQLITE_SOURCE_LIMIT"),
+        ("_sqlite.MAX_FILE_BYTES", "SQLITE_FILE_LIMIT"),
+    ] {
+        let tmp = scratch("limits");
+        let path = database(&tmp.join("orders.db"), ROWS, SCHEMA, &[]);
+        let query = filtered(&tmp.join("p"));
+        let bound = if name.ends_with("ROWS") {
+            ROWS.len() as i64 - 1
+        } else {
+            size(&path) - 1
+        };
+        let _limit = patch(name, limit as fn() -> i64);
+        LIMIT.set(bound);
+        let run = || handle(&query, &path, arguments(), limits(|_| ()));
+        assert_eq!(coded(&failed(&run())), pair("PIE-R3004", detail));
+        LIMIT.set(bound + 1);
+        judged(&run(), &[FIRST], COLUMNS, true);
+    }
+}
+
+fn counted(rows: usize) {
+    READ.with(|read| read.borrow_mut().push(rows));
+}
+
+/// tests/test_execution_api_sqlite_file.py::test_a_joined_read_stops_after_the_batch_that_crosses_the_limits
+#[test]
+fn test_a_joined_read_stops_after_the_batch_that_crosses_the_limits() {
+    let _build = measured_build();
+    let tmp = scratch("joined");
+    // Each order matches every customer of its `ok`: the JOIN fans out.
+    let body = JOINED.replace("orders.id == c.id", "orders.ok == c.vip");
+    let header = format!("{HEADER}{CUSTOMER_HEADER}");
+    let query = compiled(
+        &tmp.join("p"),
+        &body,
+        &contract(&joined_contract()),
+        &header,
+    );
+    let customers = ["(1, 'a', 1, 0.5)", "(2, 'b', 1, 1.0)", "(3, 'c', 0, 1.5)"];
+    let path = joined_database(&tmp.join("joined.db"), &customers);
+    let _spy = patch("results.bind_result", counted as fn(usize));
+    // The read measures each batch as delivery does: two batches' bytes exactly, and the third
+    // crosses.
+    let single = handle(&query, &path, dict(&[]), limits(|l| l.batch_rows = int(1)));
+    single.__enter__().expect("open");
+    let mut charges = Vec::new();
+    while let Some(batch) = single.__next__().expect("a batch") {
+        charges.push(nbytes(&batch.__arrow_c_array__().expect("a batch")) as i64);
+    }
+    assert!(!single.__exit__(None));
+    assert_eq!(charges.len(), 5);
+    let cases: [(i64, LimitsEdit, Vec<usize>); 4] = [
+        (
+            1,
+            Box::new(|l| {
+                l.batch_rows = int(1);
+                l.max_rows = int(2);
+            }),
+            vec![1, 1],
+        ),
+        (
+            2,
+            Box::new(|l| {
+                l.batch_rows = int(2);
+                l.max_bytes = int(1);
+            }),
+            vec![],
+        ),
+        (
+            1,
+            Box::new({
+                let two = charges[0] + charges[1];
+                move |l| {
+                    l.batch_rows = int(1);
+                    l.max_bytes = int(two);
+                }
+            }),
+            vec![1, 1],
+        ),
+        (
+            1,
+            Box::new(|l| {
+                l.batch_rows = int(1);
+                l.batch_bytes = int(1);
+            }),
+            vec![],
+        ),
+    ];
+    for (batch_rows, edit, delivered) in cases {
+        READ.with(|read| read.borrow_mut().clear());
+        let handle = handle(&query, &path, dict(&[]), limits(edit));
+        let mut sizes = Vec::new();
+        let run = (|| -> Result<(), ExecutionError> {
+            handle.__enter__()?;
+            while let Some(batch) = handle.__next__()? {
+                sizes.push(batch.__arrow_c_array__().expect("a batch").num_rows());
+            }
+            Ok(())
+        })();
+        let Err(ExecutionError::AttemptFailed(refused)) = run else {
+            panic!("the limits did not refuse")
+        };
+        handle.__exit__(Some(("AttemptFailed", true)));
+        assert_eq!(refused.failure.code, "PIE-R3004");
+        assert_eq!(sizes, delivered);
+        // The read stopped with the batch that delivery refused.
+        let read = READ.with(|read| read.borrow().clone());
+        assert_eq!(read, vec![batch_rows as usize; delivered.len() + 1]);
+    }
+    judged(
+        &handle(&query, &path, dict(&[]), limits(|_| ())),
+        &["1|'a'", "1|'b'", "2|'c'", "3|'a'", "3|'b'"],
+        JOINED_COLUMNS,
+        false,
+    );
+}
+
+/// `_armed(react)`: the deadline check answers `react` once the session holds its snapshot.
+fn armed_deadline(state: &Arc<Mutex<AttemptState>>) -> bool {
+    locked(state).session_id.is_some()
+}
+
+fn armed_cancel(state: &Arc<Mutex<AttemptState>>) -> bool {
+    let open = locked(state).session_id.is_some();
+    if open {
+        cancel_handle();
+    }
+    false
+}
+
+/// `_armed`'s patches: every SQLite step calls the progress handler, and `react` runs as the
+/// deadline check.
+fn armed(react: fn(&Arc<Mutex<AttemptState>>) -> bool) -> (Patch, Patch) {
+    (
+        patch("_sqlite.PROGRESS_STEPS", one as fn() -> i64),
+        patch("SQLiteAttempt._expired", react),
+    )
+}
+
+/// tests/test_execution_api_sqlite_file.py::test_the_deadline_interrupts_a_running_statement
+#[test]
+fn test_the_deadline_interrupts_a_running_statement() {
+    let _build = measured_build();
+    let tmp = scratch("deadline");
+    let path = database(&tmp.join("orders.db"), ROWS, SCHEMA, &[]);
+    let query = filtered(&tmp.join("p"));
+    let handle = handle(&query, &path, arguments(), limits(|_| ()));
+    let _armed = armed(armed_deadline);
+    assert_eq!(
+        coded(&failed(&handle)),
+        pair("PIE-R3001", "SQLITE_ERRORCODE_9")
+    );
+    let outcome = handle.outcome();
+    assert_eq!(
+        (
+            outcome.end.as_str(),
+            outcome.transaction.as_str(),
+            outcome.cleanup.as_str()
+        ),
+        ("DEADLINE", "ROLLBACK_ACK", "CLOSED")
+    );
+    assert!(outcome.deadline_expired && outcome.cancel_sent);
+}
+
+/// tests/test_execution_api_sqlite_file.py::test_cancel_interrupts_a_running_statement
+#[test]
+fn test_cancel_interrupts_a_running_statement() {
+    let _build = measured_build();
+    let tmp = scratch("cancel");
+    let path = database(&tmp.join("orders.db"), ROWS, SCHEMA, &[]);
+    let query = filtered(&tmp.join("p"));
+    let handle = handle(&query, &path, arguments(), limits(|_| ()));
+    HANDLE.with(|h| *h.borrow_mut() = Some(handle.clone()));
+    let _armed = armed(armed_cancel);
+    assert_eq!(failed(&handle).failure.code, "PIE-R3009");
+    let outcome = handle.outcome();
+    assert!(outcome.end == "CANCELLED" && !outcome.deadline_expired);
+    assert!(outcome.cancel_requested && outcome.cancel_sent && outcome.cancel_observed);
+    assert_eq!(outcome.transaction, "ROLLBACK_ACK");
+    HANDLE.with(|h| *h.borrow_mut() = None);
+}
+
+/// An open error past the deadline that is no SQLITE_BUSY stays a failure: 0.2.3 records the
+/// deadline's cancel only for `code & 0xFF == 5 and self._expired()` (py `execution/_sqlite.py`
+/// 726). Here the deadline check answers true from the snapshot on, and the source's expression
+/// index is refused before any checkpoint or progress step asks it.
+#[test]
+fn a_source_refused_past_the_deadline_is_a_failure() {
+    let _build = measured_build();
+    let tmp = scratch("late-refusal");
+    let path = database(&tmp.join("orders.db"), ROWS, SCHEMA, &[]);
+    (rusqlite::Connection::open(&path).expect("connect"))
+        .execute_batch("CREATE INDEX doubled ON orders (amount * 2)")
+        .expect("index");
+    let query = filtered(&tmp.join("p"));
+    let handle = handle(&query, &path, arguments(), limits(|_| ()));
+    let _expired = patch(
+        "SQLiteAttempt._expired",
+        armed_deadline as fn(&Arc<Mutex<AttemptState>>) -> bool,
+    );
+    assert_eq!(
+        coded(&failed(&handle)),
+        pair("PIE-R2007", "SQLITE_SOURCE_OBJECT")
+    );
+    let outcome = handle.outcome();
+    assert_eq!(
+        (
+            outcome.end.as_str(),
+            outcome.deadline_expired,
+            outcome.cancel_requested
+        ),
+        ("FAILED", false, false)
+    );
+}
+
+/// Marks a child run of [`a_lock_released_before_a_far_deadline_is_waited_for`] that holds the
+/// file's lock: a writer in this process would make the native route refuse
+/// `SQLITE_FILE_IN_PROCESS` (two SQLite copies in one process drop each other's locks).
+const LOCKER: &str = "PIETTO_FORGE_SQLITE_LOCKER";
+
+/// A time limit past `2**31 - 1` ms still waits for a writer's lock: 0.2.3 sets `PRAGMA
+/// busy_timeout = min(2**31 - 1, ...)` and delivers the row once the writer commits
+/// (`stage2/prep/mutgap-core3/oracle_sqlite.py`: rows 1, COMPLETE after 0.4 s). SQLite reads a
+/// busy timeout past `i32::MAX` as 0, which fails at once with SQLITE_BUSY.
+#[test]
+fn a_lock_released_before_a_far_deadline_is_waited_for() {
+    use std::io::BufRead;
+    if let Some(path) = std::env::var_os(LOCKER) {
+        let writer = rusqlite::Connection::open(path).expect("the writer");
+        writer.execute_batch("BEGIN EXCLUSIVE").expect("the lock");
+        println!("LOCKED");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        writer.execute_batch("COMMIT").expect("the release");
+        return;
+    }
+    let _build = measured_build();
+    let tmp = scratch("far-deadline");
+    let path = database(&tmp.join("orders.db"), ROWS, SCHEMA, &[]);
+    let query = filtered(&tmp.join("p"));
+    let far = limits(|l| l.seconds = int(30 * 86_400));
+    let handle = handle(&query, &path, arguments(), far);
+    let mut locker = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .env(LOCKER, &path)
+        .args([
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+            "forge_l5fp_exec2::test_execution_api_sqlite_file::\
+             a_lock_released_before_a_far_deadline_is_waited_for",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the locker");
+    let stdout = locker.stdout.take().expect("its stdout");
+    let mut lines = std::io::BufReader::new(stdout).lines();
+    // libtest prints the child's line after its `test ... ` prefix.
+    assert!(
+        lines.any(|line| line.expect("a line").ends_with("LOCKED")),
+        "the locker never locked"
+    );
+    judged(&handle, &[FIRST], COLUMNS, true);
+    drop(lines);
+    assert!(locker.wait().expect("the locker").success());
+    assert_eq!(handle.outcome().end, "COMPLETE");
+}
+
+/// `Ignoring`: a library that ignored the request for defensive mode.
+fn ignoring(connection: &Connection) {
+    connection.setconfig(Config::Defensive, false).unwrap();
+}
+
+/// tests/test_execution_api_sqlite_file.py::test_a_setting_that_does_not_read_back_is_refused
+///
+/// l5tgaps (F18): `Ignoring` is the `_sqlite.sqlite3.connect` spy, which turns defensive mode
+/// back off before Defence 2 reads it back.
+#[test]
+fn test_a_setting_that_does_not_read_back_is_refused() {
+    let _build = measured_build();
+    let tmp = scratch("ignoring");
+    let path = database(&tmp.join("orders.db"), ROWS, SCHEMA, &[]);
+    let query = filtered(&tmp.join("p"));
+    let handle = handle(&query, &path, arguments(), limits(|_| ()));
+    let _ignoring = patch("_sqlite.sqlite3.connect", ignoring as fn(&Connection));
+    let failed = failed(&handle);
+    assert_eq!(coded(&failed), pair("PIE-R2006", "SQLITE_SESSION_CONTEXT"));
+    let cleanup = failed.outcome.as_ref().map(|o| o.cleanup.clone());
+    assert_eq!(cleanup.as_deref(), Some("CLOSED"));
+}
+
+/// DBCONFIG, then each PRAGMA's rows.
+type Hardened = (Vec<bool>, Vec<Vec<Vec<Sql>>>);
+
+thread_local! {
+    /// What `recording` read on the route's own session.
+    static HARDENED: RefCell<Option<Hardened>> = const { RefCell::new(None) };
+}
+
+/// `Recording`: the session's DBCONFIG and PRAGMAs as the route set them.
+fn recording(connection: &Connection) {
+    let session = connection.session().unwrap();
+    let config = [
+        Config::Defensive,
+        Config::TrustedSchema,
+        Config::EnableLoadExtension,
+    ]
+    .map(|option| connection.getconfig(option).unwrap());
+    let pragmas = ["cell_size_check", "mmap_size", "query_only"]
+        .map(|pragma| session.fetchall(&format!("PRAGMA {pragma}"), &[]).unwrap());
+    HARDENED.set(Some((Vec::from(config), Vec::from(pragmas))));
+}
+
+/// tests/test_execution_api_sqlite_file.py::test_the_session_is_hardened_and_checks_before_it_reads
+///
+/// l5tgaps (F18): the configuration and the PRAGMAs read back on the route's own session (the
+/// `_sqlite.sqlite3.connect` spy). The statement trace and `connect`'s keywords are Python's
+/// `sqlite3` surface, which the native route does not have; `sqlite_oracle` holds the URI.
+#[test]
+fn test_the_session_is_hardened_and_checks_before_it_reads() {
+    let _build = measured_build();
+    let tmp = scratch("hardened");
+    let path = database(&tmp.join("orders.db"), ROWS, SCHEMA, &[]);
+    let query = filtered(&tmp.join("p"));
+    let handle = handle(&query, &path, arguments(), limits(|_| ()));
+    let _recording = patch("_sqlite.sqlite3.connect", recording as fn(&Connection));
+    judged(&handle, &[FIRST], COLUMNS, false);
+    let rows = |n: i64| vec![vec![Sql::Int(n.into())]];
+    assert_eq!(
+        HARDENED.take(),
+        Some((vec![true, false, false], vec![rows(1), rows(0), rows(1)]))
+    );
+}

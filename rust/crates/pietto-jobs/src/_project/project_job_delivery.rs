@@ -466,6 +466,13 @@ impl SinkAcceptance {
     pub fn __reduce_ex__(&self, _protocol: i64) -> JobResult<()> {
         Err(JobError::store("ACCEPTANCE_COPY"))
     }
+
+    /// Test-only (L5 ruling Q2(b): Python sets `_pid`): this acceptance as another process
+    /// holds it.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn forge_pid(&mut self, pid: Pid) {
+        self._pid = pid;
+    }
 }
 
 /// The validity facts `_accepted` checks: (pid, monotonic deadline, accepted_at, seconds, and

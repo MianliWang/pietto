@@ -2270,6 +2270,16 @@ fn replace_any(ast: &mut Ast, node: Id<AnyExpr>, name: String) -> NodeId {
     replaced(ast, any).raw()
 }
 
+/// Test-only recorder (feature `forge-hooks`, enabled only from a dependent's
+/// `[dev-dependencies]`; no release build has it): the image of a Python test's spy.
+#[cfg(feature = "forge-hooks")]
+pub mod forge_hooks {
+    /// Every input of `normalize_project_query_names`, process-wide as a monkeypatch is.
+    pub static NORMALIZE_INPUTS: std::sync::Mutex<
+        Vec<std::sync::Arc<crate::_project::model::ProjectParseCheckResult>>,
+    > = std::sync::Mutex::new(Vec::new());
+}
+
 /// py: `_project/project_relationship_predicates.py:1142`
 ///
 /// Resolve modern input aliases before the final module catalogs are frozen.
@@ -2280,6 +2290,10 @@ pub fn normalize_project_query_names(
     use pietto_semantic::semantic::existence_generators::{
         rebind_any_values, rebind_existence_generators,
     };
+    #[cfg(feature = "forge-hooks")]
+    (forge_hooks::NORMALIZE_INPUTS.lock())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(Arc::clone(parsed));
 
     let named = parsed.parsed_inputs.iter().any(|source| {
         _tree_nodes(ast, source.script.raw())

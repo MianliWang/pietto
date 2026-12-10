@@ -7,7 +7,6 @@
 //! refusals, and the bound request. A request is its native arguments, contract field count and
 //! whether an output and a projection were prepared, or the exception. A case that reaches
 //! another lane's named `todo!()` (results' port wiring of bound outputs) is pending.
-#![recursion_limit = "1024"]
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -243,7 +242,7 @@ fn execution_requests_match_the_oracle() {
     let _ = std::fs::remove_dir_all(&base);
     let (mut cases, mut failures) = (0, Vec::new());
     let mut pending: std::collections::BTreeMap<String, usize> = Default::default();
-    std::panic::set_hook(Box::new(|_| {}));
+    let quiet = crate::thread_hook::thread_panic_hook(|_| {});
     for (number, line) in data.lines().enumerate() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");
         let project = s(get(&record, "project"));
@@ -312,7 +311,7 @@ fn execution_requests_match_the_oracle() {
             }
         }
     }
-    let _ = std::panic::take_hook();
+    drop(quiet);
     eprintln!(
         "{cases} request cases, {} failures, {} pending",
         failures.len(),

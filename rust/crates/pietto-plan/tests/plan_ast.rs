@@ -2,11 +2,10 @@
 //!
 //! ```text
 //! PIETTO_AST_DUMPS=<dumps dir> PIETTO_PLAN_AST_FACTS=<tools/plan/dump_plan_ast.py OUT.txt> \
-//!     cargo test -p pietto-plan --test plan_ast -- --ignored
+//!     cargo test -p pietto-plan --test integration plan_ast::
 //! ```
 
-#[path = "../../pietto-semantic/tests/common/mod.rs"]
-mod common;
+use crate::semantic_common as common;
 
 use std::collections::HashSet;
 
@@ -123,7 +122,8 @@ fn facts(ast: &Ast, root: NodeId) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS and PIETTO_PLAN_AST_FACTS"]
 fn plan_ast_readers_match_the_oracle() {
-    common::check_corpus("PIETTO_PLAN_AST_FACTS", |ast, root| facts(ast, root));
+    common::check_corpus("PIETTO_PLAN_AST_FACTS", "plan_ast.txt.zst", |ast, root| {
+        facts(ast, root)
+    });
 }

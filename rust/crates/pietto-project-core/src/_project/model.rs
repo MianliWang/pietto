@@ -2382,7 +2382,7 @@ pub fn _project_semantic_result(
                 modules,
                 &module_catalogs,
                 &module_relation_resolutions,
-            );
+            )?;
         let module_attribution_facts =
             module_attribution::_build_project_module_attribution_fact_set(
                 ast,

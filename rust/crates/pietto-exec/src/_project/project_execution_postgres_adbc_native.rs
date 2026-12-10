@@ -27,7 +27,9 @@ use pietto_drivers::postgres_adbc::{AdbcError, Batch, Connection, Database, Para
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_plan::_project::project_sql_plan::Raised;
 
-use crate::_project::project_execution::{ExecutionError, ExecutionFailure, refuse_ambient};
+use crate::_project::project_execution::{
+    ExecutionError, ExecutionFailure, PostgresAccess, refuse_ambient,
+};
 use crate::_project::project_execution_postgres::{
     OwnerError, failure as owner_failure, int, null_device,
 };
@@ -36,19 +38,12 @@ use crate::_project::project_execution_reader::AdbcColumnMeta;
 use crate::py::PostgresAccessOrMySQLAccess as Access;
 
 /// py: `_project/project_execution_postgres_adbc_native.py:23`
+/// The pins the route checks (`pietto._extras.ADBC_DRIVERS`): the driver distribution whose
+/// library it loads, found and never imported, and PyArrow. The manager is pietto-adbc, so no
+/// adbc-driver-manager distribution is checked or imported (ALPHA-COMPAT 5, lane l5depsdrop).
 pub const DRIVERS: &[(&str, &str, Option<&str>)] = &[
-    (
-        "adbc-driver-postgresql",
-        "1.13.0",
-        Some("adbc_driver_postgresql"),
-    ),
-    ("adbc-driver-manager", "1.13.0", Some("adbc_driver_manager")),
+    ("adbc-driver-postgresql", "1.13.0", None),
     ("pyarrow", "26.0.1", Some("pyarrow")),
-    (
-        "adbc-driver-manager",
-        "1.13.0",
-        Some("adbc_driver_manager._reader"),
-    ),
 ];
 
 /// py: `_project/project_execution_postgres_adbc_native.py:29`
@@ -75,15 +70,15 @@ pub fn failure(error: &OwnerError, phase: &str) -> ExecutionFailure {
     owner_failure(error, phase)
 }
 
-/// The shell's answer to `drivers()`: Python's own `drivers()` in this interpreter (the pin
-/// check, then the driver's library next to `adbc_driver_postgresql.__file__`), as the library's
-/// path, or its exception.
+/// The shell's answer to `drivers()`: Python's own `adbc_drivers()` in this interpreter (the pin
+/// check of [`DRIVERS`], then the driver's library next to the found `adbc_driver_postgresql`
+/// package), as the library's path, or its exception.
 pub type DriverLibrary = fn() -> Result<PathBuf, Raised>;
 /// The installed [`DriverLibrary`] (process-wide, like the interpreter it asks).
 pub static DRIVER_LIBRARY: OnceLock<DriverLibrary> = OnceLock::new();
 
 /// py: `_project/project_execution_postgres_adbc_native.py:41`
-/// The pinned driver, manager and Arrow modules and the driver's own library.
+/// The pinned Arrow module and the driver's own library.
 ///
 /// # Errors
 /// `pinned_modules`'s (POSTGRES_ADBC_DRIVER_PROFILE), `POSTGRES_ADBC_DRIVER_LIBRARY`; without a
@@ -113,6 +108,34 @@ fn ceil(x: f64) -> i64 {
     x.ceil() as i64
 }
 
+/// The driver URI of `connect`: every libpq option explicit, the TLS files a caller CA or a child
+/// of the null device.
+#[must_use]
+pub fn connection_uri(a: &PostgresAccess, timeout: &str) -> String {
+    let settings = [
+        ("host", a.host.as_str()),
+        ("port", &a.port.to_string()),
+        ("dbname", &a.database),
+        ("user", &a.user),
+        ("password", &a.password),
+        ("sslmode", a.ca_file.as_ref().map_or(a.sslmode.as_str(), |_| "verify-full")),
+        ("channel_binding", if a.sslmode == "require" { "require" } else { "disable" }),
+        ("require_auth", "scram-sha-256"),
+        ("gssencmode", "disable"),
+        ("sslcertmode", "disable"),
+        ("sslrootcert", a.ca_file.as_deref().unwrap_or("/dev/null/pietto-ca")),
+        ("sslcrl", "/dev/null/pietto-crl"),
+        ("sslcert", "/dev/null/pietto-cert"),
+        ("sslkey", "/dev/null/pietto-key"),
+        ("passfile", "/dev/null"),
+        ("connect_timeout", timeout),
+        ("application_name", "pietto_postgres_adbc"),
+        ("options", "-c statement_timeout=10000 -c client_encoding=UTF8 -c search_path=pg_catalog -c timezone=UTC -c extra_float_digits=1 -c DateStyle=ISO,MDY -c standard_conforming_strings=on"),
+    ]
+    .map(|(k, v)| format!("{}={}", quote(k), quote(v)));
+    format!("postgresql:///?{}", settings.join("&"))
+}
+
 /// py: `_project/project_execution_postgres_adbc_native.py:56`
 ///
 /// # Errors
@@ -130,29 +153,7 @@ pub fn connect(owner: &mut PostgresADBCExecution) -> Result<(), OwnerError> {
     if !null_device() {
         return Err(ExecutionError::new("EXECUTION_AMBIENT_CONNECTION_PROFILE").into());
     }
-    let timeout = ceil(owner._remaining()?).clamp(2, 10).to_string();
-    let settings = [
-        ("host", a.host.as_str()),
-        ("port", &a.port.to_string()),
-        ("dbname", &a.database),
-        ("user", &a.user),
-        ("password", &a.password),
-        ("sslmode", a.ca_file.as_ref().map_or(a.sslmode.as_str(), |_| "verify-full")),
-        ("channel_binding", if a.sslmode == "require" { "require" } else { "disable" }),
-        ("require_auth", "scram-sha-256"),
-        ("gssencmode", "disable"),
-        ("sslcertmode", "disable"),
-        ("sslrootcert", a.ca_file.as_deref().unwrap_or("/dev/null/pietto-ca")),
-        ("sslcrl", "/dev/null/pietto-crl"),
-        ("sslcert", "/dev/null/pietto-cert"),
-        ("sslkey", "/dev/null/pietto-key"),
-        ("passfile", "/dev/null"),
-        ("connect_timeout", &timeout),
-        ("application_name", "pietto_postgres_adbc"),
-        ("options", "-c statement_timeout=10000 -c client_encoding=UTF8 -c search_path=pg_catalog -c timezone=UTC -c extra_float_digits=1 -c DateStyle=ISO,MDY -c standard_conforming_strings=on"),
-    ]
-    .map(|(k, v)| format!("{}={}", quote(k), quote(v)));
-    let uri = format!("postgresql:///?{}", settings.join("&"));
+    let uri = connection_uri(a, &ceil(owner._remaining()?).clamp(2, 10).to_string());
     owner._checkpoint()?;
     let database = Database::new(&library, &uri).map_err(adbc_error)?;
     owner._database = Some(database);

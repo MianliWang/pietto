@@ -1,0 +1,20 @@
+shape Member:
+    id: Int
+    group_id: Int
+    kind: Text
+    review_year: Int
+    level: Int
+
+source members: Member = postgres.table("members")
+
+def size_band(level: Int) -> Int: return 1 if level <= 2 else 2
+
+query review_order:
+    from members
+    let off_year = review_year != 2024
+    let band = size_band(level)
+    let by_review = window(partition by group_id order by off_year, band, id)
+    select:
+        id, group_id, kind
+        sheet_no = row_number() window by_review
+        band_rank = dense_rank() window(partition by band order by level)

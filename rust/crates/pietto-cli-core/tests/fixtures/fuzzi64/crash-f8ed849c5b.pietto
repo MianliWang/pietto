@@ -1,0 +1,7 @@
+shape Row:
+    neighbor:Int|None
+source rows:Row=postgres.table("opaque")
+query result:
+    from rows
+    select:
+        -9223372036854775808

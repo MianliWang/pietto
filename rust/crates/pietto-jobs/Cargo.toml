@@ -4,9 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/main.rs); any [[test]] below it stays its own binary.
+autotests = false
 
 [lints]
 workspace = true
+
+[features]
+# Test seam (L5-FORGE-INDEX Q2(b)): `_project::forge_seam`, the controlled PostgreSQL source the
+# forge tests put behind the runtime's owner. Dev-dependencies only; no release build sets it.
+forge-seam = []
 
 [dependencies]
 indexmap = "=2.14.2"
@@ -36,9 +43,22 @@ arrow-buffer = { version = "=60.1.0", default-features = false }
 arrow-select = { version = "=60.1.0", default-features = false }
 
 [dev-dependencies]
+pietto-jobs = { path = ".", features = ["forge-seam"] }
 # Only payloads_match_the_oracle: the oracle's batches arrive as IPC stream bytes.
 arrow-ipc = { version = "=60.1.0", default-features = false }
+# The forge ports' `match=` patterns (already in the lock).
+regex = "=1.13.1"
 
 # tests/depth.rs: the deepest job-store input on the native seams' command stack.
 [target.'cfg(unix)'.dev-dependencies]
 pietto-cli-core = { path = "../pietto-cli-core" }
+# The l5fp-jobs1 R2 family port plans guard fixtures (`planned`) from source text.
+pietto-qbir = { path = "../pietto-qbir" }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# Gate 2's qcell run expects `test linked_sqlite_is_qualified ... ok` from this binary verbatim.
+[[test]]
+name = "workspace_oracle"

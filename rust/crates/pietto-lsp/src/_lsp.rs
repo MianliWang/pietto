@@ -193,6 +193,26 @@ pub enum SendError {
     Closed(_Closed),
 }
 
+/// An exception other than OSError and ValueError from standard output's `write` or `flush`, in
+/// the writer's `io::Error`: py `_send` turns only those two into `_Closed`, so this one is an
+/// error inside Pietto. An `Exception` is survived as any other; a `BaseException` that is not
+/// one passes every handler. Either one that leaves `_Server::run` is kept in `raised`.
+#[derive(Debug)]
+pub struct _Raised {
+    /// The exception.
+    pub error: Box<dyn std::error::Error + Send + Sync>,
+    /// `isinstance(error, Exception)`
+    pub exception: bool,
+}
+
+impl std::fmt::Display for _Raised {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for _Raised {}
+
 /// The bytes `_Server._send` writes for `message`: its compact, ASCII `json.dumps` after a
 /// `Content-Length` header.
 ///
@@ -607,6 +627,8 @@ pub fn uri_to_path(uri: &PyStr) -> Option<PurePath> {
 /// py: `_absolute_uri_path`
 #[must_use]
 pub fn _absolute_uri_path(uri: &PyStr) -> Option<PurePath> {
+    #[cfg(test)]
+    seam::step("_absolute_uri_path", true, "");
     uri_to_path(uri).filter(PurePath::is_absolute)
 }
 
@@ -680,6 +702,8 @@ pub fn _object(items: Vec<(&str, Value)>) -> Value {
 /// py: `_lsp_diagnostic`
 #[must_use]
 pub fn _lsp_diagnostic(diagnostic: &Diagnostic, range: &Range, related: &[Value]) -> Value {
+    #[cfg(test)]
+    seam::step("_lsp_diagnostic", true, "");
     let mut message = diagnostic.message.clone();
     // A hint that the message already carries is shown once.
     if let Some(suggestion) = &diagnostic.suggestion
@@ -870,12 +894,26 @@ enum State {
     Shutdown,
 }
 
-/// Why a step stopped: standard output is closed (py: `_Closed`), or an error inside Pietto
-/// (any other exception) that the session survives.
+/// Why a step stopped: standard output is closed (py: `_Closed`), an error inside Pietto (any
+/// other exception) that the session survives, or a [`_Raised`] from standard output.
 #[derive(Debug)]
 enum Fault {
     Closed,
     Internal,
+    Raised(io::Error),
+}
+
+impl Fault {
+    /// py `except Exception` in a handler.
+    fn caught(&self) -> bool {
+        match self {
+            Self::Closed => false,
+            Self::Internal => true,
+            Self::Raised(error) => {
+                error.get_ref().and_then(|error| error.downcast_ref::<_Raised>()).is_some_and(|raised| raised.exception)
+            }
+        }
+    }
 }
 
 impl From<PyError> for Fault {
@@ -907,6 +945,8 @@ pub struct _Server<I: _Inbox, W: Write, E: Write> {
     pub stderr: E,
     /// The frame whose write ended the session, if one did.
     pub unsent: Option<Unsent>,
+    /// The [`_Raised`] that ended the session, if one did: py `run` raises it.
+    pub raised: Option<io::Error>,
     version: String,
     state: State,
     exit_code: Option<i64>,
@@ -1044,6 +1084,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             stdout,
             stderr,
             unsent: None,
+            raised: None,
             version: version.to_owned(),
             state: State::New,
             exit_code: None,
@@ -1068,6 +1109,10 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
     pub fn run(&mut self) -> i64 {
         match self.serve_messages() {
             Ok(()) => self.exit_code.expect("the loop ends with an exit code"),
+            Err(Fault::Raised(error)) => {
+                self.raised = Some(error);
+                1
+            }
             // An error raised outside every handler ends the process as Python's uncaught one.
             Err(_) => 1,
         }
@@ -1081,9 +1126,8 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             while self.exit_code.is_none() && self.state == State::Running {
                 let Some(unit) = self.dirty.first().cloned() else { break };
                 match guarded(|| self._analyse(&unit)) {
-                    Err(Fault::Closed) => return Err(Fault::Closed),
-                    Err(Fault::Internal) => self._failed(&unit)?,
-                    Ok(()) => {}
+                    Err(fault) if fault.caught() => self._failed(&unit)?,
+                    other => other?,
                 }
                 if self.exit_code.is_none() {
                     self._answer_held()?;
@@ -1114,7 +1158,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             _ => None,
         };
         match guarded(|| self._receive(message)) {
-            Err(Fault::Internal) => self._internal_error(request_id),
+            Err(fault) if fault.caught() => self._internal_error(request_id),
             other => other,
         }
     }
@@ -1183,6 +1227,8 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                         .get(uri)
                         .filter(|document| !document.refused)
                         .map(|document| document.text.as_str());
+                    #[cfg(test)]
+                    seam::step("completion_items", true, "");
                     let result = completion_items(text, position.line, position.character);
                     self._send(&reply(id, Value::Array(result)))
                 }
@@ -1191,7 +1237,12 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         } else if name == "initialize" {
             self._error(Some(id), -32600, "Server is already initialized")
         } else if name == "textDocument/formatting" {
-            self._format(id, params)
+            #[cfg(test)]
+            seam::step("_format", true, &self.seam_state());
+            let done = self._format(id, params);
+            #[cfg(test)]
+            seam::step("_format", false, &self.seam_state());
+            done
         } else if name == "workspace/symbol" {
             self._workspace_symbol(id, params)
         } else if matches!(
@@ -1379,6 +1430,8 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
     /// py: `_touch`: mark the units a document event can change, and make any analysis of them
     /// running now stale.
     fn _touch_document(&mut self, uri: &PyStr, path: Option<&PurePath>) {
+        #[cfg(test)]
+        seam::step("_touch", true, "");
         for unit in self._units(uri, path) {
             *self.epochs.entry(unit.clone()).or_insert(0) += 1;
             self.snapshots.remove(&unit);
@@ -1408,6 +1461,8 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
     /// meanwhile made it stale. The unit stays dirty until an analysis of its current epoch
     /// ends, so that a request received meanwhile waits for it.
     fn _analyse(&mut self, unit: &_Key) -> Done {
+        #[cfg(test)]
+        seam::step("_analyse", true, "");
         let epoch = self.epoch(unit);
         match unit {
             _Key::Root(index) => {
@@ -1435,6 +1490,8 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                 if self._current(unit, epoch) {
                     let buffer = PyStr::from(document.text.as_str());
                     let table = _Lines::new(Some(&buffer), true);
+                    #[cfg(test)]
+                    seam::step("_EditorSnapshot", true, "");
                     self.snapshots.insert(
                         unit.clone(),
                         _EditorSnapshot {
@@ -1510,8 +1567,11 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         }
         // shortcut: Python's `except OSError` (no result) waits for lane pbase's signature of
         // `check_project_editor_diagnostics`; its `ValueError` is a root the codec cannot encode.
-        let checked =
-            os_path(root).ok().map(|root| check_project_editor_diagnostics(&ProjectStrOrPath::Path(root), &overlays));
+        let checked = os_path(root).ok().map(|root| {
+            #[cfg(test)]
+            let _step = seam::Step::enter("check_project_editor_diagnostics", &seam::overlays(&overlays));
+            check_project_editor_diagnostics(&ProjectStrOrPath::Path(root), &overlays)
+        });
         let selections = self
             .roots
             .iter()
@@ -1840,6 +1900,8 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
     /// that can change its document's facts is pending. A request whose document changed since
     /// `epoch` has a stale position. A workspace symbol request holds its query in `uri`.
     fn _answer(&mut self, request: Held) -> Done {
+        #[cfg(test)]
+        let _step = seam::Step::enter("_answer", "");
         if request.method == "workspace/symbol" {
             return self._answer_symbols(request.id, request.uri);
         }
@@ -1916,6 +1978,8 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
     /// code-point order, each in source order. A module shown under no URI of its own, as in a
     /// root, URI or name conflict, lists nothing.
     fn _answer_symbols(&mut self, request_id: Value, query: PyStr) -> Done {
+        #[cfg(test)]
+        let _step = seam::Step::enter("_answer_symbols", "");
         if !self.dirty.is_empty() {
             let method = "workspace/symbol".to_owned();
             self.held.push(Held { id: request_id, method, uri: query, position: None, epoch: 0 });
@@ -1983,7 +2047,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         for request in std::mem::take(&mut self.held) {
             let id = request.id.clone();
             match guarded(|| self._answer(request)) {
-                Err(Fault::Internal) => self._internal_error(Some(id))?,
+                Err(fault) if fault.caught() => self._internal_error(Some(id))?,
                 other => other?,
             }
         }
@@ -2083,6 +2147,31 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         Ok(())
     }
 
+    /// The state a formatting must keep, for the seam: the counts the Python test's `seen` takes
+    /// (snapshots, published, selected and extra paths, shown messages), then its `kept` state.
+    #[cfg(test)]
+    fn seam_state(&self) -> String {
+        let seen = (
+            self.snapshots.len(),
+            self.published.len(),
+            self.selections.iter().map(HashSet::len).sum::<usize>(),
+            self.extras.iter().map(HashSet::len).sum::<usize>(),
+            self.shown.len(),
+        );
+        let kept = (
+            &self.documents,
+            &self.epochs,
+            &self.dirty,
+            &self.held,
+            &self.snapshots,
+            &self.selections,
+            &self.extras,
+            &self.published,
+            &self.shown,
+        );
+        format!("{seen:?}\n{kept:?}")
+    }
+
     fn _error(&mut self, request_id: Option<Value>, code: i64, message: &str) -> Done {
         self._error_message(request_id, code, PyStr::from(message))
     }
@@ -2098,8 +2187,11 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
 
     fn _send(&mut self, message: &Value) -> Done {
         let bytes = _message_bytes(message)?;
+        #[cfg(test)]
+        seam::step("_send", true, &String::from_utf8_lossy(&bytes));
         match self.stdout.write_all(&bytes).and_then(|()| self.stdout.flush()) {
             Ok(()) => Ok(()),
+            Err(error) if error.get_ref().is_some_and(|error| error.is::<_Raised>()) => Err(Fault::Raised(error)),
             Err(error) => {
                 self.unsent = Some(Unsent { error, bytes: bytes.len() });
                 Err(Fault::Closed)
@@ -2111,20 +2203,32 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
 /// `format_source(text).source`, or `None` where `pietto fmt` refuses the buffer
 /// (`FormatRefusedError`).
 fn formatted(text: &str) -> Option<String> {
-    format_source(text, None).ok().and_then(|result| result.source)
+    #[cfg(test)]
+    seam::step("format_source", true, text);
+    #[cfg(test)]
+    let result = seam::format(text).unwrap_or_else(|| format_source(text, None));
+    #[cfg(not(test))]
+    let result = format_source(text, None);
+    result.ok().and_then(|result| result.source)
 }
 
 /// py: `_check_text_with_editor_facts`: check one buffer once and retain facts only on
 /// semantic success.
 #[must_use]
 pub fn _check_text_with_editor_facts(text: &str, path: Option<&PyStr>) -> (Vec<Arc<Diagnostic>>, Arc<EditorFacts>) {
+    #[cfg(test)]
+    let _step = seam::Step::enter("_check_text_with_editor_facts", text);
     let has_error =
         |diagnostics: &[Arc<Diagnostic>]| diagnostics.iter().any(|diagnostic| diagnostic.severity == Severity::Error);
+    #[cfg(test)]
+    seam::step("parse_source", true, "");
     let parsed = parse_source(text, None);
     let Some(script) = parsed.ast.filter(|_| !has_error(&parsed.diagnostics)) else {
         return (parsed.diagnostics, Arc::default());
     };
     let mut nodes = parsed.nodes;
+    #[cfg(test)]
+    seam::step("analyze", true, "");
     let semantic = with_caller_frames(ANALYZE_FRAMES, || analyze(&mut nodes, script, None));
     let mut diagnostics = parsed.diagnostics;
     diagnostics.extend(semantic.diagnostics.iter().cloned());
@@ -2137,6 +2241,8 @@ pub fn _check_text_with_editor_facts(text: &str, path: Option<&PyStr>) -> (Vec<A
 
 /// py: `_editor_use_at`
 fn _editor_use_at(facts: &EditorFacts, lines: &_Lines, position: &Position) -> Result<Option<Arc<EditorUse>>, PyError> {
+    #[cfg(test)]
+    seam::step("_editor_use_at", true, "");
     let mut matches = Vec::new();
     for found in &facts.uses {
         if _contains(&lines.range(&found.location)?, position) {
@@ -2206,6 +2312,8 @@ fn _fact_range(location: &SourceLocation, tables: &Tables) -> Result<Option<Rang
 /// occurrence. A link to a path that two selected names share leads to no one module, so it is
 /// left out.
 fn _root_editor_facts(facts: &EditorFacts, root: &PurePath, path_counts: &HashMap<PurePath, usize>) -> EditorFacts {
+    #[cfg(test)]
+    seam::step("_root_editor_facts", true, "");
     EditorFacts {
         declarations: facts.declarations.iter().map(|item| Arc::new(_root_editor_declaration(item, root))).collect(),
         uses: facts
@@ -2254,7 +2362,11 @@ fn _root_location(location: &SourceLocation, root: &PurePath) -> SourceLocation 
 fn _entries(root: &PurePath) -> IndexMap<PurePath, Option<PyStr>> {
     // `except (OSError, ValueError)`: a root the codec cannot encode selects nothing.
     let Ok(os_root) = os_path(root) else { return IndexMap::new() };
-    let paths = selected_project_paths(&PackageStrOrPath::Path(os_root), ENTRIES_FRAMES);
+    let paths = {
+        #[cfg(test)]
+        let _step = seam::Step::enter("selected_project_paths", "");
+        selected_project_paths(&PackageStrOrPath::Path(os_root), ENTRIES_FRAMES)
+    };
     let mut entries = IndexMap::new();
     for path in paths {
         let joined = _join(root, &path);
@@ -2422,6 +2534,82 @@ pub fn realpath(filename: &PyStr) -> std::io::Result<PyStr> {
     Ok(path)
 }
 
+/// Test-only step seam (L5-FORGE-INDEX Q2 (b), as pietto-cli-core's `cli::seam`): the Python
+/// tests monkeypatch `_lsp`'s functions and `_Server`'s methods to watch, stall or fail a step;
+/// here each such step calls [`seam::step`], whose hook a test sets. A hook that panics fails the
+/// step as a patched function that raises. Only `cargo test` compiles it; release builds are
+/// unchanged.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::RefCell;
+
+    use indexmap::IndexMap;
+    use pietto_syntax::source_format::{FormatRefusedError, FormatResult};
+    use pyvalue::PyStr;
+    use pyvalue::json::{DumpsOptions, Key, Value, dumps};
+
+    /// `(step, entering, detail)`.
+    pub(crate) type Hook = Box<dyn FnMut(&'static str, bool, &str)>;
+    /// A stand-in for `format_source`.
+    pub(crate) type Format = Box<dyn Fn(&str) -> Result<FormatResult, FormatRefusedError>>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static FORMAT: RefCell<Option<Format>> = const { RefCell::new(None) };
+    }
+
+    /// Set the hook, or clear it with `None`.
+    pub(crate) fn hook(hook: Option<Hook>) {
+        HOOK.with(|slot| *slot.borrow_mut() = hook);
+    }
+
+    /// Set the `format_source` stand-in, or clear it with `None`.
+    pub(crate) fn stub_format(stub: Option<Format>) {
+        FORMAT.with(|slot| *slot.borrow_mut() = stub);
+    }
+
+    pub(crate) fn step(name: &'static str, entering: bool, detail: &str) {
+        HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(name, entering, detail);
+            }
+        });
+    }
+
+    pub(crate) fn format(text: &str) -> Option<Result<FormatResult, FormatRefusedError>> {
+        FORMAT.with(|slot| slot.borrow().as_ref().map(|stub| stub(text)))
+    }
+
+    /// The overlays a root check gets, as a JSON object.
+    pub(crate) fn overlays(overlays: &IndexMap<PyStr, String>) -> String {
+        let pairs =
+            overlays.iter().map(|(name, text)| (Key::Str(name.clone()), Value::Str(PyStr::from(text.as_str()))));
+        let text = dumps(&Value::Object(pairs.collect()), &DumpsOptions::default()).expect("JSON");
+        text.as_str().expect("UTF-8").to_owned()
+    }
+
+    /// A step entered now and left when dropped (not while a panic unwinds).
+    pub(crate) struct Step(&'static str);
+
+    impl Step {
+        pub(crate) fn enter(name: &'static str, detail: &str) -> Self {
+            step(name, true, detail);
+            Self(name)
+        }
+    }
+
+    impl Drop for Step {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                step(self.0, false, "");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod forge_l5fp_front1;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2440,6 +2628,12 @@ mod tests {
         assert_eq!(at("a\r\nb\rc\nd", 4, 1, true), (3, 0));
         assert_eq!(at("ab", 1, 99, true), (0, 2));
         assert_eq!(at("ab\ncd", 9, 1, true), (1, 2));
+        let full = SourceLocation { path: None, line: 1, column: 1, end_line: Some(1), end_column: Some(3) };
+        let range = _Lines::new(Some(&PyStr::from("ab")), true).range(&full).unwrap();
+        assert_eq!(
+            ((range.start.line, range.start.character), (range.end.line, range.end.character)),
+            ((0, 0), (0, 2))
+        );
     }
 
     #[test]
@@ -2487,6 +2681,28 @@ mod tests {
     }
 
     #[test]
+    fn raised_output_is_an_error_inside_pietto() {
+        struct Raising(bool);
+        impl Write for Raising {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other(_Raised { error: "no".into(), exception: self.0 }))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        // An Exception: reported, and raised again by the error answer; a BaseException passes.
+        for (exception, stderr) in [(true, &b"pietto lsp: internal error; continuing\n"[..]), (false, b"")] {
+            let (sender, receiver) = mpsc::channel();
+            sender.send(_decode_body(br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#)).unwrap();
+            let mut server = _Server::new(Queue(receiver), Raising(exception), Vec::new(), "0");
+            assert_eq!(server.run(), 1);
+            assert_eq!(server.stderr, stderr);
+            assert!(server.raised.is_some() && server.unsent.is_none());
+        }
+    }
+
+    #[test]
     fn frames_end_with_a_sentinel() {
         let mut items = Vec::new();
         _read_frames(&b"Content-Length: 2\r\n\r\n{}Content-Length: x\r\n\r\n"[..], |item| items.push(item));
@@ -2494,5 +2710,53 @@ mod tests {
         let mut out = Vec::new();
         _send(&mut out, &_object(vec![("id", Value::Null)])).unwrap();
         assert_eq!(out, b"Content-Length: 11\r\n\r\n{\"id\":null}");
+    }
+
+    /// tests/test_cli_lsp.py::test_single_file_types_that_inlining_copies_have_no_facts: a conversion
+    /// in a relationship template keeps its type fact where it is written; the copies that expanding
+    /// the call or inlining a def call adds neither cover the call nor its arguments.
+    #[test]
+    fn single_file_types_that_inlining_copies_have_no_facts() {
+        let text = "shape Order:
+    id: Int
+    customer_id: Int
+shape Customer:
+    id: Int
+    code: Text
+source orders: Order = postgres.table(\"shop.orders\")
+source customers: Customer = postgres.table(\"shop.customers\")
+relationship order_customer(order: Order, customer: Customer):
+    Text(order.customer_id) == customer.code
+def label(n: Int) -> Text: return Text(n)
+
+query labels:
+    from orders
+    let buyer = customers
+    inner join buyer on order_customer(orders, buyer)
+    select:
+        order_id = orders.id
+        tag = label(orders.customer_id)
+";
+        let (diagnostics, facts) = _check_text_with_editor_facts(text, None);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let uses: Vec<_> = facts
+            .uses
+            .iter()
+            .map(|u| ((u.location.line, u.location.column, u.location.end_column), u.detail.as_str()))
+            .collect();
+        assert_eq!(
+            uses,
+            [
+                ((14, 5, Some(16)), "source orders"),
+                ((2, 9, Some(12)), "builtin Int"),
+                ((3, 18, Some(21)), "builtin Int"),
+                ((5, 9, Some(12)), "builtin Int"),
+                ((6, 11, Some(15)), "builtin Text"),
+                ((10, 5, Some(9)), "builtin Text"),
+                ((18, 20, Some(29)), "field id"),
+                ((19, 21, Some(39)), "field customer_id"),
+                ((16, 25, Some(39)), "relationship order_customer"),
+            ]
+        );
     }
 }

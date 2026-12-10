@@ -5,9 +5,7 @@
 //! `PIETTO_COMPILED_LOADING=<file>` runs a fuller dump. A paired-form payload's exact handoff is
 //! not compared here: it is counted as pending, and a pending cell fails the test.
 
-#![recursion_limit = "1024"]
-
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

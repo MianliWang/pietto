@@ -443,9 +443,9 @@ pub struct ProjectModuleGraph {
 impl ProjectModuleGraph {
     /// py: line 437: validate coverage and canonical order, then fill the lookups.
     ///
-    /// shortcut: the re-derivation from `binding_authority` and the per-object identity
-    /// checks (py 543-680) are left out: the one builder hands the canonical authority's
-    /// own values; upgrade if a caller ever assembles a graph by hand.
+    /// shortcut: the per-object identity checks (py 591-680) are left out: the exact
+    /// canonical-authority check below refuses every graph they refuse that the one builder or
+    /// a field rewrite can make; upgrade if a caller ever assembles a graph by hand.
     pub fn __post_init__(&mut self) -> Result<(), PyError> {
         check(
             Arc::ptr_eq(
@@ -538,6 +538,34 @@ impl ProjectModuleGraph {
         check(
             self.issues.iter().map(_graph_issue_order).is_sorted(),
             "Module graph issues must be deterministic ordered.",
+        )?;
+        let (vertices, evidence_edges, edges, components, cycles, issues) =
+            _derive_binding_authority_graph(&self.binding_authority)?;
+        check(
+            self.vertices == vertices,
+            "Module graph vertices must exactly match binding authority.",
+        )?;
+        check(
+            self.evidence_edges == evidence_edges
+                && (self.evidence_edges.iter().zip(&evidence_edges))
+                    .all(|(actual, expected)| Arc::ptr_eq(&actual.request, &expected.request)),
+            "Module graph evidence must exactly match binding authority.",
+        )?;
+        check(
+            self.edges == edges,
+            "Module graph edges must exactly match binding authority evidence.",
+        )?;
+        check(
+            self.components == components,
+            "Module graph components must exactly match canonical graph edges.",
+        )?;
+        check(
+            self.cycles == cycles,
+            "Module graph cycles must exactly match canonical components.",
+        )?;
+        check(
+            self.issues == issues,
+            "Module graph issues must exactly match binding authority.",
         )?;
         let canonical = &self._canonical_authority;
         fn same<T>(actual: &[Arc<T>], retained: &[Arc<T>]) -> bool {

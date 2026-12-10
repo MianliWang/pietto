@@ -33,8 +33,7 @@ fn int(value: &Value) -> i64 {
 fn duckdb_table_laws_match_the_oracle() {
     let data = include_str!("fixtures/duckdb_laws.vectors");
     let (mut cases, mut failures) = (0, Vec::new());
-    let loud = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    let quiet = crate::thread_hook::thread_panic_hook(|_| {});
     for raw in data.lines() {
         let line =
             pyvalue::json_read::loads(&PyStr::from(raw), &mut pyvalue::json_read::Hooks::default())
@@ -69,7 +68,7 @@ fn duckdb_table_laws_match_the_oracle() {
             failures.push(raw.to_owned());
         }
     }
-    std::panic::set_hook(loud);
+    drop(quiet);
     assert!(
         failures.is_empty(),
         "{} / {cases} differ: {:?}",

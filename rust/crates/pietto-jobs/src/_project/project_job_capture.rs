@@ -609,6 +609,10 @@ impl CaptureSession {
     /// py: line 311
     /// The unchanged S10 IPC writer over exactly this checked extent.
     pub fn _encode(&self, array: Option<Carrier>, rows: i64) -> JobResult<Vec<u8>> {
+        #[cfg(feature = "forge-seam")]
+        if let Some(frame) = crate::_project::forge_seam::SYNTHETIC.get() {
+            return Ok(frame(rows, &self.contract));
+        }
         let Some(binding) = self._binding.borrow().clone() else {
             return Err(JobError::store("CAPTURE_LINEAGE"));
         };
@@ -1644,6 +1648,14 @@ pub fn _snapshot(
     })
 }
 
+/// Test seam (feature `forge-seam`, as `forge_seam`): a one-shot hook by workspace root that
+/// `checkpoint_snapshot` runs first with its job (Python tests patch `checkpoint_snapshot` to
+/// change the store between an inspection's reads).
+#[cfg(feature = "forge-seam")]
+#[allow(clippy::type_complexity)]
+pub static SNAPSHOT_HOOKS: std::sync::Mutex<Vec<(String, Box<dyn FnOnce(&str) + Send>)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// py: `_project/project_job_capture.py:1021`
 /// One read transaction; no protection record and no file is opened.
 pub fn checkpoint_snapshot(
@@ -1652,6 +1664,19 @@ pub fn checkpoint_snapshot(
     generation: &str,
     checkpoint: Option<&str>,
 ) -> JobResult<CheckpointSnapshot> {
+    #[cfg(feature = "forge-seam")]
+    {
+        // The hook registered for this workspace's root runs once, outside the lock.
+        let mut hooks = SNAPSHOT_HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let found = hooks.iter().position(|(root, _)| *root == workspace.root);
+        let hook = found.map(|index| hooks.remove(index).1);
+        drop(hooks);
+        if let Some(hook) = hook {
+            hook(job);
+        }
+    }
     _capturing(workspace)?;
     if !valid_identity(job, "job") || !valid_identity(generation, "gen") {
         return Err(JobError::store("CAPTURE_UNKNOWN"));
@@ -2509,6 +2534,8 @@ impl SnapshotReader {
     /// py: line 1611
     /// Bounded file, exact descriptor correspondence, full IPC value checks.
     pub fn read(&self, index: usize) -> JobResult<CheckedChunk> {
+        #[cfg(feature = "forge-seam")]
+        crate::_project::forge_seam::READS.with(|reads| reads.borrow_mut().push(index));
         self._use()?;
         let snapshot = &self.snapshot;
         let Some(member) = snapshot.members.get(index) else {

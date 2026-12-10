@@ -12,12 +12,12 @@
 )] // Python names kept (RS-6)
 
 /// py: `ir/model.py:11`: `str | int | float | bool | date | None` (`date` includes `datetime`).
-// shortcut: `int` is i64 (Pietto's Int is bigint; no corpus literal leaves it), widen if one must.
+// `int` is i128: PIE-S2364 bounds a source Int literal to -2**63..=2**63 before its sign is applied.
 #[derive(Debug, Clone)]
 pub enum StaticValue {
     None,
     Bool(bool),
-    Int(i64),
+    Int(i128),
     Float(f64),
     Str(String),
     /// `datetime.date` as (year, month, day).

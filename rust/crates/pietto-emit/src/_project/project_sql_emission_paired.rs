@@ -741,6 +741,13 @@ pub fn project_form(
 ) -> Option<usize> {
     use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
     use pietto_project_core::_project::trusted_source::ProjectSource;
+    #[cfg(feature = "forge-hooks")]
+    if let Some(reader) = crate::_project::forge_hooks::hook::<fn(&str) -> Option<Option<usize>>>(
+        "pairing.project_form",
+    ) && let Some(answer) = reader(pietto_project_core::_project::forge_hooks::caller())
+    {
+        return answer;
+    }
     if crate::_project::project_sql_emission_rows::AS_MAIN.with(std::cell::Cell::get)
         || request.family != "mysql"
     {
@@ -798,6 +805,13 @@ pub fn sql_text(sql: &str) -> String {
 
 /// py: `_project/project_sql_emission_paired.py:529`
 pub fn sql_form(sql: &str, form: usize) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(reader) =
+        crate::_project::forge_hooks::hook::<fn(&str, usize) -> Option<bool>>("pairing.sql_form")
+        && let Some(answer) = reader(sql, form)
+    {
+        return answer;
+    }
     _form(1, &sql_text(sql), &_Names::new(), form..form + 1) == Some(form)
 }
 
@@ -891,6 +905,13 @@ pub fn compiled_text(
 pub fn compiled_form(
     records: &pietto_project_base::_project::project_compiled_schema::Records,
 ) -> Option<usize> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(reader) = crate::_project::forge_hooks::hook::<fn(&str) -> Option<Option<usize>>>(
+        "pairing.compiled_form",
+    ) && let Some(answer) = reader(pietto_project_core::_project::forge_hooks::caller())
+    {
+        return answer;
+    }
     if crate::_project::project_sql_emission_rows::AS_MAIN.with(std::cell::Cell::get)
         || !FORMS.iter().any(|form| records.len() as i64 == form.3)
     {

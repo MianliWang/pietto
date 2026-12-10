@@ -1,0 +1,318 @@
+//! `tests/test_execution_api_errors.py` (base `c32efdd`): the PIE-R error surface of the public
+//! execution alpha.
+
+use std::sync::Arc;
+
+use pietto_exec::_project::project_mysql_view_source::{
+    ViewLimits, ViewSourceError, lex, recognize_view,
+};
+use pietto_exec::_project::project_mysql_view_source_verification::{
+    SourceObject, security_paths, verify_closure, verify_view,
+};
+use pietto_execution::execution::_errors::{self as errors, Raised};
+use pietto_plan::_project::project_sql_emission_parameters::PyValue;
+
+const MYSQL_VIEW: &str = "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY INVOKER VIEW `v` AS select `t`.`id` AS `id` from `t`";
+
+fn mysql_key() -> (String, String) {
+    ("s".to_owned(), "v".to_owned())
+}
+
+fn recognize(
+    sql: &str,
+    limits: &ViewLimits,
+) -> Result<pietto_exec::_project::project_mysql_view_source::ViewDefinition, ViewSourceError> {
+    recognize_view(&mysql_key(), sql, "utf8mb4", "utf8mb4_0900_bin", limits)
+}
+
+fn text(value: &str) -> PyValue {
+    PyValue::Str(pyvalue::PyStr::from(value))
+}
+
+fn object(
+    key: (String, String),
+    kind: &str,
+    engine: Option<&str>,
+    column: [&str; 3],
+    view: Option<pietto_exec::_project::project_mysql_view_source::ViewDefinition>,
+) -> Arc<SourceObject> {
+    Arc::new(SourceObject {
+        key,
+        kind: kind.to_owned(),
+        engine: engine.map(str::to_owned),
+        columns: vec![column.iter().map(|c| text(c)).collect()],
+        view: view.map(Arc::new),
+        context: vec![],
+        native_definition: String::new(),
+    })
+}
+
+/// `_mysql_reader_refusal(word)`: the refusal with `word` that Pietto's MySQL source reader
+/// raises.
+fn mysql_reader_refusal(word: &str) -> ViewSourceError {
+    let limits = ViewLimits::default;
+    let view = recognize(MYSQL_VIEW, &limits()).unwrap();
+    let call = MYSQL_VIEW.replace("`t`.`id` AS", "abs(`t`.`id`) AS");
+    let table = object(
+        ("s".into(), "t".into()),
+        "BASE TABLE",
+        Some("InnoDB"),
+        ["id", "VIRTUAL GENERATED", ""],
+        None,
+    );
+    let cycle = recognize(&MYSQL_VIEW.replace("`t`", "`v`"), &limits()).unwrap();
+    let result: Result<(), ViewSourceError> = match word {
+        "MYSQL_VIEW_LEXICAL_CONTEXT" => {
+            let mut forged = view.clone();
+            forged.collation = "utf8mb4_0900_ai_ci".into();
+            verify_view(&forged, &limits()).map(drop)
+        }
+        "MYSQL_VIEW_UNQUALIFIED_CALL" => recognize(&call, &limits())
+            .and_then(|v| verify_view(&v, &limits()))
+            .map(drop),
+        "MYSQL_VIEW_NESTING" => lex(
+            &format!("select {}1{}", "(".repeat(49), ")".repeat(49)),
+            &limits(),
+        )
+        .map(drop),
+        "MYSQL_SOURCE_READ_TIME_GENERATED" => verify_closure(
+            std::slice::from_ref(&table.key),
+            std::slice::from_ref(&table),
+            &[],
+            &limits(),
+        )
+        .map(drop),
+        "MYSQL_VIEW_DEPENDENCY_CYCLE" => verify_closure(
+            &[mysql_key()],
+            &[object(
+                mysql_key(),
+                "VIEW",
+                None,
+                ["id", "", ""],
+                Some(cycle),
+            )],
+            &[],
+            &limits(),
+        )
+        .map(drop),
+        "MYSQL_VIEW_DEFINITION_SIZE" => lex(
+            MYSQL_VIEW,
+            &ViewLimits {
+                bytes: 8,
+                ..limits()
+            },
+        )
+        .map(drop),
+        "MYSQL_VIEW_TOKEN_LIMIT" => lex(
+            MYSQL_VIEW,
+            &ViewLimits {
+                tokens: 8,
+                ..limits()
+            },
+        )
+        .map(drop),
+        "MYSQL_VIEW_EDGE_LIMIT" => recognize(
+            MYSQL_VIEW,
+            &ViewLimits {
+                edges: 0,
+                ..limits()
+            },
+        )
+        .map(drop),
+        "MYSQL_VIEW_RESOURCE_LIMIT" => verify_view(
+            &view,
+            &ViewLimits {
+                depth: 0,
+                ..limits()
+            },
+        )
+        .map(drop),
+        "MYSQL_VIEW_SECURITY_LIMIT" => security_paths(
+            &[mysql_key()],
+            &[],
+            "reader@%",
+            "NONE",
+            &ViewLimits {
+                edges: 0,
+                ..limits()
+            },
+        )
+        .map(drop),
+        "MYSQL_VIEW_OBJECT_LIMIT" => verify_closure(
+            std::slice::from_ref(&table.key),
+            std::slice::from_ref(&table),
+            &[],
+            &ViewLimits {
+                objects: 0,
+                ..limits()
+            },
+        )
+        .map(drop),
+        _ => unreachable!("{word}"),
+    };
+    let caught = result.expect_err(word);
+    assert_eq!(caught.0, word);
+    caught
+}
+
+/// tests/test_execution_api_errors.py::test_a_mysql_source_reader_refusal_keeps_its_word
+#[test]
+fn test_a_mysql_source_reader_refusal_keeps_its_word() {
+    for (word, code) in [
+        ("MYSQL_VIEW_LEXICAL_CONTEXT", "PIE-R2007"),
+        ("MYSQL_VIEW_UNQUALIFIED_CALL", "PIE-R2007"),
+        // A bound of depth whose word also names an unbalanced parenthesis.
+        ("MYSQL_VIEW_NESTING", "PIE-R2007"),
+        ("MYSQL_SOURCE_READ_TIME_GENERATED", "PIE-R2007"),
+        // A bound of depth whose word also names a cycle among views.
+        ("MYSQL_VIEW_DEPENDENCY_CYCLE", "PIE-R2007"),
+        ("MYSQL_VIEW_DEFINITION_SIZE", "PIE-R3004"),
+        ("MYSQL_VIEW_TOKEN_LIMIT", "PIE-R3004"),
+        ("MYSQL_VIEW_EDGE_LIMIT", "PIE-R3004"),
+        ("MYSQL_VIEW_RESOURCE_LIMIT", "PIE-R3004"),
+        ("MYSQL_VIEW_SECURITY_LIMIT", "PIE-R3004"),
+        ("MYSQL_VIEW_OBJECT_LIMIT", "PIE-R3004"),
+    ] {
+        let error = mysql_reader_refusal(word);
+        let raised = Raised::new(
+            (
+                "pietto._project.project_mysql_view_source",
+                "ViewSourceError",
+            ),
+            &error.0,
+        );
+        for (deadline, expected) in [(false, code), (true, "PIE-R3001")] {
+            let refusal =
+                errors::attempt_failure(&raised, Some("admission"), deadline, true, false);
+            let (_, entry) = errors::CODES
+                .iter()
+                .find(|(c, _)| *c == expected)
+                .expect("a code");
+            assert_eq!(
+                refusal.__str__().as_deref(),
+                Some(
+                    format!(
+                        "{expected} {}: {} (detail={word}, phase=admission, cause=ViewSourceError)",
+                        entry[0], entry[1]
+                    )
+                    .as_str()
+                ),
+                "{word} deadline={deadline}"
+            );
+        }
+    }
+}
+
+/// tests/test_execution_api_errors.py::test_public_errors_carry_no_credential_or_chained_driver_exception
+///
+/// Python cleared the ambient `PG*`/TLS/`PSYCOPG_IMPL` variables and stubbed the PyArrow pin
+/// check: here the case runs in a child process with an empty environment, and the pin check is
+/// the shell's "met" answer. A Rust error chains nothing by construction (no `__cause__`).
+#[test]
+fn test_public_errors_carry_no_credential_or_chained_driver_exception() {
+    const CASE: &str = "public-errors";
+    if std::env::var(crate::forge_l5fp_exec1::CHILD).as_deref() != Ok(CASE) {
+        let done = crate::forge_l5fp_exec1::child(
+            "test_execution_api_errors::test_public_errors_carry_no_credential_or_chained_driver_exception",
+            CASE,
+            &[],
+        );
+        assert!(
+            done.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&done.stdout),
+            String::from_utf8_lossy(&done.stderr)
+        );
+        return;
+    }
+    use crate::forge_l5fp_exec1::test_execution_api_postgres_adbc::{compiled, example, supported};
+    use pietto_execution::execution::_access::{
+        ExecutionLimits, PostgresAccess, PostgresDeploymentPremise,
+    };
+    use pietto_execution::execution::_errors::ExecutionError;
+    use pietto_execution::execution::_handle::execute;
+    use pietto_execution::py::{Instance, Value};
+    const PASSWORD: &str = "pw-3a9d71-never-shown";
+    let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|_, _, _| Ok(()));
+    let s = |t: &str| Value::Str(pyvalue::PyStr::from(t));
+    let query = compiled(
+        &example("public-errors", ""),
+        "table",
+        "active_items",
+        "preserve",
+    );
+    let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
+        PostgresDeploymentPremise {
+            schemas: Value::Tuple(vec![s("fixture"), s("pg_catalog")]),
+        },
+    )));
+    let access = |host: &str, port: u16, sslmode: &str| {
+        Value::Object(Instance::PostgresAccess(Arc::new(PostgresAccess {
+            host: s(host),
+            port: Value::Int(i64::from(port).into()),
+            database: s("app"),
+            user: s("reader"),
+            password: s(PASSWORD),
+            sslmode: s(sslmode),
+            ca_file: Value::None,
+        })))
+    };
+    let run = |access: Value| {
+        execute(
+            &Value::Object(Instance::CompiledQuery(query.clone())),
+            &s("postgres_rows"),
+            &access,
+            &premise,
+            &Value::Object(Instance::ExecutionLimits(Arc::new(
+                ExecutionLimits::default(),
+            ))),
+            &s("stable"),
+            &Value::None,
+            &Value::None,
+            &supported(),
+        )
+    };
+    let Err(refused) = run(access("/var/run/postgresql", 5432, "require")) else {
+        panic!("a socket access was accepted")
+    };
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        listener.local_addr().expect("address").port()
+    };
+    let handle = run(access("127.0.0.1", port, "disable")).unwrap_or_else(|_| panic!("refused"));
+    let Err(ExecutionError::AttemptFailed(failed)) = handle.__enter__().map(drop) else {
+        panic!("not an AttemptFailed")
+    };
+    if cfg!(unix) {
+        assert_eq!(failed.failure.cause.as_deref(), Some("OperationalError"));
+    } else {
+        // No null character device to name in libpq's file options: the attempt is refused
+        // before it connects (0.2.3's `Path("/dev/null").stat()` fails there too).
+        let failure = (
+            failed.failure.cause.as_deref(),
+            failed.failure.detail.as_deref(),
+        );
+        assert_eq!(
+            failure,
+            (Some("ExecutionError"), Some("EXECUTION_NULL_DEVICE"))
+        );
+    }
+    for (text, rendered) in [
+        (
+            refused.failure.__str__().unwrap_or_default(),
+            format!("{refused:?}"),
+        ),
+        (
+            failed.failure.__str__().unwrap_or_default(),
+            format!("{failed:?}"),
+        ),
+    ] {
+        assert!(!rendered.contains(PASSWORD) && !text.contains(&port.to_string()));
+        assert!(!text.contains("/var/run/postgresql"));
+    }
+    let outcome = failed.outcome.clone().expect("an outcome");
+    assert!(!format!("{outcome:?}").contains(PASSWORD));
+    assert_eq!(outcome.primary.as_ref(), Some(&*failed.failure));
+    assert!(!handle.__repr__().contains(PASSWORD));
+    assert!(!query.__repr__().unwrap_or_default().contains(PASSWORD));
+}

@@ -419,6 +419,14 @@ pub fn _insert_admission(
     mode: &str,
     vector: &Vector,
 ) -> JobResult<()> {
+    #[cfg(test)]
+    if let Some(error) = crate::_project::project_job_workspace::fault::at(
+        "_insert_admission",
+        &workspace.root,
+        None,
+    ) {
+        return Err(error);
+    }
     fence(c, owner)?;
     if c.query_row("SELECT 1 FROM job WHERE identity = ?", [job], |_| Ok(()))
         .optional()?
@@ -1246,9 +1254,13 @@ impl Runtime {
             _control: OnceLock::new(),
         });
         let control = Arc::clone(&runtime);
-        let thread = std::thread::Builder::new()
-            .name("pietto-runtime-control".to_owned())
-            .spawn(move || control._control_loop())?;
+        let thread = _start(
+            "pietto-runtime-control".to_owned(),
+            &runtime.root,
+            move || {
+                control._control_loop();
+            },
+        )?;
         let _ = runtime._control.set(thread);
         Ok(runtime)
     }
@@ -1937,6 +1949,12 @@ impl Runtime {
         workspace: &mut Option<Arc<Workspace>>,
         handle: &str,
     ) -> JobResult<()> {
+        #[cfg(test)]
+        if let Some(error) =
+            crate::_project::project_job_workspace::fault::at("_admit", &self.root, None)
+        {
+            return Err(error);
+        }
         let (unit, wanted) = {
             let mut state = self._lock();
             let record = state.at(handle);
@@ -2009,17 +2027,21 @@ impl Runtime {
         Self::_event(record, "ADMITTED");
         let worker = Arc::clone(self);
         let target = handle.to_owned();
-        let thread = std::thread::Builder::new()
-            .name(format!(
-                "pietto-runtime-{}-{}",
-                unit.mode.to_lowercase(),
-                &handle[4..12]
-            ))
-            .spawn(move || {
-                // An exception out of the worker's `finally` ends the thread (Python's
-                // excepthook prints it; nothing is printed here).
-                let _ = worker._work(&target, admission);
-            })?;
+        let name = format!(
+            "pietto-runtime-{}-{}",
+            unit.mode.to_lowercase(),
+            &handle[4..12]
+        );
+        let thread = _start(name, &self.root, move || {
+            // An exception out of the worker's `finally` ends the thread (Python's
+            // excepthook prints it; nothing is printed here).
+            let _raised = worker._work(&target, admission);
+            #[cfg(test)]
+            if let Err(error) = &_raised {
+                let raised = (worker.root.clone(), exception(error).1);
+                (RAISED.lock().unwrap_or_else(PoisonError::into_inner)).push(raised);
+            }
+        })?;
         // Only a started worker is joined on close.
         state.at(handle).thread = Some(Arc::new(thread));
         Ok(())
@@ -2828,6 +2850,79 @@ fn stopped(_stop: Raised) -> JobError {
     })
 }
 
+/// `threading.Thread(target=..., name=...).start()`: a thread that cannot start raises CPython's
+/// `RuntimeError("can't start new thread")`.
+fn _start(
+    name: String,
+    _root: &str,
+    target: impl FnOnce() + Send + 'static,
+) -> JobResult<JoinHandle<()>> {
+    let builder = std::thread::Builder::new().name(name);
+    // Test seam (ruling Q2(b)): Python's runtime tests make `Thread.start` fail.
+    #[cfg(test)]
+    let started = match crate::_project::project_job_workspace::fault::at("spawn", _root, None) {
+        Some(_) => Err(std::io::Error::from_raw_os_error(
+            rustix::io::Errno::AGAIN.raw_os_error(),
+        )),
+        None => builder.spawn(target),
+    };
+    #[cfg(not(test))]
+    let started = builder.spawn(target);
+    started.map_err(|_| {
+        JobError::Raised(pietto_plan::_project::project_sql_plan::Raised::new(
+            "RuntimeError",
+            "can't start new thread",
+        ))
+    })
+}
+
+/// Test-only (L5 ruling Q2(b): Python's tests collect `threading.excepthook`): the root and
+/// `str(error)` of each error that ended a worker thread.
+#[cfg(test)]
+pub(crate) static RAISED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Test-only (L5 ruling Q2(b): Python's test sets `opened._used` under `opened._cond`).
+#[cfg(all(test, target_os = "linux"))]
+impl Runtime {
+    pub(crate) fn forge_used(&self, used: Vector) {
+        self._lock()._used = used;
+    }
+    pub(crate) fn forge_worker_finished(&self, handle: &str) -> Option<bool> {
+        let mut state = self._lock();
+        state
+            .at(handle)
+            .thread
+            .as_ref()
+            .map(|thread| thread.is_finished())
+    }
+}
+
+/// Test-only seam (L5 ruling Q2(b): `tests/test_jobs_runtime.py` patches `rt._owner` with
+/// SIMULATED_NATIVE_IO owners): set, `_owner` hands its compiled PostgreSQL owner to the hook.
+#[cfg(test)]
+pub(crate) static OWNER: OnceLock<
+    fn(
+        pietto_exec::_project::project_execution_postgres::PostgresExecution,
+    ) -> Rc<RefCell<dyn CaptureOwner>>,
+> = OnceLock::new();
+
+/// Test seam (feature `forge-seam`, L5 ruling Q2(b): `tests/test_execution_api_save.py` patches
+/// `PostgresADBCExecution.open`, `__next__` and `close`): set, `_owner` hands its compiled ADBC
+/// owner to the hook. No release build enables the feature.
+#[cfg(feature = "forge-seam")]
+pub static ADBC_OWNER: OnceLock<
+    fn(
+        pietto_exec::_project::project_execution_postgres_adbc::PostgresADBCExecution,
+    ) -> Rc<RefCell<dyn CaptureOwner>>,
+> = OnceLock::new();
+
+/// Test seam (feature `forge-seam`, L5 ruling Q2(b): `tests/test_execution_recovery.py` wraps
+/// `_owner` to record each built owner's clocks and raise): set, `_owner` returns the hook's
+/// error for an owner it built. No release build enables the feature.
+#[cfg(feature = "forge-seam")]
+pub static BUILT_OWNER: OnceLock<fn(&NativeSource, &dyn CaptureOwner) -> JobResult<()>> =
+    OnceLock::new();
+
 /// py: `_project/project_job_runtime.py:1705`
 /// The route's own native owner over the original compiled request, and its control lane
 /// face; the managed premise is built over this binding's own sources.
@@ -2849,6 +2944,9 @@ pub fn _owner(
         RefinedExecutionRequest, verify_refined_execution,
     };
 
+    // Test seam: Python's tests forbid `_owner` for a request that must be refused first.
+    #[cfg(feature = "forge-seam")]
+    crate::_project::forge_seam::forbidden(&source.access)?;
     let sources = binding.artifact.fields().sources().to_vec();
     let schemas = source.schemas.clone();
     let basis = "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned();
@@ -2941,10 +3039,14 @@ pub fn _owner(
             }
         }
     };
-    Ok(match source.route.as_str() {
+    let built = match source.route.as_str() {
         "postgres_adbc" => {
             let owner = PostgresADBCExecution::new(request)?;
             let control = NativeOwner::PostgresAdbc(owner.control());
+            #[cfg(feature = "forge-seam")]
+            if let Some(hook) = ADBC_OWNER.get() {
+                return Ok((hook(owner), control));
+            }
             (
                 Rc::new(RefCell::new(owner)) as Rc<RefCell<dyn CaptureOwner>>,
                 control,
@@ -2961,10 +3063,21 @@ pub fn _owner(
         _ => {
             let owner = PostgresExecution::new(request)?;
             let control = NativeOwner::Postgres(owner.control());
-            (
-                Rc::new(RefCell::new(owner)) as Rc<RefCell<dyn CaptureOwner>>,
-                control,
-            )
+            #[cfg(test)]
+            if let Some(hook) = OWNER.get() {
+                return Ok((hook(owner), control));
+            }
+            // Test seam: Python's tests patch `_owner`'s PostgreSQL service read.
+            #[cfg(feature = "forge-seam")]
+            let owner = crate::_project::forge_seam::controlled(owner);
+            #[cfg(not(feature = "forge-seam"))]
+            let owner = Rc::new(RefCell::new(owner)) as Rc<RefCell<dyn CaptureOwner>>;
+            (owner, control)
         }
-    })
+    };
+    #[cfg(feature = "forge-seam")]
+    if let Some(hook) = BUILT_OWNER.get() {
+        hook(source, &*built.0.borrow())?;
+    }
+    Ok(built)
 }

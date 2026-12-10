@@ -1,7 +1,7 @@
 //! Mirror of `pietto.semantic.capability_signatures` (`src/pietto/semantic/capability_signatures.py`, 1308 lines; Pietto 191f0eed).
 //!
 //! The fact tables come from `crate::generated::capability_tables` (see `capability_inventory`);
-//! the import-time builders (`_evidence`, `_fact`, `_freeze_signatures`, `_*_evidence`) have no
+//! the import-time builders (`_evidence`, `_fact`, `_*_evidence`) have no
 //! Rust twin.
 
 use std::sync::{Arc, LazyLock};
@@ -13,7 +13,14 @@ use crate::semantic::capability_facts::{
 };
 use crate::semantic::capability_inventory::{is_in, operands_are};
 
-const FREEZE: &str = "Capability signatures";
+const FREEZE: &str = "Capability signatures forbid exact duplicate facts";
+
+/// py: `_freeze_signatures`'s duplicate refusal (the generated tables run it through `facts_from_rows`).
+pub fn _freeze_signatures(
+    facts: &[Arc<CapabilityFact>],
+) -> Result<Vec<Arc<CapabilityFact>>, pyvalue::PyError> {
+    crate::semantic::capability_facts::_freeze_facts(facts, FREEZE)
+}
 
 /// py: `_SCALAR_SIGNATURES` (subject, operation, operands)
 pub const _SCALAR_SIGNATURES: &[(&str, &str, &[&str])] = &[

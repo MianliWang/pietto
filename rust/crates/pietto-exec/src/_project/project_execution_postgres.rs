@@ -30,9 +30,8 @@ use pyvalue::{PyInt, PyStr};
 
 use crate::_project::project_execution::{
     CompiledExecution, CompiledOwner, ExecutionError, ExecutionFailure, ExecutionFailureBase,
-    ExecutionOutcome, ExecutionRequest, execution_arguments, pinned, pinned_modules,
-    refuse_ambient, request_state, results_raised, verify_compiled_owner, verify_execution_limits,
-    verify_execution_request,
+    ExecutionOutcome, ExecutionRequest, execution_arguments, pinned, refuse_ambient, request_state,
+    results_raised, verify_compiled_owner, verify_execution_limits, verify_execution_request,
 };
 use crate::_project::project_execution_binding_verification::State;
 use crate::_project::project_execution_nested::{
@@ -59,22 +58,6 @@ use crate::_project::project_refinement_enumeration::{
     refinement_state, verify_refined_execution,
 };
 use crate::py::{ArtifactFields, PostgresAccessOrMySQLAccess as Access};
-
-/// py: `_project/project_execution_postgres.py:59`
-/// The pinned driver closure of `pietto[execute-postgres]`; the client is compiled in, so no
-/// module of it is ever imported (PL.149, owner option C).
-pub const DRIVERS: &[(&str, &str, Option<&str>)] = &[
-    ("psycopg", "3.3.9", None),
-    ("psycopg-binary", "3.3.9", None),
-];
-
-/// py: `_project/project_execution_postgres.py:60`
-/// Each pinned package's file, found without running it and owned by its pinned distribution's
-/// RECORD: a shadowing copy is still refused (EXECUTION_DRIVER_VERSION).
-pub const DRIVER_ORIGINS: &[(&str, &str, &str)] = &[
-    ("psycopg-binary", "3.3.9", "psycopg_binary"),
-    ("psycopg", "3.3.9", "psycopg"),
-];
 
 /// What an attempt raises: Pietto's own exception (class and code), or the driver's unchanged
 /// (its class and SQLSTATE; its message is read only for the cancel observation).
@@ -138,14 +121,14 @@ fn utf8(sql: &[u8]) -> Result<String, OwnerError> {
 }
 
 /// py: `_project/project_execution_postgres.py:63`
-/// The pinned distributions from their metadata alone (`pinned_modules` with no import): psycopg,
-/// psycopg-binary and a findable `psycopg_c` never load, so `PSYCOPG_IMPL` and psycopg's
-/// implementation choice, which 0.2.3 refuses, select nothing here (PL.149, ALPHA-COMPAT).
+/// The pinned closure of `pietto[execute-postgres]`, which is PyArrow alone: the client is
+/// compiled in, so no psycopg distribution is checked, found or imported, and `PSYCOPG_IMPL` or
+/// a findable `psycopg_c` selects nothing (PL.149; ALPHA-COMPAT 5, lane l5pgdeps).
 ///
 /// # Errors
-/// `pinned_modules`'s (EXECUTION_DEPENDENCY_MISSING, EXECUTION_DRIVER_VERSION).
+/// [`pinned`]'s (EXECUTION_DEPENDENCY_MISSING, ARROW_DEPENDENCY_VERSION).
 pub fn drivers() -> Result<(), Raised> {
-    pinned_modules(DRIVERS, "EXECUTION_DRIVER_VERSION", DRIVER_ORIGINS)
+    pinned()
 }
 
 /// py: `_project/project_execution_postgres.py:98`
@@ -167,10 +150,9 @@ fn ceil(x: f64) -> i64 {
 /// `EXECUTION_TARGET` for an access of another engine, the driver's connection error.
 pub fn _connect(request: &ExecutionRequest) -> Result<Connection, OwnerError> {
     refuse_ambient(&["PG"])?;
-    drivers()?;
     // The Arrow owner loads before the connection: without PyArrow the attempt is refused here,
     // never after the server ran its statement.
-    pinned()?;
+    drivers()?;
     // As on the ADBC route, a child of the null character device names no CA, CRL, client
     // certificate or key, so the client never falls back to the ~/.postgresql defaults.
     if !null_device() {
@@ -213,6 +195,14 @@ pub fn _connect(request: &ExecutionRequest) -> Result<Connection, OwnerError> {
 
 /// `stat.S_ISCHR(Path("/dev/null").stat().st_mode)` (0 when the stat fails).
 pub(crate) fn null_device() -> bool {
+    // Test seam (feature `forge-hooks`): `monkeypatch.setattr(pg, "Path", Device)`: the stat of
+    // the path (`Ok(is a character device)`, or the stat's error).
+    #[cfg(feature = "forge-hooks")]
+    if let Some(stat) = pietto_emit::_project::forge_hooks::hook::<fn(&str) -> std::io::Result<bool>>(
+        "project_execution_postgres.Path.stat",
+    ) {
+        return stat("/dev/null").unwrap_or(false);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
@@ -566,6 +556,18 @@ struct Timer {
 
 /// The source of `PostgresExecution::id`.
 static OWNERS: AtomicU64 = AtomicU64::new(1);
+
+/// The `forge-hooks` replacement of `Cursor.fetchmany` in `_read` (`(owner, size)`; `None` reads).
+#[cfg(feature = "forge-hooks")]
+pub type FetchFault = fn(&PostgresExecution, usize) -> Option<PgError>;
+
+/// The `forge-hooks` spies of `_next` (Python's `ExecutionPayloads` replacement):
+/// `ExecutionPayloads.accept` runs on the owner right after a batch is accepted.
+#[cfg(feature = "forge-hooks")]
+pub type AcceptSpy = fn(&mut PostgresExecution);
+/// `ManagedBatch.close` sees a refused batch right after `_next` closed it.
+#[cfg(feature = "forge-hooks")]
+pub type CloseSpy = fn(&ManagedBatch);
 
 /// py: `_project/project_execution_postgres.py:177`
 pub struct PostgresExecution {
@@ -1610,6 +1612,12 @@ impl PostgresExecution {
         };
         let rows: Vec<Value> = rows.into_iter().map(Value::Tuple).collect();
         let mut batch = payloads.accept(&rows)?;
+        #[cfg(feature = "forge-hooks")]
+        if let Some(spy) =
+            pietto_emit::_project::forge_hooks::hook::<AcceptSpy>("ExecutionPayloads.accept")
+        {
+            spy(self);
+        }
         let checked = (|| {
             self._check_profile_bytes(0)?;
             let public = self._payloads.as_ref().map_or(0, |p| p.bytes);
@@ -1624,6 +1632,12 @@ impl PostgresExecution {
         })();
         if let Err(error) = checked {
             batch.close();
+            #[cfg(feature = "forge-hooks")]
+            if let Some(spy) =
+                pietto_emit::_project::forge_hooks::hook::<CloseSpy>("ManagedBatch.close")
+            {
+                spy(&batch);
+            }
             return Err(error);
         }
         Ok(Some(batch))
@@ -1637,7 +1651,18 @@ impl PostgresExecution {
     pub fn _read(&mut self) -> Result<Vec<Vec<Value>>, OwnerError> {
         let size = usize::try_from(self.request.limits.batch_rows).unwrap_or(0);
         let nested = self._payloads.as_ref().is_some_and(|p| p.nested);
-        match self.cursor()?.fetchmany(size) {
+        // Test seam (feature `forge-hooks`): Python's `monkeypatch.setattr(Cursor, "fetchmany",
+        // fail)`; the replacement answers its error, or `None` for the real fetch.
+        #[cfg(feature = "forge-hooks")]
+        let fault = pietto_emit::_project::forge_hooks::hook::<FetchFault>("Cursor.fetchmany")
+            .and_then(|fault| fault(self, size));
+        #[cfg(not(feature = "forge-hooks"))]
+        let fault: Option<PgError> = None;
+        let fetched = match fault {
+            Some(error) => Err(error),
+            None => self.cursor()?.fetchmany(size),
+        };
+        match fetched {
             Ok(rows) => Ok(rows.into_iter().map(result_row).collect()),
             Err(error) if !nested || error.sqlstate.is_some() => Err(error.into()),
             // A server state keeps its own classification; a loader message can carry result
@@ -2095,3 +2120,24 @@ impl CompiledOwner for PostgresExecution {
         Some(self)
     }
 }
+
+// L5 forge ports that reach the owner's private state (L5-FORGE-INDEX §3), and the integration
+// tests' builders they share, each declared once: one copy of `forge::project`'s directory counter,
+// so parallel tests of two forge modules never reuse (and remove) each other's project directory.
+#[cfg(test)]
+#[path = "../../tests/forge/mod.rs"]
+mod forge;
+#[cfg(test)]
+mod forge_l5fp_exec2;
+// Each of its tests drives the route to the scripted server, and the route needs the null
+// character device: Windows refuses it
+// (`forge_l5fp_exec2::test_windows_refuses_the_route_at_the_null_device`).
+#[cfg(all(test, unix))]
+mod forge_l5fp_exec3;
+#[cfg(test)]
+mod forge_l5fp_qbir1;
+#[cfg(test)]
+mod forge_tests;
+#[cfg(test)]
+#[path = "../../tests/scripted/mod.rs"]
+mod scripted;

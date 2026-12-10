@@ -1,0 +1,12 @@
+shape Row:
+    id: Int
+    name: Text | None
+source rows: Row = postgres.table("public.users")
+query result:
+    let seed:
+        values(id: Int, name: Text | None):
+            1, "a"
+            2, None
+    union all:
+        from seed
+        from rows

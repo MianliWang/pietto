@@ -15,7 +15,7 @@ use pietto_ast::ast_nodes::{
 };
 use pietto_ast::window_identity::{WindowFunctionIdentity, WindowFunctionRole};
 use pietto_diag::errors::{Diagnostic, Severity};
-use pyvalue::PyError;
+use pyvalue::{PyError, PyInt};
 
 use crate::py::{
     FrameValueWindowComputationOrWindowComputationUnsupported as FrameValueOutcome,
@@ -47,7 +47,7 @@ use crate::semantic::window_semantics::{
     WindowComputationUnsupported, WindowExpressionSemanticFact, WindowExpressionStage,
     WindowExpressionUnsupported, WindowFunctionFramePolicy, WindowFunctionFramePolicyKind,
     WindowNthDirection, WindowNullTreatment, WindowOccurrenceIdentity, WindowResultAvailability,
-    WindowResultAvailabilityKind, checked, saturated_i64,
+    WindowResultAvailabilityKind, checked,
 };
 
 type TypeExpansions = IndexMap<Id<TypeExpr>, Arc<ResolvedType>>;
@@ -234,16 +234,15 @@ pub(crate) fn bounded(expression: Expr) -> Option<BoundedExpr> {
     })
 }
 
-/// The `int` value of an `int` literal (`type(e) is LiteralExpr and type(e.value) is int`),
-/// clamped to i64 (`saturated_i64`).
-pub(crate) fn int_literal(ast: &Ast, expression: Expr) -> Option<i64> {
+/// The `int` value of an `int` literal (`type(e) is LiteralExpr and type(e.value) is int`).
+pub(crate) fn int_literal(ast: &Ast, expression: Expr) -> Option<PyInt> {
     let Expr::LiteralExpr(literal) = expression else {
         return None;
     };
     let LiteralValue::Int(value) = &ast.get(literal).value else {
         return None;
     };
-    Some(saturated_i64(value))
+    Some(value.clone())
 }
 
 /// py: `semantic/window_navigation_analysis.py:190`
@@ -493,7 +492,7 @@ pub fn analyze_navigation_computation_arguments(
     let offset_fact = if arguments.len() == 1 {
         NavigationOffsetFact {
             expression: None,
-            effective_value: Some(1),
+            effective_value: Some(PyInt::from(1)),
             span: call_span.clone(),
         }
     } else {
@@ -509,11 +508,13 @@ pub fn analyze_navigation_computation_arguments(
             }
         } else {
             match (offset_expression, int_literal(ast, offset_expression)) {
-                (Expr::LiteralExpr(literal), Some(value)) if value >= 0 => NavigationOffsetFact {
-                    expression: Some(PositionExpr::LiteralExpr(literal)),
-                    effective_value: Some(value),
-                    span: ast.get(literal).span.clone(),
-                },
+                (Expr::LiteralExpr(literal), Some(value)) if value >= PyInt::from(0) => {
+                    NavigationOffsetFact {
+                        expression: Some(PositionExpr::LiteralExpr(literal)),
+                        effective_value: Some(value),
+                        span: ast.get(literal).span.clone(),
+                    }
+                }
                 _ => {
                     return unsupported(
                         diagnostics,
@@ -644,9 +645,10 @@ pub fn analyze_navigation_computation_arguments(
             default_type.nullability
         });
     }
-    let formula = if offset_fact.effective_value == Some(0) && value_always_null {
+    let zero = offset_fact.effective_value == Some(PyInt::from(0));
+    let formula = if zero && value_always_null {
         &*_ZERO_ALWAYS_NULL_RESULT_FORMULA
-    } else if offset_fact.effective_value == Some(0) {
+    } else if zero {
         &*_ZERO_RESULT_FORMULA
     } else {
         &*_BOUNDARY_RESULT_FORMULA
@@ -913,7 +915,7 @@ pub fn analyze_frame_value_computation_arguments(
                 PositionExpr::ParameterRefExpr(parameter)
             }
             Expr::LiteralExpr(literal)
-                if int_literal(ast, position).is_some_and(|value| value >= 1) =>
+                if int_literal(ast, position).is_some_and(|value| value >= PyInt::from(1)) =>
             {
                 PositionExpr::LiteralExpr(literal)
             }

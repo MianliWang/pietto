@@ -6,7 +6,6 @@
 //! verification's byte recognizer) over each rendered native statement and six mutants of it;
 //! the oracle facts are
 //! `tools/exec1/dump_render.py` (191f0eed). SQL text, uses (domain, index, owner, value repr) and arguments, or the error.
-#![recursion_limit = "1024"]
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -1,0 +1,9 @@
+shape Row:
+    id: Int
+    name: Text | None
+source rows: Row = postgres.table("public.users")
+query result:
+    from rows
+    select:
+        label = name
+        id

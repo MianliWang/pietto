@@ -53,6 +53,10 @@ impl CanonicalCapabilityProviderInputs {
 pub fn canonical_capability_provider_inputs(
     key: &Arc<CapabilityKey>,
 ) -> CanonicalCapabilityProviderInputs {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit(
+        "semantic.capability_providers.canonical_capability_provider_inputs",
+    );
     let (facts, complete, reason) = match key.domain {
         CapabilityDomain::LogicalType | CapabilityDomain::Literal | CapabilityDomain::Parameter => {
             let (facts, complete) = inventory_lookup_inputs(key);

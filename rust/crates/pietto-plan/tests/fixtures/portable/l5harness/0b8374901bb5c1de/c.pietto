@@ -1,0 +1,12 @@
+shape Row:
+    id: Int
+    amount: Int | None
+    category: Text | None
+source rows: Row = postgres.table("rows")
+table projected:
+    from rows
+    select:
+        id
+        amount
+        category
+export table projected

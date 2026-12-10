@@ -47,6 +47,8 @@ pub fn _completed_order_facts(
         ProjectEffectiveOutputCompletionEntry as E, ProjectRelationOrderingResult as Ordering,
     };
     use crate::py::ProjectExistingEffectiveOutputOrProjectCompletedEffectiveOutput as Entry;
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_completed_semantics._completed_order_facts");
     let mut result = Vec::new();
     for entry in &effective.entries {
         let owner = entry.owner();
@@ -144,6 +146,8 @@ pub fn _completed_row_references(
         ProjectFinalOutputRoot,
     };
     use pietto_ast::ast_nodes::{Expr, NameOrDotted};
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_completed_semantics._completed_row_references");
     let mut result = Vec::new();
     for entry in &effective.entries {
         let E::ProjectCompletedEffectiveOutput(entry) = entry else {
@@ -3246,6 +3250,10 @@ pub fn build_project_completed_semantic_result(
     ast: &mut Ast,
     semantic_result: &std::sync::Arc<crate::_project::model::ProjectSemanticResult>,
 ) -> crate::_project::project_completed_semantics::ProjectCompletedSemanticResult {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit(
+        "project_completed_semantics.build_project_completed_semantic_result",
+    );
     if let Some(reason) = _non_concrete_reason(semantic_result) {
         return ProjectCompletedSemanticResult::ProjectNonConcreteCompletedSemanticResult(
             ProjectNonConcreteCompletedSemanticResult::new(
@@ -3861,6 +3869,17 @@ pub fn _compiled_float_membership(
     r#use: &Record,
     value_type: &pietto_semantic::semantic::model::ValueType,
 ) -> _Compiled<bool> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(
+            &_CompiledRecords,
+            &Record,
+            &pietto_semantic::semantic::model::ValueType,
+        ) -> _Compiled<bool>,
+    >("semantics._compiled_float_membership")
+    {
+        return replaced(records, r#use, value_type);
+    }
     if value_type.resolved_type.name != "Float" {
         return Ok(false);
     }
@@ -4042,6 +4061,17 @@ pub fn _compiled_float_cell(
     records: &_CompiledRecords,
     address: &Address,
 ) -> _Compiled<Option<crate::ports::Cell>> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(
+            &dyn crate::ports::CompletionPort,
+            &_CompiledRecords,
+            &Address,
+        ) -> _Compiled<Option<crate::ports::Cell>>,
+    >("semantics._compiled_float_cell")
+    {
+        return replaced(port, records, address);
+    }
     use crate::ports::Cell;
     if let Some(nullsafe) = _compiled_nullsafe_cell(port, records, address)? {
         return Ok(Some(nullsafe));
@@ -4509,6 +4539,16 @@ pub fn _compiled_float_key_cell(
     port: &dyn crate::ports::CompletionPort,
     records: &_CompiledRecords,
 ) -> _Compiled<Option<crate::ports::Cell>> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(
+            &dyn crate::ports::CompletionPort,
+            &_CompiledRecords,
+        ) -> _Compiled<Option<crate::ports::Cell>>,
+    >("semantics._compiled_float_key_cell")
+    {
+        return replaced(port, records);
+    }
     use crate::ports::Cell;
     let by_kind = _by_kind(records);
     let get = |kind: &str| by_kind.get(kind).map(Vec::as_slice).unwrap_or(&[]);
@@ -4797,6 +4837,17 @@ pub fn _compiled_nullsafe_cell(
     records: &_CompiledRecords,
     address: &Address,
 ) -> _Compiled<Option<crate::ports::Cell>> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(
+            &dyn crate::ports::CompletionPort,
+            &_CompiledRecords,
+            &Address,
+        ) -> _Compiled<Option<crate::ports::Cell>>,
+    >("semantics._compiled_nullsafe_cell")
+    {
+        return replaced(port, records, address);
+    }
     use crate::ports::Cell;
     let by_kind = _by_kind(records);
     let get = |kind: &str| by_kind.get(kind).map(Vec::as_slice).unwrap_or(&[]);
@@ -4990,6 +5041,13 @@ pub fn _reads_a_parameter(
     function: Option<&str>,
     address: &Address,
 ) -> _Compiled<bool> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&_CompiledRecords, Option<&str>, &Address) -> _Compiled<bool>,
+    >("semantics._reads_a_parameter")
+    {
+        return replaced(records, function, address);
+    }
     if address.kind == "read" && matches!(function, Some("count" | "avg" | "min" | "max")) {
         return Ok(false);
     }
@@ -5012,6 +5070,13 @@ pub fn _reads_a_parameter(
 /// GROUP BY key included; `address` itself for a read of an input field, of an aggregate value
 /// or of any other record.
 pub fn _let_value(records: &_CompiledRecords, address: &Address) -> _Compiled<Address> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&_CompiledRecords, &Address) -> _Compiled<Address>,
+    >("semantics._let_value")
+    {
+        return replaced(records, address);
+    }
     if address.kind != "read" {
         return Ok(address.clone());
     }
@@ -5125,6 +5190,13 @@ pub fn _source_argument(
     function: &str,
     argument: &CompiledScalarFact,
 ) -> _Compiled<bool> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&_CompiledRecords, &str, &CompiledScalarFact) -> _Compiled<bool>,
+    >("semantics._source_argument")
+    {
+        return replaced(records, function, argument);
+    }
     use pietto_project_base::_project::project_compiled_schema::ScalarValue;
     use pietto_semantic::semantic::aggregates::{
         is_supported_count_argument, is_supported_numeric_argument,
@@ -5247,6 +5319,18 @@ pub fn _spread_cell(
     entry: &Record,
     family: &str,
 ) -> _Compiled<Option<Address>> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(
+            &dyn crate::ports::CompletionPort,
+            &_CompiledRecords,
+            &Record,
+            &str,
+        ) -> _Compiled<Option<Address>>,
+    >("semantics._spread_cell")
+    {
+        return replaced(port, records, entry, family);
+    }
     if family != "mysql" {
         return Ok(None);
     }
@@ -5300,6 +5384,37 @@ fn _realization_of(fact: &CompiledScalarFact) -> _Compiled<&crate::ports::Realiz
 }
 
 /// `ValueType(ResolvedType(name, kind), nullability)`.
+/// `expressions.resolved_comparison_value_type(left, right)`, the module function Python's
+/// derivation and verifier look up at call time (a `forge-hooks` stand-in when a test set one).
+fn _comparison_value_type(
+    left: &pietto_semantic::semantic::model::ValueType,
+    right: &pietto_semantic::semantic::model::ValueType,
+) -> (
+    Arc<pietto_semantic::semantic::model::ValueType>,
+    Option<&'static str>,
+) {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(
+            &pietto_semantic::semantic::model::ValueType,
+            &pietto_semantic::semantic::model::ValueType,
+        ) -> (
+            Arc<pietto_semantic::semantic::model::ValueType>,
+            Option<&'static str>,
+        ),
+    >("expressions.resolved_comparison_value_type")
+    {
+        return replaced(left, right);
+    }
+    pietto_semantic::semantic::expressions::resolved_comparison_value_type(
+        &Ast::new(),
+        left,
+        right,
+        None,
+        None,
+    )
+}
+
 fn _value_type(
     name: &str,
     kind: pietto_semantic::semantic::model::TypeKind,
@@ -5672,14 +5787,18 @@ pub fn derive_compiled_semantics(
     values: &[crate::ports::PyValue],
     parameters: Option<&[crate::ports::PyValue]>,
 ) -> _Compiled<Arc<CompiledCompletedSemanticResult>> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = crate::_project::forge_hooks::frame(
+        "project_completed_semantics.derive_compiled_semantics",
+    );
     use crate::_project::model::ProjectRowFieldNullability;
     use crate::ports::{PyValue, Realization};
     use pietto_project_base::_project::project_compiled_schema::{
         COLLECT_OPERATOR, selected_records,
     };
     use pietto_semantic::semantic::expressions::{
-        resolved_binary_value_type, resolved_comparison_value_type, resolved_like_value_type,
-        resolved_literal_value_type, resolved_unary_value_type,
+        resolved_binary_value_type, resolved_like_value_type, resolved_literal_value_type,
+        resolved_unary_value_type,
     };
     use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueTypeKind};
     use std::collections::{HashMap, HashSet};
@@ -6694,7 +6813,7 @@ pub fn derive_compiled_semantics(
                 let comparison =
                     |left: &pietto_semantic::semantic::model::ValueType,
                      right: &pietto_semantic::semantic::model::ValueType| {
-                        resolved_comparison_value_type(&Ast::new(), left, right, None, None)
+                        _comparison_value_type(left, right)
                     };
                 let mut error: Option<String> = None;
                 let bool_type = |nullability| _value_type("Bool", TypeKind::Builtin, nullability);
@@ -7157,13 +7276,7 @@ fn _scalar_call_type(
     let n = arguments.len();
     let comparison = |left: &pietto_semantic::semantic::model::ValueType,
                       right: &pietto_semantic::semantic::model::ValueType| {
-        pietto_semantic::semantic::expressions::resolved_comparison_value_type(
-            &Ast::new(),
-            left,
-            right,
-            None,
-            None,
-        )
+        _comparison_value_type(left, right)
     };
     let bool_type = |nullability| _value_type("Bool", TypeKind::Builtin, nullability);
     let mut error: Option<String> = None;
@@ -7363,6 +7476,10 @@ pub fn verify_compiled_semantics(
     port: &dyn crate::ports::CompletionPort,
     value: &Arc<CompiledCompletedSemanticResult>,
 ) -> Result<(), SchemaError> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = crate::_project::forge_hooks::frame(
+        "project_completed_semantics.verify_compiled_semantics",
+    );
     use crate::_project::model::ProjectRowFieldNullability;
     use crate::_project::project_single_match::{ProjectSingleMatchScope, ProjectSingleMatchUnit};
     use crate::ports::{PyValue, Realization};
@@ -7372,8 +7489,8 @@ pub fn verify_compiled_semantics(
     };
     use pietto_project_base::moved::_project::project_compiled_verification::need;
     use pietto_semantic::semantic::expressions::{
-        resolved_binary_value_type, resolved_comparison_value_type, resolved_like_value_type,
-        resolved_literal_value_type, resolved_unary_value_type,
+        resolved_binary_value_type, resolved_like_value_type, resolved_literal_value_type,
+        resolved_unary_value_type,
     };
     use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueTypeKind};
     use std::collections::{HashMap, HashSet};
@@ -8528,7 +8645,7 @@ pub fn verify_compiled_semantics(
                 let comparison =
                     |left: &pietto_semantic::semantic::model::ValueType,
                      right: &pietto_semantic::semantic::model::ValueType| {
-                        resolved_comparison_value_type(&Ast::new(), left, right, None, None)
+                        _comparison_value_type(left, right)
                     };
                 let bool_type = |nullability| _value_type("Bool", TypeKind::Builtin, nullability);
                 // `f(*types)` of a two-operand law: a TypeError for another arity.

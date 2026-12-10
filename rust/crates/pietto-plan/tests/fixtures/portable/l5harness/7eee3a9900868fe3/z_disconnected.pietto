@@ -1,0 +1,7 @@
+shape AuditRow:
+    id: Int
+source audit_rows: AuditRow = postgres.table("audit_rows")
+query audit_result:
+    from audit_rows
+    select:
+        id

@@ -1,0 +1,8 @@
+shape Left:
+    id: Json
+shape Right:
+    other: Json | None
+source lhs: Left = postgres.table("lhs")
+source rhs: Right = postgres.table("rhs")
+query result:
+    union distinct lhs, rhs

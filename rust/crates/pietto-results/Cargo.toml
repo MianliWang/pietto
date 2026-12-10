@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/main.rs); any [[test]] below it stays its own binary.
+autotests = false
 
 [lints]
 workspace = true
@@ -33,3 +35,10 @@ pyvalue = { path = "../pyvalue" }
 [dev-dependencies]
 # `_rebatch`'s concatenation in the interop test (already in the lock through arrow-ipc).
 arrow-select = { version = "=60.1.0", default-features = false }
+# The forge fixtures (L5-FORGE-INDEX §3): projects built from source text, `match=` as a regex.
+pietto-project = { path = "../pietto-project" }
+regex = "=1.13.1"
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

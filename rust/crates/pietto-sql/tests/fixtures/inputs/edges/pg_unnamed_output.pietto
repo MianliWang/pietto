@@ -1,0 +1,10 @@
+source people = postgres.table("people")
+table t:
+    from people
+    select:
+        name = nick
+        lower(email)
+query q:
+    from t
+    select:
+        lower

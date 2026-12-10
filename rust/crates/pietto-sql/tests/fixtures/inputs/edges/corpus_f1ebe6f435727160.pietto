@@ -1,0 +1,13 @@
+shape Order:
+    amount: Decimal(12, 2)
+    tax: Decimal(12, 2)
+source orders: Order = postgres.table("orders")
+table decimal_stats:
+    from orders
+    select:
+        total = sum(amount)
+        average = avg(amount - tax)
+        smallest = min(amount)
+        largest = max(amount)
+        known_values = count(amount + tax)
+        unique_values = count_distinct(amount)

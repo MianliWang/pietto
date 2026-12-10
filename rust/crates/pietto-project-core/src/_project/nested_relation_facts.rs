@@ -50,9 +50,7 @@ fn selected_collect(
     }
 }
 
-/// py: `_project/nested_relation_facts.py:35`; `collect_read` is `compare=False`. The
-/// `_require_nested_state` pair check is `module_semantic_fact_preservation`'s and runs where
-/// its owner builds the read facts.
+/// py: `_project/nested_relation_facts.py:35`; `collect_read` is `compare=False`.
 #[derive(Clone)]
 pub struct ProjectCollectOccurrenceFact {
     pub owner: Arc<ProjectDeclarationOccurrenceIdentity>,
@@ -106,6 +104,12 @@ impl ProjectCollectOccurrenceFact {
             .map(|symbol| _identity(&symbol.target_occurrence));
         if self.target != symbol_target {
             panic!("ValueError: Collect target must be its resolved relation.");
+        }
+        // py: line 94, `_require_nested_state(status, reason, operation="Collect")`.
+        if (self.status == ProjectNestedRelationFactStatus::Available)
+            != (self.reason == ProjectNestedRelationFactReason::ScalarBoundary)
+        {
+            panic!("ValueError: Collect fact availability must match its reason.");
         }
         if self.status == ProjectNestedRelationFactStatus::Unavailable {
             if self.nested_type.is_some() {

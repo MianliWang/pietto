@@ -179,11 +179,13 @@ impl ProjectSetInputScope {
         base_entry: ProjectEffectiveOutputEntry,
         available: Vec<ProjectEffectiveOutputCompletionEntry>,
     ) -> Self {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectSetInputScope.__post_init__");
         let owner = base_entry.owner();
         let set = set_definition(&owner);
         assert!(
             set.is_some() && completion.entries.contains(&base_entry),
-            "Set scope requires its exact completion owner."
+            "ValueError: Set scope requires its exact completion owner."
         );
         let topology = &completion.topology;
         assert!(
@@ -191,7 +193,7 @@ impl ProjectSetInputScope {
                 .blocked_owners
                 .iter()
                 .any(|item| Arc::ptr_eq(&owner, item)),
-            "Cyclic set scope cannot be constructed."
+            "ValueError: Cyclic set scope cannot be constructed."
         );
         let mut prefix: Vec<Arc<ProjectDeclarationOccurrence>> = topology.blocked_owners.clone();
         for predecessor in &completion.schedule {
@@ -206,14 +208,14 @@ impl ProjectSetInputScope {
                     .iter()
                     .zip(&prefix)
                     .all(|(entry, expected)| Arc::ptr_eq(&entry.owner(), expected)),
-            "Set scope requires the exact dependency-first available prefix."
+            "ValueError: Set scope requires the exact dependency-first available prefix."
         );
         for entry in &available {
             let retained = completion.find_owner(&entry.owner());
             let base = entry.base_entry();
             assert!(
                 retained.len() == 1 && retained[0] == base,
-                "Set scope cannot retain a foreign producer entry."
+                "ValueError: Set scope cannot retain a foreign producer entry."
             );
         }
         let references: Vec<Arc<ProjectResolvedSetOperand>> = topology
@@ -225,7 +227,7 @@ impl ProjectSetInputScope {
         let set = set.expect("a set owner");
         assert!(
             references.len() == ast.get(ast.get(set).body).operands.len(),
-            "Set scope must retain every exact operand occurrence."
+            "ValueError: Set scope must retain every exact operand occurrence."
         );
         Self {
             completion,
@@ -270,6 +272,8 @@ impl ProjectSetOperandUse {
         dependency: Arc<ProjectCompletionDependency>,
         authority: Arc<ProjectEffectiveJoinInputAuthority>,
     ) -> Self {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectSetOperandUse.__post_init__");
         let reference = &resolution.reference;
         let evidence_is_resolution = matches!(
             &dependency.evidence,
@@ -297,7 +301,7 @@ impl ProjectSetOperandUse {
             && dependency.dependency_ordinal == reference.operand_ordinal;
         assert!(
             exact,
-            "Set use lost exact operand/dependency/current-entry authority."
+            "ValueError: Set use lost exact operand/dependency/current-entry authority."
         );
         let input_authority = ProjectCurrentInputAuthority::ProjectEffectiveJoinInputAuthority(
             Arc::clone(&authority),
@@ -346,7 +350,7 @@ pub fn resolved_set_nullability(
 ) -> ProjectRowFieldNullability {
     assert!(
         !states.is_empty(),
-        "Set nullability requires complete exact operand states."
+        "ValueError: Set nullability requires complete exact operand states."
     );
     if kind == SetOperationKind::Except {
         states[0]
@@ -397,10 +401,12 @@ impl ProjectSetColumn {
         position: i64,
         kind: SetOperationKind,
     ) -> Self {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectSetColumn.__post_init__");
         let index = usize::try_from(position).ok();
         let index = index
             .filter(|index| !uses.is_empty() && uses.iter().all(|item| *index < item.fields.len()))
-            .expect("Set column requires a complete positional field map.");
+            .expect("ValueError: Set column requires a complete positional field map.");
         let inputs: Vec<Arc<ProjectRowEquivalenceField>> = uses
             .iter()
             .map(|item| Arc::clone(&item.fields[index]))
@@ -409,7 +415,7 @@ impl ProjectSetColumn {
             inputs
                 .iter()
                 .all(|item| compatible_row_types(&inputs[0], item)),
-            "Set column requires exact compatible type evidence."
+            "ValueError: Set column requires exact compatible type evidence."
         );
         let states: Vec<ProjectRowFieldNullability> = inputs
             .iter()
@@ -494,13 +500,16 @@ impl ProjectSetOperation {
         scope: Arc<ProjectSetInputScope>,
         uses: Vec<Arc<ProjectSetOperandUse>>,
     ) -> Self {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectSetOperation.__post_init__");
         let owner = scope.base_entry.owner();
-        let set = set_definition(&owner).expect("Set operation requires an exact set body.");
+        let set =
+            set_definition(&owner).expect("TypeError: Set operation requires an exact set body.");
         let body = ast.get(ast.get(set).body);
         let quantifier = body
             .quantifier
             .filter(|_| body.operands.len() >= 2 && uses.len() == body.operands.len())
-            .expect("Set operation requires explicit quantifier and complete arity.");
+            .expect("ValueError: Set operation requires explicit quantifier and complete arity.");
         assert!(
             uses.len() == scope.references.len()
                 && uses
@@ -510,12 +519,12 @@ impl ProjectSetOperation {
                         Arc::ptr_eq(&item.scope, &scope)
                             && Arc::ptr_eq(&item.resolution, resolution)
                     }),
-            "Set operation cannot reorder or deduplicate operand uses."
+            "ValueError: Set operation cannot reorder or deduplicate operand uses."
         );
         let width = uses[0].fields.len();
         assert!(
             uses.iter().all(|item| item.fields.len() == width),
-            "Set operation requires equal concrete widths."
+            "ValueError: Set operation requires equal concrete widths."
         );
         let requires = resolved_requires_equivalence(body.kind, Some(quantifier));
         assert!(
@@ -523,7 +532,7 @@ impl ProjectSetOperation {
                 || uses
                     .iter()
                     .all(|item| item.fields.iter().all(|field| field.reason.is_none())),
-            "Set operation lacks required row-equivalence capability."
+            "ValueError: Set operation lacks required row-equivalence capability."
         );
         let columns = (0..width)
             .map(|position| {

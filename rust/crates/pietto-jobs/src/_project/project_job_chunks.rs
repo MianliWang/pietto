@@ -552,8 +552,20 @@ pub fn ctime_ns(state: &Stat) -> i64 {
 
 /// py: `_project/project_job_chunks.py:201`
 pub fn _write_all(fd: BorrowedFd<'_>, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    if crate::_project::project_job_workspace::cut::at("K1_partial_write") {
+        let _ = rustix::io::write(fd, &data[..data.len() / 2]);
+        crate::_project::project_job_workspace::cut::hold();
+    }
     let mut view = data;
     while !view.is_empty() {
+        #[cfg(test)]
+        let written = if fault::at("short_write") {
+            0
+        } else {
+            rustix::io::write(fd, view)?
+        };
+        #[cfg(not(test))]
         let written = rustix::io::write(fd, view)?;
         if written == 0 {
             return Err(std::io::Error::from_raw_os_error(
@@ -567,7 +579,44 @@ pub fn _write_all(fd: BorrowedFd<'_>, data: &[u8]) -> std::io::Result<()> {
 
 /// py: `_project/project_job_chunks.py:210`
 pub fn _sync(fd: BorrowedFd<'_>) -> std::io::Result<()> {
+    #[cfg(test)]
+    if crate::_project::project_job_workspace::cut::at("K2_complete_before_file_fsync") {
+        crate::_project::project_job_workspace::cut::hold();
+    }
+    #[cfg(test)]
+    {
+        let calls = fault::SYNCS.get() + 1;
+        fault::SYNCS.set(calls);
+        if (fault::at("file_fsync") && calls == 1)
+            || (fault::at("directory_fsync") && calls == 2)
+            || fault::at("sync")
+        {
+            return Err(std::io::Error::from_raw_os_error(
+                rustix::io::Errno::IO.raw_os_error(),
+            ));
+        }
+    }
     Ok(rustix::fs::fsync(fd)?)
+}
+
+/// Test-only fault seam (L5 ruling Q2(b): Python patches `os.write`, `_sync` and `_link`):
+/// the armed fault fails this thread's chunk file step with EIO (`short_write`: write(2)
+/// returns 0; `file_fsync`/`directory_fsync`: the first/second `_sync`; `sync`: every
+/// `_sync`; `link`; `unlink`), or (`record_removals`) collection's removal record with
+/// STORE_FULL.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+    thread_local! {
+        pub(crate) static ARMED: Cell<Option<&'static str>> = const { Cell::new(None) };
+        /// `_sync` calls of this thread since the test reset it.
+        pub(crate) static SYNCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Whether `fault` is armed in this thread.
+    pub(crate) fn at(fault: &str) -> bool {
+        ARMED.get() == Some(fault)
+    }
 }
 
 /// py: `_project/project_job_chunks.py:214`
@@ -578,11 +627,25 @@ pub fn _link(
     staging: BorrowedFd<'_>,
     chunks: BorrowedFd<'_>,
 ) -> rustix::io::Result<()> {
+    #[cfg(test)]
+    if crate::_project::project_job_workspace::cut::at("K3_file_fsync_before_link") {
+        crate::_project::project_job_workspace::cut::hold();
+    }
+    #[cfg(test)]
+    if fault::at("link") {
+        return Err(rustix::io::Errno::IO);
+    }
     rustix::fs::linkat(staging, staged, chunks, r#final, AtFlags::empty())
 }
 
 /// py: `_project/project_job_chunks.py:219`
 pub fn _unlink(name: &str, directory: BorrowedFd<'_>) -> std::io::Result<()> {
+    #[cfg(test)]
+    if fault::at("unlink") {
+        return Err(std::io::Error::from_raw_os_error(
+            rustix::io::Errno::IO.raw_os_error(),
+        ));
+    }
     Ok(rustix::fs::unlinkat(directory, name, AtFlags::empty())?)
 }
 
@@ -594,7 +657,7 @@ pub fn _unlink(name: &str, directory: BorrowedFd<'_>) -> std::io::Result<()> {
 pub struct Lease {
     pub generation: String,
     pub exclusive: bool,
-    _fd: RefCell<Option<OwnedFd>>,
+    pub(crate) _fd: RefCell<Option<OwnedFd>>,
     _pid: rustix::process::Pid,
 }
 

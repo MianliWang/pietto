@@ -1,0 +1,471 @@
+//! `tests/test_execution_refinement_conformance.py` (base `c32efdd`).
+
+use std::sync::Arc;
+
+use pietto_exec::_project::project_refinement::{
+    TieRefinement, UnitRefinement, prepare_refinement,
+};
+use pietto_exec::_project::project_refinement_rendering::{
+    Arg, Expr, ParameterUse, Relation, Select, Source, render,
+};
+use pietto_exec::_project::project_refinement_verification::{
+    page_syntax, verify_native, verify_refinement,
+};
+use pietto_exec::py::SelectOrSetQuery;
+use pietto_results::_project::project_result_output::{Column, source_read_columns};
+
+use super::common::{
+    copy_native, copy_query, copy_unit, keys, refined_of, render_of, rewrite_cte, select_of,
+    with_select,
+};
+use crate::forge::{artifact, capabilities};
+
+fn same_column(a: &Column, b: &Column) -> bool {
+    match (a, b) {
+        (Column::Output(a), Column::Output(b)) => Arc::ptr_eq(a, b),
+        (Column::Nested(a), Column::Nested(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// tests/test_execution_refinement_conformance.py::test_complete_admitted_family_correspondence
+#[test]
+fn test_complete_admitted_family_correspondence() {
+    let cases = keys("rows/");
+    assert_eq!(cases.len(), 92);
+    for key in cases {
+        let outcome = super::common::built(&key);
+        if outcome.status == "BLOCKED" {
+            assert!(
+                [
+                    "rows/V_join_full/null_keys/mysql",
+                    "rows/A_window_groups/exclude/mysql"
+                ]
+                .contains(&key.as_str())
+            );
+            continue;
+        }
+        let artifact = artifact(&outcome);
+        let original_sql = outcome
+            .artifact
+            .as_ref()
+            .expect("artifact")
+            .rendered()
+            .sql
+            .clone();
+        let query = prepare_refinement(
+            &artifact,
+            &capabilities(&artifact, 1),
+            &Arc::new(TieRefinement::default()),
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{key}: {e:?}"));
+        let last = verify_refinement(&query).expect("verify_refinement");
+        assert!(
+            Arc::ptr_eq(&last, query.units.last().expect("unit")),
+            "{key}"
+        );
+        let native = render_of(&query.statement, &artifact);
+        let unused = verify_native(&native, &query, None, None, None).expect("verify_native");
+        assert!(unused.is_empty(), "{key}");
+        let rendered = &outcome.artifact.as_ref().expect("artifact").rendered().sql;
+        assert_eq!(*rendered, original_sql, "{key}");
+        assert_eq!(query.erasure.len(), query.output.columns.len(), "{key}");
+        for ((_, c), o) in query.erasure.iter().zip(&query.output.columns) {
+            assert!(same_column(c, o), "{key}");
+        }
+        assert_eq!(query.units.len(), query.output.units.len(), "{key}");
+        for (u, o) in query.units.iter().zip(&query.output.units) {
+            assert!(u.original.same(o), "{key}");
+        }
+        let sources = artifact.fields().sources();
+        assert_eq!(query.sources.len(), sources.len(), "{key}");
+        for (r, s) in query.sources.iter().zip(sources.iter()) {
+            assert!(Arc::ptr_eq(&r.source, s), "{key}");
+        }
+    }
+}
+
+/// tests/test_execution_refinement_conformance.py::test_coordinated_native_key_and_witness_damage
+///
+/// Python's forbid half (`lower` and `render` replaced by functions that fail): the verifier
+/// calls no constructor. `project_refinement_verification.rs` imports neither `lower` nor `render`
+/// (static witness); the positive verdict on the undamaged query is kept.
+#[test]
+fn test_coordinated_native_key_and_witness_damage() {
+    let (_, query) = refined_of("rows/G_emission_table_bag/bag/postgres", 1);
+    let first = &query.statement.ctes[0];
+    assert!(select_of(first).is_some());
+    let damaged = rewrite_cte(
+        &query,
+        0,
+        with_select(first, |select| {
+            let (name, _) = select.columns.last().expect("column").clone();
+            *select.columns.last_mut().expect("column") = (
+                name,
+                Expr::new(
+                    "cast_integer",
+                    vec![Arg::Expr(Expr::new("integer", vec![Arg::Int(9)]))],
+                ),
+            );
+        }),
+    );
+    // A matching rendered statement and matching witness list do not certify it.
+    render_of(&damaged.statement, &damaged.original);
+    assert_py_err!(
+        verify_refinement(&damaged),
+        ["ValueError"],
+        "REFINEMENT_NATIVE_RULE_CORRESPONDENCE"
+    );
+    let changes: [&dyn Fn(&mut pietto_exec::_project::project_refinement::RefinedQuery); 5] = [
+        &|q| {
+            q.erasure.pop();
+        },
+        &|q| q.erasure.reverse(),
+        &|q| q.sources.clear(),
+        &|q| {
+            let first = q.units[0].clone();
+            q.units.reverse();
+            q.units.push(first);
+        },
+        &|q| {
+            q.policy = Arc::new(TieRefinement {
+                choice: "caller-chosen-late-policy".to_owned(),
+            });
+        },
+    ];
+    for change in changes {
+        let mut changed = copy_query(&query);
+        change(&mut changed);
+        assert_py_err!(verify_refinement(&changed), ["ValueError"]);
+    }
+    let last = verify_refinement(&query).expect("undamaged");
+    assert!(Arc::ptr_eq(&last, query.units.last().expect("unit")));
+}
+
+fn copy_use(u: &ParameterUse) -> ParameterUse {
+    ParameterUse {
+        domain: u.domain.clone(),
+        owner: u.owner.clone(),
+        index: u.index,
+        value: u.value.clone(),
+        original: u.original.clone(),
+    }
+}
+
+/// tests/test_execution_refinement_conformance.py::test_actual_native_bytes_and_parameter_occurrences_are_checked
+///
+/// The fifth damage (`replace(native.uses[0], index=True)`) is type-enforced:
+/// `ParameterUse::index` is an `i64`.
+#[test]
+fn test_actual_native_bytes_and_parameter_occurrences_are_checked() {
+    let (_, query) = refined_of("rows/T_row_direct/query_bind/mysql", 1);
+    let native = render_of(&query.statement, &query.original);
+    verify_native(&native, &query, None, None, None).expect("verify_native");
+    assert!(!native.uses.is_empty() && native.uses.len() == native.arguments.len());
+    let indexes: Vec<i64> = native.uses.iter().map(|u| u.index).collect();
+    assert_eq!(indexes, (1..=native.uses.len() as i64).collect::<Vec<_>>());
+    assert!(native.uses.iter().all(|u| u.original.is_some()));
+    let mut damages = Vec::new();
+    let mut d = copy_native(&native);
+    d.sql.extend_from_slice(b"; SELECT 1");
+    damages.push(d);
+    let mut d = copy_native(&native);
+    d.uses.pop();
+    damages.push(d);
+    let mut d = copy_native(&native);
+    d.arguments.pop();
+    damages.push(d);
+    let mut d = copy_native(&native);
+    d.uses[0] = Arc::new(ParameterUse {
+        original: None,
+        ..copy_use(&native.uses[0])
+    });
+    damages.push(d);
+    for damaged in damages {
+        assert_py_err!(
+            verify_native(&damaged, &query, None, None, None),
+            ["ValueError"]
+        );
+    }
+}
+
+/// tests/test_execution_refinement_conformance.py::test_internal_columns_charge_the_existing_resource_limit
+#[test]
+fn test_internal_columns_charge_the_existing_resource_limit() {
+    let outcome = super::common::built("internal_columns");
+    let artifact = artifact(&outcome);
+    let original = outcome
+        .artifact
+        .as_ref()
+        .expect("artifact")
+        .rendered()
+        .sql
+        .clone();
+    assert_py_err!(
+        prepare_refinement(
+            &artifact,
+            &capabilities(&artifact, 1),
+            &Arc::new(TieRefinement::default()),
+            None,
+            None,
+        ),
+        ["ValueError"],
+        "REFINEMENT_RESOURCE_LIMIT"
+    );
+    assert_eq!(
+        outcome.artifact.as_ref().expect("artifact").rendered().sql,
+        original
+    );
+}
+
+/// tests/test_execution_refinement_conformance.py::test_the_largest_page_charges_the_parameter_limit
+///
+/// D70.07: a continuation page binds one value per coordinate wherever its predicate reads it and
+/// its row count, beside the statement's own; R2 preparation refuses a statement whose largest
+/// page exceeds `parameters`, before any page is requested.
+#[test]
+fn test_the_largest_page_charges_the_parameter_limit() {
+    for target in ["postgres", "mysql"] {
+        let (_, query) = refined_of(&format!("largest/{target}/None"), 1);
+        let unit = query.units.last().expect("unit");
+        let frontier =
+            vec![super::common::int(0); unit.order_coordinates.len() + unit.coordinates.len()];
+        let uses = |frontier: Option<&[_]>| {
+            let (statement, controls) = page_syntax(&query, frontier, 2).expect("page_syntax");
+            (render(&Arc::new(statement), &query.original, &controls, None, None))
+                .expect("render")
+                .uses
+                .len()
+        };
+        let largest = uses(Some(&frontier));
+        assert_eq!((uses(None), largest), (3, 12), "{target}");
+        refined_of(&format!("largest/{target}/12"), 1);
+        let artifact = artifact(&super::common::built(&format!("largest/{target}/11")));
+        assert_py_err!(
+            prepare_refinement(
+                &artifact,
+                &capabilities(&artifact, 1),
+                &Arc::new(TieRefinement::default()),
+                None,
+                None,
+            ),
+            ["ValueError"],
+            "^REFINEMENT_RESOURCE_LIMIT$"
+        );
+    }
+}
+
+/// tests/test_execution_refinement_conformance.py::test_mysql_nullable_join_input_retains_bijective_materialization
+#[test]
+fn test_mysql_nullable_join_input_retains_bijective_materialization() {
+    let (_, query) = refined_of("rows/W_join_values/left_marker/mysql", 1);
+    let positions: Vec<usize> = (query.statement.ctes.iter().enumerate())
+        .filter(|(_, c)| c.name.contains("nullable"))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!positions.is_empty());
+    for position in positions {
+        let cte = &query.statement.ctes[position];
+        assert!(select_of(cte).expect("a Select").distinct);
+        let damaged = rewrite_cte(&query, position, with_select(cte, |s| s.distinct = false));
+        assert_py_err!(verify_refinement(&damaged), ["ValueError"]);
+    }
+}
+
+/// tests/test_execution_refinement_conformance.py::test_mysql_internal_case_collision_preserves_exact_public_columns
+#[test]
+fn test_mysql_internal_case_collision_preserves_exact_public_columns() {
+    let (_, query) = refined_of("rows/O_named_later/two_facades/mysql", 1);
+    let labels: Vec<String> = (query.output.columns.iter())
+        .map(|c| match c {
+            Column::Output(c) => c.label.clone(),
+            Column::Nested(_) => panic!("nested"),
+        })
+        .collect();
+    assert_eq!(labels[1..3], ["Key", "key"]);
+    let names: Vec<&str> = query
+        .statement
+        .query
+        .columns
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert_eq!(names[1..3], ["Key", "key"]);
+    for cte in &query.statement.ctes {
+        let folded: std::collections::HashSet<String> =
+            cte.columns.iter().map(|n| n.to_lowercase()).collect();
+        assert_eq!(folded.len(), cte.columns.len());
+    }
+    let old = query.units.last().expect("unit");
+    assert_eq!(
+        old.public_names[1..3],
+        [format!("{}v1", query.prefix), format!("{}v2", query.prefix)]
+    );
+    let mut forged = copy_query(&query);
+    *forged.units.last_mut().expect("unit") = Arc::new(UnitRefinement {
+        public_names: labels,
+        ..copy_unit(old)
+    });
+    assert_py_err!(verify_refinement(&forged), ["ValueError"]);
+}
+
+fn exists(select: &Select) -> Arc<Expr> {
+    Expr::new(
+        "exists",
+        vec![Arg::Query(SelectOrSetQuery::Select(Arc::new(
+            select.clone(),
+        )))],
+    )
+}
+
+/// tests/test_execution_refinement_conformance.py::test_a_tail_any_reads_its_refined_input_as_its_join_did
+///
+/// A `[not] any(...)` WHERE (what a last semi or anti JOIN migrates to) is the EXISTS of that
+/// JOIN's refinement: over the read relation's refined input under the read's own alias, with the
+/// unit depending on that input.
+#[test]
+fn test_a_tail_any_reads_its_refined_input_as_its_join_did() {
+    for target in ["postgres", "mysql"] {
+        for variant in ["semi", "anti"] {
+            let (_, query) = refined_of(&format!("rows/W_join_shapes/{variant}/{target}"), 1);
+            let positions: Vec<usize> = (query.statement.ctes.iter().enumerate())
+                .filter(|(_, c)| c.name == format!("{}unit0", query.prefix))
+                .map(|(i, _)| i)
+                .collect();
+            let [position] = positions[..] else {
+                panic!("one unit0")
+            };
+            let cte = &query.statement.ctes[position];
+            let select = select_of(cte).expect("a Select");
+            let r#where = select.r#where.clone().expect("a WHERE");
+            let negated = variant == "anti";
+            let test = if negated {
+                match &r#where.args[0] {
+                    Arg::Expr(e) => e.clone(),
+                    other => panic!("{other:?}"),
+                }
+            } else {
+                r#where.clone()
+            };
+            assert_eq!(r#where.kind == "not", negated);
+            assert_eq!(test.kind, "exists");
+            let [Arg::Query(SelectOrSetQuery::Select(inner))] = &test.args[..] else {
+                panic!("one Select")
+            };
+            let Some(Source::Relation(relation)) = &inner.source else {
+                panic!("a Relation")
+            };
+            assert_eq!(relation.name, [format!("{}source0", query.prefix)]);
+            assert_eq!(query.units[0].dependencies, [-1, -1]);
+            let sources = query.original.fields().sources();
+            let [source] = sources else {
+                panic!("one source")
+            };
+            let physical = Select {
+                source: Some(Source::Relation(Arc::new(Relation {
+                    name: vec![source.namespace.clone(), source.name.clone()],
+                    alias: relation.alias.clone(),
+                }))),
+                ..(**inner).clone()
+            };
+            let renamed = Select {
+                source: Some(Source::Relation(Arc::new(Relation {
+                    name: relation.name.clone(),
+                    alias: "other".to_owned(),
+                }))),
+                ..(**inner).clone()
+            };
+            let wrapped = |value: Arc<Expr>| {
+                if negated {
+                    Expr::new("not", vec![Arg::Expr(value)])
+                } else {
+                    value
+                }
+            };
+            for damage in [
+                wrapped(exists(&physical)), // the table, not its refined input
+                wrapped(exists(&renamed)),  // not the read's own alias
+                if negated {
+                    test.clone()
+                } else {
+                    Expr::new("not", vec![Arg::Expr(test.clone())])
+                }, // the negation dropped or added
+            ] {
+                let damaged = rewrite_cte(
+                    &query,
+                    position,
+                    with_select(cte, |s| s.r#where = Some(damage)),
+                );
+                assert_py_err!(
+                    verify_refinement(&damaged),
+                    ["ValueError"],
+                    "^REFINEMENT_NATIVE_RULE_CORRESPONDENCE$"
+                );
+            }
+            let mut forged = copy_query(&query);
+            forged.units[0] = Arc::new(UnitRefinement {
+                dependencies: vec![-1],
+                ..copy_unit(&query.units[0])
+            });
+            assert_py_err!(
+                verify_refinement(&forged),
+                ["ValueError"],
+                "^REFINEMENT_FACT_CORRESPONDENCE$"
+            );
+        }
+    }
+}
+
+/// tests/test_execution_refinement_conformance.py::test_a_tail_any_observes_the_source_columns_its_test_reads
+///
+/// `source_read_columns(prepare_output(artifact))` is read from the refinement's own
+/// `prepare_output` (`query.output`).
+#[test]
+fn test_a_tail_any_observes_the_source_columns_its_test_reads() {
+    for target in ["postgres", "mysql"] {
+        let (artifact, query) = refined_of(&format!("tail_any/{target}/read"), 1);
+        // `rhs` is read only inside `any`: its key column, as an ON would read it.
+        let reads = source_read_columns(&query.output).expect("reads");
+        assert_eq!(reads[1], ["key value"]);
+        let rhs: Vec<_> = (query.statement.ctes.iter())
+            .filter(|c| c.name == format!("{}source1", query.prefix))
+            .collect();
+        let [rhs] = rhs[..] else {
+            panic!("one source1")
+        };
+        assert_eq!(
+            rhs.columns,
+            [
+                "key value".to_owned(),
+                format!("{}k0", query.prefix),
+                format!("{}k1", query.prefix)
+            ]
+        );
+        let native = render_of(&query.statement, &artifact);
+        assert!(
+            verify_native(&native, &query, None, None, None)
+                .expect("verify")
+                .is_empty()
+        );
+        for name in ["or", "item"] {
+            let other = artifact_of(&format!("tail_any/{target}/{name}"));
+            assert_py_err!(
+                prepare_refinement(
+                    &other,
+                    &capabilities(&other, 1),
+                    &Arc::new(TieRefinement::default()),
+                    None,
+                    None,
+                ),
+                ["ValueError"],
+                "^REFINEMENT_EXPRESSION_BLOCK_READ$"
+            );
+        }
+    }
+}
+
+fn artifact_of(key: &str) -> pietto_exec::py::EmissionArtifactOrCompiledEmissionArtifact {
+    artifact(&super::common::built(key))
+}

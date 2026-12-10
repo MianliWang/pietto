@@ -4,9 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/main.rs); any [[test]] below it stays its own binary.
+autotests = false
+# The oracle vectors are test data only: the sdist (maturin lists crate files with `cargo package
+# --list`) leaves them out.
+exclude = ["tests/vectors"]
 
 [lints]
 workspace = true
+
+[features]
+# Test-only call counters (`pietto_semantic::forge_counters`), enabled only through pietto-plan's
+# dev-dependencies for its forbid ports (lead 2026-12-07T07:56Z).
+forge-counters = ["pietto-semantic/forge-counters"]
+# Test-only stand-ins for internal predicates (L5-FORGE-INDEX Q2 (b), `forge_hooks`), enabled only
+# from a dependent's `[dev-dependencies]` (pietto-project's, pietto-compiled's): no release build has
+# them. `_project::forge_hooks` holds the compiled-semantics helpers Python's forge tests replace.
+forge-hooks = []
 
 [dependencies]
 indexmap = "=2.14.2"
@@ -18,10 +32,16 @@ pietto-diag = { path = "../pietto-diag" }
 pyvalue = { path = "../pyvalue" }
 sha2 = { version = "=0.11.1", default-features = false }
 
-[features]
-# The derive differential test (`tests/derive_compiled.rs`): its port stub follows the trait.
-oracle-derive = []
-
 [dev-dependencies]
-# tests/semantic_frames.rs parses its sources (capbound3); the same dev edge as sandbox main's.
+# Forge ports drive races through this crate's re-checks (`path_trust::seam`).
+pietto-project-base = { path = "../pietto-project-base", features = ["forge-hooks"] }
+ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
+# Forge ports (L5, INDEX §3): build structures from project source text through a dev edge only.
+pietto-project = { path = "../pietto-project" }
+pietto-package = { path = "../pietto-package" }
 pietto-syntax = { path = "../pietto-syntax" }
+regex = "=1.13.1"
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

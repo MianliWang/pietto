@@ -4,10 +4,10 @@
 //! ```text
 //! PIETTO_AST_DUMPS=<dump_ast.py OUT_DIR> PIETTO_CAPTURES_HANDMADE=<HANDMADE_OUT> \
 //! PIETTO_CAPTURES_FACTS=<dump_captures.py OUT.jsonl> \
-//!     cargo test -p pietto-project-core --test captures -- --ignored
+//!     cargo test -p pietto-project-core --test captures
 //! ```
 
-mod common;
+use crate::common;
 
 use common::{py_bool, py_list, span};
 use pietto_ast::ast_nodes::{Ast, Definition, NodeId, Script};
@@ -75,13 +75,15 @@ fn semantic(ast: &Ast, script: pietto_ast::ast_nodes::Id<Script>) -> Vec<String>
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS, PIETTO_CAPTURES_HANDMADE and PIETTO_CAPTURES_FACTS"]
 fn corpus_capture_facts() {
-    let expected = common::expected("PIETTO_CAPTURES_FACTS");
+    let expected = common::expected("PIETTO_CAPTURES_FACTS", "captures.jsonl.zst");
     let (mut total, mut lines, mut failures) = (0, 0, Vec::new());
     let mut with_facts = 0;
-    for (name, ast, root) in common::sources("PIETTO_CAPTURES_HANDMADE", &["\"BlockRelationDef\""])
-    {
+    for (name, ast, root) in common::sources(
+        "PIETTO_CAPTURES_HANDMADE",
+        "captures-handmade.pack.zst",
+        &["\"BlockRelationDef\""],
+    ) {
         let Some(script) = root.and_then(|root: NodeId| ast.cast::<Script>(root)) else {
             continue;
         };

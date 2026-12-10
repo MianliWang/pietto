@@ -1,0 +1,11 @@
+query outer:
+    from inner
+    select:
+        id
+query inner:
+    from rows
+    select:
+        id
+source rows: Row = postgres.table("rows")
+shape Row:
+    id: Int

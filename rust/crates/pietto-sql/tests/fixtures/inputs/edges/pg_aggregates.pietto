@@ -1,0 +1,49 @@
+shape Item:
+    id: Int
+    qty: Int
+    price: Float
+    amount: Decimal(10, 2)
+    maybe: Decimal(10, 2) | None
+    label: Text
+    flag: Bool
+    item_key = unique(id)
+source items: Item = postgres.table("items")
+query windows:
+    from items
+    select:
+        id
+        c = ntile(3) window(order by id)
+query ntile_range:
+    from items
+    select:
+        c = ntile(3000000000) window(order by id)
+query lag_range:
+    from items
+    select:
+        c = lag(id, 3000000000) window(order by id)
+query lag_value_range:
+    from items
+    select:
+        c = lag(3000000000, 1) window(order by id)
+query group_tests:
+    from items
+    group by flag
+    select:
+        flag
+        a = any(o.qty + 1 > 2 for o in group)
+        b = all(o.qty + 1 > 2 for o in group)
+        e = string_agg(concat(label, "x"), ",", order by id)
+        f = count_distinct(lower(label))
+        g = count_distinct(qty, label)
+        j = sum(1 for o in group if o.qty + 1 > 2)
+        k = sum(o.qty for o in group if o.qty + 1 > 2)
+        l = count(lower(label))
+        m = count(len(label))
+        n = count(-qty)
+        o = count(trim(lower(label)))
+        p = count_distinct(lower(trim(label)))
+query rounding:
+    from items
+    select:
+        b = round(amount, -2)
+        c = round(maybe, 2)

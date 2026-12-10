@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+    value: Int | None
+    flag: Bool | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    let key = id
+    let amount = value + 1
+    where False
+    group by:
+        key
+    select:
+        total = sum(amount)
+    having:
+        total > 0 and sum(amount) > 1 and total < 10

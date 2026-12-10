@@ -4,22 +4,20 @@
 //! `tests/fixtures/` holds corpus dumps that together use every class the
 //! parser builds, and the `handmade_ast.py` documents for the rest. The whole
 //! corpus runs with
-//! `PIETTO_AST_DUMPS=<dump_ast.py OUT_DIR> cargo test -p pietto-ast -- --ignored`.
+//! `PIETTO_AST_DUMPS=<dump_ast.py OUT_DIR> cargo test -p pietto-ast`; without it, the in-tree
+//! 0.2.3 recording (`tests/vectors/`).
 
-use std::path::Path;
+use crate::vectors;
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use pietto_ast::ast_nodes::{Expr, FieldValue, NodeKind, Script};
 use pietto_ast::codec::{decode_document, encode_document};
 
-fn round_trip(path: &Path) -> Result<(), String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let (ast, root) =
-        decode_document(&text).map_err(|error| format!("{}: {error}", path.display()))?;
-    let again =
-        encode_document(&ast, root).map_err(|error| format!("{}: {error}", path.display()))?;
+fn round_trip(name: &str, text: &str) -> Result<(), String> {
+    let (ast, root) = decode_document(text).map_err(|error| format!("{name}: {error}"))?;
+    let again = encode_document(&ast, root).map_err(|error| format!("{name}: {error}"))?;
     if again == text {
         return Ok(());
     }
@@ -28,7 +26,7 @@ fn round_trip(path: &Path) -> Result<(), String> {
         .zip(text.bytes())
         .take_while(|(a, b)| a == b)
         .count();
-    Err(format!("{}: first difference at byte {at}", path.display()))
+    Err(format!("{name}: first difference at byte {at}"))
 }
 
 fn fixtures() -> Vec<std::path::PathBuf> {
@@ -47,7 +45,10 @@ fn fixtures_round_trip() {
     assert_eq!(paths.len(), 12);
     let failures: Vec<String> = paths
         .iter()
-        .filter_map(|path| round_trip(path).err())
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(path).expect("read");
+            round_trip(&path.display().to_string(), &text).err()
+        })
         .collect();
     assert!(failures.is_empty(), "{failures:#?}");
 }
@@ -93,18 +94,16 @@ fn walker_reaches_every_node_once_from_a_tree_root() {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS"]
 fn corpus_round_trip() {
-    let dumps = std::env::var_os("PIETTO_AST_DUMPS").expect("PIETTO_AST_DUMPS");
-    let dumps = Path::new(&dumps);
-    let index = std::fs::read_to_string(dumps.join("index.jsonl")).expect("index.jsonl");
+    let index = vectors::ast_dump("index.jsonl");
     let mut count = 0;
     let mut failures = Vec::new();
     for line in index.lines() {
         let start = line.find("\"dump\": \"").expect("dump key") + 9;
         let end = start + line[start..].find('"').expect("dump end");
         count += 1;
-        if let Err(error) = round_trip(&dumps.join(&line[start..end])) {
+        let name = &line[start..end];
+        if let Err(error) = round_trip(name, &vectors::ast_dump(name)) {
             failures.push(error);
         }
     }

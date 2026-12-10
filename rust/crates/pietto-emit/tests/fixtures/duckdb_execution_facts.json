@@ -1,0 +1,47 @@
+{
+ "arithmetic": {
+  "parameters": "w:Float:false:-;k:Int:false:-",
+  "placeholders": "0,1",
+  "result": "t:Int:false:-;d:Int:false:-;m:Int:false:-;f:Float:false:-;s:Float:false:-;g:Float:false:-;h:Float:false:-"
+ },
+ "joined": {
+  "parameters": "least:Int:false:-",
+  "placeholders": "0",
+  "result": "id:Int:false:-;name:Text:false:-;rate:Float:true:-;buyer:Int:true:-"
+ },
+ "literal_amount": {
+  "parameters": "",
+  "placeholders": "",
+  "result": "id:Int:false:-"
+ },
+ "literal_ok": {
+  "parameters": "",
+  "placeholders": "",
+  "result": "id:Int:false:-"
+ },
+ "literal_price": {
+  "parameters": "",
+  "placeholders": "",
+  "result": "id:Int:false:-"
+ },
+ "ordered": {
+  "parameters": "min_total:Int:false:-",
+  "placeholders": "0",
+  "result": "note:Text:true:-;ok:Bool:false:-;n:Int:false:-;filled:Int:false:-;c1:Int:true:-;low:Float:true:-;high:Int:true:-"
+ },
+ "predicated": {
+  "parameters": "label:Text:false:-;low:Int:false:-;flag:Bool:false:-;cap:Float:false:-",
+  "placeholders": "1,0,2,3",
+  "result": "id:Int:false:-;note:Text:true:-"
+ },
+ "twin_joined": {
+  "parameters": "",
+  "placeholders": "",
+  "result": "id:Int:false:-;other:Int:false:-"
+ },
+ "verified": {
+  "parameters": "min_amount:Int:false:-",
+  "placeholders": "0",
+  "result": "id:Int:false:-;price:Float:false:-"
+ }
+}

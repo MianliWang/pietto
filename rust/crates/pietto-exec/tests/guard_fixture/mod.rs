@@ -4,6 +4,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission_cli::_prepare_emission_context;
@@ -112,17 +113,44 @@ fn planned(
 
 /// The preparation of `guard_preparation.jsonl` line `index` (its case `name`, its `target`).
 pub(super) fn prepared(index: usize, name: &str, target: &str) -> Arc<GuardedPreparation> {
+    edited(index, name, target, "", str::to_owned)
+}
+
+/// [`prepared`] of the line as `edit` rewrites its JSON text; `variant` names its own project
+/// directory.
+pub(super) fn edited(
+    index: usize,
+    name: &str,
+    target: &str,
+    variant: &str,
+    edit: impl Fn(&str) -> String,
+) -> Arc<GuardedPreparation> {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixtures = std::fs::read_to_string(manifest.join("tests/fixtures/guard_preparation.jsonl"))
         .expect("guard_preparation.jsonl");
-    let line = fixtures.lines().nth(index).expect("a fixture line");
-    let fixture = loads(&PyStr::from(line), &mut Hooks::default()).expect("fixture");
+    let line = edit(fixtures.lines().nth(index).expect("a fixture line"));
+    let fixture = loads(&PyStr::from(line.as_str()), &mut Hooks::default()).expect("fixture");
     assert_eq!(s(get(&fixture, "name").expect("name")), name);
     assert_eq!(s(get(&fixture, "target").expect("target")), target);
-    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("owner_guarded/{target}/{index}"));
-    let _ = std::fs::remove_dir_all(&root);
+    // `CARGO_TARGET_TMPDIR` exists only for integration tests; the in-crate forge ports
+    // (`project_execution_postgres/forge_l5fp_qbir1.rs`) sit in `<target>/<profile>/deps/`.
+    let base = option_env!("CARGO_TARGET_TMPDIR").map_or_else(
+        || {
+            let exe = std::env::current_exe().expect("test binary");
+            exe.ancestors().nth(3).expect("target dir").join("tmp")
+        },
+        std::path::PathBuf::from,
+    );
+    // One tree per call: parallel tests (and binaries) may prepare the same line at once.
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let tree = base.join(format!("owner_guarded/{}-{call}", std::process::id()));
+    let root = tree.join(format!("{target}/{index}{variant}"));
+    // A reused process id may find an earlier run's tree left by a panic.
+    let _ = std::fs::remove_dir_all(&tree);
     let (ast, verified, contract) = planned(&fixture, &root, name);
-    prepare_guarded(&ast, &verified, contract.as_bytes(), None, None)
-        .unwrap_or_else(|e| panic!("{name}: prepare_guarded {:?}", e.category))
+    let prepared = prepare_guarded(&ast, &verified, contract.as_bytes(), None, None)
+        .unwrap_or_else(|e| panic!("{name}: prepare_guarded {:?}", e.category));
+    let _ = std::fs::remove_dir_all(&tree);
+    prepared
 }

@@ -1,0 +1,7 @@
+shape Row:
+    id: Int
+source rows: Row = mysql.table("rows")
+table result:
+    from rows
+    select:
+        id

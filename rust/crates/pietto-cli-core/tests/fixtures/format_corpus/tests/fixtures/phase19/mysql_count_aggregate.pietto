@@ -1,0 +1,10 @@
+shape Order:
+    status: Text
+
+source orders: Order = mysql.table("orders")
+
+table paid_order_stats:
+    from orders
+    where status == "paid"
+    select:
+        total = count()

@@ -1,0 +1,28 @@
+shape Row:
+    id: Int
+    key: Int | None
+    row_key = unique(id)
+source lhs: Row = postgres.table("lhs")
+source rhs: Row = postgres.table("rhs")
+query renamed:
+    from rhs
+    let z = id
+    select:
+        id = z
+query first:
+    from rhs
+    select:
+        id
+    order by:
+        id
+    limit 1
+relationship after(a: Row, b: Row):
+    a.id > b.id
+query result:
+    from lhs
+    let r = rhs
+    inner join r on r.id == lhs.key
+    let f = first
+    inner join f on after(lhs, r) and f.id > lhs.id
+    select:
+        id = lhs.id

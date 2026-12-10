@@ -122,6 +122,28 @@ pub struct PackagePureOutcome {
     pub field_position: Option<usize>,
 }
 
+impl PackagePureOutcome {
+    /// py: `package_pure_boundary.py`, `PackagePureOutcome.__post_init__` (the type checks are type-enforced).
+    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
+        let fail = |message: &str| {
+            Err(pyvalue::PyError { kind: pyvalue::PyErrorKind::ValueError, message: message.to_owned() })
+        };
+        if self.status == PackagePureStatus::Ok {
+            if self.canonical_bytes.is_none() {
+                return fail("Accepted package outcomes require canonical bytes.");
+            }
+            if self.record_position.is_some() || self.field_position.is_some() {
+                return fail("Accepted package outcomes carry no coordinates.");
+            }
+        } else if self.canonical_bytes.is_some() {
+            return fail("Rejected package outcomes carry no canonical bytes.");
+        } else if self.field_position.is_some() && self.record_position.is_none() {
+            return fail("A field coordinate requires a record coordinate.");
+        }
+        Ok(())
+    }
+}
+
 pub const PACKAGE_PURE_ABSENT: PackagePureValue =
     PackagePureValue { tag: PackagePureTag::Absent, text: None, integer: None };
 

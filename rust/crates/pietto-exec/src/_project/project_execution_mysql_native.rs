@@ -13,7 +13,7 @@ use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_plan::_project::project_sql_plan::Raised;
 
 use crate::_project::project_execution::{
-    ExecutionError, ExecutionFailure, pinned_modules, results_raised,
+    ExecutionError, ExecutionFailure, pinned, results_raised,
 };
 use crate::_project::project_execution_mysql::MySQLExecution;
 use crate::_project::project_execution_reader::{MySQLColumnMeta, NativeMeta};
@@ -21,20 +21,15 @@ use crate::_project::project_execution_source::SourceAdmissionError;
 use crate::_project::project_mysql_view_source::ViewSourceError;
 use crate::_project::project_refinement_enumeration::atom;
 
-/// py: `_project/project_execution_mysql_native.py:19`
-/// The pinned driver closure of `pietto[execute-mysql]`.
-pub const DRIVERS: &[(&str, &str, Option<&str>)] = &[(
-    "mysql-connector-python",
-    "26.10.0",
-    Some("mysql.connector.connection"),
-)];
-
 /// py: `_project/project_execution_mysql_native.py:22`
+/// The pinned closure of `pietto[execute-mysql]`, which is PyArrow alone: the connector is
+/// compiled in, so no mysql-connector-python distribution is checked, found or imported
+/// (ALPHA-COMPAT 5, lane l5depsdrop).
 ///
 /// # Errors
-/// `pinned_modules`'s (EXECUTION_DRIVER_VERSION).
+/// [`pinned`]'s (EXECUTION_DEPENDENCY_MISSING, ARROW_DEPENDENCY_VERSION).
 pub fn drivers() -> Result<(), Raised> {
-    pinned_modules(DRIVERS, "EXECUTION_DRIVER_VERSION", &[])
+    pinned()
 }
 
 /// py: `_project/project_execution_mysql_native.py:27`

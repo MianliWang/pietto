@@ -968,6 +968,19 @@ pub enum CompiledExecution {
     Refined(Arc<crate::_project::project_refinement_enumeration::RefinedExecutionRequest>),
 }
 
+/// Test seam (feature `fault-seam`, as S09's): the deployment keywords each
+/// `prepare_compiled_execution` call of this thread received, in call order (Python tests patch
+/// `prepare_compiled_execution` to record its options).
+#[cfg(feature = "fault-seam")]
+pub mod prepared {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// One entry per call: the names of the deployment premises it was given.
+        pub static DEPLOYMENTS: RefCell<Vec<Vec<&'static str>>> = const { RefCell::new(Vec::new()) };
+    }
+}
+
 /// py: `_project/project_execution.py:706`
 /// One common three-route entry over a freshly bound resolved template. `supported` is the
 /// composition root's `supported_compatibility()` (crate-dag 4.2 context value); Python's
@@ -987,6 +1000,19 @@ pub fn prepare_compiled_execution(
     allow_guard_sql: bool,
     supported: &[pietto_project_base::_project::project_compiled_schema::Value],
 ) -> Result<CompiledExecution, Raised> {
+    #[cfg(feature = "fault-seam")]
+    prepared::DEPLOYMENTS.with(|seen| {
+        let given = [
+            ("postgres_deployment", postgres_deployment.is_some()),
+            (
+                "postgres_adbc_deployment",
+                postgres_adbc_deployment.is_some(),
+            ),
+            ("mysql_deployment", mysql_deployment.is_some()),
+        ];
+        let names = given.iter().filter(|(_, g)| *g).map(|(name, _)| *name);
+        seen.borrow_mut().push(names.collect());
+    });
     pietto_project_base::_project::project_verification_scope::entry(|| {
         let (output, refinement, program) = compiled_output(binding, supported)?;
         let request = Arc::new(ExecutionRequest {
@@ -1410,6 +1436,28 @@ fn description_int(value: Option<i64>) -> Json {
     value.map_or(Json::Null, |v| Json::Int(pyvalue::PyInt::from(v)))
 }
 
+/// py: `_project/project_execution.py:1029`
+/// The description's context row: the owner's initial context without its route's fresh
+/// fields (`_FRESH_CONTEXT`); no context raises Python's `TypeError`.
+///
+/// # Errors
+/// That `TypeError`, and the one `json.dumps` raises for a value it cannot write.
+pub fn _description_context(
+    route: &str,
+    context: Option<&[pietto_drivers::Value]>,
+) -> Result<Vec<Json>, Raised> {
+    use crate::_project::project_execution_postgres::catalog_value;
+    let fresh: &[i64] = (_FRESH_CONTEXT.iter())
+        .find(|(r, _)| *r == route)
+        .map_or(&[], |(_, f)| f);
+    let context =
+        context.ok_or_else(|| Raised::new("TypeError", "'NoneType' object is not iterable"))?;
+    (context.iter().enumerate())
+        .filter(|(i, _)| !fresh.contains(&(*i as i64)))
+        .map(|(_, v)| description_value(&catalog_value(v)))
+        .collect()
+}
+
 /// py: `_project/project_execution.py:977`
 /// Stable source/environment observations of an open, qualified refined attempt.
 ///
@@ -1424,7 +1472,7 @@ fn description_int(value: Option<i64>) -> Json {
 /// the qualification's and admissions' `verify`, `source_read_columns`', and the `TypeError`
 /// Python's `json.dumps` raises for a value it cannot write.
 pub fn compiled_source_description(owner: &dyn CompiledOwner) -> Result<Json, OwnerError> {
-    use crate::_project::project_execution_postgres::{PostgresExecution, catalog_value};
+    use crate::_project::project_execution_postgres::PostgresExecution;
     use crate::_project::project_execution_reader::NativeMeta;
     use crate::_project::project_execution_source::TokenType;
     use pietto_results::_project::project_result_output::source_read_columns;
@@ -1544,15 +1592,7 @@ pub fn compiled_source_description(owner: &dyn CompiledOwner) -> Result<Json, Ow
         }
     };
     let route = &request.route;
-    let fresh: &[i64] = (_FRESH_CONTEXT.iter())
-        .find(|(r, _)| r == route)
-        .map_or(&[], |(_, f)| f);
-    let context =
-        context.ok_or_else(|| Raised::new("TypeError", "'NoneType' object is not iterable"))?;
-    let context: Vec<Json> = (context.iter().enumerate())
-        .filter(|(i, _)| !fresh.contains(&(*i as i64)))
-        .map(|(_, v)| description_value(&catalog_value(v)))
-        .collect::<Result<_, _>>()?;
+    let context = _description_context(route, context.as_deref())?;
     let meta = |m: &NativeMeta| match m {
         NativeMeta::Postgres(c) => Ok(Json::Array(vec![
             description_text(&c.name),

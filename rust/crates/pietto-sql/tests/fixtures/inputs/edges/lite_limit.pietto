@@ -1,0 +1,8 @@
+shape Row:
+    id: Int
+source rows: Row = sqlite.table("rows")
+query result:
+    from rows
+    select:
+        id
+    limit 0

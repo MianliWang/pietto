@@ -2,10 +2,10 @@
 //!
 //! ```text
 //! PIETTO_AST_DUMPS=<dumps dir> PIETTO_EXISTENCE_FACTS=<dump_existence.py OUT.txt> \
-//!     cargo test -p pietto-semantic --test existence -- --ignored
+//!     cargo test -p pietto-semantic --test integration existence::
 //! ```
 
-mod common;
+use crate::common;
 
 use common::{check_corpus, sp, walk};
 use pietto_ast::ast_nodes::{Ast, NameOrDotted, NodeId, NodeKind, Script};
@@ -149,7 +149,6 @@ fn facts(ast: &mut Ast, root: NodeId) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS and PIETTO_EXISTENCE_FACTS"]
 fn corpus_existence_facts() {
-    check_corpus("PIETTO_EXISTENCE_FACTS", facts);
+    check_corpus("PIETTO_EXISTENCE_FACTS", "existence.txt.zst", facts);
 }

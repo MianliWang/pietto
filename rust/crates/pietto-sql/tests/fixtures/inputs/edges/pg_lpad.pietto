@@ -1,0 +1,13 @@
+shape Item:
+    id: Int
+    label: Text
+    item_key = unique(id)
+source items: Item = postgres.table("items")
+query padded:
+    from items
+    select:
+        a = lpad(label, +5, "x")
+query padded_wide:
+    from items
+    select:
+        a = lpad(label, +3000000000, "x")

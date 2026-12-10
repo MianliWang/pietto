@@ -1,0 +1,14 @@
+shape Left:
+    id: Int
+shape Right:
+    other: Int | None
+source lhs: Left = postgres.table("lhs")
+source rhs: Right = postgres.table("rhs")
+table combined:
+    union all lhs, rhs
+query result:
+    from combined
+    group by:
+        id
+    select:
+        total = count()

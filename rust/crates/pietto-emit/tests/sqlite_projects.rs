@@ -5,6 +5,12 @@
 //!
 //! A call whose Rust path reaches a `todo!()` (the project chain) is counted as pending,
 //! never as equal.
+//!
+//! The same replay runs `project_witnesses.jsonl` (`PIETTO_PROJECT_WITNESSES=<file>`): hand-made
+//! PostgreSQL and MySQL projects for paths no corpus cell reached, recorded from the 0.2.3 oracle
+//! by `stage2/prep/mutgap-core/dump_project_witnesses.py` (lane mutgap-core); none may be pending.
+//! Its last record (`stage2/prep/fzp1-l5/cases.json`, the same script) is a planning step that
+//! raises `ValueError`: 0.2.3's INPUT_REJECTED `emission_selector`, not a panic.
 
 use std::path::PathBuf;
 
@@ -33,20 +39,33 @@ fn s(value: &Value) -> String {
 
 #[test]
 fn sqlite_projects_match_the_oracle() {
-    let path = std::env::var("PIETTO_SQLITE_PROJECTS").map_or_else(
-        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sqlite_projects.jsonl"),
+    replay("PIETTO_SQLITE_PROJECTS", "sqlite_projects");
+}
+
+#[test]
+fn project_witnesses_match_the_oracle() {
+    assert_eq!(replay("PIETTO_PROJECT_WITNESSES", "project_witnesses"), 0);
+}
+
+/// Replays one capture (`var`, else `tests/fixtures/<fixture>.jsonl`); returns the pending count.
+fn replay(var: &str, fixture: &str) -> usize {
+    let path = std::env::var(var).map_or_else(
+        |_| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/{fixture}.jsonl"))
+        },
         PathBuf::from,
     );
     let data = std::fs::read_to_string(&path).expect("fixture");
-    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sqlite_projects");
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(fixture);
     let _ = std::fs::remove_dir_all(&base);
     // Where each pending case stops: the panic's location, by the silent hook.
     static SITE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-    std::panic::set_hook(Box::new(|info| {
+    let hook = crate::thread_hook::thread_panic_hook(|info| {
         if let Some(at) = info.location() {
             *SITE.lock().expect("site") = format!("{}:{}", at.file(), at.line());
         }
-    }));
+    });
     let mut sites: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let (mut equal, mut pending, mut failures) = (0, 0, Vec::new());
     for (number, line) in data.lines().enumerate() {
@@ -83,7 +102,7 @@ fn sqlite_projects_match_the_oracle() {
                     pending += 1;
                     *sites.entry(SITE.lock().expect("site").clone()).or_default() += 1;
                 } else {
-                    failures.push(format!("{argv:?}: panic {message}"));
+                    failures.push(format!("#{number} {argv:?}: panic {message}"));
                 }
                 continue;
             }
@@ -108,16 +127,19 @@ fn sqlite_projects_match_the_oracle() {
         if actual == expected {
             equal += 1;
         } else {
-            failures.push(format!("{argv:?}:\n  want {expected:?}\n  got  {actual:?}"));
+            failures.push(format!(
+                "#{number} {argv:?}:\n  want {expected:?}\n  got  {actual:?}"
+            ));
         }
     }
-    let _ = std::panic::take_hook();
+    drop(hook);
     eprintln!(
-        "sqlite_projects: {equal} equal, {pending} pending, {} different",
+        "{fixture}: {equal} equal, {pending} pending, {} different",
         failures.len()
     );
     for (site, count) in &sites {
         eprintln!("  pending at {site}: {count}");
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    pending
 }

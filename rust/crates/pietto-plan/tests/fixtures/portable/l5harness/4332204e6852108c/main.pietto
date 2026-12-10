@@ -1,0 +1,18 @@
+type Base = Decimal(10, 2)
+type Money = Base
+shape Left:
+    id: Money
+shape Right:
+    other: Money | None
+source lhs: Left = postgres.table("lhs")
+source rhs: Right = postgres.table("rhs")
+table united:
+    union distinct lhs, rhs
+table intersect_all:
+    intersect all united, lhs
+table intersect_distinct:
+    intersect distinct intersect_all, rhs
+table except_all:
+    except all intersect_distinct, rhs, lhs
+query result:
+    except distinct except_all, united

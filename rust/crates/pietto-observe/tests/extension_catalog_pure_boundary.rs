@@ -1,6 +1,6 @@
 //! Differential test of `semantic::extension_catalog_pure_boundary` against the oracle's dump.
 
-mod support;
+use crate::support;
 
 use pietto_observe::semantic::extension_catalog_pure_boundary::{
     ExtensionCatalogPureDocument, ExtensionCatalogPureField, ExtensionCatalogPureTag, ExtensionCatalogPureValue,

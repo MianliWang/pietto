@@ -104,12 +104,14 @@ impl ProjectRowEquivalenceInput {
     /// When `field_position` is not a visible field of `authority`.
     #[must_use]
     pub fn new(authority: ProjectCurrentInputAuthority, field_position: i64) -> Self {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectRowEquivalenceInput.__post_init__");
         authority.validate();
         let parts = authority.field_parts();
         let index = usize::try_from(field_position)
             .ok()
             .filter(|index| *index < parts.len())
-            .expect("Equivalence input requires exact visible-field membership.");
+            .expect("ValueError: Equivalence input requires exact visible-field membership.");
         let (identity, field, original) =
             parts.into_iter().nth(index).expect("a visible field part");
         let type_sources = authority.type_sources(field_position);
@@ -220,6 +222,8 @@ impl ProjectRowEquivalenceField {
     /// (Python's `ValueError`).
     #[must_use]
     pub fn new(ast: &Ast, selected: Selected, types: Arc<ProjectTypeSourceResolutionSet>) -> Self {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectRowEquivalenceField.__post_init__");
         if let Selected::ProjectRowEquivalenceInput(input) = &selected {
             let ProjectCurrentInputAuthority::ProjectEffectiveJoinInputAuthority(authority) =
                 &input.authority;
@@ -233,7 +237,7 @@ impl ProjectRowEquivalenceField {
                         ._authority
                         .type_source_resolutions
                 ),
-                "Input type evidence requires its exact completion type root."
+                "ValueError: Input type evidence requires its exact completion type root."
             );
         }
         let resolved = Arc::clone(&selected_field(&selected).resolved_type);
@@ -244,7 +248,7 @@ impl ProjectRowEquivalenceField {
             parents
                 .iter()
                 .all(|parent| Arc::ptr_eq(&parent.types, &types)),
-            "Type images require exact same-root parent evidence."
+            "ValueError: Type images require exact same-root parent evidence."
         );
         let matches: Vec<Arc<ProjectResolvedModuleTypeReference>> = match definition {
             None => Vec::new(),
@@ -389,16 +393,18 @@ impl ProjectRowEquivalence {
         fields: Vec<Arc<crate::_project::project_final_outputs::ProjectCompletedOutputField>>,
         types: Arc<ProjectTypeSourceResolutionSet>,
     ) -> Self {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectRowEquivalence.__post_init__");
         let owner = &fields
             .first()
-            .expect("Row equivalence requires the complete visible field tuple.")
+            .expect("ValueError: Row equivalence requires the complete visible field tuple.")
             .owner;
         assert!(
             fields.iter().enumerate().all(|(index, item)| {
                 Arc::ptr_eq(&item.owner, owner)
                     && usize::try_from(item.selected_output_ordinal) == Ok(index)
             }),
-            "Row equivalence requires exact visible source order."
+            "ValueError: Row equivalence requires exact visible source order."
         );
         let evidence = fields
             .iter()

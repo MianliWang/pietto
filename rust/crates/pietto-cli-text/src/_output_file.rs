@@ -112,7 +112,10 @@ pub fn is_owned_by_another_user(output: &Path, dir_fd: Option<DirFd<'_>>) -> io:
         let Some(replaced) = _replaced(output, dir_fd)? else {
             return Ok(false);
         };
-        let user = i64::from(rustix::process::geteuid().as_raw());
+        let user = rustix::process::geteuid().as_raw();
+        #[cfg(feature = "forge-hooks")]
+        let user = crate::forge_hooks::GETEUID.get().unwrap_or(user);
+        let user = i64::from(user);
         let owner = replaced.st_uid as i64;
         Ok(match _overflow_id("uid") {
             None => true,
@@ -154,11 +157,7 @@ pub fn open_replacement(output: &Path, dir_fd: Option<DirFd<'_>>) -> io::Result<
         let bound = replaced.as_ref().map_or(0, |state| {
             state.st_mode as u32 & if is_reg(state) { 0o777 } else { 0o600 }
         });
-        let creation = if replaced.is_none() {
-            0o666
-        } else {
-            bound & 0o700
-        };
+        let creation = creation_mode(replaced.is_some().then_some(bound));
         let handle = rustix::fs::openat(
             at(dir_fd),
             &temporary,
@@ -185,6 +184,13 @@ pub fn open_replacement(output: &Path, dir_fd: Option<DirFd<'_>>) -> io::Result<
             .open(&temporary)?;
         Ok((handle, temporary))
     }
+}
+
+/// The temporary file's creation mode: `open(output, "w")`'s for a new output, else the owner's
+/// share of the bound, which stands should `fchmod` be refused.
+#[cfg(unix)]
+fn creation_mode(bound: Option<u32>) -> u32 {
+    bound.map_or(0o666, |bound| bound & 0o700)
 }
 
 /// py: `_output_file.py:134` — whether the replaced bits grant on the new file exactly what they
@@ -296,13 +302,17 @@ pub fn _overflow_id(kind: &str) -> Option<i64> {
     if !cfg!(target_os = "linux") {
         return Some(-1);
     }
-    let read = |path: String| -> Option<String> {
+    overflow_id_from(kind, |path: String| -> Option<String> {
         let bytes = std::fs::read(path).ok()?;
         bytes
             .is_ascii()
             .then(|| String::from_utf8(bytes).ok())
             .flatten()
-    };
+    })
+}
+
+/// [`_overflow_id`] on Linux, with `read` giving a `/proc` file's ASCII text.
+fn overflow_id_from(kind: &str, read: impl Fn(String) -> Option<String>) -> Option<i64> {
     // The kernel refuses overlapping extents, so their lengths add up to 2**32 - 1, every valid
     // id, only when they cover all of them.
     // shortcut: str.splitlines()/split() as Rust lines()/split_ascii_whitespace() and int() as
@@ -357,6 +367,56 @@ pub fn _replaced(output: &Path, dir_fd: Option<DirFd<'_>>) -> io::Result<Option<
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// Whatever cannot be read counts as different access, a refused `fchmod` leaves only the
+    /// owner's share, and an overflow id is -1 only under a full id map (ported from
+    /// `tests/test_cli_output_security.py`'s injected ACL, access-step, `fchmod` and `/proc`
+    /// cases).
+    #[test]
+    fn unknown_access_keeps_only_the_owner_bits() {
+        assert_eq!(creation_mode(None), 0o666);
+        assert_eq!(creation_mode(Some(0o764)), 0o700);
+        assert_eq!(creation_mode(Some(0o600)), 0o600);
+        let dir = scratch("unknown");
+        let output = dir.join("out.sql");
+        std::fs::write(&output, b"old").unwrap();
+        let replaced = rustix::fs::stat(&output).unwrap();
+        let created = File::create(dir.join("new.sql")).unwrap();
+        let missing = dir.join("missing.sql");
+        assert!(_has_acl(AclTarget::Path(&missing)).is_err());
+        assert!(!_same_access(&replaced, &missing, &created, None));
+        let directory = File::open(&dir).unwrap();
+        let fd = Some(std::os::fd::AsFd::as_fd(&directory));
+        assert!(!_same_access(&replaced, &missing, &created, fd));
+        // The name now opens another file than the one whose state was read.
+        assert!(!_same_access(&replaced, &dir.join("new.sql"), &created, fd));
+        if !rustix::process::geteuid().is_root() {
+            // A state that cannot be read is an error, never an absent output.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let unreadable = _replaced(&output, None).map(|state| state.is_some());
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(unreadable.unwrap_err().raw_os_error(), Some(13));
+            // Another user's file (root's) is never replaced by this one.
+            let passwd = Path::new("/etc/passwd");
+            assert!(!passwd.exists() || is_owned_by_another_user(passwd, None).unwrap());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let full = "         0          0 4294967295\n";
+        let proc = |map: Option<&'static str>, overflow: Option<&'static str>| {
+            overflow_id_from("uid", move |path| {
+                match path.as_str() {
+                    "/proc/self/uid_map" => map,
+                    "/proc/sys/kernel/overflowuid" => overflow,
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        assert_eq!(proc(Some(full), Some("65534\n")), Some(-1));
+        assert_eq!(proc(Some("0 1000 1\n"), Some("65534\n")), Some(65534));
+        assert_eq!(proc(None, Some("65534\n")), Some(65534));
+        assert_eq!(proc(Some("0 1000 1\n"), None), None);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir =

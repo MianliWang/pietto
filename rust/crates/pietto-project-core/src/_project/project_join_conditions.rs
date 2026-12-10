@@ -527,7 +527,7 @@ pub struct ProjectJoinConditionField {
 }
 impl ProjectJoinConditionField {
     /// py: line 359 (`__post_init__`); `rows` is the environment's `_rows`.
-    fn new(
+    pub fn new(
         environment: Weak<ProjectJoinConditionEnvironment>,
         position: usize,
         rows: &[_InputRow],
@@ -1054,6 +1054,24 @@ impl ProjectJoinCondition {
             .upgrade()
             .expect("a JOIN condition's root set is alive")
     }
+
+    /// `dataclasses.replace(self, ledger=..., use=..., inputs=...)`: the init fields rerun
+    /// through `__post_init__` against this condition's root set.
+    pub fn replaced(
+        &self,
+        ast: &Ast,
+        ledger: Arc<ProjectRelationJoinUseLedger>,
+        r#use: Arc<ProjectNonConcreteJoinUse>,
+        inputs: Option<Arc<ProjectCurrentPreMatchInputs>>,
+    ) -> Arc<Self> {
+        let set = self.root();
+        let root = ConditionRoot {
+            set: &self.root,
+            uses: &set.uses,
+            predicate_expressions: &set.predicate_expressions,
+        };
+        Self::new(ast, &root, ledger, r#use, inputs)
+    }
 }
 
 /// py: `_project/project_join_conditions.py:742`
@@ -1497,7 +1515,7 @@ pub struct ProjectJoinConditionKeyMatch {
 }
 impl ProjectJoinConditionKeyMatch {
     /// py: line 1013 (`__post_init__`); `draft` is the condition being built.
-    fn new(
+    pub fn new(
         condition: Weak<ProjectJoinCondition>,
         draft: &ProjectJoinCondition,
         binding: Arc<ProjectRelationBindingOccurrence>,
@@ -1582,7 +1600,7 @@ pub struct ProjectJoinNullRejection {
 }
 impl ProjectJoinNullRejection {
     /// py: line 1076 (`__post_init__`); `draft` is the condition being built.
-    fn new(
+    pub fn new(
         ast: &Ast,
         condition: Weak<ProjectJoinCondition>,
         draft: &ProjectJoinCondition,
@@ -1683,6 +1701,8 @@ pub fn build_project_join_conditions(
     ast: &mut Ast,
     uses: &Arc<ProjectRelationshipUseSet>,
 ) -> Arc<ProjectJoinConditionSet> {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_join_conditions.build_project_join_conditions");
     ProjectJoinConditionSet::new(ast, uses.clone())
 }
 
@@ -1694,6 +1714,8 @@ pub fn rebuild_project_join_condition(
     historical: &Arc<ProjectJoinCondition>,
     inputs: &Arc<ProjectCurrentPreMatchInputs>,
 ) -> Arc<ProjectJoinCondition> {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_join_conditions.rebuild_project_join_condition");
     let set = historical.root();
     if !Arc::ptr_eq(&inputs.r#use, &historical.r#use) || !Arc::ptr_eq(&inputs.scope.uses, &set.uses)
     {
@@ -1753,6 +1775,21 @@ impl ProjectJoinConditionEnvironment {
                     && left.3.len() == right.3.len()
                     && left.3.iter().zip(&right.3).all(|(a, b)| Arc::ptr_eq(a, b))
             })
+    }
+}
+
+impl ProjectJoinCondition {
+    /// `dataclasses.replace(condition, use=use)`: Python's `__post_init__` over this condition's
+    /// root set, ledger and inputs with another use (its environment refuses a use outside the
+    /// ledger). Lane l5fp-pcore3 (Q3: the refusal was not reachable from outside the module).
+    pub fn replace_use(&self, ast: &Ast, r#use: Arc<ProjectNonConcreteJoinUse>) -> Arc<Self> {
+        let set = self.root();
+        let root = ConditionRoot {
+            set: &self.root,
+            uses: &set.uses,
+            predicate_expressions: &set.predicate_expressions,
+        };
+        Self::new(ast, &root, self.ledger.clone(), r#use, self.inputs.clone())
     }
 }
 

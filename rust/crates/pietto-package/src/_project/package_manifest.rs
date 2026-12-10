@@ -553,6 +553,7 @@ impl PackageModuleSourceAsset {
 /// py: `_project/package_manifest.py:431`: one exact root-bound, source-ordered typed package
 /// asset catalog (created only by canonical validation).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive] // py `__new__` raises TypeError: built only by this module's validation
 pub struct TypedRootPackageAssetCatalog {
     pub root_package: Arc<ValidatedRootPackage>,
     pub assets: Vec<Arc<PackageModuleSourceAsset>>,
@@ -561,6 +562,7 @@ pub struct TypedRootPackageAssetCatalog {
 /// py: `_project/package_manifest.py:444`: one complete private manifest normalization result or
 /// error tuple.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive] // py `__new__` raises TypeError: built only by this module's validation
 pub struct PackageManifestNormalizationResult {
     pub manifest_path: String,
     pub manifest: Option<Arc<PackageManifest>>,
@@ -577,6 +579,7 @@ impl PackageManifestNormalizationResult {
 /// py: `_project/package_manifest.py:464`: one complete private validated-root-package result or
 /// error tuple.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive] // py `__new__` raises TypeError: built only by this module's validation
 pub struct PackageRootValidationResult {
     pub package: Option<Arc<ValidatedRootPackage>>,
     pub errors: Vec<Arc<ProjectDiscoveryError>>,
@@ -592,6 +595,7 @@ impl PackageRootValidationResult {
 /// py: `_project/package_manifest.py:483`: one complete private typed-asset catalog result or
 /// error tuple.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive] // py `__new__` raises TypeError: built only by this module's validation
 pub struct PackageTypedAssetValidationResult {
     pub catalog: Option<Arc<TypedRootPackageAssetCatalog>>,
     pub errors: Vec<Arc<ProjectDiscoveryError>>,

@@ -7,7 +7,7 @@
 //! (R-W9-42).
 
 use pietto_execution::execution::_identity::{
-    MARKER, native_identity, record_hash, recorded_library,
+    MARKER, native_identity, native_identity_alone, record_hash, recorded_library,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -187,6 +187,15 @@ fn a_recorded_code_file_missing_or_added_gives_a_new_identity() {
     fs::remove_dir_all(added.join("pietto/_project/loading")).unwrap();
     fs::write(added.join("pietto/_project/notes.txt"), "").unwrap();
     assert_eq!(identity(&added).as_deref(), Some(BUILT));
+    // `*.py` matches case-blind only on Windows, as pathlib's glob does: elsewhere a `.PY` file
+    // is a data file.
+    fs::write(added.join("pietto/_project/notes.PY"), "").unwrap();
+    if cfg!(windows) {
+        moved(&added);
+    } else {
+        assert_eq!(identity(&added).as_deref(), Some(BUILT));
+    }
+    fs::remove_file(added.join("pietto/_project/notes.PY")).unwrap();
     fs::write(added.join("antlr4/extra.py"), "").unwrap();
     assert_ne!(moved(&added), package);
 }
@@ -446,4 +455,25 @@ fn a_driver_library_not_recorded_by_the_pinned_distribution_refuses() {
     let two = driver_site("two", "1.13.0", None);
     driver_record(&two, "1.12.0", None);
     assert!(!driver(&two));
+}
+
+#[test]
+fn without_the_runtime_a_recorded_build_gives_its_identity_and_a_change_a_new_one() {
+    // R-L5-8: the shell ships no ANTLR runtime; its files neither hold nor move the identity.
+    let site = site("alone", BUILT, &ALL);
+    let alone = |site: &Path| native_identity_alone(&site.join(SO), BUILT);
+    assert_eq!(alone(&site).as_deref(), Some(BUILT));
+    fs::write(site.join(LEXER), "changed\n").unwrap();
+    assert_eq!(alone(&site).as_deref(), Some(BUILT));
+    fs::write(site.join(PY), "x = 2\n").unwrap();
+    let moved = alone(&site).expect("a changed install keeps an identity");
+    assert_ne!(moved, BUILT);
+    // The digest itself, recomputed from its rule (tag, sections, each part length-framed) by
+    // `stage2/prep/mutgap-core4/identity_vector.py`: unframed parts would make it ambiguous.
+    assert_eq!(
+        moved,
+        "4d6cd821f6debc34d5555fb569d7936c2bc5837df07987ee084773baf11255d5"
+    );
+    // Not the identity that also hashes the runtime.
+    assert_ne!(Some(moved), identity(&site));
 }

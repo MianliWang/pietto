@@ -9,8 +9,10 @@
 //!
 //! ```text
 //! PIETTO_AST_DUMPS=<dump_ast.py OUT_DIR> PIETTO_GATE_DUMP=<dump_gate.py OUT.jsonl> \
-//!     cargo test -p pietto-ast --test gate -- --ignored
+//!     cargo test -p pietto-ast --test integration gate::
 //! ```
+
+use crate::vectors;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -178,9 +180,8 @@ fn load(path: &Path) -> Value {
     loads(&PyStr::from(text.trim_end()), &mut Hooks::default()).expect("json")
 }
 
-fn script_of(path: &Path) -> (Ast, Id<Script>) {
-    let (ast, root) = decode_document(&std::fs::read_to_string(path).expect("dump"))
-        .unwrap_or_else(|error| panic!("{path:?}: {error}"));
+fn script_of(name: &str, text: &str) -> (Ast, Id<Script>) {
+    let (ast, root) = decode_document(text).unwrap_or_else(|error| panic!("{name}: {error}"));
     let script = ast.cast::<Script>(root.expect("root")).expect("a Script");
     (ast, script)
 }
@@ -209,7 +210,10 @@ fn fixtures_match_the_oracle() {
         } else {
             gate.join(format!("{stem}.ast.json"))
         };
-        let (ast, script) = script_of(&dump);
+        let (ast, script) = script_of(
+            &dump.display().to_string(),
+            &std::fs::read_to_string(&dump).expect("dump"),
+        );
         total += check(&ast, script, &load(&gate.join(format!("{stem}.gate.json"))))
             .unwrap_or_else(|error| panic!("{stem}: {error}"));
     }
@@ -217,13 +221,8 @@ fn fixtures_match_the_oracle() {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS and PIETTO_GATE_DUMP"]
 fn corpus_gate() {
-    let dumps = std::env::var_os("PIETTO_AST_DUMPS").expect("PIETTO_AST_DUMPS");
-    let dumps = Path::new(&dumps);
-    let oracle =
-        std::fs::read_to_string(std::env::var_os("PIETTO_GATE_DUMP").expect("PIETTO_GATE_DUMP"))
-            .expect("gate dump");
+    let oracle = vectors::oracle_text("PIETTO_GATE_DUMP", "gate.jsonl.zst");
     let (mut sources, mut diagnostics, mut failures) = (0, 0, Vec::new());
     for line in oracle.lines() {
         let entry = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
@@ -231,7 +230,7 @@ fn corpus_gate() {
             continue;
         }
         let dump = text(field(&entry, "dump").expect("dump")).expect("dump");
-        let (ast, script) = script_of(&dumps.join(&dump));
+        let (ast, script) = script_of(&dump, &vectors::ast_dump(&dump));
         sources += 1;
         match check(&ast, script, &entry) {
             Ok(count) => diagnostics += count,

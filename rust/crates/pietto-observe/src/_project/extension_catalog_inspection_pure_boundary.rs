@@ -115,6 +115,28 @@ pub struct ExtensionCatalogInspectionPureOutcome {
     pub field_position: Option<usize>,
 }
 
+impl ExtensionCatalogInspectionPureOutcome {
+    /// py: `extension_catalog_inspection_pure_boundary.py`, `ExtensionCatalogInspectionPureOutcome.__post_init__` (the type checks are type-enforced).
+    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
+        let fail = |message: &str| {
+            Err(pyvalue::PyError { kind: pyvalue::PyErrorKind::ValueError, message: message.to_owned() })
+        };
+        if self.status == ExtensionCatalogInspectionPureStatus::Ok {
+            if self.canonical_bytes.is_none() {
+                return fail("Accepted inspection outcomes require canonical bytes");
+            }
+            if self.item_position.is_some() || self.field_position.is_some() {
+                return fail("Accepted inspection outcomes carry no coordinates");
+            }
+        } else if self.canonical_bytes.is_some() {
+            return fail("Rejected inspection outcomes carry no canonical bytes");
+        } else if self.field_position.is_some() && self.item_position.is_none() {
+            return fail("Inspection field coordinates require an item coordinate");
+        }
+        Ok(())
+    }
+}
+
 pub const EXTENSION_CATALOG_INSPECTION_PURE_ABSENT: ExtensionCatalogInspectionPureValue =
     ExtensionCatalogInspectionPureValue {
         tag: ExtensionCatalogInspectionPureTag::Absent,

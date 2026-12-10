@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! PIETTO_PCORE4_UNNEST=<dump_unnest_uses.py OUT.jsonl> \
-//!     cargo test -p pietto-project-core --test pcore4_unnest -- --ignored --nocapture
+//!     cargo test -p pietto-project-core --test pcore4_unnest -- --nocapture
 //! ```
 //!
 //! `tools/oracle-dumps/dump_unnest_uses.py` records, per source naming
@@ -10,6 +10,8 @@
 //! declaration (with `collides` always false and always true) and
 //! `_unnest_argument_diagnostic` of each Unnest let; every call is replayed
 //! here and its result compared byte for byte.
+
+use crate::vectors;
 
 use std::collections::HashSet;
 
@@ -78,10 +80,8 @@ fn index(value: &Value) -> usize {
 }
 
 #[test]
-#[ignore = "needs PIETTO_PCORE4_UNNEST from tools/oracle-dumps/dump_unnest_uses.py"]
 fn unnest_uses_match_the_oracle() {
-    let path = std::env::var("PIETTO_PCORE4_UNNEST").expect("PIETTO_PCORE4_UNNEST");
-    let data = std::fs::read_to_string(path).expect("the dump");
+    let data = vectors::oracle_text("PIETTO_PCORE4_UNNEST", "unnest.jsonl.zst");
     let (mut equal, mut total, mut failures) = (0usize, 0usize, Vec::new());
     for line in data.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");

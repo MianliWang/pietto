@@ -1,0 +1,19 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+query a:
+    from rows
+    let b0 = b
+    inner join b0 on True
+    select:
+        id
+query b:
+    from rows
+    let b0 = a
+    inner join b0 on True
+    select:
+        id
+query good:
+    from rows
+    select:
+        id

@@ -1,0 +1,25 @@
+shape Row:
+    id: Int
+    other: Int | None
+shape Order:
+    id: Int
+    customer_id: Int
+    total: Int
+    created_at: Int
+source rows: Row = postgres.table("rows")
+source orders: Order = postgres.table("orders")
+query result:
+    let matched:
+        capture rows
+        capture peer
+        from orders
+        where orders.customer_id == rows.id and orders.id == peer.id
+        select:
+            id
+        order by id
+    let peer = rows
+    from rows
+    inner join peer on rows.id == peer.id
+    select:
+        id = rows.id
+        matched_orders = collect matched

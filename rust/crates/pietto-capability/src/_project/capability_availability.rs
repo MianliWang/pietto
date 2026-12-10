@@ -5,7 +5,7 @@
 //! types. `x is y` on profiles, project roots and occurrences is `Arc::ptr_eq` (the compiler
 //! authority is a singleton). The bucket, blocker, ready and blocked records have one
 //! constructor, [`build_declared_capability_profile_availability`], whose grouping proves their
-//! `__post_init__` invariants, so they are plain records.
+//! `__post_init__` invariants; their `__post_init__` checks a forged record (L5, INDEX Q3).
 
 use std::sync::Arc;
 
@@ -209,6 +209,46 @@ pub struct DeclaredCapabilityProfileAvailabilityBlocker {
     pub occurrences: Vec<Arc<CapabilityProfileAvailabilityOccurrence>>,
 }
 impl DeclaredCapabilityProfileAvailabilityBlocker {
+    /// py: line 102 (the exact-type checks are the Rust types)
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        let occurrences = &self.occurrences;
+        if occurrences.len() < 2 {
+            return Err(value_error(
+                "availability blocker requires multiple occurrences",
+            ));
+        }
+        let reference = occurrences[0].reference();
+        if occurrences[1..]
+            .iter()
+            .any(|occurrence| occurrence.reference() != reference)
+        {
+            return Err(value_error(
+                "availability blocker requires one exact reference",
+            ));
+        }
+        if self.kind
+            == DeclaredCapabilityProfileAvailabilityBlockerKind::ExactDuplicateAvailabilityDeclaration
+        {
+            let first = &occurrences[0];
+            if occurrences[1..].iter().any(|occurrence| {
+                occurrence.owner.identity() != first.owner.identity()
+                    || !Arc::ptr_eq(&occurrence.profile, &first.profile)
+            }) {
+                return Err(value_error(
+                    "duplicate availability blocker requires one exact authority",
+                ));
+            }
+        } else if occurrences
+            .iter()
+            .all(|occurrence| Arc::ptr_eq(&occurrence.profile, &occurrences[0].profile))
+        {
+            return Err(value_error(
+                "ambiguous availability blocker requires distinct profile authorities",
+            ));
+        }
+        Ok(())
+    }
+
     /// py: line 131
     #[must_use]
     pub fn reference(&self) -> &Arc<CapabilityProfileReference> {
@@ -223,6 +263,47 @@ pub struct DeclaredCapabilityProfileReferenceBucket {
     pub profile: Arc<StaticCapabilityProfile>,
     pub occurrences: Vec<Arc<CapabilityProfileAvailabilityOccurrence>>,
 }
+impl DeclaredCapabilityProfileReferenceBucket {
+    /// py: line 153 (the exact-type checks are the Rust types)
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        if self.occurrences.is_empty()
+            || self.occurrences.iter().any(|occurrence| {
+                !Arc::ptr_eq(&occurrence.profile, &self.profile)
+                    || **occurrence.reference() != *self.reference
+            })
+        {
+            return Err(value_error(
+                "availability bucket requires one exact profile authority",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// py: `_project/capability_availability.py:255`: the declared occurrences, checked by identity.
+pub fn _validate_availability_authority(
+    compiler: &CompilerCapabilityProfileAvailabilityLedger,
+    project: Option<&Arc<ProjectCapabilityProfileAvailabilityLedger>>,
+    occurrences: &[Arc<CapabilityProfileAvailabilityOccurrence>],
+) -> Result<Vec<Arc<CapabilityProfileAvailabilityOccurrence>>, PyError> {
+    let expected: Vec<_> = compiler
+        .occurrences
+        .iter()
+        .chain(project.into_iter().flat_map(|project| &project.occurrences))
+        .cloned()
+        .collect();
+    if occurrences.len() != expected.len()
+        || occurrences
+            .iter()
+            .zip(&expected)
+            .any(|(left, right)| !Arc::ptr_eq(left, right))
+    {
+        return Err(value_error(
+            "availability result requires exact declaration ledgers",
+        ));
+    }
+    Ok(expected)
+}
 
 /// py: `_project/capability_availability.py:171`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -233,6 +314,45 @@ pub struct DeclaredCapabilityProfileAvailabilityReady {
     pub reference_buckets: Vec<Arc<DeclaredCapabilityProfileReferenceBucket>>,
 }
 impl DeclaredCapabilityProfileAvailabilityReady {
+    /// py: line 177 (the exact-type checks are the Rust types)
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        let expected = _validate_availability_authority(
+            &self.compiler,
+            self.project.as_ref(),
+            &self.occurrences,
+        )?;
+        let mut expected_groups: IndexMap<&CapabilityProfileReference, Vec<&Arc<_>>> =
+            IndexMap::new();
+        for occurrence in &expected {
+            expected_groups
+                .entry(&**occurrence.reference())
+                .or_default()
+                .push(occurrence);
+        }
+        let authority = || value_error("ready availability requires exact declaration authority");
+        if self.reference_buckets.len() != expected_groups.len()
+            || self
+                .reference_buckets
+                .iter()
+                .zip(expected_groups.keys())
+                .any(|(bucket, reference)| *bucket.reference != **reference)
+        {
+            return Err(authority());
+        }
+        for (bucket, group) in self.reference_buckets.iter().zip(expected_groups.values()) {
+            if bucket.occurrences.len() != group.len()
+                || bucket
+                    .occurrences
+                    .iter()
+                    .zip(group)
+                    .any(|(actual, authority)| !Arc::ptr_eq(actual, authority))
+            {
+                return Err(authority());
+            }
+        }
+        Ok(())
+    }
+
     /// py: line 211
     #[must_use]
     pub fn profiles(&self) -> Vec<Arc<StaticCapabilityProfile>> {
@@ -250,6 +370,32 @@ pub struct DeclaredCapabilityProfileAvailabilityBlocked {
     pub project: Option<Arc<ProjectCapabilityProfileAvailabilityLedger>>,
     pub occurrences: Vec<Arc<CapabilityProfileAvailabilityOccurrence>>,
     pub blockers: Vec<Arc<DeclaredCapabilityProfileAvailabilityBlocker>>,
+}
+impl DeclaredCapabilityProfileAvailabilityBlocked {
+    /// py: line 222 (the exact-type checks are the Rust types)
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        let expected = _validate_availability_authority(
+            &self.compiler,
+            self.project.as_ref(),
+            &self.occurrences,
+        )?;
+        if self.blockers.is_empty() {
+            return Err(value_error(
+                "blocked availability requires exact blocker evidence",
+            ));
+        }
+        if self.blockers.iter().any(|blocker| {
+            blocker
+                .occurrences
+                .iter()
+                .any(|occurrence| !expected.iter().any(|known| Arc::ptr_eq(known, occurrence)))
+        }) {
+            return Err(value_error(
+                "blocked availability requires declared blocker authority",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// py: `_project/capability_availability.py:248`

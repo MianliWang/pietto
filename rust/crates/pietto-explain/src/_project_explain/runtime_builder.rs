@@ -518,7 +518,7 @@ pub fn _build_project_explain_runtime(
                 &LoadedRootPackageOrVerifiedRootPackage::VerifiedRootPackage(Arc::clone(verified)),
                 frames,
             ));
-            let dependency_rejection = _diagnose_package_load_result(&plan);
+            let dependency_rejection = _diagnose_package_load_result(&plan)?;
             dependency_errors = !dependency_rejection.plan_result.errors.is_empty();
             load_diagnostics.extend(_package_plan_diagnostics(&dependency_rejection)?);
         }

@@ -17453,3 +17453,67 @@ F	dialect	n	-	-	-
 F	backend	n	-	-	-
 F	extension	n	-	-	-
 O	inconsistent_scope_relation	15	-	-
+C	l5harness:max_target_count
+R	inspection
+F	format	e	pietto.capability-inspection.v1	-	-
+F	declaration	e	undeclared	-	-
+F	targets	i	-	9223372036854775807	-
+F	requirements	i	-	0	-
+R	package
+F	role	e	root	-	-
+F	namespace	s	example	-	-
+F	name	s	root	-	-
+F	release	s	1.0.0	-	-
+F	content_digest	s	1111111111111111111111111111111111111111111111111111111111111111	-	-
+R	target
+F	target	i	-	0	-
+F	variant	e	undeclared	-	-
+F	supplied_overlays	i	-	0	-
+F	dependency_profiles	i	-	1	-
+F	availability	i	-	1	-
+F	blockers	i	-	0	-
+R	target_profile
+F	target	i	-	0	-
+F	order	e	base	-	-
+F	profile	i	-	0	-
+F	schema	e	pietto.capability-profile.v1	-	-
+F	namespace	s	pietto.targets	-	-
+F	name	s	base	-	-
+F	profile_release	s	profile release	-	-
+F	kind	e	base	-	-
+F	target_kind	e	database	-	-
+F	database_family	s	PostgreSQL	-	-
+F	target_release	s	16	-	-
+F	extension_identity	n	-	-	-
+F	extension_release	n	-	-	-
+R	target_profile
+F	target	i	-	0	-
+F	order	e	dependency	-	-
+F	profile	i	-	0	-
+F	schema	e	pietto.capability-profile.v1	-	-
+F	namespace	s	pietto.targets	-	-
+F	name	s	base	-	-
+F	profile_release	s	profile release	-	-
+F	kind	e	base	-	-
+F	target_kind	e	database	-	-
+F	database_family	s	PostgreSQL	-	-
+F	target_release	s	16	-	-
+F	extension_identity	n	-	-	-
+F	extension_release	n	-	-	-
+R	availability
+F	target	i	-	0	-
+F	occurrence	i	-	0	-
+F	owner_kind	e	compiler	-	-
+F	owner_position	i	-	0	-
+F	project_path	n	-	-	-
+F	schema	e	pietto.capability-profile.v1	-	-
+F	namespace	s	pietto.targets	-	-
+F	name	s	base	-	-
+F	profile_release	s	profile release	-	-
+F	kind	e	base	-	-
+F	target_kind	e	database	-	-
+F	database_family	s	PostgreSQL	-	-
+F	target_release	s	16	-	-
+F	extension_identity	n	-	-	-
+F	extension_release	n	-	-	-
+O	missing_required_record	0	-	-

@@ -864,6 +864,10 @@ pub fn build_project_row_expression_value_types(
     read_types: Option<&TypeMap>,
     captured_value_types: Option<&Captured>,
 ) -> TypeMap {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit(
+        "row_expression_type_facts.build_project_row_expression_value_types",
+    );
     let mut value_types = TypeMap::new();
     if input_schema.is_unknown {
         return value_types;

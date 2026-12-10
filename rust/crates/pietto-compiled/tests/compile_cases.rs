@@ -7,9 +7,7 @@
 //! values), which must render the oracle template's SQL (`vpure.sql`, written by
 //! `stage2/prep/compiledfix/dump_sql.py`).
 
-#![recursion_limit = "1024"] // auto-trait checks walk deep, recursive type graphs
-
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 use std::sync::Arc;

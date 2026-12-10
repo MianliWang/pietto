@@ -1,0 +1,13 @@
+shape Order:
+    status: Text
+    customer_id: UUID
+    region: Text | None
+
+source orders: Order = mysql.table("orders")
+
+table unique_order_values:
+    from orders
+    where status == "paid"
+    select:
+        unique_customers = count_distinct(customer_id)
+        unique_statuses = count_distinct(orders.status)

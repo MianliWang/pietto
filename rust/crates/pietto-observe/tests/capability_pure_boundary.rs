@@ -1,6 +1,6 @@
 //! Differential test of `capability_pure_boundary` against the oracle's dump.
 
-mod support;
+use crate::support;
 
 use pietto_observe::_project::capability_pure_boundary::{
     CapabilityPureDocument, CapabilityPureField, CapabilityPureRecord, CapabilityPureTag, CapabilityPureValue,

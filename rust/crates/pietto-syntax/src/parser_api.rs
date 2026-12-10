@@ -111,6 +111,51 @@ pub fn parse_source(source: &str, path: Option<StrOrPath<'_>>) -> ParseResult {
     _parse_contained(source, path, Reading::MODERN, None)
 }
 
+/// `parse_source(source).diagnostics` of a Python `str` (`pietto._native.parse_source`).
+/// The parser reads a Rust `str`, so each lone surrogate is read as a private-use character
+/// that `source` does not hold, then put back in the messages and suggestions: the grammar
+/// names no class of non-ASCII characters, neither is a space, a control or an invisible
+/// mark, and both are one column and three `surrogatepass` bytes, so the parse is the same.
+/// `None` when the private-use area has no character left to stand in.
+pub fn parse_source_diagnostics(
+    source: &pyvalue::PyStr,
+    path: Option<StrOrPath<'_>>,
+) -> Option<Vec<Arc<Diagnostic>>> {
+    if let Some(text) = source.as_str() {
+        return Some(parse_source(text, path).diagnostics);
+    }
+    let held: std::collections::BTreeSet<u32> = source.code_points().collect();
+    let mut free = (0xE000..=0xF8FF_u32).filter(|cp| !held.contains(cp));
+    let mut stand_in = std::collections::BTreeMap::new();
+    for &cp in held.range(0xD800..=0xDFFF) {
+        stand_in.insert(cp, free.next()?);
+    }
+    let text: String = source
+        .code_points()
+        .map(|cp| char::from_u32(stand_in.get(&cp).copied().unwrap_or(cp)))
+        .collect::<Option<_>>()?;
+    let back: std::collections::BTreeMap<u32, u32> =
+        stand_in.into_iter().map(|(cp, sub)| (sub, cp)).collect();
+    let restore = |text: &pyvalue::PyStr| -> pyvalue::PyStr {
+        text.code_points()
+            .map(|cp| back.get(&cp).copied().unwrap_or(cp))
+            .collect()
+    };
+    let diagnostics = parse_source(&text, path).diagnostics;
+    Some(
+        diagnostics
+            .iter()
+            .map(|d| {
+                Arc::new(Diagnostic {
+                    message: restore(&d.message),
+                    suggestion: d.suggestion.as_ref().map(restore),
+                    ..Diagnostic::clone(d)
+                })
+            })
+            .collect(),
+    )
+}
+
 /// py: `parser_api.py:91` — read old spelling only for migration and precise
 /// refusal diagnostics.
 pub fn _parse_legacy_source(source: &str, path: Option<StrOrPath<'_>>) -> ParseResult {

@@ -1,0 +1,33 @@
+source people = mysql.table("people")
+shape Item:
+    id: Int
+    qty: Int
+    price: Float
+    amount: Decimal(10, 2)
+    label: Text
+    item_key = unique(id)
+source items: Item = mysql.table("items")
+query unknown_distinct:
+    from people
+    group by city
+    select:
+        city
+        n = count_distinct(nick)
+query count_plus_literal:
+    from items
+    select:
+        n = count(qty + 1) window(order by id)
+query doubles:
+    from items
+    let v = price * 2.0
+    select:
+        y = v + v
+query grouped_qualify:
+    from items
+    group by label
+    select:
+        label
+        total = sum(qty)
+        dt = sum(amount)
+    qualify:
+        sum(total + 1) window(order by label) > 0 and sum(dt + dt) window(order by label) > 0

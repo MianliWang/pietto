@@ -11285,10 +11285,9 @@ impl std::hash::Hash for ProjectSQLPlanVerification {
     }
 }
 impl ProjectSQLPlanVerification {
-    /// py: lines 7195-7225 (the dataclass `__init__` and its `__post_init__`).
-    /// shortcut: Python's `once()` skips a check these exact objects already
-    /// passed in the open verification scope; this recomputes it (same result,
-    /// more time). Add a scope cache if profiles show repeated verification.
+    /// py: lines 7195-7225 (the dataclass `__init__` and its `__post_init__`). Every argument is
+    /// part of the mark, so a changed input checks again; `ast` is not (Python's check reads it
+    /// through the plan).
     pub fn new(
         ast: &Ast,
         plan: ProjectSQLPlanOrProjectSQLPlanUnavailable,
@@ -11304,15 +11303,66 @@ impl ProjectSQLPlanVerification {
             }
             (envelope, _) => envelope,
         };
-        let issues = _verify(
-            ast,
-            &plan,
-            &completed,
-            &analysis_bundle,
-            &selected_owner,
-            literal_policy,
-            envelope.as_ref(),
-        )?;
+        use pietto_project_base::_project::project_verification_scope::{Subject, once};
+        /// py: `_PlanRefused` (the issues), or what the complete check raised.
+        enum Refused {
+            Issues(Vec<ProjectSQLPlanVerificationIssue>),
+            Raised(Raised),
+        }
+        thread_local! {
+            /// The policy members and `None`: Python's singletons, one identity per value
+            /// (marks are per thread).
+            static CONSTANTS: [Subject; 3] = [
+                Arc::new(ProjectSQLLiteralPolicy::PreserveLiterals),
+                Arc::new(ProjectSQLLiteralPolicy::BindSafeLiterals),
+                Arc::new(()),
+            ];
+        }
+        let constant = |index: usize| CONSTANTS.with(|constants| constants[index].clone());
+        let subjects: [Subject; 6] = [
+            match &plan {
+                ProjectSQLPlanOrProjectSQLPlanUnavailable::ProjectSQLPlan(plan) => plan.clone(),
+                ProjectSQLPlanOrProjectSQLPlanUnavailable::ProjectSQLPlanUnavailable(plan) => {
+                    plan.clone()
+                }
+            },
+            completed.clone(),
+            analysis_bundle.clone(),
+            selected_owner.clone(),
+            constant(match literal_policy {
+                ProjectSQLLiteralPolicy::PreserveLiterals => 0,
+                ProjectSQLLiteralPolicy::BindSafeLiterals => 1,
+            }),
+            envelope
+                .clone()
+                .map_or_else(|| constant(2), |envelope| envelope as Subject),
+        ];
+        let checked = once(
+            "project_sql_plan_verification._verify_project_sql_plan",
+            &subjects,
+            || {
+                let issues = _verify(
+                    ast,
+                    &plan,
+                    &completed,
+                    &analysis_bundle,
+                    &selected_owner,
+                    literal_policy,
+                    envelope.as_ref(),
+                )
+                .map_err(Refused::Raised)?;
+                if issues.is_empty() {
+                    Ok(())
+                } else {
+                    Err(Refused::Issues(issues))
+                }
+            },
+        );
+        let issues = match checked {
+            Ok(()) => Vec::new(),
+            Err(Refused::Issues(issues)) => issues,
+            Err(Refused::Raised(raised)) => return Err(raised),
+        };
         Ok(Self {
             plan,
             completed,

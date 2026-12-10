@@ -3,12 +3,14 @@
 //!
 //! ```text
 //! PIETTO_SEM3_EXTENSION=<tools/sem3/dump_extension_catalog.py OUT.jsonl> \
-//!     cargo test -p pietto-semantic --test extension_catalog -- --include-ignored
+//!     cargo test -p pietto-semantic --test integration extension_catalog::
 //! ```
 //!
 //! Each line is `{"t", "in", "out"}`; this rebuilds `out` from `in` with the Rust port (specs
 //! are built left to right, as Python evaluates the nested constructor calls) and compares the
 //! two documents (`json.dumps` bytes).
+
+use crate::vectors;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -492,12 +494,11 @@ fn bridge_case(dialect: &Value) -> Value {
 }
 
 #[test]
-#[ignore = "needs PIETTO_SEM3_EXTENSION from tools/sem3/dump_extension_catalog.py"]
 fn extension_catalog_matches_the_oracle() {
-    let path = std::env::var("PIETTO_SEM3_EXTENSION").expect("PIETTO_SEM3_EXTENSION");
     let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
     let mut shown = 0;
-    for line in std::fs::read_to_string(path).expect("read").lines() {
+    for line in vectors::oracle_text("PIETTO_SEM3_EXTENSION", "extension_catalog.jsonl.zst").lines()
+    {
         let case = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
         let t = txt(field(&case, "t"));
         let input = field(&case, "in");

@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/main.rs); any [[test]] below it stays its own binary.
+autotests = false
 
 [lints]
 workspace = true
@@ -13,6 +15,10 @@ workspace = true
 # the engine takes minutes and gigabytes; the shell that runs the route enables it). Without it an
 # attempt opens as Python does without the duckdb package: EXECUTION_DEPENDENCY_MISSING.
 duckdb = ["pietto-drivers/duckdb"]
+# Test seam (L5 rulings 2026-12-07, `forge-hooks` form): the sqlite_file route's limits, build
+# identity, checkpoint, deadline check and result binding as Python's tests replace them
+# (`pietto-emit`'s thread-local hook table). Only this crate's own dev-dependency enables it.
+forge-hooks = ["pietto-emit/forge-hooks"]
 
 [dependencies]
 # Arrow (lead ruling R-W9-27): the duckdb_arrow capture over the caller's tables; default features off.
@@ -36,7 +42,51 @@ rusqlite = { version = "=0.40.0", default-features = false }
 rustix = { version = "=1.1.6", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-# tests/adbc_faults.rs injects S09's faults through pietto-exec's test seam (R-W9-59 (2)).
-pietto-exec = { path = "../pietto-exec", features = ["fault-seam"] }
+# tests/adbc_faults.rs injects S09's faults through pietto-exec's test seam (R-W9-59 (2));
+# tests/forge_l5fp_exec3.rs replaces the PostgreSQL owner's `/dev/null` stat (`forge-hooks`).
+pietto-exec = { path = "../pietto-exec", features = ["fault-seam", "forge-hooks"] }
+# tests/forge_l5fp_exec3.rs: the PostgreSQL stub's TLS (`api.server_tls`), the version pietto-drivers pins.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 arrow-ipc = { version = "=60.1.0", default-features = false }
+# tests/forge_l5fx_jobs.rs: the jobs group's forge fixtures (pietto-jobs/tests/forge) and the
+# controlled source behind the runtime's owner (L5-FORGE-INDEX Q2(b)).
+pietto-compiled = { path = "../pietto-compiled", features = ["forge-hooks"] }
+pietto-jobs = { path = "../pietto-jobs", features = ["forge-seam"] }
 sha2 = { version = "=0.11.1", default-features = false }
+# tests/forge_l5fp_plan1.rs reads pietto-compiled's recorded replay fixture (gzip); in Cargo.lock.
+flate2 = "=1.1.11"
+# tests/forge_l5fp_plan1.rs: the compiled-semantics helpers and emission laws Python's tests
+# replace (`forge-hooks`, test-only).
+pietto-emit = { path = "../pietto-emit", features = ["forge-hooks"] }
+pietto-project-core = { path = "../pietto-project-core", features = ["forge-hooks"] }
+# tests/forge_l5fp_exec2.rs: the sqlite_file route's own seams (`forge-hooks`, test-only).
+pietto-execution = { path = ".", features = ["forge-hooks"] }
+# tests/forge_l5fp_plan1.rs: pietto-compiled's replay rebuilds `proof_artifact`'s IR.
+pietto-qbir = { path = "../pietto-qbir" }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# Outside callers name these binaries: CI (`--test duckdb_oracle`), tools/l3drvwit/adbc_faults.sh
+# (`adbc_faults`), and Gate 2's qcell run, which expects `test the_sqlite_build_is_qualified ... ok`
+# from `sqlite_oracle` verbatim.
+[[test]]
+name = "duckdb_oracle"
+
+[[test]]
+name = "adbc_faults"
+
+[[test]]
+name = "sqlite_oracle"
+
+# These set the process's working directory, so each keeps a process of its own.
+[[test]]
+name = "checked_oracle"
+
+[[test]]
+name = "compile_oracle"
+
+# Its storage-profile cells need the jobs forge's process-wide `DEV_COMPILER` seam unset.
+[[test]]
+name = "execution_oracle"

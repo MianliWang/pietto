@@ -1,0 +1,207 @@
+//! `tests/test_execution_recovery.py` (base `c32efdd`): a recoverable unit whose owner cleanup
+//! fails keeps its runtime in a `PendingClose`, which retries once on an explicit close.
+//!
+//! Python replaces `open_runtime` with a fake runtime whose `wait` reports
+//! `WAITING_FOR_CLEANUP` until resumed. Here the runtime is real and the owner is
+//! `test_jobs_runtime`'s planned owner (`rt::OWNER`, ruling Q2 (b)) whose first `close()`
+//! fails, as an owner whose remote cleanup is unobserved: the runtime itself parks the unit in
+//! `WAITING_FOR_CLEANUP` until a resume retries the close. Python's counts of `resume` and
+//! `close` calls are the owner's `close()` calls (one per resume) and the `PendingClose`'s
+//! runtime slot (cleared only by a runtime close).
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use pietto_exec::py::PostgresAccessOrMySQLAccess as Access;
+use pietto_plan::_project::project_sql_emission_parameters::PyValue;
+
+use super::forge;
+use super::test_jobs_runtime::{
+    Cleanup, Gate, cleanup, database, plan, policy, raises, rows, runtime, setup, unit, wait_for,
+};
+use crate::_project::project_job_capture as c;
+use crate::_project::project_job_extraction as x;
+use crate::_project::project_job_runtime as rt;
+use crate::_project::project_job_store as s;
+use crate::_project::project_job_workspace as w;
+use crate::_project::project_public_jobs as pj;
+use pietto_exec::_project::project_execution as ex;
+
+/// The planned access of `generation`'s units (`probe.source()`'s).
+fn access(generation: &str) -> Access {
+    Access::PostgresAccess(Arc::new(ex::PostgresAccess {
+        host: "127.0.0.1".to_owned(),
+        port: 9,
+        database: database(generation),
+        user: "pietto_query".to_owned(),
+        password: "pw".to_owned(),
+        sslmode: "disable".to_owned(),
+        ca_file: None,
+    }))
+}
+
+/// `s12.synthetic_frame(rows, contract=bytes.fromhex(contract))`.
+fn frame(rows: i64, contract: &str) -> Vec<u8> {
+    forge::synthetic_frame(rows, 64, &forge::unhex(contract))
+}
+
+/// `ExecutionLimits(seconds=60)`.
+fn limits() -> ex::ExecutionLimits {
+    ex::ExecutionLimits {
+        seconds: 60.0,
+        ..ex::ExecutionLimits::default()
+    }
+}
+
+/// The pending close's state, its runtime slot and the owner's close calls, after both
+/// `pending.close()` calls.
+fn closes_twice(pending: &pj::PendingClose, closes: &std::sync::atomic::AtomicUsize) {
+    let first = pending.close().expect("pending.close");
+    assert!(first.is_some_and(|state| state.terminal.is_some()));
+    assert!(pending.close().expect("pending.close again").is_none());
+    // One resume (the owner's one retried close) and one runtime close (the slot is clear).
+    assert_eq!(closes.load(Ordering::SeqCst), 2);
+    assert!(pending.runtime.lock().expect("slot").is_none());
+}
+
+/// tests/test_execution_recovery.py::test_recoverable_pending_close_reuses_the_s08_single_retry
+///
+/// Both parametrized functions: `capture_recoverable` over the fixture's small template (the
+/// owner is built, then its extraction start refuses: the owner still closes) and
+/// `recover_recoverable` over a refined job whose first attempt began an extraction before its
+/// process ended (`probe.takeover`).
+#[test]
+fn test_recoverable_pending_close_reuses_the_s08_single_retry() {
+    let Some(fixture) = setup("recovery-pending-capture") else {
+        return;
+    };
+    let store = &fixture.store;
+    let planned = plan(&store.generation, vec![rows(1)]);
+    cleanup(&planned, vec![Cleanup::Fail]);
+    let (state, pending) = pj::capture_recoverable(
+        &store.workspace.root,
+        &store.workspace.identity,
+        &store.job,
+        &store.generation,
+        Some(Arc::clone(&forge::small().template)),
+        "postgres_rows",
+        access(&store.generation),
+        vec!["public".to_owned(), "pg_catalog".to_owned()],
+        limits(),
+        "stable",
+        vec![PyValue::Int(1.into())],
+        None,
+        None,
+        None,
+        forge::supported().clone(),
+    )
+    .expect("capture_recoverable");
+    assert_eq!(state.activity.as_deref(), Some("WAITING_FOR_CLEANUP"));
+    closes_twice(&pending.expect("a pending close"), &planned.closes);
+
+    // recover_recoverable: a refined job with a begun extraction and no checkpoint.
+    let root = forge::scratch("recovery-pending-recover");
+    let (built, values) = forge::refined_template();
+    let stored = forge::store(
+        &root.join("workspace"),
+        &built.template,
+        &values,
+        w::FORMAT_V7,
+    );
+    let attempt = s::open_attempt(
+        &stored.publisher,
+        &stored.generation,
+        &stored.binding,
+        &forge::op(),
+    )
+    .expect("open_attempt");
+    let owner = forge::as_owner(&forge::pg_owner(&stored.binding, 2));
+    // `probe.synthetic()` in this thread only: the never-opened owner begins the extraction.
+    crate::_project::forge_seam::SYNTHETIC.set(Some(frame));
+    let session: Result<c::CaptureSession, _> =
+        x::begin_extraction(&stored.publisher, &Arc::new(attempt), &owner, &forge::op());
+    crate::_project::forge_seam::SYNTHETIC.set(None);
+    drop(session.expect("begin_extraction"));
+    stored.publisher.close().expect("publisher.close");
+    // `probe.takeover`: the first attempt's process ended; a new holder interrupts it.
+    let publisher =
+        s::claim_publisher(&stored.workspace, &stored.job, &forge::op()).expect("claim");
+    for item in (s::job_record(&stored.workspace, &stored.job).expect("job_record")).attempts {
+        if item.terminal.is_none() {
+            s::interrupt_attempt(&publisher, &item.identity, &forge::op()).expect("interrupt");
+        }
+    }
+    publisher.close().expect("publisher.close");
+    let planned = plan(&stored.generation, vec![rows(1)]);
+    cleanup(&planned, vec![Cleanup::Fail]);
+    let trust = rt::Trust {
+        pin: built.built.pin.clone(),
+        producer: built.built.producer.clone(),
+        compatibility: built.built.compatibility.clone(),
+        supported: forge::supported().clone(),
+    };
+    let (state, pending) = pj::recover_recoverable(
+        &stored.workspace.root,
+        &stored.workspace.identity,
+        &stored.job,
+        &stored.generation,
+        None,
+        Some(Arc::clone(&built.template)),
+        "postgres_rows",
+        access(&stored.generation),
+        vec!["public".to_owned(), "pg_catalog".to_owned()],
+        limits(),
+        "stable",
+        values,
+        None,
+        Some(trust),
+        "recovery",
+        60,
+        None,
+        None,
+        Some(forge::op()),
+        forge::supported().clone(),
+    )
+    .expect("recover_recoverable");
+    assert_eq!(state.activity.as_deref(), Some("WAITING_FOR_CLEANUP"));
+    closes_twice(&pending.expect("a pending close"), &planned.closes);
+    stored.workspace.close().expect("close");
+}
+
+/// tests/test_execution_recovery.py::test_pending_close_refuses_an_unresolved_single_retry
+///
+/// The retried close blocks past the pending close's one-second wait: RUNTIME_CLOSE_UNJOINED
+/// after one resume, and the runtime stays open (no runtime close). Released, the same
+/// pending close then completes.
+#[test]
+fn test_pending_close_refuses_an_unresolved_single_retry() {
+    let Some(fixture) = setup("recovery-pending-unresolved") else {
+        return;
+    };
+    let generation = fixture.store.generation.clone();
+    let planned = plan(&generation, vec![rows(1)]);
+    let gate = Arc::new(Gate::default());
+    cleanup(
+        &planned,
+        vec![Cleanup::Fail, Cleanup::Block(Arc::clone(&gate))],
+    );
+    let opened = runtime(&fixture, policy());
+    let handle = opened.submit(unit(&fixture, "CAPTURE")).expect("submit");
+    assert!(wait_for(
+        || {
+            (opened.wait(&handle, 0.0).expect("wait").activity.as_deref())
+                == Some("WAITING_FOR_CLEANUP")
+        },
+        60.0
+    ));
+    let pending = pj::PendingClose::new(Arc::clone(&opened), &handle);
+    raises(pending.close(), "RUNTIME_CLOSE_UNJOINED");
+    assert_eq!(planned.closes.load(Ordering::SeqCst), 2, "one resume");
+    assert!(
+        pending.runtime.lock().expect("slot").is_some(),
+        "no runtime close"
+    );
+    gate.release();
+    let state = pending.close().expect("the released retry");
+    assert!(state.is_some_and(|state| state.terminal.is_some()));
+}

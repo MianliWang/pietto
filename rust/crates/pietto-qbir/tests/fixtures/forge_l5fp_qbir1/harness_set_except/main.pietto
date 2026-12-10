@@ -1,0 +1,12 @@
+shape Left:
+    id: Int
+shape Right:
+    other: Int | None
+source lhs: Left = postgres.table("lhs")
+source rhs: Right = postgres.table("rhs")
+table combined:
+    except all lhs, rhs, rhs
+query result:
+    from combined
+    select:
+        id

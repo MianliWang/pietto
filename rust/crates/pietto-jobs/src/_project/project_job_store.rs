@@ -65,8 +65,19 @@ pub const LIMITS: &[(&str, i64)] = &[
     ("collection", 65536),
 ];
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only seam (L5 ruling Q2(b): Python's tests patch `LIMITS["operation"]` and
+    /// `CONTROL_OPERATIONS`): this thread's `(LIMITS["operation"], CONTROL_OPERATIONS)`.
+    pub(crate) static OPERATION_LIMITS: std::cell::Cell<Option<(i64, i64)>> = const { std::cell::Cell::new(None) };
+}
+
 /// `LIMITS[table]`.
 pub fn limit_of(table: &str) -> i64 {
+    #[cfg(test)]
+    if let (Some((limit, _)), "operation") = (OPERATION_LIMITS.get(), table) {
+        return limit;
+    }
     LIMITS
         .iter()
         .find_map(|(name, n)| (*name == table).then_some(*n))
@@ -511,6 +522,10 @@ pub fn _operate(
     let request = utf8(&_json(request)?)?;
     let size = payload + request.len() as i64;
     admit(workspace, size, control)?;
+    #[cfg(test)]
+    if crate::_project::project_job_workspace::cut::at("K4_durable_orphan_before_metadata") {
+        crate::_project::project_job_workspace::cut::hold();
+    }
     write(workspace, |connection| {
         let row = connection
             .query_row(
@@ -544,9 +559,12 @@ pub fn _operate(
             // Under the writer lock: committed accounting plus every outstanding
             // reservation, and the operation rows kept for control.
             charge(connection, workspace, 3 * size, control)?;
-            if !control
-                && count(connection, "operation")? >= limit_of("operation") - CONTROL_OPERATIONS
-            {
+            let reserved = CONTROL_OPERATIONS;
+            #[cfg(test)]
+            let reserved = OPERATION_LIMITS
+                .get()
+                .map_or(reserved, |(_, patched)| patched);
+            if !control && count(connection, "operation")? >= limit_of("operation") - reserved {
                 return Err(JobError::store("STORE_LIMIT"));
             }
         }
@@ -669,6 +687,12 @@ pub fn claim_publisher(
     job: &str,
     operation: &str,
 ) -> JobResult<Arc<Publisher>> {
+    #[cfg(test)]
+    if let Some(error) =
+        crate::_project::project_job_workspace::fault::at("claim_publisher", &workspace.root, None)
+    {
+        return Err(error);
+    }
     _job_row(workspace, job)?;
     if !valid_identity(operation, "op") {
         return Err(JobError::store("OPERATION_IDENTITY"));
@@ -924,6 +948,14 @@ pub fn interrupt_attempt(
 /// py: `_project/project_job_store.py:965`
 /// Forbid new work; this is not evidence that any source stopped.
 pub fn cancel_job(publisher: &Publisher, operation: &str) -> JobResult<OperationResult> {
+    #[cfg(test)]
+    if let Some(error) = crate::_project::project_job_workspace::fault::at(
+        "cancel_job",
+        &publisher.workspace.root,
+        None,
+    ) {
+        return Err(error);
+    }
     let workspace = publisher.r#use()?;
     let effect = |connection: &Connection| {
         let revision = _fence(connection, publisher, _FENCE_CANCEL)?;

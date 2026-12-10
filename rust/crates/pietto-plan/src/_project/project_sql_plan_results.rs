@@ -1470,6 +1470,8 @@ pub fn build(
     plan: &crate::_project::project_sql_plan::ProjectSQLPlan,
     refs: &mut crate::_project::project_sql_plan::RefAllocator,
 ) -> Result<ResultCollections, crate::_project::project_sql_plan::Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan::constructions::hit();
     use crate::_project::project_sql_plan::{
         _operators, ProjectSQLPlanRef, ProjectSQLPlanRefKind as K, Raised, as_entry, entry_owner,
         operator_kind, py_index, strict_zip,

@@ -1,5 +1,11 @@
 //! Package `_project` in `pietto-plan`.
 
+#[cfg(test)]
+mod forge_tests;
+#[cfg(test)]
+mod forge_tests_l5fp_plan2;
+#[cfg(test)]
+mod forge_tests_l5fp_plan3;
 pub mod project_sql_emission_parameters;
 pub mod project_sql_plan;
 pub mod project_sql_plan_aggregation;

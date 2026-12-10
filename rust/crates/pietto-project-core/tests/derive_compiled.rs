@@ -4,17 +4,16 @@
 //! decimal parameters, introduction, nulling, nested, whether a realization exists) and the
 //! retained rows. The port is a stub: emission's physical answers are dummies (the oracle derived
 //! every payload), JOIN rejections come from the dump, and payloads with a window are skipped
-//! (their result type is plan's). Feature-gated, so a port change elsewhere never breaks the
-//! workspace build:
+//! (their result type is plan's). The full dump is the in-tree 0.2.3 recording unless
+//! `PIETTO_DERIVE_FACTS` names another:
 //!
-//!     cargo test -p pietto-project-core --features oracle-derive --test derive_compiled
-//!     PIETTO_DERIVE_FACTS=<facts.jsonl> cargo test -p pietto-project-core \
-//!         --features oracle-derive --test derive_compiled -- --ignored
+//!     PIETTO_DERIVE_FACTS=<facts.jsonl> cargo test -p pietto-project-core --test derive_compiled
 //!
 //! The stub impl below is generated from the trait (`tmp/pcore5-w/gen_stub.py` in the lane
 //! history; regenerate or edit by hand when the trait changes).
-#![cfg(feature = "oracle-derive")]
 #![allow(unused_variables, clippy::too_many_arguments, clippy::type_complexity)]
+
+use crate::vectors;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -999,10 +998,8 @@ fn derive_matches_the_oracle_sample() {
 }
 
 #[test]
-#[ignore = "needs PIETTO_DERIVE_FACTS (tools/oracle-dumps/dump_derive_compiled.py)"]
 fn derive_matches_the_oracle_dump() {
-    let path = std::env::var("PIETTO_DERIVE_FACTS").expect("PIETTO_DERIVE_FACTS");
-    let text = std::fs::read_to_string(path).expect("facts");
+    let text = vectors::oracle_text("PIETTO_DERIVE_FACTS", "derive_compiled.jsonl.zst");
     let (compared, skipped, failures) = run(&text);
     eprintln!(
         "equal {compared}, skipped (windows, stub-limited) {skipped}, differ {}",

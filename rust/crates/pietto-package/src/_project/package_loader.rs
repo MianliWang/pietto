@@ -9,16 +9,22 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(feature = "forge-hooks")]
+use crate::seam::parser_api;
 use pietto_ast::ast_nodes::{Ast, Id, Script};
 use pietto_ast::syntax_admission::nested_relation_syntax_diagnostics;
 use pietto_diag::errors::{Diagnostic, Severity, StrOrPath};
 use pietto_project_base::_project::path_trust::{
-    _capture_pinned_directory_state, _fstat_state, _lstat_state, _open_pinned_file, PathTrustError,
-    ProjectFilesystemState, ProjectPhysicalIdentity, ProjectPinnedRoot, S_IFLNK, S_IFREG,
+    _capture_pinned_directory_state, _fstat_state, _lstat_state, _open_pinned_file,
+};
+use pietto_project_base::_project::path_trust::{
+    PathTrustError, ProjectFilesystemState, ProjectPhysicalIdentity, ProjectPinnedRoot, S_IFLNK,
+    S_IFREG,
 };
 use pietto_project_core::_project::model::{ProjectDiscoveryError, ProjectDiscoveryErrorKind};
 use pietto_project_core::_project::module_carrier::ProjectModuleIdentity;
 use pietto_project_core::_project::module_graph::module_item_refusals;
+#[cfg(not(feature = "forge-hooks"))]
 use pietto_syntax::parser_api;
 use sha2::{Digest, Sha256};
 

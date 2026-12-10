@@ -1,0 +1,15 @@
+shape Row:
+    id: Int
+    key: Int | None
+source lhs: Row = mysql.table("lhs")
+source rhs: Row = mysql.table("rhs")
+query tagged:
+    let tags:
+        values(tid: Int, tag: Text):
+            1, "one"
+    from lhs
+    let t = tags
+    inner join t on lhs.id == t.tid
+    select:
+        id = lhs.id
+        tag = t.tag

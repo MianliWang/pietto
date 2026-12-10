@@ -14,9 +14,9 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
+use pietto_project_base::_project::path_trust::{_fstat_state, _lstat_state, _open_pinned_file};
 use pietto_project_base::_project::path_trust::{
-    _fstat_state, _lstat_state, _open_pinned_file, _pin_project_root, _verify_pinned_root,
-    PathTrustError, ProjectPinnedRoot, S_IFLNK, S_IFREG,
+    _pin_project_root, _verify_pinned_root, PathTrustError, ProjectPinnedRoot, S_IFLNK, S_IFREG,
 };
 use pietto_project_core::_project::model::{
     _is_valid_project_root_package_path, ProjectCapabilityEnvironmentConfig,

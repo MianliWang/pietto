@@ -1,0 +1,25 @@
+{
+ "files": [
+  [
+   "pietto.toml",
+   "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  ],
+  [
+   "main.pietto",
+   "shape Row:\n    id: Int\n    key: Int | None\nsource lhs: Row = mysql.table(\"lhs\")\nsource rhs: Row = mysql.table(\"rhs\")\nquery result:\n    let m:\n        capture lhs\n        from rhs\n        where rhs.key == lhs.key\n        select:\n            id\n        order by:\n            id desc\n        limit 2\n    let n:\n        capture lhs\n        from rhs\n        where rhs.id == lhs.id\n        select:\n            key\n        order by:\n            id\n        limit 1\n    from lhs\n    where lhs.id not in m\n    select:\n        a = lhs.id\n        k = scalar n.key\n"
+  ]
+ ],
+ "contract": "{\"environment\":[{\"key\":\"client_encoding\",\"scope\":\"statement\",\"value\":\"utf8mb4\"},{\"key\":\"operator_environment\",\"scope\":\"statement\",\"value\":\"builtin_only\"},{\"key\":\"identifier_case\",\"scope\":\"statement\",\"value\":\"lower_case_table_names=0\"}],\"format\":\"pietto.emission-contract.v1\",\"sources\":[{\"fields\":[{\"column\":\"order.id\",\"name\":\"id\",\"ordinal\":0,\"representation\":{\"domain\":{\"kind\":\"int_range\",\"max\":\"9007199254740993\",\"min\":\"-9007199254740993\"},\"nullable\":false,\"storage\":{\"kind\":\"my_bigint\"}}},{\"column\":\"key value\",\"name\":\"key\",\"ordinal\":1,\"representation\":{\"domain\":{\"kind\":\"int_range\",\"max\":\"9007199254740993\",\"min\":\"-9007199254740993\"},\"nullable\":true,\"storage\":{\"kind\":\"my_bigint\"}}}],\"premises\":[{\"key\":\"row_domain_matches\",\"scope\":\"source\",\"value\":true},{\"key\":\"read_only_object\",\"scope\":\"source\",\"value\":true}],\"relation\":{\"name\":\"phase66 lhs é\",\"namespace\":\"phase66\"},\"scan\":\"relation_rows\",\"selector\":{\"kind\":\"source\",\"module\":\"main.pietto\",\"name\":\"lhs\"}},{\"fields\":[{\"column\":\"order.id\",\"name\":\"id\",\"ordinal\":0,\"representation\":{\"domain\":{\"kind\":\"int_range\",\"max\":\"9007199254740993\",\"min\":\"-9007199254740993\"},\"nullable\":false,\"storage\":{\"kind\":\"my_bigint\"}}},{\"column\":\"key value\",\"name\":\"key\",\"ordinal\":1,\"representation\":{\"domain\":{\"kind\":\"int_range\",\"max\":\"9007199254740993\",\"min\":\"-9007199254740993\"},\"nullable\":true,\"storage\":{\"kind\":\"my_bigint\"}}}],\"premises\":[{\"key\":\"row_domain_matches\",\"scope\":\"source\",\"value\":true},{\"key\":\"read_only_object\",\"scope\":\"source\",\"value\":true}],\"relation\":{\"name\":\"phase66 rhs é\",\"namespace\":\"phase66\"},\"scan\":\"relation_rows\",\"selector\":{\"kind\":\"source\",\"module\":\"main.pietto\",\"name\":\"rhs\"}}],\"target\":{\"family\":\"mysql\",\"release\":\"8.4.12\"}}\n",
+ "policy": "preserve_literals",
+ "status": "VERIFIED",
+ "sql": "WITH `p0` (`c0`, `c1`) AS (SELECT `s2`.`order.id` AS `c0`, `s2`.`key value` AS `c1` FROM `phase66`.`phase66 lhs é` AS `s2` WHERE (`s2`.`order.id` NOT IN (SELECT `e0`.`c0` FROM (SELECT `t0`.`c0` AS `c0` FROM (SELECT `t1`.`c0` AS `c0`, `t1`.`c0` AS `c1` FROM (SELECT `s0`.`order.id` AS `c0`, `s0`.`key value` AS `c1` FROM `phase66`.`phase66 rhs é` AS `s0` WHERE (`s0`.`key value` = `s2`.`key value`)) AS `t1`) AS `t0` ORDER BY `t0`.`c1` DESC LIMIT 2) AS `e0`))) SELECT `t5`.`c0` AS `a`, (SELECT `e1`.`c0` FROM (SELECT `t2`.`c0` AS `c0` FROM (SELECT `t3`.`c1` AS `c0`, `t3`.`c0` AS `c1` FROM (SELECT `s1`.`order.id` AS `c0`, `s1`.`key value` AS `c1` FROM `phase66`.`phase66 rhs é` AS `s1` WHERE (`s1`.`order.id` = `t5`.`c0`)) AS `t3`) AS `t2` ORDER BY `t2`.`c1` ASC LIMIT 1) AS `e1`) AS `k` FROM `p0` AS `t5`",
+ "emission_verified": false,
+ "verify_description": [
+  "CompiledError",
+  "COMPILED_MYSQL_CORRELATED_ORDER"
+ ],
+ "load": [
+  "CompiledError",
+  "COMPILED_MYSQL_CORRELATED_ORDER"
+ ]
+}

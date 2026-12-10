@@ -586,7 +586,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
         let origins = pietto_project_core::_project::trusted_source::require_trusted_sources(
             &parsed.trusted_source_snapshots,
         )
-        .map_err(|_| SchemaError::Python("ValueError"))?;
+        .map_err(|_| SchemaError::Python("TypeError"))?;
         // json.dumps((compatibility, origins), separators=(",", ":"))
         let mut identity = String::from("[[");
         for (i, item) in compatibility.iter().enumerate() {
@@ -3063,6 +3063,20 @@ pub fn build_compiled<E: ExecArtifactPort>(
         let mut exporter =
             _LogicalExport::new(ast, artifact, exec, compatibility.clone(), &checked)?;
         let child = exporter.run()?;
+        // Test seam: Python's recording spy of `verification.verify_logical_export` (it sees the
+        // checker's arguments, then calls through).
+        #[cfg(feature = "forge-hooks")]
+        if let Some(spy) = pietto_emit::_project::forge_hooks::hook::<
+            fn(
+                &Description,
+                &pietto_ast::ast_nodes::Ast,
+                &pietto_plan::_project::project_sql_plan_verification::ProjectSQLPlanVerification,
+                &IndexMap<usize, Address>,
+            ),
+        >("verification.verify_logical_export")
+        {
+            spy(&child, ast, &checked, &exporter.references);
+        }
         crate::_project::project_compiled_verification::verify_logical_export(
             &child,
             ast,

@@ -172,9 +172,29 @@ pub fn recorded_time(text: &str) -> JobResult<Json> {
         .unwrap_or(Json::Null))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only SYNTHETIC_OPEN_OWNER (L5 ruling Q2(b): Python's recovery tests replace
+    /// `_fresh` and `describe` for a never-connected owner, which has no enumeration or source
+    /// admissions): when set, they return what these give.
+    #[allow(clippy::type_complexity)]
+    pub(crate) static SYNTHETIC_OPEN: Cell<Option<(fn(&dyn CaptureOwner) -> Option<String>, fn(&dyn CaptureOwner) -> String)>> = const { Cell::new(None) };
+    /// Test-only record of every `_compare` call, (member, start, stop) (Python's
+    /// `probe.COMPARED`).
+    pub(crate) static COMPARED: RefCell<Vec<(usize, i64, i64)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// py: `_project/project_job_extraction.py:141`
 /// Canonical bounded text of an open owner's stable source description.
 pub fn describe(owner: &dyn CaptureOwner) -> JobResult<String> {
+    #[cfg(feature = "forge-seam")]
+    if crate::_project::forge_seam::synthetic() {
+        return Ok(crate::_project::forge_seam::SYNTHETIC_DESCRIPTION.to_owned());
+    }
+    #[cfg(test)]
+    if let Some((_, describe)) = SYNTHETIC_OPEN.get() {
+        return Ok(describe(owner));
+    }
     let value = compiled_source_description(owner)?;
     let text = match _json(&value) {
         Ok(text) => text,
@@ -195,6 +215,14 @@ pub fn describe(owner: &dyn CaptureOwner) -> JobResult<String> {
 /// A newly opened refined owner: enumeration at position 0, nothing delivered; its statement
 /// time, the one its pages bind.
 pub fn _fresh(owner: &dyn CaptureOwner) -> JobResult<Option<String>> {
+    #[cfg(feature = "forge-seam")]
+    if crate::_project::forge_seam::synthetic() {
+        return Ok(SYNTHETIC_CLOCK.get().map(str::to_owned));
+    }
+    #[cfg(test)]
+    if let Some((fresh, _)) = SYNTHETIC_OPEN.get() {
+        return Ok(fresh(owner));
+    }
     let enumeration = owner.enumeration();
     match enumeration {
         Some(enumeration)
@@ -347,6 +375,10 @@ pub fn _verify_saved(
     refinement: &RefinedQuery,
     route: &str,
 ) -> JobResult<()> {
+    #[cfg(feature = "forge-seam")]
+    if crate::_project::forge_seam::synthetic() {
+        return crate::_project::forge_seam::arrow_free_members(workspace, snapshot);
+    }
     let stored = arrow_output(
         &snapshot.job,
         &snapshot.generation,
@@ -526,6 +558,17 @@ pub fn continuation_replay_request(
     ))
 }
 
+#[cfg(feature = "forge-seam")]
+thread_local! {
+    /// Test seam (feature `forge-seam`, L5 ruling Q2(b): `tests/test_execution_recovery.py`
+    /// replaces `accept_recovery` with a refusal): set, `accept_recovery` returns its error
+    /// first. No release build enables the feature.
+    pub static ACCEPT_RECOVERY: Cell<Option<fn() -> JobResult<()>>> = const { Cell::new(None) };
+    /// Test seam (feature `forge-seam`, `probe.CLOCKS`): the statement time `_fresh` gives the
+    /// probe's synthetic open owner in this thread.
+    pub static SYNTHETIC_CLOCK: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
 /// py: `_project/project_job_extraction.py:374`
 /// Fresh trust, exact values/specification, current checkpoint, verified bytes.
 ///
@@ -547,6 +590,10 @@ pub fn accept_recovery(
     parameters: Option<&IndexMap<String, PyValue>>,
     supported: &[schema::Value],
 ) -> JobResult<Arc<RecoveryAcceptance>> {
+    #[cfg(feature = "forge-seam")]
+    if let Some(refuse) = ACCEPT_RECOVERY.get() {
+        refuse()?;
+    }
     // A printable str has no lone surrogate, so it is UTF-8.
     let purpose = match purpose.as_str() {
         Some(text)
@@ -1104,6 +1151,12 @@ impl ContinuationSession {
         fresh: &RecordBatch,
         wires: &[Json],
     ) -> JobResult<()> {
+        #[cfg(feature = "forge-seam")]
+        if crate::_project::forge_seam::synthetic() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        COMPARED.with_borrow_mut(|c| c.push((index, a, b)));
         let mismatch = || Err(JobError::store("RECONCILIATION_MISMATCH"));
         let member = &self.snapshot().members[index];
         let checked = self._chunk(index)?;
@@ -1533,4 +1586,22 @@ pub fn extraction_state(
         complete_coverage: complete,
         continuations,
     })
+}
+
+/// Test-only (L5 ruling Q2(b): Python sets `_pid` and `_reconciled`): these handles as another
+/// process, or an unrecorded barrier, would leave them.
+#[cfg(all(test, target_os = "linux"))]
+impl RecoveryAcceptance {
+    pub(crate) fn forge_pid(&mut self, pid: Pid) {
+        self._pid = pid;
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+impl ContinuationSession {
+    pub(crate) fn forge_pid(&mut self, pid: Pid) {
+        self.base._pid = pid;
+    }
+    pub(crate) fn forge_reconciled(&self, reconciled: bool) {
+        self._reconciled.set(reconciled);
+    }
 }

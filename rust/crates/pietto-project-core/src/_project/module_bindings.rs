@@ -1,8 +1,5 @@
 //! Mirror of `pietto._project.module_bindings` (`src/pietto/_project/module_bindings.py`, 1186 lines; Pietto 191f0eed).
-//!
-//! shortcut: `ProjectModuleBindingEnvironment.__post_init__` keeps its ordering, outcome and
-//! lookup checks but not its re-derivation of the collision and duplicate evidence the builder
-//! itself derives (py lines 618-695); port it if a caller other than the builder makes one.
+
 #![allow(clippy::upper_case_acronyms, clippy::enum_variant_names)] // Python names kept (RS-6)
 
 use std::collections::{HashMap, HashSet};
@@ -18,7 +15,10 @@ use crate::_project::model::{
 use crate::_project::module_carrier::{
     ProjectCompilationMode, ProjectLogicalModule, ProjectModuleIdentity,
 };
-use crate::_project::module_catalog::{ProjectDeclarationOccurrence, ProjectModuleCatalogSet};
+use crate::_project::module_catalog::{
+    ProjectDeclarationOccurrence, ProjectModuleCatalogSet, occ_def_name, occ_def_raw,
+    script_definitions,
+};
 use crate::_project::module_exports::{
     _build_project_module_export_surface_set, _eligible_export_kind, _is_eligible_namespace_kind,
     ProjectImportedBindingCandidateProof, ProjectImportedExportCandidate, ProjectModuleExportEntry,
@@ -534,6 +534,7 @@ impl ProjectModuleBindingEnvironment {
                 "Every import request requires one resolution outcome.",
             ));
         }
+        self._check_collision_evidence(ast, &bound)?;
         let mut by_identity: IndexMap<
             Arc<ProjectImportedBindingIdentity>,
             Vec<Arc<ProjectResolvedImportedBinding>>,
@@ -550,6 +551,123 @@ impl ProjectModuleBindingEnvironment {
             ));
         }
         self._bindings_by_identity = by_identity;
+        Ok(())
+    }
+    /// py: lines 574-678: re-derive every request's local, import and duplicate collision
+    /// evidence from the module's own definitions and requests (`bound`: the bindings' request
+    /// positions).
+    fn _check_collision_evidence(&self, ast: &Ast, bound: &[usize]) -> Result<(), PyError> {
+        use ProjectModuleBindingIssueStatus as S;
+        type Local = (i64, pietto_ast::ast_nodes::NodeId);
+        let parsed = self.module.parsed_input.as_ref().expect("checked above");
+        let mut local_definitions_by_name: HashMap<&str, Vec<Local>> = HashMap::new();
+        for (position, definition) in script_definitions(ast, parsed).iter().enumerate() {
+            if let Some(name) = occ_def_name(ast, definition) {
+                (local_definitions_by_name.entry(name).or_default())
+                    .push((position as i64, occ_def_raw(definition)));
+            }
+        }
+        let mut prior_requests_by_exact_key: HashMap<
+            RequestKey,
+            Vec<Arc<ProjectModuleImportRequest>>,
+        > = HashMap::new();
+        let mut collision_positions: HashSet<usize> = HashSet::new();
+        for (index, request) in self.requests.iter().enumerate() {
+            let request_issues: Vec<&Arc<ProjectModuleBindingIssue>> = self
+                .issues
+                .iter()
+                .filter(|i| i.request == *request)
+                .collect();
+            let of_status = |status: S| -> Vec<&Arc<ProjectModuleBindingIssue>> {
+                (request_issues.iter())
+                    .filter(|i| i.status == status)
+                    .copied()
+                    .collect()
+            };
+            let local_definitions: Vec<Local> = (local_definitions_by_name
+                .get(request.identity.local_binding_name.as_str()))
+            .into_iter()
+            .flatten()
+            .filter(|(_, definition)| _collides(ast, request, *definition))
+            .copied()
+            .collect();
+            let local_issues = of_status(S::LocalDeclarationCollision);
+            if local_definitions.is_empty() != local_issues.is_empty() {
+                return Err(value_error(
+                    "Local declaration collisions require exact evidence.",
+                ));
+            }
+            if !local_definitions.is_empty() {
+                collision_positions.insert(index);
+                if local_issues.len() != 1
+                    || local_issues[0].local_occurrences.len() != local_definitions.len()
+                {
+                    return Err(value_error(
+                        "Local declaration collisions require complete evidence.",
+                    ));
+                }
+                for (occurrence, (position, definition)) in
+                    (local_issues[0].local_occurrences.iter()).zip(&local_definitions)
+                {
+                    if occurrence.module_position != self.module.position
+                        || occurrence.declaration_position != *position
+                        || occurrence.authored() != *definition
+                    {
+                        return Err(value_error(
+                            "Local collision evidence must retain source definitions.",
+                        ));
+                    }
+                }
+            }
+            let competing_requests: Vec<Arc<ProjectModuleImportRequest>> = (self.requests.iter())
+                .filter(|item| {
+                    item.identity.local_binding_name == request.identity.local_binding_name
+                        && *item != request
+                })
+                .cloned()
+                .collect();
+            let competing_issues = of_status(S::ImportBindingCollision);
+            if competing_requests.is_empty() != competing_issues.is_empty() {
+                return Err(value_error(
+                    "Import binding collisions require exact evidence.",
+                ));
+            }
+            if !competing_requests.is_empty() {
+                collision_positions.insert(index);
+                if competing_issues.len() != 1
+                    || competing_issues[0].competing_requests != competing_requests
+                {
+                    return Err(value_error(
+                        "Import binding collisions require complete evidence.",
+                    ));
+                }
+            }
+            let prior_requests =
+                (prior_requests_by_exact_key.entry(_request_exact_key(request))).or_default();
+            let duplicate_issues = of_status(S::DuplicateSourceRequest);
+            if prior_requests.is_empty() != duplicate_issues.is_empty() {
+                return Err(value_error(
+                    "Duplicate requests require exact prior evidence.",
+                ));
+            }
+            if !prior_requests.is_empty()
+                && (duplicate_issues.len() != 1
+                    || duplicate_issues[0].prior_requests != *prior_requests)
+            {
+                return Err(value_error(
+                    "Duplicate requests require complete prior evidence.",
+                ));
+            }
+            prior_requests.push(request.clone());
+        }
+        if bound
+            .iter()
+            .any(|position| collision_positions.contains(position))
+        {
+            return Err(value_error(
+                "A colliding local binding cannot have a winner.",
+            ));
+        }
         Ok(())
     }
     /// py: line 698

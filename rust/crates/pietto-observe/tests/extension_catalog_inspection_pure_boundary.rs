@@ -1,6 +1,6 @@
 //! Differential test of `_project::extension_catalog_inspection_pure_boundary` against the oracle's dump.
 
-mod support;
+use crate::support;
 
 use pietto_observe::_project::extension_catalog_inspection_pure_boundary::{
     ExtensionCatalogInspectionPureDocument, ExtensionCatalogInspectionPureTag, ExtensionCatalogInspectionPureValue,

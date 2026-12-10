@@ -1,0 +1,16 @@
+shape Row:
+    id: Int
+    key: Int | None
+source rows: Row = postgres.table("rows")
+source tags: Row = postgres.table("tags")
+query result:
+    let picked:
+        from tags
+        select:
+            id
+            key
+    from rows
+    where id == scalar picked.key
+    select:
+        id
+        k = scalar tags.id

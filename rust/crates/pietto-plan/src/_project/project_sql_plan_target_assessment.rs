@@ -308,6 +308,10 @@ pub fn prepare_project_sql_target_request(
     overlays: &[Profile],
     catalog_context: Option<&Arc<ExtensionSignatureProviderContext>>,
 ) -> Result<Arc<ProjectSQLTargetRequest>, Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan_requirements::calls::hit(
+        "target.prepare_project_sql_target_request",
+    );
     use TargetInputIssue as I;
     if target.is_some_and(|t| t.kind != CapabilityProfileTargetKind::Database) {
         return Err(Raised::value_error(
@@ -1052,6 +1056,10 @@ pub fn build_project_sql_target_assessment(
     request: &Arc<ProjectSQLTargetRequest>,
     report_verification: Option<&Arc<reports::ProjectSQLRequirementVerification>>,
 ) -> Result<Arc<ProjectSQLTargetAssessment>, Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan_requirements::calls::hit(
+        "target.build_project_sql_target_assessment",
+    );
     match _build_assessment(ast, source_verification, request, report_verification) {
         Ok(product) => Ok(Arc::new(product)),
         Err(raised) if caught(&raised) => Err(Raised::value_error(

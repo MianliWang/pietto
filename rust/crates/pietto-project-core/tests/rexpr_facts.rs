@@ -5,7 +5,10 @@
 //! PIETTO_REXPR_FACTS=<OUT.jsonl> cargo test -p pietto-project-core --test rexpr_facts -- --nocapture
 //! ```
 //!
-//! Without the variable it replays the committed `tests/fixtures/rexpr_facts.jsonl`.
+//! Without the variable it replays the in-tree 0.2.3 recording `tests/vectors/rexpr_facts.jsonl.zst`
+//! (`stage2/prep/l5vecrexpr/record.sh`).
+
+use crate::vectors;
 
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -33,7 +36,7 @@ use pietto_project_core::py::{
     DefinitionOrValuesRelationDefEtcab6652, NameExprOrDottedNameExpr, TableDefOrQueryDef,
     ValueTypeOrDiagnostic,
 };
-use pietto_semantic::semantic::expressions::{NameExprs, NameTypes, TypeMap};
+use pietto_semantic::semantic::expressions::{_UNKNOWN_NUMBER, NameExprs, NameTypes, TypeMap};
 use pietto_semantic::semantic::model::{
     EffectiveNullability, ResolvedType, RowField, RowSchema, TypeKind, ValueType, ValueTypeKind,
 };
@@ -164,6 +167,10 @@ impl Doc {
         })
     }
     fn vtype(&self, value: &Value) -> Arc<ValueType> {
+        // A fourth item `true`: `_UNKNOWN_NUMBER`, which typing tells by identity.
+        if let [_, _, _, Value::Bool(true)] = items(value) {
+            return _UNKNOWN_NUMBER.clone();
+        }
         let [resolved, nullability, kind] = items(value) else {
             panic!("a value type")
         };
@@ -564,11 +571,15 @@ fn e_rtype(value: &ResolvedType) -> Value {
     ])
 }
 fn e_vtype(value: &ValueType) -> Value {
-    Value::Array(vec![
+    let mut encoded = vec![
         e_rtype(&value.resolved_type),
         v_str(value.nullability.value()),
         v_str(value.kind.value()),
-    ])
+    ];
+    if std::ptr::eq(value, &**_UNKNOWN_NUMBER) {
+        encoded.push(Value::Bool(true));
+    }
+    Value::Array(encoded)
 }
 fn e_rschema(value: &RowSchema) -> Value {
     Value::Array(vec![
@@ -1613,14 +1624,7 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 
 #[test]
 fn row_expression_type_facts_replay_the_oracle() {
-    let path = std::env::var("PIETTO_REXPR_FACTS").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/rexpr_facts.jsonl"
-        )
-        .to_owned()
-    });
-    let data = std::fs::read_to_string(&path).expect("the recorded calls");
+    let data = vectors::oracle_text("PIETTO_REXPR_FACTS", "rexpr_facts.jsonl.zst");
     let (mut total, mut equal, mut waiting) = (0usize, 0usize, 0usize);
     let mut by_fn: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     let mut shown = 0;
@@ -1684,6 +1688,6 @@ fn row_expression_type_facts_replay_the_oracle() {
         eprintln!("{name}: {same}/{all} ({wait} waiting)");
     }
     eprintln!("pcore1 helpers: {equal}/{total} calls equal, {waiting} waiting on a todo!()");
-    assert!(total > 0, "no calls in {path}");
+    assert!(total > 0, "no recorded calls");
     assert_eq!(equal + waiting, total);
 }

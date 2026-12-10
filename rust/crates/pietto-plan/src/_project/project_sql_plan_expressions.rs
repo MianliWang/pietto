@@ -2002,6 +2002,10 @@ pub fn scalar_children(
     expression: pietto_ast::ast_nodes::Expr,
     nested: &dyn Fn(pietto_ast::ast_nodes::Expr) -> bool,
 ) -> Result<Vec<pietto_ast::ast_nodes::Expr>, crate::_project::project_sql_plan::Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan_requirements::calls::hit("row.scalar_children");
+    #[cfg(test)]
+    pietto_semantic::forge_counters::hit("project_sql_plan_expressions.scalar_children");
     use pietto_ast::ast_nodes::Expr;
     if !_KNOWN_EXPRESSIONS.contains(&expression.kind()) {
         return Err(crate::_project::project_sql_plan::Raised::value_error(
@@ -2048,6 +2052,10 @@ pub fn scalar_nodes(
     leaves: &[pietto_ast::ast_nodes::Expr],
     nested: &dyn Fn(pietto_ast::ast_nodes::Expr) -> bool,
 ) -> Result<Vec<pietto_ast::ast_nodes::Expr>, crate::_project::project_sql_plan::Raised> {
+    #[cfg(test)]
+    crate::_project::project_sql_plan_requirements::calls::hit("row.scalar_nodes");
+    #[cfg(test)]
+    pietto_semantic::forge_counters::hit("project_sql_plan_expressions.scalar_nodes");
     let mut pending = vec![expression];
     let mut result = Vec::new();
     while let Some(node) = pending.pop() {

@@ -1,0 +1,11 @@
+shape Row:
+    id: Int
+    value: Int | None
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    group by:
+        id
+    select:
+        fixed = 7
+        count_rows = count()

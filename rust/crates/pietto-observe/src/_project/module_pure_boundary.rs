@@ -141,6 +141,33 @@ pub struct ProjectPureOutcome {
     pub field_position: Option<usize>,
 }
 
+impl ProjectPureOutcome {
+    /// py: `__post_init__` — an outcome's status, payload and coordinates stay one atomic tuple
+    /// (the type checks are the Rust field types).
+    ///
+    /// # Errors
+    /// `ValueError` with Python's message for an inconsistent outcome.
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        let fail = |message: &str| Err(PyError { kind: PyErrorKind::ValueError, message: message.to_owned() });
+        if self.status == ProjectPureStatus::Ok {
+            if self.canonical_bytes.is_none() {
+                return fail("An accepted portable outcome carries its payload.");
+            }
+            if self.record_position.is_some() || self.field_position.is_some() {
+                return fail("An accepted portable outcome carries no coordinate.");
+            }
+            return Ok(());
+        }
+        if self.canonical_bytes.is_some() {
+            return fail("A rejected portable outcome carries no payload.");
+        }
+        if self.field_position.is_some() && self.record_position.is_none() {
+            return fail("A field coordinate requires its record coordinate.");
+        }
+        Ok(())
+    }
+}
+
 pub const PURE_ABSENT: ProjectPureValue =
     ProjectPureValue { tag: ProjectPureTag::Absent, text: None, integer: None, boolean: None };
 
@@ -477,6 +504,8 @@ fn keyed(entry: &(&'static str, &'static [&'static str])) -> LedgerKey {
 }
 
 fn validate_fields(record: &ProjectPureRecord, specification: &PureKindSpec, record_position: usize) -> Step<()> {
+    #[cfg(test)]
+    forge_tests::VALIDATED.set(forge_tests::VALIDATED.get() + 1);
     if record.fields.len() != specification.keys.len() {
         return at(ProjectPureStatus::FieldArityMismatch, record_position);
     }
@@ -1569,3 +1598,6 @@ fn encode_document(document: &ProjectPureDocument) -> Vec<u8> {
     }
     out.into_bytes()
 }
+
+#[cfg(test)]
+mod forge_tests;

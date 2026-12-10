@@ -1,0 +1,15 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+query okay:
+    from rows
+    select:
+        id
+query a:
+    from b
+    select:
+        id
+query b:
+    from a
+    select:
+        id

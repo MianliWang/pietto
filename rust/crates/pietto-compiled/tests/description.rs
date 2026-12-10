@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 
-mod common;
+use crate::common;
 use common::Exec;
 
 use pietto_compiled::_project::project_compiled_verification::{

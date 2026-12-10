@@ -1,0 +1,14 @@
+shape Row:
+    id: Int
+shape Ord:
+    __pietto_qualify_0: Int
+source items: Row = postgres.table("items")
+source orders: Ord = postgres.table("orders")
+query q_any:
+    from items
+    let has = any(o.__pietto_qualify_0 == items.id for o in orders)
+    select:
+        id
+        rn = row_number() window(order by id)
+    qualify:
+        rn <= 3 and has

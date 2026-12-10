@@ -790,7 +790,7 @@ pub fn components(
                 bucket_count: value
                     .distribution_fact
                     .as_ref()
-                    .and_then(|fact| fact.bucket_count),
+                    .and_then(|fact| fact.bucket_count.clone()),
                 navigation,
                 frame_value,
                 modifiers,
@@ -801,7 +801,7 @@ pub fn components(
             orders: value.order_bindings.clone(),
             ranking: value.ranking_advance_policy,
             distribution: value.distribution_policy,
-            bucket_count: value.bucket_count,
+            bucket_count: value.bucket_count.clone(),
             navigation: value
                 .navigation
                 .clone()
@@ -825,7 +825,7 @@ pub struct Components {
         Vec<std::sync::Arc<pietto_semantic::semantic::window_semantics::WindowOrderFieldBinding>>,
     pub ranking: Option<pietto_semantic::semantic::window_semantics::RankingAdvancePolicy>,
     pub distribution: Option<pietto_semantic::semantic::window_semantics::DistributionWindowPolicy>,
-    pub bucket_count: Option<i64>,
+    pub bucket_count: Option<pyvalue::PyInt>,
     pub navigation: Option<Navigation>,
     pub frame_value: Option<FrameValue>,
     pub modifiers: Option<
@@ -1777,7 +1777,7 @@ pub struct ProjectSQLWindowPolicy {
     pub namespace: Option<std::sync::Arc<pietto_semantic::semantic::window_semantics::ResolvedNamedWindowNamespace>>,
     pub ranking: Option<pietto_semantic::semantic::window_semantics::RankingAdvancePolicy>,
     pub distribution: Option<pietto_semantic::semantic::window_semantics::DistributionWindowPolicy>,
-    pub bucket_count: Option<i64>,
+    pub bucket_count: Option<pyvalue::PyInt>,
     pub navigation: Option<crate::_project::project_sql_plan_windows::Navigation>,
     pub frame_value: Option<crate::_project::project_sql_plan_windows::FrameValue>,
     pub ir_operator: crate::py::ProjectIRLogicalOperatorOccurrenceOrProjectIRQueryBlockOperatorOccurrenceEtcacc49c,

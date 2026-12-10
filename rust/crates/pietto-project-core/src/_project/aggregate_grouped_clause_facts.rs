@@ -33,7 +33,8 @@ use pietto_semantic::semantic::model::{
 use crate::_project::aggregate_grouped_schema::{
     _AggregateGroupedSchemaFacts, _build_project_group_key_schema_attempt,
     ProjectAggregateGroupedSchemaFinalization, ProjectAnyGroupKeyFact, ProjectComputedGroupKeyFact,
-    build_project_aggregate_grouped_schema_finalization, build_project_group_key_schema_facts,
+    ProjectGroupKeySchemaFacts, build_project_aggregate_grouped_schema_finalization,
+    build_project_group_key_schema_facts,
 };
 use crate::_project::let_scope_facts::{
     _RelationDefinition, ProjectLetScopeFactsStatus, ProjectRelationLetScopeFacts,
@@ -1414,8 +1415,6 @@ pub fn build_project_aggregate_grouped_clause_readiness(
     let_computed_keys: bool,
     pretyped_arguments: Option<&IndexMap<Expr, Arc<ProjectNoJoinScalarExpression>>>,
 ) -> Readiness {
-    use ProjectAggregateGroupedClauseReadinessReason as R;
-    use ProjectAggregateGroupedClauseReadinessStatus as S;
     let finalization = build_project_aggregate_grouped_schema_finalization(
         ast,
         definition,
@@ -1426,11 +1425,36 @@ pub fn build_project_aggregate_grouped_clause_readiness(
         let_computed_keys,
         pretyped_arguments,
     );
+    _readiness_of_finalization(
+        ast,
+        definition,
+        input_schema,
+        upstream_symbol,
+        fallback_path,
+        &finalization,
+        let_scope_facts,
+        let_computed_keys,
+    )
+}
+
+/// The builder after its one schema finalization (Python's test seam: the finalizer is
+/// replaced): a non-concrete finalization is mirrored before any clause is inspected.
+pub fn _readiness_of_finalization(
+    ast: &mut Ast,
+    definition: &_DerivedRelation,
+    input_schema: &Arc<ProjectRowSchema>,
+    upstream_symbol: &Arc<ProjectSymbol>,
+    fallback_path: &pyvalue::PyStr,
+    finalization: &Arc<ProjectAggregateGroupedSchemaFinalization>,
+    let_scope_facts: Option<&Arc<ProjectRelationLetScopeFacts>>,
+    let_computed_keys: bool,
+) -> Readiness {
+    use ProjectAggregateGroupedClauseReadinessReason as R;
     if finalization.state.status != ProjectRelationRowSchemaStatus::Concrete {
         return Arc::new(must(ProjectAggregateGroupedClauseReadiness::new(
             ast,
             definition.clone(),
-            Arc::clone(&finalization),
+            Arc::clone(finalization),
             _readiness_status(finalization.state.status),
             R::SchemaFinalizationNonConcrete,
             Vec::new(),
@@ -1446,12 +1470,36 @@ pub fn build_project_aggregate_grouped_clause_readiness(
         input_schema,
         upstream_symbol,
         fallback_path,
-        &finalization,
+        finalization,
         let_scope_facts,
         let_computed_keys,
     );
+    _readiness_of_evidence(
+        ast,
+        definition,
+        input_schema,
+        upstream_symbol,
+        finalization,
+        &evidence,
+        let_scope_facts,
+    )
+}
+
+/// The builder after its retained evidence (Python's test seams: the group-key and output
+/// helpers are replaced): missing evidence blocks before conflicting, both before any clause.
+pub fn _readiness_of_evidence(
+    ast: &mut Ast,
+    definition: &_DerivedRelation,
+    input_schema: &Arc<ProjectRowSchema>,
+    upstream_symbol: &Arc<ProjectSymbol>,
+    finalization: &Arc<ProjectAggregateGroupedSchemaFinalization>,
+    evidence: &_Evidence,
+    let_scope_facts: Option<&Arc<ProjectRelationLetScopeFacts>>,
+) -> Readiness {
+    use ProjectAggregateGroupedClauseReadinessReason as R;
+    use ProjectAggregateGroupedClauseReadinessStatus as S;
     let failed = |ast: &Ast, status, reason| {
-        _failed_readiness(ast, definition, &finalization, status, reason)
+        _failed_readiness(ast, definition, finalization, status, reason)
     };
     if evidence.missing {
         return failed(ast, S::Blocked, R::MissingRequiredClauseFact);
@@ -1476,7 +1524,7 @@ pub fn build_project_aggregate_grouped_clause_readiness(
             definition,
             input_schema,
             upstream_symbol,
-            &finalization,
+            finalization,
             &evidence.outputs,
             let_scope_facts,
         );
@@ -1557,7 +1605,7 @@ pub fn build_project_aggregate_grouped_clause_readiness(
     Arc::new(must(ProjectAggregateGroupedClauseReadiness::new(
         ast,
         definition.clone(),
-        Arc::clone(&finalization),
+        Arc::clone(finalization),
         S::Concrete,
         R::ClausesReady,
         _dedupe_facts(&facts),
@@ -1607,55 +1655,13 @@ pub fn _retained_evidence(
                 _ => None,
             },
         };
-        match group_facts {
-            None => missing = true,
-            Some(group_facts) => {
-                group_keys = group_facts
-                    .group_keys
-                    .iter()
-                    .map(|fact| match fact {
-                        ProjectAnyGroupKeyFact::ProjectComputedGroupKeyFact(computed) => {
-                            _finalized_computed_key(computed, finalization).map_or_else(
-                                || fact.clone(),
-                                ProjectAnyGroupKeyFact::ProjectComputedGroupKeyFact,
-                            )
-                        }
-                        ProjectAnyGroupKeyFact::ProjectGroupKeyFact(_) => fact.clone(),
-                    })
-                    .collect();
-                let expected_items = &ast.get(clause).items;
-                if group_keys.len() < expected_items.len() {
-                    missing = true;
-                } else if group_keys.len() > expected_items.len() {
-                    conflicting = true;
-                }
-                for (fact, item) in group_keys.iter().zip(expected_items) {
-                    if key_item(fact) != *item {
-                        conflicting = true;
-                    }
-                    match fact {
-                        ProjectAnyGroupKeyFact::ProjectComputedGroupKeyFact(computed) => {
-                            let facts = let_scope_facts.expect("a computed key has a let scope");
-                            let finalized = _finalized_computed_key(computed, finalization);
-                            if !finalized.is_some_and(|finalized| Arc::ptr_eq(&finalized, computed))
-                                || !facts.bindings.contains(&computed.binding)
-                            {
-                                conflicting = true;
-                            }
-                        }
-                        ProjectAnyGroupKeyFact::ProjectGroupKeyFact(key) => {
-                            match input_schema.fields.get(&key.field_identity) {
-                                None => missing = true,
-                                Some(retained) if !Arc::ptr_eq(&key.input_field, retained) => {
-                                    conflicting = true;
-                                }
-                                Some(_) => {}
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        (group_keys, missing, conflicting) = _retained_group_keys(
+            &ast.get(clause).items,
+            input_schema,
+            finalization,
+            let_scope_facts,
+            group_facts,
+        );
     }
 
     let (outputs, output_missing, output_conflicting) =
@@ -1666,6 +1672,69 @@ pub fn _retained_evidence(
         missing: missing || output_missing,
         conflicting: conflicting || output_conflicting,
     })
+}
+
+/// `_retained_evidence`'s check of the retained group-key facts (Python's test seam: the
+/// group-key helper is replaced): `(group_keys, missing, conflicting)`.
+pub fn _retained_group_keys(
+    expected_items: &[Id<GroupByItem>],
+    input_schema: &Arc<ProjectRowSchema>,
+    finalization: &Arc<ProjectAggregateGroupedSchemaFinalization>,
+    let_scope_facts: Option<&Arc<ProjectRelationLetScopeFacts>>,
+    group_facts: Option<Arc<ProjectGroupKeySchemaFacts>>,
+) -> (Vec<ProjectAnyGroupKeyFact>, bool, bool) {
+    let mut missing = false;
+    let mut conflicting = false;
+    let mut group_keys: Vec<ProjectAnyGroupKeyFact> = Vec::new();
+    match group_facts {
+        None => missing = true,
+        Some(group_facts) => {
+            group_keys = group_facts
+                .group_keys
+                .iter()
+                .map(|fact| match fact {
+                    ProjectAnyGroupKeyFact::ProjectComputedGroupKeyFact(computed) => {
+                        _finalized_computed_key(computed, finalization).map_or_else(
+                            || fact.clone(),
+                            ProjectAnyGroupKeyFact::ProjectComputedGroupKeyFact,
+                        )
+                    }
+                    ProjectAnyGroupKeyFact::ProjectGroupKeyFact(_) => fact.clone(),
+                })
+                .collect();
+            if group_keys.len() < expected_items.len() {
+                missing = true;
+            } else if group_keys.len() > expected_items.len() {
+                conflicting = true;
+            }
+            for (fact, item) in group_keys.iter().zip(expected_items) {
+                if key_item(fact) != *item {
+                    conflicting = true;
+                }
+                match fact {
+                    ProjectAnyGroupKeyFact::ProjectComputedGroupKeyFact(computed) => {
+                        let facts = let_scope_facts.expect("a computed key has a let scope");
+                        let finalized = _finalized_computed_key(computed, finalization);
+                        if !finalized.is_some_and(|finalized| Arc::ptr_eq(&finalized, computed))
+                            || !facts.bindings.contains(&computed.binding)
+                        {
+                            conflicting = true;
+                        }
+                    }
+                    ProjectAnyGroupKeyFact::ProjectGroupKeyFact(key) => {
+                        match input_schema.fields.get(&key.field_identity) {
+                            None => missing = true,
+                            Some(retained) if !Arc::ptr_eq(&key.input_field, retained) => {
+                                conflicting = true;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (group_keys, missing, conflicting)
 }
 
 /// py: `_project/aggregate_grouped_clause_facts.py:1276`: the finalized determinant object an

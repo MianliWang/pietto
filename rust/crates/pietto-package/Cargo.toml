@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/main.rs); any [[test]] below it stays its own binary.
+autotests = false
 
 [lints]
 workspace = true
@@ -20,3 +22,18 @@ pietto-toml = { path = "../pietto-toml" }
 pietto-syntax = { path = "../pietto-syntax" }
 sha2 = { version = "=0.11.1", default-features = false }
 pietto-diag = { path = "../pietto-diag" }
+
+[features]
+# Test seam (L5 rulings 2026-12-07 09:18Z and 10:37Z): `seam::PARSE`, the parse Python's tests
+# patch on `package_loader`. Dev-dependencies only; no release build sets it.
+forge-hooks = []
+
+[dev-dependencies]
+regex = "=1.13.1"
+# Forge ports drive races through this crate's re-checks (`path_trust::seam`, `seam::PARSE`).
+pietto-package = { path = ".", features = ["forge-hooks"] }
+pietto-project-base = { path = "../pietto-project-base", features = ["forge-hooks"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

@@ -251,6 +251,7 @@ impl PartialEq for ProjectIRQueryBlockInspectionSummary {
 impl Eq for ProjectIRQueryBlockInspectionSummary {}
 
 /// The sections `_runtime_sections` computes (py: line 582), in its key order.
+#[derive(Clone)]
 pub struct _RuntimeSections {
     pub owners: Vec<Arc<ProjectDeclarationOccurrence>>,
     pub requirements: Vec<Arc<ProjectIRSingleMatchRetention>>,
@@ -336,6 +337,125 @@ impl PartialEq for ProjectIRQueryBlockInspection {
     }
 }
 impl Eq for ProjectIRQueryBlockInspection {}
+impl ProjectIRQueryBlockInspection {
+    /// py: line 318 (`_derive_project_query_block_ir_inspection` builds every field from the
+    /// bundle by these rules, so only a forged copy can fail them).
+    pub fn __post_init__(&self) -> R<()> {
+        let bundle = &self.analysis_bundle;
+        let root = bundle.root();
+        let completed = &root.completed;
+        if bundle.verification.status != ProjectIRQueryBlockVerificationStatus::Verified
+            || !bundle.verification.issues.is_empty()
+            || !Arc::ptr_eq(&self.verification, &bundle.verification)
+            || !Arc::ptr_eq(&self.root, &root)
+            || !Arc::ptr_eq(&self.completed, completed)
+            || !Arc::ptr_eq(&self.project_completion, &completed.completion)
+            || !Arc::ptr_eq(
+                &self.effective_output_completion,
+                &completed.effective_outputs,
+            )
+            || !Arc::ptr_eq(&self.phase62_verification, &completed.verification)
+            || !Arc::ptr_eq(&self.phase62_root, &completed.verification.root)
+            || !Arc::ptr_eq(&self.base_plan, &root.base_plan)
+            || !Arc::ptr_eq(&self.join_stage, &root.join_stage)
+            || !_same_objects(&self.combined_reverse_uses, &bundle.combined_reverse_uses)
+            || !_same_objects(
+                &self.combined_topological_order,
+                &bundle.combined_topological_order,
+            )
+            || !_same_objects(&self.combined_reachability, &bundle.combined_reachability)
+        {
+            return Err(value_error(
+                "Query-block inspection requires one exact VERIFIED analysis bundle.",
+            ));
+        }
+        let expected = _runtime_sections(&root)?;
+        macro_rules! sections {
+            ($($name:ident),+ $(,)?) => {$(
+                if !_same_objects(&self.sections.$name, &expected.$name) {
+                    return Err(value_error(concat!(
+                        "Query-block inspection sections must retain exact canonical objects: ",
+                        stringify!($name),
+                        "."
+                    )));
+                }
+            )+};
+        }
+        sections!(
+            owners,
+            requirements,
+            existence_uses,
+            scalar_existence_uses,
+            scalar_existence_values,
+            predicate_expressions,
+            predicate_calls,
+            predicate_equalities,
+            predicate_key_matches,
+            diagnostics,
+            dependencies,
+            schedule,
+            entries,
+            reused_entries,
+            rebound_entries,
+            completed_entries,
+            set_entries,
+            terminals,
+        );
+        if self.terminal_blockers.len() != expected.terminal_blockers.len()
+            || !(self.terminal_blockers.iter())
+                .zip(&expected.terminal_blockers)
+                .all(|(a, b)| _same_blocker(a, b))
+        {
+            return Err(value_error(
+                "Query-block inspection sections must retain exact canonical objects: \
+                 terminal_blockers.",
+            ));
+        }
+        sections!(
+            active_outputs,
+            active_properties,
+            combined_nodes,
+            combined_outputs,
+            combined_input_slots,
+            combined_uses,
+            slice14_nodes,
+            slice14_outputs,
+            slice14_input_slots,
+            slice14_uses,
+            algebra_joins,
+            operators,
+            relation_inputs,
+            query_block_row_outputs,
+            query_block_scalar_outputs,
+            query_block_row_fields,
+            final_field_identities,
+            result_properties,
+            relational_properties,
+            relational_fields,
+            value_classes,
+            candidate_keys,
+            value_fds,
+            fd_indexes,
+            grain_origins,
+            grain_factors,
+            grain_dependencies,
+            window_evidence,
+            window_policies,
+            selected_window_scalars,
+            hidden_window_evidence,
+            effect_evidence,
+        );
+        let expected_summary = _inspection_summary(bundle, &expected);
+        if *self.summary != *expected_summary
+            || !Arc::ptr_eq(&self.summary.scope, &expected_summary.scope)
+        {
+            return Err(value_error(
+                "Query-block inspection summary lost exact authority.",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// py: `_project/project_query_block_ir_inspection.py:362`
 pub struct ProjectIRQueryBlockInspectionProduct {
@@ -363,6 +483,25 @@ impl ProjectIRQueryBlockInspectionProduct {
                 py_optional(outcome.field_position),
             ))),
         }
+    }
+}
+
+/// `a is b` of two terminal blockers: a tuple blocker is the terminal's own tuple in Python, so
+/// its items compare by identity.
+fn _same_blocker(
+    a: &ProjectIRQueryBlockTerminalBlocker,
+    b: &ProjectIRQueryBlockTerminalBlocker,
+) -> bool {
+    use ProjectIRQueryBlockTerminalBlocker as B;
+    match (a, b) {
+        (B::SemanticEntry(a), B::SemanticEntry(b)) => a.py_id() == b.py_id(),
+        (B::Terminal(a), B::Terminal(b)) => Arc::ptr_eq(a, b),
+        (B::Terminals(a), B::Terminals(b)) => _same_objects(a, b),
+        (B::SingleMatches(a), B::SingleMatches(b)) => _same_objects(a, b),
+        (B::RowCompatibility(a), B::RowCompatibility(b)) => Arc::ptr_eq(a, b),
+        (B::JoinRegions(a), B::JoinRegions(b)) => _same_objects(a, b),
+        (B::JoinInputUses(a), B::JoinInputUses(b)) => _same_objects(a, b),
+        _ => false,
     }
 }
 

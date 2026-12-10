@@ -1,0 +1,69 @@
+source people = mysql.table("people")
+shape Item:
+    id: Int
+    qty: Int
+    price: Float
+    label: Text
+    item_key = unique(id)
+shape Order:
+    id: Int
+    item_id: Int
+    amount: Int | None
+    order_key = unique(id)
+source items: Item = mysql.table("items")
+source orders: Order = mysql.table("orders")
+table t:
+    from people
+    select:
+        name = nick
+        lower(email)
+query reads_t:
+    from t
+    select:
+        name
+query ordered_unnamed:
+    from people
+    select:
+        name = nick
+        lower(email)
+    order by:
+        people.nick
+        name
+query captured:
+    from items
+    select:
+        qty = price
+        id
+    order by:
+        -qty
+        id
+query captured_case:
+    from items
+    select:
+        QTY = price
+        id
+    order by:
+        qty
+query qualified:
+    from items
+    select:
+        id
+        qty
+    qualify:
+        row_number() window(order by id) <= 2
+query joined:
+    from items
+    let o = orders
+    inner join o on o.item_id == items.id
+    select:
+        a = items.id
+        b = o.amount
+query full_joined:
+    from items
+    let o = orders
+    full join o on o.item_id == items.id
+    select:
+        a = items.id
+        b = o.amount
+    order by:
+        a

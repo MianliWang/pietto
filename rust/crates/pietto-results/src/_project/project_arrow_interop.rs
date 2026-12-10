@@ -606,6 +606,17 @@ pub(crate) fn group(message: &str, errors: usize) -> Raise {
 }
 
 /// py: `_project/project_arrow_interop.py:380`
+///
+/// A copied handle cannot reuse the original's grant or cleanup (`tests/test_results_arrow_ownership.py::
+/// test_copied_handles_cannot_reuse_original_grant_or_cleanup`, a type-enforced row): neither a
+/// stream nor a batch transfer is `Clone`.
+///
+/// ```compile_fail
+/// use pietto_results::_project::project_arrow_interop::ManagedStream;
+/// fn copied(stream: &ManagedStream) -> ManagedStream {
+///     stream.clone()
+/// }
+/// ```
 pub struct ManagedStream {
     pub _reader: CheckedFiniteReader,
     pub _captured: Captured,

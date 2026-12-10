@@ -969,8 +969,16 @@ pub fn _bounded(raw: &[u8]) -> Result<(), CompiledError> {
     _bounded_scan(raw)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`_bounded_scan`] on this thread (test-only, L5-FORGE-INDEX Q2 (b)).
+    pub(crate) static BOUNDED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// py: `_project/project_compiled_schema.py:466`
 pub fn _bounded_scan(raw: &[u8]) -> Result<(), CompiledError> {
+    #[cfg(test)]
+    BOUNDED_SCANS.with(|n| n.set(n.get() + 1));
     let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
     for &byte in raw {
         if quoted {

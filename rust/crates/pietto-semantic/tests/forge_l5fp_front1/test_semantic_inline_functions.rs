@@ -1,0 +1,143 @@
+//! `tests/test_semantic_inline_functions.py` (base `c32efdd`).
+
+use indexmap::IndexMap;
+use pietto_ast::ast_nodes::{Definition, Expr};
+use pietto_semantic::semantic::inline_functions::inline_functions;
+
+/// tests/test_semantic_inline_functions.py::test_scalar_def_does_not_consume_same_named_row_predicate
+///
+/// Python builds the script by hand; here the same script (a scalar `def Positive`, a
+/// relationship template `Positive(row: Row)` and a query calling both) comes from source text.
+/// `is` is node identity: the same arena id.
+#[test]
+fn test_scalar_def_does_not_consume_same_named_row_predicate() {
+    let parsed = pietto_syntax::parser_api::parse_source(
+        "def Positive(x: Int) -> Bool | None: return x > 0\nrelationship Positive(row: Row):\n    row.id > 0\n\
+         query q:\n    from rows\n    select:\n        row_ok = Positive(rows)\n        scalar_ok = Positive(1)\n",
+        None,
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let mut ast = parsed.nodes;
+    let script = parsed.ast.expect("a script");
+    let templates = ast.get(script).relationship_templates.clone();
+    let Definition::QueryDef(query) = ast.get(script).definitions[1] else {
+        panic!("a query")
+    };
+    let row_call = ast.get(ast.get(query).select_items[0]).expression;
+    assert!(matches!(row_call, Expr::CallExpr(_)));
+    let scope = pietto_semantic::_builtin_shadows::builtin_shadows(&ast, &[], [], &[script]);
+    let (result, diagnostics) = inline_functions(
+        &mut ast,
+        &scope,
+        script,
+        None,
+        &IndexMap::new(),
+        &IndexMap::new(),
+        None,
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let Definition::QueryDef(output) = ast.get(result).definitions[0] else {
+        panic!("the query comes first")
+    };
+    assert_eq!(
+        ast.get(ast.get(output).select_items[0]).expression,
+        row_call
+    );
+    assert!(matches!(
+        ast.get(ast.get(output).select_items[1]).expression,
+        Expr::ComparisonExpr(_)
+    ));
+    assert_eq!(ast.get(result).relationship_templates, templates);
+}
+
+const SHAPES: &str = "shape Row:\n    id: Int\n    n: Int | None\n    text: Text\n    note: Text | None\n    amount: Decimal(9, 2)\n\
+                      source rows: Row = postgres.table(\"rows\")\n";
+const BODY_LINE: i64 = 10;
+
+/// `analyze(parse_source(source).ast).diagnostics` as `(code, line, column)`.
+fn analysed(source: &str) -> Vec<(String, i64, i64)> {
+    let parsed = pietto_syntax::parser_api::parse_source(source, None);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let mut ast = parsed.nodes;
+    let script = parsed.ast.expect("a script");
+    let result = pietto_semantic::semantic::analyzer::analyze(&mut ast, script, None);
+    result
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.clone(), d.location.line, d.location.column))
+        .collect()
+}
+
+/// tests/test_semantic_inline_functions.py::test_an_analysis_walks_its_script_once
+///
+/// Retired (lead ruling D-l5fx-pcore-2 (a), 2026-12-07T09:18Z): the walk count is a Python
+/// performance law (`_walk` once per script); the public half, the clean analysis, is ported.
+#[test]
+fn test_an_analysis_walks_its_script_once() {
+    let source =
+        format!("{SHAPES}table t:\n    from rows\n    where n > 0\n    select:\n        id\n");
+    assert_eq!(analysed(&source), []);
+}
+
+/// tests/test_semantic_inline_functions.py::test_dropping_repeated_call_errors_grows_linearly
+///
+/// Retired as a Python performance law (D-l5fx-pcore-2 (a)); the public half: each of `count`
+/// calls reports its error once.
+#[test]
+fn test_dropping_repeated_call_errors_grows_linearly() {
+    for count in [20, 40, 80] {
+        let calls: String = (0..count)
+            .map(|i| format!("        v{i} = many(nope{i})\n"))
+            .collect();
+        let source = format!(
+            "{SHAPES}def many(x: Int | None) -> Int | None: return {}\ntable t:\n    from rows\n    select:\n        id\n{calls}",
+            vec!["x"; 32].join(" + ")
+        );
+        assert_eq!(analysed(&source).len(), count, "{count}");
+    }
+}
+
+/// tests/test_semantic_inline_functions.py::test_each_item_reports_its_argument_errors_without_comparing_earlier_ones
+///
+/// Retired as a Python performance law (D-l5fx-pcore-2 (a): `Diagnostic.__eq__` counts); the
+/// public half, each item's one error at its place, runs over the same cases at 100 and 200 items.
+#[test]
+fn test_each_item_reports_its_argument_errors_without_comparing_earlier_ones() {
+    let cases = [
+        (
+            "def tw(x: Int | None) -> Int | None: return x + x\n",
+            "tw(upper(k) + 1)",
+            "PIE-S2105",
+            16,
+        ),
+        (
+            "def nn(x: Int) -> Int: return x\n",
+            "nn(k)",
+            "PIE-S2395",
+            13,
+        ),
+        (
+            "def nn(x: Int) -> Int: return x\n",
+            "nn(None)",
+            "PIE-S2395",
+            13,
+        ),
+    ];
+    for (head, item, code, column) in cases {
+        for items in [100_i64, 200] {
+            let values: String = (0..items)
+                .map(|number| format!("        v{number} = {item}\n"))
+                .collect();
+            let source = format!(
+                "{SHAPES}{head}table t:\n    from rows\n\n    let k = None\n    select:\n        id\n{values}"
+            );
+            let wanted: Vec<(String, i64, i64)> = (0..items)
+                .map(|number| {
+                    let digits = i64::try_from(number.to_string().len()).expect("small");
+                    (code.to_owned(), BODY_LINE + 5 + number, column + digits)
+                })
+                .collect();
+            assert_eq!(analysed(&source), wanted, "{item} x {items}");
+        }
+    }
+}

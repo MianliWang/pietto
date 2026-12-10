@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! PIETTO_WINDOW_DUMP=<tools/oracle-dumps/dump_windows.py OUT.jsonl> \
-//!     cargo test -p pietto-semantic --test window_semantics -- --ignored --nocapture
+//!     cargo test -p pietto-semantic --test integration window_semantics:: -- --ignored --nocapture
 //! ```
 //!
 //! The dump tool drives the oracle's module through every entry point for
@@ -34,7 +34,7 @@ use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
 
 const SIZE: i64 = 3;
-const OUTCOMES: [&str; 4] = ["EQ", "NE", "SPLIT", "UN"];
+const OUTCOMES: [&str; 5] = ["EQ", "NE", "SPLIT", "UN", "MIX"];
 
 struct Out {
     ast: Ast,
@@ -258,11 +258,13 @@ fn views(o: &mut Out, v: &Arc<w::ValidatedWindowSpecification>) {
     }
     let order_by = v.resolved.order_by.clone();
     for name in OUTCOMES {
-        let outcome = |row: i64| match name {
+        let outcome = |row: i64, key: usize| match name {
             "EQ" => w::PeerComparisonOutcome::Equal,
             "NE" => w::PeerComparisonOutcome::NotEqual,
             "SPLIT" if row == 0 => w::PeerComparisonOutcome::NotEqual,
             "SPLIT" => w::PeerComparisonOutcome::Equal,
+            // the first key decides, so the unresolved later keys never matter
+            "MIX" if key == 0 => w::PeerComparisonOutcome::NotEqual,
             _ => w::PeerComparisonOutcome::Unresolved,
         };
         let comparisons: Vec<Arc<w::PeerComparisonEvidence>> = (0..SIZE - 1)
@@ -273,11 +275,20 @@ fn views(o: &mut Out, v: &Arc<w::ValidatedWindowSpecification>) {
                         right_row_position: row + 1,
                         order_key_position: i64::try_from(key).unwrap(),
                         ordering: *ordering,
-                        outcome: outcome(row),
+                        outcome: outcome(row, key),
                     })
                 })
             })
             .collect();
+        if name == "EQ" && !comparisons.is_empty() {
+            // incomplete and reordered evidence are refused
+            let missing = &comparisons[..comparisons.len() - 1];
+            let result = w::build_peer_group_partition(SIZE, &order_by, missing);
+            o.step("PM", result);
+            let reversed: Vec<_> = comparisons.iter().rev().cloned().collect();
+            let result = w::build_peer_group_partition(SIZE, &order_by, &reversed);
+            o.step("PR", result);
+        }
         let result = w::build_peer_group_partition(SIZE, &order_by, &comparisons);
         let Some(peers) = o.step(&format!("PG {name}"), result) else {
             continue;
@@ -329,6 +340,40 @@ fn views(o: &mut Out, v: &Arc<w::ValidatedWindowSpecification>) {
                             }
                         }
                     }
+                }
+            }
+        }
+        if name == "EQ" {
+            // GROUP and TIES need the peer authority, and it must cover the partition
+            for (label, size, authority) in [("XN", SIZE, None), ("XS", SIZE + 1, Some(&peers))] {
+                let result = w::exclude_frame_membership(v, size, &(0..size), 0, authority);
+                if let Some(Excluded::ExcludedFrameMembershipView(x)) = o.step(label, result) {
+                    o.lines.push(format!("{label} {}", py_list(x.positions())));
+                }
+            }
+        }
+        if name == "SPLIT" && resolved.unit == Some(WindowFrameUnit::Rows) {
+            // the clipped ROWS frame is the base, so the current row may lie outside it
+            for position in 0..SIZE {
+                let label = format!("XR {position}");
+                let result =
+                    w::rows_frame_position_interval(&o.ast, validated_frame, SIZE, position);
+                let Some(r) = o.step(&label, result) else {
+                    continue;
+                };
+                let result = w::exclude_frame_membership(
+                    v,
+                    SIZE,
+                    &(r.start..r.stop),
+                    position,
+                    Some(&peers),
+                );
+                if let Some(Excluded::ExcludedFrameMembershipView(x)) = o.step(&label, result) {
+                    o.lines.push(format!(
+                        "{label} {} {}",
+                        py_list(x.positions()),
+                        py_bool(x.empty())
+                    ));
                 }
             }
         }
@@ -628,7 +673,37 @@ fn field<'v>(value: &'v Value, name: &str) -> &'v Value {
 #[ignore = "needs PIETTO_WINDOW_DUMP from tools/oracle-dumps/dump_windows.py"]
 fn window_semantics_matches_the_oracle() {
     let path = std::env::var("PIETTO_WINDOW_DUMP").expect("PIETTO_WINDOW_DUMP");
-    let dump = std::fs::read_to_string(path).expect("the dump");
+    compare(&std::fs::read_to_string(path).expect("the dump"));
+}
+
+/// `range current row` resolves to explicit first and last peers (0.2.3's
+/// `tests/test_ir_window_range.py::test_range_current_row_uses_explicit_peer_boundaries_without_comparison`):
+/// the in-tree subset of the dump, `stage2/prep/l5tir2/dump_range_fixture.py` on the 0.2.3 oracle.
+#[test]
+fn range_current_row_fixture_matches_the_oracle() {
+    compare(include_str!("fixtures/window_range_current_row.jsonl"));
+}
+
+/// Every window source that 0.2.3's `tests/test_semantic_window_*.py` parse (the
+/// peer-group, frame-interval, exclusion, frame-value and navigation models those files
+/// drove): the in-tree subset of the dump, `stage2/prep/l5tsem4/dump_window_fixture.py`
+/// on the 0.2.3 oracle.
+#[test]
+fn window_test_sources_match_the_oracle() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/window_test_sources.jsonl.gz"
+    );
+    let mut text = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(std::fs::File::open(path).expect("fixture")),
+        &mut text,
+    )
+    .expect("gunzip");
+    compare(&text);
+}
+
+fn compare(dump: &str) {
     let (mut sources, mut lines, mut equal_sources, mut equal_lines) = (0, 0, 0, 0);
     let mut shown = 0;
     for line in dump.lines().filter(|line| !line.is_empty()) {

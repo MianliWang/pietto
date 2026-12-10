@@ -4,17 +4,18 @@
 //! ```text
 //! PIETTO_AST_DUMPS=<F-astcodec dumps> \
 //! PIETTO_SEM3_SATISFYING=<tools/sem3/dump_satisfying.py OUT.txt> \
-//!     cargo test -p pietto-semantic --test satisfying -- --ignored --nocapture
+//!     cargo test -p pietto-semantic --test integration satisfying:: -- --nocapture
 //! ```
 //!
 //! A configuration that reaches a `todo!()` of another lane (sem2's `group_by`) is skipped
 //! with its oracle line and counted.
 
-mod common;
+use crate::common;
+
+use common::vectors;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -205,14 +206,9 @@ fn run(ast: &mut Ast, script: Id<Script>, cfg: usize) -> String {
 }
 
 #[test]
-#[ignore = "needs PIETTO_AST_DUMPS and PIETTO_SEM3_SATISFYING from tools/sem3/dump_satisfying.py"]
 fn satisfying_matches_the_oracle() {
-    std::panic::set_hook(Box::new(|_| {}));
-    let dumps = std::env::var_os("PIETTO_AST_DUMPS").expect("PIETTO_AST_DUMPS");
-    let oracle = std::fs::read_to_string(
-        std::env::var_os("PIETTO_SEM3_SATISFYING").expect("PIETTO_SEM3_SATISFYING"),
-    )
-    .expect("facts");
+    let _quiet = crate::thread_hook::thread_panic_hook(|_| {});
+    let oracle = vectors::oracle_text("PIETTO_SEM3_SATISFYING", "satisfying.txt.zst");
     let mut expected: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut current = "";
     for line in oracle.lines() {
@@ -228,7 +224,7 @@ fn satisfying_matches_the_oracle() {
     }
     let (mut total, mut skipped, mut matched, mut failures) = (0, 0, 0, Vec::new());
     for (dump, want) in &expected {
-        let text = std::fs::read_to_string(Path::new(&dumps).join(dump)).expect("dump");
+        let text = vectors::ast_dump(dump);
         for (cfg, line) in want.iter().enumerate() {
             total += 1;
             let (mut ast, root) = decode_document(&text).expect("decode");

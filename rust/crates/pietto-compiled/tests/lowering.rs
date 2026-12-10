@@ -269,7 +269,7 @@ fn emit_compiled_matches_the_oracle() {
     let data: String = (paths.iter())
         .map(|path| std::fs::read_to_string(path).expect("vectors"))
         .collect();
-    std::panic::set_hook(Box::new(|info| {
+    let hook = crate::thread_hook::thread_panic_hook(|info| {
         let at = info
             .location()
             .map(|l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or(""), l.line()))
@@ -287,7 +287,7 @@ fn emit_compiled_matches_the_oracle() {
             String::new()
         };
         AT.with(|cell| *cell.borrow_mut() = at + &trace);
-    }));
+    });
     let (mut cells, mut equal) = (0, 0);
     let mut pending: BTreeMap<String, usize> = BTreeMap::new();
     let mut failures = Vec::new();
@@ -300,7 +300,7 @@ fn emit_compiled_matches_the_oracle() {
             Cell::Differ(detail) => failures.push(detail),
         }
     }
-    let _ = std::panic::take_hook();
+    drop(hook);
     eprintln!(
         "emit_compiled: {equal} / {cells} cells equal, {} pending, {} differ",
         pending.values().sum::<usize>(),
@@ -324,4 +324,73 @@ fn emit_compiled_matches_the_oracle() {
     assert!(failures.is_empty(), "{} cells differ", failures.len());
     // A panic (a `todo!()` or a bug) is no witness: none may remain.
     assert!(pending.is_empty(), "pending: {pending:?}");
+}
+
+/// A compiled inspection's `ranges_of` takes only its retained subjects, the compiled refs and
+/// the compiled scope: a project plan's scope is refused, as 0.2.3's
+/// `project_sql_emission_inspection.py:110-112` raises ValueError for a reference outside
+/// `origin_subjects` (lane mutgap-core4, emit-125).
+#[test]
+fn a_compiled_inspection_refuses_a_project_plan_scope() {
+    use pietto_emit::_project::project_sql_emission_inspection::InspectionReference;
+    use pietto_emit::_project::project_sql_emission_rendering::Subject;
+    use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let data = std::fs::read_to_string(format!("{manifest}/tests/fixtures/lowering.jsonl"))
+        .expect("vectors");
+    let line = (data.lines())
+        .map(|raw| loads(&PyStr::from(raw), &mut Hooks::default()).expect("line"))
+        .find(|line| text(get(line, "outcome").expect("outcome")) == "ok")
+        .expect("an accepted payload");
+    let raw = text(get(&line, "payload").expect("payload"));
+    let description = decode(raw.as_bytes()).expect("golden payload decodes");
+    let pin = content_pin(&encode(&description).expect("encode")).expect("pin");
+    let values = slot_values(&description);
+    let (producer, compatibility) = (
+        description.producer.clone(),
+        description.compatibility.clone(),
+    );
+    let input = CompiledProjectInput::new(
+        Arc::new(description),
+        pin,
+        producer,
+        compatibility,
+        Arc::new(Accepted),
+    );
+    let root = Arc::new(input.expect("root"));
+    let (artifact, _) = emit_compiled(&root, &values, None, &pietto_compiled::ports::NoExec)
+        .unwrap_or_else(|error| panic!("{}", rendered(&error)));
+    let view = inspect_project_sql_emission(
+        &InspectionArtifact::Compiled(artifact.clone()),
+        &InspectionRequest::Compiled(artifact.request.clone()),
+        &CompiledEmissionCheckImpl,
+    )
+    .expect("a compiled inspection");
+    let directory =
+        std::path::PathBuf::from(format!("{manifest}/tests/fixtures/retained/any-postgres"));
+    let (outcome, _) = pietto_emit::_project::project_sql_emission_cli::emit_project_as_main(
+        &pyvalue::os::fsdecode(directory.as_os_str()),
+        &"main.pietto".into(),
+        "query",
+        &"result".into(),
+        "postgres",
+        &"contract.json".into(),
+        pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy::PreserveLiterals,
+    );
+    let Outcome::EmissionOutcome(outcome) = outcome else {
+        panic!("a project emission")
+    };
+    let project = (outcome.artifact.as_ref())
+        .and_then(|a| a.base())
+        .expect("a project artifact");
+    let scope = project.request.plan().expect("plan").scope.clone();
+    let of = |subject| {
+        view.ranges_of(&InspectionReference::Subject(subject))
+            .map(|r| r.len())
+    };
+    assert_eq!(
+        of(Subject::Scope(scope)),
+        Err("Reference is not a retained compiled subject.".to_owned())
+    );
+    assert!(of(Subject::CompiledScope).is_ok());
 }

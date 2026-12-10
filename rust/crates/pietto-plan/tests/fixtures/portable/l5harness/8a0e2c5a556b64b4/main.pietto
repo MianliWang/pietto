@@ -1,0 +1,7 @@
+shape Row:
+    id: Json
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    select distinct:
+        id

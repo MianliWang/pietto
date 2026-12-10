@@ -38,6 +38,7 @@ use pietto_semantic::semantic::window_semantics::{
     ResolvedWindowFunctionModifiers, WindowFrameExclusion, WindowNthDirection, WindowNullTreatment,
     WindowOrderFieldBinding, WindowPartitionFieldBinding,
 };
+use pyvalue::PyInt;
 
 use crate::_project::project_sql_emission_ast::{OrCompiled, SQLSymbol, problem as blocker};
 use crate::_project::project_sql_emission_contract::{Blocker, PreparedEmission};
@@ -235,6 +236,17 @@ pub const I32_MIN: i64 = -(1 << 31);
 /// py: `_project/project_sql_emission_windows.py:184`
 pub const I32_MAX: i64 = (1 << 31) - 1;
 
+/// `I32_MAX` as the builders read it: Python reads the module global at call time, so a test's
+/// `monkeypatch.setattr(windowing, "I32_MAX", value)` moves these three reads and not the
+/// `STRUCTURAL_COUNT_INTERVAL` table built at import.
+fn i32_max() -> i64 {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<fn() -> i64>("windowing.I32_MAX") {
+        return replaced();
+    }
+    I32_MAX
+}
+
 /// py: `_project/project_sql_emission_windows.py:189`
 pub const MYSQL_DISPLAY: &[(&str, i64)] = &[("my_smallint", 6), ("my_int", 11), ("my_bigint", 20)];
 
@@ -270,6 +282,10 @@ pub struct ParameterStatic {
     pub nullable: bool,
 }
 
+/// `count_realization`'s type, the `forge-hooks` replacement's (`windowing.count_realization`).
+#[cfg(feature = "forge-hooks")]
+pub type CountRealization = fn(&str, &str, bool, Option<i64>) -> Option<Arc<Realization>>;
+
 /// py: `_project/project_sql_emission_windows.py:225`
 /// `value`: the one bound value when `bound` (None where Python's is not an int).
 pub fn count_realization(
@@ -278,6 +294,12 @@ pub fn count_realization(
     bound: bool,
     value: Option<i64>,
 ) -> Option<Arc<Realization>> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) =
+        crate::_project::forge_hooks::hook::<CountRealization>("windowing.count_realization")
+    {
+        return replaced(family, role, bound, value);
+    }
     let (low, high) = STRUCTURAL_COUNT_INTERVAL
         .iter()
         .find(|(key, _)| *key == (family, role))
@@ -671,6 +693,17 @@ pub fn range_arithmetic_problem(
     offsets: &[(String, i128)],
     orders: &[Arc<WindowOrderItem>],
 ) -> Option<(String, String)> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(
+            Option<&WindowFrameSpec>,
+            &[(String, i128)],
+            &[Arc<WindowOrderItem>],
+        ) -> Option<(String, String)>,
+    >("windowing.range_arithmetic_problem")
+    {
+        return replaced(frame, offsets, orders);
+    }
     if frame.is_none_or(|frame| frame.unit != "range") || offsets.is_empty() {
         return None;
     }
@@ -703,6 +736,13 @@ pub fn range_arithmetic_problem(
 /// py: `_project/project_sql_emission_windows.py:533`: whether two realized specifications are
 /// one complete OVER clause (reads by identity, directions, NULL posture and frames by value).
 pub fn same_specification(left: &WindowSpecification, right: &WindowSpecification) -> bool {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&WindowSpecification, &WindowSpecification) -> bool,
+    >("windowing.same_specification")
+    {
+        return replaced(left, right);
+    }
     left.partitions.len() == right.partitions.len()
         && left
             .partitions
@@ -1075,9 +1115,12 @@ pub fn independent_arguments(
             }
             "offset" => {
                 let fact = navigation.map(offset_fact);
-                match fact.and_then(|f| f.effective_value) {
-                    Some(value) if fact.is_some_and(|f| f.expression.is_some()) && value >= 0 => {
-                        value.to_string()
+                match fact.and_then(|f| f.effective_value.as_ref()) {
+                    Some(value)
+                        if fact.is_some_and(|f| f.expression.is_some())
+                            && *value >= PyInt::from(0) =>
+                    {
+                        value.decimal_unlimited()
                     }
                     _ => return refuse("PIE-B1004", "window_offset_static_evidence_missing"),
                 }
@@ -1111,14 +1154,14 @@ pub fn independent_arguments(
                     literal
                 }
             }
-            "bucket" => match policy.bucket_count {
-                Some(count) if count > 0 => count.to_string(),
+            "bucket" => match &policy.bucket_count {
+                Some(count) if *count > PyInt::from(0) => count.decimal_unlimited(),
                 _ => return refuse("PIE-B1004", "window_bucket_static_evidence_missing"),
             },
             "position" => {
                 let fact = policy.frame_value.as_ref().and_then(position_fact);
-                match fact.and_then(|f| f.effective_value) {
-                    Some(value) if value > 0 => value.to_string(),
+                match fact.and_then(|f| f.effective_value.as_ref()) {
+                    Some(value) if *value > PyInt::from(0) => value.decimal_unlimited(),
                     _ => return refuse("PIE-B1004", "window_position_static_evidence_missing"),
                 }
             }
@@ -1281,6 +1324,10 @@ pub fn build_stage(
     position_base: i64,
     mut native: Option<&mut Uses>,
 ) -> Result<(Vec<Arc<WindowColumn>>, Arc<WindowStage>), Arc<Blocker>> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = pietto_project_core::_project::forge_hooks::frame(
+        "project_sql_emission_windows.build_stage",
+    );
     let _frame = crate::frames::enter("build_stage");
     let target = request.family.as_str();
     let paired = pairing::project_form(request).is_some();
@@ -1412,19 +1459,19 @@ pub fn build_stage(
                 .any(|item| item.role == role && item.parameter.is_none())
         {
             let number = match role {
-                "bucket" => policy.bucket_count,
+                "bucket" => policy.bucket_count.as_ref(),
                 "position" => policy
                     .frame_value
                     .as_ref()
                     .and_then(position_fact)
-                    .and_then(|f| f.effective_value),
+                    .and_then(|f| f.effective_value.as_ref()),
                 _ => policy
                     .navigation
                     .as_ref()
-                    .and_then(|n| offset_fact(n).effective_value),
+                    .and_then(|n| offset_fact(n).effective_value.as_ref()),
             }
             .expect("TypeError: an int structural count");
-            if number > I32_MAX {
+            if *number > PyInt::from(i32_max()) {
                 return Err(fail(owned(
                     "PIE-B1002",
                     "postgres_window_structural_argument_out_of_int32_range",
@@ -1528,6 +1575,13 @@ pub fn aggregate_argument_problem(
     function: &str,
     arguments: &[Arc<WindowArgument>],
 ) -> grouping::Problem {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&str, &str, &[Arc<WindowArgument>]) -> grouping::Problem,
+    >("windowing.aggregate_argument_problem")
+    {
+        return replaced(family, function, arguments);
+    }
     let first = arguments.first()?;
     argument_read_problem(
         family,
@@ -1586,6 +1640,13 @@ pub fn aggregate_casts(
     function: &str,
     arguments: &[Arc<WindowArgument>],
 ) -> (Option<String>, Option<String>) {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&str, &str, &[Arc<WindowArgument>]) -> (Option<String>, Option<String>),
+    >("windowing.aggregate_casts")
+    {
+        return replaced(family, function, arguments);
+    }
     if family == "mysql" && (RANKING.contains(&function) || function == "ntile") {
         return (None, Some("SIGNED".to_owned()));
     }
@@ -1679,6 +1740,18 @@ pub fn result_realization(
     arguments: &[Arc<WindowArgument>],
     retained: &(String, BoolOrStr),
 ) -> (Option<Arc<Realization>>, grouping::Problem) {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(
+            &str,
+            &str,
+            &[Arc<WindowArgument>],
+            &(String, BoolOrStr),
+        ) -> (Option<Arc<Realization>>, grouping::Problem),
+    >("windowing.result_realization")
+    {
+        return replaced(family, function, arguments, retained);
+    }
     let (tag, nullable) = (retained.0.as_str(), &retained.1);
     let missing = || {
         (
@@ -1970,7 +2043,7 @@ pub fn resolved_integer_value_result(
             rank = 2;
         } else if let Some(number) = number {
             rank = rank.max(
-                if i128::from(I32_MIN) <= number && number <= i128::from(I32_MAX) {
+                if i128::from(I32_MIN) <= number && number <= i128::from(i32_max()) {
                     1
                 } else {
                     2
@@ -2094,6 +2167,10 @@ pub fn resolved_arguments(
     records: &_CompiledRecords,
     family: &str,
 ) -> _Compiled<Vec<(String, WindowStatic)>> {
+    #[cfg(feature = "forge-hooks")]
+    let _caller = pietto_project_core::_project::forge_hooks::frame(
+        "project_sql_emission_windows.resolved_arguments",
+    );
     use pietto_ast::ast_nodes::LiteralValue as L;
     use pietto_project_base::_project::project_compiled_schema::{CompiledError, ScalarValue};
     let fail = |category: &str| SchemaError::Compiled(CompiledError::new(category));
@@ -2226,7 +2303,7 @@ pub fn resolved_arguments(
             if number < floor {
                 return Err(fail("COMPILED_WINDOW_STATIC"));
             }
-            if family == "postgres" && number > I32_MAX {
+            if family == "postgres" && number > i32_max() {
                 return Err(fail("COMPILED_WINDOW_INT32"));
             }
         }

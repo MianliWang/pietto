@@ -1,0 +1,27 @@
+shape Item:
+    id: Int
+    qty: Int
+    price: Float
+    amount: Decimal(10, 2)
+    label: Text
+    flag: Bool
+    born: Date
+    item_key = unique(id)
+source items: Item = postgres.table("items")
+query nested_operands:
+    from items
+    select:
+        a = (qty + 1) is None
+        b = (1 + 2) + 3
+        c = price + -(qty + None)
+        d = price + +(qty + None)
+        e = price + (None if flag else qty)
+        f = price + coalesce(None, qty + None)
+        g = price + abs(qty + None)
+        h = (qty + 1) in (qty * 2, qty - 1)
+        i = qty in (1, None)
+        k = Float(qty + 1)
+        l = Text(qty + 1)
+        m = same_value(qty + 1, qty * 2)
+        n = -(-5)
+        o = (qty - 1) <= (qty + 1) <= (qty * 3)

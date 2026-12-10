@@ -1,0 +1,7 @@
+shape Row:
+    price:Int
+source items=postgres.table("items")
+query q:
+    from items
+    select:
+        p2=-9223372036854775808

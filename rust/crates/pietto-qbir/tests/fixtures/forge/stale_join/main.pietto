@@ -1,0 +1,17 @@
+shape Row:
+    id: Int
+source early: Row = postgres.table("early")
+source lhs: Row = postgres.table("lhs")
+query ranked:
+    from lhs
+    select:
+        id
+        n = row_number() window(order by id)
+    qualify:
+        n <= 3
+query stale:
+    from lhs
+    let r = ranked
+    inner join r on lhs.id == r.id
+    select:
+        id = r.id

@@ -99,8 +99,7 @@ fn values_cell_laws_match_the_oracle() {
             items(&items(&line)[1]),
             &items(&line)[2],
         );
-        let loud = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
+        let quiet = crate::thread_hook::thread_panic_hook(|_| {});
         let got = catch_unwind(AssertUnwindSafe(|| match name.as_str() {
             "column_realization" => {
                 let cells: Vec<PyValue> = items(&args[2]).iter().map(cell).collect();
@@ -121,7 +120,7 @@ fn values_cell_laws_match_the_oracle() {
             }
             other => panic!("unknown fn {other}"),
         }));
-        std::panic::set_hook(loud);
+        drop(quiet);
         let raised = matches!(want, Value::Object(pairs) if pairs.len() == 1 && matches!(&pairs[0].0, Key::Str(k) if k.as_str() == Some("raise")));
         match got {
             Ok(got) => assert!(!raised && got == *want, "{raw}\n got {got:?}"),

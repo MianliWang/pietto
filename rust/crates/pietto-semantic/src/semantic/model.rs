@@ -428,11 +428,9 @@ pub struct SemanticModel {
 }
 impl SemanticModel {
     /// py: line 411 — the window-analysis invariants the constructor checks
-    /// (the mapping copies are Rust ownership).
-    ///
-    /// shortcut: checks the two-family split and the namespace owners only; the
-    /// per-analysis authorship and result-identity checks need window_semantics
-    /// (lane sem2) accessors; add them when it lands.
+    /// (the mapping copies are Rust ownership). Python's `is` between nodes is
+    /// the arena id, and between shared values `==` (identity implies equality,
+    /// so this never rejects what Python accepts).
     pub fn __post_init__(&self, ast: &pietto_ast::ast_nodes::Ast) -> Result<(), pyvalue::PyError> {
         let error = |kind, message: &str| pyvalue::PyError {
             kind,
@@ -447,6 +445,49 @@ impl SemanticModel {
                 pyvalue::PyErrorKind::ValueError,
                 "a window expression cannot have two analysis families",
             ));
+        }
+        let analyses = self
+            .window_expression_analyses
+            .iter()
+            .map(|(key, item)| (*key, &item.semantic_fact, &item.validated_specification))
+            .chain(
+                self.aggregate_window_analyses
+                    .iter()
+                    .map(|(key, item)| (*key, &item.semantic_fact, &item.validated_specification)),
+            );
+        for (expression, fact, validated) in analyses {
+            let window = ast.get(expression);
+            // The fact's own expression is the authored key, so its call, modifiers and spec are the key's.
+            if *fact.identity != window.identity
+                || fact.occurrence.span != window.span
+                || fact.expression != expression
+            {
+                return Err(error(
+                    pyvalue::PyErrorKind::ValueError,
+                    "window analysis mapping must retain its exact source use",
+                ));
+            }
+            if window.use_kind != pietto_ast::ast_nodes::WindowUseKind::Inline {
+                let authored = &validated.resolved.authored;
+                let spec = ast.get(window.spec);
+                if authored.span != window.span
+                    || authored.partition_by != spec.partition_by
+                    || authored.order_by != spec.order_by
+                    || authored.frame != spec.frame
+                {
+                    return Err(error(
+                        pyvalue::PyErrorKind::ValueError,
+                        "named window analysis mapping must retain local authorship",
+                    ));
+                }
+            }
+            let key = pietto_ast::ast_nodes::Expr::WindowExpr(expression);
+            if self.expression_value_types.get(&key) != fact.result.value_type.as_ref() {
+                return Err(error(
+                    pyvalue::PyErrorKind::ValueError,
+                    "window analysis mapping must retain its exact result type",
+                ));
+            }
         }
         for (definition, namespace) in &self.named_window_namespaces {
             let named_windows = match *definition {

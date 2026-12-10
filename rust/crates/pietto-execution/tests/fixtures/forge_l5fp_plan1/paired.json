@@ -1,0 +1,366 @@
+{
+ "1": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text | None\n    cash: Decimal(9, 2)\n    share: Float\nsource items: Item = mysql.table(\"app.items\")\nquery q16:\n    from items\n    select:\n        k\n        prv = lag(body, 1, \"雪\") window(order by k)\n        fol = lead(body, 1, \"a'b\") window(order by k)\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "query",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "window_default_literal_kind_not_realized_yet"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "3": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"bucket\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"qty\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_body\", \"name\": \"f\", \"ordinal\": 2, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_cash\", \"name\": \"tag\", \"ordinal\": 3, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_share\", \"name\": \"price\", \"ordinal\": 4, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_f\", \"name\": \"share\", \"ordinal\": 5, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}, {\"column\": \"c_g\", \"name\": \"row_no\", \"ordinal\": 6, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"entry\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Entry:\n    bucket: Int | None\n    qty: Int | None\n    f: Bool | None\n    tag: Text\n    price: Decimal(9, 2)\n    share: Float\n    row_no: Int\n    entry_key = unique(row_no)\nsource entry: Entry = mysql.table(\"app.items\")\nquery q16:\n    from entry\n    group by:\n        bucket\n    select:\n        cnt = sum(1 for e in group if e.f)\n        every_f = all(e.f for e in group)\n        some_tag = any(e.tag == \"a\" for e in group)\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "query",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "conditional_count_not_admitted_on_target"
+   ],
+   [
+    "PIE-B1003",
+    "group_test_not_admitted_on_target"
+   ],
+   [
+    "PIE-B1003",
+    "group_test_not_admitted_on_target"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "6": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text\n    cash: Decimal(9, 2)\n    share: Float\nsource items: Item = mysql.table(\"app.items\")\ntable q16:\n    from items\n    select:\n        k\n        win = count() window(\n            order by k\n        )\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "table",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "window_aggregate_approved_non_support_on_mysql"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "7": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text\n    cash: Decimal(9, 2)\n    share: Float\nsource items: Item = mysql.table(\"app.items\")\ntable q16:\n    from items\n    select:\n        k\n        win = min(k) window(\n            order by k\n            rows between 1 preceding and current row\n        )\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "table",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "window_aggregate_approved_non_support_on_mysql"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "17": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"bucket\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"qty\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_body\", \"name\": \"f\", \"ordinal\": 2, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_cash\", \"name\": \"tag\", \"ordinal\": 3, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_share\", \"name\": \"price\", \"ordinal\": 4, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_f\", \"name\": \"share\", \"ordinal\": 5, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}, {\"column\": \"c_g\", \"name\": \"row_no\", \"ordinal\": 6, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"entry\"}}, {\"fields\": [{\"column\": \"c_id\", \"name\": \"bucket\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"qty\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_body\", \"name\": \"f\", \"ordinal\": 2, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_cash\", \"name\": \"tag\", \"ordinal\": 3, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_share\", \"name\": \"price\", \"ordinal\": 4, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_f\", \"name\": \"share\", \"ordinal\": 5, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}, {\"column\": \"c_g\", \"name\": \"row_no\", \"ordinal\": 6, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"ledger\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"ledger\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Entry:\n    bucket: Int | None\n    qty: Int | None\n    f: Bool | None\n    tag: Text\n    price: Decimal(9, 2)\n    share: Float\n    row_no: Int\n    entry_key = unique(row_no)\nsource entry: Entry = mysql.table(\"app.items\")\nsource ledger: Entry = mysql.table(\"app.ledger\")\nquery q16:\n    from ledger\n    let rt = entry\n    left join rt on ledger.row_no == rt.row_no\n    let rtag = rt.tag\n    group by:\n        ledger.row_no\n    select:\n        bkt = ledger.row_no\n        day = count_distinct(ledger.tag, rt.row_no, rt.tag)\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "query",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "count_distinct_tuple_not_admitted_on_target"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "25": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"bucket\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"qty\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_body\", \"name\": \"f\", \"ordinal\": 2, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_cash\", \"name\": \"tag\", \"ordinal\": 3, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_share\", \"name\": \"price\", \"ordinal\": 4, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_f\", \"name\": \"share\", \"ordinal\": 5, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}, {\"column\": \"c_g\", \"name\": \"row_no\", \"ordinal\": 6, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"entry\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Entry:\n    bucket: Int | None\n    qty: Int | None\n    f: Bool | None\n    tag: Text\n    price: Decimal(9, 2)\n    share: Float\n    row_no: Int\n    entry_key = unique(row_no)\nsource entry: Entry = mysql.table(\"app.items\")\ntable q16:\n    from entry\n    select:\n        tf = count_distinct(tag, f)\n        it = count_distinct(bucket, tag)\n        a3 = count_distinct(bucket, f, tag)\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "table",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "count_distinct_tuple_not_admitted_on_target"
+   ],
+   [
+    "PIE-B1003",
+    "count_distinct_tuple_not_admitted_on_target"
+   ],
+   [
+    "PIE-B1003",
+    "count_distinct_tuple_not_admitted_on_target"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "28": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"bucket\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_body\", \"name\": \"tag\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"left_side\"}}, {\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"bucket\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_body\", \"name\": \"tag\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"ledger\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"right_side\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    bucket: Int | None\n    tag: Text | None\n    item_key = unique(k)\nsource left_side: Item = mysql.table(\"app.items\")\nsource right_side: Item = mysql.table(\"app.ledger\")\ndef tier(v: Int) -> Int: return 1 if v <= 3 else 2\nquery picked:\n    from right_side\n    where tier(k) == 2\n    select:\n        k\n        tag\nquery q16:\n    from left_side\n    let rt = picked\n    left join rt on left_side.k == rt.k\n    select:\n        every_f = left_side.k\n        some_tag = rt.tag\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "query",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "scalar_projection_requires_later_slice"
+   ],
+   [
+    "PIE-B1003",
+    "scalar_projection_requires_later_slice"
+   ],
+   [
+    "PIE-B1003",
+    "join_shape_not_admitted_in_slice7"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "30": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"bucket\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_body\", \"name\": \"tag\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"left_side\"}}, {\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"bucket\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_body\", \"name\": \"tag\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"ledger\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"right_side\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    bucket: Int | None\n    tag: Text | None\n    item_key = unique(k)\nsource left_side: Item = mysql.table(\"app.items\")\nsource right_side: Item = mysql.table(\"app.ledger\")\ndef tier(v: Int) -> Int: return 1 if v <= 3 else 2\nquery q16:\n    from left_side\n    let rt = right_side\n    left join rt on left_side.k == rt.k\n    group by left_side.k\n    select:\n        every_f = left_side.k\n        cnt = count(lower(rt.tag))\n        day = count_distinct(trim(rt.tag))\n        ll = count(len(rt.tag))\n        cc = count(lower(trim(rt.tag)))\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "query",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "operator_not_implemented_in_slice6"
+   ],
+   [
+    "PIE-B1003",
+    "join_shape_not_admitted_in_slice7"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "31": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}, {\"key\": \"parameter_protocol\", \"scope\": \"statement\", \"value\": \"mysql_prepared\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"bucket\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_body\", \"name\": \"tag\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"left_side\"}}, {\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"bucket\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_body\", \"name\": \"tag\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"ledger\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"right_side\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    bucket: Int | None\n    tag: Text | None\n    item_key = unique(k)\nsource left_side: Item = mysql.table(\"app.items\")\nsource right_side: Item = mysql.table(\"app.ledger\")\ndef tier(v: Int) -> Int: return 1 if v <= 3 else 2\nquery picked:\n    from right_side\n    where tier(k) == 2\n    select:\n        k\n        tag\nquery q16:\n    from left_side\n    let rt = picked\n    left join rt on left_side.k == rt.k\n    group by left_side.k\n    select:\n        every_f = left_side.k\n        cnt = count(lower(rt.tag))\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "query",
+  "policy": "bind-safe",
+  "closed": [
+   [
+    "PIE-B1003",
+    "operator_not_implemented_in_slice6"
+   ],
+   [
+    "PIE-B1003",
+    "join_shape_not_admitted_in_slice7"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "32": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}, {\"key\": \"parameter_protocol\", \"scope\": \"statement\", \"value\": \"mysql_prepared\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text\n    cash: Decimal(9, 2)\n    share: Float\nsource items: Item = mysql.table(\"app.items\")\nquery q16(mult: Int):\n    from items\n    select:\n        tot = cash + mult\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "query",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "arithmetic_requires_signed_int_operands"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "35": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}, {\"key\": \"parameter_protocol\", \"scope\": \"statement\", \"value\": \"mysql_prepared\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text\n    cash: Decimal(9, 2)\n    share: Float\nsource items: Item = mysql.table(\"app.items\")\nquery q16(mult: Int):\n    from items\n    select:\n        tot = mult * cash\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "query",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "binary_operator_not_admitted"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "36": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text\n    cash: Decimal(9, 2)\n    share: Float\nsource items: Item = mysql.table(\"app.items\")\ntable q16:\n    from items\n    select:\n        plus = cash + k\n        minus = cash - k\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "table",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "arithmetic_requires_signed_int_operands"
+   ],
+   [
+    "PIE-B1003",
+    "arithmetic_requires_signed_int_operands"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "37": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text\n    cash: Decimal(9, 2)\n    share: Float\nsource items: Item = mysql.table(\"app.items\")\ntable q16:\n    from items\n    select:\n        plus = k + cash\n        minus = k - cash\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "table",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "arithmetic_requires_signed_int_operands"
+   ],
+   [
+    "PIE-B1003",
+    "arithmetic_requires_signed_int_operands"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "38": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text\n    cash: Decimal(9, 2)\n    share: Float\nsource items: Item = mysql.table(\"app.items\")\ntable q16:\n    from items\n    select:\n        q16 = cash * k\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "table",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "binary_operator_not_admitted"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "40": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text\n    cash: Decimal(9, 2)\n    share: Float\nsource items: Item = mysql.table(\"app.items\")\ntable q16:\n    from items\n    select:\n        q16 = cash * 2\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "table",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "binary_operator_not_admitted"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "41": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text\n    cash: Decimal(9, 2)\n    share: Float\nsource items: Item = mysql.table(\"app.items\")\ntable q16:\n    from items\n    select:\n        q16 = -cash\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "table",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "unary_sign_requires_int_operand"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "42": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text\n    cash: Decimal(9, 2)\n    share: Float\nsource items: Item = mysql.table(\"app.items\")\ntable q16:\n    from items\n    select:\n        q16 = +cash\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "table",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "unary_sign_requires_int_operand"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "43": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text\n    cash: Decimal(9, 2)\n    share: Float\nsource items: Item = mysql.table(\"app.items\")\ntable q16:\n    from items\n    select:\n        q16 = -(cash * k)\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "table",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "binary_operator_not_admitted"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "44": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 9, \"scale\": 2}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 9, \"scale\": 2}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 8, \"scale\": 3}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 8, \"scale\": 3}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text\n    cash: Decimal(9, 2)\n    share: Decimal(8, 3)\nsource items: Item = mysql.table(\"app.items\")\ntable q16:\n    from items\n    select:\n        plus = cash + share\n        minus = cash - share\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "table",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "decimal_scale_mismatch"
+   ],
+   [
+    "PIE-B1003",
+    "decimal_scale_mismatch"
+   ]
+  ],
+  "status": "VERIFIED"
+ },
+ "45": {
+  "files": {
+   "contract.json": "{\"environment\": [{\"key\": \"client_encoding\", \"scope\": \"statement\", \"value\": \"utf8mb4\"}, {\"key\": \"operator_environment\", \"scope\": \"statement\", \"value\": \"builtin_only\"}, {\"key\": \"identifier_case\", \"scope\": \"statement\", \"value\": \"lower_case_table_names=0\"}], \"format\": \"pietto.emission-contract.v1\", \"sources\": [{\"fields\": [{\"column\": \"c_id\", \"name\": \"k\", \"ordinal\": 0, \"representation\": {\"domain\": {\"kind\": \"int_range\", \"max\": \"9007199254740993\", \"min\": \"-9007199254740993\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_bigint\"}}}, {\"column\": \"c_flag\", \"name\": \"f\", \"ordinal\": 1, \"representation\": {\"domain\": {\"kind\": \"bool01\"}, \"nullable\": true, \"storage\": {\"kind\": \"my_bool01\"}}}, {\"column\": \"c_body\", \"name\": \"body\", \"ordinal\": 2, \"representation\": {\"domain\": {\"collation\": \"utf8mb4_0900_bin\", \"encoding\": \"utf8mb4\", \"kind\": \"text\", \"max_characters\": 64, \"padding\": \"NO PAD\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_varchar\", \"length\": 64}}}, {\"column\": \"c_cash\", \"name\": \"cash\", \"ordinal\": 3, \"representation\": {\"domain\": {\"kind\": \"decimal\", \"precision\": 46, \"scale\": 30}, \"nullable\": false, \"storage\": {\"kind\": \"my_decimal\", \"precision\": 46, \"scale\": 30}}}, {\"column\": \"c_share\", \"name\": \"share\", \"ordinal\": 4, \"representation\": {\"domain\": {\"format\": \"binary64\", \"kind\": \"finite_float\"}, \"nullable\": false, \"storage\": {\"kind\": \"my_double\"}}}], \"premises\": [{\"key\": \"row_domain_matches\", \"scope\": \"source\", \"value\": true}, {\"key\": \"read_only_object\", \"scope\": \"source\", \"value\": true}], \"relation\": {\"name\": \"items\", \"namespace\": \"app\"}, \"scan\": \"relation_rows\", \"selector\": {\"kind\": \"source\", \"module\": \"main.pietto\", \"name\": \"items\"}}], \"target\": {\"family\": \"mysql\", \"release\": \"8.4.12\"}}",
+   "main.pietto": "shape Item:\n    k: Int\n    f: Bool | None\n    body: Text\n    cash: Decimal(46, 30)\n    share: Float\nsource items: Item = mysql.table(\"app.items\")\ntable q16:\n    from items\n    select:\n        q16 = cash * k\n",
+   "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
+  },
+  "kind": "table",
+  "policy": "preserve",
+  "closed": [
+   [
+    "PIE-B1003",
+    "binary_operator_not_admitted"
+   ]
+  ],
+  "status": "VERIFIED"
+ }
+}

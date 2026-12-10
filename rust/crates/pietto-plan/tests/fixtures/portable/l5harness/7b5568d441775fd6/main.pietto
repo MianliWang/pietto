@@ -1,0 +1,35 @@
+shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+table p0:
+    from rows
+    select:
+        id = 17
+table p1:
+    union all p0, p0
+table p2:
+    union all p1, p1
+table p3:
+    union all p2, p2
+table p4:
+    union all p3, p3
+table p5:
+    union all p4, p4
+table p6:
+    union all p5, p5
+table p7:
+    union all p6, p6
+table p8:
+    union all p7, p7
+table p9:
+    union all p8, p8
+table p10:
+    union all p9, p9
+table p11:
+    union all p10, p10
+table p12:
+    union all p11, p11
+query result:
+    from p12
+    select:
+        id

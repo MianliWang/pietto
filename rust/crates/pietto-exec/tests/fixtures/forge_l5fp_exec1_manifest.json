@@ -1,0 +1,501 @@
+[
+{
+"name": "bag_one",
+"options": {},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "source_text_wide",
+"options": {
+"wide_text": true
+},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "bag_zero",
+"options": {},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "bag_two_equal_null",
+"options": {},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "left_unmatched",
+"options": {},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "right_unmatched",
+"options": {},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "full_unmatched",
+"options": {
+"postgres_only": true
+},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "predicate_false",
+"options": {},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "predicate_unknown",
+"options": {},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "hidden_where",
+"options": {},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "hidden_limit_zero",
+"options": {},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "hidden_distinct",
+"options": {},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "right_limit_0",
+"options": {
+"allow": false
+},
+"seven": false,
+"states": [
+"STATIC"
+]
+},
+{
+"name": "right_limit_1",
+"options": {
+"allow": false
+},
+"seven": false,
+"states": [
+"STATIC"
+]
+},
+{
+"name": "no_request",
+"options": {
+"allow": false,
+"requested": false
+},
+"seven": false,
+"states": []
+},
+{
+"name": "forbidden_pending",
+"options": {
+"allow": false,
+"failure": "GUARD_SQL_FORBIDDEN_UNFULFILLED"
+},
+"seven": false,
+"states": [
+"UNKNOWN"
+]
+},
+{
+"name": "two_requests",
+"options": {
+"copies": 2
+},
+"seven": false,
+"states": [
+"FULFILLED",
+"FULFILLED"
+]
+},
+{
+"name": "two_requests_violated",
+"options": {
+"copies": 2
+},
+"seven": false,
+"states": [
+"VIOLATED",
+"VIOLATED"
+]
+},
+{
+"name": "path_whole",
+"options": {
+"link": true,
+"scope": "whole"
+},
+"seven": false,
+"states": [
+"FULFILLED",
+"VIOLATED"
+]
+},
+{
+"name": "path_hop0",
+"options": {
+"link": true,
+"scope": "hop0"
+},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "path_hop1",
+"options": {
+"link": true,
+"scope": "hop1"
+},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "relationship_fact",
+"options": {
+"link": true,
+"right_unique": true
+},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "relationship_fact_false",
+"options": {
+"link": true,
+"right_unique": true
+},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "case_labels",
+"options": {},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "refined_pages",
+"options": {
+"refined": true
+},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "refined_violation_outside_page",
+"options": {
+"page_size": 1,
+"refined": true
+},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "path_whole_positive",
+"options": {
+"link": true,
+"scope": "whole"
+},
+"seven": false,
+"states": [
+"FULFILLED",
+"FULFILLED"
+]
+},
+{
+"name": "path_first_violation_hidden",
+"options": {
+"link": true,
+"scope": "whole"
+},
+"seven": false,
+"states": [
+"VIOLATED",
+"FULFILLED"
+]
+},
+{
+"name": "path_later_violation_hidden",
+"options": {
+"link": true,
+"scope": "whole"
+},
+"seven": false,
+"states": [
+"FULFILLED",
+"VIOLATED"
+]
+},
+{
+"name": "path_refined",
+"options": {
+"link": true,
+"refined": true,
+"scope": "whole"
+},
+"seven": false,
+"states": [
+"FULFILLED",
+"FULFILLED"
+]
+},
+{
+"name": "right_global",
+"options": {
+"allow": false
+},
+"seven": false,
+"states": [
+"STATIC"
+]
+},
+{
+"name": "hidden_qualify",
+"options": {},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "set_right_multiplicity",
+"options": {},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "earlier_join_hidden_by_anti",
+"options": {},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "ordinary_tied_subject",
+"options": {},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "refined_tied_subject",
+"options": {
+"refined": true
+},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "serializable",
+"options": {
+"isolation": "serializable"
+},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "visibility_full",
+"options": {},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "visibility_subset",
+"options": {
+"role": "pietto_subset"
+},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "binding_A",
+"options": {
+"policy": "bind_safe_literals"
+},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "binding_B",
+"options": {
+"policy": "bind_safe_literals"
+},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "binding_A_again",
+"options": {
+"policy": "bind_safe_literals"
+},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "bound_four",
+"options": {
+"policy": "bind_safe_literals"
+},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "bound_four_refined",
+"options": {
+"policy": "bind_safe_literals",
+"refined": true
+},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "all_null_actual_matches",
+"options": {},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+},
+{
+"name": "all_null_unmatched",
+"options": {},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "reserved_prefix",
+"options": {},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "seven_39_values",
+"options": {
+"allow": false
+},
+"seven": true,
+"states": []
+},
+{
+"name": "seven_39_empty",
+"options": {
+"allow": false
+},
+"seven": true,
+"states": []
+},
+{
+"name": "seven_39_null",
+"options": {
+"allow": false
+},
+"seven": true,
+"states": []
+},
+{
+"name": "seven_65_values",
+"options": {
+"allow": false
+},
+"seven": true,
+"states": []
+},
+{
+"name": "imported_reexport",
+"options": {},
+"seven": false,
+"states": [
+"FULFILLED"
+]
+},
+{
+"name": "imported_reexport_violation",
+"options": {},
+"seven": false,
+"states": [
+"VIOLATED"
+]
+}
+]

@@ -5,8 +5,8 @@
 
 use std::sync::Arc;
 
-use pyvalue::PyStr;
 use pyvalue::repr::repr_str;
+use pyvalue::{PyError, PyStr};
 
 use crate::_project::package_load_plan::{
     _package_content_digest, _package_coordinate, _package_physical_identity,
@@ -92,19 +92,25 @@ impl PackageRejectionProduct {
 
 /// py: `_project/package_rejection.py:63`: transform exact blockers into ordered private
 /// rejection diagnostics.
-#[must_use]
+///
+/// # Errors
+/// `ValueError` for a successful plan that carries errors or blockers (a forged result; L5,
+/// INDEX Q3).
 pub fn _diagnose_package_load_result(
     plan_result: &Arc<PackageLoadPlanResult>,
-) -> PackageRejectionProduct {
-    debug_assert!(
-        plan_result.plan.is_none()
-            || (plan_result.errors.is_empty() && plan_result.blockers.is_empty()),
-        "Successful package plans forbid rejection evidence."
-    );
-    PackageRejectionProduct {
+) -> Result<PackageRejectionProduct, PyError> {
+    if plan_result.plan.is_some()
+        && (!plan_result.errors.is_empty() || !plan_result.blockers.is_empty())
+    {
+        return Err(PyError {
+            kind: pyvalue::PyErrorKind::ValueError,
+            message: "Successful package plans forbid rejection evidence.".to_owned(),
+        });
+    }
+    Ok(PackageRejectionProduct {
         plan_result: Arc::clone(plan_result),
         diagnostics: plan_result.blockers.iter().map(_diagnose_blocker).collect(),
-    }
+    })
 }
 
 fn occurrences_text(blocker: &PackageLoadPlanBlocker) -> String {

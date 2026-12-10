@@ -351,6 +351,8 @@ pub fn _check_pass(
     overlays: &IndexMap<PyStr, String>,
 ) -> _Pass {
     let mut ast = Ast::new();
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::PASSES.with_borrow_mut(|passes| passes.push(excluded.clone()));
     let parse = _parse_only(&mut ast, root, overlays, excluded, _PASS_FRAMES);
     let mut related = module_related_locations(
         &ProjectParseCheckResultOrProjectSemanticResult::ProjectParseCheckResult(Arc::clone(
@@ -567,6 +569,10 @@ pub fn _check_project_semantics_with_facts(
                 stopped = _stopped_modules(ast, parse_result, ok);
                 if stopped.is_empty() {
                     facts = _project_editor_facts(ast, &semantic_result);
+                    #[cfg(feature = "forge-counters")]
+                    crate::forge_counters::PROJECTED.with_borrow_mut(|projected| {
+                        projected.push(facts.keys().cloned().collect())
+                    });
                 }
             }
             (diagnostics, ok)

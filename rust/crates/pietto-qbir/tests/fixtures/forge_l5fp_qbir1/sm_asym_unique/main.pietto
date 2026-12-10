@@ -1,0 +1,15 @@
+shape LeftRow:
+    id: Int
+shape RightRow:
+    id: Int
+    key = unique(id)
+source lhs: LeftRow = postgres.table("lhs")
+source rhs: RightRow = postgres.table("rhs")
+relationship Link(l: LeftRow, r: RightRow):
+    l.id == r.id
+query result:
+    from lhs
+    let r = rhs
+    inner join r on Link(lhs, r)
+    select:
+        id = lhs.id
